@@ -31,6 +31,8 @@ pub mod handoff;
 pub mod hook;
 /// Durable payloads and folded team state owned by this bundle.
 pub mod model;
+/// `wait` parsing and rendering; the `archive` receipt.
+pub mod wait;
 /// Durable `Event::Extension` projection reducer for `hya/multi-agent`.
 pub mod reducer;
 /// Managed [`hya_runtime_abi::NativeService`] owning multi-agent supervision.
