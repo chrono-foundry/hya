@@ -42,6 +42,10 @@ fn inventory_exposes_immutable_noninstallable_presets_and_internal_bundles() {
             "hya/hashline",
             "hya/multi-agent",
             "hya/network",
+            "hya/provider-anthropic",
+            "hya/provider-google",
+            "hya/provider-grok",
+            "hya/provider-openai",
         ]
     );
     assert_eq!(inventory[0].id, "hya/agent-channels");
