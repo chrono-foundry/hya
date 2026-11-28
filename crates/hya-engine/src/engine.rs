@@ -17,25 +17,7 @@ use crate::bus::EventBus;
 use crate::error::CoreError;
 use crate::sidecar::SidecarEnvironment;
 use crate::tokens::TokenAccounting;
-use crate::{CategoryRegistry, RuntimeRegistry, TurnBinding};
-
-/// Closed set of fixed Harness system-operation agents.
-///
-/// Exact catalog lookup only — not spawn, not roster, and not an arbitrary-ID
-/// bypass. Callers cannot pass an open string.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FixedSystemAgent {
-    Title,
-}
-
-impl FixedSystemAgent {
-    /// Stable catalog id for this fixed system operation.
-    const fn stable_id(self) -> &'static str {
-        match self {
-            Self::Title => "hya-title",
-        }
-    }
-}
+use crate::{CategoryRegistry, RuntimeRegistry};
 
 mod admission;
 mod agent_binding;
@@ -56,7 +38,6 @@ mod roots;
 mod scope_binding;
 mod session_hooks;
 mod session_state;
-mod session_title;
 mod shell;
 mod spawn_requests;
 mod stream_round;
@@ -877,22 +858,6 @@ impl SessionEngine {
     }
 }
 
-/// Exact-lookup a fixed Harness system agent from a captured TurnBinding.
-///
-/// Accepts only [`FixedSystemAgent`] — callers cannot pass an arbitrary ID.
-/// Not agent spawn and not a generic bypass surface.
-fn fixed_system_agent(
-    binding: &TurnBinding,
-    agent: FixedSystemAgent,
-) -> Result<AgentDefinition<'_>, CoreError> {
-    let stable_id = agent.stable_id();
-    binding
-        .resolve_agent(stable_id)
-        .ok_or_else(|| CoreError::AgentDefinitionMissing {
-            agent_id: stable_id.to_string(),
-        })
-}
-
 /// Bridges an ABI v2 native bundle [`hya_runtime_abi::ProjectionReducer`] onto
 /// the host's [`hya_proto::ProjectionReducer`] pipeline for one bundle's
 /// events: its owner (when loaded) folds them, then each observer folds them
@@ -1157,7 +1122,7 @@ impl hya_proto::ProjectionReducer for AbiV2ProjectionReducerAdapter {
     }
 }
 
-/// Build summarize options from a fixed system definition and bound preference.
+/// Build one-off call options from an agent definition and bound preference.
 ///
 /// Prepared prompt, configured direct/category policy, and explicit reasoning
 /// apply when present. An eligible remembered model replaces the caller or

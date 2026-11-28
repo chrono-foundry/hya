@@ -1,4 +1,4 @@
-//! Release staging of the nineteen trusted first-party bundle packages.
+//! Release staging of the twenty trusted first-party bundle packages.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const VERSION: &str = hya_version::BACKEND_VERSION;
-const NATIVE_FAMILIES: [&str; 15] = [
+const NATIVE_FAMILIES: [&str; 16] = [
     "hashline",
     "coding-extras",
     "multi-agent",
@@ -22,6 +22,7 @@ const NATIVE_FAMILIES: [&str; 15] = [
     "loop",
     "workflow",
     "workspace-files",
+    "session-title",
     "provider-anthropic",
     "provider-google",
     "provider-openai",

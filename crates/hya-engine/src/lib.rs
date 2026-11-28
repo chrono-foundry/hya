@@ -71,8 +71,6 @@ pub mod sidecar;
 pub mod skill_catalog;
 /// Domain store operations over `hya-store` v2 primitives.
 pub mod store_bridge;
-/// Session title generation helpers.
-pub mod title;
 /// Token accounting: local estimation and provider-usage reliability.
 pub use hya_context::tokens;
 

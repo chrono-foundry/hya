@@ -19,6 +19,7 @@ members = [
     "bundles/builtin/workflow/native/core",
     "bundles/builtin/workflow/native",
     "bundles/builtin/workspace-files/native",
+    "bundles/builtin/session-title/native",
     "bundles/builtin/provider-anthropic/native",
     "bundles/builtin/provider-google/native",
     "bundles/builtin/provider-openai/native/core",

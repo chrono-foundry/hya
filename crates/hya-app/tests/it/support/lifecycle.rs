@@ -770,8 +770,7 @@ pub async fn crash_seed_if_requested(test: &str, queue_main: bool) {
             )
             .await
             .unwrap();
-        let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()))
-            .with_auto_title(false);
+        let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()));
         state
             .stop_for_restart(Duration::from_secs(5))
             .await

@@ -22,6 +22,7 @@ archive.include = [
   { path = "debug/build/hya-loop/ci-archive/out/libhya_loop.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-workflow-bundle/ci-archive/out/libhya_workflow_bundle.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-workspace-files/ci-archive/out/libhya_workspace_files.so", relative-to = "target", on-missing = "error" },
+  { path = "debug/build/hya-session-title/ci-archive/out/libhya_session_title.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-provider-anthropic/ci-archive/out/libhya_provider_anthropic.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-provider-google/ci-archive/out/libhya_provider_google.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-provider-openai/ci-archive/out/libhya_provider_openai.so", relative-to = "target", on-missing = "error" },

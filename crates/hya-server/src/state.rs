@@ -47,7 +47,6 @@ pub struct AppState {
     scratch_root: Option<PathBuf>,
     streams: StreamShutdown,
     pure_guidance: bool,
-    auto_title: bool,
     core_commands: bool,
     runs: runs::RunRegistry,
     #[cfg(test)]
@@ -162,7 +161,6 @@ impl AppState {
             scratch_root: hya_store::user_cache_dir().map(|dir| dir.join("scratch")),
             streams: StreamShutdown::default(),
             pure_guidance: false,
-            auto_title: false,
             core_commands: true,
             runs: runs::RunRegistry::default(),
             #[cfg(test)]
@@ -266,23 +264,6 @@ impl AppState {
     pub fn with_ephemeral_grace(mut self, grace: crate::EphemeralGrace) -> Self {
         self.ephemeral_grace = grace;
         self.reconfigured()
-    }
-
-    /// Title root sessions automatically: the first prompt turn of a root
-    /// session without a title starts one background call to the fixed
-    /// `title` agent (see `SessionEngine::auto_title_session`). Off by
-    /// default so embedders and tests with scripted providers opt in; the
-    /// `hya` server and TUI backends turn it on.
-    #[must_use]
-    pub fn with_auto_title(mut self, enabled: bool) -> Self {
-        self.auto_title = enabled;
-        self.reconfigured()
-    }
-
-    /// Whether prompt turns title their root session automatically.
-    #[must_use]
-    pub fn auto_title(&self) -> bool {
-        self.auto_title
     }
 
     /// `--pure`: skip optional project reference guidance.
@@ -427,7 +408,6 @@ pub(crate) struct ServerState {
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
-    pub(crate) auto_title: bool,
     pub(crate) core_commands: bool,
     pub(crate) session_list: SessionListHub,
     pub(crate) relay: RelayHost,
@@ -464,7 +444,6 @@ impl ServerState {
             scratch_root: app.scratch_root,
             streams: app.streams,
             pure_guidance: app.pure_guidance,
-            auto_title: app.auto_title,
             core_commands: app.core_commands,
             session_list: app.session_list,
             relay: app.relay,

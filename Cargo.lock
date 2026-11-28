@@ -1990,6 +1990,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-session-title"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-bundle",
+ "hya-proto",
+ "hya-runtime-abi",
+ "hya-tool",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hya-store"
 version = "0.0.0"
 dependencies = [

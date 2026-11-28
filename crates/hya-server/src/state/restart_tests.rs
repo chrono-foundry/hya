@@ -32,7 +32,7 @@ async fn server_state_is_built_once_per_configuration() {
     let _again = router(app.clone());
     assert_eq!(app.server_builds(), 1);
 
-    let other = app.with_auto_title(false);
+    let other = app.with_core_commands(false);
     let _other = router(other.clone());
     assert_eq!(other.server_builds(), 2);
 }

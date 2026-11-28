@@ -156,10 +156,7 @@ async fn spawn_turn_run(
             )));
             return;
         }
-        let title_after_admission = !matches!(&admission, Admission::Restore);
-        let restore_lease = if title_after_admission {
-            None
-        } else {
+        let restore_lease = if matches!(&admission, Admission::Restore) {
             match st.engine.try_begin_turn(session) {
                 Ok(lease) => Some(lease),
                 Err(error) => {
@@ -168,6 +165,8 @@ async fn spawn_turn_run(
                     return;
                 }
             }
+        } else {
+            None
         };
         let prompt = match admit(&st, session, admission, &turn).await {
             Ok(Some(prompt)) => prompt,
@@ -184,39 +183,31 @@ async fn spawn_turn_run(
         };
         run.admitted(prompt);
         let _ = admitted.send(Ok(true));
-        let execution = async {
-            if let Some(lease) = restore_lease {
-                st.engine
-                    .run_admitted_turn(
-                        lease,
-                        &turn.agent,
-                        run.token(),
-                        &turn.external_dirs,
-                        turn.guidance,
-                        turn.explicit_model,
-                        prompt,
-                    )
-                    .await
-            } else {
-                st.engine
-                    .run_turn_with_external_dirs_and_guidance(
-                        session,
-                        &turn.agent,
-                        run.token(),
-                        &turn.external_dirs,
-                        turn.guidance,
-                        turn.explicit_model,
-                        Some(prompt),
-                    )
-                    .await
-            }
+        let result = if let Some(lease) = restore_lease {
+            st.engine
+                .run_admitted_turn(
+                    lease,
+                    &turn.agent,
+                    run.token(),
+                    &turn.external_dirs,
+                    turn.guidance,
+                    turn.explicit_model,
+                    prompt,
+                )
+                .await
+        } else {
+            st.engine
+                .run_turn_with_external_dirs_and_guidance(
+                    session,
+                    &turn.agent,
+                    run.token(),
+                    &turn.external_dirs,
+                    turn.guidance,
+                    turn.explicit_model,
+                    Some(prompt),
+                )
+                .await
         };
-        let title = async {
-            if title_after_admission {
-                auto_title(&st, session, &turn.agent.model, run.token()).await;
-            }
-        };
-        let (result, ()) = tokio::join!(execution, title);
         if let Err(error) = result {
             tracing::error!(%session, %error, "server turn failed");
         }
@@ -364,29 +355,6 @@ pub(crate) fn turn_info(
         finish,
         error_code,
         error_message,
-    }
-}
-
-/// Title the session in the background after a prompt was admitted, when
-/// enabled. The run owns both this call and its turn, so deletion cancels
-/// and joins every writer. A title failure never fails the turn.
-async fn auto_title(
-    st: &ServerState,
-    session: SessionId,
-    model: &ModelRef,
-    cancel: tokio_util::sync::CancellationToken,
-) {
-    if !st.auto_title {
-        return;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => {},
-        result = st.engine.auto_title_session(session, model) => {
-            if let Err(error) = result {
-                tracing::warn!(%session, "automatic session title failed: {error}");
-            }
-        }
     }
 }
 

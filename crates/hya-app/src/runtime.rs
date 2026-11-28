@@ -1450,7 +1450,6 @@ pub struct ServerEngine {
     default_agent: Option<String>,
     pure: bool,
     builtin_selection: hya_bundle::BuiltinBundleSelection,
-    auto_title: bool,
     use_core_commands: bool,
     pending_discovery: Vec<config::PendingCatalogDiscovery>,
     kinds: Arc<ProviderKinds>,
@@ -1467,8 +1466,6 @@ impl ServerEngine {
                 .flatten()
                 .is_some();
         let catalog = builtin_agent_catalog_for(&builtin_selection)?;
-        // Titling runs the `hya-title` agent, so it is on when the roster has one.
-        let auto_title = catalog.resolve("hya-title").is_some();
         let agent = Arc::new(AgentSpec {
             name: AgentName::new(catalog.default_agent_id()),
             ..agent_base_with_model(&runtime.model, None)
@@ -1494,7 +1491,6 @@ impl ServerEngine {
             default_agent: runtime.default_agent,
             pure: runtime.pure,
             builtin_selection,
-            auto_title,
             use_core_commands,
             pending_discovery: runtime.pending_discovery,
             kinds: runtime.kinds,
@@ -1520,7 +1516,6 @@ impl ServerEngine {
             .with_agent_model_control(Arc::new(self.built.agent_model_control()))
             .with_default_agent(self.default_agent)
             .with_pure_guidance(self.pure)
-            .with_auto_title(self.auto_title)
             .with_core_commands(self.use_core_commands)
             .with_allowed_hosts(hosts)
             .with_permission_requests(asks);

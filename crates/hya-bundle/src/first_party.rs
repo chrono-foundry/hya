@@ -34,6 +34,7 @@ pub const FIRST_PARTY_BUNDLES: &[&str] = &[
     "hya/basic-tui-components",
     "hya/compaction",
     "hya/workspace-files",
+    "hya/session-title",
     "hya/provider-anthropic",
     "hya/provider-google",
     "hya/provider-openai",

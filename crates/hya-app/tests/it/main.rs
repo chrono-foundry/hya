@@ -19,6 +19,7 @@ mod provider_control;
 mod public_delete;
 mod resident_lifecycle;
 mod runtime;
+mod session_title;
 mod skill;
 mod spawn_admission;
 mod support_fixture_guard;
