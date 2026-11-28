@@ -399,7 +399,8 @@ message BundleComponents {
   repeated string skills = 2;
   repeated string tools = 3;
   repeated string mcp_servers = 4;
-  repeated string workflows = 5;
+  reserved 5;
+  reserved "workflows";
   repeated string permission_modes = 6;
   repeated string apis = 7;
   uint32 hooks = 8;

@@ -250,7 +250,6 @@ export interface BundleComponents {
   skills?: string[]
   tools?: string[]
   mcpServers?: string[]
-  workflows?: string[]
   permissionModes?: string[]
   apis?: string[]
   hooks?: number

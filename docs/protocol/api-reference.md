@@ -1357,7 +1357,6 @@ What a bundle contributes, by id.
 | `skills` (2) | `repeated string` |  |
 | `tools` (3) | `repeated string` |  |
 | `mcp_servers` (4) | `repeated string` |  |
-| `workflows` (5) | `repeated string` |  |
 | `permission_modes` (6) | `repeated string` |  |
 | `apis` (7) | `repeated string` |  |
 | `hooks` (8) | `uint32` |  |

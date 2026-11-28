@@ -2012,12 +2012,6 @@
               "type": "string"
             }
           },
-          "workflows": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "permission_modes": {
             "type": "array",
             "items": {
