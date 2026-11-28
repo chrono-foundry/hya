@@ -188,7 +188,8 @@ Models across providers, optionally filtered to one provider.
 
 ### `Catalog.ListProviders`
 
-Providers with their aggregate auth status.
+Providers with their aggregate auth status, and the provider kinds a
+new provider can use.
 
 
 ### `Catalog.GetProvider`
@@ -1163,7 +1164,7 @@ One provider route with aggregate auth state.
 | `auth` (3) | `AuthStatus` | Aggregate auth status across the provider's routes. |
 | `website` (4) | `string` | Vendor documentation/auth URL when known. |
 | `result` (5) | `string` | Model discovery outcome: `models`, `empty`, `unavailable`, `invalid`. |
-| `kind` (6) | `string` | Config `kind` (`openai`, `openai-response`, `anthropic`, `google`, `openai-codex`, `grok-build`); empty for the offline provider. |
+| `kind` (6) | `string` | Config `kind` as written (a registered kind such as `openai`, or an alias); empty for the offline provider. |
 | `base_url` (7) | `string` | Config `base_url`; empty for the offline provider. |
 | `key_source` (8) | `string` | Where the provider's credential comes from: `saved` (an API key in `auth/<id>.yaml`), `oauth` (a saved OAuth bundle), `config` (an inline `api_key` in `config.yaml`), or `none`. Never the secret itself. |
 | `model_count` (9) | `uint32` | Number of model rows the provider currently serves. |
@@ -1175,6 +1176,17 @@ One provider route with aggregate auth state.
 |---|---|---|
 | `providers` (1) | `repeated ProviderSummary` | Providers visible in this directory. |
 | `page` (2) | `PageInfo` | Pagination outcome. |
+| `protocols` (3) | `repeated ProviderProtocol` | Provider kinds registered by the core and the enabled bundles, sorted by kind and without aliases; the same on every page. Empty when the server runs without provider control. |
+
+### `ProviderProtocol`
+
+One registered provider kind: a value `UpsertProviderRequest.kind` accepts.
+
+| Field | Type | Description |
+|---|---|---|
+| `kind` (1) | `string` | Config `kind` label (for example `openai`, `anthropic`). |
+| `description` (2) | `string` | One-line description of the wire protocol. |
+| `supports_oauth` (3) | `bool` | Whether the kind has an OAuth login flow (`hya oauth login`). |
 
 ### `GetProviderRequest`
 
@@ -1202,7 +1214,7 @@ Provider detail with its model rows.
 |---|---|---|
 | `directory` (1) | `string` | Directory context (unused; providers are process-wide). |
 | `provider_id` (2) | `string` | Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is reserved for the offline provider). |
-| `kind` (3) | `string` | Protocol kind: `openai` (OpenAI-compatible Chat Completions), `openai-response`, `anthropic`, or `google`; the config aliases `openai-compatible`, `openai-completion`, `openai-codex`, and `grok-build` are accepted too. |
+| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `PROVIDER_INVALID_REQUEST`. |
 | `base_url` (4) | `string` | API root, `http://` or `https://` (for example `https://api.openai.com/v1`). |
 | `api_key` (5) | `optional string` | API key to save in `auth/<id>.yaml`; absent or empty keeps the current credential. |
 

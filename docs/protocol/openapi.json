@@ -575,7 +575,7 @@
     "/v2/providers": {
       "get": {
         "operationId": "Catalog.ListProviders",
-        "summary": "Providers with their aggregate auth status.",
+        "summary": "Providers with their aggregate auth status, and the provider kinds a",
         "tags": [
           "Catalog"
         ],
@@ -1702,6 +1702,27 @@
           },
           "page": {
             "$ref": "#/components/schemas/PageInfo"
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderProtocol"
+            }
+          }
+        }
+      },
+      "ProviderProtocol": {
+        "type": "object",
+        "description": "One registered provider kind: a value `UpsertProviderRequest.kind` accepts.",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "supports_oauth": {
+            "type": "boolean"
           }
         }
       },

@@ -19,7 +19,7 @@ use hya_provider::ProviderKinds;
 use hya_server::{
     PROVIDER_CONTROL_FAILURE, PROVIDER_INVALID_REQUEST, PROVIDER_NOT_FOUND, ProviderChange,
     ProviderControl, ProviderControlError, ProviderControlFuture, ProviderDiscoveryReport,
-    ProviderKeySource, ProviderModelOverride, ProviderSettings, ProviderUpsert,
+    ProviderKeySource, ProviderModelOverride, ProviderProtocol, ProviderSettings, ProviderUpsert,
 };
 
 use crate::config::{self, ConfigEditError, DiscoverMode, PendingCatalogDiscovery};
@@ -222,6 +222,20 @@ impl ProviderControl for ProviderManager {
                 })
                 .collect()
         })
+    }
+
+    fn list_protocols(&self) -> Vec<ProviderProtocol> {
+        self.kinds
+            .labels()
+            .filter_map(|label| {
+                let protocol = self.kinds.protocol(label)?;
+                (protocol.kind() == label).then(|| ProviderProtocol {
+                    kind: label.to_string(),
+                    description: protocol.description().to_string(),
+                    supports_oauth: self.kinds.supports_oauth(label),
+                })
+            })
+            .collect()
     }
 
     fn set_key(

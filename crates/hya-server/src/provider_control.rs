@@ -58,6 +58,17 @@ pub struct ProviderSettings {
     pub key_source: ProviderKeySource,
 }
 
+/// One registered provider kind (aliases are not listed).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderProtocol {
+    /// Config `kind` label.
+    pub kind: String,
+    /// One-line description of the wire protocol.
+    pub description: String,
+    /// Whether the kind has an OAuth login flow.
+    pub supports_oauth: bool,
+}
+
 /// Request to add or update one provider declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderUpsert {
@@ -163,6 +174,9 @@ pub trait ProviderControl: Send + Sync {
     /// Non-secret declarations of every configured provider.
     fn list_settings(&self) -> ProviderControlFuture<'_, Vec<ProviderSettings>>;
 
+    /// The kinds a provider declaration may use, sorted by kind.
+    fn list_protocols(&self) -> Vec<ProviderProtocol>;
+
     /// Save an API key and rebuild the provider live (fetching its remote
     /// list when the model cache has no rows for it).
     fn set_key(
@@ -213,6 +227,10 @@ impl ProviderControl for EmptyProviderControl {
 
     fn list_settings(&self) -> ProviderControlFuture<'_, Vec<ProviderSettings>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_protocols(&self) -> Vec<ProviderProtocol> {
+        Vec::new()
     }
 
     fn set_key(&self, _: String, _: String) -> ProviderControlFuture<'_, ProviderChange> {

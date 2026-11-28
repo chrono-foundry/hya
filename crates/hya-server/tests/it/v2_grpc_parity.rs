@@ -21,7 +21,7 @@ use hya_server::{
     AgentModelControl, AgentModelControlError, AgentModelControlFuture, AgentModelIdentity,
     AgentModelState, AppState, BundleControl, BundleControlFuture, BundleListing, ProviderChange,
     ProviderControl, ProviderControlError, ProviderControlFuture, ProviderModelOverride,
-    ProviderSettings, ProviderUpsert, V2Grpc, build, router,
+    ProviderProtocol, ProviderSettings, ProviderUpsert, V2Grpc, build, router,
 };
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -1009,6 +1009,9 @@ impl ProviderControl for EmptyListControl {
     }
     fn list_settings(&self) -> ProviderControlFuture<'_, Vec<ProviderSettings>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    fn list_protocols(&self) -> Vec<ProviderProtocol> {
+        Vec::new()
     }
     fn set_key(&self, _: String, _: String) -> ProviderControlFuture<'_, ProviderChange> {
         Box::pin(async { Err(ProviderControlError::unavailable()) })

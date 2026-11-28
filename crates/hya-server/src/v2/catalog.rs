@@ -548,9 +548,20 @@ async fn list_providers(
     let snapshot = st.engine.provider_catalog_snapshot();
     let providers = provider_rows(&st, &snapshot).await;
     let (providers, page) = paginate(providers, &request.page)?;
+    let protocols = st
+        .provider_control
+        .list_protocols()
+        .into_iter()
+        .map(|protocol| pb::ProviderProtocol {
+            kind: protocol.kind,
+            description: protocol.description,
+            supports_oauth: protocol.supports_oauth,
+        })
+        .collect();
     Ok(Json(pb::ListProvidersResponse {
         providers,
         page: Some(page),
+        protocols,
     }))
 }
 

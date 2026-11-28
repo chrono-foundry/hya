@@ -14443,12 +14443,18 @@ impl serde::Serialize for ListProvidersResponse {
         if self.page.is_some() {
             len += 1;
         }
+        if !self.protocols.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.ListProvidersResponse", len)?;
         if !self.providers.is_empty() {
             struct_ser.serialize_field("providers", &self.providers)?;
         }
         if let Some(v) = self.page.as_ref() {
             struct_ser.serialize_field("page", v)?;
+        }
+        if !self.protocols.is_empty() {
+            struct_ser.serialize_field("protocols", &self.protocols)?;
         }
         struct_ser.end()
     }
@@ -14462,12 +14468,14 @@ impl<'de> serde::Deserialize<'de> for ListProvidersResponse {
         const FIELDS: &[&str] = &[
             "providers",
             "page",
+            "protocols",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Providers,
             Page,
+            Protocols,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -14491,6 +14499,7 @@ impl<'de> serde::Deserialize<'de> for ListProvidersResponse {
                         match value {
                             "providers" => Ok(GeneratedField::Providers),
                             "page" => Ok(GeneratedField::Page),
+                            "protocols" => Ok(GeneratedField::Protocols),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -14512,6 +14521,7 @@ impl<'de> serde::Deserialize<'de> for ListProvidersResponse {
             {
                 let mut providers__ = None;
                 let mut page__ = None;
+                let mut protocols__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Providers => {
@@ -14526,11 +14536,18 @@ impl<'de> serde::Deserialize<'de> for ListProvidersResponse {
                             }
                             page__ = map_.next_value()?;
                         }
+                        GeneratedField::Protocols => {
+                            if protocols__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("protocols"));
+                            }
+                            protocols__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(ListProvidersResponse {
                     providers: providers__.unwrap_or_default(),
                     page: page__,
+                    protocols: protocols__.unwrap_or_default(),
                 })
             }
         }
@@ -20067,6 +20084,132 @@ impl<'de> serde::Deserialize<'de> for ProviderInfo {
             }
         }
         deserializer.deserialize_struct("hya.v2.ProviderInfo", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ProviderProtocol {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.kind.is_empty() {
+            len += 1;
+        }
+        if !self.description.is_empty() {
+            len += 1;
+        }
+        if self.supports_oauth {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.ProviderProtocol", len)?;
+        if !self.kind.is_empty() {
+            struct_ser.serialize_field("kind", &self.kind)?;
+        }
+        if !self.description.is_empty() {
+            struct_ser.serialize_field("description", &self.description)?;
+        }
+        if self.supports_oauth {
+            struct_ser.serialize_field("supportsOauth", &self.supports_oauth)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for ProviderProtocol {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "kind",
+            "description",
+            "supports_oauth",
+            "supportsOauth",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Kind,
+            Description,
+            SupportsOauth,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "kind" => Ok(GeneratedField::Kind),
+                            "description" => Ok(GeneratedField::Description),
+                            "supportsOauth" | "supports_oauth" => Ok(GeneratedField::SupportsOauth),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ProviderProtocol;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.ProviderProtocol")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<ProviderProtocol, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut kind__ = None;
+                let mut description__ = None;
+                let mut supports_oauth__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Kind => {
+                            if kind__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Description => {
+                            if description__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("description"));
+                            }
+                            description__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SupportsOauth => {
+                            if supports_oauth__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("supportsOauth"));
+                            }
+                            supports_oauth__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(ProviderProtocol {
+                    kind: kind__.unwrap_or_default(),
+                    description: description__.unwrap_or_default(),
+                    supports_oauth: supports_oauth__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.ProviderProtocol", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for ProviderSummary {

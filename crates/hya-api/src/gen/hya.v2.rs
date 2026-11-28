@@ -1158,8 +1158,8 @@ pub struct ProviderSummary {
     /// Model discovery outcome: `models`, `empty`, `unavailable`, `invalid`.
     #[prost(string, tag = "5")]
     pub result: ::prost::alloc::string::String,
-    /// Config `kind` (`openai`, `openai-response`, `anthropic`, `google`,
-    /// `openai-codex`, `grok-build`); empty for the offline provider.
+    /// Config `kind` as written (a registered kind such as `openai`, or an
+    /// alias); empty for the offline provider.
     #[prost(string, tag = "6")]
     pub kind: ::prost::alloc::string::String,
     /// Config `base_url`; empty for the offline provider.
@@ -1182,6 +1182,24 @@ pub struct ListProvidersResponse {
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
     pub page: ::core::option::Option<PageInfo>,
+    /// Provider kinds registered by the core and the enabled bundles, sorted by
+    /// kind and without aliases; the same on every page. Empty when the server
+    /// runs without provider control.
+    #[prost(message, repeated, tag = "3")]
+    pub protocols: ::prost::alloc::vec::Vec<ProviderProtocol>,
+}
+/// One registered provider kind: a value `UpsertProviderRequest.kind` accepts.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderProtocol {
+    /// Config `kind` label (for example `openai`, `anthropic`).
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    /// One-line description of the wire protocol.
+    #[prost(string, tag = "2")]
+    pub description: ::prost::alloc::string::String,
+    /// Whether the kind has an OAuth login flow (`hya oauth login`).
+    #[prost(bool, tag = "3")]
+    pub supports_oauth: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetProviderRequest {
@@ -1217,10 +1235,9 @@ pub struct UpsertProviderRequest {
     /// reserved for the offline provider).
     #[prost(string, tag = "2")]
     pub provider_id: ::prost::alloc::string::String,
-    /// Protocol kind: `openai` (OpenAI-compatible Chat Completions),
-    /// `openai-response`, `anthropic`, or `google`; the config aliases
-    /// `openai-compatible`, `openai-completion`, `openai-codex`, and
-    /// `grok-build` are accepted too.
+    /// Protocol kind: one of `ListProvidersResponse.protocols` or one of its
+    /// aliases (`openai-compatible` and `openai-completion` for `openai`);
+    /// another value is rejected with `PROVIDER_INVALID_REQUEST`.
     #[prost(string, tag = "3")]
     pub kind: ::prost::alloc::string::String,
     /// API root, `<http://`> or `<https://`> (for example
@@ -1976,7 +1993,8 @@ pub mod catalog_client {
             req.extensions_mut().insert(GrpcMethod::new("hya.v2.Catalog", "ListModels"));
             self.inner.unary(req, path, codec).await
         }
-        /// Providers with their aggregate auth status.
+        /// Providers with their aggregate auth status, and the provider kinds a
+        /// new provider can use.
         ///
         /// hya.http: GET /v2/providers
         pub async fn list_providers(
@@ -2467,7 +2485,8 @@ pub mod catalog_server {
             tonic::Response<super::ListModelsResponse>,
             tonic::Status,
         >;
-        /// Providers with their aggregate auth status.
+        /// Providers with their aggregate auth status, and the provider kinds a
+        /// new provider can use.
         ///
         /// hya.http: GET /v2/providers
         async fn list_providers(
