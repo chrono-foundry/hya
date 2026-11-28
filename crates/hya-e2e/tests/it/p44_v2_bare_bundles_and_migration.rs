@@ -2,6 +2,10 @@
 //! - `T1.26`: `hya/agent-channels` disabled: no `channel://` scheme, mail tools,
 //!   or BundleApi, while the rest of the full set stays active; a multi-agent
 //!   worker's answer still reaches the lead.
+//! - `T1.27`: Composition matrix: bare, each first-party bundle alone plus
+//!   its declared prerequisites, cross pairs, and full; each cell checks that
+//!   only the enabled bundles' tools, native services and hooks, BundleApis,
+//!   and agents exist, and that the default agent follows the set.
 //! - `T2.56`: Pure `hya --bare` (`exec` and `serve`) from an isolated prefix with
 //!   zero `bundles/builtin/` present on disk.
 //! - `T2.57`: Selective `bundles.builtin.disable` matrix (`hya/hashline` falling back
@@ -12,6 +16,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -550,6 +555,241 @@ async fn multi_agent_without_agent_channels_delivers_to_the_lead() {
     env.wait_route_contains(LEAD, "NO_CHANNELS_WORKER_ANSWER", Duration::from_secs(30))
         .await
         .expect("worker answer reaches the lead");
+}
+
+/// Which built-in bundles a T1.27 composition cell enables.
+#[derive(Clone, Copy)]
+enum Composition {
+    /// The default profile: every first-party bundle.
+    Full,
+    /// `bundles.builtin.profile: bare` plus these bundles and, transitively,
+    /// the bundles their manifests `requires`.
+    Enable(&'static [&'static str]),
+}
+
+/// Tools the core registers without any bundle (ADR-0040 §6).
+const CORE_TOOLS: [&str; 8] = [
+    "read", "write", "edit", "bash", "grep", "todo", "rewrite", "skill",
+];
+
+/// One table of composition cells; each row is also its own test so the
+/// cells run in parallel under the per-test limit.
+macro_rules! composition_cells {
+    ($($name:ident: $composition:expr;)*) => {
+        const COMPOSITION_CELLS: &[(&str, Composition)] =
+            &[$((stringify!($name), $composition)),*];
+        $(
+            #[tokio::test]
+            async fn $name() {
+                run_composition_cell($composition).await;
+            }
+        )*
+    };
+}
+
+composition_cells! {
+    composition_bare: Composition::Enable(&[]);
+    composition_full: Composition::Full;
+    composition_alone_hashline: Composition::Enable(&["hya/hashline"]);
+    composition_alone_coding_extras: Composition::Enable(&["hya/coding-extras"]);
+    composition_alone_multi_agent: Composition::Enable(&["hya/multi-agent"]);
+    composition_alone_network: Composition::Enable(&["hya/network"]);
+    composition_alone_core_skills: Composition::Enable(&["hya/core-skills"]);
+    composition_alone_core_commands: Composition::Enable(&["hya/core-commands"]);
+    composition_alone_core_agents: Composition::Enable(&["hya/core-agents"]);
+    composition_alone_agent_channels: Composition::Enable(&["hya/agent-channels"]);
+    composition_alone_goal: Composition::Enable(&["hya/goal"]);
+    composition_alone_loop: Composition::Enable(&["hya/loop"]);
+    composition_alone_workflow: Composition::Enable(&["hya/workflow"]);
+    composition_alone_plan: Composition::Enable(&["hya/plan"]);
+    composition_alone_basic_tui_components: Composition::Enable(&["hya/basic-tui-components"]);
+    composition_alone_compaction: Composition::Enable(&["hya/compaction"]);
+    composition_pair_plan_goal: Composition::Enable(&["hya/plan", "hya/goal"]);
+    composition_pair_hashline_coding_extras: Composition::Enable(&["hya/hashline", "hya/coding-extras"]);
+    composition_pair_multi_agent_agent_channels: Composition::Enable(&["hya/multi-agent", "hya/agent-channels"]);
+    composition_pair_workflow_multi_agent: Composition::Enable(&["hya/workflow", "hya/multi-agent"]);
+}
+
+/// T1.27 — a first-party bundle added without an alone cell fails here.
+#[test]
+fn composition_cells_cover_every_first_party_bundle() {
+    for bundle in hya_bundle::FIRST_PARTY_BUNDLES {
+        assert!(
+            COMPOSITION_CELLS.iter().any(|(_, composition)| matches!(
+                composition,
+                Composition::Enable([only]) if only == bundle
+            )),
+            "no composition cell enables `{bundle}` alone"
+        );
+    }
+}
+
+fn first_party_bundle(id: &str) -> &'static hya_bundle::Bundle {
+    let catalog = hya_bundle::first_party_bundle_optional(id)
+        .unwrap()
+        .unwrap_or_else(|| panic!("first-party bundle `{id}` is not on disk"));
+    &catalog.bundles()[0]
+}
+
+/// The bundle ids a composition enables, prerequisites included.
+fn composition_set(composition: Composition) -> BTreeSet<&'static str> {
+    let Composition::Enable(roots) = composition else {
+        return hya_bundle::FIRST_PARTY_BUNDLES.iter().copied().collect();
+    };
+    let mut set = BTreeSet::new();
+    let mut pending: Vec<&str> = roots.to_vec();
+    while let Some(id) = pending.pop() {
+        let id = hya_bundle::FIRST_PARTY_BUNDLES
+            .iter()
+            .copied()
+            .find(|known| *known == id)
+            .unwrap_or_else(|| panic!("`{id}` is not a first-party bundle"));
+        if set.insert(id) {
+            pending.extend(first_party_bundle(id).requires().iter().map(String::as_str));
+        }
+    }
+    set
+}
+
+/// T1.27 — boot `serve` on one composition, run one turn, and check that only
+/// the set's tools, native services and hooks, bundles, APIs, and agents exist.
+async fn run_composition_cell(composition: Composition) {
+    let set = composition_set(composition);
+    let bundles: Vec<&hya_bundle::Bundle> = set.iter().map(|id| first_party_bundle(id)).collect();
+    let mut builder = E2eEnvBuilder::new()
+        .startup_trace()
+        .project_file("composition.txt", b"COMPOSITION_NEEDLE\n".to_vec())
+        .scripts(vec![
+            tool_step("read", json!({"path": "composition.txt"})),
+            text_step("COMPOSITION_OK"),
+        ]);
+    if let Composition::Enable(_) = composition {
+        builder = builder.builtin_bundles(&set.iter().copied().collect::<Vec<_>>());
+    }
+    let env = builder.build().await.expect("composition env");
+    let with_core_agents = set.contains("hya/core-agents");
+
+    // A session created without an agent runs the catalog's default agent.
+    let session = env
+        .client
+        .create_session(&pb::CreateSessionRequest {
+            model: env.model.clone(),
+            workdir: Some(env.backend.workdir_str()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session
+        .unwrap();
+    let default_agent = if with_core_agents {
+        "hya-main"
+    } else {
+        "hya-bare"
+    };
+    assert_eq!(session.agent, default_agent, "{set:?}");
+    let session: SessionId = session.id.parse().unwrap();
+    let turn = env.prompt(session, "read composition.txt").await.unwrap();
+    assert!(
+        turn.error_message.is_empty(),
+        "{set:?} turn error: {}",
+        turn.error_message
+    );
+    assert_eq!(turn.state, pb::TurnState::Finished as i32, "{set:?}");
+    let reqs = env.fake.requests().unwrap();
+    assert!(
+        all_requests_json(&reqs, 1).contains("COMPOSITION_NEEDLE"),
+        "{set:?}: `read` result missing from the follow-up request"
+    );
+
+    // Tools: the core's plus the ones the set's manifests declare.
+    let declared_tools: BTreeSet<&str> = bundles
+        .iter()
+        .flat_map(|bundle| bundle.tools())
+        .map(|tool| tool.local_id.as_str())
+        .chain(CORE_TOOLS)
+        .collect();
+    let offered = offered_tool_names(&reqs[0]);
+    for tool in &offered {
+        assert!(
+            declared_tools.contains(tool.as_str()),
+            "{set:?} offers `{tool}`, which no enabled bundle declares: {offered:?}"
+        );
+    }
+
+    // Services and hooks: exactly the set's native bundles installed theirs.
+    let marked: Vec<String> = env
+        .backend
+        .startup_marks("native_bundle")
+        .unwrap()
+        .iter()
+        .map(|mark| {
+            let detail: Value = serde_json::from_str(mark["detail"].as_str().unwrap()).unwrap();
+            detail["bundle"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let native: Vec<&str> = bundles
+        .iter()
+        .filter(|bundle| {
+            bundle
+                .runtime()
+                .is_some_and(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native)
+        })
+        .map(|bundle| bundle.identity().id.as_str())
+        .collect();
+    let mut marked_sorted = marked.clone();
+    marked_sorted.sort();
+    assert_eq!(
+        marked_sorted, native,
+        "{set:?}: native bundles that installed services and hooks"
+    );
+
+    // Bundles: the first-party inventory is exactly the set, all active.
+    let listed = env.get_json("/v2/bundles").await.unwrap();
+    let first_party: Vec<&Value> = listed["bundles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["scope"] == "first_party")
+        .collect();
+    let listed_ids: BTreeSet<&str> = first_party
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, set, "first-party bundles listed");
+    for row in &first_party {
+        assert_eq!(row["state"], "active", "{set:?}: {row}");
+    }
+
+    // BundleApis: only the set's bundles serve endpoints.
+    let apis = env
+        .get_json(&format!("/v2/bundle-apis?session={session}"))
+        .await
+        .unwrap();
+    for api in apis["apis"].as_array().into_iter().flatten() {
+        let bundle = api["bundle"].as_str().unwrap();
+        assert!(set.contains(bundle), "{set:?} serves an API of `{bundle}`");
+    }
+
+    // Agents: `hya-bare` only without a bundle default, else the set's agents.
+    let agents = env.list_agents().await.unwrap();
+    let names: BTreeSet<&str> = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["name"].as_str().unwrap())
+        .collect();
+    let declared_agents: BTreeSet<&str> = bundles
+        .iter()
+        .flat_map(|bundle| bundle.agents())
+        .map(|agent| agent.id.as_str())
+        .collect();
+    assert_eq!(names.contains("hya-bare"), !with_core_agents, "{names:?}");
+    for name in &names {
+        assert!(
+            *name == "hya-bare" || declared_agents.contains(name),
+            "{set:?} lists agent `{name}`, which no enabled bundle declares"
+        );
+    }
 }
 
 /// Seed a realistic pre-Phase-0 v1 SQLite database with a session, user+assistant

@@ -55,6 +55,8 @@ pub struct E2eEnvBuilder {
     extra_env: Vec<(String, String)>,
     serve_args: Vec<String>,
     disabled_builtin_bundles: Vec<String>,
+    enabled_builtin_bundles: Option<Vec<String>>,
+    startup_trace: bool,
 }
 
 impl Default for E2eEnvBuilder {
@@ -76,6 +78,8 @@ impl Default for E2eEnvBuilder {
             extra_env: Vec::new(),
             serve_args: Vec::new(),
             disabled_builtin_bundles: Vec::new(),
+            enabled_builtin_bundles: None,
+            startup_trace: false,
         }
     }
 }
@@ -169,6 +173,22 @@ impl E2eEnvBuilder {
         self
     }
 
+    /// Enable exactly `bundle_ids` on the empty built-in set in `config.yaml`
+    /// (`bundles.builtin.profile: bare` + `enable`).
+    #[must_use]
+    pub fn builtin_bundles(mut self, bundle_ids: &[&str]) -> Self {
+        self.enabled_builtin_bundles = Some(bundle_ids.iter().map(|id| (*id).to_owned()).collect());
+        self
+    }
+
+    /// Record the backend's startup marks (read them with
+    /// [`BackendProcess::startup_marks`]).
+    #[must_use]
+    pub fn startup_trace(mut self) -> Self {
+        self.startup_trace = true;
+        self
+    }
+
     /// Install the fixture echo MCP server into project + config before boot.
     #[must_use]
     pub fn with_mcp_echo(mut self) -> Self {
@@ -238,6 +258,8 @@ impl E2eEnvBuilder {
         spec.env = self.extra_env;
         spec.serve_args = self.serve_args;
         spec.disabled_builtin_bundles = self.disabled_builtin_bundles;
+        spec.enabled_builtin_bundles = self.enabled_builtin_bundles;
+        spec.startup_trace = self.startup_trace;
         let backend = tokio::task::spawn_blocking(move || BackendProcess::start(&spec))
             .await
             .map_err(|e| E2eError::Other(format!("join backend spawn: {e}")))??;
@@ -274,6 +296,7 @@ impl E2eEnvBuilder {
         spec.env = self.extra_env;
         spec.serve_args = self.serve_args;
         spec.disabled_builtin_bundles = self.disabled_builtin_bundles;
+        spec.enabled_builtin_bundles = self.enabled_builtin_bundles;
         let mat = tokio::task::spawn_blocking(move || materialize_root(&spec))
             .await
             .map_err(|e| E2eError::Other(format!("join headless fixture: {e}")))??;
