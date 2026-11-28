@@ -259,7 +259,7 @@ async fn add(args: AddArgs, db: &str) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let kinds = hya_app::provider_kinds::configured()?;
+    let kinds = hya_app::provider_kinds::configured().await?;
     // A given `--protocol` is checked before any prompt and saved as its
     // canonical kind label, so an alias never reaches `config.yaml`.
     let given = match &args.protocol {
@@ -399,7 +399,7 @@ async fn list(refresh: bool, db: &str) -> anyhow::Result<()> {
         // The backend writes the model cache that `resolve` then reads.
         let refreshed = refresh && refresh_through_backend(db, None).await?.is_some();
         let parsed = config::parse()?.context("config.yaml is missing")?;
-        let kinds = hya_app::provider_kinds::load(parsed.builtin_bundles())?;
+        let kinds = hya_app::provider_kinds::load(parsed.builtin_bundles(), false).await?;
         let resolved = config::resolve(parsed, &kinds).await?;
         let catalog = if refresh && !refreshed {
             config::rebuild_providers(

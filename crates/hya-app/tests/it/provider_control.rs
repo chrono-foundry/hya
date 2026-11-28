@@ -134,7 +134,9 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
 }
 
 fn full_kinds() -> Arc<hya_provider::ProviderKinds> {
-    hya_app::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::full()).unwrap()
+    Arc::new(
+        hya_app::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
+    )
 }
 
 async fn app(engine_router: hya_provider::ProviderRouter) -> (axum::Router, hya_server::AppState) {

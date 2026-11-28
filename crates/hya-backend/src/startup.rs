@@ -145,7 +145,7 @@ impl HeadlessRuntime {
         } else {
             hya_bundle::BuiltinBundleSelection::default()
         };
-        let kinds = hya_app::provider_kinds::load(&selection)?;
+        let kinds = hya_app::provider_kinds::load(&selection, pure).await?;
         let runtime = hya_app::offline_runtime(model, false, kinds)
             .with_flags(hya_app::RuntimeFlags { bare, pure });
         Self::from_started(

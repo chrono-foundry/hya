@@ -407,13 +407,15 @@ pub fn offline_runtime(
 /// Resolve providers and the immutable catalog before returning runtime state.
 ///
 /// The config is parsed first, its bundle selection (bare under
-/// `flags.bare`) decides the registered provider kinds, and the providers
-/// then resolve against those kinds. A configuration error falls back to the
-/// offline provider (with a notice); the kinds stay registered, so provider
-/// control can still add a provider.
+/// `flags.bare`) and the installed bundles (none under `flags.pure`) decide
+/// the registered provider kinds, and the providers then resolve against
+/// those kinds. A configuration error falls back to the offline provider
+/// (with a notice); the kinds stay registered, so provider control can still
+/// add a provider.
 ///
 /// # Errors
-/// The provider kinds of the selection could not be registered.
+/// The provider kinds of the selection or the installed bundles could not be
+/// registered.
 pub async fn resolve_runtime(
     model_override: Option<String>,
     flags: RuntimeFlags,
@@ -427,7 +429,7 @@ pub async fn resolve_runtime(
             Ok(None) | Err(_) => hya_bundle::BuiltinBundleSelection::default(),
         }
     };
-    let kinds = crate::provider_kinds::load(&selection)?;
+    let kinds = crate::provider_kinds::load(&selection, flags.pure).await?;
     let configured = match parsed {
         Ok(None) => Ok(None),
         Ok(Some(parsed)) => configured_runtime(model_override.clone(), parsed, Arc::clone(&kinds))
@@ -1642,7 +1644,8 @@ impl HyaRuntime {
             let mut runtime = offline_runtime(
                 opts.model,
                 false,
-                crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::default())?,
+                crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::default(), false)
+                    .await?,
             );
             runtime.default_agent = opts.default_agent;
             runtime

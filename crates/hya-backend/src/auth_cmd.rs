@@ -61,7 +61,7 @@ pub(crate) async fn run_oauth(command: OauthCommand) -> anyhow::Result<()> {
             }
             // The flow decides the browser default unless one flag is given.
             let browser = (browser || no_browser).then_some(browser);
-            let kinds = hya_app::provider_kinds::configured()?;
+            let kinds = hya_app::provider_kinds::configured().await?;
             let result = oauth::login(
                 OAuthLoginOptions {
                     provider,

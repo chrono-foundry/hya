@@ -749,7 +749,9 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
 }
 
 fn bare_kinds() -> std::sync::Arc<ProviderKinds> {
-    crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::bare()).unwrap()
+    std::sync::Arc::new(
+        crate::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::bare()).unwrap(),
+    )
 }
 
 const MIXED_KINDS: &str = "schema_version: 2\ndefault_model: local/qwen\nproviders:\n  claude:\n    kind: anthropic\n    base_url: https://anthropic.example.test/v1\n    api_key: k\n    models: [sonnet]\n  codex:\n    kind: openai\n    base_url: https://codex.example.test/v1\n    models: [m]\n  local:\n    kind: openai\n    base_url: https://local.example.test/v1\n    api_key: k\n    models: [qwen]\n";
