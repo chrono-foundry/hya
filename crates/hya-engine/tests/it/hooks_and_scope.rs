@@ -15,9 +15,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile, prepare_package};
 use hya_engine::hooks::{
-    NativeChatParamsInput, NativeCommandBeforeInput, NativeMessageUserBeforeInput,
-    NativeSessionLifecycleInput, NativeTextCompleteInput, NativeToolAfterInput,
-    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
+    NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
+    NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_engine::{
     AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CoreError, CreateSession, EventBus,
@@ -143,7 +143,7 @@ impl NativeHook for ScriptedHook {
     async fn command_execute_before(
         &self,
         mut input: NativeCommandBeforeInput,
-    ) -> Result<String, hya_runtime_abi::HostError> {
+    ) -> Result<NativeCommandBeforeOutcome, hya_runtime_abi::HostError> {
         if let Some((cmd, args)) = self.command_expect {
             assert_eq!(input.command, cmd);
             assert_eq!(input.arguments, args);
@@ -151,7 +151,7 @@ impl NativeHook for ScriptedHook {
         if let Some(suffix) = self.command_suffix {
             input.text.push_str(suffix);
         }
-        Ok(input.text)
+        Ok(NativeCommandBeforeOutcome::Continue { text: input.text })
     }
 
     async fn text_complete(

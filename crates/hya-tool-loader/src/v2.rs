@@ -25,14 +25,14 @@ use hya_runtime_abi::{
     AbiDigestFn, AbiError, DriverReport, DriverRequest, HookPoint, HostError, HostRuntime,
     NativeAgentSpawnInput, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
     NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeDriver, NativeHeadlessRunInput, NativeHook, NativeMessageUserBeforeInput,
-    NativeModelFallbackInput, NativePermissionApproveInput, NativePluginContext,
-    NativeRegistrations, NativeService, NativeSessionCloseInput, NativeSessionLifecycleInput,
-    NativeSessionRestoreInput, NativeStreamPermit, NativeStreamPermitInput,
-    NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
-    NativeToolBeforeOutcome, NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput,
-    RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2, SYMBOL_SHARE_DEADLINE_V2,
+    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
+    NativeCompactionDecision, NativeDriver, NativeHeadlessRunInput, NativeHook,
+    NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
+    NativePluginContext, NativeRegistrations, NativeService, NativeSessionCloseInput,
+    NativeSessionLifecycleInput, NativeSessionRestoreInput, NativeStreamPermit,
+    NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome,
+    NativeToolBeforeInput, NativeToolBeforeOutcome, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+    NativeTurnStopInput, RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2, SYMBOL_SHARE_DEADLINE_V2,
     SYMBOL_WITH_RUNTIME_V2, ServiceHealth, ShareDeadlineFn, ToolVisibilityInput,
     ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler, abi_digest_v2,
     deadline_cell_v2,
@@ -233,7 +233,7 @@ impl NativeHook for NativeHookAdapter {
     async fn command_execute_before(
         &self,
         input: NativeCommandBeforeInput,
-    ) -> Result<String, HostError> {
+    ) -> Result<NativeCommandBeforeOutcome, HostError> {
         poll_host_result(self.inner.command_execute_before(input), self.with_runtime).await
     }
 

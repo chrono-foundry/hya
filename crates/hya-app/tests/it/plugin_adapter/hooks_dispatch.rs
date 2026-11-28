@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hya_app::plugin_adapter::PluginHostAdapter;
 use hya_engine::hooks::{
     NativeAgentSpawnInput, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput, NativeTextCompleteInput,
-    NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
+    NativeCompactionDecision, NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput,
+    NativeTextCompleteInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_plugin::PluginHost;
 use hya_plugin::config::PluginSpec;
@@ -131,7 +131,12 @@ for line in sys.stdin:
         })
         .await
         .unwrap();
-    assert_eq!(text, "Review diff [review:commit]");
+    assert_eq!(
+        text,
+        NativeCommandBeforeOutcome::Continue {
+            text: "Review diff [review:commit]".into()
+        }
+    );
 
     let text = adapter
         .text_complete(NativeTextCompleteInput {

@@ -4,13 +4,16 @@ use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, FinishReason, MessageId, PartId, Role, SessionId,
 };
 use hya_runtime_abi::{
-    HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+    HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome, SHELL_COMMAND,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use crate::error::CoreError;
-use crate::hooks::{NativeCommandBeforeInput, NativeMessageUserBeforeInput, activation_hook_for};
+use crate::hooks::{
+    NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeMessageUserBeforeInput,
+    activation_hook_for,
+};
 use crate::store_bridge::{
     RecoveredActorClaim, RecoveredResidentWork, ResidentArchive, ResidentArchiveOwner,
     SessionStoreExt as _,
@@ -102,7 +105,7 @@ fn completed_text_events(session: SessionId, role: Role, text: String) -> (Messa
 }
 
 impl SessionEngine {
-    async fn admission_binding(
+    pub(super) async fn admission_binding(
         &self,
         session: SessionId,
     ) -> Result<(TurnBinding, String), CoreError> {
@@ -144,18 +147,24 @@ impl SessionEngine {
             .await
     }
 
-    async fn apply_bundle_command_hook(
+    /// `command.execute.before` through the process-wide chain, then the
+    /// agent's bundle hooks, until a hook claims the command.
+    pub(super) async fn command_execute_before(
         &self,
         binding: &TurnBinding,
         stable_id: &str,
         input: NativeCommandBeforeInput,
-    ) -> String {
+    ) -> NativeCommandBeforeOutcome {
+        let text = match self.hooks.command_execute_before(input.clone()).await {
+            NativeCommandBeforeOutcome::Continue { text } => text,
+            handled @ NativeCommandBeforeOutcome::Handled { .. } => return handled,
+        };
         let hooks = binding.bundle_hooks_for_agent(stable_id);
         if hooks.is_empty() {
-            return input.text;
+            return NativeCommandBeforeOutcome::Continue { text };
         }
         crate::HookChain::new(hooks)
-            .command_execute_before(input)
+            .command_execute_before(NativeCommandBeforeInput { text, ..input })
             .await
     }
     pub(crate) async fn recover_resident_actor_durable(
@@ -605,27 +614,23 @@ impl SessionEngine {
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
         let (binding, stable_id) = self.admission_binding(session).await?;
-        let text = self
-            .hooks
-            .command_execute_before(NativeCommandBeforeInput {
-                session,
-                command: command.clone(),
-                arguments: arguments.clone(),
-                text,
-            })
-            .await;
-        let text = self
-            .apply_bundle_command_hook(
-                &binding,
-                &stable_id,
-                NativeCommandBeforeInput {
-                    session,
-                    command: command.clone(),
-                    arguments: arguments.clone(),
-                    text,
-                },
-            )
-            .await;
+        let input = NativeCommandBeforeInput {
+            session,
+            command: command.clone(),
+            arguments: arguments.clone(),
+            text,
+        };
+        let text = match self
+            .command_execute_before(&binding, &stable_id, input)
+            .await
+        {
+            NativeCommandBeforeOutcome::Continue { text } => text,
+            NativeCommandBeforeOutcome::Handled { .. } => {
+                return Err(CoreError::Invalid(format!(
+                    "a command.execute.before hook claimed `/{command}`; only the `{SHELL_COMMAND}` command can be claimed"
+                )));
+            }
+        };
         let message = self
             .admit_user_prompt_with_id_and_binding(
                 None, session, message, text, &binding, &stable_id,

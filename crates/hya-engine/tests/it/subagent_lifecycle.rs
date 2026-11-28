@@ -18,9 +18,9 @@ use hya_bundle::{
 };
 use hya_engine::handle_naming::{HandleRng, SplitMix64, operator_names};
 use hya_engine::hooks::{
-    NativeChatParamsInput, NativeCommandBeforeInput, NativeMessageUserBeforeInput,
-    NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
-    NativeToolBeforeOutcome,
+    NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
+    NativeMessageUserBeforeInput, NativeTextCompleteInput, NativeToolAfterInput,
+    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_engine::{
     AgentCatalog, AgentSpec, BoundSidecarFactory, BoundSpawnSender, CoreError, CreateSession,
@@ -524,9 +524,9 @@ impl NativeHook for ActivationHookProbe {
     async fn command_execute_before(
         &self,
         i: NativeCommandBeforeInput,
-    ) -> Result<String, hya_runtime_abi::HostError> {
+    ) -> Result<NativeCommandBeforeOutcome, hya_runtime_abi::HostError> {
         self.leak.fetch_add(1, Ordering::SeqCst);
-        Ok(i.text)
+        Ok(NativeCommandBeforeOutcome::Continue { text: i.text })
     }
     async fn text_complete(
         &self,
