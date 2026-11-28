@@ -32,8 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::WorkflowBundleApiHandler;
 use crate::catalog::{
-    bundle_workflow_revision, discover_workflow_files_in_root, load_workflow_file,
-    workflow_dirs_for_workdir, workflow_project_dir,
+    WorkflowCatalog, WorkflowCatalogRoots, bundle_workflow_revision,
+    discover_workflow_files_in_root, load_workflow_file, workflow_dirs_for_workdir,
+    workflow_project_dir,
 };
 use crate::compile::{WorkflowSource, compile};
 use crate::error::{
@@ -622,7 +623,7 @@ fn process_command_changes_packaged_workflow_revision() {
     let workflow_source = "---\nkind: Workflow\nname: demo\ndescription: Digest revision.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute.\n---\nflowchart TD\n  execute\n";
     let prepare = |command: &str| {
         let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{id: hya/demo, version: 1.0.0, publisher: hya}}\nagents: [{{id: worker, role: subagent}}]\nworkflow: {{id: demo, path: workflows/demo.hya.md}}\nruntime: {{kind: js, mode: process, command: [{command}]}}\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{id: hya/demo, version: 1.0.0, publisher: hya}}\nagents: [{{id: worker, role: subagent}}]\nassets: [{{id: demo, path: workflows/demo.hya.md}}]\nruntime: {{kind: js, mode: process, command: [{command}]}}\n"
         );
         prepare_package(BundleSource::new(
             "revision",
@@ -1009,20 +1010,51 @@ flowchart TD
 }
 
 #[test]
-fn prepared_compiler_revision_matches_the_bundle_compiler() {
+fn shipped_bundle_workflows_are_valid_catalog_rows() {
     let bundles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-    for dir in ["builtin/workflow", "examples/argus-example"] {
-        let catalog =
+    for (dir, name) in [
+        ("builtin/workflow", "plan-impl-review"),
+        ("examples/argus-example", "argus"),
+    ] {
+        let prepared =
             prepare_package(BundleSource::read_directory(bundles.join(dir)).unwrap()).unwrap();
-        let prepared = catalog.bundles()[0].workflow().unwrap();
-        let compiled =
-            compile(WorkflowSource::new(&prepared.source_path, &prepared.source)).unwrap();
+        let catalog = WorkflowCatalog::from_bundles(
+            WorkflowCatalogRoots::new(Vec::new(), None),
+            prepared.bundles(),
+        )
+        .unwrap();
+        let [summary] = catalog.summaries().try_into().unwrap();
         assert_eq!(
-            prepared.compiler_revision,
-            compiled.revision().to_string(),
+            (summary.name.as_str(), summary.error),
+            (name, None),
             "{dir}"
         );
     }
+}
+
+#[test]
+fn own_workflow_sources_match_the_shipped_assets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest: Value =
+        serde_norway::from_str(&std::fs::read_to_string(root.join("bundle.yaml")).unwrap())
+            .unwrap();
+    let shipped = manifest["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|asset| {
+            let path = asset["path"].as_str()?;
+            path.starts_with("workflows/").then(|| {
+                let id = asset["id"].as_str().unwrap().to_string();
+                (id, std::fs::read_to_string(root.join(path)).unwrap())
+            })
+        })
+        .collect::<Vec<_>>();
+    let own = crate::OWN_WORKFLOWS
+        .iter()
+        .map(|(id, source)| ((*id).to_string(), (*source).to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(own, shipped);
 }
 
 /// An event log written with the pre-bundle `hya_tool` event types, and the

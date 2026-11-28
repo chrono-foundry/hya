@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     Bundle, BundleError, PreparedAgent, PreparedCatalog, PreparedChannelTemplate, PreparedResource,
-    PreparedWorkflow, prepare::validate_hook_local_id,
+    prepare::validate_hook_local_id,
 };
 
 const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identity/v1";
@@ -44,8 +44,6 @@ impl ExportKind {
 pub struct BundleCatalog {
     bundles: Vec<Arc<Bundle>>,
     agents: BTreeMap<String, (usize, usize)>,
-    workflows: BTreeMap<String, (usize, usize)>,
-    workflow_names: BTreeMap<String, Vec<(usize, usize)>>,
     resources: BTreeMap<(ExportKind, String), (usize, usize)>,
     local_resources: BTreeMap<(String, ExportKind, String), String>,
     semantic_identity_v1: Option<Vec<u8>>,
@@ -65,8 +63,6 @@ impl BundleCatalog {
         let mut catalog = Self {
             bundles,
             agents: BTreeMap::new(),
-            workflows: BTreeMap::new(),
-            workflow_names: BTreeMap::new(),
             resources: BTreeMap::new(),
             local_resources: BTreeMap::new(),
             semantic_identity_v1: None,
@@ -110,24 +106,6 @@ impl BundleCatalog {
                         });
                     }
                 }
-            }
-            if let Some(workflow) = bundle.workflow() {
-                let qualified = format!("bundle:{}/workflow/{}", bundle.identity().id, workflow.id);
-                if catalog
-                    .workflows
-                    .insert(qualified.clone(), (bundle_index, 0))
-                    .is_some()
-                {
-                    return Err(BundleError::NamespaceCollision {
-                        bundle_id: bundle.identity().id.clone(),
-                        name: qualified,
-                    });
-                }
-                catalog
-                    .workflow_names
-                    .entry(workflow.id.clone())
-                    .or_default()
-                    .push((bundle_index, 0));
             }
             for kind in [
                 ExportKind::Tool,
@@ -222,28 +200,6 @@ impl BundleCatalog {
             .iter()
             .find(|bundle| bundle.identity().id == bundle_id)
             .map_or(&[], |bundle| bundle.channels())
-    }
-
-    /// Resolve a Workflow by its exact qualified id or an unambiguous bare id.
-    #[must_use]
-    pub fn resolve_workflow(&self, reference: &str) -> Option<&PreparedWorkflow> {
-        self.resolve_workflow_entry(reference)
-            .map(|(_, workflow)| workflow)
-    }
-
-    /// Like [`Self::resolve_workflow`], also returning the owning bundle id.
-    #[must_use]
-    pub fn resolve_workflow_entry(&self, reference: &str) -> Option<(&str, &PreparedWorkflow)> {
-        let slot = if reference.starts_with("bundle:") {
-            self.workflows.get(reference).copied()
-        } else {
-            self.workflow_names
-                .get(reference)
-                .filter(|candidates| candidates.len() == 1)
-                .and_then(|candidates| candidates.first().copied())
-        }?;
-        let bundle = self.bundles.get(slot.0)?;
-        Some((bundle.identity().id.as_str(), bundle.workflow()?))
     }
 
     /// All prepared resources of `kind` for `bundle_id`, if that bundle exists.

@@ -36,8 +36,6 @@ pub struct BundleListingComponents {
     pub tools: Vec<String>,
     /// MCP server ids.
     pub mcp_servers: Vec<String>,
-    /// Workflow ids.
-    pub workflows: Vec<String>,
     /// Permission mode ids.
     pub permission_modes: Vec<String>,
     /// API endpoint names.

@@ -306,7 +306,7 @@ impl Tool for SidecarProbeTool {
 fn sidecar_bundle() -> Bundle {
     Bundle {
         check: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: "hya/sidecar-permission".into(),
             version: "0.0.0".into(),
@@ -346,7 +346,6 @@ fn sidecar_bundle() -> Bundle {
         hooks: vec![],
         extensions: vec![],
         tui: None,
-        workflow: None,
         channels: vec![],
         schemas: vec![],
         process: None,

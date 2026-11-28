@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use hya_bundle::{Bundle, first_party_bundle};
 use serde::Deserialize;
 
-use hya_tool::{AliasVisibility, ToolPermission};
+use hya_tool::{AliasVisibility, ToolPermission, ToolViewFlags};
 
 /// Core kernel identity that native bundles such as `hya/hashline` may override.
 pub(crate) const BARE_CORE_IDENTITY: &str = "hya/bare";
@@ -67,6 +67,9 @@ pub struct BaseToolExposure {
     /// `- <name>: `); a tool without one is not listed.
     #[serde(default)]
     prompt: Option<String>,
+    /// How agent views receive the tool (descriptor `view`).
+    #[serde(default)]
+    view: ToolViewFlags,
 }
 
 /// Alias metadata for one builtin tool.
@@ -144,6 +147,8 @@ struct V2ToolDescriptor {
     prompt: Option<String>,
     #[serde(default)]
     protected: bool,
+    #[serde(default)]
+    view: ToolViewFlags,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +238,7 @@ fn parse_v2_tool_descriptors(bundle: &Bundle) -> Result<ExposurePolicy, String> 
                 .or_else(|| resource.overrides.clone())
                 .or_else(|| bundle.overrides().map(str::to_owned)),
             prompt: descriptor.prompt_hint.or(descriptor.prompt),
+            view: descriptor.view,
         });
     }
     let file_operations_rule = (["ls", "glob", "find"]
@@ -505,6 +511,11 @@ impl BaseToolExposure {
     #[must_use]
     pub fn prompt(&self) -> Option<&str> {
         self.prompt.as_deref()
+    }
+    /// How agent views receive the tool.
+    #[must_use]
+    pub fn view(&self) -> ToolViewFlags {
+        self.view
     }
 }
 

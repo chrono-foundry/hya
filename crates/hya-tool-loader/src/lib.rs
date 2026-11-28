@@ -196,6 +196,7 @@ pub fn load_native_bundles(
                     identity,
                     exposure.prompt(),
                 );
+                registry.set_view_flags(exposure.name(), exposure.view());
             }
             if let Some((tools, text)) = preset.file_operations_rule() {
                 registry.add_file_operations_rule(tools.to_vec(), text);

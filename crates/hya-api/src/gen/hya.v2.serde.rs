@@ -2267,9 +2267,6 @@ impl serde::Serialize for BundleComponents {
         if !self.mcp_servers.is_empty() {
             len += 1;
         }
-        if !self.workflows.is_empty() {
-            len += 1;
-        }
         if !self.permission_modes.is_empty() {
             len += 1;
         }
@@ -2297,9 +2294,6 @@ impl serde::Serialize for BundleComponents {
         }
         if !self.mcp_servers.is_empty() {
             struct_ser.serialize_field("mcpServers", &self.mcp_servers)?;
-        }
-        if !self.workflows.is_empty() {
-            struct_ser.serialize_field("workflows", &self.workflows)?;
         }
         if !self.permission_modes.is_empty() {
             struct_ser.serialize_field("permissionModes", &self.permission_modes)?;
@@ -2331,7 +2325,6 @@ impl<'de> serde::Deserialize<'de> for BundleComponents {
             "tools",
             "mcp_servers",
             "mcpServers",
-            "workflows",
             "permission_modes",
             "permissionModes",
             "apis",
@@ -2347,7 +2340,6 @@ impl<'de> serde::Deserialize<'de> for BundleComponents {
             Skills,
             Tools,
             McpServers,
-            Workflows,
             PermissionModes,
             Apis,
             Hooks,
@@ -2378,7 +2370,6 @@ impl<'de> serde::Deserialize<'de> for BundleComponents {
                             "skills" => Ok(GeneratedField::Skills),
                             "tools" => Ok(GeneratedField::Tools),
                             "mcpServers" | "mcp_servers" => Ok(GeneratedField::McpServers),
-                            "workflows" => Ok(GeneratedField::Workflows),
                             "permissionModes" | "permission_modes" => Ok(GeneratedField::PermissionModes),
                             "apis" => Ok(GeneratedField::Apis),
                             "hooks" => Ok(GeneratedField::Hooks),
@@ -2407,7 +2398,6 @@ impl<'de> serde::Deserialize<'de> for BundleComponents {
                 let mut skills__ = None;
                 let mut tools__ = None;
                 let mut mcp_servers__ = None;
-                let mut workflows__ = None;
                 let mut permission_modes__ = None;
                 let mut apis__ = None;
                 let mut hooks__ = None;
@@ -2438,12 +2428,6 @@ impl<'de> serde::Deserialize<'de> for BundleComponents {
                                 return Err(serde::de::Error::duplicate_field("mcpServers"));
                             }
                             mcp_servers__ = Some(map_.next_value()?);
-                        }
-                        GeneratedField::Workflows => {
-                            if workflows__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("workflows"));
-                            }
-                            workflows__ = Some(map_.next_value()?);
                         }
                         GeneratedField::PermissionModes => {
                             if permission_modes__.is_some() {
@@ -2484,7 +2468,6 @@ impl<'de> serde::Deserialize<'de> for BundleComponents {
                     skills: skills__.unwrap_or_default(),
                     tools: tools__.unwrap_or_default(),
                     mcp_servers: mcp_servers__.unwrap_or_default(),
-                    workflows: workflows__.unwrap_or_default(),
                     permission_modes: permission_modes__.unwrap_or_default(),
                     apis: apis__.unwrap_or_default(),
                     hooks: hooks__.unwrap_or_default(),

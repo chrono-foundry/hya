@@ -110,7 +110,6 @@ function harness(options: { directory?: string; remote?: boolean; sessions?: Ses
     listInteractions: async () => [],
     listModels: async () => [{ id: "hya/echo", providerId: "hya", modelId: "echo", reasoning: true, reasoningVariants: ["low", "medium"] }],
     listAgents: async () => [{ name: "hya-main" }],
-    listWorkflows: async () => [],
     listProviders: async () => [],
     listCommands: async () => [],
     listPermissionModes: async () => [],

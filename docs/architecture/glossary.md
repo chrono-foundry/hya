@@ -11,7 +11,7 @@ Shared terms used across Hya's codebase, APIs, and documentation (aligned with r
 - **Tool append:** Adding a deterministic outside observation (a tool result/error paired with a call, or user input).
 - **Rewrite:** The kernel's destructive context reset (triggered past 80% window occupancy or via the `rewrite` tool) that drops earlier steps behind a marker repeating all removed user prompts and the current `todo` list.
 - **Compaction (`hya/compaction`):** Full-mode native extension steps (`shake` tool-output eviction to `artifact://` and `remote` provider `/responses/compact`) that run *before* the kernel's `Rewrite`.
-- **Bare mode (`hya --bare`, `hya serve --bare`, `hya exec --bare`):** Running the unified `SessionEngine` with `BuiltinBundleProfile::Bare`—zero built-in bundles loaded, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), built-in `code-mode` (without `agent()`), the minimal `hya-bare` default agent, and standard `AGENTS.md`/skills/MCP/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to skip external context and plugins.
+- **Bare mode (`hya --bare`, `hya serve --bare`, `hya exec --bare`):** Running the unified `SessionEngine` with the empty built-in bundle set—zero built-in bundles loaded, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), built-in `code-mode` (without `agent()`), the minimal `hya-bare` default agent, and standard `AGENTS.md`/skills/MCP/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to skip external context and plugins.
 
 ---
 
@@ -31,7 +31,7 @@ Shared terms used across Hya's codebase, APIs, and documentation (aligned with r
 - **Subagent (Member):** A child Session spawned via `task` (or a Workflow Stage), named deterministically as `main/<type>-<operator>`. Every subagent is an **episodic resident actor** supervised by `hya/multi-agent`.
 - **Episode & Handoff:** One bounded activation of a subagent from spawn/revival until `report` (or `archive`). Ending an episode writes a state **Handoff** summary, releases its concurrency budget, and archives the subagent; a downward `#DM` from its parent revives it into episode `n + 1` with that Handoff.
 - **Channel (`#DM-{8}` & `#announce-{8}`):** Strictly vertical parent ⇄ direct-child mail pipes recorded as `Event::Extension` on the team-root `event_log` by `hya/agent-channels`. Siblings never see or message each other.
-- **Workflow (`*.hya.md`):** A compiled, acyclic graph of **Stages** (`hya-workflow`) executed durably by the `hya/workflow` native ABI v2 bundle on resident subagent sessions. *(Distinct from a dynamic JS **Workflow program** in `hya-extra/orchestrator`.)*
+- **Workflow (`*.hya.md`):** A compiled, acyclic graph of **Stages**, compiled and executed durably by the `hya/workflow` native ABI v2 bundle on resident subagent sessions. A bundle ships one as an ordinary `assets:` entry (`workflows/<name>.hya.md`). *(Distinct from a dynamic JS **Workflow program** in `hya-extra/orchestrator`.)*
 
 ---
 

@@ -145,6 +145,12 @@ track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
 
 [[scenario]]
+id = "T1.27"
+title = "bundle composition matrix (bare, each builtin alone plus its prerequisites, cross pairs, full): only the enabled bundles' tools, native services and hooks, BundleApis, and agents exist; the default agent follows the set"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
 id = "T2.1"
 title = "subagent task spawn (single + batch)"
 track = "P"

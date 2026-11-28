@@ -46,6 +46,22 @@ cargo test -p hya-e2e --test it p04_subagents_and_mailbox:: -- --test-threads=4
 cargo test -p hya-e2e --test it p38_relay:: -- --test-threads=4
 ```
 
+### Bundle composition matrix (`T1.27`)
+
+`p44_v2_bare_bundles_and_migration.rs` holds one cell table, `COMPOSITION_CELLS`: bare, every first-party bundle alone, a few cross pairs (`plan` + `goal`, `hashline` + `coding-extras`, `multi-agent` + `agent-channels`, `workflow` + `multi-agent`), and full. Each row is its own `composition_*` test. A cell boots `hya serve` with `bundles.builtin.profile: bare` and `enable:` set to the row's bundles plus every bundle their manifests list under `requires:` (the full cell uses the default config), runs one `read` turn, and checks that:
+
+- every offered tool is a core tool or is declared by an enabled bundle's manifest;
+- exactly the enabled native bundles installed hooks and services (one `native_bundle` mark each in `HYA_STARTUP_TRACE_FILE`, with the hook and service ids);
+- `GET /v2/bundles` lists exactly the enabled first-party bundles, all `active`, and `GET /v2/bundle-apis` serves only their endpoints;
+- `GET /v2/agents` lists only the enabled bundles' agents, plus `hya-bare` exactly when `hya/core-agents` is off, and a session created without an agent runs `hya-main` with `hya/core-agents`, else `hya-bare`.
+
+`composition_cells_cover_every_first_party_bundle` fails when a first-party bundle has no alone cell. Add the cell when you add a bundle. When an alone cell fails because the bundle needs another one, declare that bundle under `requires:` in the manifest; the cell then enables it too. Run the matrix with:
+
+```sh
+cargo build-hya
+cargo test -p hya-e2e --test it p44_v2_bare_bundles_and_migration::composition -- --test-threads=4
+```
+
 If you add or rename a scenario in `crates/hya-e2e` or `matrix.toml`, validate the registry:
 
 ```sh

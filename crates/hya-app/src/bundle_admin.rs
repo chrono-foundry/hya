@@ -562,11 +562,6 @@ fn components(prepared: &PreparedCatalog, bundle: &Bundle) -> BundleListingCompo
         skills: ids(bundle.skills()),
         tools: ids(bundle.tools()),
         mcp_servers: ids(bundle.mcp()),
-        workflows: bundle
-            .workflow()
-            .map(|workflow| workflow.id.clone())
-            .into_iter()
-            .collect(),
         permission_modes: prepared
             .bundle_permission_modes(id)
             .iter()

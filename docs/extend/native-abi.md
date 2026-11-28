@@ -48,7 +48,7 @@ If your bundle intentionally replaces core `hya-bare` primitives (`read`, `write
 
 Every native bundle crate MUST respect the **zero-linkage red line** (enforced in CI and crate boundaries):
 
-- **Allowed host/contract crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, `hya-tool-error`, `hya-context`, `hya-bundle`, `hya-provider`, `hya-version` (and `hya-workflow` for workflow authoring/compilation).
+- **Allowed host/contract crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, `hya-tool-error`, `hya-context`, `hya-bundle`, `hya-provider`, `hya-version`.
 - **Forbidden host-internal crates:** `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, `tonic`.
 
 > **Tip (rlib core + thin `cdylib` wrapper):** If a workspace test or another crate needs to import your bundle's Rust types directly alongside other native bundles, put the domain logic in a pure library crate (`crate-type = ["rlib"]`) and keep `export_native_bundle_v2!` inside a thin `cdylib`-only wrapper crate so two linked crates never export colliding `#[no_mangle]` ABI v2 C symbols.
@@ -426,6 +426,8 @@ bundle holds a fence on a child session, appends the child's directive with
 
 The host records a `native_service` startup-trace mark, with the service
 id, as each native service starts (`HYA_STARTUP_TRACE_FILE`).
+The host also records one `native_bundle` mark per installed native bundle,
+with `detail` = `{bundle, hooks: [id], services: [id]}`.
 
 These points have no first-party consumer yet; the `hya/multi-agent` and
 `hya/agent-channels` bundles move onto them in the next CHR-43 step, which

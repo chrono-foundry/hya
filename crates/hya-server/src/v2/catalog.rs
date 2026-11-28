@@ -230,7 +230,6 @@ async fn list_bundles(
                     skills: listing.components.skills,
                     tools: listing.components.tools,
                     mcp_servers: listing.components.mcp_servers,
-                    workflows: listing.components.workflows,
                     permission_modes: listing.components.permission_modes,
                     apis: listing.components.apis,
                     hooks: listing.components.hooks,

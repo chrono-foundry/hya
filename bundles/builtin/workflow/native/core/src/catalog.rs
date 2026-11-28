@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_bundle::Bundle;
+use hya_bundle::{Bundle, PreparedResource};
 use sha2::{Digest, Sha256};
 
 use crate::compile::{CompiledWorkflow, WorkflowSource, compile};
 use crate::error::{WorkflowControlError, WorkflowError, bounded_error};
 use crate::model::{
-    WorkflowAvailability, WorkflowIdentity, WorkflowInfo, WorkflowModelAssignment,
-    WorkflowRevision, WorkflowSourceId, WorkflowStageInfo, WorkflowSummary,
+    WorkflowAvailability, WorkflowIdentity, WorkflowInfo, WorkflowRevision, WorkflowSourceId,
+    WorkflowStageInfo, WorkflowSummary,
 };
 
 /// Bundle identity reserved for the read-only first-party Workflow bundle.
@@ -192,12 +192,12 @@ enum WorkflowCatalogRow {
     Invalid(InvalidWorkflowSource),
 }
 
-enum FilesystemRow {
+enum SourceRow {
     Valid(ResolvedWorkflow),
     Invalid(InvalidWorkflowSource),
 }
 
-fn filesystem_row(path: PathBuf, root: &Path, tier: &str) -> (String, FilesystemRow) {
+fn filesystem_row(path: PathBuf, root: &Path, tier: &str) -> (String, SourceRow) {
     let relative = path.strip_prefix(root).map_or_else(
         |_| path.display().to_string(),
         |value| value.display().to_string(),
@@ -210,7 +210,7 @@ fn filesystem_row(path: PathBuf, root: &Path, tier: &str) -> (String, Filesystem
     let source = WorkflowSourceId::new(format!("{tier}:{source_value}"));
     let source_id = source.as_str().to_string();
     let row = match load_workflow_file(&path) {
-        Ok(workflow) => FilesystemRow::Valid(ResolvedWorkflow {
+        Ok(workflow) => SourceRow::Valid(ResolvedWorkflow {
             identity: WorkflowIdentity {
                 source,
                 name: workflow.definition().name().to_string(),
@@ -224,7 +224,7 @@ fn filesystem_row(path: PathBuf, root: &Path, tier: &str) -> (String, Filesystem
                 WorkflowCatalogOwner::User
             },
         }),
-        Err(error) => FilesystemRow::Invalid(InvalidWorkflowSource {
+        Err(error) => SourceRow::Invalid(InvalidWorkflowSource {
             name: source_stem(&path),
             source,
             path: path.display().to_string(),
@@ -232,6 +232,102 @@ fn filesystem_row(path: PathBuf, root: &Path, tier: &str) -> (String, Filesystem
         }),
     };
     (source_id, row)
+}
+
+/// Whether a prepared bundle asset is a Workflow source.
+fn is_workflow_asset(asset: &PreparedResource) -> bool {
+    asset.source_path.starts_with("workflows/") && asset.source_path.ends_with(".hya.md")
+}
+
+/// One catalog row for a Workflow source a bundle ships as an asset. The
+/// asset id is the Workflow name and fixes its path; the stages and the
+/// Agents they can spawn must be Agents of the same bundle.
+fn bundle_row(bundle: &Bundle, asset: &PreparedResource) -> SourceRow {
+    let bundle_id = &bundle.identity().id;
+    let name = &asset.local_id;
+    let source = format!("bundle:{bundle_id}/workflow/{name}");
+    let display_path = format!("{bundle_id}:{}", asset.source_path);
+    let checked = if asset.source_path == format!("workflows/{name}.hya.md") {
+        compile(WorkflowSource::new(&source, &asset.content))
+            .map_err(|error| error.to_string())
+            .and_then(|workflow| {
+                if workflow.definition().name() == name {
+                    check_agent_closure(bundle, &workflow).map(|()| workflow)
+                } else {
+                    Err(format!(
+                        "Workflow asset `{name}` declares `{}`",
+                        workflow.definition().name()
+                    ))
+                }
+            })
+    } else {
+        Err(format!(
+            "Workflow asset `{name}` must be at `workflows/{name}.hya.md`"
+        ))
+    };
+    match checked {
+        Ok(workflow) => SourceRow::Valid(ResolvedWorkflow {
+            identity: WorkflowIdentity {
+                source: WorkflowSourceId::new(source),
+                name: name.clone(),
+                revision: bundle_workflow_revision(&workflow, bundle.digest()),
+            },
+            workflow: Arc::new(workflow),
+            display_path,
+            owner: if bundle_id == FIRST_PARTY_BUNDLE_ID {
+                WorkflowCatalogOwner::FirstParty {
+                    bundle_id: bundle_id.clone(),
+                }
+            } else {
+                WorkflowCatalogOwner::Installed {
+                    bundle_id: bundle_id.clone(),
+                }
+            },
+        }),
+        Err(error) => SourceRow::Invalid(InvalidWorkflowSource {
+            name: name.clone(),
+            source: WorkflowSourceId::new(source),
+            path: display_path,
+            error: bounded_error(&error),
+        }),
+    }
+}
+
+/// Require every stage and verifier Agent, and every Agent they can spawn,
+/// to be an Agent of `bundle`.
+fn check_agent_closure(bundle: &Bundle, workflow: &CompiledWorkflow) -> Result<(), String> {
+    let mut pending = Vec::new();
+    for stage in workflow.plan().stages().iter().rev() {
+        if let Some(verify) = stage.verify() {
+            pending.push((
+                verify.agent().to_string(),
+                format!("verifier:{}", stage.id()),
+            ));
+        }
+        pending.push((stage.agent().to_string(), format!("stage:{}", stage.id())));
+    }
+    let mut seen = BTreeSet::new();
+    while let Some((agent_id, reference)) = pending.pop() {
+        let Some(agent) = bundle
+            .agents()
+            .iter()
+            .find(|agent| agent.id.as_str() == agent_id)
+        else {
+            return Err(format!(
+                "Bundle `{}` is missing reachable Agent `{agent_id}` referenced by `{reference}`",
+                bundle.identity().id
+            ));
+        };
+        if seen.insert(agent_id.clone()) {
+            pending.extend(
+                agent
+                    .can_spawn
+                    .iter()
+                    .map(|target| (target.as_str().to_string(), format!("agent:{agent_id}"))),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Immutable resolver over project, user, installed, and first-party sources.
@@ -242,10 +338,13 @@ pub struct WorkflowCatalog {
 
 impl WorkflowCatalog {
     /// Build a catalog from explicit filesystem roots and prepared bundles.
+    /// A source that fails to compile or validate becomes an invalid row
+    /// (`INVALID:` in `hya workflow list`), so one bad source never hides the
+    /// others.
     ///
     /// # Errors
-    /// Returns [`WorkflowControlError::InvalidSource`] when a prepared bundle
-    /// Workflow fails to compile or disagrees with its prepared identity.
+    /// None: every failure is a row. The `Result` stays until its callers
+    /// drop their `?`.
     pub fn from_bundles(
         roots: WorkflowCatalogRoots,
         bundles: &[Bundle],
@@ -259,52 +358,13 @@ impl WorkflowCatalog {
             catalog.append_filesystem_root(user, "user");
         }
         for bundle in bundles {
-            let Some(prepared) = bundle.workflow() else {
-                continue;
-            };
-            let source = format!("bundle:{}/workflow/{}", bundle.identity().id, prepared.id);
-            let workflow =
-                compile(WorkflowSource::new(&source, &prepared.source)).map_err(|error| {
-                    WorkflowControlError::InvalidSource(bounded_error(&error.to_string()))
-                })?;
-            if workflow.definition().name() != prepared.id {
-                return Err(WorkflowControlError::InvalidSource(format!(
-                    "prepared Workflow `{}` declares `{}`",
-                    prepared.id,
-                    workflow.definition().name()
-                )));
+            for asset in bundle
+                .extensions()
+                .iter()
+                .filter(|asset| is_workflow_asset(asset))
+            {
+                catalog.push_row(bundle_row(bundle, asset));
             }
-            let compiler_revision = workflow.revision().to_string();
-            if prepared.compiler_revision != compiler_revision {
-                return Err(WorkflowControlError::InvalidSource(format!(
-                    "prepared Workflow `{}` compiler revision does not match current compiler",
-                    prepared.id
-                )));
-            }
-            let revision = bundle_workflow_revision(&workflow, bundle.digest());
-            let owner = if bundle.identity().id == FIRST_PARTY_BUNDLE_ID {
-                WorkflowCatalogOwner::FirstParty {
-                    bundle_id: bundle.identity().id.clone(),
-                }
-            } else {
-                WorkflowCatalogOwner::Installed {
-                    bundle_id: bundle.identity().id.clone(),
-                }
-            };
-            let entry = ResolvedWorkflow {
-                identity: WorkflowIdentity {
-                    source: WorkflowSourceId::new(source),
-                    name: prepared.id.clone(),
-                    revision,
-                },
-                workflow: Arc::new(workflow),
-                display_path: format!("{}:{}", bundle.identity().id, prepared.source_path),
-                owner,
-            };
-            catalog.entries.push(entry);
-            catalog
-                .rows
-                .push(WorkflowCatalogRow::Valid(catalog.entries.len() - 1));
         }
         Ok(catalog)
     }
@@ -425,59 +485,6 @@ impl WorkflowCatalog {
         Ok(workflow_info(entry))
     }
 
-    /// [`Self::summaries`] as `hya_proto` rows for the core `hya workflow list`,
-    /// until that command runs through this bundle's `cli_list` endpoint.
-    #[must_use]
-    pub fn list(&self) -> Vec<hya_proto::WorkflowSummary> {
-        self.summaries()
-            .into_iter()
-            .map(|summary| hya_proto::WorkflowSummary {
-                name: summary.name,
-                description: summary.description,
-                source: summary.source.as_ref().map(proto_source),
-                revision: summary.revision.map(proto_revision),
-                stages: summary.stages,
-                path: summary.path,
-                error: summary.error,
-            })
-            .collect()
-    }
-
-    /// [`Self::describe`] as `hya_proto` metadata for the core `hya workflow info`,
-    /// until that command runs through this bundle's `cli_info` endpoint.
-    ///
-    /// # Errors
-    /// Propagates the exact resolution error from [`Self::resolve`].
-    pub fn info(&self, reference: &str) -> Result<hya_proto::WorkflowInfo, WorkflowControlError> {
-        let info = self.describe(reference)?;
-        Ok(hya_proto::WorkflowInfo {
-            identity: hya_proto::WorkflowIdentity {
-                source: proto_source(&info.identity.source),
-                name: info.identity.name,
-                revision: proto_revision(info.identity.revision),
-            },
-            description: info.description,
-            inputs: info.inputs,
-            on_failure: info.on_failure,
-            stages: info
-                .stages
-                .into_iter()
-                .map(|stage| hya_proto::WorkflowStageInfo {
-                    id: stage.id,
-                    title: stage.title,
-                    agent: stage.agent,
-                    level: stage.level,
-                    predecessors: stage.predecessors,
-                    actor: stage.actor,
-                    mode: stage.mode,
-                    worker_model: stage.worker_model.map(proto_assignment),
-                    verifier_model: stage.verifier_model.map(proto_assignment),
-                })
-                .collect(),
-            path: info.path,
-        })
-    }
-
     /// Compare one persisted identity with this exact catalog snapshot.
     #[must_use]
     pub fn availability(&self, selection: &WorkflowIdentity) -> WorkflowAvailability {
@@ -504,7 +511,7 @@ impl WorkflowCatalog {
     fn append_filesystem_root(&mut self, root: &Path, tier: &str) {
         for path in discover_workflow_files_in_root(root) {
             let (_, row) = filesystem_row(path, root, tier);
-            self.push_filesystem_row(row);
+            self.push_row(row);
         }
     }
 
@@ -522,7 +529,7 @@ impl WorkflowCatalog {
                     );
                     continue;
                 }
-                if let FilesystemRow::Valid(entry) = &row
+                if let SourceRow::Valid(entry) = &row
                     && !seen_names.insert(entry.identity.name.clone())
                 {
                     tracing::warn!(
@@ -533,19 +540,19 @@ impl WorkflowCatalog {
                     );
                     continue;
                 }
-                self.push_filesystem_row(row);
+                self.push_row(row);
             }
         }
     }
 
-    fn push_filesystem_row(&mut self, row: FilesystemRow) {
+    fn push_row(&mut self, row: SourceRow) {
         match row {
-            FilesystemRow::Valid(entry) => {
+            SourceRow::Valid(entry) => {
                 self.entries.push(entry);
                 self.rows
                     .push(WorkflowCatalogRow::Valid(self.entries.len() - 1));
             }
-            FilesystemRow::Invalid(invalid) => self.rows.push(WorkflowCatalogRow::Invalid(invalid)),
+            SourceRow::Invalid(invalid) => self.rows.push(WorkflowCatalogRow::Invalid(invalid)),
         }
     }
 }
@@ -590,29 +597,6 @@ fn workflow_info(entry: &ResolvedWorkflow) -> WorkflowInfo {
             })
             .collect(),
         path: entry.display_path().to_string(),
-    }
-}
-
-fn proto_source(source: &WorkflowSourceId) -> hya_proto::WorkflowSourceId {
-    hya_proto::WorkflowSourceId::new(source.as_str())
-}
-
-const fn proto_revision(revision: WorkflowRevision) -> hya_proto::WorkflowRevision {
-    hya_proto::WorkflowRevision::from_bytes(revision.as_bytes())
-}
-
-fn proto_assignment(assignment: WorkflowModelAssignment) -> hya_proto::WorkflowModelAssignment {
-    hya_proto::WorkflowModelAssignment {
-        id: assignment.id,
-        reasoning: assignment.reasoning,
-        fallback: assignment
-            .fallback
-            .into_iter()
-            .map(|candidate| hya_proto::WorkflowModelCandidate {
-                id: candidate.id,
-                reasoning: candidate.reasoning,
-            })
-            .collect(),
     }
 }
 

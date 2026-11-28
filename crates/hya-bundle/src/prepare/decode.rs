@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use hya_workflow::is_valid_identifier;
 use sha2::{Digest, Sha256};
 
 use super::extensions::{
@@ -10,7 +9,6 @@ use super::extensions::{
 };
 use super::parse::{normalize_source_path, validate_identity};
 use super::resources::validate_resource_views;
-use super::workflow::{is_canonical_workflow_path, validate_prepared_workflow};
 use super::{PREPARED_FORMAT_VERSION, channels_are_canonical, validate_relations, validate_tui};
 use crate::error::BundleError;
 use crate::model::{
@@ -64,7 +62,6 @@ impl PreparedCatalog {
                 bundle.requires(),
                 bundle.default_agent(),
                 bundle.agents(),
-                bundle.workflow().is_some(),
             )?;
             if prepared_bundle_digest(bundle)? != bundle.digest() {
                 return Err(BundleError::PreparedBundleDigestMismatch {
@@ -166,12 +163,6 @@ fn prepared_bundle_is_canonical(bundle: &Bundle) -> bool {
                 .map(|agent| agent.id.as_str())
                 .collect(),
         )
-        && bundle.workflow.as_ref().is_none_or(|workflow| {
-            is_valid_identifier(&workflow.id)
-                && is_canonical_workflow_path(&workflow.source_path)
-                && is_hex_digest(&workflow.source_digest)
-                && is_hex_digest(&workflow.compiler_revision)
-        })
 }
 
 fn agent_is_canonical(agent: &PreparedAgent) -> bool {
@@ -276,9 +267,6 @@ fn validate_prepared_references(bundles: &[Bundle]) -> Result<(), BundleError> {
                 bundle.skills(),
             )?;
         }
-        if let Some(workflow) = &bundle.workflow {
-            validate_prepared_workflow(bundle, workflow)?;
-        }
     }
     Ok(())
 }
@@ -376,20 +364,6 @@ fn validate_prepared_content_digests(bundle: &Bundle) -> Result<(), BundleError>
             });
         }
     }
-    if let Some(workflow) = bundle.workflow() {
-        if normalize_source_path(&bundle.identity().id, &workflow.source_path).as_deref()
-            != Ok(workflow.source_path.as_str())
-            || !is_canonical_workflow_path(&workflow.source_path)
-        {
-            return Err(BundleError::NonCanonicalPreparedCatalog);
-        }
-        if workflow.source_digest != digest_bytes(workflow.source.as_bytes()) {
-            return Err(BundleError::PreparedContentDigestMismatch {
-                bundle_id: bundle.identity().id.clone(),
-                source_path: workflow.source_path.clone(),
-            });
-        }
-    }
     Ok(())
 }
 
@@ -419,13 +393,6 @@ fn validate_prepared_agent_content(
     Ok(())
 }
 
-fn is_hex_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
 fn build_index(bundles: &[Bundle]) -> Vec<PreparedBundleIndex> {
     bundles
         .iter()
@@ -438,10 +405,6 @@ fn build_index(bundles: &[Bundle]) -> Vec<PreparedBundleIndex> {
                 .iter()
                 .map(|agent| agent.id.clone())
                 .collect(),
-            workflow_ids: bundle
-                .workflow()
-                .map(|workflow| vec![workflow.id.clone()])
-                .unwrap_or_default(),
         })
         .collect()
 }

@@ -18,9 +18,6 @@ resources:
   tools:
     - id: workflow
       path: tools/workflow.json
-workflow:
-  id: plan-impl-review
-  path: workflows/plan-impl-review.hya.md
 agents:
   - id: hya-pir-planner
     private: true
@@ -35,6 +32,7 @@ agents:
     role: subagent
     prompt: prompts/reviewer.md
 assets:
+  - { id: plan-impl-review, path: workflows/plan-impl-review.hya.md }
   - { id: tui-main, path: tui/main.ts }
   - { id: tui-workflows, path: tui/workflows.ts }
   - { id: tui-commands, path: tui/commands.ts }

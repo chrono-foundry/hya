@@ -119,7 +119,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
             vec![
                 SourceFile::new(
                     "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: hya/installed-workflow-test, version: 1.0.0, publisher: hya }\nworkflow: { id: refresh-flow, path: workflows/refresh-flow.hya.md }\nagents: [{ id: refresh-worker, role: subagent, prompt: prompts/w.md }]\n",
+                    "kind: Bundle\nschema_version: 2\nidentity: { id: hya/installed-workflow-test, version: 1.0.0, publisher: hya }\nagents: [{ id: refresh-worker, role: subagent, prompt: prompts/w.md }]\nassets: [{ id: refresh-flow, path: workflows/refresh-flow.hya.md }]\n",
                 ),
                 SourceFile::new(
                     "workflows/refresh-flow.hya.md",
@@ -153,18 +153,16 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     assert_eq!(fresh.generation().get(), old_gen.get() + 1);
     assert!(fresh.resolve_agent("installed-agent").is_some());
     assert!(fresh.resolve_agent("refresh-worker").is_some());
-    assert!(
-        fresh
-            .bundle_catalog()
-            .resolve_workflow("refresh-flow")
-            .is_some()
-    );
-    assert!(
-        fresh
-            .bundle_catalog()
-            .resolve_workflow("bundle:hya/installed-workflow-test/workflow/refresh-flow")
-            .is_some()
-    );
+    let ships_refresh_flow = |catalog: &hya_bundle::BundleCatalog| {
+        catalog.bundles().iter().any(|bundle| {
+            bundle.identity().id == "hya/installed-workflow-test"
+                && bundle
+                    .extensions()
+                    .iter()
+                    .any(|asset| asset.source_path == "workflows/refresh-flow.hya.md")
+        })
+    };
+    assert!(ships_refresh_flow(fresh.bundle_catalog()));
     assert_eq!(
         fresh
             .agent_resource_policy("installed-agent")
@@ -195,12 +193,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     );
     assert!(scheme.writable());
     assert!(old_binding.resolve_agent("installed-agent").is_none());
-    assert!(
-        old_binding
-            .bundle_catalog()
-            .resolve_workflow("refresh-flow")
-            .is_none()
-    );
+    assert!(!ships_refresh_flow(old_binding.bundle_catalog()));
 
     // Steady refresh is a no-op; uninstall advances generation while preserving `fresh`.
     assert_eq!(

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use hya_bundle::{Bundle, PreparedNativeCapability, first_party_bundle};
 use hya_runtime_abi::{HostRuntime, NativeRegistrations};
-use hya_tool::{AliasVisibility, Tool, ToolPermission, ToolRegistry};
+use hya_tool::{AliasVisibility, Tool, ToolPermission, ToolRegistry, ToolViewFlags};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -35,6 +35,8 @@ struct ToolDescriptor {
     aliases: Vec<DescriptorAlias>,
     #[serde(default)]
     prompt_hint: Option<String>,
+    #[serde(default)]
+    view: ToolViewFlags,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +51,7 @@ struct V2ToolMetadata {
     permission: ToolPermission,
     aliases: Vec<(String, AliasVisibility)>,
     prompt_hint: Option<String>,
+    view: ToolViewFlags,
 }
 
 fn parse_permission(raw: Option<&str>) -> Result<ToolPermission, String> {
@@ -134,6 +137,7 @@ fn parse_bundle_tool_metadata(bundle: &Bundle) -> Result<Vec<V2ToolMetadata>, St
             permission,
             aliases,
             prompt_hint: descriptor.prompt_hint,
+            view: descriptor.view,
         });
     }
     Ok(out)
@@ -210,6 +214,7 @@ pub fn register_bundle_tools(
             origin,
             meta.prompt_hint.as_deref(),
         );
+        registry.set_view_flags(&meta.name, meta.view);
     }
     Ok(())
 }

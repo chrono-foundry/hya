@@ -209,7 +209,7 @@ Manage `.hyabundle` packages in `--user` scope (default, `~/.local/share/hya/bun
 | `hya bundle refresh` | Reload edited project bundles and `config.yml` files in the running daemon. |
 | `hya bundle pack <SOURCE_DIR> <OUTPUT.hyabundle>` | Build a deterministic public `.hyabundle` archive from a bundle source directory. |
 | `hya bundle verify [--user\|--project] [--overwrite] [--strict] [--protocol-smoke] <PACKAGE_OR_DIR>` | Dry-run install and self-proof checks against a `.hyabundle` archive or source directory (`--strict` checks schema/descriptors/secret hygiene; `--protocol-smoke` verifies JS JSON-RPC `initialize`/`shutdown` parity). |
-| `hya bundle list [--user\|--project]` | List builtin, user, and project bundles. |
+| `hya bundle list [--user\|--project]` | List builtin, user, and project bundles, one row each with the columns `NAME VERSION AGENT STATE KIND SCOPE`. |
 | `hya bundle info [--user\|--project] <BUNDLE_ID \| -f PACKAGE>` | Inspect bundle digests, agents, skills, tools, hooks, MCP servers, and APIs. |
 | `hya bundle search [--user\|--project] <QUERY>` | Case-insensitive search across bundle, agent, and skill IDs. |
 | `hya bundle schema [--user\|--project] <BUNDLE_ID \| PACKAGE>` | Show custom URI schemes (`schemas:`) declared by a bundle. |

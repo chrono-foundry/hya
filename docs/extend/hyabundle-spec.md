@@ -23,12 +23,12 @@ For a quick authoring walkthrough, see **[Creating Bundles (`.hyabundle`)](bundl
 | --- | --- | --- | --- | --- |
 | **Static Bundle** | `static` *(default)* | No executable code; declarative manifests and assets only | Agents, Skills, Commands, Workflows, Channel policies, remote/local MCP config, standalone TUI bundles | Zero extra processes, zero native library overhead |
 | **JS Bundle** | `js` | Out-of-process JS/TS interpreter (Bun) speaking **stdio NDJSON JSON-RPC 2.0 (Plugin Protocol v1)**; natively compatible with **Claude Code Plugins** | Ecosystem & user plugins: custom tools, hooks, model routers, HTTP APIs, permission modes, TUI extensions, imported Claude plugins | Separate OS subprocess; crashes or timeouts cannot destabilize the Hya host |
-| **Native Bundle** | `native` | Pure Rust crate compiled to a dynamic library (`.so` / `.dylib` / `.dll`), loaded via `dlopen` against Lockstep Native ABI v2 (`crates/hya-runtime-abi`) | High-performance built-in capabilities (`hya --bare` → full mode), kernel-level `Rewriter` extensions, managed services, drivers, and `BundleApi` handlers | In-process dynamic library; verified against 32-byte SHA-256 ABI v2 digest and mediated exclusively through `Arc<dyn HostRuntime>` |
+| **Native Bundle** | `native` | Pure Rust crate compiled to a dynamic library (`.so` / `.dylib` / `.dll`), loaded via `dlopen` against Lockstep Native ABI v2 (`crates/hya-runtime-abi`) | High-performance built-in capabilities (any subset on top of `hya --bare`), kernel-level `Rewriter` extensions, managed services, drivers, and `BundleApi` handlers | In-process dynamic library; verified against 32-byte SHA-256 ABI v2 digest and mediated exclusively through `Arc<dyn HostRuntime>` |
 
 ### 1.2 Core Invariants
 
 1. **Declaration separated from implementation:** Regardless of runtime (`js`, `native`, or `static`), every exported tool, hook, MCP server, agent, skill, and slash command is declared via standardized descriptor files. Hya can statically validate schemas, index catalogs, display permission postures, register MCP endpoints, and clamp agent tool views without spawning a process or loading a dynamic library.
-2. **Minimal `hya --bare` bootability:** Built-in bundles under `bundles/builtin/` upgrade `BuiltinBundleProfile::Bare` into full mode, yet `hya --bare`, `hya serve --bare`, and `hya exec --bare` must always boot and run with the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) and zero dependency on `bundles/builtin/`.
+2. **Minimal `hya --bare` bootability:** `hya --bare`, `hya serve --bare`, and `hya exec --bare` run the empty built-in bundle set and must always boot and run with the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) and zero dependency on `bundles/builtin/`. Each built-in bundle adds its capabilities on top of that set, and any subset works (`bundles.builtin` in `config.yaml`; prerequisites in `requires:`).
 3. **Packaged artifact separated from source tree:** Source directories may hold tests (`*.test.ts`), Rust source trees (`native/src/`), and READMEs. Packaging into `.hyabundle` includes only the declared closure and target runtime artifacts (JS entrypoints or compiled platform dynamic libraries), ensuring compact, deterministic, and optionally closed-source distribution.
 4. **Portable, independent CI:** Bundle verification does not depend on Hya's main workspace test suite, `hya-e2e`, or TUI suites. External and community bundles (`bundles/extra/`, `bundles/examples/`, or future standalone Marketplace repositories) validate with zero Hya source-tree coupling.
 
@@ -115,7 +115,7 @@ All subdirectories are optional; include only the capabilities your bundle provi
 │   └── <skill-id>/SKILL.md
 ├── commands/                   # Slash command templates (*.md or commands.yaml)
 │   └── <command-id>.md
-├── workflows/                  # Workflow DAG definitions (fixed glob: workflows/*.hya.md)
+├── workflows/                  # Workflow sources, declared under `assets:` (workflows/<id>.hya.md)
 │   └── <workflow-id>.hya.md
 ├── schemas/                    # JSON Schemas for custom HTTP/gRPC APIs
 │   └── <schema>.json
@@ -206,9 +206,6 @@ agents:
   #   hook_refs: [tool.execute.before]
 
 # Advanced capabilities
-workflow:
-  id: my-flow
-  path: workflows/my-flow.hya.md
 channels: []                    # Vertical/unit communication channel policies
 schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native UriSchemaHandler)
 apis: []                        # Custom HTTP/gRPC endpoints (JS process mode OR Native ABI v2 NativeBundleApiHandler)
@@ -220,12 +217,16 @@ tui:                            # Sandboxed TUI extension (@hya/tui-sdk v2; may 
   sdk: "2.0.0"
   permissions: []
 
-# Runtime data assets only (JSON schemas, templates, TUI sources, config skeletons).
-# Native bundles do NOT list native/src/*.rs files here.
+# Runtime data assets only (JSON schemas, templates, TUI sources, Workflow
+# sources, config skeletons). Native bundles do NOT list native/src/*.rs files here.
 assets:
   - id: usage-schema
     path: schemas/usage.json
+  - id: my-flow                 # A Workflow source: id = its `name`, path = workflows/<id>.hya.md
+    path: workflows/my-flow.hya.md
 ```
+
+Workflow sources are ordinary assets: `hya bundle install` and preparation check only their paths and digests and never compile them. The `hya/workflow` bundle compiles them when it builds its catalog. A source whose `name` differs from its asset `id`, whose path is not `workflows/<id>.hya.md`, that does not compile, or whose stages (or the Agents they can spawn) name an Agent the same bundle does not define shows as an `INVALID:` row in `hya workflow list` and is refused by `info`, `use`, and `run`; the bundle's other Workflows stay usable. The `workflow:` manifest key of earlier releases is an unknown field now.
 
 #### Strict `schema_version: 2` Enforcement
 
@@ -324,7 +325,7 @@ agents:
 | `default_agent` | Agent id | This bundle's Agent that becomes the default primary agent while the bundle is enabled. |
 | `agents[].can_spawn` | list of Agent ids, or `["*"]` | `"*"` grants spawning every non-private agent in the catalog, including agents installed later. |
 
-Preparation rejects a `requires` entry that is not a `<publisher>/<name>` id or names the bundle itself; a `default_agent` that does not name a non-private `role: main` Agent of the same bundle; `"*"` combined with other `can_spawn` entries; and `"*"` in a bundle with a `workflow:` (a Workflow's Agent closure needs explicit ids). When the enabled set misses a prerequisite, a built-in bundle fails startup with a message naming the missing bundle, and an installed or project bundle is left out with a warning; nothing is enabled implicitly. At most one enabled bundle may declare `default_agent`; with none, the core's `hya-bare` agent is the default.
+Preparation rejects a `requires` entry that is not a `<publisher>/<name>` id or names the bundle itself; a `default_agent` that does not name a non-private `role: main` Agent of the same bundle; and `"*"` combined with other `can_spawn` entries. When the enabled set misses a prerequisite, a built-in bundle fails startup with a message naming the missing bundle, and an installed or project bundle is left out with a warning; nothing is enabled implicitly. At most one enabled bundle may declare `default_agent`; with none, the core's `hya-bare` agent is the default.
 
 Prepared bundles carry both fields only when they are declared, so the digest of a bundle that uses neither does not change.
 
@@ -362,6 +363,10 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
 ```
 
 - **`permission`**: `read_only` | `tool` | `command` | `interactive`.
+- **`view`** (optional): how agent views receive the tool, whatever their `resource_view.allow` selects.
+  - `inject`: `always` adds the tool to every agent view whose tool plane offers it; `spawn_rights` adds it only for agents that may spawn someone (non-empty `can_spawn`), and agents without spawn rights never see it, not even through `allow`. A view that already gives the tool's bare name to one of its own resources or aliases keeps that resource.
+  - `undeniable: true`: a `resource_view.deny` naming the tool fails bundle loading.
+  - Example: `hya/agent-channels`' `report` declares `"view": { "inject": "always", "undeniable": true }`; `hya/multi-agent`'s `task` declares `"view": { "inject": "spawn_rights" }`.
 - **`entrypoint`**:
   - JS (`managed`): `<module-path>#<exported-tool-name>`.
   - JS (`process`): tool name dispatched via JSON-RPC `tool/call`.
@@ -574,7 +579,7 @@ hya bundle install --project -y ./my-bundle.hyabundle
 
 ```mermaid
 flowchart TD
-    Bare["hya --bare / hya serve --bare / hya exec --bare"] --> BareProfile["Unified SessionEngine (BuiltinBundleProfile::Bare)<br/>8 bare tools + code-mode (no agent()) + hya-bare agent<br/>Zero bundles/builtin/ loaded (optional user/project tiers)"]
+    Bare["hya --bare / hya serve --bare / hya exec --bare"] --> BareProfile["Unified SessionEngine (empty built-in bundle set)<br/>8 bare tools + code-mode (no agent()) + hya-bare agent<br/>Zero bundles/builtin/ loaded (optional user/project tiers)"]
 
     Full["hya / hya serve / hya exec (Full Mode)"] --> L1["1. Native Rewriters (bundle registration)<br/>bundles/builtin/compaction"]
     L1 --> L2["2. Native Tool Plane (hya-tool-loader)<br/>hashline, coding-extras, multi-agent, network, agent-channels"]

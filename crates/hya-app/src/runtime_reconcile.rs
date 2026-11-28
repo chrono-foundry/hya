@@ -1327,7 +1327,7 @@ mod tests {
         let bundle = Bundle {
             check: None,
             tui: None,
-            format_version: 4,
+            format_version: 5,
             identity: BundleIdentity {
                 id: bundle_id.into(),
                 version: "1.0.0".into(),
@@ -1363,7 +1363,6 @@ mod tests {
             mcp: Vec::new(),
             hooks: Vec::new(),
             extensions: Vec::new(),
-            workflow: None,
             channels: vec![],
             schemas: vec![],
             process: None,

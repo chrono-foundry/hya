@@ -542,7 +542,7 @@ fn strict_reader_profile_accepts_copy_lzma2_and_rejects_malformed_headers() {
 }
 
 #[test]
-fn public_writer_round_trips_agent_and_workflow_packages_deterministically() {
+fn public_writer_round_trips_agent_and_asset_packages_deterministically() {
     let agent_src = BundleSource::new(
         "public-package",
         vec![SourceFile::new(
@@ -569,7 +569,7 @@ fn public_writer_round_trips_agent_and_workflow_packages_deterministically() {
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-public, version: 1.0.0, publisher: hya }\nworkflow: { id: demo, path: workflows/demo.hya.md }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\n".as_slice(),
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-public, version: 1.0.0, publisher: hya }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n".as_slice(),
             ),
             SourceFile::new(
                 "workflows/demo.hya.md",
@@ -581,10 +581,10 @@ fn public_writer_round_trips_agent_and_workflow_packages_deterministically() {
     let wf_ins = inspect_public_package(&write_public_package(&wf_src).expect("wf write"))
         .expect("wf inspect");
     let [bundle] = wf_ins.bundles() else {
-        panic!("one workflow bundle");
+        panic!("one asset bundle");
     };
     assert_eq!(bundle.kind().as_str(), "Bundle");
-    assert_eq!(bundle.workflow().map(|w| w.id.as_str()), Some("demo"));
+    assert_eq!(bundle.extensions()[0].source_path, "workflows/demo.hya.md");
     assert_eq!(bundle.agents()[0].id.as_str(), "worker");
 }
 

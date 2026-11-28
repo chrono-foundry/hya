@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 /// Native HTTP/gRPC `BundleApi` read endpoints for `hya/agent-channels`.
 pub mod api;
-/// Harness coordination tool constants and mail-only `read` wrapper.
+/// Mail-only `read` wrapper and its channel marker tool.
 pub mod coordination;
 /// Native `tool.execute.after` unread-mail steer hook.
 pub mod hook;
@@ -35,9 +35,7 @@ pub mod tools;
 pub mod uri;
 
 pub use api::AgentChannelsBundleApiHandler;
-pub use coordination::{
-    CHANNEL_MARKER_TOOL, COORDINATION_TOOLS, ChannelReadTool, SPAWN_TOOLS, UNDENIABLE_TOOLS,
-};
+pub use coordination::{CHANNEL_MARKER_TOOL, ChannelReadTool};
 pub use hook::{UNREAD_MAIL_STEER_HOOK_ID, UnreadMailSteerHook, append_steer_notice};
 pub use mail::{
     CHANNEL_RANDOM_LEN, ChannelHistoryRead, ChannelKind, ChannelPolicySnapshot, ChannelRow,

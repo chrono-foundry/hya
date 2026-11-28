@@ -12,7 +12,7 @@ use hya_bundle::{BundleSource, SourceFile, write_public_package};
 
 use crate::common::{Scratch, TestResult, assert_success, hya_bin};
 
-const LIST_HEADER: &str = "NAME VERSION AGENT STATE KIND WORKFLOW SCOPE";
+const LIST_HEADER: &str = "NAME VERSION AGENT STATE KIND SCOPE";
 const BUNDLE_ID: &str = "hya/valid-public";
 
 fn bundle_cmd(root: &Path) -> Command {
@@ -191,7 +191,7 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
     }
     assert!(
         ok("search", root, &["search", "SCHEMA-CLI"])?
-            .contains("hya/schema-cli 1.0.0 lead active Bundle - user")
+            .contains("hya/schema-cli 1.0.0 lead active Bundle user")
     );
     assert_eq!(
         ok("schema", root, &["schema", "hya/schema-cli"])?,

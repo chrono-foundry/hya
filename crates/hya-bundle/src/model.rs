@@ -412,7 +412,7 @@ pub struct PreparedRuntime {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
-    /// Prepared-document format version (currently `4`).
+    /// Prepared-document format version (currently `5`).
     pub format_version: u32,
     /// Bundle identity block.
     pub identity: BundleIdentity,
@@ -435,8 +435,6 @@ pub struct Bundle {
     pub digest: String,
     /// All Agents this bundle defines.
     pub agents: Vec<PreparedAgent>,
-    /// Optional compiled Workflow.
-    pub workflow: Option<PreparedWorkflow>,
     /// Declarative channel templates; concrete ids remain runtime-minted event facts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<PreparedChannelTemplate>,
@@ -470,22 +468,6 @@ pub struct Bundle {
     /// `hya` CLI commands this bundle contributes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli: Vec<crate::cli::CliCommand>,
-}
-
-/// One compiled Workflow source retained in a prepared Bundle.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreparedWorkflow {
-    /// Manifest-local Workflow identifier.
-    pub id: String,
-    /// Canonical source path inside the bundle.
-    pub source_path: String,
-    /// Complete UTF-8 Workflow Markdown source.
-    pub source: String,
-    /// SHA-256 (hex) digest of the complete source bytes.
-    pub source_digest: String,
-    /// Hex digest of the normalized `hya-workflow` compiler revision.
-    pub compiler_revision: String,
 }
 
 /// Validated bundle-owned TUI entrypoint and requested frontend capabilities.
@@ -529,10 +511,6 @@ impl Bundle {
     /// Channel templates.
     pub fn channels(&self) -> &[PreparedChannelTemplate] {
         &self.channels
-    }
-    /// Compiled Workflow, if declared.
-    pub fn workflow(&self) -> Option<&PreparedWorkflow> {
-        self.workflow.as_ref()
     }
     /// Frontend extension, if declared.
     pub fn tui(&self) -> Option<&PreparedTuiExtension> {
@@ -747,8 +725,6 @@ pub struct PreparedBundleIndex {
     pub digest: String,
     /// Stable ids of all Agents this bundle exports.
     pub agent_ids: Vec<AgentName>,
-    /// Local ids of all Workflows this bundle exports (zero or one).
-    pub workflow_ids: Vec<String>,
 }
 
 /// One decoded Bundle with derived runtime lookups and its canonical stored bytes.

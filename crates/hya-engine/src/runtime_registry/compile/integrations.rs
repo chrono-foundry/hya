@@ -219,7 +219,7 @@ impl TurnBinding {
                             .iter()
                             .any(|bundle| {
                                 bundle.identity().id == source.id.configured_id()
-                                    && (bundle.agents().is_empty() && bundle.workflow().is_none())
+                                    && bundle.agents().is_empty()
                             }))
             })
             .filter_map(|source| source.hooks.clone())

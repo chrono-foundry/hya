@@ -1355,7 +1355,7 @@ async fn run_registry_migration(
 /// a valid v2 `PreparedCatalog` (re-encoded with recomputed bundle & catalog
 /// SHA-256 digests and verified via [`PreparedCatalog::decode`]).
 fn try_upgrade_prepared_catalog_bytes(raw: &[u8]) -> Option<(Vec<u8>, String)> {
-    const TARGET_PREPARED_FORMAT_VERSION: u64 = 4;
+    const TARGET_PREPARED_FORMAT_VERSION: u64 = 5;
 
     let mut doc: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let obj = doc.as_object_mut()?;
@@ -1371,6 +1371,14 @@ fn try_upgrade_prepared_catalog_bytes(raw: &[u8]) -> Option<(Vec<u8>, String)> {
         );
     }
     obj.remove("schema_version");
+    // Format 5 dropped the compiled `workflow`; a bundle that shipped one
+    // must be reinstalled with its source as an asset.
+    if obj
+        .remove("workflow")
+        .is_some_and(|workflow| !workflow.is_null())
+    {
+        return None;
+    }
 
     if let Some(exts) = obj
         .get_mut("extensions")

@@ -65,7 +65,7 @@ fn default_agent_must_name_a_public_main_agent_of_the_bundle() {
 }
 
 #[test]
-fn can_spawn_wildcard_is_accepted_alone_only_outside_workflow_bundles() {
+fn can_spawn_wildcard_is_accepted_alone() {
     let prepared = bundle(
         "acme/app",
         "agents:\n  - { id: lead, role: main, can_spawn: ['*'] }\n",
@@ -77,23 +77,6 @@ fn can_spawn_wildcard_is_accepted_alone_only_outside_workflow_bundles() {
         "agents:\n  - { id: lead, role: main, can_spawn: ['*', helper] }\n  - { id: helper, role: subagent }\n",
     ));
     assert!(detail.contains("cannot be combined"), "{detail}");
-
-    let workflow = prepare_package(BundleSource::new(
-        "acme/flow",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/flow, version: 1.0.0, publisher: acme }\nworkflow: { id: flow, path: workflows/flow.hya.md }\nagents:\n  - { id: lead, role: subagent, prompt: prompts/lead.md, can_spawn: ['*'] }\n".as_slice(),
-            ),
-            SourceFile::new("prompts/lead.md", b"Lead.\n".as_slice()),
-            SourceFile::new(
-                "workflows/flow.hya.md",
-                b"---\nkind: Workflow\nname: flow\ndescription: flow\nnodes:\n  execute:\n    agent: lead\n    directive: Work.\n---\nflowchart TD\n  execute\n".as_slice(),
-            ),
-        ],
-    ));
-    let detail = invalid_detail(workflow);
-    assert!(detail.contains("Workflow"), "{detail}");
 }
 
 #[test]

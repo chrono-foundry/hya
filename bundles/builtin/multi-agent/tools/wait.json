@@ -4,6 +4,7 @@
   "description": "Block until your subagents finish.",
   "permission": "read_only",
   "prompt_hint": "block until your subagents finish",
+  "view": { "inject": "always" },
   "parameters": {
     "type": "object",
     "properties": {

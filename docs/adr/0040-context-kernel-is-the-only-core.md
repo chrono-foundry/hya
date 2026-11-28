@@ -89,11 +89,34 @@ only shrinks. The core is sealed when the allowlist is empty.
 ### Workflow resources are validated by their bundle
 
 Core bundle preparation checks only what every bundle shares: the manifest
-schema, resource paths, and digests. The Workflow bundle compiles and
-validates its `workflows/` resources when it registers and reports errors
-through the normal bundle load diagnostics. This gives up install-time
+schema, resource paths, and digests. A Workflow source is an ordinary
+`assets:` entry (`workflows/<name>.hya.md`); the core has no `workflow:`
+manifest key and never compiles a source. This gives up install-time
 validation of Workflow sources; in exchange, the core stops linking a domain
 compiler.
+
+The `hya/workflow` bundle validates in two places, because no load
+diagnostic point lets one native bundle report errors about another:
+
+- It compiles its own shipped sources when it registers. A broken one fails
+  its registration, which is a normal bundle load diagnostic.
+- Sources in other bundles (installed, project, examples) reach it as data in
+  the scope catalog. It compiles each one when it builds its Workflow catalog
+  and checks that the `name` equals the asset id, that the path is
+  `workflows/<id>.hya.md`, and that every stage, verifier, and reachable
+  `can_spawn` Agent is an Agent of the same bundle. A failure becomes one
+  `INVALID:` row in `hya workflow list` and a refusal in `info`, `use`, and
+  `run`; the other sources stay usable.
+
+### Explicit model routes stay in core
+
+A Workflow Stage may name an explicit model route with fallbacks. The turn
+loop's route entry that applies it stays in core, renamed without the domain
+word (`*_with_route`, `DirectedActivation`): it is provider routing, which
+decision 1 places in the kernel, and its ABI (`ResolvedModelRoute`,
+`TurnRouteOutcome`) is generic. Moving it into the bundle would need a new
+stream-open hook point with that bundle as its only consumer and a second
+model-fallback path beside the configured chain.
 
 ## Consequences
 
@@ -103,8 +126,10 @@ compiler.
   services, tools, hooks, URI schemes, or CLI commands exist.
 - The Native ABI changes in lockstep while the host contract loses its
   domain methods; `abi_digest_v2` changes with it.
-- Users who relied on install-time Workflow validation see Workflow errors at
-  bundle load instead.
+- Users who relied on install-time Workflow validation see Workflow errors
+  later: a broken source in another bundle shows as an `INVALID:` row in
+  `hya workflow list` (and is refused by `info`, `use`, and `run`), and a
+  broken source shipped by `hya/workflow` itself fails that bundle's load.
 
 ## Alternatives rejected
 
