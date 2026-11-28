@@ -544,17 +544,27 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
 async fn exec_titles_its_root_session_once() {
     let env = E2eEnvBuilder::new()
         .scripts(vec![
-            // The title call runs beside the turn; the short sleep keeps the
-            // run alive until its request reaches the fake model.
-            bash("sleep 0.5"),
+            // The title call runs beside the turn; this step keeps the run
+            // alive until its request reaches the fake model (marker below).
+            bash("for _ in $(seq 600); do [ -f title.seen ] && exit 0; sleep 0.05; done; exit 1"),
             text_step("TITLED_EXEC_OK"),
         ])
         .build_headless()
         .await
         .expect("headless env");
     env.fake.set_title_reply("Exec title").unwrap();
+    let mark_title_seen = async {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while env.fake.title_requests().unwrap().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(env.project_path("title.seen"), b"").unwrap();
+    };
 
-    let output = run_exec(&env, "titled.db", &[], "name this run").await;
+    let (output, ()) = tokio::join!(
+        run_exec(&env, "titled.db", &[], "name this run"),
+        mark_title_seen
+    );
 
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("TITLED_EXEC_OK"),
