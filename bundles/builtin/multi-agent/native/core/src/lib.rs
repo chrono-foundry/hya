@@ -103,4 +103,8 @@ pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) {
 }
 
 #[cfg(test)]
+mod supervisor_tests;
+#[cfg(test)]
+mod testkit;
+#[cfg(test)]
 mod tests;

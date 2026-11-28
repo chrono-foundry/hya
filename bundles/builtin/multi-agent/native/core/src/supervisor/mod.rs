@@ -608,13 +608,14 @@ impl Supervisor {
         let (Ok(host), Some(team)) = (self.host(), self.team_of(session)) else {
             return;
         };
-        let handles: Vec<String> = team
+        let mut handles: Vec<String> = team
             .lock()
             .slots
             .values()
             .filter(|slot| slot.user_stopped)
             .map(|slot| slot.handle.clone())
             .collect();
+        handles.sort();
         if let Err(error) = host.bundle_storage().set_transient_state(
             crate::model::BUNDLE_ID,
             team.root,
