@@ -155,20 +155,30 @@ async fn members_revive_replies_whether_it_revived() {
 
 /// A user stop of the lead's turn holds a streaming member: it is listed
 /// under `(hya/multi-agent, root, "user_stopped")`, stays on the roster, and
-/// reports nothing. (Part 1 of the core
+/// reports nothing, even when its sidecar dies after the stop. (Part 1 of the
+/// core
 /// `sidecar_death_after_user_cancel_keeps_episode_held_and_forced_end_keeps_diagnostic`,
-/// without its injected sidecar.)
+/// with the real activation process killed.)
 #[tokio::test]
 async fn user_stop_holds_the_member_and_publishes_it_as_user_stopped() {
+    let test = "user_stop_holds_the_member_and_publishes_it_as_user_stopped";
+    if support::lifecycle::isolated_sidecar_config_in("contract", test) {
+        return;
+    }
+    support::lifecycle::install_sidecar_bundle().await;
+    let mut control = support::lifecycle::SidecarControl::new().await;
     let mut h = Harness::new().await;
     let gate = Arc::new(Gate::default());
     let (child, handle) = h
-        .spawn(vec![
-            Round::text("user-cancelled stream").stream_gated(gate.clone()),
-        ])
+        .spawn_agent(
+            "m4-sidecar-worker",
+            vec![Round::text("user-cancelled stream").stream_gated(gate.clone())],
+        )
         .await;
+    control.started().await;
     gate.arrived().await;
     assert!(h.engine.cancel_user_turn(h.root));
+    control.die().await;
     let stopped = tokio::time::timeout(BOUND, async {
         loop {
             if let Some(handles) = transient(&h, "hya/multi-agent", h.root, "user_stopped").await

@@ -926,6 +926,11 @@ impl Drop for TestDirectory {
 }
 
 pub fn isolated_sidecar_config(test: &str) -> bool {
+    isolated_sidecar_config_in("resident_lifecycle", test)
+}
+
+/// [`isolated_sidecar_config`] for a test of `module`.
+pub fn isolated_sidecar_config_in(module: &str, test: &str) -> bool {
     if std::env::var("HYA_M4_CONFIG_CHILD").as_deref() == Ok(test) {
         return false;
     }
@@ -933,7 +938,11 @@ pub fn isolated_sidecar_config(test: &str) -> bool {
         TestDirectory(std::env::temp_dir().join(format!("hya-m4-sidecar-{}", SessionId::new())));
     std::fs::create_dir(&directory.0).unwrap();
     let path = directory.0.to_str().unwrap();
-    isolated_config(test, &[("XDG_DATA_HOME", path), ("XDG_CONFIG_HOME", path)])
+    isolated_config_in(
+        module,
+        test,
+        &[("XDG_DATA_HOME", path), ("XDG_CONFIG_HOME", path)],
+    )
 }
 
 /// Controls actual activation processes through a socket, not a private
@@ -1000,6 +1009,22 @@ impl SidecarControl {
         tokio::time::timeout(BOUND, socket.read_to_end(&mut Vec::new()))
             .await
             .unwrap()
+            .unwrap();
+    }
+
+    /// The live activation process exits without being told to: the host
+    /// stopped it.
+    pub async fn stopped(&mut self) {
+        use tokio::io::AsyncReadExt;
+        let index = self
+            .sockets
+            .iter()
+            .position(|(role, _)| role == "main")
+            .unwrap();
+        let (_, mut socket) = self.sockets.remove(index);
+        tokio::time::timeout(BOUND, socket.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the host did not stop the activation sidecar")
             .unwrap();
     }
 

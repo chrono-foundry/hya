@@ -1,9 +1,19 @@
 //! Resident composition, sidecar lifecycle, crash recovery, and capacity
 //! invariants of `hya/multi-agent` in the real app composition.
 //!
-//! Moved from `crates/hya-app/tests/it/resident_lifecycle.rs`. Cases that
-//! injected a `BoundSidecarFactory` into the core supervisor have no public
-//! seam and stay with the host's fenced-turn sidecar tests.
+//! Moved from `crates/hya-app/tests/it/resident_lifecycle.rs`. Sidecar loss
+//! is driven by killing the real activation process (`SidecarControl`). Not
+//! ported, because each needs the loss placed at an exact point inside the
+//! host that a process kill cannot reach: the late loss while the sidecar is
+//! being stopped and the forced-end diagnostic of a failing stop (part 2 of
+//! `sidecar_death_after_user_cancel_keeps_episode_held_and_forced_end_keeps_diagnostic`),
+//! `completed_turn_loss_preserves_done_report_and_live_episode` (loss between
+//! the final round and the post-turn health check; earlier is the running
+//! case, later the idle case below), `root_teardown_during_loss_sidecar_stop_wins_without_report_mail`
+//! (teardown while a lost sidecar's stop is held open), and
+//! `sidecar_default_health_and_cached_loss_replacement` (the default health
+//! probe and a cached handle's loss token). Part 1 of the user-cancel case is
+//! `contract::user_stop_holds_the_member_and_publishes_it_as_user_stopped`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -122,6 +132,104 @@ async fn sidecar_start_failure_reports_failure_to_parent() {
         )),
         "sidecar startup failed without a parent report"
     );
+}
+
+fn reported(events: &[hya_proto::Envelope], child: hya_proto::SessionId) -> Vec<SubagentReported> {
+    facts(events)
+        .into_iter()
+        .filter_map(|fact| match fact {
+            Fact::SubagentReported(report) if report.child == child => Some(report),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An idle member whose sidecar dies keeps its claim and reports nothing; the
+/// next wake starts a fresh sidecar under the same claim epoch.
+#[tokio::test]
+async fn idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh() {
+    let test = "idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh";
+    if support::lifecycle::isolated_sidecar_config(test) {
+        return;
+    }
+    support::lifecycle::install_sidecar_bundle().await;
+    let mut control = support::lifecycle::SidecarControl::new().await;
+    let mut h = Harness::new().await;
+    let (child, handle) = h
+        .spawn_agent(
+            "m4-sidecar-worker",
+            vec![Round::unfinished("first activation")],
+        )
+        .await;
+    control.started().await;
+    h.idle(child, &handle).await;
+    let epoch = h.claim_epoch(child).await;
+    control.die().await;
+
+    let marker = h
+        .provider
+        .script(vec![Round::unfinished("fresh sidecar activation")]);
+    h.mail(&handle, marker).await.unwrap();
+    control.started().await;
+    h.until(child, |p| {
+        p.session.messages.iter().any(|m| {
+            m.parts.iter().any(|part| {
+                matches!(part, hya_proto::PartProjection::Text { text, .. } if text == "fresh sidecar activation")
+            })
+        })
+    })
+    .await;
+    h.idle(child, &handle).await;
+    let events = h.engine.replay(h.root).await.unwrap();
+    let active = active_members(h.engine.store()).await;
+    let after = h.claim_epoch(child).await;
+    h.shutdown().await;
+    control.stopped().await;
+
+    assert!(reported(&events, child).is_empty());
+    assert!(active.contains(&child), "{active:?}");
+    assert_eq!(after, epoch);
+}
+
+/// A running member whose sidecar dies flushes its streamed text, is archived
+/// with its claim released (epoch unchanged), and reports one failure.
+#[tokio::test]
+async fn running_sidecar_loss_removes_episode_before_archive_publication() {
+    let test = "running_sidecar_loss_removes_episode_before_archive_publication";
+    if support::lifecycle::isolated_sidecar_config(test) {
+        return;
+    }
+    support::lifecycle::install_sidecar_bundle().await;
+    let mut control = support::lifecycle::SidecarControl::new().await;
+    let mut h = Harness::new().await;
+    let gate = Arc::new(Gate::default());
+    let (child, handle) = h
+        .spawn_agent(
+            "m4-sidecar-worker",
+            vec![Round::text("flush before failure").stream_gated(gate.clone())],
+        )
+        .await;
+    control.started().await;
+    gate.arrived().await;
+    let epoch = h.claim_epoch(child).await;
+    control.die().await;
+    h.archived(&handle).await;
+    let active = active_members(h.engine.store()).await;
+    let after = h.claim_epoch(child).await;
+    let root = h.engine.replay(h.root).await.unwrap();
+    let events = h.engine.replay(child).await.unwrap();
+    h.shutdown().await;
+
+    assert!(!active.contains(&child), "{active:?}");
+    assert_eq!(after, epoch);
+    let reports = reported(&root, child);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].outcome, ReportOutcome::Failed);
+    assert_eq!(reports[0].report, "activation sidecar lost");
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        Event::TextReplace { text, .. } if text == "flush before failure"
+    )));
 }
 
 #[tokio::test]
