@@ -43,8 +43,9 @@ pub use waiting::WaitAck;
 use ending::Ending;
 use team::{Team, TeamEvent};
 
-/// How long an ending waits for its member's turn to return after cancel.
-pub const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+/// How long [`Supervisor::stop`] waits for the episodes to end: the host's
+/// turn drain deadline, which runs alongside it (`hya-engine` `turn_end.rs`).
+const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 /// How often an observed foreign turn is polled until it ends.
 const TURN_POLL: Duration = Duration::from_millis(100);
 
@@ -245,8 +246,11 @@ impl Supervisor {
         self.start_recovered().await
     }
 
-    /// End every episode with `cause`, wait for their endings, and unbind.
+    /// End every episode with `cause`, wait for their endings up to the
+    /// drain deadline, and unbind. Episodes still ending then keep their
+    /// claims, which the next start recovers.
     pub async fn stop(&self, cause: FinishCause) {
+        let deadline = tokio::time::Instant::now() + DRAIN_DEADLINE;
         let teams: Vec<Arc<Team>> = lock(&self.teams).values().cloned().collect();
         let mut done = Vec::new();
         for team in teams {
@@ -264,16 +268,24 @@ impl Supervisor {
         for team in generations {
             done.extend(team.kill(Ending::Shutdown(cause)).await);
         }
-        for result in futures::future::join_all(done.into_iter().map(episode::await_episode)).await
-        {
-            if let Err(error) = result {
-                tracing::error!(%error, "resident shutdown ending failed");
+        let endings = futures::future::join_all(done.into_iter().map(episode::await_episode));
+        match tokio::time::timeout_at(deadline, endings).await {
+            Ok(results) => {
+                for error in results.into_iter().filter_map(Result::err) {
+                    tracing::error!(%error, "resident shutdown ending failed");
+                }
             }
+            Err(_) => tracing::error!("resident shutdown endings passed the drain deadline"),
         }
         self.stop.cancel();
         lock(&self.leases).clear();
         self.tasks.close();
-        self.tasks.wait().await;
+        if tokio::time::timeout_at(deadline, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::error!("resident tasks still running at the drain deadline");
+        }
         *self
             .host
             .write()

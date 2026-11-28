@@ -717,3 +717,28 @@ async fn members_spawned_by_a_member_inherit_its_guidance() {
     assert_eq!(guidance(grandchild).as_deref(), Some("stay in src/"));
     supervisor.stop(FinishCause::Shutdown).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn stop_returns_at_the_drain_deadline_when_a_turn_never_ends() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    host.ignore_cancel.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("work")])
+        .await
+        .unwrap()[0]
+        .clone();
+    host.until("the member's turn runs", || {
+        host.running.lock().unwrap().contains(&member.session)
+    })
+    .await;
+    let started_at = tokio::time::Instant::now();
+    supervisor.stop(FinishCause::Shutdown).await;
+    assert!(started_at.elapsed() < std::time::Duration::from_secs(11));
+    assert!(
+        host.claim_of(member.session).is_some(),
+        "the unfinished episode keeps its claim for recovery"
+    );
+}

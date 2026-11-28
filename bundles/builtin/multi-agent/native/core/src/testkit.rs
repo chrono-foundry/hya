@@ -93,6 +93,8 @@ pub struct FakeHost {
     scripts: Mutex<HashMap<SessionId, VecDeque<Script>>>,
     script_ready: Notify,
     pub hold_turns: AtomicBool,
+    /// Held turns ignore cancellation (a turn that never returns).
+    pub ignore_cancel: AtomicBool,
     pub running: Mutex<HashSet<SessionId>>,
     pub turns: Mutex<Vec<TurnStartRequest>>,
     pub cancels: Mutex<Vec<SessionId>>,
@@ -115,6 +117,7 @@ impl FakeHost {
             scripts: Mutex::new(HashMap::new()),
             script_ready: Notify::new(),
             hold_turns: AtomicBool::new(false),
+            ignore_cancel: AtomicBool::new(false),
             running: Mutex::new(HashSet::new()),
             turns: Mutex::new(Vec::new()),
             cancels: Mutex::new(Vec::new()),
@@ -628,6 +631,7 @@ impl HostTurnRunner for FakeHost {
             match next {
                 Some(script) => break script,
                 None if !self.hold_turns.load(Ordering::SeqCst) => break Script::answer("ok"),
+                None if self.ignore_cancel.load(Ordering::SeqCst) => ready.await,
                 None => {
                     tokio::select! {
                         () = cancel.cancelled() => break Script { text: String::new(), finish: FinishReason::Cancelled },
