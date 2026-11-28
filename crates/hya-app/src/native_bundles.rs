@@ -37,6 +37,17 @@ impl NativeInstall {
             hook_points,
             drivers,
         } = regs;
+        crate::startup_trace::mark(
+            "native_bundle",
+            Some(
+                &serde_json::json!({
+                    "bundle": bundle_id,
+                    "hooks": hooks.iter().map(|hook| hook.id()).collect::<Vec<_>>(),
+                    "services": services.iter().map(|service| service.id()).collect::<Vec<_>>(),
+                })
+                .to_string(),
+            ),
+        );
         self.registrations.rewriters.extend(rewriters);
         self.registrations.hooks.extend(hooks);
         self.registrations
