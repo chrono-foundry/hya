@@ -1,5 +1,5 @@
-//! `WorkflowCatalog::from_bundles` precedence, revision folding, and
-//! multi-root scope rules over prepared bundles.
+//! `WorkflowCatalog::from_bundles` precedence, revision folding, multi-root
+//! scope rules, and bundle Workflow asset validation over prepared bundles.
 
 #![allow(clippy::unwrap_used)]
 
@@ -38,22 +38,39 @@ fn write_workflow(dir: &Path, stem: &str, name: &str, directive: &str) {
 }
 
 fn workflow_bundle(bundle_id: &str, workflow_id: &str, prompt: &str) -> BundleSource {
+    asset_bundle(
+        bundle_id,
+        "catalog-worker",
+        "",
+        workflow_id,
+        &format!("workflows/{workflow_id}.hya.md"),
+        &format!(
+            "---\nkind: Workflow\nname: {workflow_id}\ndescription: Installed.\nnodes:\n  run: {{ agent: catalog-worker, directive: Run. }}\n---\nflowchart TD\n  run\n"
+        ),
+    )
+    .with_file("prompts/w.md", prompt)
+}
+
+/// A bundle with Agent `agent`, which can spawn `spawns`, and one asset.
+fn asset_bundle(
+    bundle_id: &str,
+    agent: &str,
+    spawns: &str,
+    asset_id: &str,
+    asset_path: &str,
+    source: &str,
+) -> BundleSource {
     BundleSource::new(
         bundle_id,
         vec![
             SourceFile::new(
                 "bundle.yaml",
                 format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: {bundle_id}, version: 1.0.0, publisher: hya }}\nworkflow: {{ id: {workflow_id}, path: workflows/{workflow_id}.hya.md }}\nagents: [{{ id: catalog-worker, role: subagent, prompt: prompts/w.md }}]\n"
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: {bundle_id}, version: 1.0.0, publisher: hya }}\nagents: [{{ id: {agent}, role: subagent, prompt: prompts/w.md, can_spawn: [{spawns}] }}]\nassets: [{{ id: {asset_id}, path: {asset_path} }}]\n"
                 ),
             ),
-            SourceFile::new(
-                format!("workflows/{workflow_id}.hya.md"),
-                format!(
-                    "---\nkind: Workflow\nname: {workflow_id}\ndescription: Installed.\nnodes:\n  run: {{ agent: catalog-worker, directive: Run. }}\n---\nflowchart TD\n  run\n"
-                ),
-            ),
-            SourceFile::new("prompts/w.md", prompt),
+            SourceFile::new(asset_path, source),
+            SourceFile::new("prompts/w.md", "Work."),
         ],
     )
 }
@@ -173,4 +190,112 @@ fn multi_root_catalog_dedupes_by_source_and_name_first_root_wins() {
 
     let _ = std::fs::remove_dir_all(root_a);
     let _ = std::fs::remove_dir_all(root_b);
+}
+
+fn stage(agent: &str) -> String {
+    format!(
+        "---\nkind: Workflow\nname: demo\ndescription: Demo.\nnodes:\n  run: {{ agent: {agent}, directive: Run. }}\n---\nflowchart TD\n  run\n"
+    )
+}
+
+#[test]
+fn bad_bundle_workflow_sources_are_invalid_rows_beside_valid_ones() {
+    let valid = prepare_package(workflow_bundle("acme/valid", "fine", "Work.")).unwrap();
+    let cases = [
+        (
+            "acme/syntax",
+            "w",
+            "demo",
+            "workflows/demo.hya.md",
+            "not a Workflow".to_string(),
+            "Workflow",
+        ),
+        (
+            "acme/rename",
+            "w",
+            "demo",
+            "workflows/demo.hya.md",
+            stage("w").replace("name: demo", "name: other"),
+            "declares `other`",
+        ),
+        (
+            "acme/path",
+            "w",
+            "demo",
+            "workflows/elsewhere.hya.md",
+            stage("w"),
+            "must be at `workflows/demo.hya.md`",
+        ),
+        (
+            "acme/stranger",
+            "w",
+            "demo",
+            "workflows/demo.hya.md",
+            stage("stranger"),
+            "missing reachable Agent `stranger` referenced by `stage:run`",
+        ),
+        (
+            "acme/helper",
+            "w",
+            "demo",
+            "workflows/demo.hya.md",
+            stage("w"),
+            "missing reachable Agent `helper` referenced by `agent:w`",
+        ),
+    ];
+    for (bundle_id, agent, id, path, source, expected) in cases {
+        let spawns = if bundle_id == "acme/helper" {
+            "helper"
+        } else {
+            ""
+        };
+        let bad =
+            prepare_package(asset_bundle(bundle_id, agent, spawns, id, path, &source)).unwrap();
+        let bundles = [bad.bundles(), valid.bundles()].concat();
+        let catalog =
+            WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles)
+                .unwrap();
+        let summaries = catalog.summaries();
+        let error = summaries[0].error.as_deref().unwrap_or_default();
+        assert!(error.contains(expected), "{bundle_id}: {error}");
+        assert_eq!(summaries[0].name, "demo", "{bundle_id}");
+        assert_eq!(summaries[0].path, format!("{bundle_id}:{path}"));
+        assert_eq!(summaries[1].error, None, "{bundle_id}");
+        let qualified = format!("bundle:{bundle_id}/workflow/demo");
+        for reference in ["demo", qualified.as_str()] {
+            assert!(
+                matches!(catalog.resolve(reference), Err(WorkflowControlError::InvalidSource(detail)) if detail.contains(expected)),
+                "{bundle_id} {reference}"
+            );
+        }
+        assert!(catalog.resolve("fine").is_ok());
+    }
+}
+
+#[test]
+fn a_bare_name_two_bundles_ship_resolves_only_qualified() {
+    let one = prepare_package(workflow_bundle("acme/one", "demo", "One.")).unwrap();
+    let two = prepare_package(asset_bundle(
+        "acme/two",
+        "other-worker",
+        "",
+        "demo",
+        "workflows/demo.hya.md",
+        &stage("other-worker"),
+    ))
+    .unwrap();
+    let bundles = [one.bundles(), two.bundles()].concat();
+    let catalog =
+        WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles)
+            .unwrap();
+    assert!(matches!(
+        catalog.resolve("demo"),
+        Err(WorkflowControlError::NotFound { .. })
+    ));
+    for bundle_id in ["acme/one", "acme/two"] {
+        assert!(matches!(
+            catalog.resolve(&format!("bundle:{bundle_id}/workflow/demo")).unwrap().owner(),
+            WorkflowCatalogOwner::Installed { bundle_id: owner } if owner == bundle_id
+        ));
+    }
 }

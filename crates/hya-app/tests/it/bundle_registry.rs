@@ -67,10 +67,10 @@ fn workflow_candidate(source_digest: [u8; 32]) -> BundleInstallCandidate {
                 br#"kind: Bundle
 schema_version: 2
 identity: { id: hya/workflow-installed, version: 1.0.0, publisher: hya }
-workflow: { id: release, path: workflows/release.hya.md }
 agents:
   - { id: workflow-planner, role: subagent, prompt: prompts/planner.md }
   - { id: workflow-reviewer, role: subagent, prompt: prompts/reviewer.md }
+assets: [{ id: release, path: workflows/release.hya.md }]
 "#,
             ),
             SourceFile::new(
@@ -251,7 +251,7 @@ async fn workflow_bundle_install_and_reserved_agent_rejection() {
     let registry = BundleRegistry::connect(&temp_db()).await.unwrap();
     let deny = NamespaceInstallPolicy::DenyConflicts;
 
-    // Reserved agent anywhere in the workflow's closure rejects the whole install.
+    // A reserved agent anywhere in the bundle rejects the whole install.
     assert!(matches!(
         registry
             .install(&["workflow-reviewer"], deny, workflow_candidate([0x92; 32]))
@@ -261,7 +261,7 @@ async fn workflow_bundle_install_and_reserved_agent_rejection() {
     ));
     assert_eq!(registry.snapshot().await.unwrap().generation, 0);
 
-    // Valid install stores one row with workflow + both agents.
+    // Valid install stores one row with the Workflow asset + both agents.
     assert_eq!(
         registry
             .install(&[], deny, workflow_candidate([0x91; 32]))
@@ -275,7 +275,10 @@ async fn workflow_bundle_install_and_reserved_agent_rejection() {
         panic!("expected one workflow bundle row");
     };
     let bundle = &loaded.prepared.bundles()[0];
-    assert_eq!(bundle.workflow().map(|w| w.id.as_str()), Some("release"));
+    assert_eq!(
+        bundle.extensions()[0].source_path,
+        "workflows/release.hya.md"
+    );
     assert_eq!(bundle.agents().len(), 2);
 }
 

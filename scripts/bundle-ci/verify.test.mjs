@@ -170,9 +170,9 @@ resources:
       path: commands/review.md
 agents:
   - path: agents/helper.md
-workflow:
-  id: sample
-  path: workflows/sample.hya.md
+assets:
+  - id: sample
+    path: workflows/sample.hya.md
 `,
         "tools/lookup.json": JSON.stringify({
           schema_version: 1,
