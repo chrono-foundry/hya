@@ -5,7 +5,7 @@ use hya_bundle::{
 };
 use serde::Deserialize;
 
-const NATIVE_PRESET_BUNDLES: [&str; 9] = [
+const NATIVE_PRESET_BUNDLES: [&str; 11] = [
     "hya/hashline",
     "hya/coding-extras",
     "hya/multi-agent",
@@ -15,6 +15,8 @@ const NATIVE_PRESET_BUNDLES: [&str; 9] = [
     "hya/provider-google",
     "hya/provider-openai",
     "hya/provider-grok",
+    "hya/session-title",
+    "hya/direct-shell",
 ];
 
 #[derive(Debug, Default, Deserialize)]

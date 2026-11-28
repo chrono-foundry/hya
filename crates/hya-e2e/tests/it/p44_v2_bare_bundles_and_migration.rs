@@ -645,6 +645,8 @@ composition_cells! {
     composition_alone_provider_google: Composition::Enable(&["hya/provider-google"]);
     composition_alone_provider_openai: Composition::Enable(&["hya/provider-openai"]);
     composition_alone_provider_grok: Composition::Enable(&["hya/provider-grok"]);
+    composition_alone_session_title: Composition::Enable(&["hya/session-title"]);
+    composition_alone_direct_shell: Composition::Enable(&["hya/direct-shell"]);
     composition_pair_plan_goal: Composition::Enable(&["hya/plan", "hya/goal"]);
     composition_pair_hashline_coding_extras: Composition::Enable(&["hya/hashline", "hya/coding-extras"]);
     composition_pair_multi_agent_agent_channels: Composition::Enable(&["hya/multi-agent", "hya/agent-channels"]);
