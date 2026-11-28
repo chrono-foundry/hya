@@ -421,6 +421,8 @@ bundle holds a fence on a child session, appends the child's directive with
 
 The host records a `native_service` startup-trace mark, with the service
 id, as each native service starts (`HYA_STARTUP_TRACE_FILE`).
+The host also records one `native_bundle` mark per installed native bundle,
+with `detail` = `{bundle, hooks: [id], services: [id]}`.
 
 These points have no first-party consumer yet; the `hya/multi-agent` and
 `hya/agent-channels` bundles move onto them in the next CHR-43 step, which
