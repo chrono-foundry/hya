@@ -2349,13 +2349,28 @@ async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
     )
     .await;
     let job = PidFile(fx.dir.join("pid"));
-    // Start 4.75 s into a 5 s budget (~250 ms left) so the end-of-budget cap fires fast.
+    // Start 4.75 s into a 5 s budget (250 ms left) so the end-of-budget cap fires fast. The
+    // budget clock is tokio's: hold it paused until the command has started its job, so setup
+    // time on a loaded machine cannot spend the 250 ms before the call. A running blocking task
+    // keeps a paused clock from auto-advancing.
+    tokio::time::pause();
     let deadline =
         deadline::install_scoped_with_elapsed(Duration::from_secs(5), Duration::from_millis(4750));
-    let finish = tokio::time::timeout(
-        Duration::from_secs(10),
-        fx.turn("run", &CancellationToken::new()),
-    )
+    let pid_path = job.0.clone();
+    let job_started = tokio::task::spawn_blocking(move || {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !pid_path.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let cancel = CancellationToken::new();
+    let finish = tokio::time::timeout(Duration::from_secs(10), async {
+        let (finish, ()) = tokio::join!(fx.turn("run", &cancel), async {
+            job_started.await.unwrap();
+            tokio::time::resume();
+        });
+        finish
+    })
     .await
     .expect("capped call returned")
     .unwrap();
