@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // ---------------------------------------------------------------------------
 
 static NEXT_TEMP_SKILL_DIR: AtomicU64 = AtomicU64::new(0);
+/// The tools `hya/multi-agent` and `hya/agent-channels` flag `view.inject`.
+const INJECTED_TOOLS: [&str; 6] = ["report", "wait", "task", "archive", "send", "list_channel"];
+const SPAWN_RIGHTS_TOOLS: [&str; 2] = ["task", "archive"];
 const WITHOUT_CHANNEL_TOOLS: [&str; 4] = [
     "hya/hashline",
     "hya/coding-extras",
@@ -407,8 +410,7 @@ fn dispatch_ctx(workdir: &Path) -> ToolCtx {
 }
 
 fn is_coord(name: &str) -> bool {
-    crate::coordination::COORDINATION_TOOLS
-        .contains(&name.strip_prefix("harness:tool/").unwrap_or(name))
+    INJECTED_TOOLS.contains(&name.strip_prefix("harness:tool/").unwrap_or(name))
 }
 
 fn has_mail_only_read(c: &CompiledResourceView) -> bool {
@@ -1493,7 +1495,7 @@ fn both_planes_keep_builtin_aliases_out_of_model_schemas() {
     assert_eq!(expected.len(), 23);
     expected.insert(crate::kernel::tools::SKILL.to_string());
     expected.insert(crate::kernel::tools::BASH.to_string());
-    for name in crate::coordination::SPAWN_TOOLS {
+    for name in SPAWN_RIGHTS_TOOLS {
         expected.remove(name);
     }
     for (id, plane) in [
@@ -2100,6 +2102,28 @@ fn bundle_agent_view_with_sidecar_owner_reads_registered_scheme() {
 // ---------------------------------------------------------------------------
 // 10. Coordination tools injection (harness-owned, injected at startup)
 // ---------------------------------------------------------------------------
+
+#[test]
+fn bundle_descriptors_flag_the_injected_tools() {
+    let tools = hya_tool_loader::builtins().snapshot();
+    let flagged: BTreeSet<String> = tools
+        .canonical_tools()
+        .into_iter()
+        .filter(|(name, _)| tools.view_flags(name) != hya_tool::ToolViewFlags::default())
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(flagged, INJECTED_TOOLS.map(String::from).into());
+    for name in INJECTED_TOOLS {
+        let flags = tools.view_flags(name);
+        let inject = if SPAWN_RIGHTS_TOOLS.contains(&name) {
+            hya_tool::ToolViewInject::SpawnRights
+        } else {
+            hya_tool::ToolViewInject::Always
+        };
+        assert_eq!(flags.inject, Some(inject), "`{name}`");
+        assert_eq!(flags.undeniable, name == "report", "`{name}`");
+    }
+}
 
 #[test]
 fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {

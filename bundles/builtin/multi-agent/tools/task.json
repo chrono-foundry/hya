@@ -4,6 +4,7 @@
   "description": "Launch one or more subagents concurrently on independent tasks.",
   "permission": "task",
   "prompt_hint": "start subagents on independent tasks",
+  "view": { "inject": "spawn_rights" },
   "parameters": {
     "type": "object",
     "properties": {

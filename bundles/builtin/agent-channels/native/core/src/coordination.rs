@@ -1,4 +1,4 @@
-//! Harness coordination tool constants and mail-only `read` wrapper (0.41.0, ADR-0039).
+//! Mail-only `read` wrapper and the tool that marks team mail as loaded (0.41.0, ADR-0039).
 
 use std::sync::Arc;
 
@@ -6,16 +6,6 @@ use async_trait::async_trait;
 use hya_proto::{ToolName, ToolSchema};
 use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
 use serde_json::{Value, json};
-
-/// Canonical names of the coordination tools the harness injects.
-pub const COORDINATION_TOOLS: [&str; 6] =
-    ["report", "wait", "task", "archive", "send", "list_channel"];
-
-/// Coordination tools that exist only for agents that can spawn.
-pub const SPAWN_TOOLS: [&str; 2] = ["task", "archive"];
-
-/// Coordination tools a `resource_view.deny` must not remove.
-pub const UNDENIABLE_TOOLS: [&str; 1] = ["report"];
 
 /// Tool whose presence in an agent's candidate pool means `hya/agent-channels`
 /// (and therefore team mail) is loaded.

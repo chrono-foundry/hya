@@ -61,7 +61,7 @@ pub struct AgentResourcePolicy {
     pub(super) resource_view: Arc<ResourceView>,
     advertise: BTreeSet<String>,
     /// Whether the agent may spawn anyone (a non-empty effective spawn set);
-    /// decides the `task`/`archive` coordination tools.
+    /// decides the `view.inject: spawn_rights` tools.
     spawn_rights: bool,
     selected_bundle_tool_ids: Arc<Vec<String>>,
     selected_bundle_skill_ids: Arc<Vec<String>>,

@@ -4,6 +4,7 @@
   "description": "Stop one of your subagents and archive it.",
   "permission": "task",
   "prompt_hint": "stop a live subagent and archive it",
+  "view": { "inject": "spawn_rights" },
   "parameters": {
     "type": "object",
     "properties": {

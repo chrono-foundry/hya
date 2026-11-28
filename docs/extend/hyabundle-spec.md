@@ -358,6 +358,10 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
 ```
 
 - **`permission`**: `read_only` | `tool` | `command` | `interactive`.
+- **`view`** (optional): how agent views receive the tool, whatever their `resource_view.allow` selects.
+  - `inject`: `always` adds the tool to every agent view whose tool plane offers it; `spawn_rights` adds it only for agents that may spawn someone (non-empty `can_spawn`), and agents without spawn rights never see it, not even through `allow`. A view that already gives the tool's bare name to one of its own resources or aliases keeps that resource.
+  - `undeniable: true`: a `resource_view.deny` naming the tool fails bundle loading.
+  - Example: `hya/agent-channels`' `report` declares `"view": { "inject": "always", "undeniable": true }`; `hya/multi-agent`'s `task` declares `"view": { "inject": "spawn_rights" }`.
 - **`entrypoint`**:
   - JS (`managed`): `<module-path>#<exported-tool-name>`.
   - JS (`process`): tool name dispatched via JSON-RPC `tool/call`.
