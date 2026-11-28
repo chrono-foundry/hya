@@ -15,23 +15,31 @@ use crate::contract::{
 use crate::policy::ChannelPolicy;
 use crate::service::AGENT_CHANNELS_BUNDLE_ID;
 
-fn transient(host: &dyn HostRuntime, bundle: &str, session: SessionId, key: &str) -> Option<Value> {
-    host.bundle_storage()
-        .get_transient_state(bundle, session, key)
-        .ok()
-        .flatten()
-}
-
 /// Whether the user stopped `handle` of the team rooted at `root`.
-pub fn stopped_by_user(host: &dyn HostRuntime, root: SessionId, handle: &str) -> bool {
-    transient(host, MULTI_AGENT_BUNDLE_ID, root, USER_STOPPED_KEY)
+///
+/// # Errors
+/// The host's transient-state read.
+pub fn stopped_by_user(
+    host: &dyn HostRuntime,
+    root: SessionId,
+    handle: &str,
+) -> Result<bool, HostError> {
+    Ok(host
+        .bundle_storage()
+        .get_transient_state(MULTI_AGENT_BUNDLE_ID, root, USER_STOPPED_KEY)?
         .and_then(|value| value.as_array().cloned())
-        .is_some_and(|handles| handles.iter().any(|known| known.as_str() == Some(handle)))
+        .is_some_and(|handles| handles.iter().any(|known| known.as_str() == Some(handle))))
 }
 
 /// The team's work counter for `session`, when the supervisor publishes one.
-pub fn mail_mark(host: &dyn HostRuntime, session: SessionId) -> Option<u64> {
-    transient(host, MULTI_AGENT_BUNDLE_ID, session, MAIL_MARK_KEY).and_then(|value| value.as_u64())
+///
+/// # Errors
+/// The host's transient-state read.
+pub fn mail_mark(host: &dyn HostRuntime, session: SessionId) -> Result<Option<u64>, HostError> {
+    Ok(host
+        .bundle_storage()
+        .get_transient_state(MULTI_AGENT_BUNDLE_ID, session, MAIL_MARK_KEY)?
+        .and_then(|value| value.as_u64()))
 }
 
 /// Tell the supervisor `session` consumed mail in-turn as of `mark`.
@@ -47,20 +55,36 @@ pub fn mail_consumed(host: &dyn HostRuntime, session: SessionId, mark: u64, inco
 }
 
 /// The policy snapshot published for `session`.
-pub fn policy(host: &dyn HostRuntime, session: SessionId) -> Option<ChannelPolicySnapshot> {
-    let value = transient(host, AGENT_CHANNELS_BUNDLE_ID, session, CHANNEL_POLICY_KEY)?;
+///
+/// # Errors
+/// The host's transient-state read, or a malformed snapshot.
+pub fn policy(
+    host: &dyn HostRuntime,
+    session: SessionId,
+) -> Result<Option<ChannelPolicySnapshot>, HostError> {
+    let Some(value) = host.bundle_storage().get_transient_state(
+        AGENT_CHANNELS_BUNDLE_ID,
+        session,
+        CHANNEL_POLICY_KEY,
+    )?
+    else {
+        return Ok(None);
+    };
     let bit = |name: &str| {
         value
             .get(name)
             .and_then(Value::as_u64)
             .and_then(|bits| u8::try_from(bits).ok())
+            .ok_or_else(|| {
+                HostError::Internal(format!("channel policy snapshot without `{name}`: {value}"))
+            })
     };
-    Some(ChannelPolicySnapshot {
+    Ok(Some(ChannelPolicySnapshot {
         unit_leader: bit("unit_leader")?,
         unit_member: bit("unit_member")?,
         dm_parent: bit("dm_parent")?,
         dm_child: bit("dm_child")?,
-    })
+    }))
 }
 
 /// Compute and publish `session`'s policy snapshot for `agent`.

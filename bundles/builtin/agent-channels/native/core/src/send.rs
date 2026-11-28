@@ -197,13 +197,13 @@ async fn attempt(
         && peer
             .strip_prefix(from)
             .is_some_and(|rest| rest.starts_with(scope::PATH_SEPARATOR))
-        && team_contract::stopped_by_user(host, root, peer)
+        && team_contract::stopped_by_user(host, root, peer)?
     {
         return Err(HostError::InvalidInput(format!(
             "the user stopped `{peer}`; it stays stopped until the user prompts or steers it. Do not try to restart it: tell the user what you need from it instead"
         )));
     }
-    let policy = team_contract::policy(host, from_session);
+    let policy = team_contract::policy(host, from_session)?;
     let (kind, recipients) =
         match authorize_channel_mail(host, root, &team, from, &channel, request.kind, policy)
             .await?
