@@ -86,15 +86,6 @@ impl SessionEngine {
     }
 }
 
-pub(crate) fn effective_agent_for_binding(
-    agent: &AgentSpec,
-    stable_id: &str,
-    binding: &TurnBinding,
-    guidance: Option<&str>,
-) -> Result<(AgentSpec, Arc<CompiledResourceView>), CoreError> {
-    effective_agent_for_binding_with_sidecar_tools(agent, stable_id, binding, guidance, &[])
-}
-
 pub(crate) fn effective_agent_for_binding_with_sidecar_tools(
     agent: &AgentSpec,
     stable_id: &str,

@@ -72,8 +72,7 @@ mod turn_gate;
 pub use agent_binding::AgentSpec;
 use agent_binding::{agent_roster, agent_with_bound_skills};
 pub(crate) use agent_binding::{
-    agent_with_guidance_layer, effective_agent_for_binding,
-    effective_agent_for_binding_with_sidecar_tools,
+    agent_with_guidance_layer, effective_agent_for_binding_with_sidecar_tools,
 };
 pub(crate) use mailbox::dm_channel_between;
 pub use member_control::ArchiveReviver;

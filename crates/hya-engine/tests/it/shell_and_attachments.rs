@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
+use hya_engine::hooks::{
+    NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeToolResult,
+};
 use hya_engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
 use hya_proto::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
@@ -350,6 +353,110 @@ async fn direct_shell_caps_oversized_post_hook_coding_envelope() {
         !Path::new(&spilled).exists(),
         "unpublished bash spill artifact must be deleted: {spilled}"
     );
+}
+
+/// Rewrites a `bash` command, or vetoes it.
+struct ShellBeforeHook {
+    veto: bool,
+}
+
+#[async_trait]
+impl NativeHook for ShellBeforeHook {
+    fn id(&self) -> &str {
+        "ShellBeforeHook"
+    }
+    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+        &[hya_runtime_abi::HookPoint::ToolExecuteBefore]
+    }
+
+    async fn tool_execute_before(
+        &self,
+        input: NativeToolBeforeInput,
+    ) -> Result<NativeToolBeforeOutcome, hya_runtime_abi::HostError> {
+        if self.veto {
+            return Ok(NativeToolBeforeOutcome::Veto {
+                reason: "not this one".into(),
+            });
+        }
+        let mut input = input.input;
+        input["command"] = json!("printf rewritten > out.txt");
+        Ok(NativeToolBeforeOutcome::Continue { input })
+    }
+}
+
+/// The user's call is the round of an ordinary turn: the transcript keeps the
+/// user's command while a `tool.execute.before` rewrite is what runs, the
+/// model's exclusive tool does not hide `bash`, and a veto records the call
+/// with its error and fails the turn.
+#[tokio::test]
+async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
+    for veto in [false, true] {
+        let dir = support::TestDir::new("shell-hooked");
+        let engine = support::engine_with_provider(
+            Arc::new(FakeProvider::scripted(vec![])),
+            PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
+        )
+        .await
+        // The model's exclusive tool does not hide `bash` from the user.
+        .with_exclusive_tool(Some("read".into()))
+        .with_hooks(Arc::new(ShellBeforeHook { veto }) as Arc<dyn NativeHook>);
+        let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+        let agent = support::agent_spec("hya-main", "fake", dir.path());
+
+        let (message, finish) = engine
+            .run_shell(
+                session,
+                &agent,
+                "printf original > out.txt".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let log: Vec<Event> = engine
+            .replay(session)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|envelope| envelope.event)
+            .collect();
+        assert!(log.iter().any(|event| matches!(
+            event,
+            Event::MessageStarted { message: m, role: Role::Assistant, agent: None, model: None, .. }
+                if *m == message
+        )));
+        assert!(
+            log.iter().any(|event| matches!(
+                event,
+                Event::StepStarted { message: m, view: Some(_), .. } if *m == message
+            )),
+            "the call's round runs on the turn loop: {log:#?}"
+        );
+        let requested: Vec<&Value> = log
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolCallRequested {
+                    message: m, input, ..
+                } if *m == message => Some(input),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            vec![&json!({"command": "printf original > out.txt"})]
+        );
+        let out = std::fs::read_to_string(dir.path().join("out.txt")).ok();
+        if veto {
+            assert_eq!(finish, FinishReason::Error);
+            assert!(log.iter().any(
+                |event| matches!(event, Event::ToolError { message: m, .. } if *m == message)
+            ));
+            assert_eq!(out, None);
+        } else {
+            assert_eq!(finish, FinishReason::Stop);
+            assert_eq!(out.as_deref(), Some("rewritten"));
+        }
+    }
 }
 
 #[tokio::test]

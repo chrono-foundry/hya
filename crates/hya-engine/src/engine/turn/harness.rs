@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use hya_context::rewrite::RewriteCtx;
 use hya_proto::{
     ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Projection,
-    SessionId, TokenUsage, ToolSchema,
+    SessionId, TokenUsage, ToolCallId, ToolSchema,
 };
 use hya_provider::{CompletionRequest, EventStream, ProviderRetryClass, ProviderRouter};
 use hya_tool::AgentDef;
@@ -75,6 +75,7 @@ impl SessionEngine {
             explicit_model,
             rebind,
             effort_fallback,
+            user_call,
         } = execution;
         let projection = self.store.read_projection_shared(session).await?;
         let depth = match projection.session.parent {
@@ -162,6 +163,7 @@ impl SessionEngine {
             engine: self,
             actor_claim,
         };
+        let own_call = user_call.as_ref().map(|call| call.call);
         let provider = Arc::clone(&router);
         let scope = kernel::Scope {
             watches: &self.workspace_watches,
@@ -184,7 +186,17 @@ impl SessionEngine {
             rebind,
             apply_default_overlays,
             explicit_model,
-            entries: turn_hooks::entries(self, session, actor_claim, explicit_route, cancel, depth),
+            entries: turn_hooks::entries(
+                self,
+                session,
+                actor_claim,
+                explicit_route,
+                user_call,
+                cancel,
+                depth,
+            ),
+            own_call,
+            own_call_failed: false,
             ran_known_tool,
             guidance,
             external_dirs,
@@ -213,7 +225,11 @@ impl SessionEngine {
             total_tokens: None,
             effort_fallback,
         };
-        let finish = kernel::drive(&scope, &mut harness, cancel).await?;
+        let finish = match kernel::drive(&scope, &mut harness, cancel).await? {
+            // The user's own call is the turn's outcome.
+            FinishReason::Stop if harness.own_call_failed => FinishReason::Error,
+            finish => finish,
+        };
         if finish != FinishReason::Cancelled {
             self.close_turn_message_with_tokens(
                 actor_claim,
@@ -247,6 +263,9 @@ struct EngineHarness<'a> {
     apply_default_overlays: bool,
     explicit_model: Option<&'a ModelRef>,
     entries: Vec<Box<dyn TurnHook + 'a>>,
+    /// The call the user issued themself, approved as their own.
+    own_call: Option<ToolCallId>,
+    own_call_failed: bool,
     guidance: Option<Arc<str>>,
     external_dirs: &'a [PathBuf],
     workspace: Arc<SessionWorkspace>,
@@ -387,6 +406,7 @@ impl EngineHarness<'_> {
 #[async_trait]
 impl ToolGate for EngineHarness<'_> {
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {
+        let own_call = self.own_call == Some(call.call);
         let mut gate = TurnToolGate {
             engine: self.engine,
             session: self.session,
@@ -406,9 +426,11 @@ impl ToolGate for EngineHarness<'_> {
             parent_session: self.parent_session,
             offered: &self.offered,
             depth: self.depth,
+            own_call,
         };
-        gate.call(call).await?;
+        let succeeded = gate.call(call).await?;
         self.defer_steer = gate.defer_steer;
+        self.own_call_failed |= own_call && !succeeded;
         Ok(())
     }
 }
@@ -790,7 +812,7 @@ impl Harness for EngineHarness<'_> {
     }
 
     fn done(&self) -> bool {
-        self.tool_state.done
+        self.tool_state.done || self.entries.iter().any(|entry| entry.done())
     }
 
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError> {

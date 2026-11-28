@@ -12,9 +12,9 @@ use tokio::sync::Mutex;
 
 use super::super::file_snapshot::{FileCapture, observation};
 use super::super::roots::SessionWorkspace;
-use super::super::shell::BashArtifactGuard;
 use super::super::tool_error::{tool_error_message_value, tool_error_value};
 use super::super::{AgentSpec, SessionEngine, authorize_tool_call};
+use super::bash_artifact::BashArtifactGuard;
 use super::messages::hidden_behind;
 use crate::TurnBinding;
 use crate::error::CoreError;
@@ -48,6 +48,9 @@ pub(super) struct TurnToolGate<'a> {
     pub(super) offered: &'a [ToolSchema],
     /// Parent links between the session and its tree root.
     pub(super) depth: u32,
+    /// The user issued this call themself: its permission plane approves
+    /// it as theirs ([`hya_tool::PermissionPlane::approving_own_call`]).
+    pub(super) own_call: bool,
 }
 
 #[derive(Default)]
@@ -57,8 +60,9 @@ pub(super) struct ToolState {
 }
 
 impl TurnToolGate<'_> {
-    /// Run `tc` and record its outcome; an `Err` ends the turn.
-    pub(super) async fn call(&mut self, mut tc: ToolCall) -> Result<(), CoreError> {
+    /// Run `tc` and record its outcome; returns whether the call succeeded.
+    /// An `Err` ends the turn.
+    pub(super) async fn call(&mut self, mut tc: ToolCall) -> Result<bool, CoreError> {
         let &mut Self {
             engine,
             session,
@@ -78,6 +82,7 @@ impl TurnToolGate<'_> {
             parent_session,
             offered,
             depth,
+            own_call,
         } = self;
         engine.validate_actor_claim(actor_claim).await?;
         let activation_hooks = activation_hook_for(session);
@@ -114,7 +119,7 @@ impl TurnToolGate<'_> {
                             tc.error_event(session, message, message_text, Some(value)),
                         )
                         .await?;
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -122,7 +127,12 @@ impl TurnToolGate<'_> {
         let started = std::time::Instant::now();
         let mut file_capture = FileCapture::default();
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
-        let behind = hidden_behind(offered, engine.exclusive_tool.as_deref(), tc.name.as_str());
+        // The model's offer does not bind the user's own call.
+        let behind = if own_call {
+            None
+        } else {
+            hidden_behind(offered, engine.exclusive_tool.as_deref(), tc.name.as_str())
+        };
         let wait_ack = hya_tool::WaitAckSlot::default();
         let mut ends_turn = false;
         let mut suppresses_notices = false;
@@ -147,6 +157,11 @@ impl TurnToolGate<'_> {
                             activation_hooks.as_ref(),
                         )
                         .await?;
+                    let permission = if own_call {
+                        permission.approving_own_call()
+                    } else {
+                        permission
+                    };
                     let authorized = {
                         authorize_tool_call(&resolved, &tc.input, permission, message, tc.call)
                             .await
@@ -279,7 +294,10 @@ impl TurnToolGate<'_> {
                 engine.open_staged_events(session);
                 engine.set_mail_steer_suppressed(
                     session,
-                    state.report_latch.is_set()
+                    // The user's own call has no model round to read a steer
+                    // notice in.
+                    own_call
+                        || state.report_latch.is_set()
                         || *defer_steer
                         || wait_ack.saw_wait()
                         || ends_turn
@@ -426,7 +444,7 @@ impl TurnToolGate<'_> {
         } else {
             artifact_guard.discard()?;
         }
-        Ok(())
+        Ok(tool_succeeded)
     }
 }
 
