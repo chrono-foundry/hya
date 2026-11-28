@@ -3,11 +3,13 @@
 //!
 //! Exports:
 //! - Managed [`AgentChannelsService`] (`NativeService`)
-//! - Model tools: `send`, `list_channel`, `report`, and mail-aware `wait`
+//! - Model tools: `send` and `list_channel`
 //! - `channel://` [`ChannelUriSchemaHandler`] (`UriSchemaHandler`)
-//! - `unread-mail-steer` [`UnreadMailSteerHook`] (`NativeHook`)
-//! - Read-only [`AgentChannelsBundleApiHandler`] (`NativeBundleApiHandler`)
-//! - [`AgentChannelsProjectionReducer`] (`ProjectionReducer`)
+//! - `unread-mail-steer` [`UnreadMailSteerHook`] and the team-contract
+//!   [`contract_hook::ContractHook`] (`NativeHook`)
+//! - Read-only [`AgentChannelsBundleApiHandler`] and `POST /send`
+//!   [`send::SendApiHandler`] (`NativeBundleApiHandler`)
+//! - [`team_reducer::ChannelsTeamReducer`] (`ProjectionReducer`, observing `hya/multi-agent`)
 //!
 //! All host interactions flow exclusively through `Arc<dyn HostRuntime>` with
 //! zero dependencies on `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`,
@@ -39,7 +41,7 @@ pub mod service;
 pub mod team_contract;
 /// Reducer observing `hya/multi-agent` roster facts.
 pub mod team_reducer;
-/// Model tools: `send`, `list_channel`, `report`, and mail-aware `wait`.
+/// Model tools: `send` and `list_channel`.
 pub mod tools;
 /// Native `channel://` [`hya_runtime_abi::UriSchemaHandler`].
 pub mod uri;
@@ -62,7 +64,7 @@ pub use service::{
     AGENT_CHANNELS_BUNDLE_ID, AGENT_CHANNELS_SERVICE_ID, AgentChannelsService, InboxSummary,
     PreparedSteerNotice, channel_kind_template, format_steer_notice, host_error_to_tool_error,
 };
-pub use tools::{ListChannelTool, ReportTool, SendTool};
+pub use tools::{ListChannelTool, SendTool};
 pub use uri::{ChannelUriSchemaHandler, parse_channel_uri};
 
 /// Register all `hya/agent-channels` services, tools, URI handlers, hooks, APIs, and reducers.
@@ -74,22 +76,26 @@ pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) {
         .push(Arc::new(SendTool::new(Arc::clone(&service))) as Arc<dyn hya_tool::Tool>);
     out.tools
         .push(Arc::new(ListChannelTool::new(Arc::clone(&service))) as Arc<dyn hya_tool::Tool>);
-    out.tools
-        .push(Arc::new(ReportTool) as Arc<dyn hya_tool::Tool>);
-    out.tools
-        .push(Arc::new(hya_tool::lifecycle::WaitTool::new(true)) as Arc<dyn hya_tool::Tool>);
     out.uri_schema_handlers
         .push(Arc::new(ChannelUriSchemaHandler::new(Arc::clone(&service)))
             as Arc<dyn hya_runtime_abi::UriSchemaHandler>);
     out.hooks
         .push(Arc::new(UnreadMailSteerHook::new(Arc::clone(&service)))
             as Arc<dyn hya_runtime_abi::NativeHook>);
-    out.api_handlers
-        .push(Arc::new(AgentChannelsBundleApiHandler::new(service))
-            as Arc<dyn hya_runtime_abi::NativeBundleApiHandler>);
-    out.projection_reducers.push(
-        Arc::new(AgentChannelsProjectionReducer) as Arc<dyn hya_runtime_abi::ProjectionReducer>
+    out.hooks.push(
+        Arc::new(contract_hook::ContractHook::new(Arc::clone(&service)))
+            as Arc<dyn hya_runtime_abi::NativeHook>,
     );
+    out.api_handlers.push(
+        Arc::new(AgentChannelsBundleApiHandler::new(Arc::clone(&service)))
+            as Arc<dyn hya_runtime_abi::NativeBundleApiHandler>,
+    );
+    out.api_handlers
+        .push(Arc::new(send::SendApiHandler::new(service))
+            as Arc<dyn hya_runtime_abi::NativeBundleApiHandler>);
+    out.projection_reducers
+        .push(Arc::new(team_reducer::ChannelsTeamReducer)
+            as Arc<dyn hya_runtime_abi::ProjectionReducer>);
 }
 
 #[cfg(test)]

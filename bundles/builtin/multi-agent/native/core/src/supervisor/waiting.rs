@@ -306,8 +306,13 @@ impl Supervisor {
                 .get(&target.handle)
                 .filter(|entry| entry.session == target.session);
             if let Some(entry) = live.filter(|entry| !terminal(entry.status)) {
+                // Mail on the log the bus has not routed to the slot yet is owed work.
                 let busy = !entry.mode.is_resident()
-                    || self.member_busy(root, target.session).unwrap_or(false);
+                    || self.member_busy(root, target.session).unwrap_or(false)
+                    || team
+                        .unread(&target.handle, team.cursor(&target.handle))
+                        .next()
+                        .is_some();
                 let leads_live = team
                     .roster
                     .keys()

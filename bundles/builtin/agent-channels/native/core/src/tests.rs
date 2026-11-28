@@ -18,8 +18,8 @@ use hya_runtime_abi::{
     BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
     BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext, ExtensionKind,
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, MemberMailRevivalRequest,
-    ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
     NativeBundleApiRequest, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolResult, ProjectionReducer, SessionListFilter, SessionSummaryMeta, TurnOutcome,
     TurnSpawnRequest, TurnStartRequest, TurnStatus, UriResolveCtx, UriSchemaHandler,
@@ -59,7 +59,6 @@ struct MockHost {
     stopped_by_user: Mutex<Vec<(SessionId, String)>>,
     transient: Mutex<HashMap<(SessionId, String, String), Value>>,
     staged: Mutex<Vec<StagedMock>>,
-    revivals: Mutex<Vec<MemberMailRevivalRequest>>,
     api_calls: Mutex<Vec<BundleApiInvocation>>,
     /// Events another writer appends just before the next `append_batch`.
     interleave: Mutex<Vec<(SessionId, ExtensionEvent)>>,
@@ -80,7 +79,6 @@ impl MockHost {
             stopped_by_user: Mutex::new(Vec::new()),
             transient: Mutex::new(HashMap::new()),
             staged: Mutex::new(Vec::new()),
-            revivals: Mutex::new(Vec::new()),
             api_calls: Mutex::new(Vec::new()),
             interleave: Mutex::new(Vec::new()),
             bus_tx,
@@ -334,12 +332,68 @@ impl HostBundleStorage for MockHost {
         session: SessionId,
         key: &str,
     ) -> Result<Option<Value>, HostError> {
-        Ok(self
-            .transient
-            .lock()
-            .unwrap()
-            .get(&(session, bundle.to_string(), key.to_string()))
-            .cloned())
+        // The supervisor's published keys, played from the fixture fields.
+        let published = match (bundle, key) {
+            (crate::contract::MULTI_AGENT_BUNDLE_ID, crate::contract::MAIL_MARK_KEY) => self
+                .marks
+                .lock()
+                .unwrap()
+                .get(&session)
+                .map(|mark| json!(mark)),
+            (crate::contract::MULTI_AGENT_BUNDLE_ID, crate::contract::USER_STOPPED_KEY) => {
+                let stopped: Vec<String> = self
+                    .stopped_by_user
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(root, _)| *root == session)
+                    .map(|(_, handle)| handle.clone())
+                    .collect();
+                (!stopped.is_empty()).then(|| json!(stopped))
+            }
+            (BUNDLE_CHANNELS, crate::contract::CHANNEL_POLICY_KEY) => {
+                self.policies.lock().unwrap().get(&session).map(|policy| {
+                    json!({
+                        "unit_leader": policy.unit_leader,
+                        "unit_member": policy.unit_member,
+                        "dm_parent": policy.dm_parent,
+                        "dm_child": policy.dm_child,
+                    })
+                })
+            }
+            _ => None,
+        };
+        Ok(published.or_else(|| {
+            self.transient
+                .lock()
+                .unwrap()
+                .get(&(session, bundle.to_string(), key.to_string()))
+                .cloned()
+        }))
+    }
+
+    fn set_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+        value: Option<Value>,
+    ) -> Result<(), HostError> {
+        if key == crate::contract::MAIL_CONSUMED_KEY
+            && let Some(value) = &value
+        {
+            self.notified.lock().unwrap().push((
+                session,
+                value["mark"].as_u64().unwrap(),
+                value["incoming"].as_bool().unwrap(),
+            ));
+        }
+        let entry = (session, bundle.to_string(), key.to_string());
+        match value {
+            Some(value) => self.transient.lock().unwrap().insert(entry, value),
+            None => self.transient.lock().unwrap().remove(&entry),
+        };
+        Ok(())
     }
 
     async fn get_state(
@@ -499,14 +553,6 @@ impl HostTurnRunner for MockHost {
             .iter()
             .any(|(r, h)| *r == root && h == handle)
     }
-
-    async fn revive_archived_member_with_mail(
-        &self,
-        request: MemberMailRevivalRequest,
-    ) -> Result<usize, HostError> {
-        self.revivals.lock().unwrap().push(request);
-        Ok(1)
-    }
 }
 
 #[async_trait]
@@ -622,6 +668,8 @@ impl HostExtensionRegistry for MockHost {
             let root = invocation.session.unwrap();
             let handle = invocation.body["handle"].as_str().unwrap().to_owned();
             let entry = team_projection(&self.fold(root)).archived[&handle].clone();
+            // The supervisor's revival takes a fresh claim for the member.
+            self.set_active_claim(entry.session);
             self.push_extension(
                 root,
                 ExtensionEvent::AgentRegistered {
@@ -1037,11 +1085,15 @@ async fn send_enforces_policy_user_stop_claim_and_revival() {
         )
         .await
         .unwrap();
-    assert_eq!(out["metadata"]["recipients"], 1);
-    let revivals = host.revivals.lock().unwrap();
-    assert_eq!(revivals.len(), 1);
-    assert_eq!(revivals[0].target_handle, "main/scout-1");
-    assert_eq!(revivals[0].body, "revive now");
+    // After the revival the mail is authorized like any DM: both live members count.
+    assert_eq!(out["metadata"]["recipients"], 2);
+    let calls = host.api_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, crate::contract::REVIVE_PATH);
+    assert_eq!(calls[0].body["handle"], "main/scout-1");
+    drop(calls);
+    let team = team_projection(&host.fold(root));
+    assert_eq!(team.mail.last().unwrap().body, "revive now");
 }
 
 /// Root with one unread DM from its child, mail mark 42, and a started hook.
@@ -1051,15 +1103,17 @@ async fn steer_fixture() -> (Arc<MockHost>, SessionId, String, UnreadMailSteerHo
     let service = Arc::new(AgentChannelsService::with_runtime(
         Arc::clone(&host) as Arc<dyn HostRuntime>
     ));
-    AgentChannelsService::send(
+    host.set_policy(child, allow_all_policy());
+    crate::send::send(
         host.as_ref(),
         child,
-        MailEndpoint::Channel(dm.clone()),
-        MailKind::Message,
-        "found root cause".to_string(),
-        None,
-        Some(allow_all_policy()),
-        false,
+        crate::send::SendRequest {
+            to: format!("#{dm}"),
+            kind: MailKind::Message,
+            body: "found root cause".to_string(),
+            user_steer: false,
+            harness: false,
+        },
     )
     .await
     .unwrap();
@@ -1144,15 +1198,17 @@ async fn bundle_api_serves_read_only_channels_messages_inbox_and_team_status() {
     let service = Arc::new(AgentChannelsService::with_runtime(
         Arc::clone(&host) as Arc<dyn HostRuntime>
     ));
-    AgentChannelsService::send(
+    host.set_policy(child, allow_all_policy());
+    crate::send::send(
         host.as_ref(),
         child,
-        MailEndpoint::Channel(dm.clone()),
-        MailKind::Message,
-        "peekable message".to_string(),
-        None,
-        Some(allow_all_policy()),
-        false,
+        crate::send::SendRequest {
+            to: format!("#{dm}"),
+            kind: MailKind::Message,
+            body: "peekable message".to_string(),
+            user_steer: false,
+            harness: false,
+        },
     )
     .await
     .unwrap();
@@ -1414,10 +1470,6 @@ async fn contract_send_honours_user_stops_harness_notices_and_revival() {
     assert_eq!(calls[0].bundle, "hya/multi-agent");
     assert_eq!(calls[0].path, crate::contract::REVIVE_PATH);
     assert_eq!(calls[0].body["handle"], "main/scout-1");
-    assert!(
-        host.revivals.lock().unwrap().is_empty(),
-        "no host adapter is used"
-    );
     let team = team_projection(&host.fold(root));
     assert_eq!(team.mail.last().unwrap().body, "come back");
 }

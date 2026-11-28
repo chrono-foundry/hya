@@ -109,9 +109,7 @@ impl NativeHook for UnreadMailSteerHook {
                 &kind,
                 payload,
                 Some(Box::new(move || {
-                    notifier
-                        .turn_runner()
-                        .notify_mail_consumed(session, mark, incoming);
+                    crate::team_contract::mail_consumed(notifier.as_ref(), session, mark, incoming);
                 })),
             )?;
             if let Some(notice) = prepared.notice {

@@ -781,7 +781,11 @@ impl HostCatalogReader for FakeHost {
         _caller: &AgentName,
         agent: &AgentName,
     ) -> Result<(), HostError> {
-        if self.denied.lock().unwrap().contains(agent.as_str()) {
+        if agent.as_str() == "missing" {
+            Err(HostError::PermissionDenied(format!(
+                "UNKNOWN_AGENT_ID: `{agent}`"
+            )))
+        } else if self.denied.lock().unwrap().contains(agent.as_str()) {
             Err(HostError::PermissionDenied("not allowed".into()))
         } else {
             Ok(())

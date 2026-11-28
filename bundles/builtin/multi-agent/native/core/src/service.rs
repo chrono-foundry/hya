@@ -1065,3 +1065,48 @@ fn parse_subagent_limits_from_config(config: &serde_json::Value) -> SubagentLimi
     }
     limits
 }
+
+/// The bundle's registered [`NativeService`]: binds the team
+/// [`crate::supervisor::Supervisor`] to the host with the limits of the
+/// bundle config and the `HYA_SUBAGENT_*` overrides, and stops it at
+/// shutdown.
+pub struct SupervisorService {
+    supervisor: Arc<crate::supervisor::Supervisor>,
+}
+
+impl SupervisorService {
+    /// The service over `supervisor`.
+    #[must_use]
+    pub fn new(supervisor: Arc<crate::supervisor::Supervisor>) -> Self {
+        Self { supervisor }
+    }
+}
+
+#[async_trait]
+impl NativeService for SupervisorService {
+    fn id(&self) -> &str {
+        MULTI_AGENT_SERVICE_ID
+    }
+
+    async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+        let config = runtime
+            .catalog_reader()
+            .bundle_config(MULTI_AGENT_BUNDLE_ID)
+            .await?;
+        let limits = crate::governor::limits_from(&config, |name| std::env::var(name).ok());
+        self.supervisor.start(runtime, limits).await
+    }
+
+    async fn stop(&self) -> Result<(), HostError> {
+        self.supervisor.stop(hya_proto::FinishCause::Shutdown).await;
+        Ok(())
+    }
+
+    async fn health(&self) -> ServiceHealth {
+        if self.supervisor.host().is_ok() {
+            ServiceHealth::healthy("ready")
+        } else {
+            ServiceHealth::unhealthy("stopped")
+        }
+    }
+}

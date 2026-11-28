@@ -17,13 +17,12 @@ use hya_runtime_abi::{
     BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
     BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext, ExtensionKind,
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ManagedMemberActivateRequest,
-    ManagedMemberActivationOutcome, ManagedMemberActivationStatus, ManagedMemberHandle,
-    ManagedMemberSpawnRequest, ModelCallRequest, ModelCallResponse, ModelRouteEntry,
-    ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler, NativeBundleApiRequest,
-    NativeService, ProjectionReducer, ResolvedModelRoute, ResolvedModelRouteCandidate,
-    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome,
-    TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
+    NativeBundleApiRequest, NativeService, ProjectionReducer, ResolvedModelRoute,
+    ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
+    TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStartRequest,
+    TurnStatus,
 };
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::{Value, json};
@@ -72,6 +71,8 @@ struct MockState {
     workdir: PathBuf,
     bundles: Vec<Bundle>,
     activations: Vec<String>,
+    /// Spawned member sessions and their agents.
+    members: BTreeMap<String, String>,
     route_outcomes: Vec<TurnRouteOutcome>,
     activation_replies: Mutex<Vec<String>>,
     deny_agent: Option<String>,
@@ -390,42 +391,6 @@ impl HostTurnRunner for MockHostRuntime {
     async fn turn_status(&self, _: SessionId) -> Result<TurnStatus, HostError> {
         Ok(TurnStatus::Idle)
     }
-    async fn spawn_managed_member(
-        &self,
-        request: ManagedMemberSpawnRequest,
-    ) -> Result<ManagedMemberHandle, HostError> {
-        let session = SessionId::new();
-        Ok(ManagedMemberHandle {
-            session,
-            handle: format!("member-{}", request.agent),
-            member: MemberId::new(),
-        })
-    }
-    async fn activate_managed_member(
-        &self,
-        request: ManagedMemberActivateRequest,
-        _cancel: CancellationToken,
-    ) -> Result<ManagedMemberActivationOutcome, HostError> {
-        let (reply, route_outcomes) = {
-            let mut st = self.state.lock().unwrap();
-            st.activations.push(request.agent.to_string());
-            let mut replies = st.activation_replies.lock().unwrap();
-            let reply = if replies.is_empty() {
-                format!("done:{}", request.agent)
-            } else {
-                replies.remove(0)
-            };
-            (reply, st.route_outcomes.clone())
-        };
-        Ok(ManagedMemberActivationOutcome {
-            status: ManagedMemberActivationStatus::Done,
-            output_text: reply,
-            route_outcomes,
-        })
-    }
-    async fn end_managed_member(&self, _parent: SessionId, _handle: &str) -> Result<(), HostError> {
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -562,11 +527,55 @@ impl HostExtensionRegistry for MockHostRuntime {
     async fn has_bundle(&self, _: &str) -> Result<bool, HostError> {
         Ok(false)
     }
+    /// Plays `hya/multi-agent`'s member endpoints.
     async fn invoke_bundle_api(
         &self,
-        _: BundleApiInvocation,
+        invocation: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("unused".into()))
+        assert_eq!(invocation.bundle, "hya/multi-agent");
+        let ok = |body: Value| Ok(BundleApiResult { status: 200, body });
+        let path = invocation.path.as_str();
+        if path == "/members/spawn" {
+            let agent = invocation.body["agent"].as_str().unwrap().to_owned();
+            let session = SessionId::new();
+            self.state
+                .lock()
+                .unwrap()
+                .members
+                .insert(session.to_string(), agent.clone());
+            return ok(json!({
+                "session": session,
+                "handle": format!("member-{agent}"),
+                "member": MemberId::new(),
+            }));
+        }
+        if path.ends_with("/activate") {
+            let (reply, route_outcomes) = {
+                let mut st = self.state.lock().unwrap();
+                let member = path
+                    .trim_start_matches("/members/")
+                    .trim_end_matches("/activate");
+                let agent = st
+                    .members
+                    .get(member)
+                    .cloned()
+                    .unwrap_or_else(|| member.to_owned());
+                st.activations.push(agent.clone());
+                let mut replies = st.activation_replies.lock().unwrap();
+                let reply = if replies.is_empty() {
+                    format!("done:{agent}")
+                } else {
+                    replies.remove(0)
+                };
+                (reply, st.route_outcomes.clone())
+            };
+            return ok(json!({
+                "status": "done",
+                "output_text": reply,
+                "route_outcomes": route_outcomes,
+            }));
+        }
+        ok(json!({ "id": "lease" }))
     }
     async fn invoke_tool(
         &self,

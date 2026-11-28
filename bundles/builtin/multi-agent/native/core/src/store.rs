@@ -1,7 +1,7 @@
 //! Durable writes of the supervisor: each one reads the projections it
 //! decides on, builds the events, and commits them with one
 //! `append_batch(fence, expect, events)`. A `Conflict` (a log moved between
-//! the read and the write) is retried once; a second conflict is an error.
+//! the read and the write) decides again, up to [`MAX_CONFLICTS`] times.
 
 use std::sync::Arc;
 
@@ -21,6 +21,24 @@ use crate::model::{
 
 /// Reason recorded when recovery aborts interrupted work.
 pub const RECOVERY_REASON: &str = "aborted by resident recovery";
+
+/// Decisions retried on a moved log before a write gives up: a busy team's
+/// own registrations and activity move the root log.
+pub const MAX_CONFLICTS: u32 = 16;
+
+async fn retry_conflicts<T, F, Fut>(attempt: F) -> Result<T, HostError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, HostError>>,
+{
+    let mut conflicts = 0;
+    loop {
+        match attempt().await {
+            Err(HostError::Conflict(_)) if conflicts < MAX_CONFLICTS => conflicts += 1,
+            result => return result,
+        }
+    }
+}
 
 /// Read `session`'s projection.
 pub async fn projection(
@@ -266,10 +284,7 @@ pub async fn begin_work(
         commit(host, claim, expect, events).await?;
         Ok(message)
     };
-    match attempt().await {
-        Err(HostError::Conflict(_)) => attempt().await,
-        result => result,
-    }
+    retry_conflicts(attempt).await
 }
 
 /// One member of a registration batch.
@@ -688,10 +703,7 @@ pub async fn finalize(
             })
         }
     };
-    match attempt().await {
-        Err(HostError::Conflict(_)) => attempt().await,
-        result => result,
-    }
+    retry_conflicts(attempt).await
 }
 
 /// What recovery found for one member.

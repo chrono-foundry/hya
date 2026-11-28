@@ -82,6 +82,7 @@ pub(crate) struct RunPlan {
     cursor: u64,
     synth: bool,
     initial: Option<Directive>,
+    reports: Vec<Directive>,
     claim: Option<ActorClaim>,
     cancel: CancellationToken,
     guidance: Option<String>,
@@ -371,6 +372,7 @@ impl Team {
             cursor: slot.cursor,
             synth: std::mem::take(&mut slot.synth_pending),
             initial: slot.initial.take(),
+            reports: std::mem::take(&mut slot.reports),
             claim: slot.claim(),
             cancel: slot.cancel.child_token(),
             guidance: slot.guidance.clone(),
@@ -436,6 +438,7 @@ impl Team {
             mut cursor,
             synth,
             initial,
+            reports,
             claim,
             cancel,
             guidance,
@@ -492,7 +495,12 @@ impl Team {
             .filter(|mail| wakes(&team, mail, &handle, policy))
             .map(|mail| (mail.from.clone(), mail.body.clone()))
             .collect();
-        if resumed.is_none() && !synth && new_mail.is_empty() && initial.is_none() {
+        if resumed.is_none()
+            && !synth
+            && new_mail.is_empty()
+            && initial.is_none()
+            && reports.is_empty()
+        {
             if cancel.is_cancelled() {
                 return Ok(Outcome::NotStarted);
             }
@@ -534,6 +542,8 @@ impl Team {
             "synthesizing".to_owned()
         } else if let Some((from, _)) = initial.as_ref().or(new_mail.first()) {
             format!("mail from {from}")
+        } else if let Some((from, _)) = reports.first() {
+            format!("report from {from}")
         } else {
             "working".to_owned()
         };
@@ -546,6 +556,11 @@ impl Team {
                 .iter()
                 .chain(&new_mail)
                 .map(|(from, body)| format!("[mail from {from}] {body}")),
+        );
+        sections.extend(
+            reports
+                .iter()
+                .map(|(from, report)| format!("[report from {from}] {report}")),
         );
         if sections.is_empty() && prompt_answered {
             sections.push("Continue the unfinished work.".into());

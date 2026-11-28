@@ -402,22 +402,23 @@ impl Tool for TaskTool {
             }
             let agent = AgentName::new(&member.subagent_type);
             let catalog = host.catalog_reader();
-            if catalog
-                .get_agent(&agent, Some(parent))
-                .await
-                .map_err(|error| ToolError::Other(error.to_string()))?
-                .is_none()
-            {
-                return Err(ToolError::UnknownAgentId {
-                    agent_id: member.subagent_type.clone(),
-                });
-            }
             catalog
                 .authorize_agent_run(parent, &caller, &agent)
                 .await
-                .map_err(|_| ToolError::AgentSpawnNotAllowed {
-                    caller: caller.as_str().to_owned(),
-                    agent_id: member.subagent_type.clone(),
+                .map_err(|error| match error {
+                    // The host reports the catalog's `UNKNOWN_AGENT_ID` refusal.
+                    HostError::PermissionDenied(message)
+                        if message.starts_with("UNKNOWN_AGENT_ID") =>
+                    {
+                        ToolError::UnknownAgentId {
+                            agent_id: member.subagent_type.clone(),
+                        }
+                    }
+                    HostError::PermissionDenied(_) => ToolError::AgentSpawnNotAllowed {
+                        caller: caller.as_str().to_owned(),
+                        agent_id: member.subagent_type.clone(),
+                    },
+                    other => ToolError::Other(other.to_string()),
                 })?;
             let inline = member.inline_agent.as_ref();
             let model = catalog

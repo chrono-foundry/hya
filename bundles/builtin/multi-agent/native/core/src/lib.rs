@@ -2,11 +2,16 @@
 //! Lockstep Native Runtime ABI v2 (ADR-0002, ADR-0015, ADR-0039).
 //!
 //! Exports:
-//! - Managed [`MultiAgentService`] (`NativeService`)
-//! - Model tools: `list_agents`, `task`, `search_agent`, `archive`, and `wait`
-//! - [`MultiAgentLifecycleHook`] (`NativeHook`)
-//! - [`MultiAgentBundleApiHandler`] (`NativeBundleApiHandler`: `/members`, `/archive`, `/steer`)
-//! - [`MultiAgentProjectionReducer`] (`ProjectionReducer`)
+//! - [`SupervisorService`] (`NativeService`) running the team [`Supervisor`]
+//! - Model tools: `list_agents`, `task`, `search_agent`, `archive`, `wait`, and `report`
+//! - [`MultiAgentHooks`] (`NativeHook`)
+//! - [`SupervisorApiHandler`]: `/members`, `/archive`, `/steer`, and the
+//!   member endpoints other bundles call
+//!
+//! [`MultiAgentService`], [`MultiAgentLifecycleHook`],
+//! [`MultiAgentBundleApiHandler`] and [`MultiAgentProjectionReducer`] are not
+//! registered; `hya-engine` fixtures wire them until CHR-43 C.
+//! - [`fold::TeamReducer`] (`ProjectionReducer`, observing `hya/agent-channels`)
 //! - Bounded [`SubagentGovernor`], [`HandleNamer`], [`claims`], and [`handoff`]
 //!
 //! All host interactions flow exclusively through `Arc<dyn HostRuntime>` with
@@ -29,7 +34,7 @@ pub mod governor;
 pub mod handle_naming;
 /// Model-backed and deterministic degraded terminal handoff generation.
 pub mod handoff;
-/// Native session-lifecycle hook for multi-agent transient state cleanup.
+/// Session-lifecycle hook over [`MultiAgentService`] (engine fixtures).
 pub mod hook;
 /// The supervisor's hook points.
 pub mod hooks;
@@ -70,36 +75,40 @@ pub use handoff::{
     generate_terminal_handoff,
 };
 pub use hook::{MULTI_AGENT_LIFECYCLE_HOOK_ID, MultiAgentLifecycleHook};
+pub use hooks::MultiAgentHooks;
+pub use lifecycle::{ArchiveTool, ReportTool, WaitTool};
 pub use reducer::{MultiAgentProjectionReducer, decode_multi_agent_projection};
 pub use service::{
     ArchivedAgentRow, MULTI_AGENT_SERVICE_ID, MemberTarget, MembersSnapshot, MultiAgentService,
-    USER_STEER_PREFIX, resolve_member_target,
+    SupervisorService, resolve_member_target,
 };
-pub use tools::{ArchiveTool, ListAgentsTool, SearchAgentTool, TaskTool};
+pub use spawn::TaskTool;
+pub use supervisor::{Supervisor, USER_STEER_PREFIX};
+pub use tools::{ListAgentsTool, SearchAgentTool};
 
 /// Register all `hya/multi-agent` services, tools, hooks, API handlers, and reducers into `out`.
 pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) {
-    let service = Arc::new(MultiAgentService::new());
+    let supervisor = Supervisor::new();
     out.services
-        .push(Arc::clone(&service) as Arc<dyn hya_runtime_abi::NativeService>);
-    out.tools
-        .push(Arc::new(ListAgentsTool) as Arc<dyn hya_tool::Tool>);
-    out.tools
-        .push(Arc::new(TaskTool) as Arc<dyn hya_tool::Tool>);
-    out.tools
-        .push(Arc::new(SearchAgentTool::new(Arc::clone(&service))) as Arc<dyn hya_tool::Tool>);
-    out.tools
-        .push(Arc::new(ArchiveTool) as Arc<dyn hya_tool::Tool>);
-    out.tools
-        .push(Arc::new(hya_tool::lifecycle::WaitTool::new(false)) as Arc<dyn hya_tool::Tool>);
+        .push(Arc::new(SupervisorService::new(Arc::clone(&supervisor)))
+            as Arc<dyn hya_runtime_abi::NativeService>);
+    let tools: [Arc<dyn hya_tool::Tool>; 6] = [
+        Arc::new(ListAgentsTool),
+        Arc::new(TaskTool::new(Arc::clone(&supervisor))),
+        Arc::new(SearchAgentTool::new(Arc::clone(&supervisor))),
+        Arc::new(ArchiveTool::new(Arc::clone(&supervisor))),
+        Arc::new(WaitTool::new(Arc::clone(&supervisor))),
+        Arc::new(ReportTool::new(Arc::clone(&supervisor))),
+    ];
+    out.tools.extend(tools);
     out.hooks
-        .push(Arc::new(MultiAgentLifecycleHook::new(Arc::clone(&service)))
+        .push(Arc::new(MultiAgentHooks::new(Arc::clone(&supervisor)))
             as Arc<dyn hya_runtime_abi::NativeHook>);
     out.api_handlers
-        .push(Arc::new(MultiAgentBundleApiHandler::new(service))
+        .push(Arc::new(SupervisorApiHandler::new(supervisor))
             as Arc<dyn hya_runtime_abi::NativeBundleApiHandler>);
     out.projection_reducers
-        .push(Arc::new(MultiAgentProjectionReducer) as Arc<dyn hya_runtime_abi::ProjectionReducer>);
+        .push(Arc::new(fold::TeamReducer) as Arc<dyn hya_runtime_abi::ProjectionReducer>);
 }
 
 #[cfg(test)]

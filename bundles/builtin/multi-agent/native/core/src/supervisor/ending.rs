@@ -142,15 +142,19 @@ pub(crate) async fn commit_ending(
             "Your report was not accepted: {reason}. Read and answer it, then call report again."
         )));
     }
+    let channels = mail::channels_loaded(host.as_ref()).await?;
+    let parent = scope::parent_path(&handle).unwrap_or(scope::ROOT_HANDLE);
     if let Some((_, text)) = &report
-        && mail::channels_loaded(host.as_ref()).await?
+        && channels
+        && let Err(error) = mail::send(host.as_ref(), child, parent, text).await
     {
-        let parent = scope::parent_path(&handle).unwrap_or(scope::ROOT_HANDLE);
-        if let Err(error) = mail::send(host.as_ref(), child, parent, text).await {
-            tracing::warn!(%child, %error, "report mail not delivered");
-        }
+        tracing::warn!(%child, %error, "report mail not delivered");
     }
-    store::finalize(
+    let parent_session = root_team
+        .roster
+        .get(parent)
+        .map_or(team.root, |entry| entry.session);
+    let finalized = store::finalize(
         host.as_ref(),
         claim,
         team.root,
@@ -168,7 +172,20 @@ pub(crate) async fn commit_ending(
             expected_work,
         },
     )
-    .await
+    .await?;
+    // Without `hya/agent-channels` the parent reads the report in its next wake.
+    if !channels
+        && let Finalized::Committed {
+            report: Some((_, text)),
+        } = &finalized
+    {
+        let mut state = team.lock();
+        if let Some(slot) = state.slots.get_mut(&parent_session) {
+            slot.reports.push((handle.clone(), text.clone()));
+            slot.notify.notify_one();
+        }
+    }
+    Ok(finalized)
 }
 
 fn activation_result(ending: &Ending, finalized: &Finalized) -> ActivationResult {

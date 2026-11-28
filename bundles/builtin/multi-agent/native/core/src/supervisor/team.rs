@@ -53,6 +53,8 @@ pub(crate) struct Slot {
     pub(crate) synth_pending: bool,
     /// First directive delivered as the prompt (no `hya/agent-channels`).
     pub(crate) initial: Option<super::episode::Directive>,
+    /// Child reports delivered as the prompt (no `hya/agent-channels`).
+    pub(crate) reports: Vec<super::episode::Directive>,
     /// The member's fence; the lead has none.
     pub(crate) lease: Option<FencedActorLease>,
     pub(crate) cancel: CancellationToken,
@@ -82,6 +84,7 @@ impl Slot {
             pending: false,
             synth_pending: false,
             initial: None,
+            reports: Vec::new(),
             lease,
             cancel: CancellationToken::new(),
             ending: None,
@@ -105,7 +108,11 @@ impl Slot {
 
     /// Whether this slot owes a turn.
     pub(crate) fn has_work(&self) -> bool {
-        self.ending.is_none() && (self.pending || self.synth_pending || self.initial.is_some())
+        self.ending.is_none()
+            && (self.pending
+                || self.synth_pending
+                || self.initial.is_some()
+                || !self.reports.is_empty())
     }
 
     /// Request the first ending; later requests only wait.

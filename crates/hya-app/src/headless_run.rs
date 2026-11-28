@@ -1,19 +1,17 @@
 //! The lead of a headless root run (`exec`) must not end the run while
 //! it still has work in flight. Nobody is there to answer a turn that stops
-//! early: when the lead's turn ends on its own with live subagents (stopped
-//! and lost when the run ends), unread mail, or a last message that
-//! announces a next step it did not take, the run gives it another turn with
-//! a harness notice naming what is left, until a turn ends with none of them.
+//! early: when the lead's turn ends on its own with pending work a bundle
+//! names at `run.headless` (live subagents, unread mail), or a last message
+//! that announces a next step it did not take, the run gives it another turn
+//! with a harness notice naming what is left, until a turn ends with none.
 //! In a budgeted run the deadline bounds this: past the grace no turn starts,
 //! and in the final window one ignored notice ends the run.
 
 use anyhow::Context as _;
-use hya_engine::{AgentSpec, CoreError, ResidentSupervisor, SessionEngine};
-use hya_proto::{
-    FinishReason, MessageId, PartProjection, Projection, Role, RosterStatus, SessionId, scope,
-};
+use hya_engine::{AgentSpec, CoreError, SessionEngine};
+use hya_proto::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
+use hya_runtime_abi::HeadlessRunPhase;
 use hya_tool::deadline::{RunDeadline, Stage};
-use hya_tool::extension::{RosterEntry, members_projection, team_projection};
 use tokio_util::sync::CancellationToken;
 
 /// Notice turns in a row that may end with the same pending work and no tool
@@ -33,7 +31,6 @@ const QUOTE_CHARS: usize = 200;
 /// Returns an error if prompt admission, a deadline notice, or the turn fails.
 pub async fn run_headless_lead(
     engine: &SessionEngine,
-    supervisor: &ResidentSupervisor,
     session: SessionId,
     agent: &AgentSpec,
     cancel: CancellationToken,
@@ -49,9 +46,14 @@ pub async fn run_headless_lead(
             .await
             .context("announce the time budget")?;
     }
-    run_lead(engine, supervisor, session, agent, cancel, prompt)
-        .await
-        .context("run turn")
+    engine
+        .headless_run_lines(session, HeadlessRunPhase::Start)
+        .await;
+    let finish = run_lead(engine, session, agent, cancel, prompt).await;
+    engine
+        .headless_run_lines(session, HeadlessRunPhase::End)
+        .await;
+    finish.context("run turn")
 }
 
 /// Run the lead's turn, then one more turn per notice while it ends with
@@ -60,13 +62,11 @@ pub async fn run_headless_lead(
 /// a cancelled or failed turn ends the run at once.
 async fn run_lead(
     engine: &SessionEngine,
-    supervisor: &ResidentSupervisor,
     session: SessionId,
     agent: &AgentSpec,
     cancel: CancellationToken,
     initial_prompt: MessageId,
 ) -> Result<FinishReason, CoreError> {
-    let _driver = supervisor.root_driver_activity(session).await?;
     let (mut ignored, mut notices) = (0u32, 0u32);
     let mut last_notice: Option<MessageId> = None;
     let mut initial_prompt = Some(initial_prompt);
@@ -90,8 +90,11 @@ async fn run_lead(
         if stage == Stage::Over {
             return Ok(finish);
         }
+        let lines = engine
+            .headless_run_lines(session, HeadlessRunPhase::TurnEnded { finish })
+            .await;
         let projection = engine.read_projection_shared(session).await?;
-        let pending = Pending::of(&projection, finish);
+        let pending = Pending::of(&projection, finish, lines);
         if pending.is_empty() {
             if !completion_checked
                 && deadline.is_some_and(|d| d.remaining() > 2 * d.final_window())
@@ -142,7 +145,7 @@ async fn run_lead(
                 .take_notice(session)
                 .map(|stage| deadline.notice(stage, None))
         });
-        let notice = pending.notice(time.as_deref(), stage >= Stage::WrapUp);
+        let notice = pending.notice(time.as_deref());
         drop(projection);
         last_notice = Some(engine.inject_system_message(session, notice).await?);
     }
@@ -150,8 +153,8 @@ async fn run_lead(
 
 /// Why a lead turn that ended on its own must not end the run yet.
 struct Pending {
-    subagents: Vec<RosterEntry>,
-    unread_mail: u64,
+    /// `run.headless` lines of the bundles, in order.
+    work: Vec<String>,
     narration: Option<Narration>,
 }
 
@@ -171,43 +174,29 @@ enum Narration {
 }
 
 impl Pending {
-    fn of(projection: &Projection, finish: FinishReason) -> Self {
+    fn of(projection: &Projection, finish: FinishReason, work: Vec<String>) -> Self {
         Self {
-            subagents: live_subagents(projection),
-            unread_mail: unread_root_mail(projection),
+            work,
             narration: narration(projection, finish),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.subagents.is_empty() && self.unread_mail == 0 && self.narration.is_none()
+        self.work.is_empty() && self.narration.is_none()
     }
 
-    /// One notice listing every reason, most costly to leave first, after
-    /// the deadline notice `time` of a late stage.
-    fn notice(&self, time: Option<&str>, late_stage: bool) -> String {
+    /// One notice listing every reason, the bundles' pending work first,
+    /// after the deadline notice `time` of a late stage.
+    fn notice(&self, time: Option<&str>) -> String {
         let mut notice = String::new();
         if let Some(time) = time {
             notice.push_str(time);
             notice.push_str("\n\n");
         }
         notice.push_str("HEADLESS RUN — your turn ended, but the run is not finished:\n");
-        if !self.subagents.is_empty() {
-            notice.push_str(
-                "Subagents you started are still live (stopped and their work lost when the run ends):\n",
-            );
-            for entry in &self.subagents {
-                notice.push_str(&subagent_line(entry));
-                notice.push('\n');
-            }
-            notice.push_str(if late_stage {
-                "  → `archive` the subagents whose work you cannot integrate in the time left; `wait` briefly for the rest.\n"
-            } else {
-                "  → call `wait` to collect their reports and integrate the results, or `archive` the ones you no longer need.\n"
-            });
-        }
-        if self.unread_mail != 0 {
-            notice.push_str(&format!("Your inbox has {} unread message(s).\n  → Read and integrate the new mail before completing the run.\n", self.unread_mail));
+        for line in &self.work {
+            notice.push_str(line);
+            notice.push('\n');
         }
         match &self.narration {
             Some(Narration::Announces(quote)) => notice.push_str(&format!(
@@ -232,60 +221,6 @@ impl Pending {
         );
         notice
     }
-}
-
-/// The lead's direct subagents still on the team roster.
-fn live_subagents(projection: &Projection) -> Vec<RosterEntry> {
-    let team = team_projection(projection);
-    let members = members_projection(projection);
-    // Members linked to the `hya/workflow` projection's finished run (raw
-    // JSON: core has no Workflow types; CHR-43 replaces this read).
-    let run = &projection
-        .extensions
-        .get("hya/workflow")
-        .unwrap_or(&serde_json::Value::Null)["run"];
-    let parked: Vec<&serde_json::Value> = if run["status"]
-        .as_str()
-        .is_some_and(|status| status != "running")
-    {
-        run["stages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|stage| stage["members"].as_array())
-            .flatten()
-            .map(|linked| &linked["member"])
-            .collect()
-    } else {
-        Vec::new()
-    };
-    team.roster
-        .into_values()
-        .filter(|entry| scope::parent_path(&entry.handle) == Some(scope::ROOT_HANDLE))
-        .filter(|entry| !matches!(entry.status, RosterStatus::Done | RosterStatus::Failed))
-        .filter(|entry| {
-            // Finished Workflow actors stay parked for reuse; only busy ones
-            // represent work the lead still needs to collect.
-            entry.status != RosterStatus::Idle
-                || !members.iter().any(|member| {
-                    member.child == Some(entry.session)
-                        && parked
-                            .iter()
-                            .any(|linked| **linked == serde_json::json!(member.member))
-                })
-        })
-        .collect()
-}
-
-/// Mail that the supervisor would otherwise deliver in its next root turn.
-fn unread_root_mail(projection: &Projection) -> u64 {
-    let team = team_projection(projection);
-    let cursor = team
-        .roster
-        .get(scope::ROOT_HANDLE)
-        .map_or(0, |entry| entry.resident_cursor);
-    team.unread_incoming_mail(scope::ROOT_HANDLE, cursor)
-        .count() as u64
 }
 
 fn narration(projection: &Projection, finish: FinishReason) -> Option<Narration> {
@@ -587,19 +522,6 @@ fn called_any_tool(projection: &Projection, since: MessageId) -> bool {
         })
 }
 
-fn subagent_line(entry: &RosterEntry) -> String {
-    let status = match entry.status {
-        RosterStatus::Idle => "idle",
-        RosterStatus::Busy => "working",
-        RosterStatus::Done => "done",
-        RosterStatus::Failed => "failed",
-    };
-    match &entry.current_task {
-        Some(task) => format!("- {} ({status}: {task})", entry.handle),
-        None => format!("- {} ({status})", entry.handle),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
@@ -654,13 +576,6 @@ mod tests {
             content: format!("item {id}"),
             status,
         }
-    }
-
-    fn roster(handle: &str, status: RosterStatus) -> RosterEntry {
-        serde_json::from_value(serde_json::json!({
-            "handle": handle, "session": SessionId::new(), "status": status,
-        }))
-        .expect("roster fixture")
     }
 
     #[test]
@@ -867,101 +782,20 @@ mod tests {
                 vec![text("｜DSML｜ calls>")],
             )]),
             FinishReason::Stop,
+            Vec::new(),
         )
-        .notice(None, false);
+        .notice(None);
         assert!(notice.contains("(DSML)") && !notice.contains("｜DSML｜"));
     }
 
     #[test]
-    fn pending_holds_for_unread_mail_live_roster_and_active_workflow_only() {
-        // 1. Unread root mail holds exec open until cursor advances.
-        let mut ma = hya_tool::extension::MultiAgentExtensionState::default();
-        let mut ch = hya_tool::extension::ChannelsExtensionState::default();
-        let root = roster(scope::ROOT_HANDLE, RosterStatus::Idle);
-        ma.roster.insert(root.handle.clone(), root);
-        ch.mail.push(hya_tool::extension::MailMessage {
-            from: "main/worker".into(),
-            to: hya_proto::MailEndpoint::Handle(scope::ROOT_HANDLE.into()),
-            kind: hya_proto::MailKind::Message,
-            body: "result".into(),
-        });
-        ch.inboxes.insert(scope::ROOT_HANDLE.into(), vec![0]);
-        let mut proj = Projection::default();
-        proj.extensions.insert(
-            hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
-            serde_json::to_value(&ma).unwrap(),
-        );
-        proj.extensions.insert(
-            hya_tool::extension::BUNDLE_CHANNELS.into(),
-            serde_json::to_value(&ch).unwrap(),
-        );
-        let pending = Pending::of(&proj, FinishReason::Stop);
+    fn pending_holds_for_bundle_work_but_not_open_todos() {
+        let line = "Your inbox has 1 unread message(s).\n  → Read and integrate the new mail before completing the run.";
+        let idle = Projection::default();
+        let pending = Pending::of(&idle, FinishReason::Stop, vec![line.into()]);
         assert!(!pending.is_empty());
-        assert!(pending.notice(None, false).contains("1 unread message"));
-        ma.roster
-            .get_mut(scope::ROOT_HANDLE)
-            .unwrap()
-            .resident_cursor = 1;
-        proj.extensions.insert(
-            hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
-            serde_json::to_value(&ma).unwrap(),
-        );
-        assert!(Pending::of(&proj, FinishReason::Stop).is_empty());
-
-        // 2. Late-stage archive guidance & terminal roster entries & workflow actor parking.
-        let mut p2 = Projection::default();
-        let mut ma2 = hya_tool::extension::MultiAgentExtensionState::default();
-        let worker = roster("main/worker", RosterStatus::Idle);
-        ma2.roster.insert(worker.handle.clone(), worker);
-        p2.extensions.insert(
-            hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
-            serde_json::to_value(&ma2).unwrap(),
-        );
-        let late = Pending::of(&p2, FinishReason::Stop).notice(None, true);
-        assert!(late.contains("`archive` the subagents whose work you cannot integrate"));
-        assert!(!late.contains("HEADLESS RUN — FINAL"));
-        for status in [RosterStatus::Done, RosterStatus::Failed] {
-            let entry = roster("main/worker", status);
-            ma2.roster.insert(entry.handle.clone(), entry);
-            p2.extensions.insert(
-                hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
-                serde_json::to_value(&ma2).unwrap(),
-            );
-            assert!(live_subagents(&p2).is_empty(), "{status:?}");
-        }
-
-        let mut p3 = Projection::default();
-        let mut ma3 = hya_tool::extension::MultiAgentExtensionState::default();
-        let stage_worker = roster("main/stage", RosterStatus::Idle);
-        let member = hya_proto::MemberId::new();
-        ma3.members.push(
-            serde_json::from_value(serde_json::json!({
-                "member": member, "child": stage_worker.session, "subagent_type": "worker",
-                "description": "stage", "depth": 1, "status": "done"
-            }))
-            .unwrap(),
-        );
-        ma3.roster.insert(stage_worker.handle.clone(), stage_worker);
-        p3.extensions.insert(
-            hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
-            serde_json::to_value(&ma3).unwrap(),
-        );
-        let mut run = serde_json::json!({
-            "id": "0190f5a0-0000-7000-8000-000000000001",
-            "workflow": {"source": "test", "name": "test", "revision": "00".repeat(32)},
-            "request_hash": "test", "owner": hya_proto::OwnerRunId::new(),
-            "status": "completed", "stages": [{
-                "id": "stage", "agent": "worker", "mode": "once", "level": 0,
-                "status": "completed", "members": [{"member": member, "role": "worker", "iteration": 0}]
-            }]
-        });
-        p3.extensions
-            .insert("hya/workflow".into(), serde_json::json!({ "run": run }));
-        assert!(live_subagents(&p3).is_empty());
-        run["status"] = "running".into();
-        p3.extensions
-            .insert("hya/workflow".into(), serde_json::json!({ "run": run }));
-        assert_eq!(live_subagents(&p3).len(), 1);
+        assert!(pending.notice(None).contains("1 unread message"));
+        assert!(Pending::of(&idle, FinishReason::Stop, Vec::new()).is_empty());
 
         // Open todos do not hold runs open.
         let mut p4 = with_messages(vec![message(
@@ -969,7 +803,7 @@ mod tests {
             vec![text("Now let me run it:")],
         )]);
         p4.session.todos = Some(vec![todo("3", TodoStatus::Pending)]);
-        let notice = Pending::of(&p4, FinishReason::Stop).notice(None, false);
+        let notice = Pending::of(&p4, FinishReason::Stop, Vec::new()).notice(None);
         assert!(
             notice.starts_with("HEADLESS RUN")
                 && notice.contains("\"Now let me run it:\"")
@@ -1019,148 +853,6 @@ mod tests {
         assert_eq!(passing, 135);
         assert!(unexpected.is_empty(), "{}", unexpected.join("\n---\n"));
         assert_eq!(hit.len(), REVIEWED.len());
-    }
-
-    #[tokio::test]
-    async fn outgoing_directive_does_not_extend_headless_run_after_archive() {
-        use hya_provider::{DevProvider, Provider, ProviderRouter};
-        use std::sync::{Arc, OnceLock, Weak};
-        struct SpawnAndArchive {
-            context: OnceLock<(
-                Weak<SessionEngine>,
-                Weak<ResidentSupervisor>,
-                SessionId,
-                AgentSpec,
-            )>,
-            spawned: std::sync::atomic::AtomicBool,
-        }
-        #[async_trait::async_trait]
-        impl Provider for SpawnAndArchive {
-            fn id(&self) -> &str {
-                "hya"
-            }
-            fn capabilities(
-                &self,
-                model: &hya_proto::ModelRef,
-            ) -> Option<hya_provider::Capabilities> {
-                DevProvider::new().capabilities(model)
-            }
-            async fn stream(
-                &self,
-                req: hya_provider::CompletionRequest,
-                session: SessionId,
-                message: MessageId,
-            ) -> Result<hya_provider::EventStream, hya_provider::ProviderError> {
-                let (engine, supervisor, root, agent) = self.context.get().unwrap();
-                if session == *root && !self.spawned.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
-                    let engine = engine.upgrade().unwrap();
-                    let supervisor = supervisor.upgrade().unwrap();
-                    let binding = engine.bind_runtime(&agent.workdir).unwrap();
-                    let resources = binding.agent_resource_policy(agent.name.as_str()).unwrap();
-                    let (_, handle) = supervisor
-                        .spawn_resident(
-                            *root,
-                            agent.clone(),
-                            (binding, Arc::from([]), resources, None),
-                            "task directive".into(),
-                            None,
-                            None,
-                        )
-                        .await
-                        .unwrap();
-                    supervisor
-                        .archive_member(*root, &handle, "no longer needed")
-                        .await
-                        .unwrap();
-                }
-                DevProvider::new().stream(req, session, message).await
-            }
-        }
-        let provider = Arc::new(SpawnAndArchive {
-            context: OnceLock::new(),
-            spawned: false.into(),
-        });
-        let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").unwrap();
-        let catalog = Arc::new(
-            hya_engine::AgentCatalog::new(Arc::new(
-                hya_bundle::BundleCatalog::from_verified_catalogs(&[multi_agent]).unwrap(),
-            ))
-            .unwrap(),
-        );
-        let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
-            catalog,
-        ));
-        let (permission, _) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-        let engine = Arc::new(SessionEngine::new(
-            hya_store::SessionStore::connect_memory().await.unwrap(),
-            Arc::new(ProviderRouter::new().with(provider.clone())),
-            runtime,
-            permission,
-            hya_engine::EventBus::default(),
-        ));
-        let agent = AgentSpec {
-            name: hya_proto::AgentName::new("hya-task"),
-            model: hya_proto::ModelRef::new("hya/offline"),
-            workdir: "/tmp".into(),
-            system_prompt: String::new(),
-            reasoning: None,
-        };
-        let root = engine
-            .create(hya_engine::CreateSession {
-                parent: None,
-                agent: agent.name.clone(),
-                model: agent.model.clone(),
-                workdir: "/tmp".into(),
-                project: None,
-                kind: hya_proto::SessionKind::Project,
-            })
-            .await
-            .unwrap();
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        assert!(
-            provider
-                .context
-                .set((
-                    Arc::downgrade(&engine),
-                    Arc::downgrade(&supervisor),
-                    root,
-                    agent.clone()
-                ))
-                .is_ok()
-        );
-        let prompt = engine
-            .admit_user_prompt(root, "finish the task".into())
-            .await
-            .unwrap();
-        run_lead(
-            &engine,
-            &supervisor,
-            root,
-            &agent,
-            CancellationToken::new(),
-            prompt,
-        )
-        .await
-        .unwrap();
-        let projection = engine.read_projection(root).await.unwrap();
-        assert!(!team_projection(&projection).archived.is_empty());
-        assert_eq!(
-            projection
-                .session
-                .messages
-                .iter()
-                .filter(|m| m.role == Role::Assistant)
-                .count(),
-            1
-        );
-        supervisor
-            .drain(
-                hya_proto::FinishCause::Shutdown,
-                std::time::Duration::from_secs(2),
-            )
-            .await;
     }
 
     fn apply_step(projection: &mut Projection, message: MessageId, step: u32) {

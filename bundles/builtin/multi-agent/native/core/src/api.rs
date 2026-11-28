@@ -29,7 +29,14 @@ impl MultiAgentBundleApiHandler {
     /// Construct the bundle API handler bound to `service`.
     #[must_use]
     pub fn new(service: Arc<MultiAgentService>) -> Self {
-        let endpoints = vec![
+        let endpoints = user_endpoints();
+        Self { service, endpoints }
+    }
+}
+
+/// `/members`, `/archive`, and `/steer`, session-scoped and global.
+fn user_endpoints() -> Vec<NativeApiEndpoint> {
+    vec![
             NativeApiEndpoint {
                 id: "list_members".to_owned(),
                 method: ApiMethod::Get,
@@ -72,9 +79,7 @@ impl MultiAgentBundleApiHandler {
                 path: "/steer".to_owned(),
                 description: "Steer a subagent session specified via `{\"session\": \"<id>\", \"text\": \"...\"}`.".to_owned(),
             },
-        ];
-        Self { service, endpoints }
-    }
+    ]
 }
 
 fn resolve_target_session(
@@ -198,8 +203,9 @@ impl NativeBundleApiHandler for MultiAgentBundleApiHandler {
     }
 }
 
-/// Session-scoped endpoints over the supervisor: what Workflow and
-/// `hya/agent-channels` call, and the user's member controls.
+/// Endpoints over the supervisor: what Workflow and `hya/agent-channels`
+/// call (session-scoped), and the user's `/members`, `/archive` and
+/// `/steer` (session-scoped or global with a `session` parameter).
 ///
 /// `{member}` path parameters take the member's session id or its
 /// percent-encoded handle. The caller's fence is the session's own live
@@ -267,18 +273,14 @@ impl SupervisorApiHandler {
                 "Revive an archived member of the session's team; replies `{revived}`.",
             ),
             endpoint(
-                "members_archive",
+                "members_release",
                 ApiMethod::Post,
-                "/members/archive",
-                "Archive the session (a subagent) for the user.",
-            ),
-            endpoint(
-                "members_steer",
-                ApiMethod::Post,
-                "/members/steer",
-                "Steer the session (a subagent) with user mail `{text}`.",
+                "/members/{member}/release",
+                "Release a parked member: its finished driver no longer waits on it.",
             ),
         ];
+        let mut endpoints = endpoints;
+        endpoints.extend(user_endpoints());
         Self {
             supervisor,
             endpoints,
@@ -477,7 +479,23 @@ impl SupervisorApiHandler {
                     .await?;
                 Ok(json!({ "revived": revived }))
             }
-            "members_archive" => {
+            "members_release" => {
+                let (root, handle, _) = self.member(session, &param("member")?).await?;
+                supervisor.release_member(root, &handle);
+                Ok(json!({}))
+            }
+            "list_members" | "list_members_global" => {
+                let host = supervisor.host()?;
+                let snapshot = MultiAgentService::list_members(host.as_ref(), session).await?;
+                Ok(json!({
+                    "session": snapshot.session,
+                    "root": snapshot.root,
+                    "members": snapshot.members,
+                    "roster": snapshot.roster,
+                    "archived": snapshot.archived,
+                }))
+            }
+            "archive_subagent" | "archive_subagent_global" => {
                 let receipt = supervisor.archive_subagent(session).await?;
                 Ok(json!({
                     "handle": receipt.handle,
@@ -485,13 +503,14 @@ impl SupervisorApiHandler {
                     "descendants": receipt.descendants,
                 }))
             }
-            "members_steer" => {
+            "steer_subagent" | "steer_subagent_global" => {
                 let text = request
                     .body
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                supervisor.steer_subagent(session, text).await
+                let receipt = supervisor.steer_subagent(session, text).await?;
+                Ok(json!({ "from": receipt.get("from").cloned().unwrap_or(Value::Null) }))
             }
             other => Err(HostError::NotFound(format!(
                 "unknown multi-agent endpoint `{other}`"
@@ -514,12 +533,9 @@ impl NativeBundleApiHandler for SupervisorApiHandler {
         &self,
         request: NativeBundleApiRequest,
     ) -> Result<NativeBundleApiReply, HostError> {
-        let Some(session) = request.session else {
-            return Ok(error_reply(
-                400,
-                "invalid_argument",
-                "a session scope is required",
-            ));
+        let session = match resolve_target_session(&request) {
+            Ok(session) => session,
+            Err(reply) => return Ok(reply),
         };
         Ok(match self.route(&request, session).await {
             Ok(body) => NativeBundleApiReply { status: 200, body },

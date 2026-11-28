@@ -257,19 +257,11 @@ async fn cmd_exec(
             (task, done_tx, final_scope)
         });
         let cancel = CancellationToken::new();
-        let resident_supervisor = built.resident_supervisor();
         let (turn, stop) = run_until_stopped(
             built,
             &mut signals,
             &cancel,
-            run_headless_lead(
-                &engine,
-                &resident_supervisor,
-                session,
-                agent,
-                cancel.clone(),
-                prompt,
-            ),
+            run_headless_lead(&engine, session, agent, cancel.clone(), prompt),
         )
         .await;
         hya_tool::deadline::shutdown_background_jobs().await;
@@ -1054,28 +1046,40 @@ mod tests {
             })
             .await
             .unwrap();
-        let _drivers = built
-            .resident_supervisor()
-            .start_recovered_headless(root)
-            .await
-            .unwrap();
-        let binding = engine.bind_runtime(&agent.workdir).unwrap();
-        let worker = engine
-            .agent_spec_for_binding(&binding, &agent, "hya-scout")
-            .unwrap();
-        let resources = binding.agent_resource_policy("hya-scout").unwrap();
-        let (child, _) = built
-            .resident_supervisor()
-            .spawn_resident(
-                root,
-                worker,
-                (binding, Arc::from([]), resources, None),
-                "member work".into(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+        engine
+            .headless_run_lines(root, hya_runtime_abi::HeadlessRunPhase::Start)
+            .await;
+        engine.notify_runtime_restored().await;
+        let host = built.host_runtime();
+        let members = |method, path: String, body| {
+            let host = Arc::clone(&host);
+            async move {
+                host.extension_registry()
+                    .invoke_bundle_api(hya_runtime_abi::BundleApiInvocation {
+                        bundle: "hya/multi-agent".into(),
+                        method,
+                        session: Some(root),
+                        path,
+                        query: Default::default(),
+                        body,
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let spawned = members(
+            hya_bundle::ApiMethod::Post,
+            "/members/spawn".into(),
+            serde_json::json!({ "caller": agent.name, "agent": "hya-scout", "label": "member work" }),
+        )
+        .await;
+        assert_eq!(spawned.status, 200, "{}", spawned.body);
+        let child: SessionId = serde_json::from_value(spawned.body["session"].clone()).unwrap();
+        let _activation = tokio::spawn(members(
+            hya_bundle::ApiMethod::Post,
+            format!("/members/{child}/activate"),
+            serde_json::json!({ "directive": "member work" }),
+        ));
         let prompt = engine
             .admit_user_prompt(root, "root work".into())
             .await

@@ -120,11 +120,14 @@ fn apply_created(team: &mut TeamProjection, events: &[ExtensionEvent]) {
     }
 }
 
+/// Decisions retried on a moved root log before `send` gives up.
+const MAX_CONFLICTS: u32 = 16;
+
 /// Send `request` as `from_session`.
 ///
 /// The channels created on first use and the mail commit in one batch
-/// expecting the root log unchanged since the decision; a `Conflict` is
-/// retried once.
+/// expecting the root log unchanged since the decision; a `Conflict`
+/// decides again, up to [`MAX_CONFLICTS`] times.
 ///
 /// # Errors
 /// Authorization refusals ([`HostError::InvalidInput`]), a refused revival,
@@ -140,12 +143,14 @@ pub async fn send(
     }
     let from = AgentChannelsService::resolve_handle(host, root, from_session).await?;
     let mut revived = false;
-    let mut retried = false;
+    let mut conflicts = 0;
     loop {
         match attempt(host, root, from_session, &from, &request, revived).await {
             Ok(Attempt::Sent(reply)) => return Ok(reply),
             Ok(Attempt::Revived) => revived = true,
-            Err(HostError::Conflict(_)) if !retried => retried = true,
+            // The team's own writes (registrations, activity) move the root
+            // log while members start; decide again on the new log.
+            Err(HostError::Conflict(_)) if conflicts < MAX_CONFLICTS => conflicts += 1,
             Err(error) => return Err(error),
         }
     }

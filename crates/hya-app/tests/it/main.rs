@@ -16,8 +16,6 @@ mod project_bundle_install;
 mod project_bundles;
 mod project_plugins;
 mod provider_control;
-mod public_delete;
-mod resident_lifecycle;
 mod runtime;
 mod skill;
 mod spawn_admission;

@@ -1162,10 +1162,11 @@ async fn service_lifecycle_bundle_api_and_wait_work_over_host_runtime() {
 
 #[tokio::test]
 async fn native_tools_validate_schemas_and_execute() {
+    let supervisor = crate::Supervisor::new();
     let list = ListAgentsTool;
-    let task = TaskTool;
-    let search = SearchAgentTool::new(Arc::new(MultiAgentService::new()));
-    let archive = ArchiveTool;
+    let task = TaskTool::new(Arc::clone(&supervisor));
+    let search = SearchAgentTool::new(Arc::clone(&supervisor));
+    let archive = ArchiveTool::new(supervisor);
     assert_eq!(list.name(), "list_agents");
     assert_eq!(task.name(), "task");
     assert_eq!(search.name(), "search_agent");
@@ -1331,30 +1332,4 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
         MultiAgentService::search_archived(&*host, stray, "").await,
         Err(HostError::InvalidInput(_))
     ));
-
-    // The `search_agent` tool reads the same rows through the started service.
-    let service = Arc::new(MultiAgentService::new());
-    service.start(host.clone()).await.unwrap();
-    let permission = PermissionPlane::new(PermissionRules::new(Vec::new()))
-        .0
-        .with_invocation_model(PermissionModel::Danger);
-    let mut ctx = ToolCtx::new(std::env::temp_dir(), permission, CancellationToken::new());
-    ctx.session = Some(root);
-    let out = SearchAgentTool::new(Arc::clone(&service))
-        .execute(&ctx, json!({ "query": "wire" }))
-        .await
-        .unwrap();
-    assert_eq!(out["title"], json!("1 archived agent(s)"));
-    assert_eq!(
-        out["agents"],
-        json!([{
-            "handle": "main/hya-task-amiya",
-            "agent_type": "hya-task",
-            "session": worker.to_string(),
-            "goal": "Goal Fix the quartz parser",
-            "pending": "Pending tasks wire tests",
-            "degraded": false,
-        }])
-    );
-    service.stop().await.unwrap();
 }

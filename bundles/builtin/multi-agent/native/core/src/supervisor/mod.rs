@@ -554,6 +554,11 @@ impl Supervisor {
         lock(&self.released).get(&root).cloned().unwrap_or_default()
     }
 
+    /// Workflow finished with the parked member `handle` of `root`.
+    pub fn release_member(&self, root: SessionId, handle: &str) {
+        self.set_released(root, handle, true);
+    }
+
     pub(crate) fn set_released(&self, root: SessionId, handle: &str, released: bool) {
         let mut map = lock(&self.released);
         let handles = map.entry(root).or_default();

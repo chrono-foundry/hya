@@ -9,13 +9,10 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use hya_bundle::ChannelTemplateKind;
 use hya_proto::{
-    ActorClaim, AgentName, ChannelKind, ChannelPolicySnapshot, Event, MailEndpoint, MailKind,
-    RosterStatus, SessionId, SubagentMode, scope,
+    ActorClaim, AgentName, ChannelKind, ChannelPolicySnapshot, Event, MailKind, RosterStatus,
+    SessionId, SubagentMode, scope,
 };
-use hya_runtime_abi::{
-    HostError, HostRuntime, MemberMailRevivalRequest, NativeService, ServiceHealth,
-};
-use hya_tool::MailReceipt;
+use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
 use hya_tool::extension::{
     BUNDLE_CHANNELS, BUNDLE_MULTI_AGENT, ChannelProjection, ExtensionEvent, TeamProjection,
     team_projection,
@@ -326,7 +323,7 @@ impl AgentChannelsService {
         let root = Self::team_root(runtime, session).await?;
         let handle = Self::resolve_handle(runtime, root, session).await?;
         // Taken before the projection snapshot: mail arriving later stays owed.
-        let mark = runtime.turn_runner().mail_mark(session);
+        let mark = crate::team_contract::mail_mark(runtime, session)?;
         let projection = runtime.session_store().read_projection(root).await?;
         let team = team_projection(&projection);
         let (normalized, channel_state, warning) = resolve_channel_read(&team, &handle, channel)?;
@@ -360,9 +357,7 @@ impl AgentChannelsService {
             .await?;
             let _ = runtime.event_bus().publish(env);
             if showed_all_unread && let Some(mark) = mark {
-                runtime
-                    .turn_runner()
-                    .notify_mail_consumed(session, mark, incoming);
+                crate::team_contract::mail_consumed(runtime, session, mark, incoming);
             }
         }
         Ok(ChannelHistoryRead {
@@ -371,191 +366,6 @@ impl AgentChannelsService {
             unread_remaining: 0,
             warning,
         })
-    }
-
-    /// Send mail from `from_session` to a handle or `#channel`, enforcing
-    /// channel policy, membership, resident claim liveness, user-stop guards,
-    /// and archived-child revival.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send(
-        runtime: &dyn HostRuntime,
-        from_session: SessionId,
-        to: MailEndpoint,
-        kind: MailKind,
-        body: String,
-        actor_claim: Option<ActorClaim>,
-        channel_policy: Option<ChannelPolicySnapshot>,
-        user_steer: bool,
-    ) -> Result<MailReceipt, HostError> {
-        let root = Self::team_root(runtime, from_session).await?;
-        let from = Self::resolve_handle(runtime, root, from_session).await?;
-        let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection);
-        let channel = match to {
-            MailEndpoint::Channel(channel) => channel.trim().to_string(),
-            MailEndpoint::Handle(handle) => team.resolve_dm(&from, &handle).ok_or_else(|| {
-                mail_rejected(
-                    &from,
-                    &format!("direct:{handle}"),
-                    "no DM channel with that target; run `list_channel` to see your channels",
-                )
-            })?,
-        };
-        let to = MailEndpoint::Channel(channel.clone());
-
-        if !user_steer {
-            let peer = team
-                .channels
-                .get(&channel)
-                .filter(|state| state.kind == ChannelKind::Dm && state.members.contains(&from))
-                .and_then(|state| state.members.iter().find(|member| **member != from))
-                .cloned();
-            if let Some(peer) = peer
-                && peer
-                    .strip_prefix(from.as_str())
-                    .is_some_and(|rest| rest.starts_with(scope::PATH_SEPARATOR))
-                && runtime.turn_runner().is_member_stopped_by_user(root, &peer)
-            {
-                return Err(HostError::InvalidInput(format!(
-                    "the user stopped `{peer}`; it stays stopped until the user prompts or steers it. Do not try to restart it: tell the user what you need from it instead"
-                )));
-            }
-        }
-
-        let (kind, recipients) = match authorize_channel_mail(
-            runtime,
-            root,
-            &team,
-            &from,
-            &channel,
-            kind,
-            channel_policy,
-        )
-        .await?
-        {
-            MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
-            MailAuthOutcome::ReviveDirectChild { target } => {
-                drop(projection);
-                let recipients = runtime
-                    .turn_runner()
-                    .revive_archived_member_with_mail(MemberMailRevivalRequest {
-                        root,
-                        from_session,
-                        from_handle: from.clone(),
-                        target_handle: target,
-                        channel: channel.clone(),
-                        kind,
-                        body,
-                        actor_claim,
-                    })
-                    .await?;
-                return Ok(MailReceipt {
-                    from,
-                    to,
-                    recipients,
-                });
-            }
-        };
-        drop(projection);
-
-        let envelope = append_extension(
-            runtime,
-            root,
-            ExtensionEvent::MailSent {
-                session: root,
-                from: from.clone(),
-                to: to.clone(),
-                kind,
-                body,
-            },
-            actor_claim,
-        )
-        .await?;
-        let _ = runtime.event_bus().publish(envelope);
-        Ok(MailReceipt {
-            from,
-            to,
-            recipients,
-        })
-    }
-
-    /// Post a one-way announcement to the unit the acting agent leads.
-    pub async fn announce(
-        runtime: &dyn HostRuntime,
-        from_session: SessionId,
-        body: String,
-        actor_claim: Option<ActorClaim>,
-        channel_policy: Option<ChannelPolicySnapshot>,
-    ) -> Result<MailReceipt, HostError> {
-        let root = Self::team_root(runtime, from_session).await?;
-        let from = Self::resolve_handle(runtime, root, from_session).await?;
-        let projection = runtime.session_store().read_projection(root).await?;
-        let Some(group) = team_projection(&projection)
-            .channels
-            .iter()
-            .find(|(_, channel)| {
-                channel.kind == ChannelKind::Group && channel.unit.as_deref() == Some(from.as_str())
-            })
-            .map(|(key, _)| key.clone())
-        else {
-            return Err(HostError::InvalidInput(
-                "you do not lead a unit yet; broadcast reaches your direct reports only"
-                    .to_string(),
-            ));
-        };
-        drop(projection);
-        Self::send(
-            runtime,
-            from_session,
-            MailEndpoint::Channel(group),
-            MailKind::Announcement,
-            body,
-            actor_claim,
-            channel_policy,
-            false,
-        )
-        .await
-    }
-
-    /// Send on the acting agent's default channel: the unit group pipe it leads,
-    /// else its parent DM pair.
-    pub async fn send_default(
-        runtime: &dyn HostRuntime,
-        from_session: SessionId,
-        body: String,
-        actor_claim: Option<ActorClaim>,
-        channel_policy: Option<ChannelPolicySnapshot>,
-    ) -> Result<MailReceipt, HostError> {
-        let root = Self::team_root(runtime, from_session).await?;
-        let from = Self::resolve_handle(runtime, root, from_session).await?;
-        let projection = runtime.session_store().read_projection(root).await?;
-        let leads_unit = team_projection(&projection)
-            .channels
-            .iter()
-            .any(|(_, channel)| {
-                channel.kind == ChannelKind::Group && channel.unit.as_deref() == Some(from.as_str())
-            });
-        drop(projection);
-        if leads_unit {
-            return Self::announce(runtime, from_session, body, actor_claim, channel_policy).await;
-        }
-        if let Some(parent) = scope::parent_path(&from) {
-            return Self::send(
-                runtime,
-                from_session,
-                MailEndpoint::Handle(parent.to_string()),
-                MailKind::Message,
-                body,
-                actor_claim,
-                channel_policy,
-                false,
-            )
-            .await;
-        }
-        Err(HostError::InvalidInput(
-            "no default channel: you neither lead a unit nor report to one; address a channel explicitly with `#channel` or a peer handle"
-                .to_string(),
-        ))
     }
 
     /// Inspect `session`'s durable inbox past its acknowledged cursor and prepare
@@ -570,7 +380,7 @@ impl AgentChannelsService {
         let Ok(root) = Self::team_root(runtime, session).await else {
             return Ok(None);
         };
-        let mark = runtime.turn_runner().mail_mark(session).unwrap_or(0);
+        let mark = crate::team_contract::mail_mark(runtime, session)?.unwrap_or(0);
         let projection = runtime.session_store().read_projection(root).await?;
         let team = team_projection(&projection);
         let Some(entry) = team.roster.values().find(|entry| entry.session == session) else {
@@ -587,10 +397,7 @@ impl AgentChannelsService {
         if through <= baseline {
             return Ok(None);
         }
-        let policy = runtime
-            .turn_runner()
-            .session_channel_policy(session)
-            .await?;
+        let policy = crate::team_contract::policy(runtime, session)?;
         let (_, channel_roles) = channel_topology(&team, &handle);
         let consumed_incoming = team
             .unread_incoming_mail(&handle, baseline)
