@@ -1194,6 +1194,54 @@ impl HostTurnRunner for AppHostRuntime {
         Ok(extract_turn_outcome(session, &projection))
     }
 
+    async fn run_user_tool_call(
+        &self,
+        session: SessionId,
+        tool: String,
+        input: Value,
+    ) -> Result<TurnOutcome, HostError> {
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let meta = self
+                .session_metadata(session)
+                .await?
+                .ok_or_else(|| HostError::NotFound(format!("session `{session}` was not found")))?;
+            let agent = AgentSpec {
+                name: meta
+                    .agent
+                    .unwrap_or_else(|| self.default_agent.name.clone()),
+                model: meta
+                    .model
+                    .unwrap_or_else(|| self.default_agent.model.clone()),
+                system_prompt: self.default_agent.system_prompt.clone(),
+                workdir: meta
+                    .workdir
+                    .filter(|workdir| !workdir.is_empty())
+                    .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from),
+                reasoning: self.default_agent.reasoning,
+            };
+            engine
+                .run_user_tool_call(
+                    session,
+                    &agent,
+                    hya_proto::ToolName::new(tool),
+                    input,
+                    CancellationToken::new(),
+                )
+                .await
+                .map_err(|error| match error {
+                    CoreError::TurnAlreadyActive { .. } => HostError::Conflict(error.to_string()),
+                    other => map_turn_error(other),
+                })?;
+            let projection = engine
+                .read_projection_shared(session)
+                .await
+                .map_err(map_core_error)?;
+            Ok(extract_turn_outcome(session, &projection))
+        })
+        .await
+    }
+
     async fn spawn_session_and_run(
         &self,
         request: TurnSpawnRequest,

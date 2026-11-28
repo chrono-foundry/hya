@@ -1,4 +1,5 @@
-//! Bundle-driven turns (`HostTurnRunner::run_turn`) and agent model
+//! Bundle-driven turns (`HostTurnRunner::run_turn`), the user's own tool
+//! calls (`HostTurnRunner::run_user_tool_call`), and agent model
 //! resolution (`HostCatalogReader::resolve_agent_model`) on the app host.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -216,4 +217,43 @@ async fn resolve_agent_model_follows_the_task_spawn_precedence() {
         Err(HostError::InvalidInput(_))
     ));
     fx.built.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn user_tool_call_runs_without_asking_and_refuses_a_busy_session() {
+    let fx = fixture().await;
+    let file = std::env::temp_dir().join(format!("hya-own-call-{}.txt", fx.root));
+    let command = format!("printf own > '{}'", file.display());
+
+    // The default policy asks for `bash`; the user's own command does not.
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fx.host.turn_runner().run_user_tool_call(
+            fx.root,
+            "bash".into(),
+            serde_json::json!({ "command": command }),
+        ),
+    )
+    .await
+    .expect("an own call never waits on an ask")
+    .unwrap();
+    assert_eq!(outcome.session, fx.root);
+    assert_eq!(outcome.finish_reason, Some(hya_proto::FinishReason::Stop));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "own");
+    std::fs::remove_file(&file).unwrap();
+
+    let _active = fx.built.engine().try_begin_turn(fx.root).unwrap();
+    let refused = fx
+        .host
+        .turn_runner()
+        .run_user_tool_call(
+            fx.root,
+            "bash".into(),
+            serde_json::json!({ "command": "true" }),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(HostError::Conflict(_))),
+        "{refused:?}"
+    );
 }
