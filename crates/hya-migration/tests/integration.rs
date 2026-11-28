@@ -1689,6 +1689,60 @@ fn config_migration_merges_with_existing_bundle_config_and_rollback_restores_bot
 }
 
 #[test]
+fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
+    use hya_migration::config_v1_to_v2::{apply_config_plan, plan_config_migration};
+
+    let migrated = |name: &str, yaml: &str| {
+        let ws = TempWorkspace::new(name);
+        let cfg_path = ws.root.join("config.yaml");
+        fs::write(&cfg_path, yaml).unwrap();
+        let plan = plan_config_migration(&cfg_path).unwrap();
+        apply_config_plan(&plan, false).unwrap();
+        let config: serde_norway::Value =
+            serde_norway::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        (config, plan.notes)
+    };
+    let enabled = |config: &serde_norway::Value| -> Vec<String> {
+        config["bundles"]["builtin"]["enable"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A bare config keeps its moved providers (and model overrides) routable.
+    let (config, notes) = migrated(
+        "bare-moved",
+        "bundles:\n  builtin:\n    profile: bare\n    enable: [hya/plan]\nproviders:\n  claude:\n    kind: anthropic\n    base_url: https://api.anthropic.com/v1\n    models: [claude-sonnet-4-6]\n  gw:\n    kind: openai\n    base_url: https://gw.example/v1\n    models:\n      - gpt-5\n      - id: codex\n        kind: openai-codex\n",
+    );
+    assert_eq!(
+        enabled(&config),
+        ["hya/plan", "hya/provider-anthropic", "hya/provider-openai"]
+    );
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.contains("now provides a provider kind"))
+            .count(),
+        2
+    );
+
+    // Full configs already enable every provider bundle; bare configs on core kinds need none.
+    let (config, _) = migrated(
+        "full-moved",
+        "providers:\n  claude:\n    kind: anthropic\n    base_url: https://x/v1\n    models: [m]\n",
+    );
+    assert_eq!(config["bundles"]["builtin"]["profile"].as_str(), Some("full"));
+    assert!(enabled(&config).is_empty());
+    let (config, _) = migrated(
+        "bare-core",
+        "bundles:\n  builtin:\n    profile: bare\nproviders:\n  gw:\n    kind: openai\n    base_url: https://x/v1\n    models: [m]\n",
+    );
+    assert!(config["bundles"]["builtin"].get("enable").is_none());
+}
+
+#[test]
 fn tui_v1_binary_layout_upgrades_to_v4_with_dynamic_extension_panes() {
     use hya_migration::tui_v1_to_v2::migrate_pane_layout_value;
 

@@ -309,6 +309,7 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
     // Remap legacy bundle IDs in `bundles.builtin.{enable,disable}`, or ensure a
     // default `bundles.builtin` block exists so v2 config is self-documenting.
     remap_bundles_section(&mut root, &mut notes);
+    enable_moved_provider_bundles(&mut root, &mut notes);
 
     // Emit `schema_version: 2` first, preserving remaining top-level key order.
     root.remove(Value::String("schema_version".to_owned()));
@@ -459,6 +460,67 @@ fn remap_bundles_section(root: &mut Mapping, notes: &mut Vec<String>) {
                 }
             }
         }
+    }
+}
+
+/// Provider kinds that 0.52 serves from a provider bundle instead of the core.
+const MOVED_PROVIDER_KINDS: [(&str, &str); 5] = [
+    ("anthropic", "hya/provider-anthropic"),
+    ("google", "hya/provider-google"),
+    ("openai-response", "hya/provider-openai"),
+    ("openai-codex", "hya/provider-openai"),
+    ("grok-build", "hya/provider-grok"),
+];
+
+/// A bare selection no longer reaches the kinds that moved into provider
+/// bundles, so keep a bare config's providers working by enabling the bundle
+/// of every moved kind its providers or models use.
+fn enable_moved_provider_bundles(root: &mut Mapping, notes: &mut Vec<String>) {
+    let key = |name: &str| Value::String(name.to_owned());
+    let mut kinds = Vec::new();
+    if let Some(providers) = root.get(key("providers")).and_then(Value::as_mapping) {
+        for provider in providers.values().filter_map(Value::as_mapping) {
+            kinds.extend(provider.get(key("kind")).and_then(Value::as_str));
+            if let Some(models) = provider.get(key("models")).and_then(Value::as_sequence) {
+                kinds.extend(
+                    models
+                        .iter()
+                        .filter_map(Value::as_mapping)
+                        .filter_map(|model| model.get(key("kind")).and_then(Value::as_str)),
+                );
+            }
+        }
+    }
+    let needed: Vec<&str> = MOVED_PROVIDER_KINDS
+        .iter()
+        .filter(|(kind, _)| kinds.contains(kind))
+        .map(|(_, bundle)| *bundle)
+        .collect();
+    let Some(builtin) = root
+        .get_mut(key("bundles"))
+        .and_then(Value::as_mapping_mut)
+        .and_then(|bundles| bundles.get_mut(key("builtin")))
+        .and_then(Value::as_mapping_mut)
+    else {
+        return;
+    };
+    if builtin.get(key("profile")).and_then(Value::as_str) != Some("bare") || needed.is_empty() {
+        return;
+    }
+    let enable = builtin
+        .entry(key("enable"))
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    let Some(enable) = enable.as_sequence_mut() else {
+        return;
+    };
+    for bundle in needed {
+        if enable.iter().any(|id| id.as_str() == Some(bundle)) {
+            continue;
+        }
+        enable.push(Value::String(bundle.to_owned()));
+        notes.push(format!(
+            "bundles.builtin.enable: added `{bundle}`, which now provides a provider kind this bare config uses"
+        ));
     }
 }
 
