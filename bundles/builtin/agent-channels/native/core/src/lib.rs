@@ -17,6 +17,10 @@ use std::sync::Arc;
 
 /// Native HTTP/gRPC `BundleApi` read endpoints for `hya/agent-channels`.
 pub mod api;
+/// String contracts with `hya/multi-agent`.
+pub mod contract;
+/// Admission policy snapshot and headless unread-mail line.
+pub mod contract_hook;
 /// Mail-only `read` wrapper and its channel marker tool.
 pub mod coordination;
 /// Native `tool.execute.after` unread-mail steer hook.
@@ -27,8 +31,14 @@ pub mod mail;
 pub mod policy;
 /// Durable `Event::Extension` projection reducer for `hya/agent-channels`.
 pub mod reducer;
+/// `POST /send`: the send path for other bundles.
+pub mod send;
 /// Managed [`hya_runtime_abi::NativeService`] owning mailbox & channel operations.
 pub mod service;
+/// Transient-state and API calls to the team supervisor.
+pub mod team_contract;
+/// Reducer observing `hya/multi-agent` roster facts.
+pub mod team_reducer;
 /// Model tools: `send`, `list_channel`, `report`, and mail-aware `wait`.
 pub mod tools;
 /// Native `channel://` [`hya_runtime_abi::UriSchemaHandler`].

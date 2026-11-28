@@ -60,6 +60,7 @@ struct MockHost {
     transient: Mutex<HashMap<(SessionId, String, String), Value>>,
     staged: Mutex<Vec<StagedMock>>,
     revivals: Mutex<Vec<MemberMailRevivalRequest>>,
+    api_calls: Mutex<Vec<BundleApiInvocation>>,
     bus_tx: broadcast::Sender<Envelope>,
     next_seq: Mutex<u64>,
 }
@@ -78,6 +79,7 @@ impl MockHost {
             transient: Mutex::new(HashMap::new()),
             staged: Mutex::new(Vec::new()),
             revivals: Mutex::new(Vec::new()),
+            api_calls: Mutex::new(Vec::new()),
             bus_tx,
             next_seq: Mutex::new(1),
         })
@@ -575,9 +577,13 @@ impl HostExtensionRegistry for MockHost {
 
     async fn invoke_bundle_api(
         &self,
-        _invocation: BundleApiInvocation,
+        invocation: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("mock".into()))
+        self.api_calls.lock().unwrap().push(invocation);
+        Ok(BundleApiResult {
+            status: 200,
+            body: json!({ "revived": true }),
+        })
     }
 
     async fn invoke_tool(
@@ -1181,5 +1187,145 @@ fn channel_read_tool_uri_parser_and_policy_helpers() {
     assert!(
         rt.block_on(tool.execute(&ctx, json!({"path": "src/lib.rs"})))
             .is_err()
+    );
+}
+
+/// A registered root and child with no channels yet.
+fn bare_team() -> (Arc<MockHost>, SessionId, SessionId) {
+    let host = MockHost::new();
+    let root = SessionId::new();
+    let child = SessionId::new();
+    host.register_session(root, None);
+    host.register_session(child, Some(root));
+    host.set_active_claim(child);
+    for (agent_session, handle, parent, mode) in [
+        (root, "main", None, SubagentMode::Transient),
+        (
+            child,
+            "scout-1",
+            Some("main".to_string()),
+            SubagentMode::Resident,
+        ),
+    ] {
+        host.push_extension(
+            root,
+            ExtensionEvent::AgentRegistered {
+                session: root,
+                agent_session,
+                handle: handle.to_string(),
+                parent,
+                agent_type: AgentName::new("scout"),
+                mode,
+            },
+        );
+    }
+    (host, root, child)
+}
+
+fn send_request(to: &str, body: &str) -> crate::send::SendRequest {
+    serde_json::from_value(json!({ "to": to, "body": body })).unwrap()
+}
+
+#[tokio::test]
+async fn contract_send_creates_the_pair_channels_and_delivers() {
+    let (host, root, _child) = bare_team();
+    let receipt = crate::send::send(host.as_ref(), root, send_request("main/scout-1", "look"))
+        .await
+        .unwrap();
+    assert_eq!(receipt["from"], "main");
+    assert_eq!(receipt["recipients"], 2);
+    let team = team_projection(&host.fold(root));
+    let kinds: Vec<_> = team.channels.values().map(|channel| channel.kind).collect();
+    assert!(
+        kinds.contains(&ChannelKind::Dm) && kinds.contains(&ChannelKind::Group),
+        "{kinds:?}"
+    );
+    let unread: Vec<_> = team
+        .unread_incoming_mail("main/scout-1", 0)
+        .map(|mail| mail.body.clone())
+        .collect();
+    assert_eq!(unread, vec!["look".to_string()]);
+    // A second send reuses the channels.
+    crate::send::send(host.as_ref(), root, send_request("scout-1", "more"))
+        .await
+        .unwrap();
+    assert_eq!(team_projection(&host.fold(root)).channels.len(), 2);
+}
+
+#[tokio::test]
+async fn contract_send_honours_user_stops_harness_notices_and_revival() {
+    let (host, root, child) = bare_team();
+    crate::send::send(host.as_ref(), root, send_request("main/scout-1", "first"))
+        .await
+        .unwrap();
+    host.transient.lock().unwrap().insert(
+        (
+            root,
+            "hya/multi-agent".to_string(),
+            "user_stopped".to_string(),
+        ),
+        json!(["main/scout-1"]),
+    );
+    let refused = crate::send::send(host.as_ref(), root, send_request("main/scout-1", "wake"))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("the user stopped"),
+        "{refused}"
+    );
+    let steer: crate::send::SendRequest = serde_json::from_value(
+        json!({ "to": "main/scout-1", "body": "[user] go", "user_steer": true }),
+    )
+    .unwrap();
+    crate::send::send(host.as_ref(), root, steer).await.unwrap();
+    host.transient.lock().unwrap().clear();
+
+    let notice: crate::send::SendRequest = serde_json::from_value(
+        json!({ "to": "main/scout-1", "body": "LEADER FAILED", "harness": true }),
+    )
+    .unwrap();
+    let receipt = crate::send::send(host.as_ref(), root, notice)
+        .await
+        .unwrap();
+    assert_eq!(receipt["from"], "harness");
+    let team = team_projection(&host.fold(root));
+    assert!(team.mail.iter().any(|mail| mail.from == "harness"
+        && mail.to == MailEndpoint::Handle("main/scout-1".to_string())));
+
+    host.push_extension(
+        root,
+        ExtensionEvent::AgentArchived {
+            session: root,
+            handle: "main/scout-1".to_string(),
+            child,
+            reason: hya_tool::ArchiveReason::Reported,
+        },
+    );
+    crate::send::send(
+        host.as_ref(),
+        root,
+        send_request("main/scout-1", "come back"),
+    )
+    .await
+    .unwrap();
+    let calls = host.api_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].bundle, "hya/multi-agent");
+    assert_eq!(calls[0].path, crate::contract::REVIVE_PATH);
+    assert_eq!(calls[0].body["handle"], "main/scout-1");
+    assert!(
+        host.revivals.lock().unwrap().is_empty(),
+        "no host adapter is used"
+    );
+    let team = team_projection(&host.fold(root));
+    assert_eq!(team.mail.last().unwrap().body, "come back");
+}
+
+#[test]
+fn the_headless_line_counts_the_leads_unread_mail() {
+    assert_eq!(crate::contract_hook::unread_mail_line(0), None);
+    assert_eq!(
+        crate::contract_hook::unread_mail_line(2).unwrap(),
+        "Your inbox has 2 unread message(s).\n  → Read and integrate the new mail before completing the run."
     );
 }

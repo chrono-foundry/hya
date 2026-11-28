@@ -1,0 +1,313 @@
+//! `POST /send`: the one send path for other bundles. Mail goes out as the
+//! scoped session (or as the harness, to a live member), with the
+//! parent/child channels ensured on first use and an archived direct child
+//! revived through `hya/multi-agent` before its mail is appended.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use hya_bundle::{ApiMethod, ApiScope};
+use hya_proto::{ChannelKind, MailEndpoint, MailKind, SessionId, SubagentMode, scope};
+use hya_runtime_abi::{
+    HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
+    NativeBundleApiRequest,
+};
+use hya_tool::extension::{ExtensionEvent, TeamProjection, team_projection};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::contract::MULTI_AGENT_BUNDLE_ID;
+use crate::service::{
+    AgentChannelsService, MailAuthOutcome, append_extension, authorize_channel_mail, mail_rejected,
+};
+use crate::team_contract;
+
+/// One `/send` request.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SendRequest {
+    /// Target handle (or `#channel`).
+    pub to: String,
+    /// Mail kind.
+    #[serde(default)]
+    pub kind: MailKind,
+    /// Body.
+    pub body: String,
+    /// The user steers: pass a user stop of the target.
+    #[serde(default)]
+    pub user_steer: bool,
+    /// A harness notice to a live member of the scoped session's team.
+    #[serde(default)]
+    pub harness: bool,
+}
+
+/// The channel events `from` and its direct child or parent `peer` need:
+/// their DM pair and the parent's unit group with the child in it.
+fn missing_channels(
+    team: &TeamProjection,
+    root: SessionId,
+    from: &str,
+    peer: &str,
+) -> Vec<ExtensionEvent> {
+    let (parent, child) = if scope::parent_path(peer) == Some(from) {
+        (from, peer)
+    } else if scope::parent_path(from) == Some(peer) {
+        (peer, from)
+    } else {
+        return Vec::new();
+    };
+    if !team.roster.contains_key(child) && !team.archived.contains_key(child) {
+        return Vec::new();
+    }
+    let pair = [parent.to_owned(), child.to_owned()];
+    let mut events = Vec::new();
+    let has_dm = team.channels.values().any(|channel| {
+        channel.kind == ChannelKind::Dm
+            && channel.members.len() == 2
+            && pair.iter().all(|member| channel.members.contains(member))
+    });
+    if !has_dm {
+        events.push(ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: hya_proto::mint_channel_id(ChannelKind::Dm),
+            kind: ChannelKind::Dm,
+            unit: None,
+            members: pair.to_vec(),
+        });
+    }
+    let group = team.channels.iter().find(|(_, channel)| {
+        channel.kind == ChannelKind::Group && channel.unit.as_deref() == Some(parent)
+    });
+    match group {
+        Some((_, channel))
+            if channel.members.contains(child) || !team.roster.contains_key(child) => {}
+        Some((id, _)) => events.push(ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: id.clone(),
+            kind: ChannelKind::Group,
+            unit: Some(parent.to_owned()),
+            members: vec![child.to_owned()],
+        }),
+        None if team.roster.contains_key(child) => events.push(ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: hya_proto::mint_channel_id(ChannelKind::Group),
+            kind: ChannelKind::Group,
+            unit: Some(parent.to_owned()),
+            members: pair.to_vec(),
+        }),
+        None => {}
+    }
+    events
+}
+
+/// Send `request` as `from_session`.
+///
+/// # Errors
+/// Authorization refusals ([`HostError::InvalidInput`]), a refused revival,
+/// or store failures.
+pub async fn send(
+    host: &dyn HostRuntime,
+    from_session: SessionId,
+    request: SendRequest,
+) -> Result<Value, HostError> {
+    let root = AgentChannelsService::team_root(host, from_session).await?;
+    if request.harness {
+        return notice(host, root, &request.to, request.body).await;
+    }
+    let from = AgentChannelsService::resolve_handle(host, root, from_session).await?;
+    let projection = host.session_store().read_projection(root).await?;
+    let team = team_projection(&projection);
+    let endpoint = MailEndpoint::parse(&request.to);
+    let channel = match &endpoint {
+        MailEndpoint::Channel(channel) => channel.trim().to_owned(),
+        MailEndpoint::Handle(handle) => {
+            let peer = match handle.trim() {
+                "" | "^" | "^parent" => scope::parent_path(&from)
+                    .unwrap_or(scope::ROOT_HANDLE)
+                    .to_owned(),
+                other => other.to_owned(),
+            };
+            let created = missing_channels(&team, root, &from, &peer);
+            let team = if created.is_empty() {
+                team.clone()
+            } else {
+                for event in created {
+                    append_extension(host, root, event, None).await?;
+                }
+                team_projection(&*host.session_store().read_projection(root).await?)
+            };
+            team.resolve_dm(&from, handle).ok_or_else(|| {
+                mail_rejected(
+                    &from,
+                    &format!("direct:{handle}"),
+                    "no DM channel with that target; run `list_channel` to see your channels",
+                )
+            })?
+        }
+    };
+    let projection = host.session_store().read_projection(root).await?;
+    let team = team_projection(&projection);
+    if !request.user_steer
+        && let Some(peer) = team
+            .channels
+            .get(&channel)
+            .filter(|state| state.kind == ChannelKind::Dm && state.members.contains(&from))
+            .and_then(|state| state.members.iter().find(|member| **member != from))
+        && peer
+            .strip_prefix(from.as_str())
+            .is_some_and(|rest| rest.starts_with(scope::PATH_SEPARATOR))
+        && team_contract::stopped_by_user(host, root, peer)
+    {
+        return Err(HostError::InvalidInput(format!(
+            "the user stopped `{peer}`; it stays stopped until the user prompts or steers it. Do not try to restart it: tell the user what you need from it instead"
+        )));
+    }
+    let policy = team_contract::policy(host, from_session);
+    let (kind, recipients) = match authorize_channel_mail(
+        host,
+        root,
+        &projection,
+        &from,
+        &channel,
+        request.kind,
+        policy,
+    )
+    .await?
+    {
+        MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
+        MailAuthOutcome::ReviveDirectChild { target } => {
+            team_contract::revive(host, from_session, &target, &channel).await?;
+            (request.kind, 1)
+        }
+    };
+    let to = MailEndpoint::Channel(channel);
+    append_extension(
+        host,
+        root,
+        ExtensionEvent::MailSent {
+            session: root,
+            from: from.clone(),
+            to: to.clone(),
+            kind,
+            body: request.body,
+        },
+        None,
+    )
+    .await?;
+    Ok(json!({ "from": from, "to": to, "recipients": recipients }))
+}
+
+/// A harness notice to the live resident member `handle` of `root`'s team.
+async fn notice(
+    host: &dyn HostRuntime,
+    root: SessionId,
+    handle: &str,
+    body: String,
+) -> Result<Value, HostError> {
+    let team = team_projection(&*host.session_store().read_projection(root).await?);
+    let reject =
+        |reason: String| mail_rejected(scope::HARNESS_HANDLE, &format!("direct:{handle}"), &reason);
+    let entry = team
+        .roster
+        .get(handle)
+        .ok_or_else(|| reject(format!("unknown mail target `{handle}`")))?;
+    let claimed = host
+        .bundle_storage()
+        .read_claim(MULTI_AGENT_BUNDLE_ID, &entry.session.to_string())
+        .await?
+        .is_some();
+    if entry.session == root
+        || entry.mode != SubagentMode::Resident
+        || !entry.accepts_mail()
+        || !claimed
+    {
+        return Err(reject(format!(
+            "mail target `{handle}` is not a live resident member"
+        )));
+    }
+    let to = MailEndpoint::Handle(handle.to_owned());
+    append_extension(
+        host,
+        root,
+        ExtensionEvent::MailSent {
+            session: root,
+            from: scope::HARNESS_HANDLE.to_owned(),
+            to: to.clone(),
+            kind: MailKind::Message,
+            body,
+        },
+        None,
+    )
+    .await?;
+    Ok(json!({ "from": scope::HARNESS_HANDLE, "to": to, "recipients": 1 }))
+}
+
+/// `POST /send` over [`send`].
+pub struct SendApiHandler {
+    service: Arc<AgentChannelsService>,
+    endpoints: Vec<NativeApiEndpoint>,
+}
+
+impl SendApiHandler {
+    /// The handler over `service`'s host.
+    #[must_use]
+    pub fn new(service: Arc<AgentChannelsService>) -> Self {
+        Self {
+            service,
+            endpoints: vec![NativeApiEndpoint {
+                id: "channels.send".to_owned(),
+                method: ApiMethod::Post,
+                scope: ApiScope::Session,
+                path: "/send".to_owned(),
+                description: "Send mail as the session (`{to, kind, body, user_steer}`) or a harness notice (`{to, body, harness: true}`).".to_owned(),
+            }],
+        }
+    }
+}
+
+fn reply(status: u16, code: &str, message: String) -> NativeBundleApiReply {
+    NativeBundleApiReply {
+        status,
+        body: json!({ "error": { "code": code, "message": message } }),
+    }
+}
+
+#[async_trait]
+impl NativeBundleApiHandler for SendApiHandler {
+    fn id(&self) -> &str {
+        "agent-channels-send"
+    }
+
+    fn endpoints(&self) -> &[NativeApiEndpoint] {
+        &self.endpoints
+    }
+
+    async fn handle(
+        &self,
+        request: NativeBundleApiRequest,
+    ) -> Result<NativeBundleApiReply, HostError> {
+        let Some(session) = request.session else {
+            return Ok(reply(
+                400,
+                "invalid_argument",
+                "a session scope is required".into(),
+            ));
+        };
+        let body: SendRequest = match serde_json::from_value(request.body) {
+            Ok(body) => body,
+            Err(error) => return Ok(reply(400, "invalid_argument", error.to_string())),
+        };
+        let host = self.service.runtime()?;
+        Ok(match send(host.as_ref(), session, body).await {
+            Ok(body) => NativeBundleApiReply { status: 200, body },
+            Err(HostError::InvalidInput(message) | HostError::PermissionDenied(message)) => {
+                reply(400, "invalid_argument", message)
+            }
+            Err(HostError::NotFound(message)) => reply(404, "not_found", message),
+            Err(HostError::Conflict(message) | HostError::StaleClaim(message)) => {
+                reply(409, "failed_precondition", message)
+            }
+            Err(HostError::Unavailable(message)) => reply(503, "unavailable", message),
+            Err(error) => reply(500, "internal", error.to_string()),
+        })
+    }
+}

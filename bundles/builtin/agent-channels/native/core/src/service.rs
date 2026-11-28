@@ -674,12 +674,12 @@ pub fn format_steer_notice(shown: &[SteeredMail]) -> String {
     notice
 }
 
-enum MailAuthOutcome {
+pub(crate) enum MailAuthOutcome {
     Allowed { kind: MailKind, recipients: usize },
     ReviveDirectChild { target: String },
 }
 
-async fn authorize_channel_mail(
+pub(crate) async fn authorize_channel_mail(
     runtime: &dyn HostRuntime,
     root: SessionId,
     projection: &Projection,
@@ -769,7 +769,7 @@ async fn authorize_channel_mail(
     Ok(MailAuthOutcome::Allowed { kind, recipients })
 }
 
-async fn append_extension(
+pub(crate) async fn append_extension(
     runtime: &dyn HostRuntime,
     session: SessionId,
     event: ExtensionEvent,
@@ -884,7 +884,7 @@ fn unknown_channel(team: &TeamProjection, caller: &str, raw: &str) -> HostError 
     ))
 }
 
-fn mail_rejected(sender: &str, channel: &str, reason: &str) -> HostError {
+pub(crate) fn mail_rejected(sender: &str, channel: &str, reason: &str) -> HostError {
     HostError::InvalidInput(format!(
         "mail authorization rejected for `{sender}` on `{channel}`: {reason}"
     ))
