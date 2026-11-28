@@ -17,7 +17,7 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
         .into_iter()
         .map(|stable_id| Bundle {
             check: None,
-            format_version: 4,
+            format_version: 5,
             identity: BundleIdentity {
                 id: format!("hya/core-unit-tests-{stable_id}"),
                 version: "0.0.0".to_string(),
@@ -49,7 +49,6 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
             extensions: Vec::new(),
             tui: None,
 
-            workflow: None,
             channels: vec![],
             schemas: vec![],
             process: None,

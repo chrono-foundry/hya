@@ -293,7 +293,7 @@ fn agent(id: &str, resource_view: ResourceView) -> PreparedAgent {
 fn bundle_with_agent(id: &str, ag: PreparedAgent, skills: Vec<PreparedResource>) -> Bundle {
     Bundle {
         check: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: id.into(),
             version: "0.0.0".into(),
@@ -308,7 +308,6 @@ fn bundle_with_agent(id: &str, ag: PreparedAgent, skills: Vec<PreparedResource>)
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        workflow: None,
         channels: Vec::new(),
         schemas: Vec::new(),
         process: None,

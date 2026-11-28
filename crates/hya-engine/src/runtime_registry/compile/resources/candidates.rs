@@ -215,8 +215,7 @@ fn collect_bundle_tool_candidates(
 fn is_harness_source(source: &RuntimeSource, bundles: &BundleCatalog) -> bool {
     source.id.kind() != RuntimeSourceKind::Bundle
         || bundles.bundles().iter().any(|bundle| {
-            bundle.identity().id == source.id.configured_id()
-                && (bundle.agents().is_empty() && bundle.workflow().is_none())
+            bundle.identity().id == source.id.configured_id() && bundle.agents().is_empty()
         })
 }
 
@@ -399,7 +398,7 @@ fn collect_harness_skill_candidates(
                 .bundles()
                 .iter()
                 .find(|bundle| bundle.identity().id == source.id.configured_id())
-                .is_some_and(|bundle| bundle.agents().is_empty() && bundle.workflow().is_none());
+                .is_some_and(|bundle| bundle.agents().is_empty());
         if source.id.kind() != RuntimeSourceKind::Plugin && !agentless_bundle_plugin {
             continue;
         }

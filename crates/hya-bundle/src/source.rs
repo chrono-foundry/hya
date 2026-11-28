@@ -231,9 +231,6 @@ pub(crate) struct SourceManifest {
     /// Channel policies/templates. Concrete channel ids are minted by the runtime.
     #[serde(default)]
     pub channels: Vec<PreparedChannelTemplate>,
-    /// Optional packaged Workflow.
-    #[serde(default)]
-    pub workflow: Option<SourceWorkflow>,
     /// `hya` CLI commands this bundle contributes.
     #[serde(default)]
     pub cli: Vec<crate::cli::CliCommand>,
@@ -344,16 +341,6 @@ pub(crate) struct SourceSchema {
     /// Whether the scheme accepts writes in addition to reads.
     #[serde(default)]
     pub writable: bool,
-}
-
-/// Workflow source declaration in a Bundle manifest.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SourceWorkflow {
-    /// Workflow-local identity that must equal the compiled name.
-    pub id: String,
-    /// Relative path to the Workflow Markdown document.
-    pub path: String,
 }
 
 fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>

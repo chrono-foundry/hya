@@ -297,7 +297,7 @@ fn catalog_with_agents(stable_ids: &[&str]) -> Arc<AgentCatalog> {
         .map(|stable_id| Bundle {
             check: None,
             tui: None,
-            format_version: 4,
+            format_version: 5,
             identity: BundleIdentity {
                 id: format!("hya/recovery-resolution-{stable_id}"),
                 version: "0.0.0".to_string(),
@@ -328,7 +328,6 @@ fn catalog_with_agents(stable_ids: &[&str]) -> Arc<AgentCatalog> {
             mcp: Vec::new(),
             hooks: Vec::new(),
             extensions: Vec::new(),
-            workflow: None,
             channels: vec![],
             schemas: vec![],
             process: None,
@@ -367,7 +366,7 @@ fn catalog_with_worker_policy(model_policy: ModelPolicy) -> Arc<AgentCatalog> {
     let bundle = Bundle {
         check: None,
         tui: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: "hya/spawn-model-precedence-worker".to_string(),
             version: "0.0.0".to_string(),
@@ -382,7 +381,6 @@ fn catalog_with_worker_policy(model_policy: ModelPolicy) -> Arc<AgentCatalog> {
         mcp: Vec::new(),
         hooks: Vec::new(),
         extensions: Vec::new(),
-        workflow: None,
         channels: vec![],
         schemas: vec![],
         process: None,
@@ -480,7 +478,7 @@ fn materialized_bundle(marker: &str) -> Bundle {
     Bundle {
         check: None,
         tui: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: "hya/materialized".to_string(),
             version: "0.0.0".to_string(),
@@ -526,7 +524,6 @@ fn materialized_bundle(marker: &str) -> Bundle {
             "runtime",
             "extensions/runtime.js",
         )],
-        workflow: None,
         channels: vec![],
         schemas: vec![],
         process: None,
@@ -559,7 +556,7 @@ fn disjoint_materialized_bundle(marker: &str) -> Bundle {
     Bundle {
         check: None,
         tui: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: "hya/materialized".to_string(),
             version: "0.0.0".to_string(),
@@ -593,7 +590,6 @@ fn disjoint_materialized_bundle(marker: &str) -> Bundle {
         mcp: Vec::new(),
         hooks: vec![alpha_hook, beta_hook],
         extensions: vec![alpha_extension, beta_extension],
-        workflow: None,
         channels: vec![],
         schemas: vec![],
         process: None,

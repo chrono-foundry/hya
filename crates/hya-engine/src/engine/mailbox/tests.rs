@@ -49,7 +49,7 @@ mod tests_support {
     fn runtime_with_extra(mut extra: Vec<hya_bundle::Bundle>) -> Arc<crate::RuntimeRegistry> {
         let bundle = hya_bundle::Bundle {
             check: None,
-            format_version: 4,
+            format_version: 5,
             identity: hya_bundle::BundleIdentity {
                 id: "hya/mailbox-unit-tests-resident".to_string(),
                 version: "0.0.0".to_string(),
@@ -84,7 +84,6 @@ mod tests_support {
             extensions: Vec::new(),
             tui: None,
 
-            workflow: None,
             channels: vec![],
             schemas: vec![],
             process: None,

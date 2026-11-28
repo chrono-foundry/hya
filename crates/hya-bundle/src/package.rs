@@ -315,9 +315,6 @@ pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleErro
         paths.insert("bundle.hya.md".to_string());
     }
     for bundle in prepared.bundles() {
-        if let Some(workflow) = bundle.workflow() {
-            paths.insert(workflow.source_path.clone());
-        }
         for agent in bundle.agents() {
             if let Some(prompt_source) = &agent.prompt_source {
                 paths.insert(prompt_source.clone());
@@ -636,9 +633,6 @@ fn read_public_package(bytes: &[u8]) -> Result<(PreparedCatalog, Vec<SourceFile>
         prepared_paths.insert("bundle.hya.md".to_string());
     }
     for bundle in prepared.bundles() {
-        if let Some(workflow) = bundle.workflow() {
-            prepared_paths.insert(workflow.source_path.clone());
-        }
         for agent in bundle.agents() {
             if let Some(prompt_source) = &agent.prompt_source {
                 prepared_paths.insert(prompt_source.clone());

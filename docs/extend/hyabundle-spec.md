@@ -110,7 +110,7 @@ All subdirectories are optional; include only the capabilities your bundle provi
 │   └── <skill-id>/SKILL.md
 ├── commands/                   # Slash command templates (*.md or commands.yaml)
 │   └── <command-id>.md
-├── workflows/                  # Workflow DAG definitions (fixed glob: workflows/*.hya.md)
+├── workflows/                  # Workflow sources, declared under `assets:` (workflows/<id>.hya.md)
 │   └── <workflow-id>.hya.md
 ├── schemas/                    # JSON Schemas for custom HTTP/gRPC APIs
 │   └── <schema>.json
@@ -201,9 +201,6 @@ agents:
   #   hook_refs: [tool.execute.before]
 
 # Advanced capabilities
-workflow:
-  id: my-flow
-  path: workflows/my-flow.hya.md
 channels: []                    # Vertical/unit communication channel policies
 schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native UriSchemaHandler)
 apis: []                        # Custom HTTP/gRPC endpoints (JS process mode OR Native ABI v2 NativeBundleApiHandler)
@@ -215,12 +212,16 @@ tui:                            # Sandboxed TUI extension (@hya/tui-sdk v2; may 
   sdk: "2.0.0"
   permissions: []
 
-# Runtime data assets only (JSON schemas, templates, TUI sources, config skeletons).
-# Native bundles do NOT list native/src/*.rs files here.
+# Runtime data assets only (JSON schemas, templates, TUI sources, Workflow
+# sources, config skeletons). Native bundles do NOT list native/src/*.rs files here.
 assets:
   - id: usage-schema
     path: schemas/usage.json
+  - id: my-flow                 # A Workflow source: id = its `name`, path = workflows/<id>.hya.md
+    path: workflows/my-flow.hya.md
 ```
+
+Workflow sources are ordinary assets: `hya bundle install` and preparation check only their paths and digests and never compile them. The `hya/workflow` bundle compiles them when it builds its catalog. A source whose `name` differs from its asset `id`, whose path is not `workflows/<id>.hya.md`, that does not compile, or whose stages (or the Agents they can spawn) name an Agent the same bundle does not define shows as an `INVALID:` row in `hya workflow list` and is refused by `info`, `use`, and `run`; the bundle's other Workflows stay usable. The `workflow:` manifest key of earlier releases is an unknown field now.
 
 #### Strict `schema_version: 2` Enforcement
 
@@ -319,7 +320,7 @@ agents:
 | `default_agent` | Agent id | This bundle's Agent that becomes the default primary agent while the bundle is enabled. |
 | `agents[].can_spawn` | list of Agent ids, or `["*"]` | `"*"` grants spawning every non-private agent in the catalog, including agents installed later. |
 
-Preparation rejects a `requires` entry that is not a `<publisher>/<name>` id or names the bundle itself; a `default_agent` that does not name a non-private `role: main` Agent of the same bundle; `"*"` combined with other `can_spawn` entries; and `"*"` in a bundle with a `workflow:` (a Workflow's Agent closure needs explicit ids). When the enabled set misses a prerequisite, a built-in bundle fails startup with a message naming the missing bundle, and an installed or project bundle is left out with a warning; nothing is enabled implicitly. At most one enabled bundle may declare `default_agent`; with none, the core's `hya-bare` agent is the default.
+Preparation rejects a `requires` entry that is not a `<publisher>/<name>` id or names the bundle itself; a `default_agent` that does not name a non-private `role: main` Agent of the same bundle; and `"*"` combined with other `can_spawn` entries. When the enabled set misses a prerequisite, a built-in bundle fails startup with a message naming the missing bundle, and an installed or project bundle is left out with a warning; nothing is enabled implicitly. At most one enabled bundle may declare `default_agent`; with none, the core's `hya-bare` agent is the default.
 
 Prepared bundles carry both fields only when they are declared, so the digest of a bundle that uses neither does not change.
 

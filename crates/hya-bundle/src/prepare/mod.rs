@@ -4,12 +4,10 @@ mod parse;
 mod resources;
 #[cfg(test)]
 mod tests;
-mod workflow;
 
 use std::collections::BTreeSet;
 
 use hya_proto::AgentName;
-use hya_workflow::is_valid_identifier;
 
 use self::decode::{digest_bytes, is_strictly_sorted, set_bundle_digest};
 use self::extensions::{
@@ -21,7 +19,6 @@ use self::resources::{
     PreparedResourceSets, prepare_agent, prepare_resource_sets, resolve_catalog_references,
     resolve_source_agent_entry, validate_resource_views,
 };
-use self::workflow::prepare_workflow;
 use crate::error::BundleError;
 use crate::model::{
     AgentRole, Bundle, ChannelParticipantRole, ChannelScope, ChannelTemplateKind, PreparedAgent,
@@ -32,7 +29,7 @@ use crate::source::{BundleSource, ParsedSource, SourceTuiExtension};
 pub(crate) use extensions::validate_hook_local_id;
 pub(crate) use parse::normalize_source_path;
 
-const PREPARED_FORMAT_VERSION: u32 = 4;
+const PREPARED_FORMAT_VERSION: u32 = 5;
 
 fn reject_removed_exposure(
     bundle_id: &str,
@@ -126,14 +123,14 @@ fn prepared_check(check: &crate::source::SourceCheck) -> PreparedCheck {
 
 /// Validate and deterministically prepare one installable package source.
 ///
-/// Source parsing and Workflow compilation are build/install-time operations.
-/// Runtime callers should decode the returned immutable prepared bytes instead
-/// of reading source directories.
+/// Source parsing is a build/install-time operation. Runtime callers should
+/// decode the returned immutable prepared bytes instead of reading source
+/// directories.
 ///
 /// # Errors
 ///
-/// Returns a typed error when the source, Workflow graph, Agent closure,
-/// resources, or canonical prepared representation is invalid.
+/// Returns a typed error when the source, Agents, resources, or canonical
+/// prepared representation is invalid.
 pub fn prepare_package(source: BundleSource) -> Result<PreparedCatalog, BundleError> {
     let source = parse_source(source)?;
     let mut bundle = prepare_bundle(source, &mut BTreeSet::new())?;
@@ -215,15 +212,6 @@ fn prepare_bundle(
     let mut agents = Vec::with_capacity(source_agents.len());
     let mut local_agent_ids = BTreeSet::new();
     for (source_agent, file_prompt) in source_agents {
-        if manifest.workflow.is_some()
-            && let Some(prompt) = &source_agent.prompt
-            && !normalize_source_path(&bundle_id, prompt)?.starts_with("prompts/")
-        {
-            return Err(BundleError::InvalidManifest {
-                source_name: bundle_id.clone(),
-                detail: "Workflow Agent prompt paths must be under `prompts/`".to_string(),
-            });
-        }
         if source_agent.harness_access.is_some() {
             return Err(BundleError::RemovedManifestKey {
                 source_name: bundle_id.clone(),
@@ -266,17 +254,7 @@ fn prepare_bundle(
     requires.sort();
     requires.dedup();
     let default_agent = manifest.default_agent.map(AgentName::new);
-    validate_relations(
-        &bundle_id,
-        &requires,
-        default_agent.as_ref(),
-        &agents,
-        manifest.workflow.is_some(),
-    )?;
-    let workflow = manifest
-        .workflow
-        .map(|workflow| prepare_workflow(&bundle_id, &files, workflow, &agents))
-        .transpose()?;
+    validate_relations(&bundle_id, &requires, default_agent.as_ref(), &agents)?;
     let mut bundle = Bundle {
         format_version: PREPARED_FORMAT_VERSION,
         check,
@@ -301,7 +279,6 @@ fn prepare_bundle(
         apis: apis.clone(),
         permission_modes: permission_modes.clone(),
         cli: manifest.cli,
-        workflow,
     };
     set_bundle_digest(&mut bundle)?;
     Ok(bundle)
@@ -314,7 +291,6 @@ pub(super) fn validate_relations(
     requires: &[String],
     default_agent: Option<&AgentName>,
     agents: &[PreparedAgent],
-    has_workflow: bool,
 ) -> Result<(), BundleError> {
     let invalid = |detail: String| BundleError::InvalidManifest {
         source_name: bundle_id.to_string(),
@@ -351,12 +327,6 @@ pub(super) fn validate_relations(
                 agent.id
             )));
         }
-        if has_workflow {
-            return Err(invalid(format!(
-                "agent `{}`: can_spawn `*` is not allowed in a Workflow bundle; list the agent ids",
-                agent.id
-            )));
-        }
     }
     Ok(())
 }
@@ -383,6 +353,15 @@ fn prepare_channel_templates(
     Ok(channels)
 }
 
+/// Whether `value` is a nonempty local id of ASCII lowercase letters, digits,
+/// hyphens, and underscores.
+fn is_valid_local_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
+
 fn channels_are_canonical(
     channels: &[PreparedChannelTemplate],
     local_agent_ids: &BTreeSet<&str>,
@@ -391,7 +370,7 @@ fn channels_are_canonical(
     is_strictly_sorted(channels.iter().map(|channel| channel.id.as_str()))
         && channels.iter().all(|channel| {
             kinds.insert(channel.kind)
-                && is_valid_identifier(&channel.id)
+                && is_valid_local_id(&channel.id)
                 && !channel.participants.is_empty()
                 && is_strictly_ordered(&channel.participants)
                 && is_strictly_ordered(&channel.capabilities)

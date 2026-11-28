@@ -719,7 +719,7 @@ impl Tool for Stater {
 fn nested_catalog() -> Arc<AgentCatalog> {
     let bundle = Bundle {
         check: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: "hya/nested-test".into(),
             version: "0.0.0".into(),
@@ -762,7 +762,6 @@ fn nested_catalog() -> Arc<AgentCatalog> {
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        workflow: None,
         channels: vec![],
         schemas: vec![],
         process: None,

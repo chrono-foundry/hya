@@ -1152,7 +1152,7 @@ fn divergence_bundle(id: &str, role: AgentRole, prompt: &str, can_spawn: &[&str]
     Bundle {
         check: None,
         tui: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: format!("hya/div-{id}"),
             version: "0.0.0".into(),
@@ -1183,7 +1183,6 @@ fn divergence_bundle(id: &str, role: AgentRole, prompt: &str, can_spawn: &[&str]
         mcp: Vec::new(),
         hooks: Vec::new(),
         extensions: Vec::new(),
-        workflow: None,
         channels: vec![],
         schemas: vec![],
         process: None,

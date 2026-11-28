@@ -91,7 +91,7 @@ fn prep_agent(id: &str) -> PreparedAgent {
 fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResource>) -> Bundle {
     Bundle {
         check: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: bundle_id.to_string(),
             version: "1.0.0".to_string(),
@@ -106,7 +106,6 @@ fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResour
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        workflow: None,
         channels: vec![],
         schemas: vec![],
         process: None,

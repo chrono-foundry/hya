@@ -57,60 +57,22 @@ fn skill_source(resource_path: &str) -> BundleSource {
     )
 }
 
-fn workflow_source(include_orphan: bool) -> BundleSource {
-    let extra = if include_orphan {
-        "  - id: orphan\n    role: subagent\n    prompt: prompts/orphan.md\n"
-    } else {
-        ""
-    };
-    let manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/workflow-demo\n  version: 1.0.0\n  publisher: hya\nworkflow:\n  id: demo\n  path: workflows/demo.hya.md\nagents:\n  - id: worker\n    role: subagent\n    prompt: prompts/worker.md\n{extra}"
-    );
-    let workflow = b"---\nkind: Workflow\nname: demo\ndescription: One packaged Workflow.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute the request.\n---\nflowchart TD\n  execute\n";
-    let mut files = vec![
-        SourceFile::new("bundle.yaml", manifest.into_bytes()),
-        SourceFile::new("workflows/demo.hya.md", workflow.as_slice()),
-        SourceFile::new("prompts/worker.md", b"Execute carefully.\n".as_slice()),
-    ];
-    if include_orphan {
-        files.push(SourceFile::new(
-            "prompts/orphan.md",
-            b"Unreachable.\n".as_slice(),
-        ));
-    }
-    BundleSource::new("workflow-source", files)
-}
-
-fn workflow_closure_source(include_verifier: bool, include_helper: bool) -> BundleSource {
-    let verifier = if include_verifier {
-        "  - id: verifier\n    role: subagent\n    prompt: prompts/verifier.md\n"
-    } else {
-        ""
-    };
-    let helper = if include_helper {
-        "  - id: helper\n    role: subagent\n    prompt: prompts/helper.md\n"
-    } else {
-        ""
-    };
-    let manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/workflow-closure\n  version: 1.0.0\n  publisher: hya\nworkflow:\n  id: closure\n  path: workflows/closure.hya.md\nagents:\n  - id: worker\n    role: subagent\n    prompt: prompts/worker.md\n    can_spawn:\n      - helper\n{verifier}{helper}"
-    );
-    let workflow = b"---\nkind: Workflow\nname: closure\ndescription: Verifier and helper Workflow.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute the request.\n    mode: loop\n    verify:\n      agent: verifier\n      until: the result is valid\n      max_iterations: 2\n---\nflowchart TD\n  execute\n";
-    let mut files = vec![
-        SourceFile::new("bundle.yaml", manifest.into_bytes()),
-        SourceFile::new("workflows/closure.hya.md", workflow.as_slice()),
-        SourceFile::new("prompts/worker.md", b"Execute carefully.".as_slice()),
-    ];
-    if include_verifier {
-        files.push(SourceFile::new(
-            "prompts/verifier.md",
-            b"Verify.".as_slice(),
-        ));
-    }
-    if include_helper {
-        files.push(SourceFile::new("prompts/helper.md", b"Help.".as_slice()));
-    }
-    BundleSource::new("workflow-closure", files)
+/// A bundle shipping one Workflow source as an ordinary asset.
+fn workflow_asset_source() -> BundleSource {
+    BundleSource::new(
+        "workflow-source",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-demo, version: 1.0.0, publisher: hya }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n".as_slice(),
+            ),
+            SourceFile::new(
+                "workflows/demo.hya.md",
+                b"---\nkind: Workflow\nname: demo\nnodes:\n  execute: { agent: worker, directive: Work. }\n---\nflowchart TD\n  execute\n".as_slice(),
+            ),
+            SourceFile::new("prompts/worker.md", b"Execute carefully.\n".as_slice()),
+        ],
+    )
 }
 
 fn schema_bundle(schemas_block: Option<&str>) -> BundleSource {
@@ -287,129 +249,55 @@ fn deterministic_prepare_normalized_paths_directory_reader_and_process_digest() 
         Some("You are the directory fixture.")
     );
 
-    let wf_cmd = |cmd: &str| {
+    let process_cmd = |cmd: &str| {
         let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/workflow-demo, version: 1.0.0, publisher: hya }}\nworkflow: {{ id: demo, path: workflows/demo.hya.md }}\nagents: [{{ id: worker, role: subagent, prompt: prompts/worker.md }}]\nruntime: {{ kind: js, mode: process, command: [{cmd}] }}\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/workflow-demo, version: 1.0.0, publisher: hya }}\nagents: [{{ id: worker, role: subagent, prompt: prompts/worker.md }}]\nassets: [{{ id: demo, path: workflows/demo.hya.md }}]\nruntime: {{ kind: js, mode: process, command: [{cmd}] }}\n"
         );
-        prepare_package(workflow_source(false).with_file("bundle.yaml", manifest.into_bytes()))
-            .expect("process workflow")
+        prepare_package(workflow_asset_source().with_file("bundle.yaml", manifest.into_bytes()))
+            .expect("process bundle")
     };
     assert_ne!(
-        wf_cmd("provider-before").bundles()[0].digest(),
-        wf_cmd("provider-after").bundles()[0].digest()
+        process_cmd("provider-before").bundles()[0].digest(),
+        process_cmd("provider-after").bundles()[0].digest()
     );
 }
 
 #[test]
-fn workflow_bundle_prepares_v4_closure_and_retains_model_routes() {
-    let prepared = prepare_package(workflow_source(false)).expect("workflow prepares");
+fn workflow_sources_prepare_as_plain_assets_and_the_workflow_key_is_unknown() {
+    let prepared = prepare_package(workflow_asset_source()).expect("asset bundle prepares");
     let doc: serde_json::Value = serde_json::from_slice(prepared.bytes()).expect("JSON");
-    assert_eq!(doc["format_version"], 4);
-    assert!(doc.get("kind").is_none());
-    assert_eq!(doc["workflow"]["id"], "demo");
-    assert_eq!(doc["agents"][0]["id"], "worker");
-    assert_eq!(
-        doc["workflow"]["compiler_revision"],
-        "2ce247d3aaf2ecf6de48121779abf0056c467b0c1a01775cfdf1011108a76797"
-    );
-
-    let closure = prepare_package(workflow_closure_source(true, true)).expect("closure prepares");
-    let [bundle] = closure.bundles() else {
+    assert_eq!(doc["format_version"], 5);
+    assert!(doc.get("workflow").is_none());
+    let [bundle] = prepared.bundles() else {
         panic!("one bundle");
     };
-    assert_eq!(
-        bundle
-            .agents()
-            .iter()
-            .map(|a| a.id.as_str())
-            .collect::<Vec<_>>(),
-        ["helper", "verifier", "worker"]
-    );
-    assert_eq!(bundle.workflow().map(|w| w.id.as_str()), Some("closure"));
-
-    let routed = prepare_package(BundleSource::new(
-        "workflow-model-routes",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-model-routes, version: 1.0.0, publisher: hya }\nworkflow: { id: routed, path: workflows/routed.hya.md }\nagents:\n  - { id: worker, role: subagent, prompt: prompts/worker.md }\n  - { id: verifier, role: subagent, prompt: prompts/verifier.md }\n".as_slice(),
-            ),
-            SourceFile::new(
-                "workflows/routed.hya.md",
-                b"---\nkind: Workflow\nname: routed\ndescription: Routed.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute.\n    mode: loop\n    model:\n      id: fake/worker-primary\n      reasoning: high\n      fallback:\n        - id: fake/worker-fallback\n          reasoning: medium\n    verify:\n      agent: verifier\n      until: valid\n      max_iterations: 2\n      model:\n        id: fake/worker-primary\n        reasoning: low\n---\nflowchart TD\n  execute\n".as_slice(),
-            ),
-            SourceFile::new("prompts/worker.md", b"Work.\n".as_slice()),
-            SourceFile::new("prompts/verifier.md", b"Verify.\n".as_slice()),
-        ],
-    ))
-    .expect("routed workflow");
-    let rdoc: serde_json::Value = serde_json::from_slice(routed.bytes()).expect("JSON");
-    assert_eq!(rdoc["format_version"], 4);
-    let src = rdoc["workflow"]["source"].as_str().unwrap_or_default();
-    assert!(src.contains("id: fake/worker-primary"));
-    assert!(src.contains("id: fake/worker-fallback"));
-    assert!(src.contains("reasoning: low"));
-    assert_ne!(rdoc["workflow"]["compiler_revision"], "");
-}
-
-#[test]
-fn workflow_bundle_rejects_unreachable_and_missing_closure_agents() {
-    assert!(prepare_package(workflow_source(true)).is_err());
-
-    let stage_source = |stage_agent: &str| {
-        BundleSource::new(
-            "workflow-missing-agent",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-missing-agent, version: 1.0.0, publisher: hya }\nworkflow: { id: demo, path: workflows/demo.hya.md }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\n".as_slice(),
-                ),
-                SourceFile::new(
-                    "workflows/demo.hya.md",
-                    format!(
-                        "---\nkind: Workflow\nname: demo\ndescription: Missing.\nnodes:\n  execute:\n    agent: {stage_agent}\n    directive: Work.\n---\nflowchart TD\n  execute\n"
-                    )
-                    .into_bytes(),
-                ),
-                SourceFile::new("prompts/worker.md", b"Work.".as_slice()),
-            ],
-        )
+    let [asset] = bundle.extensions() else {
+        panic!("one asset");
     };
-    for (source, bundle_id, agent_id, reference) in [
-        (
-            stage_source("missing"),
-            "hya/workflow-missing-agent",
-            "missing",
-            "stage:execute",
-        ),
-        (
-            stage_source("general"),
-            "hya/workflow-missing-agent",
-            "general",
-            "stage:execute",
-        ),
-        (
-            workflow_closure_source(false, true),
-            "hya/workflow-closure",
-            "verifier",
-            "verifier:execute",
-        ),
-        (
-            workflow_closure_source(true, false),
-            "hya/workflow-closure",
-            "helper",
-            "agent:worker",
-        ),
-    ] {
-        assert_eq!(
-            prepare_package(source).err(),
-            Some(BundleError::WorkflowAgentMissing {
-                bundle_id: bundle_id.into(),
-                agent_id: agent_id.into(),
-                reference: reference.into(),
-            })
-        );
-    }
+    assert_eq!(asset.local_id, "demo");
+    assert_eq!(asset.stable_id, "bundle:hya/workflow-demo/extension/demo");
+    assert_eq!(asset.source_path, "workflows/demo.hya.md");
+    assert!(
+        asset
+            .content
+            .starts_with("---\nkind: Workflow\nname: demo\n")
+    );
+    let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest()).expect("decode");
+    assert_eq!(decoded.bundles(), prepared.bundles());
+
+    // Core no longer compiles Workflow sources: an invalid one prepares too.
+    let broken =
+        workflow_asset_source().with_file("workflows/demo.hya.md", b"not a Workflow".to_vec());
+    assert!(prepare_package(broken).is_ok());
+
+    let removed_key = workflow_asset_source().with_file(
+        "bundle.yaml",
+        b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-demo, version: 1.0.0, publisher: hya }\nworkflow: { id: demo, path: workflows/demo.hya.md }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\n".to_vec(),
+    );
+    let detail = prepare_package(removed_key)
+        .expect_err("workflow key")
+        .to_string();
+    assert!(detail.contains("unknown field `workflow`"), "{detail}");
 }
 
 #[test]
@@ -872,8 +760,6 @@ fn agent_set_determinism_private_flag_and_rejections() {
             catalog.resolve_agent(&format!("bundle:acme/team/agent/{id}"))
         );
     }
-    assert!(decoded.index()[0].workflow_ids.is_empty());
-    assert!(decoded.bundles()[0].workflow().is_none());
     assert!(catalog.semantic_identity_v1().is_some());
 
     // Private flag defaults to public and round-trips through packages.
@@ -1030,7 +916,7 @@ fn manifest_fields_advertise_timeout_handoff_and_legacy_bytes_parity() {
     let legacy_bytes = include_bytes!("../fixtures/legacy_manifest.json");
     let legacy_dec = PreparedCatalog::decode(
         legacy_bytes,
-        "c1d2fd35397977b19174e2360fd9895163a68919ed368964a7cd5c452b5e042d",
+        "41c28edcba6fd369c85908753a8c88ef73fa1b241e6b356b1df6d760044b1bda",
     )
     .expect("legacy prepared catalog decodes");
     assert_eq!(legacy_dec.bundles()[0].identity().id, "acme/legacy");

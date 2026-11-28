@@ -816,8 +816,9 @@ resources:
             .await
             .unwrap();
     }
-    // Mutate the installed row into a simulated legacy v1 prepared payload (`format_version: 3`,
-    // which fails strict v2 PreparedCatalog::decode until `hya-migration` upgrades it).
+    // Mutate the installed row into a simulated legacy v1 prepared payload (`format_version: 3`
+    // with the removed `workflow: null`, which fails strict v2 PreparedCatalog::decode until
+    // `hya-migration` upgrades it).
     {
         let opts = SqliteConnectOptions::new()
             .filename(&registry_path)
@@ -831,6 +832,7 @@ resources:
         .unwrap();
         let mut doc: JsonValue = serde_json::from_slice(&raw_bytes).unwrap();
         doc["format_version"] = json!(3);
+        doc["workflow"] = JsonValue::Null;
         let mutated = serde_json::to_vec(&doc).unwrap();
         let mutated_digest = sha256_hex(&mutated);
         sqlx::query("UPDATE installed_bundle SET prepared_bytes = ?, prepared_digest = ? WHERE bundle_id = 'acme/installed'")

@@ -31,7 +31,7 @@ Shared terms used across Hya's codebase, APIs, and documentation (aligned with r
 - **Subagent (Member):** A child Session spawned via `task` (or a Workflow Stage), named deterministically as `main/<type>-<operator>`. Every subagent is an **episodic resident actor** supervised by `hya/multi-agent`.
 - **Episode & Handoff:** One bounded activation of a subagent from spawn/revival until `report` (or `archive`). Ending an episode writes a state **Handoff** summary, releases its concurrency budget, and archives the subagent; a downward `#DM` from its parent revives it into episode `n + 1` with that Handoff.
 - **Channel (`#DM-{8}` & `#announce-{8}`):** Strictly vertical parent ⇄ direct-child mail pipes recorded as `Event::Extension` on the team-root `event_log` by `hya/agent-channels`. Siblings never see or message each other.
-- **Workflow (`*.hya.md`):** A compiled, acyclic graph of **Stages** (`hya-workflow`) executed durably by the `hya/workflow` native ABI v2 bundle on resident subagent sessions. *(Distinct from a dynamic JS **Workflow program** in `hya-extra/orchestrator`.)*
+- **Workflow (`*.hya.md`):** A compiled, acyclic graph of **Stages**, compiled and executed durably by the `hya/workflow` native ABI v2 bundle on resident subagent sessions. A bundle ships one as an ordinary `assets:` entry (`workflows/<name>.hya.md`). *(Distinct from a dynamic JS **Workflow program** in `hya-extra/orchestrator`.)*
 
 ---
 

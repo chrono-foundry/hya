@@ -185,9 +185,9 @@ team-root `event_log`.
 
 **Workflow**:
 A named, revisioned, acyclic graph of **Stages** authored in `*.hya.md`
-(YAML frontmatter + `flowchart TD` topology), compiled by `hya-workflow`,
-admitted/inspected through `hya_app::WorkflowControl`, and executed on the
-unified resident subagent substrate by `hya-engine`
+(YAML frontmatter + `flowchart TD` topology), compiled, admitted, inspected,
+and executed on the unified resident subagent substrate by the `hya/workflow`
+bundle. A bundle ships one as an `assets:` entry `workflows/<name>.hya.md`
 ([ADR-0013](docs/adr/0013-user-assembled-agent-workflows.md),
 [ADR-0014](docs/adr/0014-workflowbundle-and-event-sourced-control.md),
 [ADR-0017](docs/adr/0017-workflow-on-unified-substrate.md)).

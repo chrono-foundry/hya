@@ -194,7 +194,7 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
         .filter(|agent| !is_core_agent(agent.stable_id))
         .map(|agent| Bundle {
             check: None,
-            format_version: 4,
+            format_version: 5,
             identity: BundleIdentity {
                 id: format!("hya/server-tests-{}", agent.stable_id),
                 version: "0.0.0".to_string(),
@@ -249,7 +249,6 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
             extensions: Vec::new(),
             tui: None,
 
-            workflow: None,
             channels: vec![],
             schemas: vec![],
             process: None,

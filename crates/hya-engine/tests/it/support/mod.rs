@@ -78,7 +78,7 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
         .filter(|(stable_id, _, _)| !is_core_agent(stable_id))
         .map(|(stable_id, role, can_spawn)| Bundle {
             check: None,
-            format_version: 4,
+            format_version: 5,
             identity: BundleIdentity {
                 id: format!("hya/test-{stable_id}"),
                 version: "0.0.0".to_string(),
@@ -113,7 +113,6 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
             extensions: Vec::new(),
             tui: None,
 
-            workflow: None,
             channels: vec![],
             schemas: vec![],
             process: None,
