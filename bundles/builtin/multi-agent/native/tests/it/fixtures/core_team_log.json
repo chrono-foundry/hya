@@ -1,5 +1,5 @@
 {
-  "note": "Written by the core supervisor (crates/hya-engine/src/actor) before CHR-43 B.2.",
+  "note": "Written by the core supervisor (crates/hya-engine/src/actor) before CHR-43 B.2. `events`: the session's extension events from `SessionEngine::replay`. `expected`: the core projection of those events, `Projection::from_events_with(events, &hya_tool::extension::projection_reducers())`, read through `hya_tool::extension::{team_projection, members_projection, handoff_projection}`: `roster`, `archived`, `members`, `handoff` as serialized; `channels` as kind, unit and members per channel; per handle in `inboxes`, `len` is the inbox length, `cursor` the roster entry's `resident_cursor` (0 for a handle off the roster), and `unread` the bodies of `unread_incoming_mail(handle, cursor)`.",
   "sessions": [
     {
       "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
