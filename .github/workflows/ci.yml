@@ -256,7 +256,7 @@ jobs:
         with:
           name: ci-nextest-archive
           path: ${{ runner.temp }}
-      - name: agent process e2e (Track P, including bare, selective disable, and hya-migration)
+      - name: agent process e2e (Track P, including the bundle composition matrix and hya-migration)
         env:
           HYA_E2E_BACKEND_BIN: ${{ runner.temp }}/ci-bins/hya
           HYA_E2E_MIGRATION_BIN: ${{ runner.temp }}/ci-bins/hya-migration
