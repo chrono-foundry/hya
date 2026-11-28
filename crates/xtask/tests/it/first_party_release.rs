@@ -33,11 +33,7 @@ const DATA_BUNDLES: [&str; 4] = [
 fn fake_libraries(directory: &Path) {
     fs::create_dir_all(directory).unwrap();
     for family in NATIVE_FAMILIES {
-        let stem = if family == "workflow" {
-            "hya_workflow_bundle".to_string()
-        } else {
-            format!("hya_{}", family.replace('-', "_"))
-        };
+        let stem = format!("hya_{}", family.replace('-', "_"));
         let name = format!("lib{stem}.so");
         fs::write(directory.join(name), format!("library:{family}")).unwrap();
     }

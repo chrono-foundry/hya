@@ -2,9 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_workflow_bundle_core::compile::{
-    StageMode, WorkflowCompileErrorKind, WorkflowSource, compile,
-};
+use hya_workflow_core::compile::{StageMode, WorkflowCompileErrorKind, WorkflowSource, compile};
 
 const SEMANTIC_WORKFLOW: &str = r#"---
 kind: Workflow

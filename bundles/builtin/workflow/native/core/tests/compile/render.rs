@@ -4,9 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use hya_workflow_bundle_core::compile::{
-    StageEvidence, WorkflowRenderError, WorkflowSource, compile,
-};
+use hya_workflow_core::compile::{StageEvidence, WorkflowRenderError, WorkflowSource, compile};
 
 const JOIN_WORKFLOW: &str = r#"---
 kind: Workflow

@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hya_bundle::{
     Bundle, BundleCatalog, BundleSource, PreparedCatalog, SourceFile, prepare_package,
 };
-use hya_workflow_bundle_core::{
+use hya_workflow_core::{
     WorkflowCatalog, WorkflowCatalogOwner, WorkflowCatalogRoots, WorkflowControlError,
 };
 
