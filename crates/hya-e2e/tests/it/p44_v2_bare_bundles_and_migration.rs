@@ -1050,17 +1050,51 @@ fn provider_bundle_config(kind: &str, enable: &[&str], base: &str, api_key: bool
 /// T2.59 — bare plus one provider bundle against fake wire streams.
 #[tokio::test]
 async fn bare_plus_one_provider_bundle_matrix() {
-    for (bundle, kind, path) in [
-        ("hya/provider-anthropic", "anthropic", "/v1/messages"),
+    // Each kind's path and the auth headers it must put on the wire.
+    let cases: [(&str, &str, &str, &[(&str, &str)]); 5] = [
+        (
+            "hya/provider-anthropic",
+            "anthropic",
+            "/v1/messages",
+            &[
+                ("x-api-key", "e2e-test-key"),
+                ("anthropic-version", "2023-06-01"),
+            ],
+        ),
         (
             "hya/provider-google",
             "google",
             "/v1/v1beta/models/model:streamGenerateContent",
+            &[("x-goog-api-key", "e2e-test-key")],
         ),
-        ("hya/provider-openai", "openai-response", "/v1/responses"),
-        ("hya/provider-openai", "openai-codex", "/v1/responses"),
-        ("hya/provider-grok", "grok-build", "/v1/responses"),
-    ] {
+        (
+            "hya/provider-openai",
+            "openai-response",
+            "/v1/responses",
+            &[("authorization", "Bearer e2e-test-key")],
+        ),
+        (
+            "hya/provider-openai",
+            "openai-codex",
+            "/v1/responses",
+            &[
+                ("authorization", "Bearer codex-e2e-access"),
+                ("chatgpt-account-id", "acct-e2e"),
+            ],
+        ),
+        (
+            "hya/provider-grok",
+            "grok-build",
+            "/v1/responses",
+            &[
+                ("authorization", "Bearer e2e-test-key"),
+                ("x-xai-token-auth", "xai-grok-cli"),
+                ("x-grok-client-identifier", "grok-cli"),
+                ("x-grok-model-override", "model"),
+            ],
+        ),
+    ];
+    for (bundle, kind, path, headers) in cases {
         let env = E2eEnvBuilder::new()
             .scripts(vec![
                 tool_step(
@@ -1110,9 +1144,13 @@ async fn bare_plus_one_provider_bundle_matrix() {
         assert_eq!(meta.len(), 2, "{kind}: {meta:?}");
         for request in &meta {
             assert_eq!(request.path, path, "{kind}");
-            if codex {
-                assert_eq!(request.headers["chatgpt-account-id"], "acct-e2e");
-                assert_eq!(request.headers["authorization"], "Bearer codex-e2e-access");
+            for (name, value) in headers {
+                assert_eq!(
+                    request.headers.get(*name).map(String::as_str),
+                    Some(*value),
+                    "{kind} {name}: {:?}",
+                    request.headers
+                );
             }
         }
         // The tool result reached the second request on the kind's wire.
