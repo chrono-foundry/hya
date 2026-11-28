@@ -91,7 +91,7 @@ fn host_target(root: &Path) -> Result<String> {
 const BINARY_NAME: &str = "hya";
 /// Crates whose release `cdylib` the native bundles (tool families and
 /// internal bundles) package.
-const NATIVE_BUNDLE_CRATES: [&str; 16] = [
+const NATIVE_BUNDLE_CRATES: [&str; 17] = [
     "hya-hashline",
     "hya-coding-extras",
     "hya-multi-agent",
