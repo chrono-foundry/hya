@@ -43,10 +43,10 @@ pub use extensions::{
     adapt_uri_schema_handler, is_declared_hook_point,
 };
 pub use host::{
-    AgentModelRequest, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry, HostModelCaller,
-    HostRuntime, HostSessionStore, HostTurnRunner, ManagedMemberActivateRequest,
+    AgentCallOptions, AgentModelRequest, BundleApiInvocation, BundleApiResult,
+    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ManagedMemberActivateRequest,
     ManagedMemberActivationOutcome, ManagedMemberActivationStatus, ManagedMemberHandle,
     ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest, ModelCallResponse,
     ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, ResolvedModelRoute,

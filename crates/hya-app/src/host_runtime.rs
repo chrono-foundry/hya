@@ -23,16 +23,16 @@ use hya_proto::{
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_runtime_abi::{
-    AgentModelRequest, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ManagedMemberActivateRequest,
-    ManagedMemberActivationOutcome, ManagedMemberActivationStatus, ManagedMemberHandle,
-    ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest, ModelCallResponse,
-    ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, NativeDriver,
-    ResolvedModelRoute, ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionCloseKind,
-    SessionListFilter, SessionSummaryMeta, SessionTreeArchive, TurnOutcome, TurnSpawnRequest,
-    TurnStart, TurnStartRequest, TurnStatus,
+    AgentCallOptions, AgentModelRequest, BundleApiInvocation, BundleApiResult,
+    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    ManagedMemberActivateRequest, ManagedMemberActivationOutcome, ManagedMemberActivationStatus,
+    ManagedMemberHandle, ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest,
+    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
+    NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate, ScopeCatalogSnapshot,
+    SessionCloseKind, SessionListFilter, SessionSummaryMeta, SessionTreeArchive, TurnOutcome,
+    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
 };
 use hya_store::SessionStore;
 use hya_tool::{AgentDef, ReportOutcome, SkillCatalogEntry, SpawnMember};
@@ -584,9 +584,7 @@ impl HostSessionStore for AppHostRuntime {
                     .map_err(|error| HostError::Storage(error.to_string()))?
             };
             if let Ok(engine) = self.engine() {
-                for env in &appended {
-                    engine.bus().publish(env.clone());
-                }
+                engine.publish_envelopes(appended.clone());
             }
             Ok(appended)
         })
@@ -1633,11 +1631,14 @@ impl HostModelCaller for AppHostRuntime {
         request: ModelCallRequest,
         cancel: CancellationToken,
     ) -> Result<ModelCallResponse, HostError> {
-        let router = self
-            .engine()
-            .map(|engine| engine.provider_snapshot().router().clone())
-            .unwrap_or_else(|_| (*self.router).clone());
-        complete_with_router(&router, &self.default_agent.model, request, cancel).await
+        self.on_host(async move {
+            let router = self
+                .engine()
+                .map(|engine| engine.provider_snapshot().router().clone())
+                .unwrap_or_else(|_| (*self.router).clone());
+            complete_with_router(&router, &self.default_agent.model, request, cancel).await
+        })
+        .await
     }
 
     async fn stream(
@@ -1957,6 +1958,27 @@ impl HostCatalogReader for AppHostRuntime {
             )
             .map_err(|error| HostError::InvalidInput(error.to_string()))?;
             Ok(resolved.agent.model)
+        })
+        .await
+    }
+
+    async fn agent_call_options(
+        &self,
+        session: SessionId,
+        agent: &AgentName,
+    ) -> Result<Option<AgentCallOptions>, HostError> {
+        let agent = agent.clone();
+        self.on_host(async move {
+            let options = self
+                .engine()?
+                .agent_call_options(session, agent.as_str())
+                .await
+                .map_err(map_core_error)?;
+            Ok(options.map(|options| AgentCallOptions {
+                system: options.system,
+                model: options.model,
+                reasoning: options.reasoning.map(|effort| effort.as_str().to_string()),
+            }))
         })
         .await
     }

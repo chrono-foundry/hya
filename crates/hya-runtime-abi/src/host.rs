@@ -985,6 +985,20 @@ pub struct AgentModelRequest {
     pub effort: Option<String>,
 }
 
+/// Call options of an agent for a one-off model call made in a session
+/// ([`HostCatalogReader::agent_call_options`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCallOptions {
+    /// The agent's prepared prompt, as the call's system prompt.
+    pub system: Option<String>,
+    /// The agent's effective model: its configured model or category, else
+    /// its eligible remembered preference. `None` leaves the choice to the
+    /// caller.
+    pub model: Option<ModelRef>,
+    /// The agent's reasoning effort label.
+    pub reasoning: Option<String>,
+}
+
 /// Read-only access to agents, skills, bundles, and effective configuration.
 #[async_trait]
 pub trait HostCatalogReader: Send + Sync {
@@ -1039,6 +1053,20 @@ pub trait HostCatalogReader: Send + Sync {
     ) -> Result<ModelRef, HostError> {
         Err(HostError::Unavailable(
             "agent model resolution is unavailable in this runtime".into(),
+        ))
+    }
+
+    /// Resolve the prompt, effective model, and reasoning of `agent` for a
+    /// one-off model call billed to `session`. Answers for any agent the
+    /// session's binding resolves, private agents included; it neither spawns
+    /// nor lists agents. `Ok(None)` when the binding resolves no `agent`.
+    async fn agent_call_options(
+        &self,
+        _session: SessionId,
+        _agent: &AgentName,
+    ) -> Result<Option<AgentCallOptions>, HostError> {
+        Err(HostError::Unavailable(
+            "agent call options are unavailable in this runtime".into(),
         ))
     }
 

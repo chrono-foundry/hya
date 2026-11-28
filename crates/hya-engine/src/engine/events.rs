@@ -83,7 +83,8 @@ impl SessionEngine {
         Ok(())
     }
 
-    fn publish_envelopes(&self, envelopes: Vec<Envelope>) {
+    /// Publish appended envelopes through every event hook chain, then the bus.
+    pub fn publish_envelopes(&self, envelopes: Vec<Envelope>) {
         for envelope in envelopes {
             self.publish_envelope(envelope);
         }
