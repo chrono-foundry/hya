@@ -259,6 +259,23 @@ async fn add(args: AddArgs, db: &str) -> anyhow::Result<()> {
         }
         None => None,
     };
+    let kinds = hya_app::provider_kinds::configured()?;
+    // A given `--protocol` is checked before any prompt and saved as its
+    // canonical kind label, so an alias never reaches `config.yaml`.
+    let given = match &args.protocol {
+        Some(label) => Some(
+            kinds
+                .protocol(label)
+                .map(|protocol| protocol.kind().to_string())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown --protocol `{label}` (expected one of {})",
+                        kinds.labels().collect::<Vec<_>>().join(", ")
+                    )
+                })?,
+        ),
+        None => None,
+    };
     let base_url = match args.base_url {
         Some(url) => {
             config::validate_base_url(&url).map_err(anyhow::Error::msg)?;
@@ -266,8 +283,7 @@ async fn add(args: AddArgs, db: &str) -> anyhow::Result<()> {
         }
         None => ask_base_url()?,
     };
-    let kinds = hya_app::provider_kinds::configured()?;
-    let protocol = match args.protocol {
+    let protocol = match given {
         Some(protocol) => protocol,
         None => ask_protocol(&base_url, &kinds)?,
     };

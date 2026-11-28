@@ -116,6 +116,13 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         "",
     )?;
     assert!(!bad.status.success() && combined_text(&bad).contains("rejected"));
+    // An unknown --protocol fails before any prompt.
+    let unknown = provider(&s, &["add", "--name", "x", "--protocol", "nope"], "")?;
+    assert!(
+        !unknown.status.success() && combined_text(&unknown).contains("unknown --protocol `nope`"),
+        "{}",
+        combined_text(&unknown)
+    );
     assert!(!config(root).contains("bad:") && !root.join("config/hya/auth/bad.yaml").exists());
 
     let add = provider(
@@ -192,12 +199,18 @@ async fn refresh_updates_the_running_backend() -> TestResult {
                 "--base-url",
                 &srv.base,
                 "--protocol",
-                "openai",
+                "openai-compatible",
                 "--api-key",
                 "sk-test",
             ],
             "",
         )?,
+    );
+    // An alias is saved as its canonical kind label.
+    let yaml = config(&s.0);
+    assert!(
+        yaml.contains("kind: openai") && !yaml.contains("openai-compatible"),
+        "{yaml}"
     );
     let db = s.0.join("s.db");
     let db_s = db.to_str().ok_or("db")?;
