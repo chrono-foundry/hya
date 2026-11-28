@@ -268,10 +268,7 @@ async fn add(args: AddArgs, db: &str) -> anyhow::Result<()> {
                 .protocol(label)
                 .map(|protocol| protocol.kind().to_string())
                 .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "unknown --protocol `{label}` (expected one of {})",
-                        kinds.labels().collect::<Vec<_>>().join(", ")
-                    )
+                    anyhow::anyhow!("--protocol: {}", config::unknown_kind(label, &kinds))
                 })?,
         ),
         None => None,

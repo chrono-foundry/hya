@@ -119,7 +119,8 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     // An unknown --protocol fails before any prompt.
     let unknown = provider(&s, &["add", "--name", "x", "--protocol", "nope"], "")?;
     assert!(
-        !unknown.status.success() && combined_text(&unknown).contains("unknown --protocol `nope`"),
+        !unknown.status.success()
+            && combined_text(&unknown).contains("unknown provider kind `nope`"),
         "{}",
         combined_text(&unknown)
     );
@@ -181,6 +182,27 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     assert!(!config(root).contains("fake:"));
     let missing = provider(&s, &["remove", "fake", "--yes"], "")?;
     assert!(!missing.status.success() && combined_text(&missing).contains("not configured"));
+    Ok(())
+}
+
+/// A `--protocol` whose provider bundle is disabled names that bundle.
+#[test]
+fn protocol_of_a_disabled_bundle_names_the_bundle() -> TestResult {
+    let s = Scratch::new("hya-provider-bare-protocol")?;
+    let dir = s.0.join("config/hya");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("config.yaml"),
+        "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n",
+    )?;
+    let out = provider(&s, &["add", "--name", "x", "--protocol", "anthropic"], "")?;
+    let text = combined_text(&out);
+    assert!(
+        !out.status.success()
+            && text.contains("unknown provider kind `anthropic`")
+            && text.contains("hya/provider-anthropic (disabled)"),
+        "{text}"
+    );
     Ok(())
 }
 

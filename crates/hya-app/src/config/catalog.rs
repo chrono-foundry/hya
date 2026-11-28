@@ -278,8 +278,10 @@ pub async fn probe_provider(
     Ok(discover_provider(&provider, &credential, protocol).await)
 }
 
-/// The error for a provider `kind` label that `kinds` does not have.
-pub(crate) fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
+/// The error for a provider `kind` label that `kinds` does not have: the
+/// registered labels and the provider bundles that did not load, with why.
+#[must_use]
+pub fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
     format!(
         "unknown provider kind `{kind}` (expected one of {}{})",
         kinds.labels().collect::<Vec<_>>().join(", "),

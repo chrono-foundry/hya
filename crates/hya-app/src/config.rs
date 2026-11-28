@@ -22,10 +22,10 @@ mod edit;
 mod file;
 mod provider;
 
-pub(crate) use catalog::unknown_kind;
 pub use catalog::{
     DiscoverMode, DiscoveryResult, ParsedConfig, PendingCatalogDiscovery, ProviderRebuild, parse,
     probe_provider, rebuild_providers, refresh_pending_catalogs, resolve, store_discovery,
+    unknown_kind,
 };
 pub use edit::{
     ConfigEditError, ModelEntryOverride, ProviderDeclaration, provider_declarations,
