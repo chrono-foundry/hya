@@ -642,6 +642,7 @@ impl Supervisor {
     /// [`HostError::InvalidInput`] for an unknown handle.
     pub async fn end_member(&self, root: SessionId, handle: &str) -> Result<(), HostError> {
         const NOTE: &str = "Workflow run cancelled";
+        self.set_released(root, handle, true);
         let host = self.host()?;
         let (live, mut captured) = {
             let episodes = lock(&self.episodes);

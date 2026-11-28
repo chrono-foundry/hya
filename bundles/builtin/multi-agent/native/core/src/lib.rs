@@ -31,6 +31,10 @@ pub mod handle_naming;
 pub mod handoff;
 /// Native session-lifecycle hook for multi-agent transient state cleanup.
 pub mod hook;
+/// The supervisor's hook points.
+pub mod hooks;
+/// `report`, `archive`, and `wait` over the supervisor.
+pub mod lifecycle;
 /// Durable payloads and folded team state owned by this bundle.
 pub mod model;
 /// Durable `Event::Extension` projection reducer for `hya/multi-agent`.
@@ -48,7 +52,7 @@ pub mod tools;
 /// `wait` parsing and rendering; the `archive` receipt.
 pub mod wait;
 
-pub use api::MultiAgentBundleApiHandler;
+pub use api::{MultiAgentBundleApiHandler, SupervisorApiHandler};
 pub use claims::{
     FencedActorLease, MULTI_AGENT_BUNDLE_ID, TeamCheckpoint, acquire_actor_claim,
     lease_root_session, lease_to_actor_claim, list_active_actor_claims, live_member_claim_count,

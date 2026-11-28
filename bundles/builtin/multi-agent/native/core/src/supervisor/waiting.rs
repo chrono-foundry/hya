@@ -29,10 +29,12 @@ const RECHECK: Duration = Duration::from_secs(5);
 const PREVIEW_CHARS: usize = 600;
 
 /// The inbox acknowledgement a `wait` result commits with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitAck {
     /// Team root whose log records it.
     pub root: SessionId,
+    /// The caller's handle.
+    pub handle: String,
     /// Inbox position delivered through.
     pub through: u64,
     /// The team's work counter before the inbox was read.
@@ -256,6 +258,7 @@ impl Supervisor {
                 }
                 let ack = (through > cursor).then(|| WaitAck {
                     root,
+                    handle: caller_path.clone(),
                     through,
                     mark: mark.unwrap_or_default(),
                     incoming: mark.is_some()

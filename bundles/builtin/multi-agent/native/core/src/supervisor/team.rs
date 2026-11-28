@@ -66,6 +66,7 @@ pub(crate) struct Slot {
     pub(crate) activation: Option<Activation>,
     pub(crate) guidance: Option<String>,
     pub(crate) route: Option<ResolvedModelRoute>,
+    pub(crate) system: Option<String>,
     pub(crate) last_activity: Option<u64>,
     pub(crate) last_heartbeat: Option<Instant>,
     pub(crate) notify: Arc<Notify>,
@@ -91,6 +92,7 @@ impl Slot {
             activation: None,
             guidance: None,
             route: None,
+            system: None,
             last_activity: None,
             last_heartbeat: None,
             notify: Arc::new(Notify::new()),
@@ -313,6 +315,63 @@ impl Team {
         if pending {
             notify.notify_one();
         }
+        self.publish_mark();
+    }
+
+    /// Publish the work counter as `(hya/multi-agent, root, "mail_mark")`.
+    pub(crate) fn publish_mark(&self) {
+        let Some(host) = self
+            .supervisor()
+            .and_then(|supervisor| supervisor.host().ok())
+        else {
+            return;
+        };
+        let mark = self.lock().work_seq;
+        if let Err(error) = host.bundle_storage().set_transient_state(
+            crate::model::BUNDLE_ID,
+            self.root,
+            crate::contract::MAIL_MARK_KEY,
+            Some(serde_json::json!(mark)),
+        ) {
+            tracing::debug!(root = %self.root, %error, "mail mark not published");
+        }
+    }
+
+    /// Follow `(hya/agent-channels, root, "mail_consumed")`: the lead read
+    /// its mail in-turn as of a published mark.
+    pub(crate) fn follow_consumption(self: &Arc<Self>) {
+        let Some(host) = self
+            .supervisor()
+            .and_then(|supervisor| supervisor.host().ok())
+        else {
+            return;
+        };
+        let Ok(mut consumed) = host.bundle_storage().subscribe_transient_state(
+            crate::model::CHANNELS_BUNDLE_ID,
+            self.root,
+            crate::contract::MAIL_CONSUMED_KEY,
+        ) else {
+            return;
+        };
+        let team = Arc::downgrade(self);
+        let cancel = self.cancel.clone();
+        self.tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    changed = consumed.changed() => if changed.is_err() { return },
+                }
+                let value = consumed.borrow_and_update().clone();
+                let Some(team) = team.upgrade() else { return };
+                if let Some(value) = value
+                    && value.get("incoming").and_then(serde_json::Value::as_bool) == Some(true)
+                    && let Some(mark) = value.get("mark").and_then(serde_json::Value::as_u64)
+                {
+                    team.on_mail_consumed(team.root, mark);
+                }
+            }
+        });
     }
 
     pub(crate) fn enqueue(&self, event: TeamEvent) {
@@ -341,6 +400,7 @@ impl Team {
             match event {
                 TeamEvent::Mail { seq, from, to } => {
                     self.on_mail(&from, &to).await;
+                    self.publish_mark();
                     self.lock().routing_mail.remove(&seq);
                     self.note_activity(self.root).await;
                 }

@@ -14,8 +14,9 @@ pub const MAIL_CONSUMED_KEY: &str = "mail_consumed";
 pub const CHANNEL_POLICY_KEY: &str = "channel_policy";
 
 /// `hya/agent-channels` session-scoped endpoint sending mail as the session:
-/// body `{to, kind, body}`, or `{to, body, harness: true}` for a harness
-/// notice to a live member; reply `{from, to, recipients}`.
+/// body `{to, kind, body}` (`user_steer: true` passes a user stop), or
+/// `{to, body, harness: true}` for a harness notice to a live member of the
+/// session's team; reply `{from, to, recipients}`.
 pub const SEND_PATH: &str = "/send";
 
 /// Channel policy bit: `report`.

@@ -81,3 +81,18 @@ pub async fn notice(
     )
     .await
 }
+
+/// Send user steer mail from `from` to `to`; it passes a user stop.
+pub async fn steer(
+    host: &dyn HostRuntime,
+    from: SessionId,
+    to: &str,
+    body: &str,
+) -> Result<Value, HostError> {
+    post_send(
+        host,
+        from,
+        json!({ "to": to, "kind": "message", "body": body, "user_steer": true }),
+    )
+    .await
+}

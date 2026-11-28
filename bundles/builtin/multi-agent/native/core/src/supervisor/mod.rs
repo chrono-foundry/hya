@@ -25,17 +25,19 @@ use crate::model::{MailFact, TeamState, scope};
 mod ending;
 mod episode;
 mod inbox;
-mod mail;
+pub(crate) mod mail;
 mod recovery;
 mod register;
 mod report;
 mod team;
+mod user;
 mod waiting;
 
 pub use ending::resolve_member;
 pub use episode::{ActivationResult, ActivationWaiter};
 pub use inbox::PolicySnapshot;
 pub use register::{MemberSpec, SpawnedMember};
+pub use user::USER_STEER_PREFIX;
 pub use waiting::WaitAck;
 
 use ending::Ending;
@@ -96,6 +98,9 @@ pub struct Supervisor {
     host: RwLock<Option<Arc<dyn HostRuntime>>>,
     owner: RwLock<Option<OwnerRunId>>,
     limits: RwLock<SubagentLimits>,
+    governor: RwLock<crate::governor::SubagentGovernor>,
+    /// Whether `hya/agent-channels` was loaded at start.
+    channels: AtomicBool,
     pub(crate) namer: Arc<HandleNamer>,
     teams: Mutex<HashMap<SessionId, Arc<Team>>>,
     /// Member session -> its team, including killed generations.
@@ -112,6 +117,8 @@ pub struct Supervisor {
     recovered: Mutex<Vec<recovery::Staged>>,
     wait_stalls: Mutex<HashMap<(SessionId, SessionId), WaitStall>>,
     wait_acks: Mutex<HashMap<hya_proto::ToolCallId, WaitAck>>,
+    /// Handles Workflow released, by team root.
+    released: Mutex<HashMap<SessionId, Vec<String>>>,
     tasks: TaskTracker,
     stop: CancellationToken,
     me: Weak<Supervisor>,
@@ -125,6 +132,10 @@ impl Supervisor {
             host: RwLock::new(None),
             owner: RwLock::new(None),
             limits: RwLock::new(SubagentLimits::default()),
+            governor: RwLock::new(crate::governor::SubagentGovernor::new(
+                SubagentLimits::default(),
+            )),
+            channels: AtomicBool::new(false),
             namer: Arc::new(HandleNamer::default()),
             teams: Mutex::new(HashMap::new()),
             episodes: Mutex::new(HashMap::new()),
@@ -136,6 +147,7 @@ impl Supervisor {
             recovered: Mutex::new(Vec::new()),
             wait_stalls: Mutex::new(HashMap::new()),
             wait_acks: Mutex::new(HashMap::new()),
+            released: Mutex::new(HashMap::new()),
             tasks: TaskTracker::new(),
             stop: CancellationToken::new(),
             me: me.clone(),
@@ -161,6 +173,21 @@ impl Supervisor {
             .ok_or_else(|| HostError::Unavailable("hya/multi-agent is not started".into()))
     }
 
+    /// Whether `hya/agent-channels` carries mail in this runtime.
+    #[must_use]
+    pub fn channels(&self) -> bool {
+        self.channels.load(Ordering::Acquire)
+    }
+
+    /// The stream governor built from the configured limits.
+    #[must_use]
+    pub fn governor(&self) -> crate::governor::SubagentGovernor {
+        self.governor
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Configured limits.
     #[must_use]
     pub fn limits(&self) -> SubagentLimits {
@@ -184,10 +211,19 @@ impl Supervisor {
             HostError::Unavailable("the host has no runtime owner id for claim fencing".into())
         })?;
         let bus = host.event_bus().subscribe()?;
+        self.channels.store(
+            mail::channels_loaded(host.as_ref()).await?,
+            Ordering::Release,
+        );
         *self
             .limits
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
+        *self
+            .governor
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::governor::SubagentGovernor::new(limits);
         *self
             .owner
             .write()
@@ -401,6 +437,8 @@ impl Supervisor {
         ));
         self.tasks.spawn(Arc::clone(&team).run_events(receiver));
         team.install_main();
+        team.follow_consumption();
+        team.publish_mark();
         team
     }
 
@@ -478,6 +516,21 @@ impl Supervisor {
             .get(&root)
             .and_then(Weak::upgrade)
             .is_some_and(|driver| driver.runs.load(Ordering::Acquire) != 0)
+    }
+
+    /// Handles of `root` that Workflow released.
+    #[must_use]
+    pub fn released(&self, root: SessionId) -> Vec<String> {
+        lock(&self.released).get(&root).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_released(&self, root: SessionId, handle: &str, released: bool) {
+        let mut map = lock(&self.released);
+        let handles = map.entry(root).or_default();
+        handles.retain(|known| known != handle);
+        if released {
+            handles.push(handle.to_owned());
+        }
     }
 
     /// Number of in-memory member episodes.

@@ -86,6 +86,7 @@ pub(crate) struct RunPlan {
     cancel: CancellationToken,
     guidance: Option<String>,
     route: Option<ResolvedModelRoute>,
+    system: Option<String>,
     _turn: OwnTurn,
 }
 
@@ -374,6 +375,7 @@ impl Team {
             cancel: slot.cancel.child_token(),
             guidance: slot.guidance.clone(),
             route: slot.route.clone(),
+            system: slot.system.clone(),
             _turn: OwnTurn {
                 supervisor,
                 session,
@@ -438,6 +440,7 @@ impl Team {
             cancel,
             guidance,
             route,
+            system,
             _turn,
         } = plan;
         let team = store::team(host.as_ref(), self.root).await?;
@@ -597,7 +600,7 @@ impl Team {
             prompt: None,
             agent: None,
             model: None,
-            system_override: None,
+            system_override: system,
             metadata: None,
             actor_claim: claim,
             guidance,

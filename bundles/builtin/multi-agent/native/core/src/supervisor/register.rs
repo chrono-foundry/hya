@@ -23,8 +23,11 @@ pub struct MemberSpec {
     pub agent: AgentName,
     /// Resolved child model.
     pub model: ModelRef,
-    /// First directive; empty parks the member (Workflow).
+    /// The member's purpose, recorded on its row.
     pub directive: String,
+    /// Deliver `directive` as the first wake; `false` parks the member
+    /// until it is activated (Workflow).
+    pub deliver: bool,
     /// Agent id the handle prefix derives from.
     pub subagent_type: String,
     /// Member row description; empty uses the start of the directive.
@@ -35,6 +38,8 @@ pub struct MemberSpec {
     pub guidance: Option<String>,
     /// Explicit model route for the member's turns.
     pub route: Option<ResolvedModelRoute>,
+    /// Inline system prompt replacing the agent's for the member's turns.
+    pub system: Option<String>,
 }
 
 /// A created member.
@@ -237,7 +242,8 @@ impl Supervisor {
             let mut slot = Slot::new(handle.clone(), spec.agent.clone(), Some(lease));
             slot.guidance = spec.guidance;
             slot.route = spec.route;
-            if !spec.directive.trim().is_empty() {
+            slot.system = spec.system;
+            if spec.deliver && !spec.directive.trim().is_empty() {
                 if channels {
                     directives.push((handle.clone(), spec.directive.clone()));
                 } else {
@@ -340,6 +346,7 @@ impl Supervisor {
         }
         registration.install_episode(child, slot);
         drop(write);
+        self.set_released(root, handle, false);
         Ok(true)
     }
 
