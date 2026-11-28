@@ -810,7 +810,7 @@ mod tests {
     #[test]
     fn crowded_nested_reports_preserve_direct_harness_mail_through_host_spilling() {
         let finished = (0..20).map(|i| {
-            let prefix = hya_tool::sanitize_handle_prefix(&format!("integration-platform-worker-{i:02}"));
+            let prefix = crate::spawn::sanitize_handle_prefix(&format!("integration-platform-worker-{i:02}"));
             let handle = format!(
                 "main/distributed-integration-reviewer-exusiai-the-new-covenant/{prefix}-skadi-the-corrupting-heart"
             );
