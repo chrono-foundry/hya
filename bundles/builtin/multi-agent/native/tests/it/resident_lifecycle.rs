@@ -26,7 +26,7 @@ async fn sidecar_loss_flushes_stream_and_reports_failure_to_parent() {
         return;
     }
     support::lifecycle::install_sidecar_bundle().await;
-    let mut control = support::lifecycle::SidecarControl::new(false).await;
+    let mut control = support::lifecycle::SidecarControl::new().await;
     let mut h = Harness::new().await;
     let gate = Arc::new(Gate::default());
     let mut live = h.engine.bus().subscribe();
@@ -131,7 +131,7 @@ async fn sidecar_failed_episode_revives_with_new_mail_and_preserved_tools() {
         return;
     }
     support::lifecycle::install_sidecar_bundle().await;
-    let mut control = support::lifecycle::SidecarControl::new(false).await;
+    let mut control = support::lifecycle::SidecarControl::new().await;
     let mut h = Harness::new().await;
     let (child, handle) = h
         .spawn_agent("m4-sidecar-worker", vec![Round::unfinished("initial")])

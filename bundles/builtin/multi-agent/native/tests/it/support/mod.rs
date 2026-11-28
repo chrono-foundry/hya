@@ -1,6 +1,6 @@
 //! Shared fixtures: the team as this bundle folds it, its durable facts, and
 //! the live member claims.
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod lifecycle;
 

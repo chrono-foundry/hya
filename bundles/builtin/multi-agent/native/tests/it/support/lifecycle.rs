@@ -2,7 +2,7 @@
 //! terminal store operations, claim manipulation, or turn-lease manipulation:
 //! members come from the `task` tool and mail from `hya/agent-channels`
 //! `POST /send`.
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -71,7 +71,6 @@ pub struct Round {
     pub steps: Vec<FakeStep>,
     pub gate: Option<Arc<Gate>>,
     pub stream_gate: Option<Arc<Gate>>,
-    pub error: Option<ProviderError>,
 }
 
 impl Round {
@@ -83,7 +82,6 @@ impl Round {
             ],
             gate: None,
             stream_gate: None,
-            error: None,
         }
     }
 
@@ -98,7 +96,6 @@ impl Round {
             ],
             gate: None,
             stream_gate: None,
-            error: None,
         }
     }
 
@@ -113,7 +110,6 @@ impl Round {
             ],
             gate: None,
             stream_gate: None,
-            error: None,
         }
     }
 
@@ -124,15 +120,6 @@ impl Round {
     pub fn stream_gated(mut self, gate: Arc<Gate>) -> Self {
         self.stream_gate = Some(gate);
         self
-    }
-
-    pub fn failure(note: &str) -> Self {
-        Self {
-            steps: Vec::new(),
-            gate: None,
-            stream_gate: None,
-            error: Some(ProviderError::Incompatible(note.into())),
-        }
     }
 }
 
@@ -146,7 +133,6 @@ pub struct ScriptedProvider {
     scripts: Mutex<BTreeMap<String, VecDeque<Round>>>,
     script_sessions: Mutex<BTreeMap<String, SessionId>>,
     pub requests: broadcast::Sender<Request>,
-    pub handoffs: Mutex<VecDeque<Round>>,
     pub unscripted: Mutex<VecDeque<Round>>,
     pub captured: Mutex<Vec<Request>>,
 }
@@ -157,7 +143,6 @@ impl Default for ScriptedProvider {
             scripts: Mutex::default(),
             script_sessions: Mutex::default(),
             requests: broadcast::channel(256).0,
-            handoffs: Mutex::default(),
             unscripted: Mutex::default(),
             captured: Mutex::default(),
         }
@@ -204,11 +189,7 @@ impl Provider for ScriptedProvider {
         // ModelSummarizer requests have no tools. The app builder's real
         // summarizer is gated here, rather than replaced by a test seam.
         let round = if request.tools.is_empty() {
-            self.handoffs
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| Round::text(HANDOFF))
+            Round::text(HANDOFF)
         } else {
             let mut scripts = self.scripts.lock().unwrap();
             let sessions = self.script_sessions.lock().unwrap();
@@ -250,9 +231,6 @@ impl Provider for ScriptedProvider {
         let _ = self.requests.send(captured);
         if let Some(gate) = round.gate {
             gate.block().await;
-        }
-        if let Some(error) = round.error {
-            return Err(error);
         }
         let mut events = FakeProvider::materialize(&round.steps, session, message);
         if let Some(gate) = round.stream_gate {
@@ -854,13 +832,6 @@ pub async fn crashed_team(test: &str) -> Harness {
 
 /// The public installed-Bundle route supplies a real executable sidecar.
 pub async fn install_sidecar_bundle() {
-    // Bundle processes have a cleared environment, including PATH.
-    let python = std::process::Command::new("python3")
-        .args(["-c", "import sys; print(sys.executable)"])
-        .output()
-        .unwrap();
-    assert!(python.status.success());
-    let python = serde_json::to_string(String::from_utf8(python.stdout).unwrap().trim()).unwrap();
     let control =
         PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()).join("m4-sidecar-control.json");
     let control = serde_json::to_string(&control.to_string_lossy()).unwrap();
@@ -907,17 +878,6 @@ async function controlProcess() {
   socket.write(JSON.stringify({ role: "main", pid: process.pid, path: import.meta.url }) + "\n");
   socket.on("data", () => process.exit(17));
   socket.on("end", () => process.exit(0));
-  if (config.hold_stderr) {
-    const script = String.raw`import json,os,socket,sys
-s=socket.create_connection(('127.0.0.1',int(sys.argv[1])))
-s.sendall((json.dumps({'role':'stderr','pid':os.getpid(),'path':sys.argv[2]})+'\n').encode())
-s.recv(1024)
-s.close()
-`;
-    Bun.spawn([PYTHON_COMMAND, "-c", script, String(config.port), import.meta.url], {
-      stdin: "ignore", stdout: "ignore", stderr: "inherit",
-    });
-  }
 }
 export default {
   id: "runtime",
@@ -932,7 +892,6 @@ export default {
 };
 "#
                 .replace("CONTROL_FILE", &control)
-                .replace("PYTHON_COMMAND", &python)
                 .into_bytes(),
             ),
         ],
@@ -967,10 +926,6 @@ impl Drop for TestDirectory {
 }
 
 pub fn isolated_sidecar_config(test: &str) -> bool {
-    isolated_sidecar_config_with(test, &[])
-}
-
-pub fn isolated_sidecar_config_with(test: &str, overrides: &[(&str, &str)]) -> bool {
     if std::env::var("HYA_M4_CONFIG_CHILD").as_deref() == Ok(test) {
         return false;
     }
@@ -978,26 +933,21 @@ pub fn isolated_sidecar_config_with(test: &str, overrides: &[(&str, &str)]) -> b
         TestDirectory(std::env::temp_dir().join(format!("hya-m4-sidecar-{}", SessionId::new())));
     std::fs::create_dir(&directory.0).unwrap();
     let path = directory.0.to_str().unwrap();
-    let mut entries = vec![("XDG_DATA_HOME", path), ("XDG_CONFIG_HOME", path)];
-    entries.extend_from_slice(overrides);
-    isolated_config(test, &entries)
+    isolated_config(test, &[("XDG_DATA_HOME", path), ("XDG_CONFIG_HOME", path)])
 }
 
 /// Controls actual activation processes through a socket, not a private
-/// supervisor handle. The optional descendant retains the captured stderr pipe
-/// after its Bun parent dies, making force-termination genuinely non-cooperative.
+/// supervisor handle.
 pub struct SidecarControl {
     listener: tokio::net::TcpListener,
     sockets: Vec<(String, tokio::net::TcpStream)>,
     greetings: Vec<Value>,
-    hold_stderr: bool,
 }
 
 impl SidecarControl {
-    pub async fn new(hold_stderr: bool) -> Self {
+    pub async fn new() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config =
-            json!({"port":listener.local_addr().unwrap().port(),"hold_stderr":hold_stderr});
+        let config = json!({"port": listener.local_addr().unwrap().port()});
         let path = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
             .join("m4-sidecar-control.json");
         std::fs::write(path, config.to_string()).unwrap();
@@ -1005,16 +955,13 @@ impl SidecarControl {
             listener,
             sockets: Vec::new(),
             greetings: Vec::new(),
-            hold_stderr,
         }
     }
 
     pub async fn started(&mut self) {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let result = tokio::time::timeout(BOUND, async {
-            while !self.sockets.iter().any(|(role, _)| role == "main")
-                || (self.hold_stderr && !self.sockets.iter().any(|(role, _)| role == "stderr"))
-            {
+            while !self.sockets.iter().any(|(role, _)| role == "main") {
                 let (socket, _) = self.listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
