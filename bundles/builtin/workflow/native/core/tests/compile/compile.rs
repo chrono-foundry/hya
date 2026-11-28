@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_workflow_bundle_core::compile::{
+use hya_workflow_core::compile::{
     FailurePolicy, MAX_WORKFLOW_MODEL_ID_CHARS, MAX_WORKFLOW_REASONING_CHARS,
     WorkflowCompileErrorKind, WorkflowSource, compile,
 };
@@ -298,15 +298,14 @@ flowchart TD
 #[test]
 fn model_route_values_are_public() {
     let compiled = compile(WorkflowSource::new("routed.hya.md", MODEL_ROUTED_WORKFLOW)).unwrap();
-    let revision: hya_workflow_bundle_core::model::WorkflowRevision = compiled.revision();
-    let assignment: &hya_workflow_bundle_core::model::WorkflowModelAssignment =
+    let revision: hya_workflow_core::model::WorkflowRevision = compiled.revision();
+    let assignment: &hya_workflow_core::model::WorkflowModelAssignment =
         compiled.plan().stages()[0].model().unwrap();
-    let candidate: &hya_workflow_bundle_core::model::WorkflowModelCandidate =
-        &assignment.fallback()[0];
+    let candidate: &hya_workflow_core::model::WorkflowModelCandidate = &assignment.fallback()[0];
 
     assert_eq!(
         revision,
-        hya_workflow_bundle_core::model::WorkflowRevision::from_bytes(revision.as_bytes())
+        hya_workflow_core::model::WorkflowRevision::from_bytes(revision.as_bytes())
     );
     assert_eq!(candidate.id(), "fallback-model");
 }

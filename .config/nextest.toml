@@ -20,7 +20,7 @@ archive.include = [
   { path = "debug/build/hya-plan/ci-archive/out/libhya_plan.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-goal/ci-archive/out/libhya_goal.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-loop/ci-archive/out/libhya_loop.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-workflow-bundle/ci-archive/out/libhya_workflow_bundle.so", relative-to = "target", on-missing = "error" },
+  { path = "debug/build/hya-workflow/ci-archive/out/libhya_workflow.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-workspace-files/ci-archive/out/libhya_workspace_files.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-session-title/ci-archive/out/libhya_session_title.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-provider-anthropic/ci-archive/out/libhya_provider_anthropic.so", relative-to = "target", on-missing = "error" },

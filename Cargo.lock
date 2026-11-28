@@ -2109,15 +2109,15 @@ name = "hya-version"
 version = "0.0.0"
 
 [[package]]
-name = "hya-workflow-bundle"
+name = "hya-workflow"
 version = "0.0.0"
 dependencies = [
  "hya-runtime-abi",
- "hya-workflow-bundle-core",
+ "hya-workflow-core",
 ]
 
 [[package]]
-name = "hya-workflow-bundle-core"
+name = "hya-workflow-core"
 version = "0.0.0"
 dependencies = [
  "async-trait",

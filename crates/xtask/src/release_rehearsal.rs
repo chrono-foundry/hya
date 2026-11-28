@@ -101,7 +101,7 @@ const NATIVE_BUNDLE_CRATES: [&str; 17] = [
     "hya-plan",
     "hya-goal",
     "hya-loop",
-    "hya-workflow-bundle",
+    "hya-workflow",
     "hya-workspace-files",
     "hya-session-title",
     "hya-provider-anthropic",

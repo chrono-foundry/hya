@@ -43,8 +43,8 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::native_bundle::{
-    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, cache_library,
-    library_source_for_package, native_cache_root, record_library_source, symbol,
+    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, cache_library, library_source,
+    native_cache_root, record_library_source, symbol,
 };
 
 struct GenericPollState<R> {
@@ -709,17 +709,6 @@ fn bundle_stem(identity: &str) -> Result<String, AbiError> {
         .strip_prefix("hya/")
         .filter(|rest| !rest.is_empty())
         .ok_or_else(|| AbiError::InvalidBundleIdentity(identity.to_string()))?;
-    if name == "workflow" {
-        return Ok("hya_workflow_bundle".to_string());
-    }
-    Ok(format!("hya_{}", name.replace('-', "_")))
-}
-
-fn bundle_package_stem(identity: &str) -> Result<String, AbiError> {
-    let name = identity
-        .strip_prefix("hya/")
-        .filter(|rest| !rest.is_empty())
-        .ok_or_else(|| AbiError::InvalidBundleIdentity(identity.to_string()))?;
     Ok(format!("hya_{}", name.replace('-', "_")))
 }
 
@@ -807,8 +796,7 @@ fn open_discovered_v2(
         bundle: identity.to_string(),
         detail: "backend executable has no parent directory".to_string(),
     })?;
-    let package_stem = bundle_package_stem(identity)?;
-    match library_source_for_package(parent, filename, stem, &package_stem) {
+    match library_source(parent, filename, stem) {
         Some(LibrarySource::Local(libraries)) => {
             let mut failures = Vec::new();
             for library in &libraries {

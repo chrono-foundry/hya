@@ -60,7 +60,7 @@ hya-compaction = { path = "bundles/builtin/compaction/native" }
 hya-plan = { path = "bundles/builtin/plan/native" }
 hya-goal = { path = "bundles/builtin/goal/native" }
 hya-loop = { path = "bundles/builtin/loop/native" }
-hya-workflow-bundle-core = { path = "bundles/builtin/workflow/native/core" }
+hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
 hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
