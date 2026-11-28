@@ -563,6 +563,30 @@ pub enum AliasVisibility {
     Public,
 }
 
+/// How the resource-view compiler places a tool in agent views: the `view`
+/// block of the tool's bundle descriptor.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolViewFlags {
+    /// Add the tool to views whose `resource_view.allow` does not select it.
+    #[serde(default)]
+    pub inject: Option<ToolViewInject>,
+    /// A `resource_view.deny` that names the tool is a manifest error.
+    #[serde(default)]
+    pub undeniable: bool,
+}
+
+/// Which agent views [`ToolViewFlags::inject`] adds a tool to.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolViewInject {
+    /// Every agent view.
+    Always,
+    /// Views of agents that may spawn someone. Other agents never see the
+    /// tool, not even through an explicit `allow`.
+    SpawnRights,
+}
+
 #[derive(Clone, Default)]
 struct ToolRegistryInner {
     tools: HashMap<String, ResolvedTool>,
@@ -572,6 +596,8 @@ struct ToolRegistryInner {
     bundle_origins: HashMap<String, &'static str>,
     /// Canonical builtin name → its line in the system prompt's `<tools>` list.
     prompt_lines: HashMap<String, String>,
+    /// Canonical builtin name → its non-default [`ToolViewFlags`].
+    view_flags: HashMap<String, ToolViewFlags>,
     /// Replacements for the kernel prompt's file-operations rule, in
     /// registration order: the canonical tools that enable one, and its text.
     file_operations_rules: Vec<(Vec<String>, String)>,
@@ -673,6 +699,7 @@ impl ToolRegistry {
             && candidate.dispatch_identities == snapshot.inner.dispatch_identities
             && candidate.bundle_origins == snapshot.inner.bundle_origins
             && candidate.prompt_lines == snapshot.inner.prompt_lines
+            && candidate.view_flags == snapshot.inner.view_flags
             && candidate.file_operations_rules == snapshot.inner.file_operations_rules
     }
 
@@ -789,6 +816,7 @@ impl ToolRegistry {
             inner.dispatch_identities.remove(name);
             inner.bundle_origins.remove(name);
             inner.prompt_lines.remove(name);
+            inner.view_flags.remove(name);
         }
         inner
             .aliases
@@ -878,6 +906,17 @@ impl ToolRegistry {
         }
     }
 
+    /// Record the [`ToolViewFlags`] of the registered builtin `canonical`.
+    #[doc(hidden)]
+    pub fn set_view_flags(&self, canonical: &str, flags: ToolViewFlags) {
+        let mut inner = self.write();
+        if flags == ToolViewFlags::default() {
+            inner.view_flags.remove(canonical);
+        } else {
+            inner.view_flags.insert(canonical.to_string(), flags);
+        }
+    }
+
     /// Record a loaded tool family's replacement for the kernel prompt's
     /// file-operations rule: `text` applies to a round that offers one of
     /// `tools`. The first recorded rule that applies wins.
@@ -954,6 +993,16 @@ impl ToolRegistrySnapshot {
     #[must_use]
     pub fn prompt_line(&self, canonical: &str) -> Option<&str> {
         self.inner.prompt_lines.get(canonical).map(String::as_str)
+    }
+
+    /// The [`ToolViewFlags`] recorded with `canonical`'s registration.
+    #[must_use]
+    pub fn view_flags(&self, canonical: &str) -> ToolViewFlags {
+        self.inner
+            .view_flags
+            .get(canonical)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The first recorded file-operations rule naming a tool `offered` accepts.

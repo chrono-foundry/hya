@@ -100,5 +100,6 @@ pub use spawn::{
 pub use tool::{
     AliasVisibility, DuplicateName, ExtensionPlanes, NamedTool, ParentSession,
     RESERVED_KERNEL_TOOLS, ResolvedTool, Tool, ToolCtx, ToolError, ToolOperation, ToolPermission,
-    ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy, is_reserved_kernel_tool,
+    ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy, ToolViewFlags, ToolViewInject,
+    is_reserved_kernel_tool,
 };

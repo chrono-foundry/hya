@@ -567,6 +567,29 @@ pub(crate) struct SourceToolDescriptor {
     pub entrypoint: Option<SourceToolDescriptorEntrypoint>,
     #[serde(default)]
     pub overrides: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub view: Option<SourceToolView>,
+}
+
+/// How the resource-view compiler places a tool in agent views.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceToolView {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub inject: Option<SourceToolInject>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub undeniable: bool,
+}
+
+/// Agent views a tool is added to without a `resource_view.allow` entry.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SourceToolInject {
+    Always,
+    SpawnRights,
 }
 
 /// Multi-tool descriptor file (`tools/tools.yaml` or `tools/tools.json`).
