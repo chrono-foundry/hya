@@ -1520,6 +1520,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-direct-shell"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-proto",
+ "hya-runtime-abi",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "hya-e2e"
 version = "0.0.0"
 dependencies = [

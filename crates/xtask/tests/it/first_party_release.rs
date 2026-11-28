@@ -27,6 +27,7 @@ const NATIVE_FAMILIES: [&str; 16] = [
     "provider-google",
     "provider-openai",
     "provider-grok",
+    "direct-shell",
 ];
 const DATA_BUNDLES: [&str; 4] = [
     "core-skills",

@@ -39,6 +39,7 @@ pub const FIRST_PARTY_BUNDLES: &[&str] = &[
     "hya/provider-google",
     "hya/provider-openai",
     "hya/provider-grok",
+    "hya/direct-shell",
 ];
 
 /// In-tree source groups searched for a first-party bundle directory.

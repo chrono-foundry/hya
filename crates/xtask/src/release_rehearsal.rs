@@ -108,6 +108,7 @@ const NATIVE_BUNDLE_CRATES: [&str; 16] = [
     "hya-provider-google",
     "hya-provider-openai",
     "hya-provider-grok",
+    "hya-direct-shell",
 ];
 
 /// Production dependencies the staged TUI must contain (besides its native package).

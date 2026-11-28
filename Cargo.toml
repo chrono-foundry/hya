@@ -25,6 +25,7 @@ members = [
     "bundles/builtin/provider-openai/native/core",
     "bundles/builtin/provider-openai/native",
     "bundles/builtin/provider-grok/native",
+    "bundles/builtin/direct-shell/native",
     "bundles/examples/cli-driver-example/native",
 ]
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
