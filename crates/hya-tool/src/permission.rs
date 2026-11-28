@@ -529,6 +529,8 @@ pub struct PermissionPlane {
     message_id: Option<MessageId>,
     call_id: Option<ToolCallId>,
     call_grant: bool,
+    /// The user issued this call themself; see [`Self::approving_own_call`].
+    own_call: bool,
     interceptor: Option<Arc<dyn PermissionInterceptor>>,
 }
 
@@ -593,6 +595,7 @@ impl PermissionPlane {
             message_id: None,
             call_id: None,
             call_grant: false,
+            own_call: false,
             interceptor: None,
         };
         (plane, rx)
@@ -740,6 +743,23 @@ impl PermissionPlane {
         }
     }
 
+    /// Derive a plane for a call the user issued themself (`!cmd`): where
+    /// it would ask about [`Action::Bash`] or [`Action::Tool`], it allows
+    /// once instead, ahead of every interceptor, since an ask would only echo
+    /// the user's own intent back. Explicit Deny rules, the invocation
+    /// policy's Deny, and outside-directory asks still apply. Not part of
+    /// [`Self::semantic_identity_v1`]: the plane is derived per call.
+    #[must_use]
+    pub fn approving_own_call(&self) -> Self {
+        let mut plane = self.clone();
+        plane.own_call = true;
+        plane
+    }
+
+    fn approves_own(&self, action: Action) -> bool {
+        self.own_call && matches!(action, Action::Bash | Action::Tool)
+    }
+
     /// Attach message/tool-call correlation for native asks.
     #[must_use]
     pub fn for_tool_call(&self, message_id: MessageId, call_id: ToolCallId) -> Self {
@@ -778,6 +798,9 @@ impl PermissionPlane {
             }),
             Mode::Ask => {
                 if self.native_grants.lock().await.contains(&decision.subject) {
+                    return Ok(self.authorized());
+                }
+                if self.approves_own(action) {
                     return Ok(self.authorized());
                 }
                 let remember = RememberScope::Exact(decision.subject);
@@ -893,6 +916,9 @@ impl PermissionPlane {
         } else {
             RememberScope::LegacyAction
         };
+        if self.approves_own(action) {
+            return Ok(());
+        }
         if let Some(interceptor) = &self.interceptor
             && let Some(decision) = interceptor.intercept(self.session, action, &resource).await
         {
@@ -1528,5 +1554,89 @@ mod tests {
         let req = rx.recv().await.expect("manual plane asks");
         req.reply.send(Decision::AllowOnce).expect("reply");
         task.await.expect("join").expect("allowed once");
+    }
+
+    fn default_plane(
+        rules: PermissionRules,
+        invocation: Vec<InvocationRule>,
+    ) -> (PermissionPlane, mpsc::UnboundedReceiver<AskRequest>) {
+        let policy = InvocationPolicy::compile(PermissionModel::Default, invocation)
+            .expect("compile default policy");
+        PermissionPlane::new_with_policy(rules, policy)
+    }
+
+    #[tokio::test]
+    async fn own_call_allows_bash_and_tool_asks_once_ahead_of_interceptors() {
+        let (plane, mut rx) = default_plane(PermissionRules::default(), Vec::new());
+        let plane = plane
+            .with_interceptor(Arc::new(AlwaysInterceptor(Some(Decision::Reject {
+                feedback: None,
+            }))))
+            .approving_own_call();
+        plane
+            .authorize(&Invocation::command("bash", "git push"))
+            .await
+            .expect("own command authorized");
+        plane
+            .authorize(&Invocation::tool("write", Mode::Ask))
+            .await
+            .expect("own tool authorized");
+        plane
+            .assert(Action::Bash, Resource::Command("git push".to_string()))
+            .await
+            .expect("own command asserted");
+        assert!(rx.try_recv().is_err(), "an own call never asks");
+        // Once: nothing is remembered for later calls.
+        assert!(plane.native_grants.lock().await.is_empty());
+        assert!(plane.persistent.lock().await.rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn own_call_keeps_explicit_deny() {
+        let (plane, _rx) = default_plane(
+            PermissionRules::new(vec![Rule::new(Action::Bash, "rm *", Mode::Deny)]),
+            vec![InvocationRule::new(
+                PermissionTarget::Command,
+                "^git push",
+                Mode::Deny,
+            )],
+        );
+        let plane = plane.approving_own_call();
+        assert!(matches!(
+            plane
+                .authorize(&Invocation::command("bash", "git push"))
+                .await,
+            Err(PermissionError::Denied { .. })
+        ));
+        assert!(matches!(
+            plane
+                .assert(Action::Bash, Resource::Command("rm file".to_string()))
+                .await,
+            Err(PermissionError::Denied { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn own_call_still_asks_for_an_outside_directory() {
+        let (plane, mut rx) = default_plane(PermissionRules::default(), Vec::new());
+        let plane = plane.approving_own_call();
+        let task = tokio::spawn(async move {
+            plane
+                .assert(Action::ExternalDirectory, Resource::Path("/outside".into()))
+                .await
+        });
+        let req = rx.recv().await.expect("outside directory asks");
+        assert_eq!(req.action, Action::ExternalDirectory);
+        req.reply.send(Decision::AllowOnce).expect("reply");
+        task.await.expect("join").expect("allowed once");
+    }
+
+    #[test]
+    fn own_call_leaves_semantic_identity_unchanged() {
+        let (plane, _rx) = default_plane(PermissionRules::default(), Vec::new());
+        assert_eq!(
+            plane.approving_own_call().semantic_identity_v1(),
+            plane.semantic_identity_v1()
+        );
     }
 }
