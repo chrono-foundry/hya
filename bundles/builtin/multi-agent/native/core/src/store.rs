@@ -175,7 +175,8 @@ pub async fn begin_work(
     let attempt = || async {
         let actor = projection(host, session).await?;
         let mut events = Vec::new();
-        let mut expect = vec![(session, last_seq(&actor))];
+        // Only this slot writes its own log between wakes.
+        let expect = vec![(session, last_seq(&actor))];
         let (admitted, text) = match prompt {
             WakePrompt::Text(text) => (None, text.clone()),
             WakePrompt::Resume { message, append } => {
@@ -210,7 +211,6 @@ pub async fn begin_work(
                     (Some(*message), String::new())
                 } else {
                     let root_projection = projection(host, root).await?;
-                    expect.push((root, last_seq(&root_projection)));
                     if let Some(work) = TeamState::of(&root_projection)
                         .roster
                         .get(handle)
@@ -331,13 +331,8 @@ pub async fn register(
             .into_event(root),
         ));
     }
-    commit(
-        host,
-        parent_claim,
-        vec![(root, last_seq(&root_projection))],
-        events,
-    )
-    .await
+    // Callers hold the supervisor's write lock; no expectation is needed.
+    commit(host, parent_claim, Vec::new(), events).await
 }
 
 /// Revive an archived member under a fresh claim: roster row, restart
@@ -392,13 +387,7 @@ pub async fn revive(
     let (_, message) = text_message(claim.actor_id, Role::System, boundary);
     events.extend(message.into_iter().map(|event| (claim.actor_id, event)));
     let cursor = team.inbox_len(handle);
-    commit(
-        host,
-        parent_claim,
-        vec![(root, last_seq(&root_projection))],
-        events,
-    )
-    .await?;
+    commit(host, parent_claim, Vec::new(), events).await?;
     Ok(cursor)
 }
 
@@ -680,11 +669,13 @@ pub async fn finalize(
             commit(
                 host,
                 Some(claim),
-                vec![
-                    (root, last_seq(&root_projection)),
-                    (parent, last_seq(&parent_projection)),
-                    (claim.actor_id, last_seq(&actor)),
-                ],
+                // The report gate decided on this root state; forced
+                // endings decide on nothing another writer can change.
+                if archive.check_gate {
+                    vec![(root, last_seq(&root_projection))]
+                } else {
+                    Vec::new()
+                },
                 events,
             )
             .await?;
