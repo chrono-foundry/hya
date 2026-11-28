@@ -364,6 +364,24 @@ impl Supervisor {
         self.watch_foreign_turn(session);
     }
 
+    /// Track the root's own turn when a team forms inside it (a lead's
+    /// `task` call): quiescence waits for that turn to end.
+    pub(crate) async fn track_root_turn(
+        &self,
+        host: &dyn HostRuntime,
+        root: SessionId,
+    ) -> Result<(), HostError> {
+        if !lock(&self.own_turns).contains(&root)
+            && matches!(
+                host.turn_runner().turn_status(root).await?,
+                TurnStatus::Running
+            )
+        {
+            self.watch_foreign_turn(root);
+        }
+        Ok(())
+    }
+
     /// Track a turn started elsewhere until `turn_status` leaves `Running`.
     pub(crate) fn watch_foreign_turn(&self, session: SessionId) {
         if !lock(&self.foreign_turns).insert(session) {

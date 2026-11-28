@@ -140,6 +140,7 @@ impl Supervisor {
         let parent_path = handle_in(&team, root, parent)?;
         let channels = mail::channels_loaded(host.as_ref()).await?;
         let registration = self.team_for(root);
+        self.track_root_turn(host.as_ref(), root).await?;
         let write = self.writes.lock().await;
         self.check_capacity(host.as_ref(), root, members.len() as u64)
             .await?;
@@ -302,6 +303,7 @@ impl Supervisor {
     ) -> Result<bool, HostError> {
         let host = self.host()?;
         let registration = self.team_for(root);
+        self.track_root_turn(host.as_ref(), root).await?;
         let mut write = self.writes.lock().await;
         let (child, agent) = loop {
             let team = store::team(host.as_ref(), root).await?;

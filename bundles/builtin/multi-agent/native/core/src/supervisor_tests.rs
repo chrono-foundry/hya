@@ -624,3 +624,42 @@ async fn with_channels_the_directive_is_mailed_by_the_parent() {
     );
     supervisor.stop(FinishCause::Shutdown).await;
 }
+
+#[tokio::test]
+async fn a_team_formed_inside_the_leads_turn_waits_for_that_turn() {
+    let host = FakeHost::new();
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    host.running.lock().unwrap().insert(root);
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("work")])
+        .await
+        .unwrap()[0]
+        .clone();
+    assert!(
+        supervisor.turn_active(root),
+        "the lead's own turn holds quiescence"
+    );
+    host.until("the member archives", || {
+        team(&host, root).archived.contains_key(&member.handle)
+    })
+    .await;
+    assert!(
+        host.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|turn| turn.session != root),
+        "no synthesis turn starts while the lead's turn runs"
+    );
+    host.running.lock().unwrap().remove(&root);
+    host.until("the synthesis turn after the lead's turn", || {
+        host.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|turn| turn.session == root)
+    })
+    .await;
+    supervisor.stop(FinishCause::Shutdown).await;
+}
