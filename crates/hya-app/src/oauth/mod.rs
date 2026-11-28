@@ -83,7 +83,8 @@ pub async fn login(
         ));
     }
     validate_provider_id(provider)?;
-    let Some((protocol, flow)) = kinds.oauth_kind(&options.oauth_type) else {
+    let Some(hya_provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&options.oauth_type)
+    else {
         let supported = kinds
             .labels()
             .filter(|label| kinds.supports_oauth(label))

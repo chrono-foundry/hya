@@ -36,7 +36,7 @@ fn registers_kind_grok_build() {
         kinds.register("hya/provider-grok", entry).unwrap();
     }
     assert_eq!(kinds.protocol("grok-build").unwrap().kind(), "grok-build");
-    let (protocol, flow) = kinds.oauth_kind("grok-build").unwrap();
+    let hya_provider::OAuthKind { protocol, flow } = kinds.oauth_kind("grok-build").unwrap();
     assert_eq!(protocol.kind(), "grok-build");
     assert_eq!(flow.oauth_type(), "grok-build");
     assert!(!flow.supports_loopback());

@@ -18,7 +18,7 @@ fn registers_kind_openai_response_and_openai_codex() {
         assert!(kinds.protocol(label).unwrap().compaction().is_some());
     }
     assert!(kinds.supports_oauth("openai-codex") && !kinds.supports_oauth("openai-response"));
-    let (protocol, flow) = kinds.oauth_kind("openai-codex").unwrap();
+    let hya_provider::OAuthKind { protocol, flow } = kinds.oauth_kind("openai-codex").unwrap();
     assert_eq!(protocol.kind(), "openai-codex");
     assert_eq!(flow.oauth_type(), "openai-codex");
     assert!(flow.supports_loopback());

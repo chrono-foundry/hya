@@ -71,7 +71,7 @@ pub use dev::DevProvider;
 #[allow(deprecated)]
 pub use fake::{FakeProvider, FakeStep};
 pub use http::{AuthRefresher, BearerResolver, HttpProvider, ModelLimitOverride, RetryConfig};
-pub use kinds::{KindConflict, ProviderKindEntry, ProviderKinds};
+pub use kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds};
 pub use oauth::{OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow};
 pub use openai::{OpenAiChatDecoder, OpenAiChatProtocol};
 pub use router::ProviderRouter;

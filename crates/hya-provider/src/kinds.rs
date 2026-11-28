@@ -38,16 +38,17 @@ pub struct KindConflict {
 #[derive(Clone)]
 pub struct ProviderKinds {
     kinds: BTreeMap<String, (String, ProviderKindEntry)>,
-    flows: BTreeMap<String, OAuthKind>,
+    flows: BTreeMap<String, (String, OAuthKind)>,
     unavailable: Vec<(String, String)>,
 }
 
-/// The source, protocol, and flow registered for one OAuth type.
+/// The kind registered for one OAuth type: its protocol and its flow.
 #[derive(Clone)]
-struct OAuthKind {
-    source: String,
-    protocol: Arc<dyn Protocol>,
-    flow: Arc<dyn ProviderAuthFlow>,
+pub struct OAuthKind {
+    /// Protocol of the kind the flow logs in to.
+    pub protocol: Arc<dyn Protocol>,
+    /// The login and refresh flow.
+    pub flow: Arc<dyn ProviderAuthFlow>,
 }
 
 impl ProviderKinds {
@@ -91,9 +92,9 @@ impl ProviderKinds {
             }
         }
         if let Some(flow) = &entry.auth_flow
-            && let Some(existing) = self.flows.get(flow.oauth_type())
+            && let Some((existing, _)) = self.flows.get(flow.oauth_type())
         {
-            return Err(conflict("OAuth type", flow.oauth_type(), &existing.source));
+            return Err(conflict("OAuth type", flow.oauth_type(), existing));
         }
         self.insert(source_bundle, entry);
         Ok(())
@@ -107,11 +108,13 @@ impl ProviderKinds {
         if let Some(flow) = &entry.auth_flow {
             self.flows.insert(
                 flow.oauth_type().to_string(),
-                OAuthKind {
-                    source: source.to_string(),
-                    protocol: Arc::clone(&entry.protocol),
-                    flow: Arc::clone(flow),
-                },
+                (
+                    source.to_string(),
+                    OAuthKind {
+                        protocol: Arc::clone(&entry.protocol),
+                        flow: Arc::clone(flow),
+                    },
+                ),
             );
         }
     }
@@ -125,18 +128,13 @@ impl ProviderKinds {
     /// OAuth flow registered for `oauth_type`.
     #[must_use]
     pub fn auth_flow(&self, oauth_type: &str) -> Option<&Arc<dyn ProviderAuthFlow>> {
-        self.flows.get(oauth_type).map(|kind| &kind.flow)
+        self.oauth_kind(oauth_type).map(|kind| &kind.flow)
     }
 
-    /// The protocol and flow of the kind whose flow has OAuth type `oauth_type`.
+    /// The kind whose flow has OAuth type `oauth_type`.
     #[must_use]
-    pub fn oauth_kind(
-        &self,
-        oauth_type: &str,
-    ) -> Option<(&Arc<dyn Protocol>, &Arc<dyn ProviderAuthFlow>)> {
-        self.flows
-            .get(oauth_type)
-            .map(|kind| (&kind.protocol, &kind.flow))
+    pub fn oauth_kind(&self, oauth_type: &str) -> Option<&OAuthKind> {
+        self.flows.get(oauth_type).map(|(_, kind)| kind)
     }
 
     /// Every accepted `kind` label, aliases included, sorted.

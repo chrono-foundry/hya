@@ -603,7 +603,7 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
             .map(|message| message["content"].clone())
             .collect()
     };
-    assert_eq!(users(&requests[0]), [expected.clone()]);
+    assert_eq!(users(&requests[0]), std::slice::from_ref(&expected));
     assert_eq!(users(&requests[1]), [expected, json!("follow up")]);
 }
 
