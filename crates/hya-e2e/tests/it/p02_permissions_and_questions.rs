@@ -1,7 +1,7 @@
 //! T1.7, T1.8, T2.32–T2.34 — permissions (`once`/`reject`/`always`/mid-session `yolo`),
 //! ADR-0026 multi-root Project `ExternalDirectory` scope + `bash` cwd exemption,
 //! `--yolo` bypass, `ask_user` / legacy `question` interaction plane, and the direct
-//! shell turn's own approval against Deny rules, full and bare.
+//! shell turn's own approval against Deny rules, full and bare plus `hya/direct-shell`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -441,12 +441,12 @@ async fn yolo_external_directory_and_questions() {
 }
 
 /// A `ShellTurn` is approved as the user's own command, but a configured Deny
-/// rule still blocks it; both hold with every builtin bundle and with none.
+/// rule still blocks it; both hold with every builtin bundle and with a bare
+/// profile enabling only `hya/direct-shell`, the bundle that runs `!`.
 #[tokio::test]
-async fn direct_shell_turn_honours_deny_and_runs_in_bare() {
+async fn direct_shell_turn_honours_deny_full_and_bare_plus_direct_shell() {
     for bare in [false, true] {
         let mut env = E2eEnvBuilder::new()
-            .bare(bare)
             .agent(if bare { "hya-bare" } else { "hya-main" })
             .yolo(false)
             .permission_model("default")
@@ -460,6 +460,11 @@ async fn direct_shell_turn_honours_deny_and_runs_in_bare() {
             "  rules:\n    - target: command\n      selector: \"^printf denied\"\n      permission: deny\n",
         );
         assert_ne!(text, denied, "config has an empty rule list");
+        let denied = if bare {
+            denied + "bundles:\n  builtin:\n    profile: bare\n    enable: [hya/direct-shell]\n"
+        } else {
+            denied
+        };
         std::fs::write(&config, denied).unwrap();
         env.reopen().expect("reopen with the deny rule");
         let session = env.create_session().await.expect("session");

@@ -4,7 +4,9 @@
 //! - multi-session listing/resume, `/v2/sessions/{id}/messages`, `/compact`, `/summarize`,
 //! - daemon `serve stop`/`serve start` interrupted-turn & permission-cancel restore + DB URI rejection,
 //! - `hya exec --bare` todo, stdin `-`, `--json` JSONL stream, and `tail-session` parity,
-//! - a direct shell turn (`ShellTurn`) runs `bash` without asking and records its tool append.
+//! - a direct shell turn (`ShellTurn`) runs `bash` without asking and records its tool append,
+//! - T2.60: the `!` command is `hya/direct-shell`'s: refused when it is disabled or under
+//!   `--bare`, run by a bare profile that enables only it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
@@ -815,4 +817,61 @@ async fn direct_shell_turn_runs_bash_without_asking_and_records_tool_append() {
         "{}",
         env.diagnostics()
     );
+}
+
+/// T2.60 — the `!` command belongs to `hya/direct-shell`. With the bundle
+/// disabled or under `--bare`, a `ShellTurn` is refused with the bundle's name
+/// and runs and records nothing; a bare profile enabling only that bundle runs
+/// it.
+#[tokio::test]
+async fn direct_shell_turn_follows_the_direct_shell_bundle() {
+    let shell = json!({ "shell": { "command": "printf on > shell.txt" } });
+    let off = [
+        (
+            "disabled",
+            E2eEnvBuilder::new().disable_builtin_bundle("hya/direct-shell"),
+        ),
+        ("--bare", E2eEnvBuilder::new().bare(true).agent("hya-bare")),
+    ];
+    for (case, builder) in off {
+        let env = builder.build().await.expect("e2e env");
+        let session = env.create_session().await.expect("session");
+        let refused = env
+            .post_json(&format!("/v2/sessions/{session}/turns"), &shell)
+            .await
+            .expect_err("no bundle runs `!`")
+            .to_string();
+        assert!(
+            refused.contains("400") && refused.contains("hya/direct-shell"),
+            "{case}: {refused}"
+        );
+        assert!(!env.project_path("shell.txt").exists(), "{case}");
+        let events = env.events(session, None).await.expect("events");
+        assert!(
+            !events.iter().any(|env_evt| matches!(
+                env_evt.event,
+                Event::MessageStarted { .. } | Event::ToolCallRequested { .. }
+            )),
+            "{case}: the refused turn admits nothing"
+        );
+    }
+
+    let mut env = E2eEnvBuilder::new()
+        .agent("hya-bare")
+        .build()
+        .await
+        .expect("e2e env");
+    let config = env.backend.xdg_config_home.join("hya/config.yaml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("\nbundles:"), "{text}");
+    text.push_str("bundles:\n  builtin:\n    profile: bare\n    enable: [hya/direct-shell]\n");
+    std::fs::write(&config, text).unwrap();
+    env.reopen().expect("reopen with only hya/direct-shell");
+    let session = env.create_session().await.expect("session");
+    let reply = env
+        .post_json(&format!("/v2/sessions/{session}/turns"), &shell)
+        .await
+        .expect("bare plus hya/direct-shell runs `!`");
+    assert_eq!(reply["turn"]["state"], "TURN_STATE_FINISHED", "{reply}");
+    assert_eq!(env.read_project_file("shell.txt").unwrap(), "on");
 }

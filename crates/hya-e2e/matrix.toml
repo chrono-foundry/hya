@@ -568,6 +568,12 @@ track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
 
 [[scenario]]
+id = "T2.60"
+title = "the `!` command is hya/direct-shell's: shell turns refused when it is disabled or under --bare, run with only it on a bare profile"
+track = "P"
+path = "crates/hya-e2e/tests/it/p01_core_session.rs"
+
+[[scenario]]
 id = "T2.59"
 title = "bare plus one provider bundle against fake wire streams (Anthropic, Google, Responses, stored Codex OAuth, Grok; disabled bundle leaves its provider unsupported)"
 track = "P"
