@@ -21,12 +21,20 @@ use crate::support::{self, active_members, facts, members, team};
 const QUICK_AGENTS: &[(&str, &str, &[&str])] =
     &[("quick", "subagent", &["plan"]), ("plan", "subagent", &[])];
 
-/// Team facts (both bundles) on a replayed log.
+/// Team facts (both bundles) a spawn writes on a replayed log. The lead's
+/// turn around the `task` call writes its own activity, heartbeat and mail
+/// cursor; those are not spawn side effects.
 fn team_facts(events: &[Envelope]) -> usize {
-    facts(events).len()
+    facts(events)
+        .iter()
+        .filter(|fact| !matches!(fact.kind(), "agent_activity_changed" | "agent_heartbeat"))
+        .count()
         + events
             .iter()
-            .filter(|e| MailFact::from_event(&e.event).is_some())
+            .filter(|e| {
+                MailFact::from_event(&e.event)
+                    .is_some_and(|(_, fact)| !matches!(fact, MailFact::Consumed { .. }))
+            })
             .count()
 }
 
@@ -51,9 +59,15 @@ fn member_requests(h: &Harness) -> usize {
         .count()
 }
 
-fn refusal(state: &ToolPartState) -> String {
+/// The structured error type and the message of a refused spawn (not the
+/// call's input, which repeats the requested names).
+fn refusal(state: &ToolPartState) -> (&str, &str) {
     match state {
-        ToolPartState::Error { .. } => serde_json::to_string(state).unwrap(),
+        ToolPartState::Error {
+            message,
+            value: Some(value),
+            ..
+        } => (value["error"]["type"].as_str().unwrap(), message),
         _ => panic!("expected a refused spawn: {state:?}"),
     }
 }
@@ -77,7 +91,9 @@ async fn inline_validation_overlay_execution_and_base_roster_spawn() {
             }),
         )
         .await;
-    assert!(refusal(&unknown).contains("missing-agent"), "{unknown:?}");
+    let (kind, message) = refusal(&unknown);
+    assert_eq!(kind, "unknown_agent_id", "{unknown:?}");
+    assert!(message.contains("`missing-agent`"), "{unknown:?}");
 
     let bad_inline = json!({
         "description": "bad",
@@ -94,7 +110,9 @@ async fn inline_validation_overlay_execution_and_base_roster_spawn() {
         ]}),
     ] {
         let refused = h.tool("task", input).await;
-        assert!(refusal(&refused).contains("description"), "{refused:?}");
+        let (kind, message) = refusal(&refused);
+        assert_eq!(kind, "unsupported_inline_agent_field", "{refused:?}");
+        assert!(message.contains("`description`"), "{refused:?}");
     }
     assert_eq!(sessions(&h).await, sessions_before);
     assert_eq!(team_facts(&h.engine.replay(h.root).await.unwrap()), 0);
@@ -181,10 +199,7 @@ async fn admission_overload_leaves_zero_side_effects() {
     let listed = sessions(&h).await;
     let events = h.engine.replay(h.root).await.unwrap();
     h.shutdown().await;
-    assert!(
-        refusal(&overloaded).to_lowercase().contains("overload"),
-        "{overloaded:?}"
-    );
+    assert_eq!(refusal(&overloaded).0, "overloaded", "{overloaded:?}");
     assert_eq!(listed, sessions_before);
     assert_eq!(listed.len(), 1);
     assert_eq!(team_facts(&events), 0);
@@ -218,7 +233,8 @@ async fn root_registration_failure_leaves_zero_side_effects() {
     let listed = sessions(&h).await;
     let active = active_members(h.engine.store()).await;
     h.shutdown().await;
-    refusal(&failed);
+    // An internal failure, not a validation or capacity refusal.
+    assert_eq!(refusal(&failed).0, "unknown", "{failed:?}");
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert!(active.is_empty(), "{active:?}");
 }
@@ -286,4 +302,43 @@ async fn member_row_concurrent_batch_registers_residents_that_run_together() {
         h.idle(entry.session, &entry.handle).await;
     }
     h.shutdown().await;
+}
+
+/// A mail failure in mid-batch rolls back every member and the lazy main
+/// registration: the batch's facts land together or not at all.
+#[tokio::test]
+async fn mid_batch_mail_failure_rolls_back_every_member_and_the_main_registration() {
+    let mut h = Harness::new().await;
+    h.publish_agents(QUICK_AGENTS);
+    let mut db =
+        sqlx::SqliteConnection::connect(&format!("sqlite://{}", h.dir.join("events.db").display()))
+            .await
+            .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_second BEFORE INSERT ON event_log
+         WHEN json_extract(NEW.payload, '$.kind') = 'mail_sent'
+           AND json_extract(NEW.payload, '$.payload.body') = 'reject second'
+         BEGIN SELECT RAISE(ABORT, 'second failed'); END;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let failed = h
+        .tool(
+            "task",
+            json!({"tasks": [
+                {"description": "first", "prompt": "first", "subagent_type": "quick", "model": "fake"},
+                {"description": "reject second", "prompt": "reject second", "subagent_type": "quick", "model": "fake"},
+            ]}),
+        )
+        .await;
+    let events = h.engine.replay(h.root).await.unwrap();
+    let listed = sessions(&h).await;
+    let active = active_members(h.engine.store()).await;
+    h.shutdown().await;
+    assert_eq!(refusal(&failed).0, "unknown", "{failed:?}");
+    assert_eq!(team_facts(&events), 0);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(active.is_empty(), "{active:?}");
+    assert_eq!(member_requests(&h), 0);
 }
