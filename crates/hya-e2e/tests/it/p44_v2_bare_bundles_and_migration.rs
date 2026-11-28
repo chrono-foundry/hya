@@ -10,7 +10,8 @@
 //!   zero `bundles/builtin/` present on disk.
 //! - `T2.57`: Selective `bundles.builtin.disable` matrix (`hya/hashline` falling back
 //!   to standard `read`/`write`/`edit`/`grep`, `hya/network` air-gapped, and
-//!   `hya/multi-agent` hiding `agent()` in Core Code Mode and multi-agent tools).
+//!   `hya/multi-agent` hiding `agent()` in Core Code Mode and multi-agent tools,
+//!   and `hya/session-title` leaving sessions untitled).
 //! - `T2.58`: Standalone `hya-migration` CLI E2E (`check` -> `run` -> v2 `hya`
 //!   replay -> SHA-256 verified `rollback`).
 //! - `T2.59`: Bare plus one provider bundle against fake wire streams: each
@@ -142,6 +143,8 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     assert_eq!(edited_disk, "alpha\nBARE_EDITED\ngamma\n");
 
     let exec_reqs = headless.fake.requests().unwrap();
+    // Bare loads no `hya/session-title`, so no session is titled.
+    assert!(headless.fake.title_requests().unwrap().is_empty());
     assert!(!exec_reqs.is_empty());
     let exec_tools = offered_tool_names(&exec_reqs[0]);
     for core_tool in ["read", "write", "edit", "bash", "grep", "todo", "rewrite"] {
@@ -229,6 +232,7 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     assert_eq!(turn.state, pb::TurnState::Finished as i32);
 
     let serve_reqs = serve_env.fake.requests().unwrap();
+    assert!(serve_env.fake.title_requests().unwrap().is_empty());
     let serve_tools = offered_tool_names(&serve_reqs[0]);
     for core_tool in ["read", "write", "edit", "bash", "grep", "todo", "rewrite"] {
         assert!(
@@ -451,6 +455,34 @@ async fn selective_builtin_bundle_disable_matrix() {
             followups.contains("hya/multi-agent"),
             "expected blocked agent() script to mention hya/multi-agent: {followups}"
         );
+    }
+
+    // --- D: disable hya/session-title -> the prompt is answered, no title call ---
+    {
+        let env = E2eEnvBuilder::new()
+            .disable_builtin_bundle("hya/session-title")
+            .scripts(vec![text_step("UNTITLED_OK")])
+            .build()
+            .await
+            .expect("disable session-title env");
+        env.fake.set_title_reply("Must not appear").unwrap();
+
+        let session = env.create_session().await.unwrap();
+        let turn = env.prompt(session, "answer without a title").await.unwrap();
+        assert!(
+            turn.error_message.is_empty(),
+            "untitled turn error: {}",
+            turn.error_message
+        );
+        assert_eq!(turn.state, pb::TurnState::Finished as i32);
+        let info: Value = reqwest::get(format!("{}/v2/sessions/{session}", env.backend.url))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(info["title"].is_null(), "{info}");
+        assert!(env.fake.title_requests().unwrap().is_empty());
     }
 }
 

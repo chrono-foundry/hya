@@ -4,7 +4,8 @@
 //! - time-budget opening & single `FINAL` header, grace cutoff, open-todo non-continuation,
 //! - announcement continuation, ignored-notice cap, DSML leak & spurious `<summary>` recovery,
 //! - single-turn kernel Rewrite step folding (`T2.53`),
-//! - yielded bash process-group reaping (full + `--bare`) and large-output spill path.
+//! - yielded bash process-group reaping (full + `--bare`) and large-output spill path,
+//! - one `hya-title` call titling the run's root session (`hya/session-title`).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
@@ -537,4 +538,34 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
     }
 
     Ok(())
+}
+
+#[tokio::test]
+async fn exec_titles_its_root_session_once() {
+    let env = E2eEnvBuilder::new()
+        .scripts(vec![
+            // The title call runs beside the turn; the short sleep keeps the
+            // run alive until its request reaches the fake model.
+            bash("sleep 0.5"),
+            text_step("TITLED_EXEC_OK"),
+        ])
+        .build_headless()
+        .await
+        .expect("headless env");
+    env.fake.set_title_reply("Exec title").unwrap();
+
+    let output = run_exec(&env, "titled.db", &[], "name this run").await;
+
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("TITLED_EXEC_OK"),
+        "{}",
+        env.diagnostics()
+    );
+    let titles = env.fake.title_requests().unwrap();
+    assert_eq!(titles.len(), 1, "{}", env.diagnostics());
+    assert!(
+        titles[0].to_string().contains("name this run"),
+        "{}",
+        titles[0]
+    );
 }
