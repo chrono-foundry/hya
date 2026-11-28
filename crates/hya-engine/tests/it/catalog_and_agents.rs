@@ -3407,7 +3407,7 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
     );
     assert_eq!(c_a.load(Ordering::SeqCst), 1);
 
-    // Part B: run_turn and run_shell each refresh once at entry.
+    // Part B: run_turn and run_user_tool_call each refresh once at entry.
     let c_turn = Arc::new(AtomicUsize::new(0));
     let eng_t = eng_with(
         builtin_only_catalog(),
@@ -3446,15 +3446,15 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
         c_shell.clone(),
         test_catalog(&[("installed-agent", AgentRole::Main, &[])]),
     ));
-    let (_, fin) = eng_s
-        .run_shell(
-            s_s,
-            &agent_spec("hya-task", "fake", dir.path()),
-            "printf catalog-refresh-shell".into(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let (_, fin) = support::user_bash(
+        &eng_s,
+        s_s,
+        &agent_spec("hya-task", "fake", dir.path()),
+        "printf catalog-refresh-shell".into(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         (fin, c_shell.load(Ordering::SeqCst)),
         (FinishReason::Stop, 1)

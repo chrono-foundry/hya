@@ -14784,9 +14784,11 @@ pub struct CommandTurn {
     #[prost(string, tag = "4")]
     pub model: ::prost::alloc::string::String,
 }
-/// A synthetic shell turn: the command runs via the builtin shell tool with
-/// no model round. The user's own shell command never asks for permission in
-/// any mode (approved once); an explicit Deny rule still blocks it, a
+/// A synthetic shell turn, the `!` command: the bundle that claims it
+/// (`hya/direct-shell`) runs the command line as the user's own `bash` call
+/// with no model round; with no such bundle enabled the turn is refused with
+/// `invalid_argument`. The user's own shell command never asks for permission
+/// in any mode (approved once); an explicit Deny rule still blocks it, a
 /// `tool.execute.before` hook can still veto it, and a directory outside the
 /// working directory still asks.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -14794,7 +14796,7 @@ pub struct ShellTurn {
     /// Shell command line to execute.
     #[prost(string, tag = "1")]
     pub command: ::prost::alloc::string::String,
-    /// Agent name used for message attribution.
+    /// Unused: the turn runs under the session's agent and records none.
     #[prost(string, tag = "2")]
     pub agent: ::prost::alloc::string::String,
     /// Client model selection retained for session continuity.

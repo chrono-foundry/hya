@@ -3069,16 +3069,18 @@ A slash-command turn.
 
 ### `ShellTurn`
 
-A synthetic shell turn: the command runs via the builtin shell tool with
-no model round. The user's own shell command never asks for permission in
-any mode (approved once); an explicit Deny rule still blocks it, a
+A synthetic shell turn, the `!` command: the bundle that claims it
+(`hya/direct-shell`) runs the command line as the user's own `bash` call
+with no model round; with no such bundle enabled the turn is refused with
+`invalid_argument`. The user's own shell command never asks for permission
+in any mode (approved once); an explicit Deny rule still blocks it, a
 `tool.execute.before` hook can still veto it, and a directory outside the
 working directory still asks.
 
 | Field | Type | Description |
 |---|---|---|
 | `command` (1) | `string` | Shell command line to execute. |
-| `agent` (2) | `string` | Agent name used for message attribution. |
+| `agent` (2) | `string` | Unused: the turn runs under the session's agent and records none. |
 | `model` (3) | `ModelRef` | Client model selection retained for session continuity. |
 
 ### `CreateTurnRequest`

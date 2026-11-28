@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_engine::hooks::{
-    NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
-    NativeToolResult,
+    HookPoint, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
+    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
 use hya_engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
 use hya_proto::{
@@ -23,6 +23,7 @@ use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, HttpProvider, Provider,
     ProviderError, ProviderRouter, RouteCredential,
 };
+use hya_runtime_abi::{HostError, SHELL_COMMAND, TurnOutcome};
 use hya_store::SessionStore;
 use hya_tool::{
     Action, InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionPlane,
@@ -170,15 +171,15 @@ async fn direct_shell_runs_command_records_artifact_and_binding() {
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
 
-    let (assistant, finish) = engine
-        .run_shell(
-            session,
-            &agent,
-            "python3 -c 'import sys; sys.stdout.write(\"direct-shell-ok\" + \"A\" * 51201)'".into(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let (assistant, finish) = support::user_bash(
+        &engine,
+        session,
+        &agent,
+        "python3 -c 'import sys; sys.stdout.write(\"direct-shell-ok\" + \"A\" * 51201)'".into(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(finish, FinishReason::Stop);
     let projection = engine.store().read_projection(session).await.unwrap();
@@ -236,6 +237,205 @@ async fn direct_shell_runs_command_records_artifact_and_binding() {
     assert_eq!(bindings, vec![generation]);
 }
 
+/// Stands in for `hya/direct-shell`: claims the `!` command and runs its text
+/// as the user's own `bash` call.
+struct BangClaimer {
+    engine: std::sync::OnceLock<SessionEngine>,
+    agent: AgentSpec,
+    seen: Mutex<Vec<NativeCommandBeforeInput>>,
+}
+
+#[async_trait]
+impl NativeHook for BangClaimer {
+    fn id(&self) -> &str {
+        "bang-claimer"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::CommandExecuteBefore]
+    }
+    async fn command_execute_before(
+        &self,
+        input: NativeCommandBeforeInput,
+    ) -> Result<NativeCommandBeforeOutcome, HostError> {
+        self.seen.lock().unwrap().push(input.clone());
+        if input.command != SHELL_COMMAND {
+            return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
+        }
+        let turn = self
+            .engine
+            .get()
+            .unwrap()
+            .run_user_tool_call(
+                input.session,
+                &self.agent,
+                hya_proto::ToolName::new("bash"),
+                json!({ "command": input.text }),
+                CancellationToken::new(),
+            )
+            .await
+            .map(|(message, finish)| TurnOutcome {
+                session: input.session,
+                message_id: Some(message),
+                finish_reason: Some(finish),
+                output_text: String::new(),
+                error: None,
+            })
+            .map_err(|error| match error {
+                hya_engine::CoreError::TurnAlreadyActive { .. } => {
+                    HostError::Conflict(error.to_string())
+                }
+                other => HostError::Internal(other.to_string()),
+            });
+        Ok(NativeCommandBeforeOutcome::Handled { turn })
+    }
+}
+
+/// Appends `&& printf hooked > hooked.txt` to the `!` command's text.
+struct BangRewriter;
+
+#[async_trait]
+impl NativeHook for BangRewriter {
+    fn id(&self) -> &str {
+        "bang-rewriter"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::CommandExecuteBefore]
+    }
+    async fn command_execute_before(
+        &self,
+        input: NativeCommandBeforeInput,
+    ) -> Result<NativeCommandBeforeOutcome, HostError> {
+        let text = if input.command == SHELL_COMMAND {
+            format!("{} && printf hooked > hooked.txt", input.text)
+        } else {
+            input.text
+        };
+        Ok(NativeCommandBeforeOutcome::Continue { text })
+    }
+}
+
+/// Claims every command without running anything.
+struct ClaimAll;
+
+#[async_trait]
+impl NativeHook for ClaimAll {
+    fn id(&self) -> &str {
+        "claim-all"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::CommandExecuteBefore]
+    }
+    async fn command_execute_before(
+        &self,
+        input: NativeCommandBeforeInput,
+    ) -> Result<NativeCommandBeforeOutcome, HostError> {
+        Ok(NativeCommandBeforeOutcome::Handled {
+            turn: Ok(TurnOutcome {
+                session: input.session,
+                message_id: None,
+                finish_reason: None,
+                output_text: String::new(),
+                error: None,
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
+    let dir = support::TestDir::new("shell-claim");
+    let rules = PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]);
+    let provider = || Arc::new(FakeProvider::scripted(vec![]));
+
+    // 1. Nothing claims `!`: the turn is refused before anything is admitted.
+    let bare = support::engine_with_provider(provider(), rules.clone()).await;
+    let session = support::create_root_session(&bare, "hya-main", "fake", dir.path()).await;
+    let before = bare.replay(session).await.unwrap().len();
+    let refused = bare
+        .run_shell(session, "printf no > unclaimed.txt".into())
+        .await;
+    assert!(
+        matches!(&refused, Err(hya_engine::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
+        "{refused:?}"
+    );
+    assert_eq!(bare.replay(session).await.unwrap().len(), before);
+    assert!(!dir.path().join("unclaimed.txt").exists());
+
+    // 2. A claiming hook runs the text an earlier hook rewrote.
+    let claimer = Arc::new(BangClaimer {
+        engine: std::sync::OnceLock::new(),
+        agent: support::agent_spec("hya-main", "fake", dir.path()),
+        seen: Mutex::new(Vec::new()),
+    });
+    let engine = support::engine_with_provider(provider(), rules)
+        .await
+        .with_hooks(Arc::new(BangRewriter))
+        .with_hooks(claimer.clone());
+    claimer.engine.set(engine.clone()).ok().unwrap();
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let message = engine
+        .run_shell(session, "printf ran > ran.txt".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ran.txt")).unwrap(),
+        "ran"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("hooked.txt")).unwrap(),
+        "hooked"
+    );
+    assert_eq!(
+        *claimer.seen.lock().unwrap(),
+        vec![NativeCommandBeforeInput {
+            session,
+            command: SHELL_COMMAND.into(),
+            arguments: "printf ran > ran.txt".into(),
+            text: "printf ran > ran.txt && printf hooked > hooked.txt".into(),
+        }]
+    );
+    assert!(matches!(
+        shell_part_state(&engine, session, message).await,
+        ToolPartState::Completed { .. }
+    ));
+
+    // 3. The claimed turn's busy refusal stays a busy refusal.
+    let lease = engine.try_begin_turn(session).unwrap();
+    let busy = engine.run_shell(session, "true".into()).await;
+    assert!(
+        matches!(busy, Err(hya_engine::CoreError::TurnAlreadyActive { .. })),
+        "{busy:?}"
+    );
+    drop(lease);
+}
+
+#[tokio::test]
+async fn a_claimed_slash_command_fails_its_admission() {
+    let engine = support::engine_with_provider(
+        Arc::new(FakeProvider::scripted(vec![])),
+        PermissionRules::default(),
+    )
+    .await
+    .with_hooks(Arc::new(ClaimAll));
+    let session = support::create_root_session(&engine, "hya-main", "fake", Path::new(".")).await;
+    let refused = engine
+        .admit_command_prompt(session, "review".into(), String::new(), "Review".into())
+        .await;
+    assert!(
+        matches!(&refused, Err(hya_engine::CoreError::Invalid(message)) if message.contains("/review")),
+        "{refused:?}"
+    );
+    let projection = engine.read_projection(session).await.unwrap();
+    assert!(projection.session.messages.is_empty());
+
+    // A claim without a turn leaves `!` with no message to answer.
+    let refused = engine.run_shell(session, "true".into()).await;
+    assert!(
+        matches!(&refused, Err(hya_engine::CoreError::Invalid(message)) if message.contains("ran no turn")),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
     // 1. Default policy would ask; user's direct shell runs unprompted.
@@ -246,7 +446,8 @@ async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
     .await;
     let (message, finish) = tokio::time::timeout(
         Duration::from_secs(5),
-        engine.run_shell(
+        support::user_bash(
+            &engine,
             session,
             &agent,
             "printf direct-policy".into(),
@@ -285,7 +486,8 @@ async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
         let (engine, mut asks, session, agent, _dir) = policy_shell_engine(rules, policy).await;
         let (message, finish) = tokio::time::timeout(
             Duration::from_secs(5),
-            engine.run_shell(
+            support::user_bash(
+                &engine,
                 session,
                 &agent,
                 "printf denied".into(),
@@ -319,7 +521,8 @@ async fn direct_shell_caps_oversized_post_hook_coding_envelope() {
 
     let (assistant, finish) = tokio::time::timeout(
         Duration::from_secs(8),
-        engine.run_shell(
+        support::user_bash(
+            &engine,
             session,
             &agent,
             "python3 -c 'import sys; sys.stdout.write(\"A\" * 51201)'".into(),
@@ -403,15 +606,15 @@ async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
         let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
         let agent = support::agent_spec("hya-main", "fake", dir.path());
 
-        let (message, finish) = engine
-            .run_shell(
-                session,
-                &agent,
-                "printf original > out.txt".into(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let (message, finish) = support::user_bash(
+            &engine,
+            session,
+            &agent,
+            "printf original > out.txt".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         let log: Vec<Event> = engine
             .replay(session)
@@ -827,20 +1030,20 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
         .expect("tool pwd output");
     assert!(out.contains(&session_canon) && !out.contains(&agent_canon));
 
-    // 2. Direct `run_shell` runs in session_dir.
+    // 2. The user's own `bash` call runs in session_dir.
     let engine =
         support::engine_with_provider(Arc::new(FakeProvider::scripted(vec![])), bash_rules()).await;
     let session =
         support::create_root_session(&engine, "hya-main", "fake", session_dir.path()).await;
-    let (msg, finish) = engine
-        .run_shell(
-            session,
-            &support::agent_spec("hya-main", "fake", agent_dir.path()),
-            "pwd".into(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let (msg, finish) = support::user_bash(
+        &engine,
+        session,
+        &support::agent_spec("hya-main", "fake", agent_dir.path()),
+        "pwd".into(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(finish, FinishReason::Stop);
     let ToolPartState::Completed { output, .. } = shell_part_state(&engine, session, msg).await
     else {

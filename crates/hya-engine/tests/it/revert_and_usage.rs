@@ -293,16 +293,15 @@ async fn bash_git_and_concurrent_edit_revert_and_redo() {
     std::fs::write(canon.join("dirty.txt"), "d0").unwrap();
     let fx = revert_fixture(&canon, Vec::new()).await;
 
-    let (shell_msg, finish) = fx
-        .engine
-        .run_shell(
-            fx.session,
-            &fx.agent,
-            "rm orig.txt && printf new > made.txt && printf d1 > dirty.txt".into(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let (shell_msg, finish) = support::user_bash(
+        &fx.engine,
+        fx.session,
+        &fx.agent,
+        "rm orig.txt && printf new > made.txt && printf d1 > dirty.txt".into(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(finish, FinishReason::Stop);
     let projection = fx.engine.store().read_projection(fx.session).await.unwrap();
     let msg = projection
@@ -348,7 +347,8 @@ async fn bash_git_and_concurrent_edit_revert_and_redo() {
     git_cmd(&canon2, &["commit", "-q", "-m", "init"]);
     let fx2 = revert_fixture(&canon2, Vec::new()).await;
 
-    let shell = fx2.engine.run_shell(
+    let shell = support::user_bash(
+        &fx2.engine,
         fx2.session,
         &fx2.agent,
         "touch ready; while [ ! -f release ]; do sleep 0.01; done".into(),

@@ -10,7 +10,7 @@ Use this page to navigate the repository and quickly find which crate, built-in 
 hya/
 ├── crates/                  # Rust workspace crates (backend, kernel, runtime-abi, engine, store, server, SDK, migration, relay, xtask, e2e)
 ├── bundles/
-│   ├── builtin/             # 19 trusted first-party bundles (15 native ABI v2, 4 of them provider bundles; 3 static presets, 1 JS/TUI v2)
+│   ├── builtin/             # 21 trusted first-party bundles (17 native ABI v2, 4 of them provider bundles; 3 static presets, 1 JS/TUI v2)
 │   ├── extra/               # 6 optional installable hya-extra/* bundles (zvec-grep, scout, jev-model-router, model-fallback, token-summary, orchestrator)
 │   └── examples/            # Full Argus multi-stage workflow bundle example
 ├── packages/
@@ -47,7 +47,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-tool-loader`** | Verifies lockstep ABI v2 digests and loads the 15 first-party native `cdylib` bundles (`load_v2`, `NativeBundleLoader`) into `NativeRegistrations` with Tokio runtime & deadline-cell bridging. |
 | **`hya-provider`** | Provider contract (`Provider`, `Protocol`, `ProviderKinds`, `ProviderAuthFlow`), router, preflight, the one HTTP+SSE transport and model-list discovery loop, OpenAI-compatible Chat, scripted `FakeProvider`, and offline `DevProvider`; the other wires (Anthropic, Gemini, OpenAI Responses/Codex, Grok Build) are provider kinds registered by `bundles/builtin/provider-*`. |
 | **`hya-store`** | SQLite WAL v2 persistence (`format_version = 2`): `schema_meta`, `event_log`, `projection_snapshot`, `project`/`project_root`, generic `bundle_state` (CAS KV), generic `bundle_claim` (fenced leases), `pending_resume`, `saved_permission`, `file_blob`, and `<db>.runtime-owner.lock`. Fails fast on unmigrated v1 databases. |
-| **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, `BundleCatalog`, and loader for the 19 trusted built-in bundles. |
+| **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, `BundleCatalog`, and loader for the 21 trusted built-in bundles. |
 | **`hya-child-io`** | Bounded NDJSON line framing and async I/O task tracking shared by MCP and plugin child processes. |
 | **`hya-mcp`** | MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
 | **`hya-plugin`** | Out-of-process NDJSON JSON-RPC 2.0 plugin host, hook chain dispatcher, permission bridge, and `host/capability` handler. |

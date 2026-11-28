@@ -166,6 +166,37 @@ async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
     assert!(ok_get(&app, &root_uri).await.get("archived").is_none());
 }
 
+/// With no bundle claiming the `!` command, a shell turn is refused with the
+/// bundle to enable and admits nothing.
+#[tokio::test]
+async fn shell_turn_without_a_bang_runner_names_direct_shell() {
+    let base = state_with_provider(FakeProvider::scripted(vec![])).await;
+    let dir = std::env::temp_dir();
+    let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
+    let state = state_of(engine, &dir);
+    let app = router(state.clone());
+    let session = create_session(&app, &dir).await;
+    let id: SessionId = session.parse().unwrap();
+    let before = state.engine.replay(id).await.unwrap().len();
+
+    let (status, body) = post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "true"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("invalid_argument"));
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("hya/direct-shell"),
+        "{body}"
+    );
+    assert_eq!(state.engine.replay(id).await.unwrap().len(), before);
+}
+
 // ---- RefreshSessionContext ----
 
 struct RecordingSystemProvider(Arc<Mutex<Vec<String>>>);

@@ -1,38 +1,63 @@
-//! The user's own tool calls (`!cmd` runs `bash`). Each is a turn on the one
-//! turn path: its one round carries the user's call instead of a model
-//! stream, and the call runs through the turn's tool gate.
+//! The user's own tool calls. Each is a turn on the one turn path: its one
+//! round carries the user's call instead of a model stream, and the call runs
+//! through the turn's tool gate. A `/v2` shell turn (`!cmd`) reaches it only
+//! through the bundle that claims the `!` command on `command.execute.before`.
 
 use hya_proto::{FinishReason, MessageId, SessionId, ToolCallId, ToolName};
-use serde_json::{Value, json};
+use hya_runtime_abi::{HostError, SHELL_COMMAND};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::turn::{TurnActivation, TurnRequestContext, UserCall};
 use super::{AgentSpec, SessionEngine};
 use crate::error::CoreError;
+use crate::hooks::{NativeCommandBeforeInput, NativeCommandBeforeOutcome};
 
 mod admission;
 
 impl SessionEngine {
-    /// Run `command` with `bash` as the user's own call
-    /// ([`Self::run_user_tool_call`]).
+    /// Offer `command` to `command.execute.before` as the
+    /// [`SHELL_COMMAND`]; the hook that claims it runs the shell turn
+    /// (`hya/direct-shell` maps it to the user's own `bash` call). Returns
+    /// the turn's assistant message.
     ///
     /// # Errors
-    /// As [`Self::run_user_tool_call`].
+    /// [`CoreError::Invalid`] when no hook claims the command or the claiming
+    /// hook ran no turn; [`CoreError::TurnAlreadyActive`] when the session
+    /// has an active turn; the claimed turn's failure otherwise.
     pub async fn run_shell(
         &self,
         session: SessionId,
-        agent: &AgentSpec,
         command: String,
-        cancel: CancellationToken,
-    ) -> Result<(MessageId, FinishReason), CoreError> {
-        self.run_user_tool_call(
+    ) -> Result<MessageId, CoreError> {
+        self.ensure_external_turn_allowed(session).await?;
+        let (binding, stable_id) = self.admission_binding(session).await?;
+        let input = NativeCommandBeforeInput {
             session,
-            agent,
-            ToolName::new("bash"),
-            json!({ "command": command }),
-            cancel,
-        )
-        .await
+            command: SHELL_COMMAND.to_string(),
+            arguments: command.clone(),
+            text: command,
+        };
+        let turn = match self
+            .command_execute_before(&binding, &stable_id, input)
+            .await
+        {
+            NativeCommandBeforeOutcome::Handled { turn } => turn,
+            NativeCommandBeforeOutcome::Continue { .. } => {
+                return Err(CoreError::Invalid(
+                    "no enabled bundle runs `!` shell commands; enable `hya/direct-shell`".into(),
+                ));
+            }
+        };
+        let outcome = turn.map_err(|error| match error {
+            HostError::Conflict(_) => CoreError::TurnAlreadyActive { session },
+            HostError::Cancelled => CoreError::Cancelled,
+            HostError::InvalidInput(message) => CoreError::Invalid(message),
+            other => CoreError::bundle(other),
+        })?;
+        outcome
+            .message_id
+            .ok_or_else(|| CoreError::Invalid("the `!` command's hook ran no turn".into()))
     }
 
     /// Run one call of `tool` the user issued themself as a turn of

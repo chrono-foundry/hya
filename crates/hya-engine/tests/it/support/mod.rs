@@ -386,6 +386,26 @@ pub async fn create_root_session(
         .expect("create root session")
 }
 
+/// Run `command` as the user's own `bash` call: the turn `hya/direct-shell`
+/// runs for a `!command` shell turn.
+pub async fn user_bash(
+    engine: &SessionEngine,
+    session: SessionId,
+    agent: &AgentSpec,
+    command: String,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(hya_proto::MessageId, hya_proto::FinishReason), hya_engine::CoreError> {
+    engine
+        .run_user_tool_call(
+            session,
+            agent,
+            ToolName::new("bash"),
+            json!({ "command": command }),
+            cancel,
+        )
+        .await
+}
+
 /// Build an ordinary `AgentSpec` for tests.
 pub fn agent_spec(name: &str, model: &str, workdir: impl Into<PathBuf>) -> AgentSpec {
     AgentSpec {

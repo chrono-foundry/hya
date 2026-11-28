@@ -424,23 +424,18 @@ async fn create_turn(
             Ok(Json(running_turn(session, &message.to_string())))
         }
         Some(Kind::Shell(shell)) => {
-            let agent = crate::support::reference::shell_agent(&st, session, &shell)
-                .await
-                .map_err(|error| {
-                    V2Error::new(hya_api::error::Code::Internal, error.text().to_owned())
-                })?;
+            crate::support::reference::keep_shell_model(&st, session, &shell).await?;
             let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
             // The task owns the shell turn from its note's admission to its
-            // closing pair; the handler only waits for the outcome.
+            // closing pair; the handler only waits for the outcome. The bundle
+            // claiming the `!` command runs the turn; cancelling the run
+            // cancels it through the engine's turn lease.
             let task = st.clone();
-            let (message, _finish) = tokio::spawn(async move {
+            let message = tokio::spawn(async move {
                 refuse_if_stopping(&task)?;
                 // A new turn brings an archived session back.
                 super::session::unarchive_for_turn(&task, session).await?;
-                let outcome = task
-                    .engine
-                    .run_shell(session, &agent, shell.command, run.token())
-                    .await;
+                let outcome = task.engine.run_shell(session, shell.command).await;
                 drop(run);
                 Ok::<_, V2Error>(outcome?)
             })
