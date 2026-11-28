@@ -628,9 +628,9 @@ scripts/bundle-ci/
 
 Scoped strictly to `bundles/builtin/**` (plus bundle core/loader crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
 
-1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (10 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
+1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (15 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
 2. **`validate`** — runs `scripts/bundle-ci/verify.mjs` static schema and descriptor validation across all 19 built-in bundles.
-3. **`test-native`** *(10-way matrix)* — runs per-crate `cargo clippy` and `cargo test`, compiles the `cdylib`, verifies the zero-linkage red line and all four required ABI v2 exported symbols (`hya_native_abi_v2`, `hya_native_with_runtime_v2`, `hya_native_share_deadline_v2`, `hya_native_register_v2`), and packs/verifies `.hyabundle`.
+3. **`test-native`** *(15-way matrix)* — runs per-crate `cargo clippy` and `cargo test`, compiles the `cdylib`, verifies the zero-linkage red line and all four required ABI v2 exported symbols (`hya_native_abi_v2`, `hya_native_with_runtime_v2`, `hya_native_share_deadline_v2`, `hya_native_register_v2`), and packs/verifies `.hyabundle`.
 4. **`test-js-static`** *(4-way matrix)* — requires only Bun (no Rust build); executes `check.command` and black-box JSON-RPC / TUI checks via `scripts/bundle-ci/verify.mjs`, plus `.hyabundle` pack/verify.
 5. **`bare-vs-full-smoke`** — confirms `hya exec --bare` runs without `bundles/builtin/` and that all 19 staged `.hyabundle` packages load cleanly.
 6. **`builtin-bundles-gate`** — single summary status check for branch protection.
