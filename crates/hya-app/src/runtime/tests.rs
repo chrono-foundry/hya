@@ -2176,16 +2176,19 @@ async fn initial_context_backfills_and_survives_runtime_restart() {
             let provider = Arc::new(FakeProvider::scripted(vec![FakeStep::Finish(
                 FinishReason::Stop,
             )]));
+            // The first prompt's title call would add a request.
+            let mut settings = config::EngineSettings::default();
+            settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
+                disable: vec!["hya/session-title".into()],
+                ..hya_bundle::BuiltinBundleSelection::full()
+            });
             let mut runtime = build_session_engine_with_mcp_defer(
                 store,
                 ProviderRouter::new().with(provider.clone()),
                 &agent,
                 BTreeMap::new(),
                 Vec::new(),
-                (
-                    InvocationPolicy::default(),
-                    config::EngineSettings::default(),
-                ),
+                (InvocationPolicy::default(), settings),
                 EngineBuildOptions {
                     defer_mcp: false,
                     pure,
@@ -4031,7 +4034,9 @@ struct ChannelsSurface {
     channel_read: String,
 }
 
-async fn channels_surface(selection: hya_bundle::BuiltinBundleSelection) -> ChannelsSurface {
+async fn channels_surface(mut selection: hya_bundle::BuiltinBundleSelection) -> ChannelsSurface {
+    // A title call would take the scripted turns.
+    selection.disable.push("hya/session-title".into());
     let workdir = tempdir();
     let agent_id = builtin_agent_catalog_for(&selection)
         .unwrap()
