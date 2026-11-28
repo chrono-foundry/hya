@@ -560,3 +560,9 @@ id = "T2.58"
 title = "hya-migration CLI E2E: check -> run -> v2 hya replay -> SHA-256 verified rollback"
 track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
+id = "T2.59"
+title = "bare plus one provider bundle against fake wire streams (Anthropic, Google, Responses, stored Codex OAuth, Grok; disabled bundle leaves its provider unsupported)"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
