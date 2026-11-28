@@ -655,17 +655,14 @@ impl TeamState {
     /// # Errors
     /// [`HostError::Internal`] when the folded state does not decode.
     pub fn of(projection: &Projection) -> Result<Self, HostError> {
-        projection
-            .extensions
-            .get(BUNDLE_ID)
-            .map_or_else(
-                || Ok(Self::default()),
-                |value| {
-                    serde_json::from_value(value.clone()).map_err(|error| {
-                        HostError::Internal(format!("undecodable {BUNDLE_ID} state: {error}"))
-                    })
-                },
-            )
+        projection.extensions.get(BUNDLE_ID).map_or_else(
+            || Ok(Self::default()),
+            |value| {
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    HostError::Internal(format!("undecodable {BUNDLE_ID} state: {error}"))
+                })
+            },
+        )
     }
 
     /// Inbox length of `handle`.
