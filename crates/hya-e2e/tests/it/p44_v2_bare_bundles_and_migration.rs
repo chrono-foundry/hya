@@ -608,6 +608,11 @@ composition_cells! {
     composition_alone_plan: Composition::Enable(&["hya/plan"]);
     composition_alone_basic_tui_components: Composition::Enable(&["hya/basic-tui-components"]);
     composition_alone_compaction: Composition::Enable(&["hya/compaction"]);
+    composition_alone_workspace_files: Composition::Enable(&["hya/workspace-files"]);
+    composition_alone_provider_anthropic: Composition::Enable(&["hya/provider-anthropic"]);
+    composition_alone_provider_google: Composition::Enable(&["hya/provider-google"]);
+    composition_alone_provider_openai: Composition::Enable(&["hya/provider-openai"]);
+    composition_alone_provider_grok: Composition::Enable(&["hya/provider-grok"]);
     composition_pair_plan_goal: Composition::Enable(&["hya/plan", "hya/goal"]);
     composition_pair_hashline_coding_extras: Composition::Enable(&["hya/hashline", "hya/coding-extras"]);
     composition_pair_multi_agent_agent_channels: Composition::Enable(&["hya/multi-agent", "hya/agent-channels"]);
@@ -734,9 +739,12 @@ async fn run_composition_cell(composition: Composition) {
     let native: Vec<&str> = bundles
         .iter()
         .filter(|bundle| {
-            bundle
-                .runtime()
-                .is_some_and(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native)
+            // Provider-only bundles register their kinds at config time, not
+            // through the engine's native install (no `native_bundle` mark).
+            bundle.runtime().is_some_and(|runtime| {
+                runtime.kind == hya_bundle::PreparedRuntimeKind::Native
+                    && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
+            })
         })
         .map(|bundle| bundle.identity().id.as_str())
         .collect();
