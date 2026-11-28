@@ -262,6 +262,22 @@ Every Hya installation ships with 14 trusted first-party bundles sourced from `b
 | `hya/workflow` | `bundles/builtin/workflow` | Native ABI v2 (`cdylib`) + TUI v2 | Workflow DAG execution, durable replay, `workflow` tool, `ProjectionReducer` (`extensions["hya/workflow"]`), `BundleApi` (`/workflows`, `/state`, `/command`), built-in `plan-impl-review` workflow + stage agents (`capabilities: [tools, services, apis]`), and `@hya/tui-sdk` v2 `workflows` pane + `/workflow` slash commands. |
 | `hya/basic-tui-components` | `bundles/builtin/basic-tui-components` | Static + TUI v2 | Standard `@hya/tui-sdk` v2 panels (Projects sidebar/view, Sessions, Todos, Context, Jobs). |
 
+**Any subset works.** `bundles.builtin` selects the set: `profile: full` (the default) enables every bundle above, `profile: bare` (or `--bare`) enables none, `enable` adds bundles to `bare`, and `disable` removes bundles from either. A bundle that cannot work without another declares it in `requires:` (see "Prerequisites and default agent" in the [`hyabundle` Specification](../extend/hyabundle-spec.md)), and startup fails with a message naming the missing bundle when a configured set misses one.
+
+| Bundle ID | `requires:` |
+| --- | --- |
+| every built-in bundle | none |
+
+No built-in bundle declares a prerequisite: the composition matrix (Track P `T1.27`) runs each one alone on the empty set, and every cell passes. For example, `profile: bare` with `enable: [hya/multi-agent]` runs subagents without `hya/agent-channels` (workers' answers still reach the lead), and `enable: [hya/workflow]` loads without `hya/multi-agent`.
+
+```yaml
+# ~/.config/hya/config.yaml — bare plus plan mode and goal mode
+bundles:
+  builtin:
+    profile: bare
+    enable: [hya/plan, hya/goal]
+```
+
 ---
 
 ## 5. Optional Extra & Example Bundles (`bundles/extra/`, `bundles/examples/`)
