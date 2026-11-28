@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hya_proto::{ActorEpoch, AgentName, Event, MemberId, Projection, SessionId, ToolCallId};
+use hya_runtime_abi::HostError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -649,14 +650,22 @@ pub struct TeamState {
 }
 
 impl TeamState {
-    /// Read the folded state of `projection`.
-    #[must_use]
-    pub fn of(projection: &Projection) -> Self {
+    /// Read the folded state of `projection`; empty before the first event.
+    ///
+    /// # Errors
+    /// [`HostError::Internal`] when the folded state does not decode.
+    pub fn of(projection: &Projection) -> Result<Self, HostError> {
         projection
             .extensions
             .get(BUNDLE_ID)
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or_default()
+            .map_or_else(
+                || Ok(Self::default()),
+                |value| {
+                    serde_json::from_value(value.clone()).map_err(|error| {
+                        HostError::Internal(format!("undecodable {BUNDLE_ID} state: {error}"))
+                    })
+                },
+            )
     }
 
     /// Inbox length of `handle`.

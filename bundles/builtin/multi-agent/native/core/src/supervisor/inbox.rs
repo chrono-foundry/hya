@@ -174,10 +174,17 @@ impl Team {
             return;
         };
         let Ok(host) = supervisor.host() else { return };
-        let Ok(projection) = crate::store::projection(host.as_ref(), self.root).await else {
-            return;
+        let read = async {
+            let projection = crate::store::projection(host.as_ref(), self.root).await?;
+            Ok::<_, hya_runtime_abi::HostError>((TeamState::of(&projection)?, projection))
         };
-        let team = TeamState::of(&projection);
+        let (team, projection) = match read.await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(root = %self.root, %error, "inbox recovery could not read the team");
+                return;
+            }
+        };
         let targets = {
             let mut state = self.lock();
             if state.phase.killed() {

@@ -32,7 +32,7 @@ pub async fn projection(
 
 /// Read the folded team state of `root`.
 pub async fn team(host: &dyn HostRuntime, root: SessionId) -> Result<TeamState, HostError> {
-    Ok(TeamState::of(&*projection(host, root).await?))
+    TeamState::of(&*projection(host, root).await?)
 }
 
 /// Commit `events` under `fence` in one batch.
@@ -211,7 +211,7 @@ pub async fn begin_work(
                     (Some(*message), String::new())
                 } else {
                     let root_projection = projection(host, root).await?;
-                    if let Some(work) = TeamState::of(&root_projection)
+                    if let Some(work) = TeamState::of(&root_projection)?
                         .roster
                         .get(handle)
                         .and_then(|entry| entry.resident_work)
@@ -296,7 +296,7 @@ pub async fn register(
 ) -> Result<Vec<Envelope>, HostError> {
     let root_projection = projection(host, root).await?;
     let mut events = Vec::new();
-    if !TeamState::of(&root_projection)
+    if !TeamState::of(&root_projection)?
         .roster
         .contains_key(scope::ROOT_HANDLE)
     {
@@ -345,14 +345,14 @@ pub async fn revive(
     claim: ActorClaim,
 ) -> Result<u64, HostError> {
     let root_projection = projection(host, root).await?;
-    let team = TeamState::of(&root_projection);
+    let team = TeamState::of(&root_projection)?;
     let archived = team
         .archived
         .get(handle)
         .filter(|entry| entry.session == claim.actor_id)
         .ok_or_else(|| HostError::InvalidInput(format!("`{handle}` is not archived")))?;
     let actor = projection(host, claim.actor_id).await?;
-    let handoff = TeamState::of(&actor)
+    let handoff = TeamState::of(&actor)?
         .handoff
         .ok_or_else(|| HostError::Internal("archived resident has no handoff".into()))?;
     let boundary = format!(
@@ -430,7 +430,11 @@ fn open_turn_events(session: SessionId, projection: &Projection, reason: &str) -
 
 /// Terminal effects on an ending member's own log: its open member rows
 /// (spawned by a turn that is still open) and its open turns.
-fn own_terminal_events(actor: SessionId, projection: &Projection, reason: &str) -> Vec<Event> {
+fn own_terminal_events(
+    actor: SessionId,
+    projection: &Projection,
+    reason: &str,
+) -> Result<Vec<Event>, HostError> {
     let open_calls: Vec<_> = projection
         .session
         .messages
@@ -446,7 +450,7 @@ fn own_terminal_events(actor: SessionId, projection: &Projection, reason: &str) 
             _ => None,
         })
         .collect();
-    let mut events: Vec<Event> = TeamState::of(projection)
+    let mut events: Vec<Event> = TeamState::of(projection)?
         .members
         .into_iter()
         .filter(|member| {
@@ -468,7 +472,7 @@ fn own_terminal_events(actor: SessionId, projection: &Projection, reason: &str) 
         })
         .collect();
     events.extend(open_turn_events(actor, projection, reason));
-    events
+    Ok(events)
 }
 
 /// Prepared terminal transition of one member.
@@ -549,7 +553,7 @@ pub async fn finalize(
         let archive = archive.clone();
         async move {
             let root_projection = projection(host, root).await?;
-            let team = TeamState::of(&root_projection);
+            let team = TeamState::of(&root_projection)?;
             let Some(entry) = team.roster.get(handle) else {
                 if team
                     .archived
@@ -568,7 +572,7 @@ pub async fn finalize(
                 )));
             }
             let actor = projection(host, claim.actor_id).await?;
-            let generation = TeamState::of(&actor)
+            let generation = TeamState::of(&actor)?
                 .handoff
                 .map_or(1, |handoff| handoff.generation.saturating_add(1));
             let mut refusal = (archive
@@ -593,14 +597,14 @@ pub async fn finalize(
                 .get(parent_handle)
                 .map_or(root, |entry| entry.session);
             let parent_projection = projection(host, parent).await?;
-            let rows: Vec<MemberProjection> = TeamState::of(&parent_projection)
+            let rows: Vec<MemberProjection> = TeamState::of(&parent_projection)?
                 .members
                 .into_iter()
                 .filter(|row| row.child == Some(claim.actor_id))
                 .collect();
             let note = archive.note.as_str();
             let mut events: Vec<(SessionId, Event)> =
-                own_terminal_events(claim.actor_id, &actor, note)
+                own_terminal_events(claim.actor_id, &actor, note)?
                     .into_iter()
                     .map(|event| (claim.actor_id, event))
                     .collect();
@@ -713,7 +717,7 @@ pub async fn recover_member(
     handle: &str,
 ) -> Result<Recovered, HostError> {
     let root_projection = projection(host, root).await?;
-    let team = TeamState::of(&root_projection);
+    let team = TeamState::of(&root_projection)?;
     let entry = team
         .roster
         .get(handle)
@@ -738,7 +742,7 @@ pub async fn recover_member(
     }
     let actor = projection(host, claim.actor_id).await?;
     let mut events: Vec<(SessionId, Event)> =
-        own_terminal_events(claim.actor_id, &actor, RECOVERY_REASON)
+        own_terminal_events(claim.actor_id, &actor, RECOVERY_REASON)?
             .into_iter()
             .map(|event| (claim.actor_id, event))
             .collect();
@@ -792,7 +796,7 @@ pub async fn mark_running(
     let Some(parent) = projection(host, session).await?.session.parent else {
         return Ok(());
     };
-    let Some(row) = TeamState::of(&*projection(host, parent).await?)
+    let Some(row) = TeamState::of(&*projection(host, parent).await?)?
         .members
         .into_iter()
         .find(|row| row.child == Some(session))

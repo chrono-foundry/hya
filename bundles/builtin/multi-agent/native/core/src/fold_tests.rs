@@ -204,3 +204,15 @@ fn core_written_team_log_replays_to_the_same_team() {
         "acknowledged mail is dropped from the folded inbox"
     );
 }
+
+#[test]
+fn undecodable_team_state_is_an_error_not_an_empty_team() {
+    let mut projection = Projection::default();
+    assert!(TeamState::of(&projection).unwrap().members.is_empty());
+    projection.extensions.insert(
+        crate::model::BUNDLE_ID.to_owned(),
+        serde_json::json!({ "members": 5 }),
+    );
+    let error = TeamState::of(&projection).unwrap_err();
+    assert!(error.to_string().contains("undecodable"), "{error}");
+}

@@ -64,7 +64,7 @@ fn terminal(status: RosterStatus) -> bool {
 }
 
 async fn generation(host: &dyn HostRuntime, session: SessionId) -> Result<u32, HostError> {
-    Ok(TeamState::of(&*store::projection(host, session).await?)
+    Ok(TeamState::of(&*store::projection(host, session).await?)?
         .handoff
         .map_or(0, |handoff| handoff.generation))
 }
@@ -470,7 +470,7 @@ async fn terminal_row(
     let Some(parent) = store::projection(host, child).await?.session.parent else {
         return Ok(None);
     };
-    Ok(TeamState::of(&*store::projection(host, parent).await?)
+    Ok(TeamState::of(&*store::projection(host, parent).await?)?
         .members
         .into_iter()
         .rev()

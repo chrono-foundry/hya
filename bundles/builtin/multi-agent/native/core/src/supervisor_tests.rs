@@ -46,7 +46,7 @@ fn spec(directive: &str) -> MemberSpec {
 }
 
 fn team(host: &FakeHost, root: SessionId) -> TeamState {
-    TeamState::of(&host.fold(root))
+    TeamState::of(&host.fold(root)).unwrap()
 }
 
 fn user_texts(host: &FakeHost, session: SessionId) -> Vec<String> {
@@ -105,7 +105,7 @@ async fn a_spawned_member_runs_its_directive_and_reports_its_final_answer() {
     let row = &state.members[0];
     assert_eq!(row.status, MemberRunStatus::Done);
     assert_eq!(row.summary, "found it");
-    assert!(TeamState::of(&host.fold(member.session)).handoff.is_some());
+    assert!(TeamState::of(&host.fold(member.session)).unwrap().handoff.is_some());
     host.until("the claim is released", || {
         host.claim_of(member.session).is_none()
     })
