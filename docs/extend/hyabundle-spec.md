@@ -40,14 +40,14 @@ The repository organizes all bundles into **three top-level directories** (conso
 
 ```text
 bundles/
-├── builtin/        # 15 trusted first-party bundles upgrading hya --bare to full mode
+├── builtin/        # 19 trusted first-party bundles upgrading hya --bare to full mode
 ├── extra/          # 6 optional official extension bundles (Marketplace-ready)
 └── examples/       # Developer starter & workflow examples
 ```
 
-### 2.1 `bundles/builtin/` (15 Built-in Bundles)
+### 2.1 `bundles/builtin/` (19 Built-in Bundles)
 
-All 15 bundles in `bundles/builtin/` (11 native ABI v2 bundles—4 of which are hybrid `native` + `tui` bundles—3 static preset bundles, and 1 standalone `@hya/tui-sdk` v2 bundle) ship in every release archive under `<prefix>/bundles/hya-<name>.hyabundle` and are verified by the independent `builtin-bundles` CI workflow. (`skill` and `code-mode` live inside `hya-bare` core — `crates/hya-core/src/kernel/tools/skill.rs` and `packages/hya-code-mode/` + `crates/hya-app/src/code_mode.rs` — per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md).)
+All 19 bundles in `bundles/builtin/` (15 native ABI v2 bundles—4 of which are hybrid `native` + `tui` bundles and 4 of which are provider bundles—3 static preset bundles, and 1 standalone `@hya/tui-sdk` v2 bundle) ship in every release archive under `<prefix>/bundles/hya-<name>.hyabundle` and are verified by the independent `builtin-bundles` CI workflow. (`skill` and `code-mode` live inside `hya-bare` core — `crates/hya-core/src/kernel/tools/skill.rs` and `packages/hya-code-mode/` + `crates/hya-app/src/code_mode.rs` — per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md).)
 
 | Path | Bundle ID | Runtime | Capabilities | `bare` vs `full` loading role |
 | --- | --- | --- | --- | --- |
@@ -58,6 +58,10 @@ All 15 bundles in `bundles/builtin/` (11 native ABI v2 bundles—4 of which are 
 | `bundles/builtin/agent-channels` | `hya/agent-channels` | **Native ABI v2** (`cdylib`) + static `channels:` + **TUI v2** | 4 tools (`send`, `list_channel`, `report`, and mail-aware `wait` with `overrides: hya/multi-agent`), `AgentChannelsService` (`services`), `channel://` `UriSchemaHandler` (`schemas`), `unread-mail-steer` `NativeHook` (`hooks`), read-only `BundleApi` (`apis`), `ProjectionReducer`, 2 default channel templates (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 `send`/`list_channel`/`report` renderers + unread mail status badge | **Full default** via `hya-tool-loader` (`load_v2`); skipped in `--bare` |
 | `bundles/builtin/compaction` | `hya/compaction` | **Native ABI v2** (`cdylib`) | 1 `Rewriter` (`shake` + `remote`, reads `keep_recent` from its own `config.yml`) + 1 `ProjectionReducer` (`extensions["hya/compaction"]`; eviction notices through `tool_output_overrides`) | Loaded through native bundle registration when enabled; disabled by the bare profile |
 | `bundles/builtin/workspace-files` | `hya/workspace-files` | **Native ABI v2** (`cdylib`) | [Filesystem and Git worktree endpoints](../protocol/README.md#workspace-files-and-worktrees) over `BundleApi` | **Full catalog + native ABI v2**, skipped in `--bare` |
+| `bundles/builtin/provider-anthropic` | `hya/provider-anthropic` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kind `anthropic` (Messages wire, `x-api-key`, prompt cache, paged model list) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-anthropic]` |
+| `bundles/builtin/provider-google` | `hya/provider-google` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kind `google` (Gemini `streamGenerateContent`, `x-goog-api-key`, paged model list) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-google]` |
+| `bundles/builtin/provider-openai` | `hya/provider-openai` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kinds `openai-response` and `openai-codex` (Responses wire and `/responses/compact` from `native/core`, `hya-provider-openai-core`) with the Codex OAuth flow (`--type openai-codex`) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-openai]` |
+| `bundles/builtin/provider-grok` | `hya/provider-grok` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kind `grok-build` (Responses wire from `hya-provider-openai-core`, Grok session headers) with its OAuth flow (`--type grok-build`) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-grok]` |
 | `bundles/builtin/plan` | `hya/plan` | **Native ABI v2** (`cdylib`) + **TUI v2** | `hya-plan` read-only main agent, `plan_exit` tool (hidden alias `plan`), `tool.visibility` native hook, and `@hya/tui-sdk` v2 `plan_exit` card renderer + `Plan` status badge | **Full catalog + native ABI v2 + TUI v2** via `hya-tool-loader` & `hya-app`; skipped in `--bare` |
 | `bundles/builtin/goal` | `hya/goal` | **Native ABI v2** (`cdylib`) | the `goal` driver (`drivers`, `hya/goal:goal`) + `GoalDriverService` (`services`), 3 goal skills (`goal-contract`, `guided-goal`, `evaluator-prompt`), and 2 private agents (`hya-goal-guide`, `hya-goal-verifier`) | **Full catalog + native ABI v2** via `hya-tool-loader` & `HostRuntime::goal_driver()`; skipped in `--bare` (`hya -p` errors cleanly when disabled) |
 | `bundles/builtin/loop` | `hya/loop` | **Native ABI v2** (`cdylib`) | the `loop` driver (`hya/loop:loop`), `LoopService` (`capabilities: [services, drivers]`), and `loop-verifier-prompt` / `loop-planner-prompt` skills | **Full catalog + native ABI v2** via `hya-tool-loader` & `HostRuntime::loop_driver()`; skipped in `--bare` (`hya loop` errors cleanly when disabled) |
@@ -519,14 +523,14 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 
 ### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
 
-All 10 first-party native bundles under `bundles/builtin/` target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` (`load_v2`, `NativeBundleLoader`) per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
+All 15 first-party native bundles under `bundles/builtin/` target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` (`load_v2`, `NativeBundleLoader`) per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
 
 | Exported C symbol | Required | Purpose |
 | --- | --- | --- |
 | `hya_native_abi_v2(out: *mut u8)` | Yes | Writes a 32-byte SHA-256 ABI v2 digest verified before registration. Mismatches fail cleanly with `AbiError::DigestMismatch`. |
 | `hya_native_with_runtime_v2(handle, callback, state)` | Yes | Polls async futures synchronously inside the bundle's Tokio runtime context. |
 | `hya_native_share_deadline_v2(cell: *const c_void)` | Yes | Shares the host's process-lifetime deadline cell with the dynamic library. |
-| `hya_native_register_v2(ctx, regs, error_out) -> i32` | Yes | Populates `NativeRegistrations` (`tools`, `rewriters`, `services`, `hooks`, `api_handlers`, `projection_reducers`, `uri_schema_handlers`, `goal_drivers`, `loop_drivers`) via `export_native_bundle_v2!`. |
+| `hya_native_register_v2(ctx, regs, error_out) -> i32` | Yes | Populates `NativeRegistrations` (`tools`, `rewriters`, `services`, `hooks`, `api_handlers`, `projection_reducers`, `uri_schema_handlers`, `hook_points`, `drivers`, `providers`) via `export_native_bundle_v2!`. |
 
 For the full `HostRuntime` sub-trait reference, `ExtensionPlanes`/`ErasedPlane` internals, and a complete worked Rust example, see **[Native Bundle Runtime ABI v2](native-abi.md)**. Future third-party and closed-source native bundles may later target a compiler-independent C-ABI boundary removing lockstep `rustc` coupling.
 
@@ -585,7 +589,7 @@ flowchart TD
 
 ### 7.2 Physical Load Sources for `bundles/builtin/`
 
-Hya selects the physical load source for the 15 built-in bundles automatically based on how `hya` is launched:
+Hya selects the physical load source for the 19 built-in bundles automatically based on how `hya` is launched:
 
 1. **Development checkout (Cargo build outside `<prefix>/bin/`):**
    - *Manifests & static assets:* Reads directly from `bundles/builtin/<name>/` (or `HYA_FIRST_PARTY_SOURCE_ROOT` when pinned by daemon rollback snapshots), falling back to `<target-dir>/bundles/hya-<name>.hyabundle`.
@@ -625,10 +629,10 @@ scripts/bundle-ci/
 Scoped strictly to `bundles/builtin/**` (plus bundle core/loader crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
 
 1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (10 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
-2. **`validate`** — runs `scripts/bundle-ci/verify.mjs` static schema and descriptor validation across all 15 built-in bundles.
+2. **`validate`** — runs `scripts/bundle-ci/verify.mjs` static schema and descriptor validation across all 19 built-in bundles.
 3. **`test-native`** *(10-way matrix)* — runs per-crate `cargo clippy` and `cargo test`, compiles the `cdylib`, verifies the zero-linkage red line and all four required ABI v2 exported symbols (`hya_native_abi_v2`, `hya_native_with_runtime_v2`, `hya_native_share_deadline_v2`, `hya_native_register_v2`), and packs/verifies `.hyabundle`.
 4. **`test-js-static`** *(4-way matrix)* — requires only Bun (no Rust build); executes `check.command` and black-box JSON-RPC / TUI checks via `scripts/bundle-ci/verify.mjs`, plus `.hyabundle` pack/verify.
-5. **`bare-vs-full-smoke`** — confirms `hya exec --bare` runs without `bundles/builtin/` and that all 15 staged `.hyabundle` packages load cleanly.
+5. **`bare-vs-full-smoke`** — confirms `hya exec --bare` runs without `bundles/builtin/` and that all 19 staged `.hyabundle` packages load cleanly.
 6. **`builtin-bundles-gate`** — single summary status check for branch protection.
 
 ### 8.2 `bundles` Workflow (`.github/workflows/bundles.yml` — Marketplace-Portable)

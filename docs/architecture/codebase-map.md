@@ -10,7 +10,7 @@ Use this page to navigate the repository and quickly find which crate, built-in 
 hya/
 ├── crates/                  # Rust workspace crates (backend, kernel, runtime-abi, engine, store, server, SDK, migration, relay, xtask, e2e)
 ├── bundles/
-│   ├── builtin/             # 15 trusted first-party bundles (11 native ABI v2, 3 static presets, 1 JS/TUI v2)
+│   ├── builtin/             # 19 trusted first-party bundles (15 native ABI v2, 4 of them provider bundles; 3 static presets, 1 JS/TUI v2)
 │   ├── extra/               # 6 optional installable hya-extra/* bundles (zvec-grep, scout, jev-model-router, model-fallback, token-summary, orchestrator)
 │   └── examples/            # Full Argus multi-stage workflow bundle example
 ├── packages/
@@ -44,10 +44,10 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-tool-error`** | Shared tool and permission error types across host and native libraries. |
 | **`hya-tool`** | `Tool` trait, `ToolRegistry` (enforcing permanently reserved `todo`/`rewrite`), `PermissionPlane`, symlink-safe multi-root `ProjectScope`, `HandleRouter` (`DynamicUriHandler`), slim single-agent `ToolCtx` + `ExtensionPlanes` (`ErasedPlane`), and lockstep ABI helpers. |
 | **`hya-runtime-abi`** | Lockstep Native Runtime ABI v2 (`export_native_bundle_v2!`, `abi_digest_v2`, `NativePluginContext`, `NativeRegistrations`, `Arc<dyn HostRuntime>` + 7 sub-traits, and native extension traits; see **[Native Bundle Runtime ABI v2](../extend/native-abi.md)**). |
-| **`hya-tool-loader`** | Verifies lockstep ABI v2 digests and loads the 10 first-party native `cdylib` bundles (`load_v2`, `NativeBundleLoader`) into `NativeRegistrations` with Tokio runtime & deadline-cell bridging. |
-| **`hya-provider`** | Streams OpenAI Chat, OpenAI Responses, OpenAI Codex, Grok Build, Anthropic, Google Gemini, scripted `FakeProvider`, and offline `DevProvider` into canonical `Event`s. |
+| **`hya-tool-loader`** | Verifies lockstep ABI v2 digests and loads the 15 first-party native `cdylib` bundles (`load_v2`, `NativeBundleLoader`) into `NativeRegistrations` with Tokio runtime & deadline-cell bridging. |
+| **`hya-provider`** | Provider contract (`Provider`, `Protocol`, `ProviderKinds`, `ProviderAuthFlow`), router, preflight, the one HTTP+SSE transport and model-list discovery loop, OpenAI-compatible Chat, scripted `FakeProvider`, and offline `DevProvider`; the other wires (Anthropic, Gemini, OpenAI Responses/Codex, Grok Build) are provider kinds registered by `bundles/builtin/provider-*`. |
 | **`hya-store`** | SQLite WAL v2 persistence (`format_version = 2`): `schema_meta`, `event_log`, `projection_snapshot`, `project`/`project_root`, generic `bundle_state` (CAS KV), generic `bundle_claim` (fenced leases), `pending_resume`, `saved_permission`, `file_blob`, and `<db>.runtime-owner.lock`. Fails fast on unmigrated v1 databases. |
-| **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, `BundleCatalog`, and loader for the 15 trusted built-in bundles. |
+| **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, `BundleCatalog`, and loader for the 19 trusted built-in bundles. |
 | **`hya-workflow`** | Parses, validates, and compiles `*.hya.md` Stage DAGs into immutable `CompiledWorkflow` plans (executed at runtime by `bundles/builtin/workflow`). |
 | **`hya-child-io`** | Bounded NDJSON line framing and async I/O task tracking shared by MCP and plugin child processes. |
 | **`hya-mcp`** | MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
@@ -101,7 +101,7 @@ flowchart BT
 | A wire `Event` / `Event::Extension`, ID type, or `Projection` folding rule | `crates/hya-proto` |
 | A `/v2` HTTP route, gRPC method, or error code | `proto/hya/v2/*.proto` → run `cargo run -p xtask -- gen-api` → `crates/hya-server` |
 | Lockstep Native ABI v2 traits, `HostRuntime`, or `export_native_bundle_v2!` | `crates/hya-runtime-abi` (and `crates/hya-tool-loader` / `crates/hya-app/src/host_runtime.rs`) |
-| An LLM provider encoder/decoder or capability check | `crates/hya-provider` |
+| An LLM provider encoder/decoder or capability check | `crates/hya-provider` (contract, transport, OpenAI-compatible) or its `bundles/builtin/provider-*` bundle |
 | One of the 8 bare-mode core tools (`read`/`write`/`edit`/`bash`/`grep`/`todo`/`rewrite`/`skill`) or `Rewrite` rules | `crates/hya-core/src/kernel` |
 | Core Code Mode runtime | `packages/hya-code-mode` + `crates/hya-app/src/code_mode.rs` |
 | Hashline file tools, LSP/formatters, web tools, plan mode, goal/loop drivers, subagents, channels, workflows, or compaction | `bundles/builtin/{hashline,coding-extras,network,plan,goal,loop,multi-agent,agent-channels,workflow,compaction}/native` |

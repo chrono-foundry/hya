@@ -108,4 +108,4 @@ Bundle verification runs in two additional independent workflows (see **[`hyabun
 
 Manual runs via `workflow_dispatch` accept a `scope` input (`all`, `auto`, `rust`, `frontend`, `docs`, defaulting to `all`).
 
-When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the ten lockstep native ABI v2 bundle `cdylib`s, and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.
+When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the lockstep native ABI v2 bundle `cdylib`s, and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.
