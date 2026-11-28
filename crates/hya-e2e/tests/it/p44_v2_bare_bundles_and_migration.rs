@@ -1050,8 +1050,14 @@ fn provider_bundle_config(kind: &str, enable: &[&str], base: &str, api_key: bool
 /// T2.59 — bare plus one provider bundle against fake wire streams.
 #[tokio::test]
 async fn bare_plus_one_provider_bundle_matrix() {
-    // Each kind's path and the auth headers it must put on the wire.
-    let cases: [(&str, &str, &str, &[(&str, &str)]); 5] = [
+    // Each kind's bundle, path, and the auth headers it must put on the wire.
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+    let cases: [Case; 5] = [
         (
             "hya/provider-anthropic",
             "anthropic",
