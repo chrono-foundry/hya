@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { createProviderController } from "../src/app/providers"
-import { HttpError, type HyaClient, type ModelSummary, type ProviderSummary } from "../src/client"
+import { HttpError, type HyaClient, type ModelSummary, type ProviderProtocol, type ProviderSummary } from "../src/client"
 import type { KeyLike } from "../src/keys/bindings"
 import { createAppStore } from "../src/state/store"
 
@@ -9,6 +9,10 @@ const key = (name: string, extra: Partial<KeyLike> = {}): KeyLike => ({
 })
 const type = (text: string): KeyLike[] => [...text].map((char) => key(char, { sequence: char }))
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+const protocols: ProviderProtocol[] = [
+  { kind: "anthropic", description: "Anthropic Messages (<base>/messages)" },
+  { kind: "openai", description: "OpenAI Chat Completions (<base>/chat/completions)" },
+]
 
 function harness(client: Partial<HyaClient>, catalog: { providers: ProviderSummary[]; models: ModelSummary[] }) {
   const store = createAppStore()
@@ -17,7 +21,7 @@ function harness(client: Partial<HyaClient>, catalog: { providers: ProviderSumma
   let current = catalog
   const providers = createProviderController({
     store,
-    client: client as HyaClient,
+    client: { listProviderProtocols: async () => protocols, ...client } as HyaClient,
     refresh: async () => { store.setProviderCatalog(current.providers, current.models) },
     pickModel: (provider) => { picks.push(provider) },
   })
@@ -58,6 +62,38 @@ test("the add-provider wizard sends the key only to the server, opens the new pr
   expect(view.notice?.text).toContain("Added gw · 2 models fetched")
   expect(view.notice?.text).toContain("pick a model")
   expect(h.picks).toEqual(["gw"])
+})
+
+test("the wizard offers the kinds the server lists when the view opens, and says so when it cannot read them", async () => {
+  const sent: unknown[] = []
+  let reads = 0
+  const h = harness({
+    listProviderProtocols: async () => { reads++; return [{ kind: "acme", description: "Acme wire", supportsOauth: true }, ...protocols] },
+    upsertProvider: async (id: string, body: unknown) => { sent.push({ id, body }); return {} },
+  }, { providers: [offline], models: [offlineModel] })
+  h.providers.open()
+  await settle()
+  expect(reads).toBe(1)
+  await h.press([key("a"), ...type("gw"), key("return")])
+  const field = h.store.state.providerView?.form?.fields[1]
+  expect(field?.options?.map((option) => [option.id, option.detail])).toEqual([
+    ["acme", "OAuth · Acme wire"],
+    ["anthropic", "Anthropic Messages (<base>/messages)"],
+    ["openai", "OpenAI Chat Completions (<base>/chat/completions)"],
+  ])
+  await h.press([key("1"), key("return"), ...type("http://h/v1"), key("return"), key("return")])
+  expect(sent).toEqual([{ id: "gw", body: { kind: "acme", baseUrl: "http://h/v1" } }])
+
+  const failed = harness({
+    listProviderProtocols: async () => { throw new HttpError(503, "GET", "/v2/providers", "unavailable: provider control is unavailable") },
+  }, { providers: [offline], models: [offlineModel] })
+  failed.providers.open()
+  await settle()
+  expect(failed.store.state.providerView?.notice).toMatchObject({ tone: "error" })
+  expect(failed.store.state.providerView?.notice?.text).toContain("Reading the provider protocols failed")
+  await failed.press([key("a")])
+  expect(failed.store.state.providerView?.form).toBeUndefined()
+  expect(failed.store.state.providerView?.notice?.text).toContain("has not listed its provider protocols")
 })
 
 test("a server error keeps the wizard open on the step it names", async () => {

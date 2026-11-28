@@ -238,7 +238,7 @@ export interface ProviderSummary {
   auth?: string
   /** Last model-list outcome: `models`, `empty`, `unavailable`, `invalid`. */
   result?: string
-  /** Config protocol (`openai`, `openai-response`, `anthropic`, `google`, …); empty for the offline `hya` row. */
+  /** Config protocol (a registered kind such as `openai` or `anthropic`); empty for the offline `hya` row. */
   kind?: string
   baseUrl?: string
   /** `saved` (auth/<id>.yaml), `oauth`, `config` (inline api_key), or `none`. */
@@ -277,6 +277,13 @@ export interface BundleSummary {
   preparedDigest?: string
   error?: string
   components?: BundleComponents
+}
+
+/** `ProviderProtocol`: a provider kind the core or an enabled bundle registered (proto3 JSON omits `false`). */
+export interface ProviderProtocol {
+  kind: string
+  description?: string
+  supportsOauth?: boolean
 }
 
 /** `ProviderInfo`: a provider with its effective models. */
@@ -934,6 +941,12 @@ export class HyaClient {
 
   async listProviders(): Promise<ProviderSummary[]> {
     return this.listAll("/v2/providers", "providers")
+  }
+
+  /** `ListProvidersResponse.protocols`: the kinds the add-provider wizard offers (every page carries them, so one row is read). */
+  async listProviderProtocols(): Promise<ProviderProtocol[]> {
+    const result = await this.request<{ protocols?: ProviderProtocol[] }>("GET", "/v2/providers?page.limit=1")
+    return result.protocols ?? []
   }
   /** `ListBundles`: the scope's bundles (user, the directory's project bundles, first-party). */
   async listBundles(): Promise<BundleSummary[]> {

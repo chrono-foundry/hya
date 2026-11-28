@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { HttpError, type ModelSummary, type ProviderSummary } from "../src/client"
+import { HttpError, type ModelSummary, type ProviderProtocol, type ProviderSummary } from "../src/client"
 import type { KeyLike } from "../src/keys/bindings"
 import {
   addModelForm,
@@ -46,7 +46,16 @@ const models: ModelSummary[] = [
   { id: "gw/alpha", providerId: "gw", modelId: "alpha", displayName: "Alpha", contextLimit: "64000", outputLimit: "4096", reasoning: true, source: "override" },
   { id: "gw/beta", providerId: "gw", modelId: "beta", source: "remote" },
 ]
-const data = { providers, models }
+/** What a full-profile server lists (`ListProvidersResponse.protocols`, sorted by kind). */
+const protocols: ProviderProtocol[] = [
+  { kind: "anthropic", description: "Anthropic Messages (<base>/messages)" },
+  { kind: "google", description: "Google Gemini generateContent (<base>/v1beta/models)" },
+  { kind: "grok-build", description: "Grok Build CLI chat proxy (<base>/responses)", supportsOauth: true },
+  { kind: "openai", description: "OpenAI Chat Completions (<base>/chat/completions)" },
+  { kind: "openai-codex", description: "ChatGPT Codex subscription (<base>/responses)", supportsOauth: true },
+  { kind: "openai-response", description: "OpenAI Responses (<base>/responses)" },
+]
+const data = { providers, models, protocols }
 
 /** Feed keys through the view machine; returns the final view and every non-update outcome. */
 function press(view: ProviderViewState, keys: KeyLike[]) {
@@ -108,6 +117,11 @@ test("/ filters the list; Esc clears the filter before it closes the view", () =
 test("a opens the add-provider wizard; k the key form; x asks before removing a saved key", () => {
   const start = initialProviderView(providers)
   expect(press(start, [key("a")]).view.form?.kind).toBe("addProvider")
+  // Before the server's protocols arrive there is nothing to choose from.
+  const early = providerViewKey(start, key("a"), { ...data, protocols: [] })
+  if (early.type !== "update") throw new Error(`expected an update, got ${early.type}`)
+  expect(early.view.form).toBeUndefined()
+  expect(early.view.notice?.text).toContain("provider protocols")
   const keyForm = press(start, [key("k")]).view.form
   expect(keyForm).toMatchObject({ kind: "setKey", provider: "gw" })
   const confirm = press(start, [key("x")]).view.form
@@ -152,8 +166,13 @@ test("while a call runs, Esc cancels it and other actions wait", () => {
 })
 
 test("the add-provider wizard asks name, protocol, base URL, then key, validating each step", () => {
-  let form = addProviderForm(["gw", "hya"])
+  let form = addProviderForm(["gw", "hya"], protocols)
   expect(form.fields.map((field) => field.id)).toEqual(["name", "protocol", "baseUrl", "key"])
+  // The choices are the server's kinds; the core `openai` kind is preselected, and OAuth kinds are marked.
+  expect(form.fields[1]?.options?.map((option) => option.id)).toEqual(protocols.map((protocol) => protocol.kind))
+  expect(form.fields[1]?.value).toBe("openai")
+  expect(form.fields[1]?.options?.[0]?.detail).toBe("Anthropic Messages (<base>/messages)")
+  expect(form.fields[1]?.options?.[4]?.detail).toBe("OAuth · ChatGPT Codex subscription (<base>/responses)")
   // Invalid ids stay on the step with an error.
   let step = fill(form, [...type("bad id"), key("return")])
   expect(step.form.step).toBe(0)
@@ -165,8 +184,8 @@ test("the add-provider wizard asks name, protocol, base URL, then key, validatin
   form = fill(form, [...type("newgw"), key("return")]).form
   expect(form.step).toBe(1)
   expect(form.error).toBeUndefined()
-  // Protocol: a choice; Down twice → anthropic.
-  form = fill(form, [key("down"), key("down"), key("return")]).form
+  // Protocol: a choice; Down three times wraps from openai to anthropic.
+  form = fill(form, [key("down"), key("down"), key("down"), key("return")]).form
   expect(form.fields[1]?.value).toBe("anthropic")
   expect(form.step).toBe(2)
   step = fill(form, [...type("ftp://x"), key("return")])
@@ -184,12 +203,12 @@ test("the add-provider wizard asks name, protocol, base URL, then key, validatin
 })
 
 test("Alt+Enter (a fast Esc then Enter) never submits or advances a form", () => {
-  const form = fill(addProviderForm([]), [...type("gw")]).form
+  const form = fill(addProviderForm([], protocols), [...type("gw")]).form
   expect(formKey(form, key("return", { meta: true }))).toEqual({ type: "none" })
 })
 
 test("Esc cancels the wizard at any step", () => {
-  let form = addProviderForm([])
+  let form = addProviderForm([], protocols)
   for (const keys of [[], [...type("x"), key("return")], [key("return")], [...type("http://h"), key("return")]]) {
     form = fill(form, keys).form
     expect(formKey(form, key("escape"))).toEqual({ type: "cancel" })
@@ -198,7 +217,7 @@ test("Esc cancels the wizard at any step", () => {
 })
 
 test("pasting fills a text step (line breaks dropped) and goes to the secret entry on a key step", () => {
-  const form = addProviderForm([])
+  const form = addProviderForm([], protocols)
   expect(formPaste(form, "my-gw\n")).toEqual({ type: "update", form: { ...form, fields: form.fields.map((field, index) => index === 0 ? { ...field, value: "my-gw" } : field) } })
   const keyStep = { ...form, step: 3 }
   expect(formPaste(keyStep, "sk-1\r\n")).toEqual({ type: "secret", op: "append", text: "sk-1\r\n" })

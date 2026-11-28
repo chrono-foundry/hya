@@ -16,7 +16,7 @@
  * would run on the offline `hya` provider, the `/model` picker opens over
  * the view with the new provider's first model highlighted.
  */
-import type { HyaClient } from "../client"
+import type { HyaClient, ProviderProtocol } from "../client"
 import { SecretEntry } from "../completion"
 import type { KeyLike } from "../keys/bindings"
 import type { AppStore } from "../state/store"
@@ -53,9 +53,11 @@ type Outcome<T> = { ok: true; value: T } | { ok: false; cancelled: boolean; erro
 export function createProviderController({ store, client, refresh, pickModel }: ProviderControllerOptions) {
   const secret = new SecretEntry()
   let abort: AbortController | undefined
+  /** The wizard's protocol choices, read when the view opens (they change only when the server restarts with other bundles). */
+  let protocols: readonly ProviderProtocol[] = []
 
   const view = (): ProviderViewState | undefined => store.state.providerView
-  const data = () => ({ providers: store.state.providers, models: store.state.models })
+  const data = () => ({ providers: store.state.providers, models: store.state.models, protocols })
   const patch = (change: (current: ProviderViewState) => ProviderViewState): void => {
     const current = view()
     if (current) store.setProviderView(change(current))
@@ -75,6 +77,10 @@ export function createProviderController({ store, client, refresh, pickModel }: 
   function open(): void {
     secret.clear()
     store.setProviderView(initialProviderView(store.state.providers))
+    void client.listProviderProtocols().then(
+      (rows) => { protocols = rows },
+      (error: unknown) => notify({ tone: "error", text: `Reading the provider protocols failed: ${errorText(error)}` }),
+    )
     void reload().then(() => patch((current) => current.provider ? current : initialProviderView(store.state.providers)))
   }
 

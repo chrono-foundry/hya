@@ -20,7 +20,7 @@
  * `m` add model, `e` edit model, `d` delete override, `/` filter, Esc back /
  * close. While a call runs (`busy`) Esc cancels it; other actions wait.
  */
-import { HttpError, type AgentSummary, type DiscoveryOutcome, type ModelSummary, type ProviderModelPatch, type ProviderSummary, type SessionInfo } from "../client"
+import { HttpError, type AgentSummary, type DiscoveryOutcome, type ModelSummary, type ProviderModelPatch, type ProviderProtocol, type ProviderSummary, type SessionInfo } from "../client"
 import { isKnownEffort } from "./catalog"
 import type { KeyLike } from "../keys/bindings"
 import { modelReference, truncate } from "./format"
@@ -38,14 +38,6 @@ export function invalidEffortSuffix(reference: string, models: readonly ModelSum
 
 /** The built-in offline provider: no key, no remote list, no config entry. */
 export const offlineProviderId = "hya"
-
-/** Protocols offered by the add-provider wizard (`UpsertProvider.kind`). */
-export const providerProtocols: readonly ChoiceOption[] = [
-  { id: "openai", label: "openai", detail: "OpenAI-compatible Chat Completions" },
-  { id: "openai-response", label: "openai-response", detail: "OpenAI Responses API" },
-  { id: "anthropic", label: "anthropic", detail: "Anthropic Messages API" },
-  { id: "google", label: "google", detail: "Google Gemini API" },
-]
 
 const reasoningOptions: readonly ChoiceOption[] = [
   { id: "default", label: "default", detail: "keep what the provider reports" },
@@ -148,6 +140,8 @@ export interface ProviderViewState {
 export interface ProviderData {
   providers: readonly ProviderSummary[]
   models: readonly ModelSummary[]
+  /** The kinds the server registered (`ListProvidersResponse.protocols`): the wizard's protocol choices. */
+  protocols: readonly ProviderProtocol[]
 }
 
 export type ProviderCommand =
@@ -397,7 +391,18 @@ export function validateBaseUrl(url: string): string | undefined {
   return undefined
 }
 
-export function addProviderForm(existing: readonly string[]): FormState {
+/**
+ * The add-provider wizard over the server's registered `protocols` (not empty), preselecting
+ * `openai` (the core kind). An OAuth kind's detail starts with `OAuth` (it signs
+ * in with `hya oauth login`); the prefix keeps the mark visible when the row is cut.
+ */
+export function addProviderForm(existing: readonly string[], protocols: readonly ProviderProtocol[]): FormState {
+  const options = protocols.map((protocol): ChoiceOption => ({
+    id: protocol.kind,
+    label: protocol.kind,
+    detail: `${protocol.supportsOauth ? "OAuth · " : ""}${protocol.description ?? ""}`,
+  }))
+  const preselected = (options.find((option) => option.id === "openai") ?? options[0])!
   return {
     kind: "addProvider",
     title: "Add provider",
@@ -405,7 +410,7 @@ export function addProviderForm(existing: readonly string[]): FormState {
     existing,
     fields: [
       { id: "name", label: "Name", kind: "text", value: "", placeholder: "letters, digits, - or _ (the provider id)" },
-      { id: "protocol", label: "Protocol", kind: "choice", value: providerProtocols[0]!.id, options: providerProtocols },
+      { id: "protocol", label: "Protocol", kind: "choice", value: preselected.id, options },
       { id: "baseUrl", label: "Base URL", kind: "text", value: "", placeholder: "https://api.example.com/v1" },
       { id: "key", label: "API key", kind: "secret", value: "", masked: 0, optional: true, placeholder: "hidden · Enter with none skips (local endpoints)" },
     ],
@@ -604,7 +609,10 @@ export function providerViewKey(view: ProviderViewState, key: KeyLike, data: Pro
   const action = key.sequence
   if (!"akxrtmed".includes(action) || action.length !== 1) return { type: "none" }
   if (view.busy) return note(view, `Busy: ${view.busy.label} · Esc cancels`)
-  if (action === "a") return { type: "update", view: { ...view, notice: undefined, form: addProviderForm(data.providers.map((row) => row.id)) } }
+  if (action === "a") {
+    if (data.protocols.length === 0) return note(view, "The server has not listed its provider protocols yet · try again")
+    return { type: "update", view: { ...view, notice: undefined, form: addProviderForm(data.providers.map((row) => row.id), data.protocols) } }
+  }
   if (!provider) return note(view, "No provider selected · a adds one")
   const offline = provider.id === offlineProviderId
   if (offline && "kxrmed".includes(action)) return note(view, "hya is the built-in offline provider: no key, no model list to fetch or edit")
