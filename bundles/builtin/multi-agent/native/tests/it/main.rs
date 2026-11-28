@@ -11,3 +11,4 @@ mod replay;
 mod nested_spawn_tree;
 mod public_delete;
 mod resident_lifecycle;
+mod spawn_admission;

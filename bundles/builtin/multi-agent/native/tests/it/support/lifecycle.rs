@@ -359,6 +359,46 @@ impl Harness {
         }
     }
 
+    /// Publish the current catalog plus one test bundle per `(id, role,
+    /// can_spawn)` agent; each agent's prompt is `"<id> prompt"`.
+    pub fn publish_agents(&self, agents: &[(&str, &str, &[&str])]) {
+        let binding = self.engine.bind_runtime(&self.dir).unwrap();
+        let mut bundles: Vec<hya_bundle::Bundle> = binding
+            .bundle_catalog()
+            .bundles()
+            .iter()
+            .map(|bundle| bundle.as_ref().clone())
+            .collect();
+        for (id, role, can_spawn) in agents {
+            let mut manifest = format!(
+                "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/multi-agent-tests-{id}\n  version: 0.0.0\n  publisher: hya-tests\nagents:\n  - id: {id}\n    role: {role}\n    prompt: prompts/{id}.md\n"
+            );
+            if !can_spawn.is_empty() {
+                manifest.push_str(&format!("    can_spawn: [{}]\n", can_spawn.join(", ")));
+            }
+            let package = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+                format!("hya/multi-agent-tests-{id}"),
+                vec![
+                    hya_bundle::SourceFile::new(
+                        format!("prompts/{id}.md"),
+                        format!("{id} prompt").into_bytes(),
+                    ),
+                    hya_bundle::SourceFile::new("bundle.yaml", manifest.into_bytes()),
+                ],
+            ))
+            .unwrap();
+            bundles.extend(package.bundles().iter().cloned());
+        }
+        let catalog = hya_engine::AgentCatalog::new(Arc::new(
+            hya_bundle::BundleCatalog::from_prepared(&bundles).unwrap(),
+        ))
+        .unwrap();
+        self.engine
+            .runtime_registry()
+            .publish_catalog(Arc::new(catalog))
+            .unwrap();
+    }
+
     /// Execute the actual dynamically loaded tool inside a root model turn.
     /// Returns its durable result (including errors) rather than a supervisor reply.
     pub async fn tool(&self, name: &str, input: Value) -> ToolPartState {
@@ -642,6 +682,11 @@ pub async fn request_for(
 /// Config environment is read by the real builder. Re-exec one test instead
 /// of mutating process environment while Tokio/plugin threads are running.
 pub fn isolated_config(test: &str, entries: &[(&str, &str)]) -> bool {
+    isolated_config_in("resident_lifecycle", test, entries)
+}
+
+/// [`isolated_config`] for a test of `module`.
+pub fn isolated_config_in(module: &str, test: &str, entries: &[(&str, &str)]) -> bool {
     if std::env::var("HYA_M4_CONFIG_CHILD").as_deref() == Ok(test) {
         return false;
     }
@@ -650,7 +695,7 @@ pub fn isolated_config(test: &str, entries: &[(&str, &str)]) -> bool {
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            &format!("resident_lifecycle::{test}"),
+            &format!("{module}::{test}"),
             "--include-ignored",
             "--test-threads=1",
             "--nocapture",
