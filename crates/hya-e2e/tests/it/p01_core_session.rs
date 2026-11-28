@@ -3,7 +3,8 @@
 //! - multi-round tool loop (`write`, `read`, `edit`, `bash`, `todo`, `webfetch`, `skill`),
 //! - multi-session listing/resume, `/v2/sessions/{id}/messages`, `/compact`, `/summarize`,
 //! - daemon `serve stop`/`serve start` interrupted-turn & permission-cancel restore + DB URI rejection,
-//! - `hya exec --bare` todo, stdin `-`, `--json` JSONL stream, and `tail-session` parity.
+//! - `hya exec --bare` todo, stdin `-`, `--json` JSONL stream, and `tail-session` parity,
+//! - a direct shell turn (`ShellTurn`) runs `bash` without asking and records its tool append.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
@@ -754,4 +755,64 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
         .find(|msg| msg["role"] == "user")
         .expect("user message");
     assert_eq!(user_msg["content"], prompt);
+}
+
+/// A `ShellTurn` runs the user's own command as a `bash` call under the
+/// `default` permission model without asking, makes no model request, and
+/// records the user note and the `bash` call and result.
+#[tokio::test]
+async fn direct_shell_turn_runs_bash_without_asking_and_records_tool_append() {
+    let env = E2eEnvBuilder::new()
+        .yolo(false)
+        .permission_model("default")
+        .build()
+        .await
+        .expect("e2e env");
+    let session = env.create_session().await.expect("session");
+    let command = "printf ok > shell.txt";
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(30),
+        env.post_json(
+            &format!("/v2/sessions/{session}/turns"),
+            &json!({ "shell": { "command": command } }),
+        ),
+    )
+    .await
+    .expect("the user's own command never waits on an ask")
+    .expect("shell turn");
+    assert_eq!(reply["turn"]["state"], "TURN_STATE_FINISHED", "{reply}");
+    assert_eq!(env.read_project_file("shell.txt").unwrap(), "ok");
+    assert!(env.fake.requests().unwrap().is_empty(), "no model round");
+
+    let events = env.events(session, None).await.expect("events");
+    let message: hya_proto::MessageId = reply["turn"]["id"].as_str().unwrap().parse().unwrap();
+    assert!(events.iter().any(|env_evt| matches!(
+        &env_evt.event,
+        Event::TextDelta { delta, .. } if delta == "The following tool was executed by the user"
+    )));
+    let call = events
+        .iter()
+        .find_map(|env_evt| match &env_evt.event {
+            Event::ToolCallRequested {
+                message: m,
+                call,
+                name,
+                input,
+                ..
+            } if *m == message && name.as_str() == "bash" => {
+                assert_eq!(input, &json!({ "command": command }));
+                Some(*call)
+            }
+            _ => None,
+        })
+        .expect("bash call on the shell turn's message");
+    assert!(
+        events.iter().any(|env_evt| matches!(
+            &env_evt.event,
+            Event::ToolResult { call: c, .. } if *c == call
+        )),
+        "{}",
+        env.diagnostics()
+    );
 }
