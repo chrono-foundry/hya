@@ -311,7 +311,7 @@ async fn records_title_usage() {
 }
 
 #[tokio::test]
-async fn empty_or_failed_reply_leaves_default_title() {
+async fn empty_or_failed_reply_leaves_default_title_and_is_not_retried() {
     let host = FakeHost::new();
     let (service, trigger) = started_service(&host).await;
     for reply in [
@@ -322,6 +322,9 @@ async fn empty_or_failed_reply_leaves_default_title() {
         let session = host.session(None, None, 1);
         first_turn(&service, &trigger, session).await;
         assert!(!service.is_session_busy(session));
+        // A later model turn on the same one-prompt transcript makes no
+        // second attempt.
+        first_turn(&service, &trigger, session).await;
     }
     assert_eq!(host.requests().len(), 2);
     assert!(host.appended().is_empty());

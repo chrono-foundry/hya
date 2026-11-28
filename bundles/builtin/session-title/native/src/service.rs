@@ -23,8 +23,9 @@ const TITLE_AGENT: &str = "hya-title";
 struct Work {
     /// Sessions queued or in flight.
     pending: HashMap<SessionId, CancellationToken>,
-    /// Cancelled sessions, never titled again in this process.
-    cancelled: HashSet<SessionId>,
+    /// Sessions already attempted or cancelled: one title call per session
+    /// in this process, even when the call fails.
+    settled: HashSet<SessionId>,
 }
 
 /// Titles a root session from its first prompt, once, in the background.
@@ -55,7 +56,7 @@ impl TitleService {
         };
         let token = {
             let mut work = self.work();
-            if work.cancelled.contains(&session) || work.pending.contains_key(&session) {
+            if !work.settled.insert(session) {
                 return;
             }
             let token = CancellationToken::new();
@@ -122,7 +123,7 @@ impl NativeService for TitleService {
 
     fn cancel_session(&self, session: SessionId) -> bool {
         let mut work = self.work();
-        work.cancelled.insert(session);
+        work.settled.insert(session);
         work.pending
             .get(&session)
             .map(CancellationToken::cancel)
