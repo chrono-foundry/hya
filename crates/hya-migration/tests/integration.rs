@@ -1733,7 +1733,10 @@ fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
         "full-moved",
         "providers:\n  claude:\n    kind: anthropic\n    base_url: https://x/v1\n    models: [m]\n",
     );
-    assert_eq!(config["bundles"]["builtin"]["profile"].as_str(), Some("full"));
+    assert_eq!(
+        config["bundles"]["builtin"]["profile"].as_str(),
+        Some("full")
+    );
     assert!(enabled(&config).is_empty());
     let (config, _) = migrated(
         "bare-core",

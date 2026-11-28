@@ -131,13 +131,17 @@ impl hya_provider::ProviderAuthFlow for TestFlow {
         &self,
         _request: hya_provider::OAuthLoginRequest,
     ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
-        Err(hya_provider::OAuthError::Protocol("no login in tests".into()))
+        Err(hya_provider::OAuthError::Protocol(
+            "no login in tests".into(),
+        ))
     }
     async fn refresh(
         &self,
         _credential: &hya_provider::OAuthCredential,
     ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
-        Err(hya_provider::OAuthError::Protocol("no refresh in tests".into()))
+        Err(hya_provider::OAuthError::Protocol(
+            "no refresh in tests".into(),
+        ))
     }
 }
 
@@ -146,11 +150,29 @@ fn kinds() -> std::sync::Arc<ProviderKinds> {
     const RESPONSES: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
     let mut kinds = ProviderKinds::core();
     for (label, variants, min_output_tokens, prompt_cache, oauth) in [
-        ("anthropic", &["low", "medium", "high", "xhigh", "max"][..], 1, true, false),
-        ("google", &["minimal", "low", "medium", "high", "max"][..], 1, false, false),
+        (
+            "anthropic",
+            &["low", "medium", "high", "xhigh", "max"][..],
+            1,
+            true,
+            false,
+        ),
+        (
+            "google",
+            &["minimal", "low", "medium", "high", "max"][..],
+            1,
+            false,
+            false,
+        ),
         ("openai-response", RESPONSES, 16, false, false),
         ("openai-codex", RESPONSES, 16, false, true),
-        ("grok-build", &["low", "medium", "high"][..], 16, false, true),
+        (
+            "grok-build",
+            &["low", "medium", "high"][..],
+            16,
+            false,
+            true,
+        ),
     ] {
         kinds
             .register(
