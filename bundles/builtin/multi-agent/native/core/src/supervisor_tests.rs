@@ -663,3 +663,57 @@ async fn a_team_formed_inside_the_leads_turn_waits_for_that_turn() {
     .await;
     supervisor.stop(FinishCause::Shutdown).await;
 }
+
+#[tokio::test]
+async fn members_spawned_by_a_member_inherit_its_guidance() {
+    use hya_tool::{PermissionModel, PermissionPlane, PermissionRules, Tool as _, ToolCtx};
+
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let child = supervisor
+        .spawn_members(
+            root,
+            None,
+            vec![MemberSpec {
+                guidance: Some("stay in src/".to_owned()),
+                ..spec("work")
+            }],
+        )
+        .await
+        .unwrap()[0]
+        .clone();
+    let permission = PermissionPlane::new(PermissionRules::new(Vec::new()))
+        .0
+        .with_invocation_model(PermissionModel::Danger);
+    let mut ctx = ToolCtx::new(
+        std::env::temp_dir(),
+        permission,
+        tokio_util::sync::CancellationToken::new(),
+    );
+    ctx.session = Some(child.session);
+    crate::spawn::TaskTool::new(Arc::clone(&supervisor))
+        .execute(
+            &ctx,
+            json!({ "description": "dig", "prompt": "dig deeper", "subagent_type": "hya-task" }),
+        )
+        .await
+        .unwrap();
+    let grandchild = team(&host, child.session).members[0].child.unwrap();
+    host.until("the grandchild's turn runs", || {
+        host.running.lock().unwrap().contains(&grandchild)
+    })
+    .await;
+    let guidance = |session| {
+        host.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|turn| turn.session == session)
+            .and_then(|turn| turn.guidance.clone())
+    };
+    assert_eq!(guidance(child.session).as_deref(), Some("stay in src/"));
+    assert_eq!(guidance(grandchild).as_deref(), Some("stay in src/"));
+    supervisor.stop(FinishCause::Shutdown).await;
+}
