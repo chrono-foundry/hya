@@ -5,17 +5,17 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use super::OAuthError;
+use hya_provider::OAuthError;
 
 /// Wait for a single OAuth redirect on a loopback port.
 ///
 /// Returns query parameters from the callback URL (`code`, `state`, `error`, …).
-pub fn bind_callback(port: u16) -> Result<TcpListener, OAuthError> {
+pub(super) fn bind_callback(port: u16) -> Result<TcpListener, OAuthError> {
     TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
         .map_err(|e| OAuthError::Protocol(format!("bind OAuth callback on 127.0.0.1:{port}: {e}")))
 }
 
-pub fn wait_for_callback(
+pub(super) fn wait_for_callback(
     listener: TcpListener,
     path: &str,
     timeout: Duration,

@@ -3,14 +3,11 @@
 //! Each OAuth type is a [`hya_provider::ProviderAuthFlow`] registered with its
 //! provider kind; this module runs a flow's login and stores the credential.
 
-mod callback;
 mod ensure;
-mod grok_build;
 mod models_catalog;
-mod openai_codex;
-mod pkce;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hya_provider::{OAuthLoginRequest, ProviderKinds};
@@ -22,9 +19,7 @@ pub use ensure::{
     ensure_access_token, ensure_access_token_in, force_refresh_access_token,
     force_refresh_access_token_in, oauth_status_in,
 };
-pub(crate) use grok_build::GrokAuthFlow;
 pub use models_catalog::fetch_oauth_models;
-pub(crate) use openai_codex::CodexAuthFlow;
 
 pub use hya_provider::OAuthError;
 
@@ -88,25 +83,17 @@ pub async fn login(
         ));
     }
     validate_provider_id(provider)?;
-    let flow = kinds.auth_flow(&options.oauth_type).ok_or_else(|| {
+    let Some((protocol, flow)) = kinds.oauth_kind(&options.oauth_type) else {
         let supported = kinds
             .labels()
             .filter(|label| kinds.supports_oauth(label))
             .collect::<Vec<_>>()
             .join(", ");
-        OAuthError::Protocol(format!(
+        return Err(OAuthError::Protocol(format!(
             "unknown OAuth type `{}`; supported: {supported}",
             options.oauth_type
-        ))
-    })?;
-    // `ProviderKinds` maps an OAuth type to its flow only; the flows
-    // registered today are named after the kind they log in to.
-    let protocol = kinds.protocol(flow.oauth_type()).cloned().ok_or_else(|| {
-        OAuthError::Config(format!(
-            "OAuth type `{}` has no provider kind of the same name",
-            flow.oauth_type()
-        ))
-    })?;
+        )));
+    };
     if options.loopback && !flow.supports_loopback() {
         return Err(OAuthError::Protocol(format!(
             "--loopback is not supported for --type {}",
@@ -149,7 +136,7 @@ pub async fn login(
     // A login-time fetch may improve the confirmation output, but it is never
     // persisted. An empty provider list remains eligible for startup discovery.
     let (model_ids, models_from_catalog) = match fetch_oauth_models(
-        std::sync::Arc::clone(&protocol),
+        Arc::clone(protocol),
         &credential.access_token,
         credential.account_id.as_deref(),
         &base_url,
@@ -201,52 +188,6 @@ fn validate_provider_id(provider: &str) -> Result<(), OAuthError> {
     Ok(())
 }
 
-/// Format an RFC3339 UTC expiry from `expires_in` seconds.
-pub(crate) fn expires_at_from_secs(expires_in: i64) -> Result<String, OAuthError> {
-    if expires_in <= 0 {
-        return Err(OAuthError::Protocol(
-            "token response missing or non-positive expires_in".into(),
-        ));
-    }
-    let now = time::OffsetDateTime::now_utc();
-    let expires = now + time::Duration::seconds(expires_in);
-    expires
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|e| OAuthError::Protocol(e.to_string()))
-}
-
-/// Decode a JWT payload without verifying the signature (claim extraction only).
-pub(crate) fn decode_jwt_claims(token: &str) -> serde_json::Value {
-    let mut parts = token.split('.');
-    let (_hdr, payload, _sig) = match (parts.next(), parts.next(), parts.next()) {
-        (Some(h), Some(p), Some(s)) if !h.is_empty() && !p.is_empty() && !s.is_empty() => (h, p, s),
-        _ => return serde_json::Value::Null,
-    };
-    use base64::Engine as _;
-    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
-        // Some JWTs include padding.
-        let Ok(bytes) = base64::engine::general_purpose::URL_SAFE.decode(payload) else {
-            return serde_json::Value::Null;
-        };
-        return serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    };
-    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
-}
-
-/// Derive RFC3339 expiry from a JWT `exp` claim.
-pub(crate) fn expires_at_from_jwt(access_token: &str) -> Result<String, OAuthError> {
-    let claims = decode_jwt_claims(access_token);
-    let exp = claims
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| OAuthError::Protocol("access token JWT missing exp claim".into()))?;
-    let expires = time::OffsetDateTime::from_unix_timestamp(exp)
-        .map_err(|e| OAuthError::Protocol(e.to_string()))?;
-    expires
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|e| OAuthError::Protocol(e.to_string()))
-}
-
 /// Parse stored RFC3339 expiry.
 pub(crate) fn parse_expires_at(raw: &str) -> Result<time::OffsetDateTime, OAuthError> {
     time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
@@ -262,90 +203,21 @@ pub(crate) fn is_expired(expires_at: &str, skew: Duration) -> Result<bool, OAuth
     Ok(time::OffsetDateTime::now_utc() >= threshold)
 }
 
-/// Best-effort open URL in a system browser.
-pub(crate) fn open_browser(url: &str) {
-    let cmds: &[&[&str]] = if cfg!(target_os = "macos") {
-        &[&["open", url]]
-    } else if cfg!(target_os = "windows") {
-        &[&["cmd", "/C", "start", "", url]]
-    } else {
-        &[&["xdg-open", url], &["gio", "open", url]]
-    };
-    for cmd in cmds {
-        if std::process::Command::new(cmd[0])
-            .args(&cmd[1..])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
-        {
-            return;
-        }
-    }
-}
-
-/// Shared form POST helper for OAuth endpoints.
-pub(crate) async fn post_form(
-    client: &reqwest::Client,
-    url: &str,
-    form: &[(&str, &str)],
-) -> Result<serde_json::Value, OAuthError> {
-    let resp = client
-        .post(url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .form(form)
-        .send()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .unwrap_or_else(|_| serde_json::json!({ "error": "non_json", "error_description": body }));
-    if status.is_success() {
-        return Ok(json);
-    }
-    let error = json
-        .get("error")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown_error");
-    let description = json
-        .get("error_description")
-        .and_then(|v| v.as_str())
-        .unwrap_or(body.as_str());
-    Err(OAuthError::Protocol(format!(
-        "{url} returned {status}: {error}: {description}"
-    )))
-}
-
-/// Extract string field from JSON object.
-pub(crate) fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(|v| v.as_str())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn jwt_exp_to_expires_at() {
-        // header.payload.sig — payload is {"exp":1893456000} (2030-01-01)
-        use base64::Engine as _;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"exp":1893456000,"sub":"u"}"#);
-        let jwt = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
-        let expires = expires_at_from_jwt(&jwt).unwrap();
-        assert!(expires.starts_with("2030-01-01"));
-    }
-
-    #[test]
-    fn expires_in_positive() {
-        let s = expires_at_from_secs(3600).unwrap();
-        assert!(parse_expires_at(&s).is_ok());
+    fn expiry_within_the_skew_counts_as_expired() {
+        let format = |offset: time::Duration| {
+            (time::OffsetDateTime::now_utc() + offset)
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+        let skew = Duration::from_secs(60);
+        assert!(!is_expired(&format(time::Duration::hours(1)), skew).unwrap());
+        assert!(is_expired(&format(time::Duration::seconds(30)), skew).unwrap());
+        assert!(is_expired("not a time", skew).is_err());
     }
 }

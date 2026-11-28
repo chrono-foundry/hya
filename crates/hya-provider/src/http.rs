@@ -600,6 +600,15 @@ impl HttpProvider {
         caps
     }
 
+    /// The JSON body this route sends for `req` (feature `test-support`).
+    ///
+    /// # Errors
+    /// Same as a completion request: unknown model or encoding failure.
+    #[cfg(feature = "test-support")]
+    pub fn encoded_body(&self, req: CompletionRequest) -> Result<Value, ProviderError> {
+        self.prepare_request(req).map(|(_, body)| body)
+    }
+
     /// Rewrite the request to the bare upstream model id, apply the model's
     /// known output limit, and encode its body.
     ///
@@ -877,10 +886,7 @@ impl Provider for HttpProvider {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::{
-        AnthropicMessagesProtocol, Decoder, GoogleProtocol, GrokBuildProtocol, OpenAiChatProtocol,
-        OpenAiCodexProtocol, OpenAiResponsesProtocol,
-    };
+    use crate::{Decoder, OpenAiChatProtocol};
     use hya_proto::{MessageId, SessionId};
 
     fn credential(token: &str, account_id: Option<&str>) -> Option<RouteCredential> {
@@ -909,14 +915,8 @@ mod tests {
 
     #[test]
     fn credentialless_protocols_never_emit_empty_secret_headers() {
-        let protocols: [Arc<dyn Protocol>; 6] = [
-            Arc::new(OpenAiChatProtocol),
-            Arc::new(OpenAiResponsesProtocol),
-            Arc::new(OpenAiCodexProtocol),
-            Arc::new(AnthropicMessagesProtocol),
-            Arc::new(GoogleProtocol),
-            Arc::new(GrokBuildProtocol),
-        ];
+        let protocols: [Arc<dyn Protocol>; 2] =
+            [Arc::new(OpenAiChatProtocol), Arc::new(HeaderProtocol)];
         for protocol in protocols {
             let label = protocol.kind().to_string();
             let provider = HttpProvider::new(
@@ -932,20 +932,8 @@ mod tests {
                 .request_headers(&BTreeMap::new(), Some("model"))
                 .unwrap();
             assert!(refresh.is_none(), "{label}");
-            for name in [
-                "authorization",
-                "x-api-key",
-                "x-goog-api-key",
-                "chatgpt-account-id",
-                "x-xai-token-auth",
-            ] {
+            for name in ["authorization", "x-token", "x-account"] {
                 assert!(!headers.contains_key(name), "{label} sent {name}");
-            }
-            if label == "grok-build" {
-                assert_eq!(
-                    headers["x-grok-client-version"],
-                    hya_version::BACKEND_VERSION
-                );
             }
         }
     }
@@ -1132,18 +1120,10 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_variants_are_family_specific() {
-        assert_eq!(
-            AnthropicMessagesProtocol.reasoning_variant_labels(),
-            ["low", "medium", "high", "xhigh", "max"]
-        );
+    fn chat_reasoning_variants_follow_the_openai_vocabulary() {
         assert_eq!(
             OpenAiChatProtocol.reasoning_variant_labels(),
             ["minimal", "low", "medium", "high", "xhigh"]
-        );
-        assert_eq!(
-            GoogleProtocol.reasoning_variant_labels(),
-            ["minimal", "low", "medium", "high", "max"]
         );
     }
 

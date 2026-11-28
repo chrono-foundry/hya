@@ -3,19 +3,16 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_provider::{OAuthLoginRequest, ProviderAuthFlow};
-
-use crate::auth::OAuthCredential;
-
-use super::{
-    OAuthError, expires_at_from_jwt, expires_at_from_secs, json_str, open_browser, post_form,
+use hya_provider::{OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow};
+use hya_provider_openai_core::oauth_support::{
+    expires_at_from_jwt, expires_at_from_secs, http_client, json_str, open_browser, post_form,
 };
 
 /// OAuth type id of the Grok Build CLI flow.
 const OAUTH_TYPE: &str = "grok-build";
 
 /// Grok Build / xAI CLI login and refresh (`--type grok-build`).
-pub(crate) struct GrokAuthFlow;
+pub struct GrokAuthFlow;
 
 #[async_trait]
 impl ProviderAuthFlow for GrokAuthFlow {
@@ -41,17 +38,14 @@ impl ProviderAuthFlow for GrokAuthFlow {
     }
 }
 
-pub(crate) const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
-pub(crate) const DEVICE_CODE_URL: &str = "https://auth.x.ai/oauth2/device/code";
-pub(crate) const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
-pub(crate) const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write";
+const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+const DEVICE_CODE_URL: &str = "https://auth.x.ai/oauth2/device/code";
+const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
+const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Interactive device-code login for grok-build.
-pub async fn login_grok_build(
-    timeout: Duration,
-    open: bool,
-) -> Result<OAuthCredential, OAuthError> {
+async fn login_grok_build(timeout: Duration, open: bool) -> Result<OAuthCredential, OAuthError> {
     let client = http_client()?;
     let start = post_form(
         &client,
@@ -154,7 +148,7 @@ pub async fn login_grok_build(
 }
 
 /// Refresh a grok-build access token (refresh tokens rotate).
-pub async fn refresh_grok_build(refresh_token: &str) -> Result<OAuthCredential, OAuthError> {
+async fn refresh_grok_build(refresh_token: &str) -> Result<OAuthCredential, OAuthError> {
     let client = http_client()?;
     let resp = client
         .post(TOKEN_URL)
@@ -238,14 +232,6 @@ fn credential_from_token_response(
         account_id: None,
         id_token,
     })
-}
-
-fn http_client() -> Result<reqwest::Client, OAuthError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| OAuthError::Network(e.to_string()))
 }
 
 #[cfg(test)]

@@ -1,12 +1,12 @@
 //! PKCE (RFC 7636) helpers for authorization-code OAuth.
 
-use super::OAuthError;
 use base64::Engine as _;
+use hya_provider::OAuthError;
 use rand_core::{OsRng, TryRngCore as _};
 use sha2::{Digest, Sha256};
 
 /// Generate a high-entropy `code_verifier` and its S256 `code_challenge`.
-pub fn generate_pkce_pair() -> Result<(String, String), OAuthError> {
+pub(super) fn generate_pkce_pair() -> Result<(String, String), OAuthError> {
     let mut bytes = [0u8; 64];
     OsRng
         .try_fill_bytes(&mut bytes)
@@ -18,7 +18,7 @@ pub fn generate_pkce_pair() -> Result<(String, String), OAuthError> {
 }
 
 /// Generate a random URL-safe state string for CSRF protection.
-pub fn generate_state() -> Result<String, OAuthError> {
+pub(super) fn generate_state() -> Result<String, OAuthError> {
     let mut bytes = [0u8; 32];
     OsRng
         .try_fill_bytes(&mut bytes)

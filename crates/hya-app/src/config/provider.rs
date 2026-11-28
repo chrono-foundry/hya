@@ -603,8 +603,9 @@ pub(super) fn provider_support(
 ) -> Result<ProviderSupport, String> {
     let missing_kind = |owner: String, label: &str| {
         format!(
-            "{owner}: kind `{label}` is not provided by any enabled bundle (enabled kinds: {})",
-            kinds.labels().collect::<Vec<_>>().join(", ")
+            "{owner}: kind `{label}` is not provided by any enabled bundle (enabled kinds: {}{})",
+            kinds.labels().collect::<Vec<_>>().join(", "),
+            unavailable_bundles(kinds)
         )
     };
     let protocol = kinds
@@ -624,8 +625,9 @@ pub(super) fn provider_support(
     let auth_flow = match &credential.oauth_type {
         Some(oauth_type) => Some(kinds.auth_flow(oauth_type).cloned().ok_or_else(|| {
             format!(
-                "provider {}: OAuth type `{oauth_type}` of its saved credential is not provided by any enabled bundle",
-                provider.id
+                "provider {}: OAuth type `{oauth_type}` of its saved credential is not provided by any enabled bundle{}",
+                provider.id,
+                unavailable_bundles(kinds)
             )
         })?),
         None => None,
@@ -634,6 +636,19 @@ pub(super) fn provider_support(
         protocol,
         auth_flow,
     })
+}
+
+/// `; provider bundles not loaded: <id> (<reason>), …` for the kind sources
+/// `kinds` could not load, or nothing.
+pub(crate) fn unavailable_bundles(kinds: &ProviderKinds) -> String {
+    let unavailable = kinds
+        .unavailable()
+        .map(|(id, reason)| format!("{id} ({reason})"))
+        .collect::<Vec<_>>();
+    if unavailable.is_empty() {
+        return String::new();
+    }
+    format!("; provider bundles not loaded: {}", unavailable.join(", "))
 }
 
 fn variant_labels(protocol: &dyn Protocol) -> Vec<String> {

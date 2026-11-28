@@ -19,6 +19,11 @@ members = [
     "bundles/builtin/workflow/native/core",
     "bundles/builtin/workflow/native",
     "bundles/builtin/workspace-files/native",
+    "bundles/builtin/provider-anthropic/native",
+    "bundles/builtin/provider-google/native",
+    "bundles/builtin/provider-openai/native/core",
+    "bundles/builtin/provider-openai/native",
+    "bundles/builtin/provider-grok/native",
     "bundles/examples/cli-driver-example/native",
 ]
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
@@ -55,6 +60,7 @@ hya-goal = { path = "bundles/builtin/goal/native" }
 hya-loop = { path = "bundles/builtin/loop/native" }
 hya-workflow-bundle-core = { path = "bundles/builtin/workflow/native/core" }
 hya-workflow-bundle = { path = "bundles/builtin/workflow/native" }
+hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
 hya-engine = { path = "crates/hya-engine" }

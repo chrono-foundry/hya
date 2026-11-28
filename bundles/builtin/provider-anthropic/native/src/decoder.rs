@@ -5,8 +5,8 @@ use hya_proto::{
 };
 use serde_json::{Value, json};
 
-use crate::wire::ToolAsm;
-use crate::{Decoder, ProviderError, ReasoningEffort};
+use hya_provider::wire::ToolAsm;
+use hya_provider::{Decoder, ProviderError, ReasoningEffort};
 
 enum BlockKind {
     Text,

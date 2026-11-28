@@ -1,33 +1,22 @@
 use hya_proto::{Message, MessageId, ModelRef, Part, SessionId};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use super::OpenAiResponsesDecoder;
-use crate::catalog_discovery::{
-    LABEL_KEYS, NAME_KEYS, RowShape, append_query, models_resource_url, parse_rows,
+use hya_provider::catalog_discovery::models_resource_url;
+use hya_provider::compact::parse_responses_compact_items;
+use hya_provider::media::image_url;
+use hya_provider::wire::{ToolImages, tool_input, tool_result};
+use hya_provider::{
+    CatalogFailure, CompactWire, CompletionRequest, Decoder, Protocol, ProviderError,
+    ReasoningEffort,
 };
-use crate::compact::parse_responses_compact_items;
-use crate::media::image_url;
-use crate::wire::{ToolImages, tool_input, tool_result};
-use crate::{
-    CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, Protocol,
-    ProviderError, ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential, bearer_header,
-};
+
+use crate::OpenAiResponsesDecoder;
 
 /// Responses upstreams (OpenAI) reject `max_output_tokens` below 16.
-const RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
-/// Codex CLI version the ChatGPT model list expects as `client_version`.
-const CODEX_MODELS_CLIENT_VERSION: &str = "0.144.0";
+pub const RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
 
 /// OpenAI Responses API request encoder + stream decoder factory (`kind: openai-response`).
 pub struct OpenAiResponsesProtocol;
-
-/// ChatGPT Codex subscription backend (`kind: openai-codex`): the Responses
-/// wire with Codex session headers and model list.
-pub struct OpenAiCodexProtocol;
-
-/// Grok Build CLI chat proxy (`kind: grok-build`): the Responses wire with
-/// encrypted reasoning and Grok session headers.
-pub struct GrokBuildProtocol;
 
 /// `/responses/compact` over the Responses input items.
 pub struct ResponsesCompactWire;
@@ -69,205 +58,10 @@ impl CompactWire for ResponsesCompactWire {
     }
 }
 
-impl Protocol for GrokBuildProtocol {
-    fn kind(&self) -> &str {
-        "grok-build"
-    }
-
-    fn description(&self) -> &str {
-        "Grok Build CLI chat proxy (<base>/responses)"
-    }
-
-    fn endpoint_url(&self, base: &str, model: &str) -> String {
-        OpenAiResponsesProtocol.endpoint_url(base, model)
-    }
-
-    fn auth_headers(
-        &self,
-        credential: Option<&RouteCredential>,
-        purpose: RequestPurpose,
-        model: Option<&str>,
-    ) -> Vec<RequestHeader> {
-        let completion = purpose == RequestPurpose::Completion;
-        let mut headers: Vec<_> = bearer_header(credential).into_iter().collect();
-        if credential.is_some() {
-            headers.push(RequestHeader::new(
-                "x-xai-token-auth",
-                "xai-grok-cli",
-                completion,
-            ));
-        }
-        headers.push(RequestHeader::new(
-            "x-grok-client-version",
-            hya_version::BACKEND_VERSION,
-            completion,
-        ));
-        headers.push(RequestHeader::new(
-            "x-grok-client-identifier",
-            "grok-cli",
-            completion,
-        ));
-        if let Some(model) = model {
-            headers.push(RequestHeader::new("x-grok-model-override", model, true));
-        }
-        headers
-    }
-
-    fn compaction(&self) -> Option<&dyn CompactWire> {
-        Some(&ResponsesCompactWire)
-    }
-
-    fn min_output_tokens(&self) -> u32 {
-        RESPONSES_MIN_OUTPUT_TOKENS
-    }
-
-    fn parse_models(&self, payload: &Value) -> Result<Vec<DiscoveredModel>, CatalogFailure> {
-        const GROK_ROWS: RowShape = RowShape {
-            arrays: &["data", "models"],
-            ids: &["id", "model", "name"],
-            names: LABEL_KEYS,
-            string_rows: true,
-            reasoning: grok_reasoning,
-        };
-        let mut models = parse_rows(payload, &GROK_ROWS)?;
-        models.retain(|model| is_grok_executable_model_id(&model.id));
-        Ok(models)
-    }
-
-    fn reasoning_replay_policy(&self) -> crate::ReasoningReplayPolicy {
-        OpenAiResponsesProtocol.reasoning_replay_policy()
-    }
-
-    fn reasoning_variant_labels(&self) -> &'static [&'static str] {
-        &["low", "medium", "high"]
-    }
-
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        self.encode_for_model(req, None, false)
-    }
-
-    fn encode_for_model(
-        &self,
-        req: &CompletionRequest,
-        output_limit: Option<u32>,
-        images: bool,
-    ) -> Result<Value, ProviderError> {
-        let mut body = OpenAiResponsesProtocol.encode_for_model(req, output_limit, images)?;
-        body["include"] = json!(["reasoning.encrypted_content"]);
-        Ok(body)
-    }
-
-    fn decoder(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        reasoning: Option<ReasoningEffort>,
-    ) -> Box<dyn Decoder> {
-        Box::new(OpenAiResponsesDecoder::new(session, message, reasoning))
-    }
-}
-
-impl Protocol for OpenAiCodexProtocol {
-    fn kind(&self) -> &str {
-        "openai-codex"
-    }
-
-    fn description(&self) -> &str {
-        "ChatGPT Codex subscription (<base>/responses)"
-    }
-
-    fn endpoint_url(&self, base: &str, model: &str) -> String {
-        OpenAiResponsesProtocol.endpoint_url(base, model)
-    }
-
-    fn auth_headers(
-        &self,
-        credential: Option<&RouteCredential>,
-        purpose: RequestPurpose,
-        _model: Option<&str>,
-    ) -> Vec<RequestHeader> {
-        let mut headers: Vec<_> = bearer_header(credential).into_iter().collect();
-        if let Some(account) = credential
-            .and_then(|credential| credential.account_id.as_deref())
-            .filter(|account| !account.is_empty())
-        {
-            headers.push(RequestHeader::new("chatgpt-account-id", account, true));
-        }
-        if purpose == RequestPurpose::Catalog {
-            headers.push(RequestHeader::new(
-                "openai-beta",
-                "responses=experimental",
-                false,
-            ));
-            headers.push(RequestHeader::new("user-agent", "codex_cli_rs", false));
-        }
-        headers
-    }
-
-    fn compaction(&self) -> Option<&dyn CompactWire> {
-        Some(&ResponsesCompactWire)
-    }
-
-    fn min_output_tokens(&self) -> u32 {
-        RESPONSES_MIN_OUTPUT_TOKENS
-    }
-
-    fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
-        let url = models_resource_url(base, None)?;
-        append_query(url.as_str(), "client_version", CODEX_MODELS_CLIENT_VERSION)
-    }
-
-    fn parse_models(&self, payload: &Value) -> Result<Vec<DiscoveredModel>, CatalogFailure> {
-        const CODEX_ROWS: RowShape = RowShape {
-            arrays: &["data", "models"],
-            ids: &["slug", "id"],
-            names: NAME_KEYS,
-            string_rows: false,
-            reasoning: codex_reasoning,
-        };
-        parse_rows(payload, &CODEX_ROWS)
-    }
-
-    fn reasoning_replay_policy(&self) -> crate::ReasoningReplayPolicy {
-        OpenAiResponsesProtocol.reasoning_replay_policy()
-    }
-
-    fn reasoning_variant_labels(&self) -> &'static [&'static str] {
-        OpenAiResponsesProtocol.reasoning_variant_labels()
-    }
-
-    fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-        OpenAiResponsesProtocol.encode(req)
-    }
-
-    fn encode_for_model(
-        &self,
-        req: &CompletionRequest,
-        output_limit: Option<u32>,
-        images: bool,
-    ) -> Result<Value, ProviderError> {
-        OpenAiResponsesProtocol.encode_for_model(req, output_limit, images)
-    }
-
-    fn decoder(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        reasoning: Option<ReasoningEffort>,
-    ) -> Box<dyn Decoder> {
-        OpenAiResponsesProtocol.decoder(session, message, reasoning)
-    }
-}
-
-/// Whether a Grok Build catalog row names an executable text model: the
-/// media-only rows cannot run on the completion protocol.
-fn is_grok_executable_model_id(id: &str) -> bool {
-    !id.contains("imagine") && !id.contains("image") && !id.contains("video")
-}
-
 /// Reasoning labels of one row: the first non-empty string under one of
 /// `keys` of each object in `levels`.
-fn level_labels(levels: Option<&Value>, keys: [&str; 2]) -> Vec<String> {
+#[must_use]
+pub fn level_labels(levels: Option<&Value>, keys: [&str; 2]) -> Vec<String> {
     levels
         .and_then(Value::as_array)
         .map(|levels| {
@@ -287,25 +81,13 @@ fn level_labels(levels: Option<&Value>, keys: [&str; 2]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn non_empty_string(value: Option<&Value>) -> Option<String> {
+/// The string at `value` unless it is missing or empty.
+#[must_use]
+pub fn non_empty_string(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .map(str::to_string)
         .filter(|value| !value.is_empty())
-}
-
-fn codex_reasoning(object: &Map<String, Value>) -> (Option<String>, Vec<String>) {
-    (
-        non_empty_string(object.get("default_reasoning_level")),
-        level_labels(object.get("supported_reasoning_levels"), ["effort", "id"]),
-    )
-}
-
-fn grok_reasoning(object: &Map<String, Value>) -> (Option<String>, Vec<String>) {
-    (
-        non_empty_string(object.get("reasoning_effort")),
-        level_labels(object.get("reasoning_efforts"), ["value", "id"]),
-    )
 }
 
 impl Protocol for OpenAiResponsesProtocol {
@@ -332,8 +114,8 @@ impl Protocol for OpenAiResponsesProtocol {
     fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
         models_resource_url(base, Some("/responses")).map(String::from)
     }
-    fn reasoning_replay_policy(&self) -> crate::ReasoningReplayPolicy {
-        crate::ReasoningReplayPolicy::ProviderData
+    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
+        hya_provider::ReasoningReplayPolicy::ProviderData
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
@@ -404,14 +186,19 @@ impl Protocol for OpenAiResponsesProtocol {
 
 /// Build the Responses API `input` item array from hya messages. `images`:
 /// the model accepts image input, so tool-result images are sent (see
-/// [`crate::Protocol::encode_for_model`]).
+/// [`Protocol::encode_for_model`]).
 ///
 /// Used by both `/responses` create and `/responses/compact`.
 pub fn encode_input_items(messages: &[Message], images: bool) -> Result<Vec<Value>, ProviderError> {
     encode_input_items_for_model(messages, images, None)
 }
 
-pub(crate) fn encode_input_items_for_model(
+/// [`encode_input_items`] for a request to `target_model`: reasoning and
+/// upstream call ids are replayed only to the model that produced them.
+///
+/// # Errors
+/// A part that cannot be encoded (unsupported media, invalid compact items).
+pub fn encode_input_items_for_model(
     messages: &[Message],
     images: bool,
     target_model: Option<&hya_proto::ModelRef>,
@@ -481,8 +268,11 @@ fn emit_assistant(
                 } else {
                     serde_json::to_string(input)?
                 };
-                let wire_id =
-                    crate::wire::wire_tool_call_id(call_id, provider_data.as_ref(), same_model);
+                let wire_id = hya_provider::wire::wire_tool_call_id(
+                    call_id,
+                    provider_data.as_ref(),
+                    same_model,
+                );
                 out.push(json!({
                     "type": "function_call",
                     "call_id": wire_id.as_ref(),
@@ -508,7 +298,9 @@ fn emit_assistant(
 
 /// A result without images stays a string; with images `output` is a
 /// content list of `input_text` and `input_image` items.
-fn function_call_output(result: crate::wire::ToolResult<'_>) -> Result<Value, ProviderError> {
+fn function_call_output(
+    result: hya_provider::wire::ToolResult<'_>,
+) -> Result<Value, ProviderError> {
     if result.images.is_empty() {
         return Ok(Value::String(result.text));
     }
@@ -568,8 +360,8 @@ fn user_content(parts: &[Part]) -> Result<Option<Value>, ProviderError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::compact::format_responses_compact_system;
     use hya_proto::{MessageId, PartId};
+    use hya_provider::compact::format_responses_compact_system;
 
     #[test]
     fn native_compaction_preserves_the_response_items_and_carried_todo_text() {

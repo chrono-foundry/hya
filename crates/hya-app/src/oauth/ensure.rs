@@ -462,13 +462,11 @@ mod tests {
             "sk-051"
         );
 
-        // The runtime registers a flow for both stored OAuth types; a refresh
-        // dispatches to the flow registered under the credential's type.
-        let registered =
-            crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::full()).unwrap();
+        // A refresh dispatches to the flow registered under the credential's
+        // type (the bundles' `registers_kind_*` tests pin that they register
+        // these two types).
         let mut kinds = hya_provider::ProviderKinds::core();
         for oauth_type in ["openai-codex", "grok-build"] {
-            assert!(registered.auth_flow(oauth_type).is_some(), "{oauth_type}");
             let flow: Arc<dyn ProviderAuthFlow> = Arc::new(FakeFlow(oauth_type));
             kinds
                 .register(

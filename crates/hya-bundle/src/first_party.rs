@@ -34,6 +34,10 @@ pub const FIRST_PARTY_BUNDLES: &[&str] = &[
     "hya/basic-tui-components",
     "hya/compaction",
     "hya/workspace-files",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
 ];
 
 /// In-tree source groups searched for a first-party bundle directory.

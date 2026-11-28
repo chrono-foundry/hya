@@ -2,17 +2,15 @@ use hya_proto::{Message, MessageId, Part, SessionId};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use crate::catalog_discovery::append_query;
-use crate::media::anthropic_image_source;
-use crate::wire::{ToolImages, tool_input, tool_result};
-use crate::{
+use hya_provider::catalog_discovery::append_query;
+use hya_provider::media::{ImageData, image_data};
+use hya_provider::wire::{ToolImages, tool_input, tool_result};
+use hya_provider::{
     CatalogFailure, CompletionRequest, Decoder, Protocol, ProviderError, ReasoningEffort,
     RequestHeader, RequestPurpose, RouteCredential,
 };
 
-mod decoder;
-
-pub use decoder::AnthropicDecoder;
+use crate::decoder::AnthropicDecoder;
 
 const MAX_PROMPT_CACHE_BREAKPOINTS: usize = 4;
 
@@ -73,6 +71,41 @@ pub(crate) fn add_prompt_cache_breakpoints(body: &mut Value) {
         } else {
             message["content"] = Value::Array(blocks);
         }
+    }
+}
+
+/// Extended-thinking token budget of `effort`, if it enables thinking.
+#[must_use]
+pub fn anthropic_budget(effort: ReasoningEffort) -> Option<u32> {
+    match effort {
+        ReasoningEffort::Off | ReasoningEffort::Minimal => None,
+        ReasoningEffort::Low => Some(1024),
+        ReasoningEffort::Medium => Some(4096),
+        ReasoningEffort::High => Some(16000),
+        ReasoningEffort::XHigh => Some(24000),
+        ReasoningEffort::Max => Some(31999),
+    }
+}
+
+/// `output_config.effort` label of `effort` for adaptive-thinking Claude models.
+#[must_use]
+pub fn anthropic_effort(effort: ReasoningEffort) -> Option<&'static str> {
+    match effort {
+        ReasoningEffort::Off => None,
+        ReasoningEffort::Minimal | ReasoningEffort::Low => Some("low"),
+        ReasoningEffort::Medium => Some("medium"),
+        ReasoningEffort::High => Some("high"),
+        ReasoningEffort::XHigh => Some("xhigh"),
+        ReasoningEffort::Max => Some("max"),
+    }
+}
+
+fn anthropic_image_source(media_type: &str, data: &str) -> Result<Value, ProviderError> {
+    match image_data(media_type, data)? {
+        ImageData::Base64 { mime, payload } => Ok(json!({
+            "type": "base64", "media_type": mime, "data": payload,
+        })),
+        ImageData::Url(url) => Ok(json!({"type": "url", "url": url})),
     }
 }
 
@@ -184,8 +217,8 @@ impl Protocol for AnthropicMessagesProtocol {
             .map(Some)
     }
 
-    fn reasoning_replay_policy(&self) -> crate::ReasoningReplayPolicy {
-        crate::ReasoningReplayPolicy::SignedCurrentTurn
+    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
+        hya_provider::ReasoningReplayPolicy::SignedCurrentTurn
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
@@ -222,7 +255,7 @@ impl Protocol for AnthropicMessagesProtocol {
         let images = ToolImages::new(&req.messages, images);
         let mut messages: Vec<Value> = Vec::new();
         let last_message = req.messages.len().checked_sub(1);
-        let turn_start = crate::current_turn_start(&req.messages);
+        let turn_start = hya_provider::current_turn_start(&req.messages);
         let mut replayed_thinking = false;
         for (message_index, m) in req.messages.iter().enumerate() {
             match m {
@@ -269,7 +302,7 @@ impl Protocol for AnthropicMessagesProtocol {
             "stream": true,
         });
         let max_tokens = if uses_anthropic_adaptive_thinking(req.model.as_str()) {
-            if let Some(effort) = req.reasoning.and_then(ReasoningEffort::anthropic_effort) {
+            if let Some(effort) = req.reasoning.and_then(anthropic_effort) {
                 let mut thinking = json!({
                     "type": "adaptive",
                     "display": "summarized",
@@ -291,7 +324,7 @@ impl Protocol for AnthropicMessagesProtocol {
                 resolve_max_tokens(req.max_output_tokens, output_limit, None).0
             }
         } else {
-            let budget = req.reasoning.and_then(|e| e.anthropic_budget());
+            let budget = req.reasoning.and_then(anthropic_budget);
             let (max_tokens, budget) =
                 resolve_max_tokens(req.max_output_tokens, output_limit, budget);
             if let Some(budget) = budget {
@@ -383,7 +416,7 @@ fn content_blocks(content: Value) -> Vec<Value> {
 }
 
 fn user_content(parts: &[Part]) -> Result<Value, ProviderError> {
-    let (text, content, has_media) = crate::wire::user_content(
+    let (text, content, has_media) = hya_provider::wire::user_content(
         parts,
         |text| json!({"type":"text","text":text}),
         |mime, data| Ok(json!({"type":"image","source":anthropic_image_source(mime, data)?})),
@@ -408,7 +441,7 @@ fn emit_assistant(
     images: &ToolImages<'_>,
 ) -> Result<bool, ProviderError> {
     let mut clusters: Vec<(Vec<Value>, String, Vec<&Part>)> = Vec::new();
-    for parts in crate::wire::assistant_clusters(parts, |_| true) {
+    for parts in hya_provider::wire::assistant_clusters(parts, |_| true) {
         let mut reasoning = Vec::new();
         let mut text = String::new();
         let mut tools = Vec::new();
@@ -420,7 +453,7 @@ fn emit_assistant(
                     ..
                 } => {
                     if same_model
-                        && crate::ReasoningReplayPolicy::SignedCurrentTurn.replays(
+                        && hya_provider::ReasoningReplayPolicy::SignedCurrentTurn.replays(
                             turn_start,
                             message_index,
                             part,
@@ -517,7 +550,7 @@ fn flush_cluster(
         {
             let input = tool_input(state);
             let wire_id =
-                crate::wire::wire_tool_call_id(call_id, provider_data.as_ref(), same_model);
+                hya_provider::wire::wire_tool_call_id(call_id, provider_data.as_ref(), same_model);
             content.push(json!({"type":"tool_use","id":wire_id.as_ref(),"name":name.as_str(),"input":if input.is_null(){json!({})}else{input.clone()}}));
         }
     }
@@ -534,7 +567,8 @@ fn flush_cluster(
         else {
             continue;
         };
-        let wire_id = crate::wire::wire_tool_call_id(call_id, provider_data.as_ref(), same_model);
+        let wire_id =
+            hya_provider::wire::wire_tool_call_id(call_id, provider_data.as_ref(), same_model);
         let result = tool_result(id, state, images);
         let is_error = result.is_error;
         results.push(json!({
@@ -550,7 +584,7 @@ fn flush_cluster(
 
 /// A result without images stays a string; images go as `image` blocks
 /// inside the `tool_result` content.
-fn tool_result_content(result: crate::wire::ToolResult<'_>) -> Result<Value, ProviderError> {
+fn tool_result_content(result: hya_provider::wire::ToolResult<'_>) -> Result<Value, ProviderError> {
     if result.images.is_empty() {
         return Ok(Value::String(result.text));
     }

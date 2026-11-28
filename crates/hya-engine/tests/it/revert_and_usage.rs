@@ -1324,8 +1324,7 @@ fn token_accounting_modes_cache_anchor_and_tool_payloads() {
 }
 
 #[test]
-fn reasoning_replay_estimation_matches_route_policies_and_anthropic_encoder() {
-    use hya_provider::{AnthropicMessagesProtocol, Protocol};
+fn reasoning_replay_estimation_matches_route_policies() {
     let reasoning = |text: &str, signed: bool| Part::Reasoning {
         id: PartId::new(),
         text: text.into(),
@@ -1375,44 +1374,4 @@ fn reasoning_replay_estimation_matches_route_policies_and_anthropic_encoder() {
         accounting.estimate_with_reasoning_policy(&with_chat, ReasoningReplayPolicy::None)
             + chat_replayed
     );
-
-    // Anthropic encoder and estimator agree on replayed thinking blocks.
-    let turn_start = hya_provider::current_turn_start(&messages);
-    let counted: Vec<String> = messages
-        .iter()
-        .enumerate()
-        .flat_map(|(i, m)| match m {
-            Message::Assistant { parts, .. } => parts
-                .iter()
-                .filter(|p| ReasoningReplayPolicy::SignedCurrentTurn.replays(turn_start, i, p))
-                .filter_map(|p| match p {
-                    Part::Reasoning { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        })
-        .collect();
-    let body = AnthropicMessagesProtocol
-        .encode(&CompletionRequest {
-            model: ModelRef::new("test/model"),
-            system: None,
-            messages,
-            tools: Vec::new(),
-            temperature: None,
-            max_output_tokens: Some(64),
-            reasoning: None,
-            headers: Default::default(),
-        })
-        .unwrap();
-    let emitted: Vec<String> = body["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
-        .filter(|b| b["type"] == "thinking")
-        .map(|b| b["thinking"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(emitted, counted);
-    assert_eq!(emitted, vec!["c".repeat(400)]);
 }

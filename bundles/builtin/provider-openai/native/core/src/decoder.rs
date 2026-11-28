@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use hya_proto::{Event, FinishReason, MessageId, PartId, Role, SessionId, TokenUsage, ToolName};
 use serde_json::Value;
 
-use crate::{Decoder, ProviderError, ReasoningEffort, stream_error::classify_error_frame};
+use hya_provider::stream_error::classify_error_frame;
+use hya_provider::{Decoder, ProviderError, ReasoningEffort};
 
 const MISSING_TYPED_TERMINAL: &str =
     "Responses stream ended without response.completed or response.incomplete";
@@ -32,7 +33,7 @@ impl PartAsm {
     }
 }
 
-use crate::wire::ToolAsm;
+use hya_provider::wire::ToolAsm;
 
 /// Stateful decoder for OpenAI Responses (and Grok typed-terminal) SSE events.
 pub struct OpenAiResponsesDecoder {

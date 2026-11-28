@@ -109,12 +109,13 @@ fn first_limit(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option
 }
 
 /// Display-name keys of a model row: `name` included (OpenAI-style lists).
-pub(crate) const NAME_KEYS: &[&str] = &["display_name", "displayName", "name"];
+pub const NAME_KEYS: &[&str] = &["display_name", "displayName", "name"];
 /// Display-name keys where `name` is an id or resource name, not a label.
-pub(crate) const LABEL_KEYS: &[&str] = &["display_name", "displayName"];
+pub const LABEL_KEYS: &[&str] = &["display_name", "displayName"];
 
 /// Display name and token limits published next to one catalog row.
-pub(crate) fn row_metadata(
+#[must_use]
+pub fn row_metadata(
     object: &serde_json::Map<String, Value>,
     name_keys: &[&str],
 ) -> (Option<String>, Option<u32>, Option<u32>) {
@@ -143,25 +144,25 @@ pub(crate) fn row_metadata(
 }
 
 /// Reasoning default and variants a model row publishes.
-pub(crate) type RowReasoning = fn(&serde_json::Map<String, Value>) -> (Option<String>, Vec<String>);
+pub type RowReasoning = fn(&serde_json::Map<String, Value>) -> (Option<String>, Vec<String>);
 
 /// Shape of an id-keyed model list (`{"data": [{"id": …}, …]}` and kin).
-pub(crate) struct RowShape {
+pub struct RowShape {
     /// Keys that may hold the row array; the first present one is used.
-    pub(crate) arrays: &'static [&'static str],
+    pub arrays: &'static [&'static str],
     /// Keys that may hold the row id; the first present one is used.
-    pub(crate) ids: &'static [&'static str],
+    pub ids: &'static [&'static str],
     /// Display-name keys ([`NAME_KEYS`] or [`LABEL_KEYS`]).
-    pub(crate) names: &'static [&'static str],
+    pub names: &'static [&'static str],
     /// Whether a bare string row is a model id.
-    pub(crate) string_rows: bool,
+    pub string_rows: bool,
     /// Reasoning default and variants published on a row.
-    pub(crate) reasoning: RowReasoning,
+    pub reasoning: RowReasoning,
 }
 
 impl RowShape {
     /// OpenAI-compatible `{"data": [{"id": …}]}` without reasoning metadata.
-    pub(crate) const DATA: Self = Self {
+    pub const DATA: Self = Self {
         arrays: &["data"],
         ids: &["id"],
         names: NAME_KEYS,
@@ -178,7 +179,10 @@ fn first_present<'a>(
 }
 
 /// Parse the rows of an id-keyed model list.
-pub(crate) fn parse_rows(
+///
+/// # Errors
+/// [`CatalogFailure::Schema`] when the payload does not have `shape`.
+pub fn parse_rows(
     payload: &Value,
     shape: &RowShape,
 ) -> Result<Vec<DiscoveredModel>, CatalogFailure> {
@@ -425,7 +429,10 @@ fn classify_failure(error: CatalogFailure, auth: AuthPresence) -> ProviderDiscov
 
 /// `<base>/models` (unless the path already ends in `/models`), after
 /// dropping `strip_suffix` from the path; query and fragment are cleared.
-pub(crate) fn models_resource_url(
+///
+/// # Errors
+/// [`CatalogFailure::InvalidUrl`] when `base` is not a URL.
+pub fn models_resource_url(
     base: &str,
     strip_suffix: Option<&str>,
 ) -> Result<reqwest::Url, CatalogFailure> {
@@ -450,7 +457,10 @@ pub(crate) fn models_resource_url(
 }
 
 /// `url` with `key=value` appended to its query.
-pub(crate) fn append_query(url: &str, key: &str, value: &str) -> Result<String, CatalogFailure> {
+///
+/// # Errors
+/// [`CatalogFailure::InvalidUrl`] when `url` is not a URL.
+pub fn append_query(url: &str, key: &str, value: &str) -> Result<String, CatalogFailure> {
     let mut url = reqwest::Url::parse(url).map_err(|_| CatalogFailure::InvalidUrl)?;
     url.query_pairs_mut().append_pair(key, value);
     Ok(url.into())
@@ -522,62 +532,9 @@ async fn send_page(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::{
-        AnthropicMessagesProtocol, GrokBuildProtocol, OpenAiCodexProtocol, OpenAiResponsesProtocol,
-    };
 
     #[test]
-    fn responses_and_codex_catalog_urls_use_model_resources() {
-        let responses = OpenAiResponsesProtocol
-            .models_url("https://gateway.example/v1/responses")
-            .unwrap();
-        assert_eq!(responses, "https://gateway.example/v1/models");
-
-        let codex = OpenAiCodexProtocol
-            .models_url("https://chatgpt.com/backend-api/codex")
-            .unwrap();
-        assert_eq!(
-            codex,
-            "https://chatgpt.com/backend-api/codex/models?client_version=0.144.0"
-        );
-    }
-
-    #[test]
-    fn anthropic_pagination_keeps_limit_and_cursor() {
-        let endpoint = AnthropicMessagesProtocol
-            .models_url("https://api.anthropic.com/v1")
-            .unwrap();
-        let first = AnthropicMessagesProtocol
-            .models_page_url(&endpoint, None)
-            .unwrap();
-        assert_eq!(first, "https://api.anthropic.com/v1/models?limit=1000");
-        let next = AnthropicMessagesProtocol
-            .models_page_url(&endpoint, Some("cursor-1"))
-            .unwrap();
-        assert_eq!(
-            next,
-            "https://api.anthropic.com/v1/models?after_id=cursor-1"
-        );
-    }
-
-    #[test]
-    fn codex_headers_keep_protocol_metadata_and_omit_absent_auth() {
-        let headers = OpenAiCodexProtocol.auth_headers(None, RequestPurpose::Catalog, None);
-        let names: Vec<_> = headers
-            .iter()
-            .map(|header| (header.name.as_str(), header.value.as_str()))
-            .collect();
-        assert_eq!(
-            names,
-            [
-                ("openai-beta", "responses=experimental"),
-                ("user-agent", "codex_cli_rs")
-            ]
-        );
-    }
-
-    #[test]
-    fn auth_status_split_and_grok_media_filter_fail_closed() {
+    fn auth_status_split_follows_credential_presence() {
         assert!(matches!(
             classify_failure(
                 CatalogFailure::HttpStatus { status: 401 },
@@ -592,23 +549,5 @@ mod tests {
             ),
             ProviderDiscoveryOutcome::AuthRejected
         ));
-        let models = parse_catalog_payload(
-            &GrokBuildProtocol,
-            &serde_json::json!({
-                "models": [
-                    { "id": "grok-4.5" },
-                    { "id": "grok-imagine" },
-                    { "id": "video-generator" }
-                ]
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            models,
-            vec![DiscoveredModel {
-                id: "grok-4.5".to_string(),
-                ..DiscoveredModel::default()
-            }],
-        );
     }
 }

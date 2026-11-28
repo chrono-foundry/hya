@@ -1,65 +1,40 @@
 //! Provider kinds the runtime routes: the core OpenAI-compatible kind plus
-//! the kinds of every enabled provider bundle.
+//! the kinds every enabled provider bundle registers.
 
 use std::sync::Arc;
 
-use hya_bundle::BuiltinBundleSelection;
-use hya_provider::{
-    AnthropicMessagesProtocol, GoogleProtocol, GrokBuildProtocol, OpenAiCodexProtocol,
-    OpenAiResponsesProtocol, ProviderKindEntry, ProviderKinds,
-};
+use hya_bundle::{BuiltinBundleSelection, PreparedNativeCapability, PreparedRuntimeKind};
+use hya_provider::ProviderKinds;
+use hya_runtime_abi::AbiError;
 
-use crate::oauth::{CodexAuthFlow, GrokAuthFlow};
-
-/// The core kinds plus the kinds of every provider bundle `selection`
-/// enables. Until the providers move into their bundles, `hya-provider`
-/// still compiles their protocols in; each is registered under the bundle
-/// id that will provide it, so the selection already decides.
+/// The core kinds plus the kinds of every enabled first-party bundle that
+/// declares the `providers` capability, loaded from its native library.
+///
+/// A disabled provider bundle, or an enabled one whose library is missing,
+/// registers nothing and is recorded with the reason on the result, so the
+/// providers it would serve are published as unsupported instead of taking
+/// every provider offline.
 ///
 /// # Errors
-/// Two kinds share a label, alias, or OAuth type.
+/// A provider library fails to load for another reason (ABI digest,
+/// registration), or two kinds share a label, alias, or OAuth type.
 pub fn load(selection: &BuiltinBundleSelection) -> anyhow::Result<Arc<ProviderKinds>> {
     let mut kinds = ProviderKinds::core();
-    let entries: [(&str, ProviderKindEntry); 5] = [
-        (
-            "hya/provider-anthropic",
-            ProviderKindEntry {
-                protocol: Arc::new(AnthropicMessagesProtocol),
-                auth_flow: None,
-            },
-        ),
-        (
-            "hya/provider-google",
-            ProviderKindEntry {
-                protocol: Arc::new(GoogleProtocol),
-                auth_flow: None,
-            },
-        ),
-        (
-            "hya/provider-openai",
-            ProviderKindEntry {
-                protocol: Arc::new(OpenAiResponsesProtocol),
-                auth_flow: None,
-            },
-        ),
-        (
-            "hya/provider-openai",
-            ProviderKindEntry {
-                protocol: Arc::new(OpenAiCodexProtocol),
-                auth_flow: Some(Arc::new(CodexAuthFlow)),
-            },
-        ),
-        (
-            "hya/provider-grok",
-            ProviderKindEntry {
-                protocol: Arc::new(GrokBuildProtocol),
-                auth_flow: Some(Arc::new(GrokAuthFlow)),
-            },
-        ),
-    ];
-    for (bundle, entry) in entries {
-        if selection.is_enabled(bundle) {
-            kinds.register(bundle, entry)?;
+    for id in provider_bundles() {
+        if !selection.is_enabled(id) {
+            kinds.mark_unavailable(id, "disabled");
+            continue;
+        }
+        let regs = match hya_tool_loader::load_v2(id, hya_tool_loader::noop_host_runtime()) {
+            Ok(regs) => regs,
+            Err(AbiError::DisabledOrMissing { detail, .. }) => {
+                kinds.mark_unavailable(id, detail);
+                continue;
+            }
+            Err(error) => anyhow::bail!("load {id}: {error}"),
+        };
+        for entry in regs.providers {
+            kinds.register(id, entry)?;
         }
     }
     Ok(Arc::new(kinds))
@@ -73,58 +48,67 @@ pub fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
     load(&crate::config::configured_builtin_bundles())
 }
 
+/// The present first-party bundles whose native runtime declares `providers`,
+/// in first-party order.
+pub(crate) fn provider_bundles() -> impl Iterator<Item = &'static str> {
+    hya_bundle::FIRST_PARTY_BUNDLES
+        .iter()
+        .copied()
+        .filter(|id| {
+            hya_bundle::first_party_bundle_optional(id)
+                .ok()
+                .flatten()
+                .and_then(|catalog| catalog.bundles().first())
+                .and_then(|bundle| bundle.runtime())
+                .is_some_and(|runtime| {
+                    runtime.kind == PreparedRuntimeKind::Native
+                        && runtime
+                            .capabilities
+                            .contains(&PreparedNativeCapability::Providers)
+                })
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
-    fn labels(selection: &BuiltinBundleSelection) -> Vec<String> {
-        load(selection)
-            .unwrap()
-            .labels()
-            .map(str::to_string)
-            .collect()
-    }
+    const CORE: [&str; 3] = ["openai", "openai-compatible", "openai-completion"];
 
     #[test]
     fn bare_selection_resolves_only_core_kinds() {
-        let core = ["openai", "openai-compatible", "openai-completion"];
-        assert_eq!(labels(&BuiltinBundleSelection::bare()), core);
-
-        let mut anthropic = BuiltinBundleSelection::bare();
-        anthropic.enable.push("hya/provider-anthropic".into());
+        let bare = load(&BuiltinBundleSelection::bare()).unwrap();
+        assert_eq!(bare.labels().collect::<Vec<_>>(), CORE);
+        let unavailable = bare.unavailable().collect::<Vec<_>>();
         assert_eq!(
-            labels(&anthropic),
+            unavailable,
             [
-                "anthropic",
-                "openai",
-                "openai-compatible",
-                "openai-completion"
+                ("hya/provider-anthropic", "disabled"),
+                ("hya/provider-google", "disabled"),
+                ("hya/provider-openai", "disabled"),
+                ("hya/provider-grok", "disabled"),
             ]
         );
+    }
 
-        let full = load(&BuiltinBundleSelection::full()).unwrap();
-        for label in [
-            "anthropic",
-            "google",
-            "openai-response",
-            "openai-codex",
-            "grok-build",
-        ] {
-            assert!(full.protocol(label).is_some(), "{label}");
+    /// `cargo test -p hya-app` does not build the provider libraries, so an
+    /// enabled provider bundle is either loaded (built in the same Cargo
+    /// invocation) or recorded as missing; it never fails the load.
+    #[test]
+    fn missing_provider_library_marks_its_kinds_unsupported() {
+        let mut anthropic = BuiltinBundleSelection::bare();
+        anthropic.enable.push("hya/provider-anthropic".into());
+        let kinds = load(&anthropic).unwrap();
+        match kinds.protocol("anthropic") {
+            Some(protocol) => assert_eq!(protocol.kind(), "anthropic"),
+            None => {
+                let (_, reason) = kinds
+                    .unavailable()
+                    .find(|(id, _)| *id == "hya/provider-anthropic")
+                    .unwrap();
+                assert!(reason.contains("hya_provider_anthropic"), "{reason}");
+            }
         }
-        assert!(full.supports_oauth("openai-codex") && full.supports_oauth("grok-build"));
-        assert!(!full.supports_oauth("openai-response"));
-        for oauth_type in ["openai-codex", "grok-build"] {
-            assert_eq!(full.auth_flow(oauth_type).unwrap().oauth_type(), oauth_type);
-        }
-        assert!(full.auth_flow("codex").is_none() && full.auth_flow("grok").is_none());
-
-        let mut no_grok = BuiltinBundleSelection::full();
-        no_grok.disable.push("hya/provider-grok".into());
-        let no_grok = load(&no_grok).unwrap();
-        assert!(
-            no_grok.protocol("grok-build").is_none() && no_grok.auth_flow("grok-build").is_none()
-        );
     }
 }

@@ -12,21 +12,22 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_provider::{OAuthLoginRequest, ProviderAuthFlow};
-
-use crate::auth::OAuthCredential;
-
-use super::callback::{bind_callback, wait_for_callback};
-use super::pkce::{generate_pkce_pair, generate_state};
-use super::{
-    OAuthError, decode_jwt_claims, expires_at_from_secs, json_str, open_browser, post_form,
+use hya_provider::{OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow};
+use hya_provider_openai_core::oauth_support::{
+    decode_jwt_claims, expires_at_from_secs, http_client, json_str, open_browser, post_form,
 };
+
+use callback::{bind_callback, wait_for_callback};
+use pkce::{generate_pkce_pair, generate_state};
+
+mod callback;
+mod pkce;
 
 /// OAuth type id of the ChatGPT Codex subscription flow.
 const OAUTH_TYPE: &str = "openai-codex";
 
 /// ChatGPT Codex subscription login and refresh (`--type openai-codex`).
-pub(crate) struct CodexAuthFlow;
+pub struct CodexAuthFlow;
 
 #[async_trait]
 impl ProviderAuthFlow for CodexAuthFlow {
@@ -63,37 +64,37 @@ impl ProviderAuthFlow for CodexAuthFlow {
     }
 }
 
-pub(crate) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// Codex OAuth issuer (`auth.openai.com`).
-pub(crate) const ISSUER: &str = "https://auth.openai.com";
-pub(crate) const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
-pub(crate) const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const ISSUER: &str = "https://auth.openai.com";
+const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 /// Official device-auth API base (Codex CLI uses `{issuer}/api/accounts`).
-pub(crate) const DEVICE_API_BASE: &str = "https://auth.openai.com/api/accounts";
-pub(crate) const SCOPE: &str = "openid profile email offline_access";
-pub(crate) const AUTH_CLAIMS_NS: &str = "https://api.openai.com/auth";
+const DEVICE_API_BASE: &str = "https://auth.openai.com/api/accounts";
+const SCOPE: &str = "openid profile email offline_access";
+const AUTH_CLAIMS_NS: &str = "https://api.openai.com/auth";
 
 /// Codex CLI: `{issuer}/api/accounts/deviceauth/usercode`.
 #[must_use]
-pub(crate) fn device_code_url() -> String {
+fn device_code_url() -> String {
     format!("{DEVICE_API_BASE}/deviceauth/usercode")
 }
 
 /// Codex CLI: `{issuer}/api/accounts/deviceauth/token`.
 #[must_use]
-pub(crate) fn device_token_url() -> String {
+fn device_token_url() -> String {
     format!("{DEVICE_API_BASE}/deviceauth/token")
 }
 
 /// Codex CLI: `{issuer}/deviceauth/callback`.
 #[must_use]
-pub(crate) fn device_redirect_uri() -> String {
+fn device_redirect_uri() -> String {
     format!("{ISSUER}/deviceauth/callback")
 }
 
 /// Codex CLI: `{issuer}/codex/device`.
 #[must_use]
-pub(crate) fn device_verification_url() -> String {
+fn device_verification_url() -> String {
     format!("{ISSUER}/codex/device")
 }
 
@@ -102,10 +103,7 @@ const DEFAULT_REDIRECT_PORT: u16 = 1455;
 const DEFAULT_REDIRECT_PATH: &str = "/auth/callback";
 
 /// Browser loopback PKCE login for openai-codex.
-pub async fn login_openai_codex(
-    timeout: Duration,
-    open: bool,
-) -> Result<OAuthCredential, OAuthError> {
+async fn login_openai_codex(timeout: Duration, open: bool) -> Result<OAuthCredential, OAuthError> {
     let redirect_uri =
         format!("http://{DEFAULT_REDIRECT_HOST}:{DEFAULT_REDIRECT_PORT}{DEFAULT_REDIRECT_PATH}");
     let state = generate_state()?;
@@ -165,7 +163,7 @@ pub async fn login_openai_codex(
 ///
 /// Matches official Codex CLI field names and JSON bodies — not RFC 8628 form
 /// encoding.
-pub async fn login_openai_codex_device(
+async fn login_openai_codex_device(
     timeout: Duration,
     open: bool,
 ) -> Result<OAuthCredential, OAuthError> {
@@ -296,7 +294,7 @@ pub async fn login_openai_codex_device(
 }
 
 /// Refresh an openai-codex access token.
-pub async fn refresh_openai_codex(refresh_token: &str) -> Result<OAuthCredential, OAuthError> {
+async fn refresh_openai_codex(refresh_token: &str) -> Result<OAuthCredential, OAuthError> {
     let client = http_client()?;
     let token_json = post_form(
         &client,
@@ -317,7 +315,7 @@ pub async fn refresh_openai_codex(refresh_token: &str) -> Result<OAuthCredential
     credential_from_token_response(&token_json, Some(refresh_token))
 }
 
-pub(crate) fn build_authorize_url(redirect_uri: &str, state: &str, code_challenge: &str) -> String {
+fn build_authorize_url(redirect_uri: &str, state: &str, code_challenge: &str) -> String {
     format!(
         "{AUTHORIZE_URL}?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
         urlencoding(CLIENT_ID),
@@ -413,14 +411,6 @@ fn extract_chatgpt_account_id(token: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn http_client() -> Result<reqwest::Client, OAuthError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| OAuthError::Network(e.to_string()))
-}
-
 fn urlencoding(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
@@ -436,7 +426,7 @@ fn urlencoding(s: &str) -> String {
 
 /// Pure parsing helpers exercised by unit tests (no network).
 #[cfg(test)]
-pub(crate) fn parse_device_usercode_response(
+fn parse_device_usercode_response(
     payload: &serde_json::Value,
 ) -> Result<(String, String, u64), OAuthError> {
     let device_auth_id = json_str(payload, "device_auth_id")
@@ -451,9 +441,7 @@ pub(crate) fn parse_device_usercode_response(
 }
 
 #[cfg(test)]
-pub(crate) fn parse_device_token_success(
-    payload: &serde_json::Value,
-) -> Result<(String, String), OAuthError> {
+fn parse_device_token_success(payload: &serde_json::Value) -> Result<(String, String), OAuthError> {
     let authorization_code = json_str(payload, "authorization_code")
         .ok_or_else(|| OAuthError::Protocol("missing authorization_code".into()))?
         .to_string();

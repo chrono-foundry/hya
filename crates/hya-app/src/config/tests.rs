@@ -71,8 +71,106 @@ fn no_key() -> ProviderCredential {
     }
 }
 
+/// A kind with the metadata of a provider bundle's protocol (`cargo test -p
+/// hya-app` cannot load the bundles) over the OpenAI Chat wire: the
+/// partition, merge, and catalog logic reads only this metadata.
+struct TestKind {
+    label: &'static str,
+    variants: &'static [&'static str],
+    min_output_tokens: u32,
+    prompt_cache: bool,
+}
+
+impl Protocol for TestKind {
+    fn kind(&self) -> &str {
+        self.label
+    }
+    fn description(&self) -> &str {
+        "test kind"
+    }
+    fn min_output_tokens(&self) -> u32 {
+        self.min_output_tokens
+    }
+    fn supports_prompt_cache(&self) -> bool {
+        self.prompt_cache
+    }
+    fn reasoning_variant_labels(&self) -> &'static [&'static str] {
+        self.variants
+    }
+    fn encode(
+        &self,
+        req: &hya_provider::CompletionRequest,
+    ) -> Result<serde_json::Value, hya_provider::ProviderError> {
+        OpenAiChatProtocol.encode(req)
+    }
+    fn decoder(
+        &self,
+        session: hya_proto::SessionId,
+        message: hya_proto::MessageId,
+        reasoning: Option<ReasoningEffort>,
+    ) -> Box<dyn hya_provider::Decoder> {
+        OpenAiChatProtocol.decoder(session, message, reasoning)
+    }
+}
+
+/// An OAuth flow that is never run.
+struct TestFlow(&'static str);
+
+#[async_trait::async_trait]
+impl hya_provider::ProviderAuthFlow for TestFlow {
+    fn oauth_type(&self) -> &str {
+        self.0
+    }
+    fn default_base_url(&self) -> &str {
+        "http://127.0.0.1:9/v1"
+    }
+    fn default_model(&self) -> &str {
+        "m"
+    }
+    async fn login(
+        &self,
+        _request: hya_provider::OAuthLoginRequest,
+    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
+        Err(hya_provider::OAuthError::Protocol("no login in tests".into()))
+    }
+    async fn refresh(
+        &self,
+        _credential: &hya_provider::OAuthCredential,
+    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
+        Err(hya_provider::OAuthError::Protocol("no refresh in tests".into()))
+    }
+}
+
+/// Core plus the provider bundles' kinds as [`TestKind`]s.
 fn kinds() -> std::sync::Arc<ProviderKinds> {
-    crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::full()).unwrap()
+    const RESPONSES: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let mut kinds = ProviderKinds::core();
+    for (label, variants, min_output_tokens, prompt_cache, oauth) in [
+        ("anthropic", &["low", "medium", "high", "xhigh", "max"][..], 1, true, false),
+        ("google", &["minimal", "low", "medium", "high", "max"][..], 1, false, false),
+        ("openai-response", RESPONSES, 16, false, false),
+        ("openai-codex", RESPONSES, 16, false, true),
+        ("grok-build", &["low", "medium", "high"][..], 16, false, true),
+    ] {
+        kinds
+            .register(
+                "test",
+                hya_provider::ProviderKindEntry {
+                    protocol: std::sync::Arc::new(TestKind {
+                        label,
+                        variants,
+                        min_output_tokens,
+                        prompt_cache,
+                    }),
+                    auth_flow: oauth.then(|| {
+                        std::sync::Arc::new(TestFlow(label))
+                            as std::sync::Arc<dyn hya_provider::ProviderAuthFlow>
+                    }),
+                },
+            )
+            .unwrap();
+    }
+    std::sync::Arc::new(kinds)
 }
 
 fn plan(provider: &ParsedProvider) -> anyhow::Result<ProviderPlanResult> {
@@ -349,7 +447,7 @@ fn model_kind_override_partitions_routes_and_applies_to_cached_rows() {
     let provider = parse_providers(yaml).unwrap().remove(0);
     assert_eq!(
         row_variants(&provider, "claude-opus-5"),
-        labels(&hya_provider::AnthropicMessagesProtocol)
+        labels(kinds().protocol("anthropic").unwrap().as_ref())
     );
     assert_eq!(row_variants(&provider, "glm-exp"), vec!["low", "high"]);
 
@@ -663,7 +761,7 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
         .unwrap();
     assert_eq!(
         reason,
-        "provider claude: kind `anthropic` is not provided by any enabled bundle (enabled kinds: openai, openai-compatible, openai-completion)"
+        "provider claude: kind `anthropic` is not provided by any enabled bundle (enabled kinds: openai, openai-compatible, openai-completion; provider bundles not loaded: hya/provider-anthropic (disabled), hya/provider-google (disabled), hya/provider-openai (disabled), hya/provider-grok (disabled))"
     );
 
     let resolved = resolve(parse().unwrap().unwrap(), &bare_kinds())

@@ -18,8 +18,6 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-/// Anthropic Messages protocol and stream decoder.
-pub mod anthropic;
 /// Immutable startup model catalog and provider resolution metadata.
 pub mod catalog;
 /// Bounded model-list endpoint discovery and typed provider outcomes.
@@ -31,20 +29,20 @@ pub mod dev;
 /// Scripted provider fixtures, available with the Cargo feature test-support.
 #[cfg(any(test, feature = "test-support", feature = "legacy-fake-provider"))]
 pub mod fake;
-/// Gemini generateContent protocol and decoder.
-pub mod google;
 /// Generic HTTP+SSE driver shared by every protocol.
 pub mod http;
 /// Registered provider kinds by config label.
 pub mod kinds;
-mod media;
+/// Image payload validation shared by the protocol encoders.
+pub mod media;
 /// OAuth credentials and provider login flows.
 pub mod oauth;
-/// OpenAI Chat Completions and Responses protocols and decoders.
+/// OpenAI Chat Completions protocol and decoder.
 pub mod openai;
 /// Ordered model routing with first-match resolution.
 pub mod router;
-mod stream_error;
+/// Classification of in-stream error frames.
+pub mod stream_error;
 /// Test servers and fixtures for protocol tests (feature `test-support`).
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -56,7 +54,6 @@ use futures::stream::BoxStream;
 use hya_proto::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use thiserror::Error;
 
-pub use anthropic::{AnthropicDecoder, AnthropicMessagesProtocol};
 pub use catalog::{
     CatalogNotice, ModelCatalogSource, ProviderAuthState, ProviderCatalogResult,
     ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState,
@@ -73,25 +70,17 @@ pub use dev::DevProvider;
 #[cfg(any(test, feature = "test-support", feature = "legacy-fake-provider"))]
 #[allow(deprecated)]
 pub use fake::{FakeProvider, FakeStep};
-pub use google::{GoogleDecoder, GoogleProtocol};
 pub use http::{AuthRefresher, BearerResolver, HttpProvider, ModelLimitOverride, RetryConfig};
 pub use kinds::{KindConflict, ProviderKindEntry, ProviderKinds};
 pub use oauth::{OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow};
-pub use openai::{
-    GrokBuildProtocol, OpenAiChatDecoder, OpenAiChatProtocol, OpenAiCodexProtocol,
-    OpenAiResponsesDecoder, OpenAiResponsesProtocol, encode_input_items,
-};
+pub use openai::{OpenAiChatDecoder, OpenAiChatProtocol};
 pub use router::ProviderRouter;
 pub use wire::invalid_tool_arguments;
 
-/// Source files that define the provider types crossing the Native ABI; the
-/// ABI digest hashes them so a contract change changes the digest.
-pub const NATIVE_ABI_SOURCES: [&[u8]; 4] = [
-    include_bytes!("lib.rs"),
-    include_bytes!("kinds.rs"),
-    include_bytes!("oauth.rs"),
-    include_bytes!("catalog_discovery.rs"),
-];
+/// SHA-256 of the source files that define the provider types crossing the
+/// Native ABI (`lib.rs`, `kinds.rs`, `oauth.rs`, `catalog_discovery.rs`),
+/// computed at build time; a contract change changes the ABI digest.
+pub const NATIVE_ABI_DIGEST: [u8; 32] = include!(concat!(env!("OUT_DIR"), "/native_abi_digest.rs"));
 
 /// Check the provider ID format used by provider management.
 ///
@@ -343,62 +332,6 @@ impl ReasoningEffort {
             Self::XHigh | Self::Max => Some("xhigh"),
         }
     }
-
-    /// Anthropic extended-thinking token budget, if this effort enables thinking.
-    #[must_use]
-    pub fn anthropic_budget(self) -> Option<u32> {
-        match self {
-            Self::Off | Self::Minimal => None,
-            Self::Low => Some(1024),
-            Self::Medium => Some(4096),
-            Self::High => Some(16000),
-            Self::XHigh => Some(24000),
-            Self::Max => Some(31999),
-        }
-    }
-
-    /// Anthropic `output_config.effort` label for adaptive-thinking Claude models.
-    #[must_use]
-    pub fn anthropic_effort(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Minimal | Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => Some("high"),
-            Self::XHigh => Some("xhigh"),
-            Self::Max => Some("max"),
-        }
-    }
-
-    /// Google `thinkingBudget` when effort is high enough; `Max` scales by model id.
-    #[must_use]
-    pub fn google_budget(self, model_id: &str) -> Option<u32> {
-        match self {
-            Self::Off | Self::Minimal | Self::Low | Self::Medium => None,
-            Self::High => Some(16000),
-            Self::XHigh => Some(20000),
-            Self::Max => {
-                let id = model_id.to_ascii_lowercase();
-                if id.contains("2.5") && id.contains("pro") {
-                    Some(32768)
-                } else {
-                    Some(24576)
-                }
-            }
-        }
-    }
-
-    /// Google Gemini 3+ `thinkingLevel` label; `Off` omits.
-    #[must_use]
-    pub fn google_thinking_level(self, _model_id: &str) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Minimal => Some("minimal"),
-            Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High | Self::XHigh | Self::Max => Some("high"),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -487,47 +420,6 @@ mod reasoning_effort_tests {
         assert_eq!(R::XHigh.openai_label("gpt-5.5"), Some("xhigh"));
         assert_eq!(R::High.openai_label("gpt-5.5"), Some("high"));
         assert_eq!(R::Off.openai_label("gpt-5.5"), None);
-    }
-
-    #[test]
-    fn anthropic_budgets_match_compat() {
-        assert_eq!(R::High.anthropic_budget(), Some(16000));
-        assert_eq!(R::Max.anthropic_budget(), Some(31999));
-        assert_eq!(R::Minimal.anthropic_budget(), None);
-        assert_eq!(R::Off.anthropic_budget(), None);
-
-        assert_eq!(R::Off.anthropic_effort(), None);
-        assert_eq!(R::Minimal.anthropic_effort(), Some("low"));
-        assert_eq!(R::Low.anthropic_effort(), Some("low"));
-        assert_eq!(R::Medium.anthropic_effort(), Some("medium"));
-        assert_eq!(R::High.anthropic_effort(), Some("high"));
-        assert_eq!(R::XHigh.anthropic_effort(), Some("xhigh"));
-        assert_eq!(R::Max.anthropic_effort(), Some("max"));
-    }
-
-    #[test]
-    fn google_budgets_by_model() {
-        assert_eq!(R::Max.google_budget("gemini-2.5-pro"), Some(32768));
-        assert_eq!(R::Max.google_budget("gemini-2.5-flash"), Some(24576));
-        assert_eq!(R::High.google_budget("gemini-2.5-flash"), Some(16000));
-        assert_eq!(R::Low.google_budget("gemini-2.5-flash"), None);
-    }
-
-    #[test]
-    fn google_thinking_levels_map_all_efforts() {
-        assert_eq!(R::Off.google_thinking_level("gemini-3-pro"), None);
-        assert_eq!(
-            R::Minimal.google_thinking_level("gemini-3-pro"),
-            Some("minimal")
-        );
-        assert_eq!(R::Low.google_thinking_level("gemini-3-pro"), Some("low"));
-        assert_eq!(
-            R::Medium.google_thinking_level("gemini-3-pro"),
-            Some("medium")
-        );
-        assert_eq!(R::High.google_thinking_level("gemini-3-pro"), Some("high"));
-        assert_eq!(R::XHigh.google_thinking_level("gemini-3-pro"), Some("high"));
-        assert_eq!(R::Max.google_thinking_level("gemini-3-pro"), Some("high"));
     }
 }
 

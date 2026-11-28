@@ -4,11 +4,10 @@
 
 use hya_proto::ModelRef;
 use hya_provider::{
-    AnthropicMessagesProtocol, Capabilities, CatalogFailure, CatalogNotice, DiscoveredModel,
-    GoogleProtocol, ModelCatalogSource, OpenAiChatProtocol, OpenAiCodexProtocol,
-    OpenAiResponsesProtocol, Protocol, ProviderAuthState, ProviderCatalogResult,
-    ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState, ProviderModel,
-    parse_catalog_payload, valid_provider_id,
+    Capabilities, CatalogFailure, CatalogNotice, DiscoveredModel, ModelCatalogSource,
+    OpenAiChatProtocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
+    ProviderCatalogSource, ProviderCatalogState, ProviderModel, parse_catalog_payload,
+    valid_provider_id,
 };
 use serde_json::json;
 
@@ -237,60 +236,6 @@ fn catalog_discovery_parses_provider_payloads_and_metadata() {
         ]
     );
 
-    // Codex keeps slug & reasoning metadata.
-    let codex = parse_catalog_payload(
-        &OpenAiCodexProtocol,
-        &json!({
-            "models": [{
-                "slug": " codex-model ",
-                "default_reasoning_level": "high",
-                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
-            }]
-        }),
-    )
-    .unwrap();
-    assert_eq!(
-        codex,
-        vec![DiscoveredModel {
-            id: "codex-model".into(),
-            reasoning_default: Some("high".into()),
-            reasoning_variants: vec!["low".into(), "high".into()],
-            ..DiscoveredModel::default()
-        }]
-    );
-
-    // Google filters generateContent, strips models/ prefix, keeps displayName & limits.
-    let google = parse_catalog_payload(
-        &GoogleProtocol,
-        &json!({
-            "models": [
-                {
-                    "name": "models/gemini-2.5-pro",
-                    "displayName": "Gemini X",
-                    "inputTokenLimit": 1_048_576,
-                    "outputTokenLimit": 65_536,
-                    "supportedGenerationMethods": ["generateContent"]
-                },
-                {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]}
-            ]
-        }),
-    )
-    .unwrap();
-    assert_eq!(google.len(), 1);
-    assert_eq!(google[0].id, "gemini-2.5-pro");
-    assert_eq!(google[0].display_name.as_deref(), Some("Gemini X"));
-    assert_eq!(google[0].context_limit, Some(1_048_576));
-    assert_eq!(google[0].output_limit, Some(65_536));
-
-    // Anthropic & gateway display names and token limits.
-    let anthropic = parse_catalog_payload(
-        &AnthropicMessagesProtocol,
-        &json!({"data": [{"id": "claude-x", "display_name": "Claude X"}]}),
-    )
-    .unwrap();
-    assert_eq!(anthropic[0].display_name.as_deref(), Some("Claude X"));
-    assert_eq!(anthropic[0].context_limit, None);
-
     let gateway = parse_catalog_payload(
         &OpenAiChatProtocol,
         &json!({"data": [{
@@ -308,19 +253,14 @@ fn catalog_discovery_parses_provider_payloads_and_metadata() {
 
 #[test]
 fn catalog_discovery_rejects_guessed_slug_and_malformed_shapes() {
-    let cases: [(&dyn Protocol, _); 2] = [
-        (
-            &OpenAiChatProtocol,
-            json!({ "data": [{ "slug": "guessed" }] }),
-        ),
-        (&OpenAiResponsesProtocol, json!({ "models": [] })),
-    ];
-    for (protocol, payload) in cases {
+    for payload in [
+        json!({ "data": [{ "slug": "guessed" }] }),
+        json!({ "models": [] }),
+    ] {
         assert_eq!(
-            parse_catalog_payload(protocol, &payload).unwrap_err(),
+            parse_catalog_payload(&OpenAiChatProtocol, &payload).unwrap_err(),
             CatalogFailure::Schema,
-            "{}",
-            protocol.kind()
+            "{payload}"
         );
     }
 }

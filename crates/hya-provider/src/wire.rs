@@ -99,18 +99,29 @@ pub fn invalid_tool_arguments(input: &Value) -> Option<&str> {
     input.get(INVALID_ARGUMENTS)?.get("error")?.as_str()
 }
 
-pub(crate) struct ToolAsm {
-    pub(crate) part: PartId,
-    pub(crate) call: ToolCallId,
-    pub(crate) name: String,
-    pub(crate) args: String,
-    pub(crate) started: bool,
-    pub(crate) requested: bool,
-    pub(crate) provider_data: Option<Value>,
+/// One streamed tool call being assembled by a decoder.
+pub struct ToolAsm {
+    /// Part id of the call.
+    pub part: PartId,
+    /// Canonical call id.
+    pub call: ToolCallId,
+    /// Tool name.
+    pub name: String,
+    /// Argument text received so far.
+    pub args: String,
+    /// Whether `ToolInputStart` was emitted.
+    pub started: bool,
+    /// Whether `ToolCallRequested` was emitted.
+    pub requested: bool,
+    /// Upstream state replayed with the call.
+    pub provider_data: Option<Value>,
 }
 
 impl ToolAsm {
-    pub(crate) fn new() -> Self {
+    /// A call with fresh ids and no arguments.
+    #[must_use]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         Self {
             part: PartId::new(),
             call: ToolCallId::new(),
@@ -122,7 +133,8 @@ impl ToolAsm {
         }
     }
 
-    pub(crate) fn set_provider_field(&mut self, key: &str, value: Value) {
+    /// Set one field of the call's upstream state.
+    pub fn set_provider_field(&mut self, key: &str, value: Value) {
         let map = self
             .provider_data
             .get_or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -133,7 +145,10 @@ impl ToolAsm {
     /// The call's input. Argument text that is not valid JSON becomes the
     /// [`invalid_tool_arguments`] marker, so the call is recorded and fails at
     /// dispatch instead of failing the round; empty text stays a decode error.
-    pub(crate) fn input(&self) -> Result<Value, crate::ProviderError> {
+    ///
+    /// # Errors
+    /// [`crate::ProviderError::Decode`] when no argument text arrived.
+    pub fn input(&self) -> Result<Value, crate::ProviderError> {
         match serde_json::from_str(&self.args) {
             Ok(input) => Ok(input),
             Err(error) if self.args.is_empty() => Err(crate::ProviderError::Decode(format!(
@@ -146,7 +161,8 @@ impl ToolAsm {
         }
     }
 
-    pub(crate) fn delta(
+    /// Append argument text and return its `ToolInputDelta` event.
+    pub fn delta(
         &mut self,
         session: hya_proto::SessionId,
         message: hya_proto::MessageId,
@@ -164,8 +180,10 @@ impl ToolAsm {
     }
 }
 
-/// Walk user text and media in order; each protocol supplies its wire blocks.
-pub(crate) fn wire_tool_call_id<'a>(
+/// The call id to send upstream: the upstream id recorded in
+/// `provider_data` when replaying to the same model, else the canonical id.
+#[must_use]
+pub fn wire_tool_call_id<'a>(
     call_id: &ToolCallId,
     provider_data: Option<&'a Value>,
     same_model: bool,
@@ -181,7 +199,12 @@ pub(crate) fn wire_tool_call_id<'a>(
     std::borrow::Cow::Owned(call_id.to_string())
 }
 
-pub(crate) fn user_content(
+/// Walk user text and media in order; each protocol supplies its wire blocks.
+/// Returns the joined text, the blocks, and whether media was present.
+///
+/// # Errors
+/// The first error of `media_block`.
+pub fn user_content(
     parts: &[hya_proto::Part],
     text_block: impl Fn(&str) -> Value,
     media_block: impl Fn(&str, &str) -> Result<Value, crate::ProviderError>,
@@ -211,7 +234,8 @@ pub(crate) fn user_content(
 
 /// Split after a run of tools when the next replayed text/reasoning part begins.
 /// Protocol-specific reasoning admission determines whether it is a boundary.
-pub(crate) fn assistant_clusters(
+#[must_use]
+pub fn assistant_clusters(
     parts: &[hya_proto::Part],
     reasoning_boundary: impl Fn(&hya_proto::Part) -> bool,
 ) -> Vec<&[hya_proto::Part]> {

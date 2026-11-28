@@ -8,15 +8,8 @@ use crate::{
 };
 
 mod decoder;
-mod response_decoder;
-mod responses;
 
 pub use decoder::OpenAiChatDecoder;
-pub use response_decoder::OpenAiResponsesDecoder;
-pub use responses::{
-    GrokBuildProtocol, OpenAiCodexProtocol, OpenAiResponsesProtocol, ResponsesCompactWire,
-    encode_input_items,
-};
 
 /// OpenAI Chat Completions request encoder + SSE decoder factory (`kind: openai`).
 pub struct OpenAiChatProtocol;

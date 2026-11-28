@@ -2244,9 +2244,20 @@ fn provider_wait_output(result: &Value) -> String {
         last_round: None,
         last_step_start: Some(0),
     };
-    let items = hya_provider::encode_input_items(&[msg], false).unwrap();
-    assert_eq!(items[1]["type"], "function_call_output");
-    let text = items[1]["output"].as_str().unwrap();
+    let request = hya_provider::CompletionRequest {
+        model: hya_proto::ModelRef::new("fake"),
+        system: None,
+        messages: vec![msg],
+        tools: Vec::new(),
+        temperature: None,
+        max_output_tokens: None,
+        reasoning: None,
+        headers: Default::default(),
+    };
+    let body = hya_provider::Protocol::encode(&hya_provider::OpenAiChatProtocol, &request).unwrap();
+    let items = body["messages"].as_array().unwrap();
+    assert_eq!(items[1]["role"], "tool");
+    let text = items[1]["content"].as_str().unwrap();
     assert!(text.chars().count() <= 4_500);
     text.to_owned()
 }

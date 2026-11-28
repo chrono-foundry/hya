@@ -489,9 +489,7 @@ async fn prompt_media_and_file_context_replay_correctly() {
     );
 }
 
-async fn start_responses_capture_server(
-    request_count: usize,
-) -> (String, Arc<AsyncMutex<Vec<Value>>>) {
+async fn start_chat_capture_server(request_count: usize) -> (String, Arc<AsyncMutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(AsyncMutex::new(Vec::new()));
@@ -529,7 +527,7 @@ async fn start_responses_capture_server(
             captured.lock().await.push(body);
             socket
                 .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\ndata: [DONE]\n\n",
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                 )
                 .await
                 .unwrap();
@@ -539,12 +537,12 @@ async fn start_responses_capture_server(
 }
 
 #[tokio::test]
-async fn image_attachment_reaches_responses_and_replays_in_order() {
-    let dir = support::TestDir::new("attach-responses");
-    let (base_url, requests) = start_responses_capture_server(2).await;
+async fn image_attachment_reaches_the_route_and_replays_in_order() {
+    let dir = support::TestDir::new("attach-chat");
+    let (base_url, requests) = start_chat_capture_server(2).await;
     let provider = HttpProvider::new(
         "openai",
-        Arc::new(hya_provider::OpenAiResponsesProtocol),
+        Arc::new(hya_provider::OpenAiChatProtocol),
         &base_url,
         Some(RouteCredential {
             token: "test-token".into(),
@@ -593,16 +591,20 @@ async fn image_attachment_reaches_responses_and_replays_in_order() {
     let requests = requests.lock().await;
     assert_eq!(requests.len(), 2);
     let expected = json!([
-        {"type": "input_text", "text": "inspect attached image"},
-        {"type": "input_image", "image_url": image},
+        {"type": "text", "text": "inspect attached image"},
+        {"type": "image_url", "image_url": {"url": image}},
     ]);
-    assert_eq!(requests[0]["input"][0]["role"], "user");
-    assert_eq!(requests[0]["input"][0]["content"], expected);
-    assert_eq!(requests[1]["input"][0]["content"], expected);
-    assert_eq!(
-        requests[1]["input"][1],
-        json!({"role": "user", "content": "follow up"})
-    );
+    let users = |request: &Value| -> Vec<Value> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].clone())
+            .collect()
+    };
+    assert_eq!(users(&requests[0]), [expected.clone()]);
+    assert_eq!(users(&requests[1]), [expected, json!("follow up")]);
 }
 
 #[tokio::test]

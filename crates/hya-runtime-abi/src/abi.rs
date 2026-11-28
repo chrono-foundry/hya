@@ -237,9 +237,7 @@ pub fn abi_digest_v2() -> [u8; 32] {
     for source in hya_context::NATIVE_ABI_SOURCES {
         hash.update(source);
     }
-    for source in hya_provider::NATIVE_ABI_SOURCES {
-        hash.update(source);
-    }
+    hash.update(hya_provider::NATIVE_ABI_DIGEST);
     hash.finalize().into()
 }
 

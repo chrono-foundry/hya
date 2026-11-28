@@ -5,14 +5,101 @@ use hya_proto::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::media::google_inline_data;
-
-use crate::catalog_discovery::{LABEL_KEYS, append_query, row_metadata};
-use crate::wire::{ToolImages, tool_input, tool_result};
-use crate::{
+use hya_provider::catalog_discovery::{LABEL_KEYS, append_query, row_metadata};
+use hya_provider::wire::{ToolImages, tool_input, tool_result};
+use hya_provider::{
     CatalogFailure, CompletionRequest, Decoder, DiscoveredModel, Protocol, ProviderError,
     ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
 };
+
+const GOOGLE_AUDIO_VIDEO_MIMES: &[&str] = &[
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "audio/wav",
+    "audio/mp3",
+    "audio/aiff",
+    "audio/aac",
+    "audio/ogg",
+    "audio/flac",
+];
+const MAX_GOOGLE_MEDIA_ENCODED_BYTES: usize = 28 * 1024 * 1024;
+const MAX_GOOGLE_MEDIA_DECODED_BYTES: usize = 20 * 1024 * 1024;
+
+/// `thinkingBudget` of `effort` when it is high enough; `Max` scales by model id.
+#[must_use]
+pub fn google_budget(effort: ReasoningEffort, model_id: &str) -> Option<u32> {
+    match effort {
+        ReasoningEffort::Off
+        | ReasoningEffort::Minimal
+        | ReasoningEffort::Low
+        | ReasoningEffort::Medium => None,
+        ReasoningEffort::High => Some(16000),
+        ReasoningEffort::XHigh => Some(20000),
+        ReasoningEffort::Max => {
+            let id = model_id.to_ascii_lowercase();
+            if id.contains("2.5") && id.contains("pro") {
+                Some(32768)
+            } else {
+                Some(24576)
+            }
+        }
+    }
+}
+
+/// Gemini 3+ `thinkingLevel` label of `effort`; `Off` omits.
+#[must_use]
+pub fn google_thinking_level(effort: ReasoningEffort, _model_id: &str) -> Option<&'static str> {
+    match effort {
+        ReasoningEffort::Off => None,
+        ReasoningEffort::Minimal => Some("minimal"),
+        ReasoningEffort::Low => Some("low"),
+        ReasoningEffort::Medium => Some("medium"),
+        ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => Some("high"),
+    }
+}
+
+fn google_inline_data(media_type: &str, data: &str) -> Result<Value, ProviderError> {
+    let mime = hya_provider::media::IMAGE_MIMES
+        .iter()
+        .chain(GOOGLE_AUDIO_VIDEO_MIMES)
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(media_type))
+        .ok_or_else(|| {
+            ProviderError::Incompatible(format!("Google does not support media type {media_type}"))
+        })?;
+    let payload = if let Some(url) = data.strip_prefix("data:") {
+        let (header, payload) = url.split_once(',').ok_or_else(|| {
+            ProviderError::Incompatible(
+                "Google media data URL must contain valid base64".to_string(),
+            )
+        })?;
+        if !header.split_once(';').is_some_and(|(declared, encoding)| {
+            declared.eq_ignore_ascii_case(mime) && encoding.eq_ignore_ascii_case("base64")
+        }) {
+            return Err(ProviderError::Incompatible(format!(
+                "Google media type {media_type} does not match data URL type {header}"
+            )));
+        }
+        payload
+    } else {
+        data
+    };
+    if payload.len() > MAX_GOOGLE_MEDIA_ENCODED_BYTES {
+        return Err(ProviderError::Incompatible(format!(
+            "Google media exceeds the {MAX_GOOGLE_MEDIA_ENCODED_BYTES} byte encoded limit"
+        )));
+    }
+    let decoded = hya_provider::media::base64_decoded_size(payload).ok_or_else(|| {
+        ProviderError::Incompatible("Google media must contain valid base64".to_string())
+    })?;
+    if decoded > MAX_GOOGLE_MEDIA_DECODED_BYTES {
+        return Err(ProviderError::Incompatible(format!(
+            "Google media exceeds the {MAX_GOOGLE_MEDIA_DECODED_BYTES} byte decoded limit"
+        )));
+    }
+    Ok(json!({"inlineData":{"mimeType":mime,"data":payload}}))
+}
 
 /// Gemini generateContent request encoder + stream decoder factory.
 pub struct GoogleProtocol;
@@ -208,7 +295,7 @@ fn emit_assistant(
 
 fn user_parts(parts: &[Part]) -> Result<Vec<Value>, ProviderError> {
     let (_, blocks, _) =
-        crate::wire::user_content(parts, |text| json!({"text":text}), google_inline_data)?;
+        hya_provider::wire::user_content(parts, |text| json!({"text":text}), google_inline_data)?;
     Ok(blocks)
 }
 
@@ -298,8 +385,8 @@ impl Protocol for GoogleProtocol {
         Ok(models)
     }
 
-    fn reasoning_replay_policy(&self) -> crate::ReasoningReplayPolicy {
-        crate::ReasoningReplayPolicy::GoogleThought
+    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
+        hya_provider::ReasoningReplayPolicy::GoogleThought
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
@@ -354,7 +441,7 @@ impl Protocol for GoogleProtocol {
         if uses_google_thinking_level(req.model.as_str()) {
             if let Some(level) = req
                 .reasoning
-                .and_then(|e| e.google_thinking_level(req.model.as_str()))
+                .and_then(|e| google_thinking_level(e, req.model.as_str()))
             {
                 gen_config.insert(
                     "thinkingConfig".to_string(),
@@ -363,7 +450,7 @@ impl Protocol for GoogleProtocol {
             }
         } else if let Some(budget) = req
             .reasoning
-            .and_then(|e| e.google_budget(req.model.as_str()))
+            .and_then(|e| google_budget(e, req.model.as_str()))
         {
             gen_config.insert(
                 "thinkingConfig".to_string(),
@@ -672,4 +759,64 @@ fn google_usage(chunk: &Value) -> Option<TokenUsage> {
         cache_write: 0,
         reasoning_unknown: false,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ReasoningEffort as R;
+
+    #[test]
+    fn google_media_preserves_canonical_payload_and_enforces_limits() {
+        let payload = format!("{}Zg==", "A".repeat(1_024));
+        let data_url = format!("data:Audio/WAV;BASE64,{payload}");
+        assert_eq!(
+            google_inline_data("audio/wav", &data_url).unwrap(),
+            json!({"inlineData":{"mimeType":"audio/wav","data":payload}})
+        );
+        assert!(google_inline_data("audio/wav", "data:audio/wav;foo;base64,Zg==").is_err());
+        assert!(google_inline_data("audio/wav", "Zg").is_err());
+        assert!(google_inline_data("audio/wav", "Zh==").is_err());
+        assert!(google_inline_data("audio/wav", "Zg==AAAA").is_err());
+
+        let size = MAX_GOOGLE_MEDIA_DECODED_BYTES.div_ceil(3) * 4;
+        let mut boundary = "A".repeat(size);
+        assert!(
+            google_inline_data("image/png", &boundary)
+                .unwrap_err()
+                .to_string()
+                .contains("decoded limit")
+        );
+        boundary.pop();
+        boundary.push('=');
+        assert!(google_inline_data("image/png", &boundary).is_ok());
+        let oversized = "A".repeat(MAX_GOOGLE_MEDIA_ENCODED_BYTES + 1);
+        assert!(
+            google_inline_data("image/png", &oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("encoded limit")
+        );
+    }
+
+    #[test]
+    fn google_budgets_by_model() {
+        assert_eq!(google_budget(R::Max, "gemini-2.5-pro"), Some(32768));
+        assert_eq!(google_budget(R::Max, "gemini-2.5-flash"), Some(24576));
+        assert_eq!(google_budget(R::High, "gemini-2.5-flash"), Some(16000));
+        assert_eq!(google_budget(R::Low, "gemini-2.5-flash"), None);
+    }
+
+    #[test]
+    fn google_thinking_levels_map_all_efforts() {
+        let level = |effort| google_thinking_level(effort, "gemini-3-pro");
+        assert_eq!(level(R::Off), None);
+        assert_eq!(level(R::Minimal), Some("minimal"));
+        assert_eq!(level(R::Low), Some("low"));
+        assert_eq!(level(R::Medium), Some("medium"));
+        assert_eq!(level(R::High), Some("high"));
+        assert_eq!(level(R::XHigh), Some("high"));
+        assert_eq!(level(R::Max), Some("high"));
+    }
 }

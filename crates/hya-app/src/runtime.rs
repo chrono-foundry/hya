@@ -999,8 +999,9 @@ fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, 
     fallbacks
 }
 
-/// The enabled, present first-party bundles that run a native library, in
-/// first-party order.
+/// The enabled, present first-party bundles that run a native library at
+/// engine time, in first-party order. Provider-only bundles are left out:
+/// their kinds are registered once, at config time ([`crate::provider_kinds`]).
 fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec<&'static str> {
     hya_bundle::FIRST_PARTY_BUNDLES
         .iter()
@@ -1015,6 +1016,7 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
                 .is_some_and(|runtime| {
                     runtime.kind == hya_bundle::PreparedRuntimeKind::Native
                         && runtime.abi_version == Some(2)
+                        && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
                 })
         })
         .collect()

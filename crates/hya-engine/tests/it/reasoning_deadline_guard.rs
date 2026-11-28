@@ -597,12 +597,5 @@ async fn engine_turn_reasoning_cut_compaction_and_replay() {
             )),
             "{parts:?}"
         );
-        let input = hya_provider::encode_input_items(&run.messages, false).unwrap();
-        assert!(
-            input
-                .iter()
-                .all(|item| item.get("id") != Some(&serde_json::json!("rs_cut"))),
-            "{input:?}"
-        );
     }
 }

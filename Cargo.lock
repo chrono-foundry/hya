@@ -1784,12 +1784,85 @@ dependencies = [
  "httpdate",
  "hya-proto",
  "hya-provider",
- "hya-version",
  "reqwest",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
+ "tracing",
+]
+
+[[package]]
+name = "hya-provider-anthropic"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-runtime-abi",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hya-provider-google"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-runtime-abi",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hya-provider-grok"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-provider-openai-core",
+ "hya-runtime-abi",
+ "hya-version",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hya-provider-openai"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-provider-openai-core",
+ "hya-runtime-abi",
+ "rand_core 0.9.5",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "hya-provider-openai-core"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hya-proto",
+ "hya-provider",
+ "reqwest",
+ "serde_json",
+ "time",
  "tracing",
 ]
 

@@ -281,8 +281,9 @@ pub async fn probe_provider(
 /// The error for a provider `kind` label that `kinds` does not have.
 pub(crate) fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
     format!(
-        "unknown provider kind `{kind}` (expected one of {})",
-        kinds.labels().collect::<Vec<_>>().join(", ")
+        "unknown provider kind `{kind}` (expected one of {}{})",
+        kinds.labels().collect::<Vec<_>>().join(", "),
+        super::provider::unavailable_bundles(kinds)
     )
 }
 

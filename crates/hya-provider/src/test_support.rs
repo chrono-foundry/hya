@@ -8,11 +8,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_proto::{Event, MessageId, SessionId, TokenUsage};
-use serde_json::Value;
+use hya_proto::{
+    AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId,
+    TokenUsage, ToolCallId, ToolName, ToolPartState,
+};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+
+pub mod tool_images;
 
 use crate::{
     CompletionRequest, Decoder, OpenAiChatProtocol, Protocol, ProviderError, ReasoningEffort,
@@ -156,6 +161,25 @@ pub fn stub_protocol(label: &str) -> Arc<dyn Protocol> {
     Arc::new(StubProtocol(label.to_string()))
 }
 
+/// The core kinds plus a [`stub_protocol`] under each of `labels`, for tests
+/// that need kind labels whose bundles they cannot load.
+#[must_use]
+pub fn stub_kinds(labels: &[&str]) -> crate::ProviderKinds {
+    let mut kinds = crate::ProviderKinds::core();
+    for label in labels {
+        kinds
+            .register(
+                "test",
+                crate::ProviderKindEntry {
+                    protocol: stub_protocol(label),
+                    auth_flow: None,
+                },
+            )
+            .unwrap();
+    }
+    kinds
+}
+
 /// Decode SSE data `frames` with a fresh decoder of `protocol`.
 pub fn decode_frames(protocol: &dyn Protocol, frames: &[&str]) -> Vec<Event> {
     let mut decoder = protocol.decoder(SessionId::new(), MessageId::new(), None);
@@ -244,4 +268,144 @@ pub fn assert_canonical_text_tool_usage(
                 _ => None,
             });
     assert_eq!(finished, Some(usage), "{kind} usage");
+}
+
+/// An empty request for `model`.
+#[must_use]
+pub fn request(model: &str) -> CompletionRequest {
+    CompletionRequest {
+        model: ModelRef::new(model),
+        system: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        temperature: None,
+        max_output_tokens: None,
+        reasoning: None,
+        headers: Default::default(),
+    }
+}
+
+/// The token usage of the first `MessageFinished` in `events`.
+#[must_use]
+pub fn finished_tokens(events: &[Event]) -> Option<TokenUsage> {
+    events.iter().find_map(|event| match event {
+        Event::MessageFinished { tokens, .. } => *tokens,
+        _ => None,
+    })
+}
+
+/// A user prompt followed by an assistant message with text `ok` and one
+/// completed `read` call with `input` and output `hello`.
+#[must_use]
+pub fn assistant_tool_request(input: Value) -> CompletionRequest {
+    CompletionRequest {
+        messages: vec![
+            Message::User {
+                id: MessageId::new(),
+                parts: vec![Part::Text {
+                    id: PartId::new(),
+                    text: "read it".to_string(),
+                }],
+            },
+            Message::Assistant {
+                id: MessageId::new(),
+                agent: AgentName::new("build"),
+                model: ModelRef::new("m"),
+                parts: vec![
+                    Part::Text {
+                        id: PartId::new(),
+                        text: "ok".to_string(),
+                    },
+                    Part::Tool {
+                        id: PartId::new(),
+                        call_id: ToolCallId::new(),
+                        name: ToolName::new("read"),
+                        state: ToolPartState::Completed {
+                            input,
+                            output: json!("hello"),
+                            time_ms: 3,
+                        },
+                        provider_data: None,
+                    },
+                ],
+                finish: None,
+                tokens: None,
+                last_round: None,
+                last_step_start: None,
+            },
+        ],
+        ..request("m")
+    }
+}
+
+/// The input of the requested tool call and the finish reason in `events`.
+#[must_use]
+pub fn requested_call(events: &[Event]) -> (Value, FinishReason) {
+    let input = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolCallRequested { input, .. } => Some(input.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool call in {:?}", summarize(events)));
+    let finish = events
+        .iter()
+        .find_map(|event| match event {
+            Event::MessageFinished { finish, .. } => Some(*finish),
+            _ => None,
+        })
+        .unwrap();
+    (input, finish)
+}
+
+/// A `200 text/event-stream` response carrying `frames` (each a full SSE
+/// line such as `data: {...}`), closed after the body.
+#[must_use]
+pub fn sse_ok(frames: &[&str]) -> String {
+    let body: String = frames.iter().map(|f| format!("{f}\n\n")).collect();
+    format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}")
+}
+
+/// A `200 application/json` response carrying `body`.
+#[must_use]
+pub fn json_ok(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A route credential with `token` and an optional account id.
+#[must_use]
+pub fn credential(token: &str, account_id: Option<&str>) -> Option<crate::RouteCredential> {
+    Some(crate::RouteCredential {
+        token: token.to_string(),
+        account_id: account_id.map(str::to_string),
+    })
+}
+
+/// A retry policy of `max_attempts` with millisecond backoff.
+#[must_use]
+pub fn fast_retry(max_attempts: usize) -> crate::RetryConfig {
+    crate::RetryConfig {
+        max_attempts,
+        backoff_base: Duration::from_millis(1),
+        backoff_max: Duration::from_millis(5),
+    }
+}
+
+/// The header lines of a captured catalog request other than the request
+/// line, `host`, and `accept: application/json`.
+#[must_use]
+pub fn catalog_headers(request: &CapturedRequest) -> Vec<&str> {
+    request
+        .headers
+        .lines()
+        .filter(|line| {
+            !line.starts_with("GET ")
+                && !line.starts_with("host: ")
+                && *line != "accept: application/json"
+                && !line.is_empty()
+        })
+        .collect()
 }
