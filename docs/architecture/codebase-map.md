@@ -48,7 +48,6 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-provider`** | Streams OpenAI Chat, OpenAI Responses, OpenAI Codex, Grok Build, Anthropic, Google Gemini, scripted `FakeProvider`, and offline `DevProvider` into canonical `Event`s. |
 | **`hya-store`** | SQLite WAL v2 persistence (`format_version = 2`): `schema_meta`, `event_log`, `projection_snapshot`, `project`/`project_root`, generic `bundle_state` (CAS KV), generic `bundle_claim` (fenced leases), `pending_resume`, `saved_permission`, `file_blob`, and `<db>.runtime-owner.lock`. Fails fast on unmigrated v1 databases. |
 | **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, `BundleCatalog`, and loader for the 14 trusted built-in bundles. |
-| **`hya-workflow`** | Parses, validates, and compiles `*.hya.md` Stage DAGs into immutable `CompiledWorkflow` plans (executed at runtime by `bundles/builtin/workflow`). |
 | **`hya-child-io`** | Bounded NDJSON line framing and async I/O task tracking shared by MCP and plugin child processes. |
 | **`hya-mcp`** | MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
 | **`hya-plugin`** | Out-of-process NDJSON JSON-RPC 2.0 plugin host, hook chain dispatcher, permission bridge, and `host/capability` handler. |
@@ -73,7 +72,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 ```mermaid
 flowchart BT
     Foundation["hya-proto · hya-version · hya-api · hya-tool-error"]
-    Planes["hya-context · hya-tool · hya-runtime-abi · hya-tool-loader · hya-provider · hya-store · hya-bundle · hya-workflow"]
+    Planes["hya-context · hya-tool · hya-runtime-abi · hya-tool-loader · hya-provider · hya-store · hya-bundle"]
     Sidecars["hya-child-io · hya-mcp · hya-plugin · hya-plugin-bun · hya-plugin-claude"]
     Kernel["hya-core (3-primitive kernel + 8 bare tools)"]
     Engine["hya-engine (SessionEngine + Extension Host)"]
@@ -109,7 +108,7 @@ flowchart BT
 | SQLite v2 tables, migrations, locks, `bundle_state`/`bundle_claim`, or event batching | `crates/hya-store` |
 | Offline v1-to-v2 migration or SHA-256 rollback | `crates/hya-migration` |
 | `.hyabundle` `schema_version: 2` manifest parsing or validation | `crates/hya-bundle` |
-| `*.hya.md` Workflow syntax or DAG compilation | `crates/hya-workflow` |
+| `*.hya.md` Workflow syntax or DAG compilation | `bundles/builtin/workflow/native/core` (`src/compile/`) |
 | Single-agent turn loops or extension host wiring | `crates/hya-engine` |
 | `config.yaml` v2 loading, per-bundle `config.yml`, OAuth, or Project catalog refresh | `crates/hya-app` |
 | CLI flags (`--bare`, `--pure`), daemon start/stop, or bare `hya` process launch | `crates/hya-backend` |

@@ -16,8 +16,6 @@ hya-bundle = { workspace = true }
 hya-compaction = { workspace = true }
 # Built for its `cdylib`: the `hya/plan` native ABI v2 bundle (`plan_exit` + visibility hook).
 hya-plan = { workspace = true }
-# Built for its `cdylib`: the `hya/workflow` native ABI v2 bundle (`workflow` tool, DAG service, BundleApi).
-hya-workflow-bundle = { workspace = true }
 hya-agent-channels-core = { workspace = true }
 # Built for its `cdylib`: the `hya/multi-agent` native ABI v2 bundle (governor, handle naming, claims, tools, BundleApi).
 hya-multi-agent-core = { workspace = true }

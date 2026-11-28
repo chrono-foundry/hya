@@ -36,8 +36,6 @@ pub mod todo;
 pub mod tokens;
 /// Session-level billed-usage fold keyed by serving model and purpose.
 pub mod usage;
-/// Durable Workflow selection, run, Stage, and member projection types.
-pub mod workflow;
 /// Compat workspace-adapter list entry.
 pub mod workspace;
 
@@ -65,11 +63,6 @@ pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState, RevertPro
 pub use scope::{HARNESS_HANDLE, ROOT_HANDLE};
 pub use todo::{TodoItem, TodoStatus};
 pub use usage::{MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals};
-pub use workflow::{
-    WorkflowIdentity, WorkflowInfo, WorkflowModelAssignment, WorkflowModelCandidate,
-    WorkflowRevision, WorkflowRevisionParseError, WorkflowSourceId, WorkflowStageInfo,
-    WorkflowSummary,
-};
 #[allow(deprecated, reason = "retain the public compatibility path")]
 pub use workspace::WorkspaceAdapterInfo;
 

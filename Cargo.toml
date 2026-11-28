@@ -53,11 +53,9 @@ hya-plan = { path = "bundles/builtin/plan/native" }
 hya-goal = { path = "bundles/builtin/goal/native" }
 hya-loop = { path = "bundles/builtin/loop/native" }
 hya-workflow-bundle-core = { path = "bundles/builtin/workflow/native/core" }
-hya-workflow-bundle = { path = "bundles/builtin/workflow/native" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
 hya-engine = { path = "crates/hya-engine" }
-hya-workflow = { path = "crates/hya-workflow" }
 hya-server = { path = "crates/hya-server" }
 hya-child-io = { path = "crates/hya-child-io" }
 hya-mcp = { path = "crates/hya-mcp" }

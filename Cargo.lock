@@ -1408,7 +1408,6 @@ dependencies = [
  "base64 0.22.1",
  "hya-proto",
  "hya-version",
- "hya-workflow",
  "serde",
  "serde_json",
  "serde_norway",
@@ -1569,7 +1568,6 @@ dependencies = [
  "hya-store",
  "hya-tool",
  "hya-tool-loader",
- "hya-workflow-bundle",
  "libc",
  "serde",
  "serde_json",
@@ -1947,7 +1945,6 @@ dependencies = [
  "hya-tool-error",
  "hya-tool-loader",
  "hya-version",
- "hya-workflow-bundle",
  "image",
  "libc",
  "regex",
@@ -1988,7 +1985,6 @@ dependencies = [
  "hya-runtime-abi",
  "hya-tool",
  "hya-tool-error",
- "hya-workflow-bundle",
  "libc",
  "serde",
  "serde_json",
@@ -2010,18 +2006,6 @@ dependencies = [
 [[package]]
 name = "hya-version"
 version = "0.0.0"
-
-[[package]]
-name = "hya-workflow"
-version = "0.0.0"
-dependencies = [
- "hya-proto",
- "serde",
- "serde_ignored",
- "serde_norway",
- "sha2",
- "thiserror 1.0.69",
-]
 
 [[package]]
 name = "hya-workflow-bundle"
