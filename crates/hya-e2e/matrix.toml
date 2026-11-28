@@ -449,7 +449,7 @@ path = "crates/hya-e2e/tests/it/p43_store_robustness.rs"
 id = "I.nested"
 title = "nested spawn tree (in-process)"
 track = "I"
-path = "crates/hya-app/tests/it/nested_spawn_tree.rs"
+path = "bundles/builtin/multi-agent/native/tests/it/nested_spawn_tree.rs"
 
 [[scenario]]
 id = "I.subagent"
@@ -564,5 +564,11 @@ path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
 [[scenario]]
 id = "T2.58"
 title = "hya-migration CLI E2E: check -> run -> v2 hya replay -> SHA-256 verified rollback"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
+id = "T2.59"
+title = "bare serve and exec start no native service and offer no multi-agent tool; the full set starts hya/multi-agent's service"
 track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
