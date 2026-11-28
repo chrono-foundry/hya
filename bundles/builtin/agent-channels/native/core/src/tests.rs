@@ -61,6 +61,8 @@ struct MockHost {
     staged: Mutex<Vec<StagedMock>>,
     revivals: Mutex<Vec<MemberMailRevivalRequest>>,
     api_calls: Mutex<Vec<BundleApiInvocation>>,
+    /// Events another writer appends just before the next `append_batch`.
+    interleave: Mutex<Vec<(SessionId, ExtensionEvent)>>,
     bus_tx: broadcast::Sender<Envelope>,
     next_seq: Mutex<u64>,
 }
@@ -80,6 +82,7 @@ impl MockHost {
             staged: Mutex::new(Vec::new()),
             revivals: Mutex::new(Vec::new()),
             api_calls: Mutex::new(Vec::new()),
+            interleave: Mutex::new(Vec::new()),
             bus_tx,
             next_seq: Mutex::new(1),
         })
@@ -198,6 +201,41 @@ impl HostSessionStore for MockHost {
             };
             *seq += 1;
             log.push(env.clone());
+            out.push(env);
+        }
+        Ok(out)
+    }
+
+    async fn append_batch(
+        &self,
+        _fence: Option<ActorClaim>,
+        expect: Vec<(SessionId, EventSeq)>,
+        events: Vec<(SessionId, Event)>,
+    ) -> Result<Vec<Envelope>, HostError> {
+        let interleaved = std::mem::take(&mut *self.interleave.lock().unwrap());
+        for (session, event) in interleaved {
+            self.push_extension(session, event);
+        }
+        let mut seq = self.next_seq.lock().unwrap();
+        let mut store = self.events.lock().unwrap();
+        for (session, at) in expect {
+            let last = store
+                .get(&session)
+                .and_then(|log| log.last())
+                .map_or(EventSeq(0), |env| env.seq);
+            if last != at {
+                return Err(HostError::Conflict(format!("{session} moved past {at:?}")));
+            }
+        }
+        let mut out = Vec::with_capacity(events.len());
+        for (session, event) in events {
+            let env = Envelope {
+                seq: EventSeq(*seq),
+                ts_millis: 1_000,
+                event,
+            };
+            *seq += 1;
+            store.entry(session).or_default().push(env.clone());
             out.push(env);
         }
         Ok(out)
@@ -579,6 +617,32 @@ impl HostExtensionRegistry for MockHost {
         &self,
         invocation: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
+        if invocation.path == crate::contract::REVIVE_PATH {
+            // Play the supervisor's revival: the member is back on the roster.
+            let root = invocation.session.unwrap();
+            let handle = invocation.body["handle"].as_str().unwrap().to_owned();
+            let entry = team_projection(&self.fold(root)).archived[&handle].clone();
+            self.push_extension(
+                root,
+                ExtensionEvent::AgentRegistered {
+                    session: root,
+                    agent_session: entry.session,
+                    handle: hya_proto::scope::leaf(&handle).to_owned(),
+                    parent: hya_proto::scope::parent_path(&handle).map(str::to_owned),
+                    agent_type: entry.agent_type,
+                    mode: SubagentMode::Resident,
+                },
+            );
+            self.push_extension(
+                root,
+                ExtensionEvent::AgentRestarted {
+                    session: root,
+                    handle,
+                    child: entry.session,
+                    epoch: hya_proto::ActorEpoch::INITIAL,
+                },
+            );
+        }
         self.api_calls.lock().unwrap().push(invocation);
         Ok(BundleApiResult {
             status: 200,
@@ -1250,6 +1314,43 @@ async fn contract_send_creates_the_pair_channels_and_delivers() {
         .await
         .unwrap();
     assert_eq!(team_projection(&host.fold(root)).channels.len(), 2);
+}
+
+#[tokio::test]
+async fn contract_send_retries_on_a_concurrent_first_send_without_duplicating_channels() {
+    let (host, root, _child) = bare_team();
+    let pair = vec!["main".to_string(), "main/scout-1".to_string()];
+    host.interleave.lock().unwrap().push((
+        root,
+        ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: hya_proto::mint_channel_id(ChannelKind::Dm),
+            kind: ChannelKind::Dm,
+            unit: None,
+            members: pair.clone(),
+        },
+    ));
+    crate::send::send(host.as_ref(), root, send_request("main/scout-1", "look"))
+        .await
+        .unwrap();
+    let team = team_projection(&host.fold(root));
+    let dms: Vec<_> = team
+        .channels
+        .iter()
+        .filter(|(_, channel)| channel.kind == ChannelKind::Dm)
+        .collect();
+    assert_eq!(dms.len(), 1, "the retry reuses the other sender's DM");
+    assert_eq!(
+        team.mail.last().unwrap().to,
+        MailEndpoint::Channel(dms[0].0.clone())
+    );
+    assert_eq!(
+        team.channels
+            .values()
+            .filter(|channel| channel.kind == ChannelKind::Group)
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

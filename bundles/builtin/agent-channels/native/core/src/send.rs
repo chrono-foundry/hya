@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::{ChannelKind, MailEndpoint, MailKind, SessionId, SubagentMode, scope};
+use hya_proto::{ChannelKind, EventSeq, MailEndpoint, MailKind, SessionId, SubagentMode, scope};
 use hya_runtime_abi::{
     HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
     NativeBundleApiRequest,
@@ -99,7 +99,32 @@ fn missing_channels(
     events
 }
 
+/// Fold the channel events [`missing_channels`] returned into `team`.
+fn apply_created(team: &mut TeamProjection, events: &[ExtensionEvent]) {
+    for event in events {
+        if let ExtensionEvent::ChannelCreated {
+            channel,
+            kind,
+            unit,
+            members,
+            ..
+        } = event
+        {
+            let state = team.channels.entry(channel.clone()).or_default();
+            state.kind = *kind;
+            if unit.is_some() {
+                state.unit.clone_from(unit);
+            }
+            state.members.extend(members.iter().cloned());
+        }
+    }
+}
+
 /// Send `request` as `from_session`.
+///
+/// The channels created on first use and the mail commit in one batch
+/// expecting the root log unchanged since the decision; a `Conflict` is
+/// retried once.
 ///
 /// # Errors
 /// Authorization refusals ([`HostError::InvalidInput`]), a refused revival,
@@ -114,46 +139,63 @@ pub async fn send(
         return notice(host, root, &request.to, request.body).await;
     }
     let from = AgentChannelsService::resolve_handle(host, root, from_session).await?;
+    let mut revived = false;
+    let mut retried = false;
+    loop {
+        match attempt(host, root, from_session, &from, &request, revived).await {
+            Ok(Attempt::Sent(reply)) => return Ok(reply),
+            Ok(Attempt::Revived) => revived = true,
+            Err(HostError::Conflict(_)) if !retried => retried = true,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+enum Attempt {
+    Sent(Value),
+    /// An archived direct child was revived; decide again on the new log.
+    Revived,
+}
+
+async fn attempt(
+    host: &dyn HostRuntime,
+    root: SessionId,
+    from_session: SessionId,
+    from: &str,
+    request: &SendRequest,
+    revived: bool,
+) -> Result<Attempt, HostError> {
     let projection = host.session_store().read_projection(root).await?;
-    let team = team_projection(&projection);
-    let endpoint = MailEndpoint::parse(&request.to);
-    let channel = match &endpoint {
+    let mut team = team_projection(&projection);
+    let mut events = Vec::new();
+    let channel = match MailEndpoint::parse(&request.to) {
         MailEndpoint::Channel(channel) => channel.trim().to_owned(),
         MailEndpoint::Handle(handle) => {
             let peer = match handle.trim() {
-                "" | "^" | "^parent" => scope::parent_path(&from)
+                "" | "^" | "^parent" => scope::parent_path(from)
                     .unwrap_or(scope::ROOT_HANDLE)
                     .to_owned(),
                 other => other.to_owned(),
             };
-            let created = missing_channels(&team, root, &from, &peer);
-            let team = if created.is_empty() {
-                team.clone()
-            } else {
-                for event in created {
-                    append_extension(host, root, event, None).await?;
-                }
-                team_projection(&*host.session_store().read_projection(root).await?)
-            };
-            team.resolve_dm(&from, handle).ok_or_else(|| {
+            events = missing_channels(&team, root, from, &peer);
+            apply_created(&mut team, &events);
+            team.resolve_dm(from, &handle).ok_or_else(|| {
                 mail_rejected(
-                    &from,
+                    from,
                     &format!("direct:{handle}"),
                     "no DM channel with that target; run `list_channel` to see your channels",
                 )
             })?
         }
     };
-    let projection = host.session_store().read_projection(root).await?;
-    let team = team_projection(&projection);
     if !request.user_steer
         && let Some(peer) = team
             .channels
             .get(&channel)
-            .filter(|state| state.kind == ChannelKind::Dm && state.members.contains(&from))
-            .and_then(|state| state.members.iter().find(|member| **member != from))
+            .filter(|state| state.kind == ChannelKind::Dm && state.members.contains(from))
+            .and_then(|state| state.members.iter().find(|member| *member != from))
         && peer
-            .strip_prefix(from.as_str())
+            .strip_prefix(from)
             .is_some_and(|rest| rest.starts_with(scope::PATH_SEPARATOR))
         && team_contract::stopped_by_user(host, root, peer)
     {
@@ -162,38 +204,42 @@ pub async fn send(
         )));
     }
     let policy = team_contract::policy(host, from_session);
-    let (kind, recipients) = match authorize_channel_mail(
-        host,
-        root,
-        &projection,
-        &from,
-        &channel,
-        request.kind,
-        policy,
-    )
-    .await?
-    {
-        MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
-        MailAuthOutcome::ReviveDirectChild { target } => {
-            team_contract::revive(host, from_session, &target, &channel).await?;
-            (request.kind, 1)
-        }
-    };
+    let (kind, recipients) =
+        match authorize_channel_mail(host, root, &team, from, &channel, request.kind, policy)
+            .await?
+        {
+            MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
+            MailAuthOutcome::ReviveDirectChild { target } if !revived => {
+                team_contract::revive(host, from_session, &target, &channel).await?;
+                return Ok(Attempt::Revived);
+            }
+            MailAuthOutcome::ReviveDirectChild { target } => {
+                return Err(HostError::Internal(format!(
+                    "`{target}` is still archived after its revival"
+                )));
+            }
+        };
     let to = MailEndpoint::Channel(channel);
-    append_extension(
-        host,
-        root,
-        ExtensionEvent::MailSent {
-            session: root,
-            from: from.clone(),
-            to: to.clone(),
-            kind,
-            body: request.body,
-        },
-        None,
-    )
-    .await?;
-    Ok(json!({ "from": from, "to": to, "recipients": recipients }))
+    events.push(ExtensionEvent::MailSent {
+        session: root,
+        from: from.to_owned(),
+        to: to.clone(),
+        kind,
+        body: request.body.clone(),
+    });
+    host.session_store()
+        .append_batch(
+            None,
+            vec![(root, EventSeq(projection.last_seq))],
+            events
+                .into_iter()
+                .map(|event| (root, event.into_event()))
+                .collect(),
+        )
+        .await?;
+    Ok(Attempt::Sent(
+        json!({ "from": from, "to": to, "recipients": recipients }),
+    ))
 }
 
 /// A harness notice to the live resident member `handle` of `root`'s team.

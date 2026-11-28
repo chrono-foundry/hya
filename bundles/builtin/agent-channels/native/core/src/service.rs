@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use hya_bundle::ChannelTemplateKind;
 use hya_proto::{
     ActorClaim, AgentName, ChannelKind, ChannelPolicySnapshot, Event, MailEndpoint, MailKind,
-    Projection, RosterStatus, SessionId, SubagentMode, scope,
+    RosterStatus, SessionId, SubagentMode, scope,
 };
 use hya_runtime_abi::{
     HostError, HostRuntime, MemberMailRevivalRequest, NativeService, ServiceHealth,
@@ -425,7 +425,7 @@ impl AgentChannelsService {
         let (kind, recipients) = match authorize_channel_mail(
             runtime,
             root,
-            &projection,
+            &team,
             &from,
             &channel,
             kind,
@@ -682,13 +682,12 @@ pub(crate) enum MailAuthOutcome {
 pub(crate) async fn authorize_channel_mail(
     runtime: &dyn HostRuntime,
     root: SessionId,
-    projection: &Projection,
+    team: &TeamProjection,
     from: &str,
     key: &str,
     kind: MailKind,
     policy: Option<ChannelPolicySnapshot>,
 ) -> Result<MailAuthOutcome, HostError> {
-    let team = team_projection(projection);
     if from != scope::ROOT_HANDLE && !team.roster.contains_key(from) {
         return Err(mail_rejected(from, key, "sender is not on the live roster"));
     }
