@@ -19,6 +19,8 @@ use std::sync::Arc;
 pub mod api;
 /// Actor claim leases (`bundle_claim`) and team checkpoints (`bundle_state`).
 pub mod claims;
+/// Reducer folding team facts and observed mail into [`model::TeamState`].
+pub mod fold;
 /// Bounded subagent stream semaphore governor and fixed depth ceiling.
 pub mod governor;
 /// Subagent handle naming (`<prefix>-<operator>`) and reservation tracking.
@@ -27,6 +29,8 @@ pub mod handle_naming;
 pub mod handoff;
 /// Native session-lifecycle hook for multi-agent transient state cleanup.
 pub mod hook;
+/// Durable payloads and folded team state owned by this bundle.
+pub mod model;
 /// Durable `Event::Extension` projection reducer for `hya/multi-agent`.
 pub mod reducer;
 /// Managed [`hya_runtime_abi::NativeService`] owning multi-agent supervision.
