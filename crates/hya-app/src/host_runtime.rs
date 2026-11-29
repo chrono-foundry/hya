@@ -22,9 +22,9 @@ use hya_proto::{
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_runtime_abi::{
-    AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
-    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
-    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    AgentCallOptions, AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation,
+    BundleApiResult, BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry,
+    ExtensionEntry, ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
     HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
     ModelCallRequest, ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall,
     ModelWindowInfo, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
@@ -560,9 +560,7 @@ impl HostSessionStore for AppHostRuntime {
                     .map_err(|error| HostError::Storage(error.to_string()))?
             };
             if let Ok(engine) = self.engine() {
-                for env in &appended {
-                    engine.bus().publish(env.clone());
-                }
+                engine.publish_envelopes(appended.clone());
             }
             Ok(appended)
         })
@@ -689,12 +687,13 @@ impl HostSessionStore for AppHostRuntime {
     async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
         self.on_host(async move {
             let fences: Vec<ActorClaim> = batch.release.iter().filter_map(lease_fence).collect();
-            let appended = self
-                .engine()?
+            let engine = self.engine()?;
+            let appended = engine
                 .host_runtime()
                 .session_store()
                 .append_batch(batch)
                 .await?;
+            engine.publish_envelopes(appended.envelopes.clone());
             // A released session fence ends the sidecar its fenced turns kept.
             for fence in &fences {
                 self.fenced_sidecars.release(fence).await;
@@ -1228,6 +1227,54 @@ impl HostTurnRunner for AppHostRuntime {
         .await
     }
 
+    async fn run_user_tool_call(
+        &self,
+        session: SessionId,
+        tool: String,
+        input: Value,
+    ) -> Result<TurnOutcome, HostError> {
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let meta = self
+                .session_metadata(session)
+                .await?
+                .ok_or_else(|| HostError::NotFound(format!("session `{session}` was not found")))?;
+            let agent = AgentSpec {
+                name: meta
+                    .agent
+                    .unwrap_or_else(|| self.default_agent.name.clone()),
+                model: meta
+                    .model
+                    .unwrap_or_else(|| self.default_agent.model.clone()),
+                system_prompt: self.default_agent.system_prompt.clone(),
+                workdir: meta
+                    .workdir
+                    .filter(|workdir| !workdir.is_empty())
+                    .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from),
+                reasoning: self.default_agent.reasoning,
+            };
+            engine
+                .run_user_tool_call(
+                    session,
+                    &agent,
+                    hya_proto::ToolName::new(tool),
+                    input,
+                    CancellationToken::new(),
+                )
+                .await
+                .map_err(|error| match error {
+                    CoreError::TurnAlreadyActive { .. } => HostError::Conflict(error.to_string()),
+                    other => map_turn_error(other),
+                })?;
+            let projection = engine
+                .read_projection_shared(session)
+                .await
+                .map_err(map_core_error)?;
+            Ok(extract_turn_outcome(session, &projection))
+        })
+        .await
+    }
+
     async fn spawn_session_and_run(
         &self,
         request: TurnSpawnRequest,
@@ -1696,6 +1743,27 @@ impl HostCatalogReader for AppHostRuntime {
                 },
             )
             .map_err(|error| HostError::InvalidInput(error.to_string()))
+        })
+        .await
+    }
+
+    async fn agent_call_options(
+        &self,
+        session: SessionId,
+        agent: &AgentName,
+    ) -> Result<Option<AgentCallOptions>, HostError> {
+        let agent = agent.clone();
+        self.on_host(async move {
+            let options = self
+                .engine()?
+                .agent_call_options(session, agent.as_str())
+                .await
+                .map_err(map_core_error)?;
+            Ok(options.map(|options| AgentCallOptions {
+                system: options.system,
+                model: options.model,
+                reasoning: options.reasoning.map(|effort| effort.as_str().to_string()),
+            }))
         })
         .await
     }

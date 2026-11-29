@@ -24,7 +24,7 @@ Options:
 Installs the release layout:
   bin/hya                   unified CLI: exec, serve, login, bundles, models, update, ...
   bin/hya-migration         standalone v1-to-v2 migration and SHA-256 rollback CLI
-  bundles/hya-*.hyabundle   the fourteen trusted first-party bundles it loads at startup
+  bundles/hya-*.hyabundle   the twenty-one trusted first-party bundles it loads at startup
   lib/hya/bun-adapter       Bun adapter for JavaScript bundle extensions
   lib/hya/claude-adapter    Claude Code plugin import and runtime adapter
   lib/hya/code-mode         core Code Mode VM runtime
@@ -81,7 +81,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-tool_libraries=(-p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow)
+tool_libraries=(-p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell)
 case "$profile" in
   release)
     profile_args=(--profile release)
@@ -295,7 +295,7 @@ for index in "${!lib_names[@]}"; do
 done
 
 verify_home="${TMPDIR:-/tmp}/hya-install-verify.$$"
-first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components)
+first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components workspace-files session-title provider-anthropic provider-google provider-openai provider-grok direct-shell)
 if [[ "$dry_run" -eq 0 ]]; then
   "$bin_dir/hya" --version >/dev/null
   "$bin_dir/hya" --help >/dev/null

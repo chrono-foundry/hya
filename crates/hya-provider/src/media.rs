@@ -1,31 +1,20 @@
 use std::borrow::Cow;
 
 use base64::Engine as _;
-use serde_json::{Value, json};
 
 use crate::ProviderError;
 
-const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
-const GOOGLE_AUDIO_VIDEO_MIMES: &[&str] = &[
-    "video/mp4",
-    "video/webm",
-    "video/quicktime",
-    "audio/wav",
-    "audio/mp3",
-    "audio/aiff",
-    "audio/aac",
-    "audio/ogg",
-    "audio/flac",
-];
-const MAX_GOOGLE_MEDIA_ENCODED_BYTES: usize = 28 * 1024 * 1024;
-const MAX_GOOGLE_MEDIA_DECODED_BYTES: usize = 20 * 1024 * 1024;
+/// Image media types every protocol accepts.
+pub const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 const BASE64_CHUNK_CHARS: usize = 1_024;
 const BASE64_CHUNK_BYTES: usize = BASE64_CHUNK_CHARS / 4 * 3;
 
-pub(crate) fn image_url<'a>(
-    media_type: &str,
-    data: &'a str,
-) -> Result<Cow<'a, str>, ProviderError> {
+/// The image as a URL a request can carry: an `http(s)` URL as is, base64
+/// data as a `data:` URL.
+///
+/// # Errors
+/// [`ProviderError`] for a media type or payload that is not a supported image.
+pub fn image_url<'a>(media_type: &str, data: &'a str) -> Result<Cow<'a, str>, ProviderError> {
     match image_data(media_type, data)? {
         ImageData::Url(url) => Ok(Cow::Borrowed(url)),
         ImageData::Base64 { .. } if data.starts_with("data:") => Ok(Cow::Borrowed(data)),
@@ -35,15 +24,25 @@ pub(crate) fn image_url<'a>(
     }
 }
 
-enum ImageData<'a> {
+/// A validated image payload.
+pub enum ImageData<'a> {
+    /// An `http(s)` URL, passed on as is.
     Url(&'a str),
+    /// Base64 data (from a `data:` URL or raw).
     Base64 {
+        /// Canonical media type.
         mime: &'static str,
+        /// The base64 payload.
         payload: &'a str,
     },
 }
 
-fn image_data<'a>(media_type: &str, data: &'a str) -> Result<ImageData<'a>, ProviderError> {
+/// Validate an image of `media_type` given as a `data:` URL, `http(s)` URL,
+/// or raw base64.
+///
+/// # Errors
+/// [`ProviderError::Incompatible`] for an unsupported type or malformed payload.
+pub fn image_data<'a>(media_type: &str, data: &'a str) -> Result<ImageData<'a>, ProviderError> {
     let mime = IMAGE_MIMES
         .iter()
         .copied()
@@ -86,49 +85,9 @@ fn image_data<'a>(media_type: &str, data: &'a str) -> Result<ImageData<'a>, Prov
     })
 }
 
-pub(crate) fn google_inline_data(media_type: &str, data: &str) -> Result<Value, ProviderError> {
-    let mime = IMAGE_MIMES
-        .iter()
-        .chain(GOOGLE_AUDIO_VIDEO_MIMES)
-        .copied()
-        .find(|known| known.eq_ignore_ascii_case(media_type))
-        .ok_or_else(|| {
-            ProviderError::Incompatible(format!("Google does not support media type {media_type}"))
-        })?;
-    let payload = if let Some(url) = data.strip_prefix("data:") {
-        let (header, payload) = url.split_once(',').ok_or_else(|| {
-            ProviderError::Incompatible(
-                "Google media data URL must contain valid base64".to_string(),
-            )
-        })?;
-        if !header.split_once(';').is_some_and(|(declared, encoding)| {
-            declared.eq_ignore_ascii_case(mime) && encoding.eq_ignore_ascii_case("base64")
-        }) {
-            return Err(ProviderError::Incompatible(format!(
-                "Google media type {media_type} does not match data URL type {header}"
-            )));
-        }
-        payload
-    } else {
-        data
-    };
-    if payload.len() > MAX_GOOGLE_MEDIA_ENCODED_BYTES {
-        return Err(ProviderError::Incompatible(format!(
-            "Google media exceeds the {MAX_GOOGLE_MEDIA_ENCODED_BYTES} byte encoded limit"
-        )));
-    }
-    let decoded = base64_decoded_size(payload).ok_or_else(|| {
-        ProviderError::Incompatible("Google media must contain valid base64".to_string())
-    })?;
-    if decoded > MAX_GOOGLE_MEDIA_DECODED_BYTES {
-        return Err(ProviderError::Incompatible(format!(
-            "Google media exceeds the {MAX_GOOGLE_MEDIA_DECODED_BYTES} byte decoded limit"
-        )));
-    }
-    Ok(json!({"inlineData":{"mimeType":mime,"data":payload}}))
-}
-
-fn base64_decoded_size(data: &str) -> Option<usize> {
+/// Decoded size of canonical base64 `data`, `None` when it is not valid base64.
+#[must_use]
+pub fn base64_decoded_size(data: &str) -> Option<usize> {
     let mut chunks = data.as_bytes().chunks(BASE64_CHUNK_CHARS).peekable();
     let mut scratch = [0_u8; BASE64_CHUNK_BYTES];
     let mut size = 0;
@@ -150,52 +109,10 @@ fn validate_base64(data: &str) -> Result<(), ProviderError> {
     })
 }
 
-pub(crate) fn anthropic_image_source(media_type: &str, data: &str) -> Result<Value, ProviderError> {
-    match image_data(media_type, data)? {
-        ImageData::Base64 { mime, payload } => Ok(json!({
-            "type": "base64", "media_type": mime, "data": payload,
-        })),
-        ImageData::Url(url) => Ok(json!({"type": "url", "url": url})),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn google_media_preserves_canonical_payload_and_enforces_limits() {
-        let payload = format!("{}Zg==", "A".repeat(BASE64_CHUNK_CHARS));
-        let data_url = format!("data:Audio/WAV;BASE64,{payload}");
-        assert_eq!(
-            google_inline_data("audio/wav", &data_url).unwrap(),
-            json!({"inlineData":{"mimeType":"audio/wav","data":payload}})
-        );
-        assert!(google_inline_data("audio/wav", "data:audio/wav;foo;base64,Zg==").is_err());
-        assert!(google_inline_data("audio/wav", "Zg").is_err());
-        assert!(google_inline_data("audio/wav", "Zh==").is_err());
-        assert!(google_inline_data("audio/wav", "Zg==AAAA").is_err());
-
-        let size = MAX_GOOGLE_MEDIA_DECODED_BYTES.div_ceil(3) * 4;
-        let mut boundary = "A".repeat(size);
-        assert!(
-            google_inline_data("image/png", &boundary)
-                .unwrap_err()
-                .to_string()
-                .contains("decoded limit")
-        );
-        boundary.pop();
-        boundary.push('=');
-        assert!(google_inline_data("image/png", &boundary).is_ok());
-        let oversized = "A".repeat(MAX_GOOGLE_MEDIA_ENCODED_BYTES + 1);
-        assert!(
-            google_inline_data("image/png", &oversized)
-                .unwrap_err()
-                .to_string()
-                .contains("encoded limit")
-        );
-    }
 
     #[test]
     fn image_data_url_preserves_payload_and_rejects_mismatches() {

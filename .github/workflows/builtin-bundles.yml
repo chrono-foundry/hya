@@ -5,6 +5,7 @@ on:
     paths:
       - "bundles/builtin/**"
       - "crates/hya-bundle/**"
+      - "crates/hya-bundle-tooling/**"
       - "crates/hya-runtime-abi/**"
       - "crates/hya-tool-loader/**"
       - "crates/xtask/src/package_bundle.rs"
@@ -14,6 +15,7 @@ on:
     paths:
       - "bundles/builtin/**"
       - "crates/hya-bundle/**"
+      - "crates/hya-bundle-tooling/**"
       - "crates/hya-runtime-abi/**"
       - "crates/hya-tool-loader/**"
       - "crates/xtask/src/package_bundle.rs"
@@ -35,7 +37,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
-# Dedicated CI for the 14 first-party v2 bundles under `bundles/builtin/**`.
+# Dedicated CI for the 21 first-party v2 bundles under `bundles/builtin/**`.
 # Independent of `hya-e2e`, full workspace tests, and the full TUI suite.
 jobs:
   discover:
@@ -81,8 +83,8 @@ jobs:
 
           data = json.loads(os.environ["DISCOVERED"])
           bundles = data["all"]
-          if len(bundles) != 14:
-              print(f"ERROR: expected 14 builtin bundles, found {len(bundles)}", file=sys.stderr)
+          if len(bundles) != 21:
+              print(f"ERROR: expected 21 builtin bundles, found {len(bundles)}", file=sys.stderr)
               sys.exit(1)
 
           seen_ids = set()
@@ -310,7 +312,7 @@ jobs:
           echo "$bare_out"
           grep -q "bare-smoke-ok" <<< "$bare_out"
 
-          # 2. Full installed prefix: bin/hya + all 14 staged builtin .hyabundle archives.
+          # 2. Full installed prefix: bin/hya + all 21 staged builtin .hyabundle archives.
           full_prefix="${RUNNER_TEMP}/full-prefix"
           full_home="${RUNNER_TEMP}/full-home"
           rm -rf "$full_prefix" "$full_home"
@@ -320,7 +322,7 @@ jobs:
 
           pkg_count="$(find "$full_prefix/bundles" -maxdepth 1 -name 'hya-*.hyabundle' | wc -l)"
           echo "Staged builtin packages: ${pkg_count}"
-          test "$pkg_count" -eq 14
+          test "$pkg_count" -eq 21
 
           for pkg in "$full_prefix/bundles/"hya-*.hyabundle; do
             "$full_prefix/bin/hya" bundle info -f "$pkg" >/dev/null
@@ -348,6 +350,13 @@ jobs:
             hya/core-commands \
             hya/agent-channels \
             hya/workflow \
+            hya/workspace-files \
+            hya/session-title \
+            hya/provider-anthropic \
+            hya/provider-google \
+            hya/provider-openai \
+            hya/provider-grok \
+            hya/direct-shell \
             hya/basic-tui-components; do
             if ! grep -q "$expected" <<< "$list_out"; then
               echo "ERROR: expected builtin bundle '${expected}' missing from 'hya bundle list'" >&2
@@ -378,7 +387,7 @@ jobs:
           )"
           echo "$trim_out"
           grep -q "selective-disable-ok" <<< "$trim_out"
-          echo "All 14 staged builtin bundles, pure --bare, and selective disable verified."
+          echo "All 21 staged builtin bundles, pure --bare, and selective disable verified."
 
   builtin-bundles-gate:
     name: builtin-bundles-gate

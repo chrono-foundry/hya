@@ -43,7 +43,7 @@ Bundles are not Cargo dependencies of the core ([ADR-0040](../adr/0040-context-k
 
 ```sh
 cargo build-hya
-cargo test -p hya-app -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow
+cargo test -p hya-app -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell
 ```
 
 ---
@@ -145,4 +145,4 @@ Bundle verification runs in two additional independent workflows (see **[`hyabun
 
 Manual runs via `workflow_dispatch` accept a `scope` input (`all`, `auto`, `rust`, `frontend`, `docs`, defaulting to `all`).
 
-When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the ten lockstep native ABI v2 bundle `cdylib`s, the two native example `cdylib`s (`hya-cli-driver-example`, `hya-mini-agents-example`), and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.
+When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the seventeen lockstep native ABI v2 bundle `cdylib`s, the two native example `cdylib`s (`hya-cli-driver-example`, `hya-mini-agents-example`), and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.

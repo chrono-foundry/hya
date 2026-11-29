@@ -30,7 +30,7 @@ You can add an API key without ever leaving Hya:
 1. Type `/key` and press **Enter** to open the **Provider View**.
 2. Press **`a`** to add a provider:
    - **Name:** pick any short nickname, like `anthropic` or `openai`.
-   - **Protocol:** pick `anthropic`, `openai-response` (for OpenAI), `openai` (for OpenAI-compatible servers like OpenRouter, DeepSeek, or Ollama/vLLM), or `google` (for Gemini).
+   - **Protocol:** pick `anthropic`, `openai-response` (for OpenAI), `openai` (for OpenAI-compatible servers like OpenRouter, DeepSeek, or Ollama/vLLM), or `google` (for Gemini). Every protocol but `openai` comes from a provider bundle, all enabled by default; `hya --bare` offers only `openai` (see [Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)).
    - **Base URL:** e.g. `https://api.anthropic.com/v1` or `https://api.openai.com/v1`.
    - **API key:** paste your key and press **Enter** (your key is hidden as bullets).
 3. Hya fetches the model list automatically and opens a picker so you can select your model. Press **Esc** twice to return to your chat.

@@ -1376,8 +1376,8 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-tooling",
  "hya-engine",
- "hya-plugin-claude",
  "hya-proto",
  "hya-provider",
  "hya-relay",
@@ -1416,6 +1416,32 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "hya-bundle-tooling"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum 0.7.9",
+ "clap",
+ "futures",
+ "hya-api",
+ "hya-app",
+ "hya-bundle",
+ "hya-engine",
+ "hya-plugin-claude",
+ "hya-proto",
+ "hya-server",
+ "hya-tool",
+ "hya-version",
+ "reqwest",
+ "semver",
+ "serde_json",
+ "sevenz-rust2",
+ "sha2",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1527,6 +1553,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-direct-shell"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-proto",
+ "hya-runtime-abi",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "hya-e2e"
 version = "0.0.0"
 dependencies = [
@@ -1535,6 +1573,7 @@ dependencies = [
  "futures",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-tooling",
  "hya-proto",
  "hya-sdk",
  "hya-store",
@@ -1808,6 +1847,7 @@ dependencies = [
  "rand_core 0.9.5",
  "serde",
  "serde_json",
+ "time",
  "uuid",
 ]
 
@@ -1822,13 +1862,85 @@ dependencies = [
  "httpdate",
  "hya-proto",
  "hya-provider",
- "hya-version",
  "reqwest",
- "secrecy",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
+ "tracing",
+]
+
+[[package]]
+name = "hya-provider-anthropic"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-runtime-abi",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hya-provider-google"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-runtime-abi",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hya-provider-grok"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-provider-openai-core",
+ "hya-runtime-abi",
+ "hya-version",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hya-provider-openai"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "hya-proto",
+ "hya-provider",
+ "hya-provider-openai-core",
+ "hya-runtime-abi",
+ "rand_core 0.9.5",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "hya-provider-openai-core"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hya-proto",
+ "hya-provider",
+ "reqwest",
+ "serde_json",
+ "time",
  "tracing",
 ]
 
@@ -1874,6 +1986,7 @@ dependencies = [
  "hya-bundle",
  "hya-context",
  "hya-proto",
+ "hya-provider",
  "hya-tool",
  "hya-tool-error",
  "hya-version",
@@ -1936,7 +2049,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "mime_guess",
  "pbjson-types",
  "rand_core 0.9.5",
  "regex",
@@ -1953,6 +2065,21 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "hya-session-title"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-bundle",
+ "hya-proto",
+ "hya-runtime-abi",
+ "hya-tool",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2008,6 +2135,7 @@ dependencies = [
  "hya-bundle",
  "hya-context",
  "hya-proto",
+ "hya-provider",
  "hya-runtime-abi",
  "hya-tool",
  "hya-tool-error",
@@ -2061,6 +2189,22 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "hya-workspace-files"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "hya-runtime-abi",
+ "mime_guess",
+ "pbjson-types",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3652,15 +3796,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "secrecy"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd1c54ea06cfd2f6b63219704de0b9b4f72dcc2b8fdef820be6cd799780e91e"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5146,6 +5281,7 @@ dependencies = [
  "futures",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-tooling",
  "hya-engine",
  "hya-proto",
  "hya-provider",

@@ -192,10 +192,6 @@ impl Provider for ScriptedProvider {
         })
     }
 
-    fn configured_identity_v1(&self) -> Option<Vec<u8>> {
-        Some(b"m4-lifecycle-script-v1".to_vec())
-    }
-
     async fn stream(
         &self,
         request: CompletionRequest,
@@ -787,8 +783,7 @@ pub async fn crash_seed_if_requested(test: &str, queue_main: bool) {
         super::send(&h.engine, members[0].0, "main", "QUEUED_BEFORE_RESTORE")
             .await
             .unwrap();
-        let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()))
-            .with_auto_title(false);
+        let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()));
         state
             .stop_for_restart(Duration::from_secs(5))
             .await

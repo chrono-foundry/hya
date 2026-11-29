@@ -287,6 +287,26 @@ pub async fn create_root_session(
         .expect("create root session")
 }
 
+/// Run `command` as the user's own `bash` call: the turn `hya/direct-shell`
+/// runs for a `!command` shell turn.
+pub async fn user_bash(
+    engine: &SessionEngine,
+    session: SessionId,
+    agent: &AgentSpec,
+    command: String,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(hya_proto::MessageId, hya_proto::FinishReason), hya_engine::CoreError> {
+    engine
+        .run_user_tool_call(
+            session,
+            agent,
+            ToolName::new("bash"),
+            json!({ "command": command }),
+            cancel,
+        )
+        .await
+}
+
 /// Run one fenced turn of `agent` on a new child of `parent` resolved under
 /// `binding`, the way a bundle drives a member through `run_turn`.
 pub async fn run_fenced_child(

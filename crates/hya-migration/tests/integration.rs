@@ -1260,7 +1260,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
         .unwrap();
         assert_eq!(ma_cfg["subagents"]["max_concurrency"].as_u64(), Some(6));
 
-        // Verify v2 `hya-app::config::load` parses migrated `config.yaml` and reads bundle configs!
+        // Verify v2 `hya-app::config::{parse, resolve}` parses migrated `config.yaml` and reads bundle configs!
         let xdg_root = ws.root.join("xdg-check");
         fs::create_dir_all(xdg_root.join("hya")).unwrap();
         // Copy migrated config tree into xdg_root/hya
@@ -1282,7 +1282,14 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", &xdg_root);
         }
-        let loaded = hya_app::config::load().await;
+        let kinds = std::sync::Arc::new(
+            hya_app::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::full())
+                .expect("provider kinds"),
+        );
+        let loaded = match hya_app::config::parse() {
+            Ok(Some(parsed)) => hya_app::config::resolve(parsed, &kinds).await.map(Some),
+            other => other.map(|_| None),
+        };
         unsafe {
             match prev_xdg {
                 Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
@@ -1290,7 +1297,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
             }
         }
         let resolved = loaded
-            .expect("v2 hya-app::config::load must accept migrated config.yaml")
+            .expect("v2 hya-app::config must accept migrated config.yaml")
             .expect("migrated config.yaml must be discovered under XDG_CONFIG_HOME");
         assert_eq!(
             resolved.settings.bundle_config_json("hya/goal")["goal"]["evaluator_model"],
@@ -1686,6 +1693,63 @@ fn config_migration_merges_with_existing_bundle_config_and_rollback_restores_bot
         fs::read_to_string(&existing_net).unwrap(),
         original_net_yaml
     );
+}
+
+#[test]
+fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
+    use hya_migration::config_v1_to_v2::{apply_config_plan, plan_config_migration};
+
+    let migrated = |name: &str, yaml: &str| {
+        let ws = TempWorkspace::new(name);
+        let cfg_path = ws.root.join("config.yaml");
+        fs::write(&cfg_path, yaml).unwrap();
+        let plan = plan_config_migration(&cfg_path).unwrap();
+        apply_config_plan(&plan, false).unwrap();
+        let config: serde_norway::Value =
+            serde_norway::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        (config, plan.notes)
+    };
+    let enabled = |config: &serde_norway::Value| -> Vec<String> {
+        config["bundles"]["builtin"]["enable"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A bare config keeps its moved providers (and model overrides) routable.
+    let (config, notes) = migrated(
+        "bare-moved",
+        "bundles:\n  builtin:\n    profile: bare\n    enable: [hya/plan]\nproviders:\n  claude:\n    kind: anthropic\n    base_url: https://api.anthropic.com/v1\n    models: [claude-sonnet-4-6]\n  gw:\n    kind: openai\n    base_url: https://gw.example/v1\n    models:\n      - gpt-5\n      - id: codex\n        kind: openai-codex\n",
+    );
+    assert_eq!(
+        enabled(&config),
+        ["hya/plan", "hya/provider-anthropic", "hya/provider-openai"]
+    );
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.contains("now provides a provider kind"))
+            .count(),
+        2
+    );
+
+    // Full configs already enable every provider bundle; bare configs on core kinds need none.
+    let (config, _) = migrated(
+        "full-moved",
+        "providers:\n  claude:\n    kind: anthropic\n    base_url: https://x/v1\n    models: [m]\n",
+    );
+    assert_eq!(
+        config["bundles"]["builtin"]["profile"].as_str(),
+        Some("full")
+    );
+    assert!(enabled(&config).is_empty());
+    let (config, _) = migrated(
+        "bare-core",
+        "bundles:\n  builtin:\n    profile: bare\nproviders:\n  gw:\n    kind: openai\n    base_url: https://x/v1\n    models: [m]\n",
+    );
+    assert!(config["bundles"]["builtin"].get("enable").is_none());
 }
 
 #[test]

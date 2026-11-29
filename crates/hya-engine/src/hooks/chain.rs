@@ -269,15 +269,20 @@ impl HookChain {
         }
     }
 
-    /// `command.execute.before`: rewrites the command text.
-    pub async fn command_execute_before(&self, mut input: NativeCommandBeforeInput) -> String {
+    /// `command.execute.before`: rewrites the command text until a hook
+    /// claims the command.
+    pub async fn command_execute_before(
+        &self,
+        mut input: NativeCommandBeforeInput,
+    ) -> NativeCommandBeforeOutcome {
         for hook in self.matching(HookPoint::CommandExecuteBefore) {
             match hook.command_execute_before(input.clone()).await {
-                Ok(text) => input.text = text,
+                Ok(NativeCommandBeforeOutcome::Continue { text }) => input.text = text,
+                Ok(handled @ NativeCommandBeforeOutcome::Handled { .. }) => return handled,
                 Err(error) => warn(hook.as_ref(), "command.execute.before", &error),
             }
         }
-        input.text
+        NativeCommandBeforeOutcome::Continue { text: input.text }
     }
 
     /// `experimental.text.complete`: rewrites completed assistant text.

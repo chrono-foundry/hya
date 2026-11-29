@@ -20,7 +20,7 @@ not_contains() {
   [[ "$haystack" != *"$needle"* ]] || fail "expected output not to contain: $needle"
 }
 
-first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components)
+first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components workspace-files session-title provider-anthropic provider-google provider-openai provider-grok direct-shell)
 
 help=$(bash ./install.sh --help)
 [[ -x ./install.sh ]] || fail "install.sh must be executable"
@@ -75,7 +75,7 @@ dry_run=$(bash ./install.sh --dry-run --prefix /tmp/hya-install-test --profile d
 contains "$dry_run" "Permission preflight: /tmp/hya-install-test/bin /tmp/hya-install-test/bundles /tmp/hya-install-test/lib/hya"
 [[ "$dry_run" == *"Bun preflight: bun"*"cargo build --locked -p hya-backend -p hya-migration --bins"* ]] || fail "Bun preflight must run before cargo build"
 contains "$dry_run" "cargo build --locked -p hya-backend -p hya-migration --bins"
-contains "$dry_run" "cargo build --locked -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow --lib"
+contains "$dry_run" "cargo build --locked -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell --lib"
 contains "$dry_run" "stage-first-party-bundles --library-dir"
 contains "$dry_run" "stage-bun-programs --package-root"
 not_contains "$dry_run" "--profile debug"

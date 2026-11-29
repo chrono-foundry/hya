@@ -58,6 +58,13 @@ fn install_sh_stages_every_first_party_bundle_beside_bin() {
         "hya-goal",
         "hya-loop",
         "hya-workflow",
+        "hya-workspace-files",
+        "hya-session-title",
+        "hya-provider-anthropic",
+        "hya-provider-google",
+        "hya-provider-openai",
+        "hya-provider-grok",
+        "hya-direct-shell",
     ] {
         assert!(stdout.contains(&format!("-p {family}")), "{stdout}");
     }

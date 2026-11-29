@@ -1,7 +1,7 @@
 //! `hya-proto` — wire types shared by client + server.
 //!
 //! Two invariants (design.md §3): tagged enums everywhere (never `untagged`) and
-//! a newtype per id. This crate is dependency-light (serde / uuid only) so the
+//! a newtype per id. This crate is dependency-light (serde / uuid / time) so the
 //! TUI can share types without pulling sqlx/tokio into its build graph.
 
 /// Opt-in lifecycle copy counters; absent from product builds.
@@ -25,6 +25,8 @@ pub mod project;
 pub mod projection;
 /// File snapshot and revert value types (`FilesChanged`, `SessionReverted`).
 pub mod revert;
+/// Default session titles shared by title generation and forks.
+pub mod title;
 /// Session todo rows (`TodosUpdated` event and projection).
 pub mod todo;
 /// Wire types for token accounting (mode and count provenance).

@@ -72,7 +72,7 @@ The input box at the bottom does more than plain text:
 - **Mention files with `@`:** Type `@` and part of a path (like `@auth`). Use **Up/Down** and **Tab** to insert `@src/auth.ts` so Hya knows right where to look.
 - **Paste images and big snippets:** Press `Ctrl+V` (or `/paste`) to paste a screenshot straight from your clipboard—it appears as `[image #1]`. Pasting more than 10 lines of text folds into a tidy paste chip so your input box doesn't blow up.
 - **Drag and drop in the WebUI:** Drop files or paste screenshots straight onto the browser tab (up to 20 MiB per file). The WebUI uploads them locally and inserts them into your prompt.
-- **Run quick shell commands with `!`:** Start a line with `!` (for example `!git diff --stat` or `!pytest`) to run a shell command directly in your session without calling the AI model.
+- **Run quick shell commands with `!`:** Start a line with `!` (for example `!git diff --stat` or `!pytest`) to run a shell command directly in your session without calling the AI model. The built-in `hya/direct-shell` bundle runs these commands; with it disabled (`bundles.builtin.disable: [hya/direct-shell]`) or under `--bare`, a `!` line is refused with an error naming the bundle. A bare setup can keep `!` with `profile: bare` and `enable: [hya/direct-shell]`.
 - **Queue messages while Hya is busy:** You don't have to wait for Hya to finish thinking. Type your next instruction and hit **Enter**—it waits in line (or steers the current work) automatically.
 - **Vim mode & external editor:** Prefer Vim keys in the input box? Run `/vim on`. Writing a long prompt? Run `/editor` to draft it in `$EDITOR` (`vim`, `code --wait`, `nano`), then save and close to bring the text back.
 

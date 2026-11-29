@@ -47,8 +47,6 @@ pub mod sidecar;
 pub mod skill_catalog;
 /// Fenced session appends over `hya-store` v2 claims.
 pub mod store_bridge;
-/// Session title generation helpers.
-pub mod title;
 /// Token accounting: local estimation and provider-usage reliability.
 pub use hya_context::tokens;
 
@@ -76,8 +74,8 @@ pub use engine::{
     DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
     FencedSidecars, ForkAt, ForkError, MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES,
     MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT, ModelProbeReply, ProviderSnapshot, RevertError,
-    RevertOutcome, RevertTarget, RuntimeCatalogRefresh, SessionEngine, TurnDrainReport, TurnLease,
-    UsageCollector, advertise_tool, fork_cut,
+    RevertOutcome, RevertTarget, RuntimeCatalogRefresh, SessionEngine, SideCallOptions,
+    TurnDrainReport, TurnLease, advertise_tool, fork_cut,
 };
 pub use error::CoreError;
 pub use hooks::{

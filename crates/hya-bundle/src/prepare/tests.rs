@@ -9,7 +9,7 @@ use crate::model::{
     AgentRole, PreparedJsRuntimeMode, PreparedNativeCapability, PreparedProcessKind,
     PreparedRuntimeKind,
 };
-use crate::package::{inspect_public_package, write_public_package};
+use crate::package::package_closure;
 use crate::prepare::prepare_package;
 use crate::source::{BundleSource, SourceFile};
 use crate::{BundleCatalog, ExportKind, PreparedCatalog};
@@ -157,13 +157,10 @@ assets:
             .is_ok()
     );
 
-    // Deterministic archive includes commands, assets, entry, descriptors, and agent .md,
-    // while omitting undeclared test files.
-    let archive_a = write_public_package(&source)?;
-    let archive_b = write_public_package(&source)?;
-    assert_eq!(archive_a, archive_b);
-    let inspected = inspect_public_package(&archive_a)?;
-    assert_eq!(inspected.digest(), prepared.digest());
+    // The package closure (commands, assets, entry, descriptors, and agent .md,
+    // without undeclared test files) prepares to the same catalog.
+    let closure = BundleSource::new("v2-js", package_closure(&source)?);
+    assert_eq!(prepare_package(closure)?.digest(), prepared.digest());
     Ok(())
 }
 
@@ -241,10 +238,9 @@ resources:
         vec![0x7f, b'E', b'L', b'F', 0, 1]
     );
 
-    // Packing strips native/src/lib.rs and native/Cargo.toml cleanly.
-    let bytes = write_public_package(&source)?;
-    let inspected = inspect_public_package(&bytes)?;
-    assert_eq!(inspected.digest(), prepared.digest());
+    // The package closure strips native/src/lib.rs and native/Cargo.toml cleanly.
+    let closure = BundleSource::new("native-tools", package_closure(&source)?);
+    assert_eq!(prepare_package(closure)?.digest(), prepared.digest());
 
     // ABI v2 native bundles may also declare `services` and `drivers` capabilities.
     let driver_source = BundleSource::new(
@@ -281,6 +277,44 @@ runtime:
             PreparedNativeCapability::Drivers,
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn providers_capability_round_trips_through_prepare() -> Result<(), BundleError> {
+    let source = BundleSource::new(
+        "native-provider",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                br#"kind: Bundle
+schema_version: 2
+identity:
+  id: acme/provider-demo
+  version: 1.0.0
+  publisher: acme
+runtime:
+  kind: native
+  abi_version: 2
+  crate_dir: native
+  capabilities: [providers, services]
+"#
+                .as_slice(),
+            ),
+            SourceFile::new("native/Cargo.toml", b"[package]\nname = \"p\"\n".as_slice()),
+        ],
+    );
+    let prepared = prepare_package(source)?;
+    let expected = vec![
+        PreparedNativeCapability::Services,
+        PreparedNativeCapability::Providers,
+    ];
+    let runtime = prepared.bundles()[0].runtime().expect("native runtime");
+    assert_eq!(runtime.capabilities, expected);
+    assert_eq!(PreparedNativeCapability::Providers.as_str(), "providers");
+    let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest())?;
+    let decoded_runtime = decoded.bundles()[0].runtime().expect("decoded runtime");
+    assert_eq!(decoded_runtime.capabilities, expected);
     Ok(())
 }
 
@@ -591,8 +625,8 @@ agents:
     assert_eq!(bundle.tools().len(), 2);
     assert_eq!(bundle.agents()[0].id.as_str(), "claude-helper");
     assert_eq!(bundle.agents()[0].role, AgentRole::Child);
-    let packed = write_public_package(&managed)?;
-    assert_eq!(inspect_public_package(&packed)?.digest(), prepared.digest());
+    let closure = BundleSource::new("managed", package_closure(&managed)?);
+    assert_eq!(prepare_package(closure)?.digest(), prepared.digest());
 
     // 2. Explicit static runtime + stem-derived agent id.
     let static_bundle = BundleSource::new(

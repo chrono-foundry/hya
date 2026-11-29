@@ -18,6 +18,14 @@ members = [
     "bundles/builtin/loop/native",
     "bundles/builtin/workflow/native/core",
     "bundles/builtin/workflow/native",
+    "bundles/builtin/workspace-files/native",
+    "bundles/builtin/session-title/native",
+    "bundles/builtin/provider-anthropic/native",
+    "bundles/builtin/provider-google/native",
+    "bundles/builtin/provider-openai/native/core",
+    "bundles/builtin/provider-openai/native",
+    "bundles/builtin/provider-grok/native",
+    "bundles/builtin/direct-shell/native",
     "bundles/examples/cli-driver-example/native",
     "bundles/examples/mini-agents/native",
 ]
@@ -34,6 +42,7 @@ hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }
 hya-bundle = { path = "crates/hya-bundle" }
+hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
 hya-proto = { path = "crates/hya-proto" }
 hya-provider = { path = "crates/hya-provider", default-features = false }
 hya-tool = { path = "crates/hya-tool" }
@@ -48,6 +57,7 @@ hya-multi-agent-core = { path = "bundles/builtin/multi-agent/native/core" }
 hya-agent-channels-core = { path = "bundles/builtin/agent-channels/native/core" }
 hya-agent-channels = { path = "bundles/builtin/agent-channels/native" }
 hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
+hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
 hya-workflow = { path = "bundles/builtin/workflow/native" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
@@ -130,7 +140,6 @@ time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"
 tracing = "0.1"
 clap = { version = "4", features = ["derive", "env", "string"] }
 toml = "0.8"
-secrecy = "0.8"
 sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", default-features = false }
 # --- v2 dual-protocol contract (hya-api runtime + xtask codegen) ---
 prost = "0.13"

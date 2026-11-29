@@ -533,15 +533,14 @@ async fn public_delete(state: AppState, session: SessionId, grpc: bool) -> Resul
 }
 
 #[tokio::test]
-async fn delete_session_settles_inflight_root_turn_and_auto_title() {
-    for (grpc, title) in [(false, true), (true, false)] {
+async fn delete_session_settles_inflight_root_turn() {
+    for grpc in [false, true] {
         let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
         let state = state_with_provider(GatedProvider::with_entered(
             Arc::clone(&gate),
             Arc::clone(&entered),
         ))
-        .await
-        .with_auto_title(title);
+        .await;
         let engine = state.engine.clone();
         let app = router(state.clone());
         let root: SessionId = create_session(&app, &std::env::temp_dir())
@@ -556,13 +555,6 @@ async fn delete_session_settles_inflight_root_turn_and_auto_title() {
         })
         .await
         .unwrap();
-        if title {
-            tokio::time::timeout(Duration::from_secs(5), entered.acquire_many(2))
-                .await
-                .unwrap()
-                .unwrap()
-                .forget();
-        }
         public_delete(state, root, grpc).await.unwrap();
         assert!(!engine.turn_active(root));
         gate.add_permits(10);

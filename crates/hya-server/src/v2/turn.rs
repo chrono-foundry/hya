@@ -156,7 +156,6 @@ async fn spawn_turn_run(
             )));
             return;
         }
-        let title_after_admission = !matches!(&admission, Admission::Restore);
         // A busy session (a resident wake's turn included) refuses the run:
         // the server has no prompt queue.
         let claimed = st
@@ -182,20 +181,17 @@ async fn spawn_turn_run(
         };
         run.admitted(admitted_turn.prompt());
         let _ = admitted.send(Ok(true));
-        let execution = st.engine.run_admitted_turn(
-            admitted_turn,
-            &turn.agent,
-            run.token(),
-            &turn.external_dirs,
-            turn.guidance,
-            turn.explicit_model,
-        );
-        let title = async {
-            if title_after_admission {
-                auto_title(&st, session, &turn.agent.model, run.token()).await;
-            }
-        };
-        let (result, ()) = tokio::join!(execution, title);
+        let result = st
+            .engine
+            .run_admitted_turn(
+                admitted_turn,
+                &turn.agent,
+                run.token(),
+                &turn.external_dirs,
+                turn.guidance,
+                turn.explicit_model,
+            )
+            .await;
         if let Err(error) = result {
             tracing::error!(%session, %error, "server turn failed");
         }
@@ -346,29 +342,6 @@ pub(crate) fn turn_info(
     }
 }
 
-/// Title the session in the background after a prompt was admitted, when
-/// enabled. The run owns both this call and its turn, so deletion cancels
-/// and joins every writer. A title failure never fails the turn.
-async fn auto_title(
-    st: &ServerState,
-    session: SessionId,
-    model: &ModelRef,
-    cancel: tokio_util::sync::CancellationToken,
-) {
-    if !st.auto_title {
-        return;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => {},
-        result = st.engine.auto_title_session(session, model) => {
-            if let Err(error) = result {
-                tracing::warn!(%session, "automatic session title failed: {error}");
-            }
-        }
-    }
-}
-
 async fn create_turn(
     State(st): State<ServerState>,
     AxumPath(id): AxumPath<String>,
@@ -435,23 +408,18 @@ async fn create_turn(
             Ok(Json(running_turn(session, &message.to_string())))
         }
         Some(Kind::Shell(shell)) => {
-            let agent = crate::support::reference::shell_agent(&st, session, &shell)
-                .await
-                .map_err(|error| {
-                    V2Error::new(hya_api::error::Code::Internal, error.text().to_owned())
-                })?;
+            crate::support::reference::keep_shell_model(&st, session, &shell).await?;
             let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
             // The task owns the shell turn from its note's admission to its
-            // closing pair; the handler only waits for the outcome.
+            // closing pair; the handler only waits for the outcome. The bundle
+            // claiming the `!` command runs the turn; cancelling the run
+            // cancels it through the engine's turn lease.
             let task = st.clone();
-            let (message, _finish) = tokio::spawn(async move {
+            let message = tokio::spawn(async move {
                 refuse_if_stopping(&task)?;
                 // A new turn brings an archived session back.
                 super::session::unarchive_for_turn(&task, session).await?;
-                let outcome = task
-                    .engine
-                    .run_shell(session, &agent, shell.command, run.token())
-                    .await;
+                let outcome = task.engine.run_shell(session, shell.command).await;
                 drop(run);
                 Ok::<_, V2Error>(outcome?)
             })

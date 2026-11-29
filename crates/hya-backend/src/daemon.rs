@@ -82,6 +82,20 @@ pub(crate) async fn running(db: &str) -> Option<Discovery> {
         .then_some(found)
 }
 
+/// [`running`] as `hya bundle` looks it up.
+pub(crate) fn find_backend(
+    db: &str,
+) -> futures::future::BoxFuture<'_, Option<hya_bundle_tooling::cli::RunningBackend>> {
+    Box::pin(async move {
+        running(db)
+            .await
+            .map(|found| hya_bundle_tooling::cli::RunningBackend {
+                url: found.url,
+                pid: found.pid,
+            })
+    })
+}
+
 /// Attach to the running server of `spec.db`, else start a daemon and wait
 /// (up to `wait`) until it answers.
 pub(crate) async fn start(spec: &DaemonSpec, wait: Duration) -> anyhow::Result<Ready> {

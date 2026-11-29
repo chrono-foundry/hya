@@ -5,8 +5,9 @@
 use hya_proto::ModelRef;
 use hya_provider::{
     Capabilities, CatalogFailure, CatalogNotice, DiscoveredModel, ModelCatalogSource,
-    ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot, ProviderCatalogSource,
-    ProviderCatalogState, ProviderKind, ProviderModel, parse_catalog_payload, valid_provider_id,
+    OpenAiChatProtocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
+    ProviderCatalogSource, ProviderCatalogState, ProviderModel, parse_catalog_payload,
+    valid_provider_id,
 };
 use serde_json::json;
 
@@ -30,7 +31,9 @@ fn state(
 ) -> ProviderCatalogState {
     ProviderCatalogState {
         provider_id: provider_id.to_string(),
-        kind: ProviderKind::OpenAiCompatible,
+        kind: "openai".to_string(),
+        supports_oauth: false,
+        min_output_tokens: 1,
         source,
         auth: ProviderAuthState::Unauthenticated,
         result,
@@ -215,7 +218,7 @@ fn catalog_snapshot_sorting_dedup_defaults_provenance_and_offline_isolation() {
 fn catalog_discovery_parses_provider_payloads_and_metadata() {
     // OpenAI data ids with trim, dedup, empty drop, and case sensitivity.
     let openai = parse_catalog_payload(
-        ProviderKind::OpenAiCompatible,
+        &OpenAiChatProtocol,
         &json!({"data": [{"id": " gpt-5 "}, {"id": "gpt-5"}, {"id": ""}, {"id": "GPT-5"}]}),
     )
     .unwrap();
@@ -233,62 +236,8 @@ fn catalog_discovery_parses_provider_payloads_and_metadata() {
         ]
     );
 
-    // Codex keeps slug & reasoning metadata.
-    let codex = parse_catalog_payload(
-        ProviderKind::OpenAiCodex,
-        &json!({
-            "models": [{
-                "slug": " codex-model ",
-                "default_reasoning_level": "high",
-                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
-            }]
-        }),
-    )
-    .unwrap();
-    assert_eq!(
-        codex,
-        vec![DiscoveredModel {
-            id: "codex-model".into(),
-            reasoning_default: Some("high".into()),
-            reasoning_variants: vec!["low".into(), "high".into()],
-            ..DiscoveredModel::default()
-        }]
-    );
-
-    // Google filters generateContent, strips models/ prefix, keeps displayName & limits.
-    let google = parse_catalog_payload(
-        ProviderKind::Google,
-        &json!({
-            "models": [
-                {
-                    "name": "models/gemini-2.5-pro",
-                    "displayName": "Gemini X",
-                    "inputTokenLimit": 1_048_576,
-                    "outputTokenLimit": 65_536,
-                    "supportedGenerationMethods": ["generateContent"]
-                },
-                {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]}
-            ]
-        }),
-    )
-    .unwrap();
-    assert_eq!(google.len(), 1);
-    assert_eq!(google[0].id, "gemini-2.5-pro");
-    assert_eq!(google[0].display_name.as_deref(), Some("Gemini X"));
-    assert_eq!(google[0].context_limit, Some(1_048_576));
-    assert_eq!(google[0].output_limit, Some(65_536));
-
-    // Anthropic & gateway display names and token limits.
-    let anthropic = parse_catalog_payload(
-        ProviderKind::Anthropic,
-        &json!({"data": [{"id": "claude-x", "display_name": "Claude X"}]}),
-    )
-    .unwrap();
-    assert_eq!(anthropic[0].display_name.as_deref(), Some("Claude X"));
-    assert_eq!(anthropic[0].context_limit, None);
-
     let gateway = parse_catalog_payload(
-        ProviderKind::OpenAiCompatible,
+        &OpenAiChatProtocol,
         &json!({"data": [{
             "id": "vendor/model",
             "name": "Vendor Model",
@@ -304,17 +253,14 @@ fn catalog_discovery_parses_provider_payloads_and_metadata() {
 
 #[test]
 fn catalog_discovery_rejects_guessed_slug_and_malformed_shapes() {
-    for (kind, payload) in [
-        (
-            ProviderKind::OpenAiCompatible,
-            json!({ "data": [{ "slug": "guessed" }] }),
-        ),
-        (ProviderKind::OpenAiResponse, json!({ "models": [] })),
+    for payload in [
+        json!({ "data": [{ "slug": "guessed" }] }),
+        json!({ "models": [] }),
     ] {
         assert_eq!(
-            parse_catalog_payload(kind, &payload).unwrap_err(),
+            parse_catalog_payload(&OpenAiChatProtocol, &payload).unwrap_err(),
             CatalogFailure::Schema,
-            "{kind:?}"
+            "{payload}"
         );
     }
 }

@@ -33,6 +33,7 @@ import {
   type ModelSummary,
   type ProjectInfo,
   type ProviderInfo,
+  type ProviderProtocol,
   type ProviderSummary,
   type ProviderTestResponse,
   type SavedRule,
@@ -78,6 +79,8 @@ export interface FakeBackendSeed {
   models?: ModelSummary[]
   agents?: AgentSummary[]
   providers?: ProviderSummary[]
+  /** `ListProvidersResponse.protocols` (default: the core `openai` kind plus `anthropic` and the OAuth `openai-codex`). */
+  protocols?: ProviderProtocol[]
   providerDetails?: Record<string, ProviderInfo>
   workflows?: WorkflowSummary[]
   workflowState?: Record<string, Record<string, unknown>>
@@ -175,6 +178,7 @@ export class FakeBackend {
   models: ModelSummary[]
   agents: AgentSummary[]
   providers: ProviderSummary[]
+  protocols: ProviderProtocol[]
   providerDetails = new Map<string, ProviderInfo>()
   workflows: WorkflowSummary[]
   workflowState = new Map<string, Record<string, unknown>>()
@@ -231,6 +235,11 @@ export class FakeBackend {
     this.providers = seed.providers ? structuredClone(seed.providers) : [
       { id: "fake", kind: "openai-compatible", baseUrl: "http://127.0.0.1:1/v1", auth: "AUTH_STATUS_CREDENTIALED", keySource: "config", modelCount: 2, result: "models" },
       { id: "hya", auth: "AUTH_STATUS_NOT_APPLICABLE", keySource: "none", modelCount: 1 },
+    ]
+    this.protocols = seed.protocols ? structuredClone(seed.protocols) : [
+      { kind: "anthropic", description: "Anthropic Messages (<base>/messages)" },
+      { kind: "openai", description: "OpenAI Chat Completions (<base>/chat/completions)" },
+      { kind: "openai-codex", description: "ChatGPT Codex subscription (<base>/responses)", supportsOauth: true },
     ]
     for (const [id, info] of Object.entries(seed.providerDetails ?? {})) this.providerDetails.set(id, structuredClone(info))
     this.workflows = seed.workflows ? structuredClone(seed.workflows) : []
@@ -652,7 +661,7 @@ export class FakeBackend {
       if (this.workflowsUnavailable) return errorResponse(404, "not_found", "bundle hya/workflow is not loaded")
       return jsonResponse({ workflows: this.workflows })
     }
-    if (method === "GET" && pathname === "/v2/providers") return jsonResponse({ providers: this.providers })
+    if (method === "GET" && pathname === "/v2/providers") return jsonResponse({ providers: this.providers, protocols: this.protocols })
     if (method === "GET" && pathname === "/v2/commands") return jsonResponse({ commands: this.commands, diagnostics: this.commandDiagnostics })
     if (method === "GET" && pathname === "/v2/skills") return jsonResponse({ skills: this.skills, diagnostics: this.skillDiagnostics })
     if (method === "GET" && pathname === "/v2/permission-modes") return jsonResponse({ modes: this.permissionModes })
@@ -824,13 +833,13 @@ export class FakeBackend {
     }
 
     // Files
-    if (method === "GET" && pathname === "/v2/fs/find") {
+    if (method === "GET" && pathname === "/v2/bundles/hya%2Fworkspace-files/api/fs/find") {
       const pattern = url.searchParams.get("pattern") ?? "*"
       const limit = Number(url.searchParams.get("limit") ?? "50")
       const paths = [...this.files.keys()].filter((p) => globMatch(p, pattern)).slice(0, limit)
       return jsonResponse({ paths })
     }
-    if (method === "GET" && pathname === "/v2/fs/read") {
+    if (method === "GET" && pathname === "/v2/bundles/hya%2Fworkspace-files/api/fs/read") {
       const path = url.searchParams.get("path") ?? ""
       const bytes = this.files.get(path)
       if (!bytes) return errorResponse(404, "not_found", `file not found: ${path}`)

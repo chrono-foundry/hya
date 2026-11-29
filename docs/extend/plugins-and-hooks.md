@@ -118,7 +118,7 @@ Register only the hooks you use in `initialize` (`hooks: [{ name: "..." }]`):
 | `permission.approve` | Mode approver | Answers prompts when the user selects your bundle's custom `permission_modes:` mode. |
 | `chat.params` | Enrichment (fail-open) | Rewrite `request` (`model`, `system`, `temperature`, `reasoning`, extra HTTP `headers`) before a provider round starts. |
 | `model.fallback` | Failover | Pick `{ outcome: "retry", model: "provider/model" }` or `{ outcome: "give_up" }` when a model fails before streaming. |
-| `message.user.before` / `command.execute.before` | Enrichment (fail-open) | Rewrite incoming user prompt or slash-command text before admission. |
+| `message.user.before` / `command.execute.before` | Enrichment (fail-open) | Rewrite incoming user prompt or slash-command text before admission. Only a native hook can claim and run a command: `hya/direct-shell` claims a `!` shell turn (`command: "!"`, `text` is the command line), and only native hooks registered before it can rewrite that line. While a native hook claims `!`, JSON-RPC plugins do not see it. |
 | `compaction.before` / `compaction.after` | Observation | Notified before/after automatic 80% context window reduction. |
 | `<bundle-id>:<point>` (for example `hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, `hya/multi-agent:spawn`) | Bundle-declared point | Answer a hook point another bundle declares; the declaring bundle defines the JSON payloads. The first plugin that returns a non-`null` reply wins; a failing plugin is skipped, and an observer that replies `null` lets the next one run. |
 | `session.start`, `session.end`, `event` | Observation | Observe session lifecycle and committed event envelopes. |

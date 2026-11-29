@@ -22,7 +22,8 @@ service Catalog {
   // hya.http: GET /v2/models
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
 
-  // Providers with their aggregate auth status.
+  // Providers with their aggregate auth status, and the provider kinds a
+  // new provider can use.
   //
   // hya.http: GET /v2/providers
   rpc ListProviders(ListProvidersRequest) returns (ListProvidersResponse);
@@ -259,8 +260,8 @@ message ProviderSummary {
   string website = 4;
   // Model discovery outcome: `models`, `empty`, `unavailable`, `invalid`.
   string result = 5;
-  // Config `kind` (`openai`, `openai-response`, `anthropic`, `google`,
-  // `openai-codex`, `grok-build`); empty for the offline provider.
+  // Config `kind` as written (a registered kind such as `openai`, or an
+  // alias); empty for the offline provider.
   string kind = 6;
   // Config `base_url`; empty for the offline provider.
   string base_url = 7;
@@ -277,6 +278,20 @@ message ListProvidersResponse {
   repeated ProviderSummary providers = 1;
   // Pagination outcome.
   PageInfo page = 2;
+  // Provider kinds registered by the core and the enabled bundles, sorted by
+  // kind and without aliases; the same on every page. Empty when the server
+  // runs without provider control.
+  repeated ProviderProtocol protocols = 3;
+}
+
+// One registered provider kind: a value `UpsertProviderRequest.kind` accepts.
+message ProviderProtocol {
+  // Config `kind` label (for example `openai`, `anthropic`).
+  string kind = 1;
+  // One-line description of the wire protocol.
+  string description = 2;
+  // Whether the kind has an OAuth login flow (`hya oauth login`).
+  bool supports_oauth = 3;
 }
 
 message GetProviderRequest {
@@ -304,10 +319,9 @@ message UpsertProviderRequest {
   // Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is
   // reserved for the offline provider).
   string provider_id = 2;
-  // Protocol kind: `openai` (OpenAI-compatible Chat Completions),
-  // `openai-response`, `anthropic`, or `google`; the config aliases
-  // `openai-compatible`, `openai-completion`, `openai-codex`, and
-  // `grok-build` are accepted too.
+  // Protocol kind: one of `ListProvidersResponse.protocols` or one of its
+  // aliases (`openai-compatible` and `openai-completion` for `openai`);
+  // another value is rejected with `PROVIDER_INVALID_REQUEST`.
   string kind = 3;
   // API root, `http://` or `https://` (for example
   // `https://api.openai.com/v1`).

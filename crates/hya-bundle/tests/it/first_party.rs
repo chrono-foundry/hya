@@ -8,8 +8,9 @@ use hya_bundle::{
     AgentRole, BundleError, BundleSource, FIRST_PARTY_BUNDLES, FirstPartySource,
     PreparedBundleKind, PreparedCatalog, SourceFile, first_party_bundle, first_party_source,
     first_party_source_root, inspect_public_package, load_first_party, prepare_package,
-    write_public_package,
 };
+
+use crate::support::closure_archive;
 
 struct Scratch(PathBuf);
 
@@ -50,11 +51,7 @@ fn stage_package(directory: &Path, identity: &str, source_identity: &str) -> Pat
         "hya-{}.hyabundle",
         identity.strip_prefix("hya/").expect("hya identity")
     ));
-    std::fs::write(
-        &package,
-        write_public_package(&source).expect("write public package"),
-    )
-    .expect("write package");
+    std::fs::write(&package, closure_archive(&source)).expect("write package");
     package
 }
 
@@ -291,7 +288,7 @@ fn orchestrator_runtime_is_a_copy_of_the_code_mode_runtime() {
 }
 
 #[test]
-fn every_extra_bundle_prepares_and_packages_deterministically() {
+fn every_extra_bundle_prepares_and_its_closure_reads_back() {
     let dirs = extra_bundle_dirs();
     assert!(
         !dirs.is_empty(),
@@ -313,9 +310,8 @@ fn every_extra_bundle_prepares_and_packages_deterministically() {
             dir.display()
         );
 
-        let first = write_public_package(&source).expect("package extra bundle");
-        assert_eq!(first, write_public_package(&source).expect("repackage"));
-        let reprepared = inspect_public_package(&first).expect("inspect packaged extra");
+        let reprepared =
+            inspect_public_package(&closure_archive(&source)).expect("inspect packaged extra");
         assert_eq!(reprepared.digest(), prepared.digest(), "{}", dir.display());
     }
 }

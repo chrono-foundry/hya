@@ -1,4 +1,6 @@
-//! Scripted OpenAI-compatible chat completions server (SSE).
+//! Scripted model server (SSE): OpenAI-compatible chat completions, plus the
+//! Anthropic Messages, Gemini streamGenerateContent, and OpenAI Responses
+//! wires the provider bundles speak, all rendered from the same script.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -6,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -81,6 +83,42 @@ struct Shared {
     title_reply: Option<String>,
     /// OpenAI `usage` object attached to every streamed response when set.
     usage: Option<Value>,
+    /// Path and headers of every request on `requests`, in the same order.
+    request_meta: Vec<RequestMeta>,
+}
+
+/// Path and headers of one recorded model request.
+#[derive(Clone, Debug)]
+pub struct RequestMeta {
+    /// Request path (no query).
+    pub path: String,
+    /// Request headers, names lower case.
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+/// The wire a request arrived on, chosen by its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+    Chat,
+    Anthropic,
+    Google,
+    Responses,
+}
+
+impl Wire {
+    fn of(path: &str) -> Option<Self> {
+        if path.ends_with("/chat/completions") {
+            Some(Self::Chat)
+        } else if path.ends_with("/messages") {
+            Some(Self::Anthropic)
+        } else if path.ends_with(":streamGenerateContent") {
+            Some(Self::Google)
+        } else if path.ends_with("/responses") {
+            Some(Self::Responses)
+        } else {
+            None
+        }
+    }
 }
 
 /// Running FakeLlm HTTP server.
@@ -98,7 +136,8 @@ pub struct FakeLlmHandle {
 }
 
 impl FakeLlm {
-    /// Bind `127.0.0.1:0` and serve `/v1/chat/completions`.
+    /// Bind `127.0.0.1:0` and serve `/v1/chat/completions`, `…/messages`,
+    /// `…:streamGenerateContent`, and `…/responses` from one script.
     pub async fn start(scripts: Vec<ScriptStep>) -> Result<Self, E2eError> {
         let shared = Arc::new(Mutex::new(Shared {
             scripts: scripts.into(),
@@ -107,6 +146,7 @@ impl FakeLlm {
             title_requests: Vec::new(),
             title_reply: None,
             usage: None,
+            request_meta: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -120,6 +160,7 @@ impl FakeLlm {
         };
         let app = Router::new()
             .route("/v1/chat/completions", post(chat_completions))
+            .fallback(other_wire)
             .with_state(state);
         let join = tokio::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async {
@@ -148,6 +189,15 @@ impl FakeLlm {
             .lock()
             .map_err(|_| E2eError::Other("fake llm mutex poisoned".into()))?;
         Ok(guard.requests.clone())
+    }
+
+    /// Path and headers of each recorded request, aligned with [`Self::requests`].
+    pub fn request_meta(&self) -> Result<Vec<RequestMeta>, E2eError> {
+        let guard = self
+            .shared
+            .lock()
+            .map_err(|_| E2eError::Other("fake llm mutex poisoned".into()))?;
+        Ok(guard.request_meta.clone())
     }
 
     /// Report deterministic token usage on every streamed response from now
@@ -366,15 +416,37 @@ impl Drop for FakeLlm {
 
 async fn chat_completions(
     State(state): State<FakeLlmHandle>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
+    body: axum::Json<Value>,
+) -> Response {
+    complete(&state, Wire::Chat, "/v1/chat/completions", &headers, body)
+}
+
+async fn other_wire(
+    State(state): State<FakeLlmHandle>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: axum::Json<Value>,
+) -> Response {
+    match Wire::of(uri.path()) {
+        Some(wire) => complete(&state, wire, uri.path(), &headers, body),
+        None => (StatusCode::NOT_FOUND, "no fake wire at this path").into_response(),
+    }
+}
+
+fn complete(
+    state: &FakeLlmHandle,
+    wire: Wire,
+    path: &str,
+    headers: &HeaderMap,
     body: axum::Json<Value>,
 ) -> Response {
     let (step, usage) = {
         let Ok(mut guard) = state.shared.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "mutex poisoned").into_response();
         };
-        let system = system_text(&body.0);
-        let first_user = first_user_text(&body.0);
+        let system = system_text(wire, &body.0);
+        let first_user = first_user_text(wire, &body.0);
         if system.contains(TITLE_AGENT_MARKER)
             && !guard
                 .routes
@@ -384,6 +456,9 @@ async fn chat_completions(
             guard.title_requests.push(body.0.clone());
             let title = guard.title_reply.clone().unwrap_or_default();
             drop(guard);
+            if wire != Wire::Chat {
+                return sse_response(render(wire, &ScriptStep::Text(title)));
+            }
             return sse_response(vec![
                 json!({"choices":[{"delta":{"role":"assistant","content": title},"finish_reason":null}]}),
                 json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
@@ -391,6 +466,15 @@ async fn chat_completions(
             ]);
         }
         guard.requests.push(body.0.clone());
+        guard.request_meta.push(RequestMeta {
+            path: path.to_string(),
+            headers: headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+                })
+                .collect(),
+        });
         let usage = guard.usage.clone();
         // Attribution is by marker alone. An exhausted route does NOT fall back
         // to the shared queue: a resident that ran out of script must stop, not
@@ -414,6 +498,17 @@ async fn chat_completions(
         };
         (step, usage)
     };
+    if wire != Wire::Chat {
+        return match step {
+            Some(ScriptStep::HttpError(status)) => (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                "scripted pre-stream failure",
+            )
+                .into_response(),
+            Some(step) => sse_response(render(wire, &step)),
+            None => sse_response(render(wire, &ScriptStep::Text(String::new()))),
+        };
+    }
     let Some(step) = step else {
         // Terminate agent loop cleanly if scripts exhausted.
         return sse_response_with_usage(
@@ -491,30 +586,135 @@ fn sse_response_with_usage(mut frames: Vec<Value>, usage: Option<Value>) -> Resp
     sse_response(frames)
 }
 
-/// Concatenate the content of every `system`-role message in a chat body.
+/// The system prompt of a request body on `wire`.
 ///
 /// Used for route attribution: the system prompt identifies *which agent* is
 /// being asked, unlike the rest of the transcript which is shared between an
 /// agent and whoever quoted it.
-fn system_text(body: &Value) -> String {
-    let Some(messages) = body.get("messages").and_then(|m| m.as_array()) else {
-        return String::new();
+fn system_text(wire: Wire, body: &Value) -> String {
+    let texts = |value: Option<&Value>| -> Vec<String> {
+        match value {
+            Some(Value::String(text)) => vec![text.clone()],
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
     };
-    messages
-        .iter()
-        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
-        .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let role_contents = |key: &str| -> Vec<String> {
+        body.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+            .flat_map(|m| texts(m.get("content")))
+            .collect()
+    };
+    let parts = match wire {
+        Wire::Chat => role_contents("messages"),
+        Wire::Anthropic => texts(body.get("system")),
+        Wire::Google => texts(body.pointer("/systemInstruction/parts")),
+        Wire::Responses => {
+            let mut parts = texts(body.get("instructions"));
+            parts.extend(role_contents("input"));
+            parts
+        }
+    };
+    parts.join("\n")
 }
 
-fn first_user_text(body: &Value) -> Option<&str> {
-    body.get("messages")?
+/// The opening user prompt of a request body on `wire`, when it is plain text.
+fn first_user_text(wire: Wire, body: &Value) -> Option<&str> {
+    let (key, role) = match wire {
+        Wire::Chat | Wire::Anthropic => ("messages", "user"),
+        Wire::Responses => ("input", "user"),
+        Wire::Google => {
+            return body
+                .get("contents")?
+                .as_array()?
+                .iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))?
+                .pointer("/parts/0/text")?
+                .as_str();
+        }
+    };
+    let content = body
+        .get(key)?
         .as_array()?
         .iter()
-        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))?
-        .get("content")?
+        .find(|m| m.get("role").and_then(Value::as_str) == Some(role))?
+        .get("content")?;
+    content
         .as_str()
+        .or_else(|| content.pointer("/0/text")?.as_str())
+}
+
+/// The SSE frames of `step` (text or tool calls) on a non-Chat `wire`.
+fn render(wire: Wire, step: &ScriptStep) -> Vec<Value> {
+    let no_calls = Vec::new();
+    let (text, calls) = match step {
+        ScriptStep::Text(text) => (text.as_str(), &no_calls),
+        ScriptStep::ToolCalls(calls) => ("", calls),
+        ScriptStep::HttpError(_) => ("", &no_calls),
+    };
+    match wire {
+        Wire::Chat => Vec::new(),
+        Wire::Anthropic => {
+            let mut frames = vec![json!({"type":"message_start","message":{}})];
+            if calls.is_empty() {
+                frames.extend([
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text"}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                    json!({"type":"content_block_stop","index":0}),
+                ]);
+            }
+            for (index, call) in calls.iter().enumerate() {
+                frames.extend([
+                    json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("toolu_{index}"),"name":call.name,"input":{}}}),
+                    json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":call.arguments.to_string()}}),
+                    json!({"type":"content_block_stop","index":index}),
+                ]);
+            }
+            let stop = if calls.is_empty() {
+                "end_turn"
+            } else {
+                "tool_use"
+            };
+            frames.push(json!({"type":"message_delta","delta":{"stop_reason":stop}}));
+            frames.push(json!({"type":"message_stop"}));
+            frames
+        }
+        Wire::Google => {
+            let parts: Vec<Value> = if calls.is_empty() {
+                vec![json!({"text": text})]
+            } else {
+                calls
+                    .iter()
+                    .map(|call| json!({"functionCall":{"name":call.name,"args":call.arguments}}))
+                    .collect()
+            };
+            vec![
+                json!({"candidates":[{"content":{"parts":parts,"role":"model"},"finishReason":"STOP"}]}),
+            ]
+        }
+        Wire::Responses => {
+            let mut frames = Vec::new();
+            if calls.is_empty() {
+                frames.push(
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":text}),
+                );
+            }
+            for (index, call) in calls.iter().enumerate() {
+                let item = |arguments: String| json!({"type":"function_call","id":format!("fc_{index}"),"call_id":format!("call_{index}"),"name":call.name,"arguments":arguments});
+                frames.push(json!({"type":"response.output_item.added","output_index":index,"item":item(String::new())}));
+                frames.push(json!({"type":"response.output_item.done","output_index":index,"item":item(call.arguments.to_string())}));
+            }
+            frames.push(json!({"type":"response.completed","response":{"status":"completed"}}));
+            frames
+        }
+    }
 }
 
 fn sse_response(frames: Vec<Value>) -> Response {

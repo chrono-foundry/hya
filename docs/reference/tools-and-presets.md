@@ -238,7 +238,7 @@ Every agent comes from an enabled bundle, through the same catalog as an install
 | `hya-task` | `hya/multi-agent` | Subagent *(default)* | Full toolset | Focused implementation or testing subtasks delegated via `task`. |
 | `hya-scout` | `hya/multi-agent` | Subagent | Read-only (blocks edits, `bash`, `task`, `archive`) | Fast codebase search and reading without cluttering the main chat. |
 | `hya-reviewer` | `hya/multi-agent` | Subagent | Blocks file edits (`write`, `edit`, `apply_patch`), allows `bash` | Reviewing patches and running check suites without modifying code. |
-| `hya-title` | `hya/core-agents` | System *(private)* | Internal only | Generates short session titles after your first prompt. |
+| `hya-title` | `hya/core-agents` | System *(private)* | Internal only | Makes the session title `hya/session-title` generates from your first prompt. |
 
 *(Built-in workflow bundles also define private stage agents—`hya-goal-guide`, `hya-goal-verifier`, `hya-pir-planner`, `hya-pir-implementer`, and `hya-pir-reviewer`—used internally by Goal/Loop mode and the `plan-impl-review` Workflow.)*
 
@@ -246,7 +246,7 @@ Every agent comes from an enabled bundle, through the same catalog as an install
 
 ## 4. Built-in Bundles (`bundles/builtin/`)
 
-Every Hya installation ships with 14 trusted first-party bundles sourced from `bundles/builtin/` and packaged under `<prefix>/bundles/hya-<name>.hyabundle` (skipped in `--bare`, which runs only `hya-bare` core tools including `skill` and optional `code-mode`). See the **[`hyabundle` Specification](../extend/hyabundle-spec.md)** and **[ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)** for full paths, runtimes, and loading precedence.
+Every Hya installation ships with 21 trusted first-party bundles sourced from `bundles/builtin/` and packaged under `<prefix>/bundles/hya-<name>.hyabundle` (skipped in `--bare`, which runs only `hya-bare` core tools including `skill` and optional `code-mode`). See the **[`hyabundle` Specification](../extend/hyabundle-spec.md)** and **[ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)** for full paths, runtimes, and loading precedence.
 
 | Bundle ID | Source path | Runtime | Role |
 | --- | --- | --- | --- |
@@ -256,6 +256,9 @@ Every Hya installation ships with 14 trusted first-party bundles sourced from `b
 | `hya/network` | `bundles/builtin/network` | Native ABI v2 (`cdylib`) | Web fetch and web search (`webfetch`, `websearch`) + per-bundle `config.yml` and air-gapped disable. |
 | `hya/agent-channels` | `bundles/builtin/agent-channels` | Native ABI v2 (`cdylib`) + static + TUI v2 | Unified team mailbox & channels (`send`, `list_channel`), `POST /send`, `channel://` `UriSchemaHandler`, `unread-mail-steer` `NativeHook`, read-only `BundleApi`, `ProjectionReducer`, default vertical channel policies (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 renderers + unread mail status badge. |
 | `hya/compaction` | `bundles/builtin/compaction` | Native ABI v2 (`cdylib`) | Context `Rewriter` (`shake` + `remote`) and `ProjectionReducer` (`Event::Extension`) before Kernel `Rewrite`. |
+| `hya/workspace-files` | `bundles/builtin/workspace-files` | Native ABI v2 (`cdylib`) | [Filesystem and Git worktree endpoints](../protocol/README.md#workspace-files-and-worktrees) for frontend clients. |
+| `hya/session-title` | `bundles/builtin/session-title` | Native ABI v2 (`cdylib`) | Titles a root session from its first prompt with one `hya-title` call when its first model turn starts (`event` hook + `TitleService`; requires `hya/core-agents`). Disabled, sessions keep their default title. |
+| `hya/direct-shell` | `bundles/builtin/direct-shell` | Native ABI v2 (`cdylib`) | The `!` shell command: a `command.execute.before` hook runs a `/v2` shell turn as the user's own `bash` call; without it shell turns are refused. |
 | `hya/plan` | `bundles/builtin/plan` | Native ABI v2 (`cdylib`) + TUI v2 | Read-only `hya-plan` agent, `plan_exit` tool (alias `plan`), `tool.visibility` native hook, and `@hya/tui-sdk` v2 `plan_exit` card renderer + `Plan` status badge. |
 | `hya/goal` | `bundles/builtin/goal` | Native ABI v2 (`cdylib`) | Autonomous goal-mode driver `hya/goal:goal` (`hya -p`), `GoalDriverService`, 3 goal skills (`goal-contract`, `guided-goal`, `evaluator-prompt`), and 2 private helper agents (`hya-goal-guide`, `hya-goal-verifier`). |
 | `hya/loop` | `bundles/builtin/loop` | Native ABI v2 (`cdylib`) | Verifier/planner driver `hya/loop:loop` (`hya loop`), `LoopService`, and `loop-verifier-prompt` / `loop-planner-prompt` skills (`capabilities: [services, drivers]`). |

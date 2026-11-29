@@ -18,13 +18,13 @@ pub(crate) use activation::{
 pub use chain::{HookChain, HookEntry};
 pub use hya_runtime_abi::{
     HeadlessRunPhase, HookPoint, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeCompactionTrigger, NativeHeadlessRunInput, NativeHook, NativeMessageUserBeforeInput,
-    NativeModelFallbackInput, NativePermissionApproveInput, NativeSessionCloseInput,
-    NativeSessionLifecycleInput, NativeSessionRestoreInput, NativeStreamPermit,
-    NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome,
-    NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult, NativeTurnStopInput,
-    ToolVisibilityInput, ToolVisibilityOutcome,
+    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
+    NativeCompactionDecision, NativeCompactionTrigger, NativeHeadlessRunInput, NativeHook,
+    NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
+    NativeSessionCloseInput, NativeSessionLifecycleInput, NativeSessionRestoreInput,
+    NativeStreamPermit, NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput,
+    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
+    NativeTurnStopInput, ToolVisibilityInput, ToolVisibilityOutcome,
 };
 
 /// Classification of a pre-stream provider failure, carried to

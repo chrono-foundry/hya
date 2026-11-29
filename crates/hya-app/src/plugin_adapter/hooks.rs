@@ -7,11 +7,12 @@ use async_trait::async_trait;
 use hya_engine::{HookPoint, NativeHook};
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_runtime_abi::{
-    HostError, NativeChatParamsInput, NativeCommandBeforeInput, NativeCompactionAfterInput,
-    NativeCompactionBeforeInput, NativeCompactionDecision, NativeCompactionTrigger,
-    NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
-    NativeSessionLifecycleInput, NativeTextCompleteInput, NativeToolAfterInput,
-    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
+    HostError, NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
+    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
+    NativeCompactionTrigger, NativeMessageUserBeforeInput, NativeModelFallbackInput,
+    NativePermissionApproveInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
+    NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeToolResult,
 };
 use hya_tool::{Action, Decision, Resource};
 use serde::Serialize;
@@ -113,7 +114,7 @@ impl NativeHook for PluginHostAdapter {
     async fn command_execute_before(
         &self,
         input: NativeCommandBeforeInput,
-    ) -> Result<String, HostError> {
+    ) -> Result<NativeCommandBeforeOutcome, HostError> {
         let mut text = input.text;
         for conn in self.with_hook(HookName::CommandExecuteBefore) {
             let params = CommandExecuteBeforeParams {
@@ -128,7 +129,7 @@ impl NativeHook for PluginHostAdapter {
                 text = next;
             }
         }
-        Ok(text)
+        Ok(NativeCommandBeforeOutcome::Continue { text })
     }
 
     async fn text_complete(&self, input: NativeTextCompleteInput) -> Result<String, HostError> {

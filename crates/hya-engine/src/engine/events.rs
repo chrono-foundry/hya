@@ -79,36 +79,10 @@ impl SessionEngine {
         Ok(())
     }
 
-    fn publish_envelopes(&self, envelopes: Vec<Envelope>) {
+    /// Publish appended envelopes through every event hook chain, then the bus.
+    pub fn publish_envelopes(&self, envelopes: Vec<Envelope>) {
         for envelope in envelopes {
             self.publish_envelope(envelope);
-        }
-    }
-
-    /// Append one `UsageRecorded` side-call record per call drained from `usage`.
-    ///
-    /// Side calls (title, summarizer) carry no message or step and never touch
-    /// the transcript. Best-effort: a failed append is logged, never surfaced,
-    /// so accounting cannot fail the work it describes.
-    pub(crate) async fn record_side_call_usage(
-        &self,
-        actor_claim: Option<&ActorClaim>,
-        session: SessionId,
-        purpose: hya_proto::UsagePurpose,
-        usage: &crate::UsageCollector,
-    ) {
-        for (model, tokens) in usage.take() {
-            let event = Event::UsageRecorded {
-                session,
-                message: None,
-                step: None,
-                model,
-                purpose,
-                tokens,
-            };
-            if let Err(error) = self.emit_for_actor(actor_claim, session, event).await {
-                tracing::warn!(%session, "side-call usage record was not appended: {error:#}");
-            }
         }
     }
 

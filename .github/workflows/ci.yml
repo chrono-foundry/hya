@@ -120,7 +120,7 @@ jobs:
         with:
           cache-on-failure: true
       # When Rust tests are selected, build `hya`, `hya-migration`, `xtask`, all
-      # ten lockstep native bundle cdylibs, the installable example bundle's
+      # lockstep native bundle cdylibs, the installable example bundle's
       # cdylib, and every workspace test binary in ONE Cargo invocation, stage
       # those `.so` files into the fixed
       # build-unit layout expected by `hya-tool-loader` on Cargo >= 1.100, and
@@ -132,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --no-run --workspace
-          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow hya_cli_driver_example; do
+          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow hya_workspace_files hya_session_title hya_provider_anthropic hya_provider_google hya_provider_openai hya_provider_grok hya_direct_shell hya_cli_driver_example; do
             pkg="${stem//_/-}"
             if [[ -f "target/debug/deps/lib${stem}.so" ]]; then
               lib="target/debug/deps/lib${stem}.so"
@@ -166,7 +166,7 @@ jobs:
       - name: matrix registry check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
         run: target/debug/xtask matrix-check
-      # `hya` loads its ten lockstep first-party native bundles from
+      # `hya` loads its lockstep first-party native bundles from
       # `<exe-dir>/deps/libhya_*.so`, so ship them alongside `hya`, `hya-migration`, and `xtask`.
       # T2.61 packs the `mini-agents` example's cdylib from the same `deps/`.
       - name: stage prebuilt binaries
@@ -177,7 +177,7 @@ jobs:
           rm -rf "$stage"
           mkdir -p "$stage/deps"
           cp target/debug/hya target/debug/hya-migration target/debug/xtask "$stage/"
-          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow hya_mini_agents_example; do
+          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow hya_workspace_files hya_session_title hya_provider_anthropic hya_provider_google hya_provider_openai hya_provider_grok hya_direct_shell hya_mini_agents_example; do
             pkg="${stem//_/-}"
             if [[ -f "target/debug/deps/lib${stem}.so" ]]; then
               cp "target/debug/deps/lib${stem}.so" "$stage/deps/"

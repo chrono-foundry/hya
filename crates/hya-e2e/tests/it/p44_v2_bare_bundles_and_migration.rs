@@ -10,7 +10,8 @@
 //!   zero `bundles/builtin/` present on disk.
 //! - `T2.57`: Selective `bundles.builtin.disable` matrix (`hya/hashline` falling back
 //!   to standard `read`/`write`/`edit`/`grep`, `hya/network` air-gapped, and
-//!   `hya/multi-agent` hiding `agent()` in Core Code Mode and multi-agent tools).
+//!   `hya/multi-agent` hiding `agent()` in Core Code Mode and multi-agent tools,
+//!   and `hya/session-title` leaving sessions untitled).
 //! - `T2.58`: Standalone `hya-migration` CLI E2E (`check` -> `run` -> v2 `hya`
 //!   replay -> SHA-256 verified `rollback`).
 //! - `T2.59`: `--bare serve` and `--bare exec` start no native service and
@@ -19,6 +20,10 @@
 //! - `T2.60`: `--bare serve` and `--bare exec` start exactly the kernel
 //!   service set (`service` startup marks) and no native service; the full
 //!   set starts a superset.
+//! - `T2.63`: Bare plus one provider bundle against fake wire streams: each
+//!   moved kind answers a tool turn and a text turn, a stored 0.51 Codex OAuth
+//!   credential authenticates, and a disabled provider bundle leaves its
+//!   provider unsupported while an `openai` provider still answers.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -144,6 +149,8 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     assert_eq!(edited_disk, "alpha\nBARE_EDITED\ngamma\n");
 
     let exec_reqs = headless.fake.requests().unwrap();
+    // Bare loads no `hya/session-title`, so no session is titled.
+    assert!(headless.fake.title_requests().unwrap().is_empty());
     assert!(!exec_reqs.is_empty());
     let exec_tools = offered_tool_names(&exec_reqs[0]);
     for core_tool in ["read", "write", "edit", "bash", "grep", "todo", "rewrite"] {
@@ -231,6 +238,7 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     assert_eq!(turn.state, pb::TurnState::Finished as i32);
 
     let serve_reqs = serve_env.fake.requests().unwrap();
+    assert!(serve_env.fake.title_requests().unwrap().is_empty());
     let serve_tools = offered_tool_names(&serve_reqs[0]);
     for core_tool in ["read", "write", "edit", "bash", "grep", "todo", "rewrite"] {
         assert!(
@@ -453,6 +461,34 @@ async fn selective_builtin_bundle_disable_matrix() {
             followups.contains("hya/multi-agent"),
             "expected blocked agent() script to mention hya/multi-agent: {followups}"
         );
+    }
+
+    // --- D: disable hya/session-title -> the prompt is answered, no title call ---
+    {
+        let env = E2eEnvBuilder::new()
+            .disable_builtin_bundle("hya/session-title")
+            .scripts(vec![text_step("UNTITLED_OK")])
+            .build()
+            .await
+            .expect("disable session-title env");
+        env.fake.set_title_reply("Must not appear").unwrap();
+
+        let session = env.create_session().await.unwrap();
+        let turn = env.prompt(session, "answer without a title").await.unwrap();
+        assert!(
+            turn.error_message.is_empty(),
+            "untitled turn error: {}",
+            turn.error_message
+        );
+        assert_eq!(turn.state, pb::TurnState::Finished as i32);
+        let info: Value = reqwest::get(format!("{}/v2/sessions/{session}", env.backend.url))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(info["title"].is_null(), "{info}");
+        assert!(env.fake.title_requests().unwrap().is_empty());
     }
 }
 
@@ -820,6 +856,13 @@ composition_cells! {
     composition_alone_plan: Composition::Enable(&["hya/plan"]);
     composition_alone_basic_tui_components: Composition::Enable(&["hya/basic-tui-components"]);
     composition_alone_compaction: Composition::Enable(&["hya/compaction"]);
+    composition_alone_workspace_files: Composition::Enable(&["hya/workspace-files"]);
+    composition_alone_provider_anthropic: Composition::Enable(&["hya/provider-anthropic"]);
+    composition_alone_provider_google: Composition::Enable(&["hya/provider-google"]);
+    composition_alone_provider_openai: Composition::Enable(&["hya/provider-openai"]);
+    composition_alone_provider_grok: Composition::Enable(&["hya/provider-grok"]);
+    composition_alone_session_title: Composition::Enable(&["hya/session-title"]);
+    composition_alone_direct_shell: Composition::Enable(&["hya/direct-shell"]);
     composition_pair_plan_goal: Composition::Enable(&["hya/plan", "hya/goal"]);
     composition_pair_hashline_coding_extras: Composition::Enable(&["hya/hashline", "hya/coding-extras"]);
     composition_pair_multi_agent_agent_channels: Composition::Enable(&["hya/multi-agent", "hya/agent-channels"]);
@@ -946,9 +989,12 @@ async fn run_composition_cell(composition: Composition) {
     let native: Vec<&str> = bundles
         .iter()
         .filter(|bundle| {
-            bundle
-                .runtime()
-                .is_some_and(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native)
+            // Provider-only bundles register their kinds at config time, not
+            // through the engine's native install (no `native_bundle` mark).
+            bundle.runtime().is_some_and(|runtime| {
+                runtime.kind == hya_bundle::PreparedRuntimeKind::Native
+                    && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
+            })
         })
         .map(|bundle| bundle.identity().id.as_str())
         .collect();
@@ -1482,5 +1528,182 @@ async fn hya_migration_check_run_v2_replay_and_rollback() {
     assert!(
         !post_rollback_hya.status.success(),
         "rolled-back v1 DB must once again be rejected by v2 hya"
+    );
+}
+
+/// The config of a bare selection plus `enable`, a provider `p` of `kind` and
+/// an OpenAI-compatible provider `local`, both served by FakeLlm at `base`.
+fn provider_bundle_config(kind: &str, enable: &[&str], base: &str, api_key: bool) -> String {
+    let key = if api_key {
+        "    api_key: e2e-test-key\n"
+    } else {
+        ""
+    };
+    format!(
+        "schema_version: 2\ndefault_model: local/model\nproviders:\n  p:\n    kind: {kind}\n    base_url: {base}\n{key}    models:\n      - id: model\n  local:\n    kind: openai\n    base_url: {base}\n    api_key: e2e-test-key\n    models:\n      - id: model\npermission:\n  model: allow\n  rules: []\nbundles:\n  builtin:\n    profile: bare\n    enable: [{}]\n",
+        enable.join(", ")
+    )
+}
+
+/// T2.63 — bare plus one provider bundle against fake wire streams.
+#[tokio::test]
+async fn bare_plus_one_provider_bundle_matrix() {
+    // Each kind's bundle, path, and the auth headers it must put on the wire.
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+    let cases: [Case; 5] = [
+        (
+            "hya/provider-anthropic",
+            "anthropic",
+            "/v1/messages",
+            &[
+                ("x-api-key", "e2e-test-key"),
+                ("anthropic-version", "2023-06-01"),
+            ],
+        ),
+        (
+            "hya/provider-google",
+            "google",
+            "/v1/v1beta/models/model:streamGenerateContent",
+            &[("x-goog-api-key", "e2e-test-key")],
+        ),
+        (
+            "hya/provider-openai",
+            "openai-response",
+            "/v1/responses",
+            &[("authorization", "Bearer e2e-test-key")],
+        ),
+        (
+            "hya/provider-openai",
+            "openai-codex",
+            "/v1/responses",
+            &[
+                ("authorization", "Bearer codex-e2e-access"),
+                ("chatgpt-account-id", "acct-e2e"),
+            ],
+        ),
+        (
+            "hya/provider-grok",
+            "grok-build",
+            "/v1/responses",
+            &[
+                ("authorization", "Bearer e2e-test-key"),
+                ("x-xai-token-auth", "xai-grok-cli"),
+                ("x-grok-client-identifier", "grok-cli"),
+                ("x-grok-model-override", "model"),
+            ],
+        ),
+    ];
+    for (bundle, kind, path, headers) in cases {
+        let env = E2eEnvBuilder::new()
+            .scripts(vec![
+                tool_step(
+                    "write",
+                    json!({"path": "wire.txt", "content": format!("{kind} wrote\n")}),
+                ),
+                text_step(format!("{kind} PROVIDER_BUNDLE_OK")),
+            ])
+            .build_headless()
+            .await
+            .expect("headless env");
+        let codex = kind == "openai-codex";
+        let hya = env.xdg_config_home.join("hya");
+        std::fs::write(
+            hya.join("config.yaml"),
+            provider_bundle_config(kind, &[bundle], &env.fake.base_url(), !codex),
+        )
+        .unwrap();
+        if codex {
+            // A credential exactly as 0.51 writes it, valid for a long time.
+            std::fs::write(
+                hya.join("auth/p.yaml"),
+                "type: oauth\ntoken: null\noauth_type: openai-codex\naccess_token: codex-e2e-access\nrefresh_token: codex-e2e-refresh\nexpires_at: 2099-01-01T00:00:00Z\naccount_id: acct-e2e\nid_token: null\n",
+            )
+            .unwrap();
+        }
+        let mut exec = env.command();
+        exec.args(["--yolo", "--model", "p/model", "--db"])
+            .arg(env.root.join("t259.db"))
+            .args(["exec", "--json", "write the file then answer"]);
+        let out = tokio::time::timeout(Duration::from_secs(60), exec.output())
+            .await
+            .expect("exec timed out")
+            .expect("spawn exec");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(&format!("{kind} PROVIDER_BUNDLE_OK")),
+            "{kind}: status={} stdout={stdout} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            env.read_project_file("wire.txt").unwrap(),
+            format!("{kind} wrote\n")
+        );
+        let meta = env.fake.request_meta().unwrap();
+        assert_eq!(meta.len(), 2, "{kind}: {meta:?}");
+        for request in &meta {
+            assert_eq!(request.path, path, "{kind}");
+            for (name, value) in headers {
+                assert_eq!(
+                    request.headers.get(*name).map(String::as_str),
+                    Some(*value),
+                    "{kind} {name}: {:?}",
+                    request.headers
+                );
+            }
+        }
+        // The tool result reached the second request on the kind's wire.
+        let second = env.fake.requests().unwrap()[1].to_string();
+        assert!(second.contains("wire.txt"), "{kind}: {second}");
+    }
+
+    // With the bundle disabled the provider is unsupported and names the
+    // bundle; the OpenAI-compatible provider of the same config still answers.
+    let env = E2eEnvBuilder::new()
+        .scripts(vec![text_step("LOCAL_STILL_ANSWERS")])
+        .build_headless()
+        .await
+        .expect("headless env");
+    std::fs::write(
+        env.xdg_config_home.join("hya/config.yaml"),
+        provider_bundle_config("anthropic", &[], &env.fake.base_url(), true),
+    )
+    .unwrap();
+    let run = |model: &str| {
+        let mut exec = env.command();
+        exec.args(["--yolo", "--model", model, "--db"])
+            .arg(env.root.join("t259-disabled.db"))
+            .args(["exec", "--json", "answer"]);
+        exec
+    };
+    let out = tokio::time::timeout(Duration::from_secs(60), run("local/model").output())
+        .await
+        .expect("exec timed out")
+        .expect("spawn exec");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("LOCAL_STILL_ANSWERS"),
+        "local: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = tokio::time::timeout(Duration::from_secs(60), run("p/model").output())
+        .await
+        .expect("exec timed out")
+        .expect("spawn exec");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("kind `anthropic` is not provided by any enabled bundle")
+            && text.contains("hya/provider-anthropic (disabled)"),
+        "{text}"
     );
 }

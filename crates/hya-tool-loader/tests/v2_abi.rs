@@ -12,6 +12,7 @@ use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     Projection, SessionId, ToolCallId, ToolSchema,
 };
+use hya_provider::{OAuthError, OAuthLoginRequest};
 use hya_runtime_abi::{
     AbiError, BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
     BundleClaimRequest, BundleStateEntry, DriverRequest, ExtensionEntry, ExtensionEventContext,
@@ -26,7 +27,7 @@ use hya_runtime_abi::{
 use hya_tool::{
     AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx, ToolRegistry,
 };
-use hya_tool_loader::{load_native_bundles, load_v2, load_v2_from_path};
+use hya_tool_loader::{LoadError, load_native_bundles, load_v2, load_v2_from_path};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -771,6 +772,45 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn loads_provider_kind_and_bridges_auth_flow_login() -> Result<(), Box<dyn std::error::Error>>
+{
+    let lib_path = find_example_cdylib("test_v2_bundle")?;
+    let runtime: Arc<dyn HostRuntime> = Arc::new(MockHostRuntime::default());
+    let regs = load_v2_from_path("hya/probe-provider", &lib_path, runtime)?;
+    let [entry] = regs.providers.as_slice() else {
+        return Err(format!("expected one provider kind, got {}", regs.providers.len()).into());
+    };
+    assert_eq!(entry.protocol.kind(), "probe-kind");
+    let flow = entry.auth_flow.as_ref().ok_or("expected an auth flow")?;
+    assert_eq!(flow.oauth_type(), "probe-oauth");
+    assert_eq!(flow.default_base_url(), "https://probe.invalid/v1");
+    assert!(!flow.supports_loopback());
+
+    // Both async calls sleep on the bundle's Tokio timer, so they only
+    // complete when the adapter enters the bundle runtime on every poll.
+    let credential = flow
+        .login(OAuthLoginRequest {
+            loopback: true,
+            browser: None,
+            timeout: std::time::Duration::from_secs(5),
+        })
+        .await?;
+    assert_eq!(credential.oauth_type, "probe-oauth");
+    assert_eq!(credential.access_token, "access-loopback-true");
+    let refresh = flow
+        .refresh(&credential)
+        .await
+        .err()
+        .ok_or("expected refresh to need a login")?;
+    assert!(
+        matches!(&refresh, OAuthError::NeedsLogin { oauth_type, .. } if oauth_type == "probe-oauth"),
+        "{refresh}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn cdylib_v2_digest_mismatch_is_rejected_without_calling_register()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -802,7 +842,7 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
             .err()
             .ok_or("expected a load error for an unknown bundle")?;
     assert!(
-        unknown_err.contains("load hya/unknown-family"),
+        unknown_err.to_string().contains("load hya/unknown-family"),
         "{unknown_err}"
     );
     Ok(())
@@ -821,7 +861,15 @@ fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std:
         ) else {
             panic!("startup must return a bundle load error");
         };
-        assert!(error.contains("hya/compaction"), "{error}");
+        // A missing library is told apart from a library that fails to load.
+        assert!(
+            matches!(
+                &error,
+                LoadError::Library { bundle, error: AbiError::DisabledOrMissing { .. } }
+                    if bundle == "hya/compaction"
+            ),
+            "{error}"
+        );
         return Ok(());
     }
 
@@ -865,7 +913,8 @@ runtime:
   kind: native
   abi_version: 2
   library: native/libprobe.so
-  capabilities: [tools]
+  # The fixture library also registers a provider kind.
+  capabilities: [tools, providers]
 resources:
   tools:
     - {{ id: {id}, path: tools/{id}.json }}
@@ -928,7 +977,10 @@ fn installed_bundle_registers_its_descriptor_metadata_through_the_one_path()
     let error = hya_tool_loader::load_installed_native_bundle(&registry, bundle, runtime)
         .err()
         .ok_or("a second load must fail")?;
-    assert!(error.contains("exactly one must declare"), "{error}");
+    assert!(
+        error.to_string().contains("exactly one must declare"),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -948,7 +1000,8 @@ fn library_tools_must_equal_the_declared_tools() -> Result<(), Box<dyn std::erro
         Arc::new(MockHostRuntime::default()),
     )
     .err()
-    .ok_or("a mismatched declaration must fail")?;
+    .ok_or("a mismatched declaration must fail")?
+    .to_string();
     assert!(
         error.contains("other_tool") && error.contains("v2_probe"),
         "{error}"

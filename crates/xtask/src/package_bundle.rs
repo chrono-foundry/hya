@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
-use hya_bundle::{BundleSource, write_public_package};
+use hya_bundle::BundleSource;
+use hya_bundle_tooling::write_public_package;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

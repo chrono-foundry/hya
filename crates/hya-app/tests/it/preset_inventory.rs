@@ -27,8 +27,9 @@ fn builtin_skill_catalog_comes_from_prepared_core_skills_bundle() {
 #[test]
 fn inventory_lists_the_enabled_presets_generically() {
     let inventory = hya_app::trusted_preset_inventory().expect("trusted preset inventory");
-    // `hya/goal`, `hya/loop`, `hya/workflow`, `hya/plan`, and
-    // `hya/basic-tui-components` are not presets: an installed bundle may override them.
+    // `hya/goal`, `hya/loop`, `hya/workflow`, `hya/plan`,
+    // `hya/basic-tui-components`, and `hya/workspace-files` are not presets:
+    // an installed bundle may override them.
     assert_eq!(
         inventory
             .iter()
@@ -44,6 +45,12 @@ fn inventory_lists_the_enabled_presets_generically() {
             "hya/core-agents",
             "hya/agent-channels",
             "hya/compaction",
+            "hya/session-title",
+            "hya/provider-anthropic",
+            "hya/provider-google",
+            "hya/provider-openai",
+            "hya/provider-grok",
+            "hya/direct-shell",
         ]
     );
     let preset = |id: &str| {

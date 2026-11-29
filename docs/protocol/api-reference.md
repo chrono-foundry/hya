@@ -18,7 +18,6 @@ path segment.
 - [BundleApi service](#service-bundleapi)
 - [Catalog service](#service-catalog)
 - [Events service](#service-events)
-- [Files service](#service-files)
 - [Interactions service](#service-interactions)
 - [Logs service](#service-logs)
 - [Mcp service](#service-mcp)
@@ -29,7 +28,6 @@ path segment.
 - [RelayControl service](#service-relaycontrol)
 - [Session service](#service-session)
 - [Turn service](#service-turn)
-- [Worktrees service](#service-worktrees)
 - [Messages](#messages)
 - [Enums](#enums)
 
@@ -190,7 +188,8 @@ Models across providers, optionally filtered to one provider.
 
 ### `Catalog.ListProviders`
 
-Providers with their aggregate auth status.
+Providers with their aggregate auth status, and the provider kinds a
+new provider can use.
 
 
 ### `Catalog.GetProvider`
@@ -326,37 +325,6 @@ replay `ListEvents` from the last durable `seq` applied.
 ### `Events.StreamGlobalEvents`
 
 Live stream across all sessions of a directory scope.
-
-
-## Service `Files`
-
-Filesystem reads for frontends (tree views, editors).
-
-| RPC | HTTP | gRPC | Request | Response |
-|---|---|---|---|---|
-| `ReadFile` | `GET /v2/fs/read` | `hya.v2.Files.ReadFile` | `ReadFileRequest` | `ReadFileResponse` |
-| `ListDirectory` | `GET /v2/fs/list` | `hya.v2.Files.ListDirectory` | `ListDirectoryRequest` | `ListDirectoryResponse` |
-| `FindFiles` | `GET /v2/fs/find` | `hya.v2.Files.FindFiles` | `FindFilesRequest` | `FindFilesResponse` |
-| `SearchText` | `GET /v2/fs/search` | `hya.v2.Files.SearchText` | `SearchTextRequest` | `SearchTextResponse` |
-
-### `Files.ReadFile`
-
-Read one file's content.
-
-
-### `Files.ListDirectory`
-
-List one directory's entries.
-
-
-### `Files.FindFiles`
-
-Find files by glob-ish name pattern.
-
-
-### `Files.SearchText`
-
-Full-text search across files (ripgrep-backed).
 
 
 ## Service `Interactions`
@@ -875,38 +843,6 @@ Block until the turn reaches a terminal state or the timeout elapses.
 Request cancellation of a running turn (cooperative abort).
 
 
-## Service `Worktrees`
-
-Worktree create/list/delete surface backed by the engine's worktree
-helpers.
-
-| RPC | HTTP | gRPC | Request | Response |
-|---|---|---|---|---|
-| `ListWorktrees` | `GET /v2/worktrees` | `hya.v2.Worktrees.ListWorktrees` | `ListWorktreesRequest` | `ListWorktreesResponse` |
-| `CreateWorktree` | `POST /v2/worktrees` | `hya.v2.Worktrees.CreateWorktree` | `CreateWorktreeRequest` | `Worktree` |
-| `DeleteWorktree` | `DELETE /v2/worktrees/{worktree}` | `hya.v2.Worktrees.DeleteWorktree` | `DeleteWorktreeRequest` | `DeleteWorktreeResponse` |
-| `ResetWorktree` | `POST /v2/worktrees/{worktree}/reset` | `hya.v2.Worktrees.ResetWorktree` | `ResetWorktreeRequest` | `Worktree` |
-
-### `Worktrees.ListWorktrees`
-
-List worktrees of a repository.
-
-
-### `Worktrees.CreateWorktree`
-
-Create a new worktree (and its branch when needed).
-
-
-### `Worktrees.DeleteWorktree`
-
-Delete a worktree and optionally its branch.
-
-
-### `Worktrees.ResetWorktree`
-
-Reset a worktree to a clean state at its branch head.
-
-
 ## Messages
 
 ### `SetAgentEffortRequest`
@@ -1228,7 +1164,7 @@ One provider route with aggregate auth state.
 | `auth` (3) | `AuthStatus` | Aggregate auth status across the provider's routes. |
 | `website` (4) | `string` | Vendor documentation/auth URL when known. |
 | `result` (5) | `string` | Model discovery outcome: `models`, `empty`, `unavailable`, `invalid`. |
-| `kind` (6) | `string` | Config `kind` (`openai`, `openai-response`, `anthropic`, `google`, `openai-codex`, `grok-build`); empty for the offline provider. |
+| `kind` (6) | `string` | Config `kind` as written (a registered kind such as `openai`, or an alias); empty for the offline provider. |
 | `base_url` (7) | `string` | Config `base_url`; empty for the offline provider. |
 | `key_source` (8) | `string` | Where the provider's credential comes from: `saved` (an API key in `auth/<id>.yaml`), `oauth` (a saved OAuth bundle), `config` (an inline `api_key` in `config.yaml`), or `none`. Never the secret itself. |
 | `model_count` (9) | `uint32` | Number of model rows the provider currently serves. |
@@ -1240,6 +1176,17 @@ One provider route with aggregate auth state.
 |---|---|---|
 | `providers` (1) | `repeated ProviderSummary` | Providers visible in this directory. |
 | `page` (2) | `PageInfo` | Pagination outcome. |
+| `protocols` (3) | `repeated ProviderProtocol` | Provider kinds registered by the core and the enabled bundles, sorted by kind and without aliases; the same on every page. Empty when the server runs without provider control. |
+
+### `ProviderProtocol`
+
+One registered provider kind: a value `UpsertProviderRequest.kind` accepts.
+
+| Field | Type | Description |
+|---|---|---|
+| `kind` (1) | `string` | Config `kind` label (for example `openai`, `anthropic`). |
+| `description` (2) | `string` | One-line description of the wire protocol. |
+| `supports_oauth` (3) | `bool` | Whether the kind has an OAuth login flow (`hya oauth login`). |
 
 ### `GetProviderRequest`
 
@@ -1267,7 +1214,7 @@ Provider detail with its model rows.
 |---|---|---|
 | `directory` (1) | `string` | Directory context (unused; providers are process-wide). |
 | `provider_id` (2) | `string` | Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is reserved for the offline provider). |
-| `kind` (3) | `string` | Protocol kind: `openai` (OpenAI-compatible Chat Completions), `openai-response`, `anthropic`, or `google`; the config aliases `openai-compatible`, `openai-completion`, `openai-codex`, and `grok-build` are accepted too. |
+| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `PROVIDER_INVALID_REQUEST`. |
 | `base_url` (4) | `string` | API root, `http://` or `https://` (for example `https://api.openai.com/v1`). |
 | `api_key` (5) | `optional string` | API key to save in `auth/<id>.yaml`; absent or empty keeps the current credential. |
 
@@ -1987,93 +1934,6 @@ automatic mid-turn strategies and by a manual `CompactSession`.
 | `message` (3) | `string` | System message carrying the summary (the transcript divider). |
 | `folded_count` (4) | `uint32` | Number of messages folded behind the summary. |
 | `manual` (5) | `bool` | Whether a client asked for it (`CompactSession`) rather than the context crossing its threshold. |
-
-### `ReadFileRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute). Required: without one the rpc fails with invalid_argument (the backend has no working directory of its own). |
-| `path` (2) | `string` | File path relative to the directory. |
-| `max_bytes` (3) | `uint64` | Truncate after this many bytes; 0 reads the whole file. |
-
-### `ReadFileResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `content` (1) | `bytes` | File content; raw bytes for binary files. |
-| `text` (2) | `bool` | Whether `content` decodes as UTF-8 text. |
-| `mime` (3) | `string` | Guessed MIME type. |
-
-### `ListDirectoryRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute). Required: without one the rpc fails with invalid_argument (the backend has no working directory of its own). |
-| `path` (2) | `string` | Subdirectory path relative to the directory; empty lists the root. |
-
-### `DirEntry`
-
-One directory entry.
-
-| Field | Type | Description |
-|---|---|---|
-| `name` (1) | `string` | Entry name within its parent directory. |
-| `kind` (2) | `DirEntryKind` | Entry kind. |
-| `size` (3) | `uint64` | File size in bytes when known. |
-| `time_modified` (4) | `google.protobuf.Timestamp` | Modification time when known. |
-
-### `ListDirectoryResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `entries` (1) | `repeated DirEntry` | Entries in stable name order. |
-
-### `FindFilesRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute). Required: without one the rpc fails with invalid_argument (the backend has no working directory of its own). |
-| `pattern` (2) | `string` | Glob pattern matched against relative paths (`**/*.rs`). |
-| `limit` (3) | `uint32` | Maximum paths to return; 0 uses the server default. |
-
-### `FindFilesResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `paths` (1) | `repeated string` | Matching relative paths. |
-
-### `SearchTextRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute). Required: without one the rpc fails with invalid_argument (the backend has no working directory of its own). |
-| `query` (2) | `string` | Search query (regex when the backend enables it, else literal). |
-| `glob` (3) | `string` | Restrict search to files matching this glob; empty searches all. |
-| `limit` (4) | `uint32` | Maximum matches to return; 0 uses the server default. |
-
-### `TextMatch`
-
-One text search match.
-
-| Field | Type | Description |
-|---|---|---|
-| `path` (1) | `string` | Relative file path. |
-| `line_number` (2) | `uint32` | 1-based line number. |
-| `text` (3) | `string` | Matched line content. |
-
-### `SearchTextResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `matches` (1) | `repeated TextMatch` | Matches in path order. |
 
 ### `Interaction`
 
@@ -3209,16 +3069,18 @@ A slash-command turn.
 
 ### `ShellTurn`
 
-A synthetic shell turn: the command runs via the builtin shell tool with
-no model round. The user's own shell command never asks for permission in
-any mode (approved once); an explicit Deny rule still blocks it, a
+A synthetic shell turn, the `!` command: the bundle that claims it
+(`hya/direct-shell`) runs the command line as the user's own `bash` call
+with no model round; with no such bundle enabled the turn is refused with
+`invalid_argument`. The user's own shell command never asks for permission
+in any mode (approved once); an explicit Deny rule still blocks it, a
 `tool.execute.before` hook can still veto it, and a directory outside the
 working directory still asks.
 
 | Field | Type | Description |
 |---|---|---|
 | `command` (1) | `string` | Shell command line to execute. |
-| `agent` (2) | `string` | Agent name used for message attribution. |
+| `agent` (2) | `string` | Unused: the turn runs under the session's agent and records none. |
 | `model` (3) | `ModelRef` | Client model selection retained for session continuity. |
 
 ### `CreateTurnRequest`
@@ -3282,57 +3144,6 @@ features return an empty id.
 | `session` (1) | `string` | Session identifier. |
 | `turn` (2) | `string` | Turn identifier. |
 
-### `Worktree`
-
-One git worktree.
-
-| Field | Type | Description |
-|---|---|---|
-| `id` (1) | `string` | Worktree identifier. |
-| `path` (2) | `string` | Absolute path of the worktree directory. |
-| `branch` (3) | `string` | Branch checked out in the worktree. |
-| `head` (4) | `string` | HEAD commit hash when known. |
-
-### `ListWorktreesRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute). Required: without one the rpc fails with invalid_argument (the backend has no working directory of its own). |
-
-### `ListWorktreesResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `worktrees` (1) | `repeated Worktree` | Worktrees of the repository. |
-
-### `CreateWorktreeRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute). Required: without one the rpc fails with invalid_argument (the backend has no working directory of its own). |
-| `name` (2) | `string` | Worktree name; derived from the branch when empty. |
-| `branch` (3) | `string` | Branch to check out; created from the current HEAD when empty. |
-
-### `DeleteWorktreeRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `worktree` (1) | `string` | Worktree identifier to delete. |
-| `delete_branch` (2) | `bool` | Also delete the checked-out branch. |
-| `directory` (3) | `string` | Directory scope (absolute): the repository the worktree belongs to. Required: without one the rpc fails with invalid_argument. |
-
-### `ResetWorktreeRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `worktree` (1) | `string` | Worktree identifier to reset. |
-| `directory` (2) | `string` | Directory scope (absolute): the repository the worktree belongs to. Required: without one the rpc fails with invalid_argument. |
-
 ## Enums
 
 ### `AgentEffortSource`
@@ -3371,17 +3182,6 @@ Authentication state of a provider route.
 | `AUTH_STATUS_AUTH_REQUIRED` | 3 | Credentials missing; provider requires them. |
 | `AUTH_STATUS_AUTH_REJECTED` | 4 | Credentials present but rejected by the provider. |
 | `AUTH_STATUS_NOT_APPLICABLE` | 5 | Auth does not apply to this route kind. |
-
-### `DirEntryKind`
-
-Kind of a directory entry.
-
-| Value | Number | Description |
-|---|---|---|
-| `DIR_ENTRY_KIND_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
-| `DIR_ENTRY_KIND_FILE` | 1 | A regular file. |
-| `DIR_ENTRY_KIND_DIRECTORY` | 2 | A subdirectory. |
-| `DIR_ENTRY_KIND_SYMLINK` | 3 | A symbolic link. |
 
 ### `InteractionType`
 

@@ -29,8 +29,8 @@ boundary; do not replace them with generic checklist prose.
 
 - The route may await storage/projection work required to admit the request.
 - The route must not await optional provider streams before responding.
-- Auto-title and similar optional follow-up work must run in a background task or be driven by a separate worker path.
-- The event log remains authoritative: background follow-up state changes must still write normal events such as `SessionTitled` through `SessionEngine` helpers.
+- Auto-title and similar optional follow-up work must run in a background task or be driven by a separate worker path (session titles run in the `hya/session-title` bundle's `TitleService`, queued from an `event` hook).
+- The event log remains authoritative: background follow-up state changes must still write normal events such as `SessionTitled` (through `SessionEngine` helpers, or `HostSessionStore::append_events` from a bundle).
 
 ### 4. Validation & Error Matrix
 
@@ -43,7 +43,7 @@ boundary; do not replace them with generic checklist prose.
 
 - Good: a pending title provider cannot block `POST /v1/sessions/{session}/turns`; transcript reads can still show the admitted unfinished assistant state.
 - Base: title generation eventually writes `SessionTitled` after the prompt response when the provider completes.
-- Bad: awaiting `auto_title_session(...)` or another optional provider call inside the prompt handler before sending the HTTP response.
+- Bad: awaiting a title call or another optional provider call inside the prompt handler before sending the HTTP response.
 
 ### 6. Tests Required
 
@@ -57,7 +57,7 @@ boundary; do not replace them with generic checklist prose.
 
 ```rust
 admit_prompt(&state, session, request).await?;
-state.engine.auto_title_session(session, model).await?;
+generate_title(&runtime, session).await?;
 Ok(Json(response))
 ```
 
@@ -65,10 +65,8 @@ Ok(Json(response))
 
 ```rust
 let response = admit_prompt(&state, session, request).await?;
-let engine = state.engine.clone();
-tokio::spawn(async move {
-    let _ = engine.auto_title_session(session, model).await;
-});
+// The title service queued the call from the turn's `MessageStarted` event
+// and runs it on its own task; the route never waits for it.
 Ok(Json(response))
 ```
 
@@ -417,7 +415,7 @@ engine.refresh_runtime(|candidate| {
   (`ubuntu-22.04`), `aarch64-unknown-linux-gnu` (`ubuntu-22.04-arm`),
   `aarch64-apple-darwin` (`macos-15`).
 - Unified archive per target: `hya-<version>-<target>.tar.gz` with `bin/hya`,
-  the thirteen first-party bundles, the Argus example bundle, Bun,
+  the twenty-one first-party bundles, the Argus example bundle, Bun,
   `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and
   `lib/hya/tui-sdk`.
 - Installer: releases publish no installer script. `scripts/hya-install.sh`
@@ -452,7 +450,7 @@ cargo run -p xtask -- release-rehearsal \
 - Third-party release actions are pinned to immutable commit SHAs.
 - The publishing job uses the `release` environment so repository settings can
   require manual approval.
-- Unified release payload includes `bin/hya`, the thirteen first-party bundles
+- Unified release payload includes `bin/hya`, the twenty-one first-party bundles
   under `bundles/`, the Argus example bundle, Bun, and production
   `lib/hya/{bun-adapter,claude-adapter,tui,tui-web,tui-sdk}`.
 - The rehearsal requires the explicit `--no-publish` guard, builds and packages

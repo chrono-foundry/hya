@@ -16,7 +16,7 @@ and directory map, see [Repository & Crate Map](../../../docs/architecture/codeb
 
 | Guide | Description | Status |
 |-------|-------------|--------|
-| [Repository & Crate Map](../../../docs/architecture/codebase-map.md) | Workspace crate layout, 25 registry tools, 13 first-party bundles, and dependency DAG | Current |
+| [Repository & Crate Map](../../../docs/architecture/codebase-map.md) | Workspace crate layout, 25 registry tools, 21 first-party bundles, and dependency DAG | Current |
 | [Database Guidelines](./database-guidelines.md) | SQLite, event-log, admission, and migration contracts | Current |
 | [Error Handling](./error-handling.md) | Typed store/core/tool errors and fail-closed patterns | Current |
 | [Quality Guidelines](./quality-guidelines.md) | Executable backend quality and release contracts | Current |

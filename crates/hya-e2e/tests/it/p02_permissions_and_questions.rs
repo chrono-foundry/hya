@@ -1,6 +1,7 @@
 //! T1.7, T1.8, T2.32–T2.34 — permissions (`once`/`reject`/`always`/mid-session `yolo`),
 //! ADR-0026 multi-root Project `ExternalDirectory` scope + `bash` cwd exemption,
-//! `--yolo` bypass, and `ask_user` / legacy `question` interaction plane.
+//! `--yolo` bypass, `ask_user` / legacy `question` interaction plane, and the direct
+//! shell turn's own approval against Deny rules, full and bare plus `hya/direct-shell`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -437,4 +438,68 @@ async fn yolo_external_directory_and_questions() {
         q_text.contains("QUESTION_ANSWERED") && q_text.contains("ALIAS_ANSWERED"),
         "both ask_user and legacy question must complete: {q_text:?}"
     );
+}
+
+/// A `ShellTurn` is approved as the user's own command, but a configured Deny
+/// rule still blocks it; both hold with every builtin bundle and with a bare
+/// profile enabling only `hya/direct-shell`, the bundle that runs `!`.
+#[tokio::test]
+async fn direct_shell_turn_honours_deny_full_and_bare_plus_direct_shell() {
+    for bare in [false, true] {
+        let mut env = E2eEnvBuilder::new()
+            .agent(if bare { "hya-bare" } else { "hya-main" })
+            .yolo(false)
+            .permission_model("default")
+            .build()
+            .await
+            .expect("e2e env");
+        let config = env.backend.xdg_config_home.join("hya/config.yaml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let denied = text.replace(
+            "  rules: []\n",
+            "  rules:\n    - target: command\n      selector: \"^printf denied\"\n      permission: deny\n",
+        );
+        assert_ne!(text, denied, "config has an empty rule list");
+        let denied = if bare {
+            denied + "bundles:\n  builtin:\n    profile: bare\n    enable: [hya/direct-shell]\n"
+        } else {
+            denied
+        };
+        std::fs::write(&config, denied).unwrap();
+        env.reopen().expect("reopen with the deny rule");
+        let session = env.create_session().await.expect("session");
+        let shell = |command: &str| {
+            let body = json!({ "shell": { "command": command } });
+            let path = format!("/v2/sessions/{session}/turns");
+            let env = &env;
+            async move {
+                tokio::time::timeout(Duration::from_secs(30), env.post_json(&path, &body))
+                    .await
+                    .expect("the user's own command never waits on an ask")
+                    .expect("shell turn")
+            }
+        };
+
+        shell("printf denied > denied.txt").await;
+        assert!(
+            !env.project_path("denied.txt").exists(),
+            "bare={bare}: Deny blocks the user's command"
+        );
+        let events = env.events(session, None).await.expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|env_evt| matches!(env_evt.event, Event::ToolError { .. })),
+            "bare={bare}: {}",
+            env.diagnostics()
+        );
+
+        shell("printf ok > ok.txt").await;
+        assert_eq!(
+            env.read_project_file("ok.txt").unwrap(),
+            "ok",
+            "bare={bare}: {}",
+            env.diagnostics()
+        );
+    }
 }

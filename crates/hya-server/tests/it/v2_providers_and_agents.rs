@@ -18,8 +18,8 @@ use hya_proto::{
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, ModelCatalogSource,
     Provider, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
-    ProviderCatalogSource, ProviderCatalogState, ProviderError, ProviderKind, ProviderModel,
-    ProviderRouter, ReasoningEffort,
+    ProviderCatalogSource, ProviderCatalogState, ProviderError, ProviderModel, ProviderRouter,
+    ReasoningEffort,
 };
 use hya_server::{
     AGENT_MODEL_CONFIGURED, AGENT_MODEL_CONTROL_FAILURE, AGENT_MODEL_UNAVAILABLE,
@@ -27,7 +27,7 @@ use hya_server::{
     AgentModelEffective, AgentModelIdentity, AgentModelSource, AgentModelState, AppState,
     PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
     ProviderControlFuture, ProviderDiscoveryReport, ProviderKeySource, ProviderModelOverride,
-    ProviderSettings, ProviderUpsert, router,
+    ProviderProtocol, ProviderSettings, ProviderUpsert, router,
 };
 use hya_store::{OwnerRunId, SessionStore};
 use hya_tool::{PermissionPlane, PermissionRules};
@@ -100,6 +100,20 @@ impl ProviderControl for FakeProviderControl {
                 },
             ])
         })
+    }
+    fn list_protocols(&self) -> Vec<ProviderProtocol> {
+        vec![
+            ProviderProtocol {
+                kind: "acme-wire".into(),
+                description: "Acme wire".into(),
+                supports_oauth: true,
+            },
+            ProviderProtocol {
+                kind: "openai".into(),
+                description: "OpenAI Chat Completions".into(),
+                supports_oauth: false,
+            },
+        ]
     }
     fn set_key(&self, id: String, key: String) -> ProviderControlFuture<'_, ProviderChange> {
         self.record(ProviderCall::SetKey(id, key));
@@ -232,14 +246,18 @@ async fn provider_state(control: Option<Arc<FakeProviderControl>>) -> AppState {
             vec![
                 ProviderCatalogState {
                     provider_id: "acme".into(),
-                    kind: ProviderKind::OpenAiCompatible,
+                    kind: "openai".into(),
+                    supports_oauth: false,
+                    min_output_tokens: 1,
                     source: ProviderCatalogSource::Discovered,
                     auth: ProviderAuthState::Unauthenticated,
                     result: ProviderCatalogResult::Models,
                 },
                 ProviderCatalogState {
                     provider_id: "empty".into(),
-                    kind: ProviderKind::Anthropic,
+                    kind: "anthropic".into(),
+                    supports_oauth: false,
+                    min_output_tokens: 1,
                     source: ProviderCatalogSource::None,
                     auth: ProviderAuthState::Unauthenticated,
                     result: ProviderCatalogResult::Unavailable,
@@ -293,6 +311,15 @@ async fn providers_models_mutations_validation_and_test_probe() {
             &json!(3)
         )
     );
+    // The registered kinds ride on every page (protojson omits `false`).
+    let protocols = json!([
+        {"kind": "acme-wire", "description": "Acme wire", "supportsOauth": true},
+        {"kind": "openai", "description": "OpenAI Chat Completions"},
+    ]);
+    assert_eq!(list["protocols"], protocols);
+    let page = ok_get(&app, "/v2/providers?page.limit=1").await;
+    assert_eq!(page["providers"].as_array().map(Vec::len), Some(1));
+    assert_eq!(page["protocols"], protocols);
     let detail = ok_get(&app, "/v2/providers/acme").await;
     let vendor = detail["models"]
         .as_array()

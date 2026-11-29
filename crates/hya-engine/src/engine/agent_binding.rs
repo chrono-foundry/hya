@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_proto::{AgentName, ModelRef};
+use hya_proto::{AgentName, ModelRef, SessionId};
 use hya_provider::ReasoningEffort;
 use hya_tool::{AgentDef, ResolvedTool};
 
-use super::SessionEngine;
+use super::{
+    SessionEngine, SideCallOptions, projection_workdir, side_call_options_from_definition,
+};
 use crate::agent_catalog::AgentDefinition;
 use crate::runtime_registry::CompiledResourceView;
 use crate::{AgentResourcePolicy, CoreError, TurnBinding};
@@ -39,6 +41,36 @@ impl SessionEngine {
         agent_from_definition(base, stable_id, binding)
     }
 
+    /// The prompt, effective model, and reasoning of `agent` for a one-off
+    /// model call in `session`: its configured model or category, else its
+    /// eligible remembered preference. `None` when the session's binding
+    /// resolves no `agent`; any agent it resolves answers, private ones too.
+    ///
+    /// # Errors
+    /// The session is unknown or has no workdir, or binding it fails.
+    pub async fn agent_call_options(
+        &self,
+        session: SessionId,
+        agent: &str,
+    ) -> Result<Option<SideCallOptions>, CoreError> {
+        let projection = self.store.read_projection_shared(session).await?;
+        let workdir = projection_workdir(&projection)
+            .ok_or_else(|| CoreError::Invalid(format!("session has no workdir: {session}")))?;
+        drop(projection);
+        let router = self.provider_router();
+        let binding = self
+            .bind_session_runtime_with_router(session, &workdir, &router)
+            .await?;
+        Ok(binding.resolve_agent(agent).map(|definition| {
+            side_call_options_from_definition(
+                &definition,
+                &self.model_categories,
+                binding.agent_model_preference(definition.stable_id),
+                &|model| router.resolve(model).is_some(),
+            )
+        }))
+    }
+
     /// Build the caller's authorized spawn roster for tools.
     ///
     /// # Errors
@@ -64,15 +96,6 @@ impl SessionEngine {
             .agent_resource_policy(stable_id)
             .map_err(CoreError::bundle)
     }
-}
-
-pub(crate) fn effective_agent_for_binding(
-    agent: &AgentSpec,
-    stable_id: &str,
-    binding: &TurnBinding,
-    guidance: Option<&str>,
-) -> Result<(AgentSpec, Arc<CompiledResourceView>), CoreError> {
-    effective_agent_for_binding_with_sidecar_tools(agent, stable_id, binding, guidance, &[])
 }
 
 pub(crate) fn effective_agent_for_binding_with_sidecar_tools(

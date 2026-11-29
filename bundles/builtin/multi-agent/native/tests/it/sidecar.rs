@@ -445,8 +445,7 @@ async fn recovery_rebuilds_the_members_sidecar_before_its_queued_mail() {
         .unwrap();
 
     let mut observed = h.provider.requests.subscribe();
-    let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()))
-        .with_auto_title(false);
+    let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()));
     h.built.resume_interrupted(&state).await.unwrap();
     control.started().await;
     let request = request_for(&mut observed, child).await;

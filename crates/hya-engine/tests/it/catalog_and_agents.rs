@@ -47,8 +47,7 @@ use hya_engine::{
 };
 use hya_proto::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
-    PartProjection, ProjectId, Role, SessionId, SessionKind, TokenUsage, ToolName, ToolPartState,
-    ToolSchema, UsagePurpose,
+    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -270,7 +269,6 @@ struct RecordingProvider {
     per_session_tools: bool,
     first_round_tools: Vec<(String, Value)>,
     finish: FinishReason,
-    usage: Option<TokenUsage>,
     max_context: u32,
     only_model: Option<&'static str>,
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -285,7 +283,6 @@ impl RecordingProvider {
             per_session_tools: false,
             first_round_tools: Vec::new(),
             finish: FinishReason::Stop,
-            usage: None,
             max_context: 200_000,
             only_model: None,
             gate: None,
@@ -293,10 +290,6 @@ impl RecordingProvider {
     }
     fn with_finish(mut self: Arc<Self>, finish: FinishReason) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().finish = finish;
-        self
-    }
-    fn with_usage(mut self: Arc<Self>, usage: TokenUsage) -> Arc<Self> {
-        Arc::get_mut(&mut self).unwrap().usage = Some(usage);
         self
     }
     fn with_first_tools(
@@ -401,7 +394,7 @@ impl Provider for RecordingProvider {
                 message,
                 role: Role::Assistant,
                 finish: self.finish,
-                tokens: self.usage,
+                tokens: None,
                 cause: None,
             }),
         ])))
@@ -863,7 +856,7 @@ fn agent_catalog_private_and_first_party_agent_runs() {
 // ===========================================================================
 
 #[tokio::test]
-async fn fixed_system_title_prompt_model_guidance_and_usage() {
+async fn title_agent_call_options_resolve_prompt_and_remembered_model() {
     let title_prompt = support::core_agents().bundles()[0]
         .agents()
         .iter()
@@ -872,16 +865,7 @@ async fn fixed_system_title_prompt_model_guidance_and_usage() {
         .unwrap();
     let dir = TestDir::new("fixed-title");
     std::fs::write(dir.path().join("AGENTS.md"), "ORDINARY_GUIDANCE_MARKER").unwrap();
-
-    let usage = TokenUsage {
-        input: 21,
-        output: 8,
-        reasoning: 0,
-        cache_read: 4,
-        cache_write: 1,
-        reasoning_unknown: true,
-    };
-    let provider = RecordingProvider::new().with_usage(usage);
+    let provider = RecordingProvider::new();
     let engine = eng_with(builtin_only_catalog(), provider.clone()).await;
 
     let binding = engine.bind_runtime(dir.path()).unwrap();
@@ -904,78 +888,27 @@ async fn fixed_system_title_prompt_model_guidance_and_usage() {
     );
     assert!(binding.resolve_spawn("hya-main", "hya-title").is_err());
 
+    // A private agent answers with its own prompt only; no model is
+    // configured, so the caller picks one.
     let s1 = create_root_session(&engine, "hya-main", "session-fallback", dir.path()).await;
-    engine
-        .admit_user_prompt(s1, "debug 500s".into())
-        .await
-        .unwrap();
-    assert!(
-        engine
-            .auto_title_session(s1, &ModelRef::new("session-fallback"))
-            .await
-            .unwrap()
-    );
-
-    let reqs = provider.requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].system.as_deref(), Some(title_prompt));
-    assert!(
-        !reqs[0]
-            .system
-            .as_deref()
-            .unwrap()
-            .contains("ORDINARY_GUIDANCE_MARKER")
-    );
-    assert_eq!(
-        (
-            reqs[0].model.as_str(),
-            reqs[0].reasoning,
-            reqs[0].tools.is_empty(),
-            reqs[0].messages.len()
-        ),
-        ("session-fallback", None, true, 1)
-    );
-
-    let records: Vec<_> = engine
-        .replay(s1)
+    let options = engine
+        .agent_call_options(s1, "hya-title")
         .await
         .unwrap()
-        .into_iter()
-        .filter_map(|e| match e.event {
-            Event::UsageRecorded {
-                message,
-                step,
-                model,
-                purpose,
-                tokens,
-                ..
-            } => Some((message, step, model, purpose, tokens)),
-            _ => None,
-        })
-        .collect();
+        .unwrap();
     assert_eq!(
-        records,
-        vec![(
-            None,
-            None,
-            ModelRef::new("session-fallback"),
-            UsagePurpose::Title,
-            usage
-        )]
+        (options.system.as_deref(), options.model, options.reasoning),
+        (Some(title_prompt), None, None)
     );
-    let proj = engine.read_projection(s1).await.unwrap();
-    assert_eq!(
-        proj.session
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::Assistant)
-            .count(),
-        0
+    assert!(
+        engine
+            .agent_call_options(s1, "missing-agent")
+            .await
+            .unwrap()
+            .is_none()
     );
-    let tu = proj.session.usage.by_purpose[&UsagePurpose::Title];
-    assert_eq!((tu.prompt(), tu.output, tu.rounds), (26, 8, 1));
 
-    // Eligible remembered preference overrides caller fallback model.
+    // An eligible remembered preference becomes the agent's model.
     engine
         .runtime_registry()
         .publish_agent_model_preferences(BTreeMap::from([(
@@ -983,21 +916,16 @@ async fn fixed_system_title_prompt_model_guidance_and_usage() {
             ModelRef::new("remembered/title"),
         )]));
     let s2 = create_root_session(&engine, "hya-main", "session-fallback", dir.path()).await;
-    engine.admit_user_prompt(s2, "hello".into()).await.unwrap();
-    engine
-        .auto_title_session(s2, &ModelRef::new("session-fallback"))
+    let options = engine
+        .agent_call_options(s2, "hya-title")
         .await
+        .unwrap()
         .unwrap();
-    let reqs = provider.requests();
     assert_eq!(
-        (
-            reqs.len(),
-            reqs[1].model.as_str(),
-            reqs[1].system.as_deref(),
-            reqs[1].reasoning
-        ),
-        (2, "remembered/title", Some(title_prompt), None)
+        (options.system.as_deref(), options.model),
+        (Some(title_prompt), Some(ModelRef::new("remembered/title")))
     );
+    assert!(provider.requests().is_empty());
 }
 
 #[tokio::test]
@@ -3383,7 +3311,7 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
     );
     assert_eq!(c_a.load(Ordering::SeqCst), 1);
 
-    // Part B: run_turn and run_shell each refresh once at entry.
+    // Part B: run_turn and run_user_tool_call each refresh once at entry.
     let c_turn = Arc::new(AtomicUsize::new(0));
     let eng_t = eng_with(
         builtin_only_catalog(),
@@ -3422,15 +3350,15 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
         c_shell.clone(),
         test_catalog(&[("installed-agent", AgentRole::Main, &[])]),
     ));
-    let (_, fin) = eng_s
-        .run_shell(
-            s_s,
-            &agent_spec("hya-task", "fake", dir.path()),
-            "printf catalog-refresh-shell".into(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let (_, fin) = support::user_bash(
+        &eng_s,
+        s_s,
+        &agent_spec("hya-task", "fake", dir.path()),
+        "printf catalog-refresh-shell".into(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         (fin, c_shell.load(Ordering::SeqCst)),
         (FinishReason::Stop, 1)

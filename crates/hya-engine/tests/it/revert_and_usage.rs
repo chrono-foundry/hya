@@ -293,16 +293,15 @@ async fn bash_git_and_concurrent_edit_revert_and_redo() {
     std::fs::write(canon.join("dirty.txt"), "d0").unwrap();
     let fx = revert_fixture(&canon, Vec::new()).await;
 
-    let (shell_msg, finish) = fx
-        .engine
-        .run_shell(
-            fx.session,
-            &fx.agent,
-            "rm orig.txt && printf new > made.txt && printf d1 > dirty.txt".into(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let (shell_msg, finish) = support::user_bash(
+        &fx.engine,
+        fx.session,
+        &fx.agent,
+        "rm orig.txt && printf new > made.txt && printf d1 > dirty.txt".into(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(finish, FinishReason::Stop);
     let projection = fx.engine.store().read_projection(fx.session).await.unwrap();
     let msg = projection
@@ -348,7 +347,8 @@ async fn bash_git_and_concurrent_edit_revert_and_redo() {
     git_cmd(&canon2, &["commit", "-q", "-m", "init"]);
     let fx2 = revert_fixture(&canon2, Vec::new()).await;
 
-    let shell = fx2.engine.run_shell(
+    let shell = support::user_bash(
+        &fx2.engine,
         fx2.session,
         &fx2.agent,
         "touch ready; while [ ! -f release ]; do sleep 0.01; done".into(),
@@ -1302,8 +1302,7 @@ fn token_accounting_modes_cache_anchor_and_tool_payloads() {
 }
 
 #[test]
-fn reasoning_replay_estimation_matches_route_policies_and_anthropic_encoder() {
-    use hya_provider::{AnthropicMessagesProtocol, Protocol};
+fn reasoning_replay_estimation_matches_route_policies() {
     let reasoning = |text: &str, signed: bool| Part::Reasoning {
         id: PartId::new(),
         text: text.into(),
@@ -1353,44 +1352,4 @@ fn reasoning_replay_estimation_matches_route_policies_and_anthropic_encoder() {
         accounting.estimate_with_reasoning_policy(&with_chat, ReasoningReplayPolicy::None)
             + chat_replayed
     );
-
-    // Anthropic encoder and estimator agree on replayed thinking blocks.
-    let turn_start = hya_provider::current_turn_start(&messages);
-    let counted: Vec<String> = messages
-        .iter()
-        .enumerate()
-        .flat_map(|(i, m)| match m {
-            Message::Assistant { parts, .. } => parts
-                .iter()
-                .filter(|p| ReasoningReplayPolicy::SignedCurrentTurn.replays(turn_start, i, p))
-                .filter_map(|p| match p {
-                    Part::Reasoning { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        })
-        .collect();
-    let body = AnthropicMessagesProtocol
-        .encode(&CompletionRequest {
-            model: ModelRef::new("test/model"),
-            system: None,
-            messages,
-            tools: Vec::new(),
-            temperature: None,
-            max_output_tokens: Some(64),
-            reasoning: None,
-            headers: Default::default(),
-        })
-        .unwrap();
-    let emitted: Vec<String> = body["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
-        .filter(|b| b["type"] == "thinking")
-        .map(|b| b["thinking"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(emitted, counted);
-    assert_eq!(emitted, vec!["c".repeat(400)]);
 }

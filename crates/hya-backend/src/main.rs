@@ -15,7 +15,6 @@ mod agent_cmd;
 mod auth_cmd;
 mod bridge;
 mod bundle_cli;
-mod bundle_cmd;
 mod cli_args;
 mod daemon;
 mod db_lock;
@@ -886,7 +885,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Agent { command }) => agent_cmd::run(command, bare),
         Some(Command::Bundle { command }) => {
-            bundle_cmd::run(command, absolute_db(resolve_interactive_db(&db))).await
+            hya_bundle_tooling::cli::run(
+                command,
+                absolute_db(resolve_interactive_db(&db)),
+                &daemon::find_backend,
+            )
+            .await
         }
         Some(Command::Models {
             provider,
@@ -907,7 +911,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let mut runtime = resolve_runtime(model).await;
+            let mut runtime = resolve_runtime(model, hya_app::RuntimeFlags::default()).await?;
             if let Some(refreshed) = &refreshed {
                 runtime
                     .pending_discovery
@@ -922,6 +926,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     config::DiscoverMode::Always,
                     runtime.catalog.as_ref(),
                     &runtime.router,
+                    &runtime.kinds,
                 )
                 .await
                 .context("refresh provider catalog")?;
@@ -1021,16 +1026,19 @@ mod tests {
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model_pure("hya/offline", None);
+        // The root prompt's title call would take one of the two awaited requests.
+        let mut settings = config::EngineSettings::default();
+        settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
+            disable: vec!["hya/session-title".into()],
+            ..hya_bundle::BuiltinBundleSelection::full()
+        });
         let mut built = hya_app::build_session_engine_pure(
             SessionStore::connect_memory().await.unwrap(),
             router,
             &agent,
             Default::default(),
             Vec::new(),
-            (
-                InvocationPolicy::default(),
-                config::EngineSettings::default(),
-            ),
+            (InvocationPolicy::default(), settings),
         )
         .await
         .unwrap();

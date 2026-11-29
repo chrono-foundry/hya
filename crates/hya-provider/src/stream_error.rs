@@ -26,7 +26,8 @@ const MAX_IN_STREAM_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// `error` is the error object (or string) itself; `frame` is the whole SSE
 /// frame, consulted for a top-level retry hint. `fallback` is the message used
 /// when the payload carries none.
-pub(crate) fn classify_error_frame(error: &Value, frame: &Value, fallback: &str) -> ProviderError {
+#[must_use]
+pub fn classify_error_frame(error: &Value, frame: &Value, fallback: &str) -> ProviderError {
     let message = error
         .get("message")
         .and_then(Value::as_str)

@@ -21,7 +21,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::HostError;
-use crate::host::HostRuntime;
+use crate::host::{HostRuntime, TurnOutcome};
 
 // ---------------------------------------------------------------------------
 // NativeService
@@ -115,7 +115,8 @@ pub enum HookPoint {
     SessionStart,
     /// Observe session closure/archive (`session.end`).
     SessionEnd,
-    /// Rewrite shell command text before execution (`command.execute.before`).
+    /// Rewrite command text before admission, or claim the `!` command
+    /// (`command.execute.before`).
     CommandExecuteBefore,
     /// Rewrite user prompt text before admission (`message.user.before`).
     MessageUserBefore,
@@ -388,17 +389,41 @@ pub struct NativeSessionLifecycleInput {
     pub session: SessionId,
 }
 
+/// Command name of a `/v2` shell turn on `command.execute.before`. Its
+/// `arguments` and `text` are the user's shell command line; a hook may
+/// rewrite the text, and a hook that claims it runs the text.
+pub const SHELL_COMMAND: &str = "!";
+
 /// Input passed to `command.execute.before` native hooks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeCommandBeforeInput {
     /// Session running the command.
     pub session: SessionId,
-    /// Command name.
+    /// Command name ([`SHELL_COMMAND`] for a shell turn).
     pub command: String,
     /// Argument string.
     pub arguments: String,
     /// Full command text.
     pub text: String,
+}
+
+/// Outcome returned by `command.execute.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NativeCommandBeforeOutcome {
+    /// Continue with the (possibly rewritten) command text.
+    Continue {
+        /// Command text for later hooks and admission.
+        text: String,
+    },
+    /// The hook ran the command itself as a turn of the session: later hooks
+    /// are skipped and the host admits nothing. The host accepts a claim only
+    /// for [`SHELL_COMMAND`], which has no other runner; a claimed slash
+    /// command fails its admission.
+    Handled {
+        /// The turn the hook ran, or why it could not run.
+        turn: Result<TurnOutcome, HostError>,
+    },
 }
 
 /// Input passed to `message.user.before` native hooks.
@@ -632,12 +657,13 @@ pub trait NativeHook: Send + Sync {
         Ok(())
     }
 
-    /// Rewrite shell command text before execution (`command.execute.before`).
+    /// Rewrite command text before admission, or claim and run the command
+    /// (`command.execute.before`).
     async fn command_execute_before(
         &self,
         input: NativeCommandBeforeInput,
-    ) -> Result<String, HostError> {
-        Ok(input.text)
+    ) -> Result<NativeCommandBeforeOutcome, HostError> {
+        Ok(NativeCommandBeforeOutcome::Continue { text: input.text })
     }
 
     /// Rewrite user text before message admission (`message.user.before`).

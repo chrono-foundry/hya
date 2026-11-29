@@ -52,6 +52,10 @@ describe("Provider View (/key)", () => {
     await app.type("gw")
     await app.press("RETURN")
     await app.waitForText("Add provider · 2/4")
+    // The protocol choices are the kinds the server lists, `openai` preselected.
+    await app.waitForText(/○ 1\. anthropic\s+Anthropic Messages/)
+    await app.waitForText(/● 2\. openai\s+OpenAI Chat Completions/)
+    await app.waitForText(/○ 3\. openai-codex\s+OAuth · ChatGPT Codex subscription/)
     await app.press("RETURN") // openai
     await app.waitForText("Add provider · 3/4")
     await app.type("ftp://bad")

@@ -20,6 +20,7 @@ use crate::runtime_registry::CompiledResourceView;
 use crate::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
 use crate::{AgentResourcePolicy, TurnBinding};
 
+mod bash_artifact;
 mod driven;
 #[cfg(test)]
 mod driven_tests;
@@ -35,6 +36,7 @@ mod route_retry_test;
 mod tool_gate;
 
 pub use driven::{DrivenTurn, DrivenTurnEnd, FencedSidecars};
+pub(super) use hooks::UserCall;
 pub use messages::advertise_tool;
 use messages::{AttachmentData, attachment_blobs, filtered_tool_schemas};
 pub use route::{ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute};
@@ -68,6 +70,8 @@ struct TurnExecution<'a> {
     rebind: Option<TurnRebindInputs<'a>>,
     /// Per-turn fallback holding last successful SQL preference reads.
     effort_fallback: super::TurnEffortFallback,
+    /// The user's own call, which this turn's one round carries.
+    user_call: Option<UserCall>,
 }
 
 /// What a Root activation retains so a round-boundary rebind can recompile.
@@ -97,6 +101,9 @@ pub(crate) struct TurnRequestContext<'a> {
     /// The prompt this turn's caller admitted for it. Only a turn that owns
     /// its prompt answers it when it ends before its assistant message starts.
     admitted_prompt: Option<MessageId>,
+    /// The user's own call, run as the turn's one round instead of a model
+    /// round.
+    user_call: Option<UserCall>,
 }
 
 impl<'a> TurnRequestContext<'a> {
@@ -118,6 +125,7 @@ impl<'a> TurnRequestContext<'a> {
             ran_known_tool: None,
             lease: None,
             admitted_prompt: None,
+            user_call: None,
         }
     }
 
@@ -131,9 +139,14 @@ impl<'a> TurnRequestContext<'a> {
         self.admitted_prompt = prompt;
         self
     }
+
+    pub(super) fn with_user_call(mut self, call: UserCall) -> Self {
+        self.user_call = Some(call);
+        self
+    }
 }
 
-enum TurnActivation {
+pub(super) enum TurnActivation {
     Root,
     Bound(TurnBinding),
     Resolved {
@@ -599,14 +612,17 @@ impl SessionEngine {
     /// used as-is; otherwise the claim queues behind an active turn and a
     /// cancel (or drain) while queued ends the request as `Cancelled`,
     /// answering the prompt it admitted, if any, without executing the turn.
-    async fn run_turn_with_external_dirs_and_claim(
+    pub(super) async fn run_turn_with_external_dirs_and_claim(
         &self,
         session: SessionId,
         agent: &AgentSpec,
         activation: TurnActivation,
         mut request: TurnRequestContext<'_>,
     ) -> Result<FinishReason, CoreError> {
-        let message = MessageId::new();
+        let message = request
+            .user_call
+            .as_ref()
+            .map_or_else(MessageId::new, |call| call.message);
         let lease = match request.lease.take() {
             Some(lease) if lease.session() == session => lease,
             Some(_) => {
@@ -749,6 +765,7 @@ impl SessionEngine {
             ran_known_tool,
             lease: _,
             admitted_prompt: _,
+            user_call,
         } = request;
         self.validate_actor_claim(actor_claim).await?;
         let router = self.provider_router();
@@ -912,6 +929,12 @@ impl SessionEngine {
                 &agent,
             );
             drop(projection);
+            // No agent or model authored the user's own call.
+            let (agent_attribution, model_attribution) = if user_call.is_some() {
+                (None, None)
+            } else {
+                (Some(stable_id), Some(requested_model))
+            };
             let message_guard = self.turn_gate.message_guard(session).await;
             if cancel.is_cancelled() {
                 return Ok(FinishReason::Cancelled);
@@ -923,8 +946,8 @@ impl SessionEngine {
                     session,
                     message,
                     role: Role::Assistant,
-                    agent: Some(stable_id),
-                    model: Some(requested_model),
+                    agent: agent_attribution,
+                    model: model_attribution,
                 },
             )
             .await?;
@@ -951,6 +974,7 @@ impl SessionEngine {
                     sidecar_hooks,
                 }),
                 effort_fallback,
+                user_call,
             };
             let mut rounds = Box::pin(self.run_turn_rounds(session, message, &agent, execution));
             if let Some(loss_token) = sidecar_loss {

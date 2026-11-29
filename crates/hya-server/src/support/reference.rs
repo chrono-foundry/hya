@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use hya_proto::AgentName;
 use std::sync::Arc;
 
 use hya_engine::{AgentSpec, CoreError};
@@ -163,16 +162,13 @@ async fn render_reference_guidance(st: &ServerState, workdir: &Path) -> Option<S
     Some(lines.join("\n"))
 }
 
-/// Resolve the Agent metadata for a synthetic shell turn and persist any
-/// client model override.
-///
-/// Re-homed from the retired legacy command routes; drives shell message
-/// attribution for `/v2` shell turns.
-pub(crate) async fn shell_agent(
+/// Persist a shell turn's client model selection for session continuity.
+/// The turn itself runs under the session's agent and records no model.
+pub(crate) async fn keep_shell_model(
     st: &crate::ServerState,
     session: SessionId,
     req: &hya_api::v2::ShellTurn,
-) -> Result<hya_engine::AgentSpec, crate::ApiError> {
+) -> Result<(), CoreError> {
     if let Some(model) = &req.model {
         let provider = model.provider_id.trim();
         let model_id = model.model_id.trim();
@@ -185,10 +181,5 @@ pub(crate) async fn shell_agent(
                 .await?;
         }
     }
-    let mut turn = session_agent_with_guidance(st, session, None).await?;
-    let agent = req.agent.trim();
-    if !agent.is_empty() {
-        turn.agent.name = AgentName::new(agent);
-    }
-    Ok(turn.agent)
+    Ok(())
 }

@@ -427,15 +427,15 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
     let before = seen.lock().unwrap().len();
     for mode in ["acme/approver/careful", "manual", "yolo"] {
         engine.set_permission_mode(root, mode).await.unwrap();
-        let (_, finish) = engine
-            .run_shell(
-                child,
-                &agent,
-                "printf other".into(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let (_, finish) = support::user_bash(
+            &engine,
+            child,
+            &agent,
+            "printf other".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(finish, FinishReason::Stop);
         assert!(asks.try_recv().is_err());
     }

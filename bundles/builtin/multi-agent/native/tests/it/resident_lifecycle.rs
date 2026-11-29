@@ -503,7 +503,6 @@ async fn restore_prompt_precedes_queued_recovered_main_work() {
     support::lifecycle::crash_seed_if_requested(test, true).await;
     let mut h = support::lifecycle::crashed_team(test).await;
     let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()))
-        .with_auto_title(false)
         .with_pure_guidance(true);
     let mut observed = h.provider.requests.subscribe();
     let restore_gate = Arc::new(Gate::default());
@@ -652,8 +651,7 @@ async fn start_recovered_preserves_actor_ended_during_restore() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()))
-        .with_auto_title(false);
+    let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()));
     h.built.resume_interrupted(&state).await.unwrap();
     let marker = h
         .provider

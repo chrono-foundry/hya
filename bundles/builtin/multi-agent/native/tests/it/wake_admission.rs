@@ -247,8 +247,7 @@ async fn a_client_prompt_meeting_a_wake_is_refused_unadmitted_and_the_next_is_an
         .await;
     assert_eq!(lead.await.unwrap().unwrap(), FinishReason::Stop);
     wake.arrived().await;
-    let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()))
-        .with_auto_title(false);
+    let state = hya_server::AppState::new(h.engine.clone(), Arc::new(h.agent.clone()));
     let app = hya_server::router(state);
 
     let refused = h.provider.script(vec![Round::text("never answered")]);

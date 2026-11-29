@@ -164,19 +164,74 @@ pub fn default_agent(workdir: PathBuf) -> Arc<AgentSpec> {
     })
 }
 
+/// Stands in for `hya/direct-shell`, which the server tests do not load:
+/// claims the `!` command and runs its text as the user's own `bash` call
+/// under the session's agent.
+#[derive(Default)]
+pub struct DirectShellStandIn(std::sync::OnceLock<std::sync::Weak<SessionEngine>>);
+
+#[async_trait]
+impl hya_engine::NativeHook for DirectShellStandIn {
+    fn id(&self) -> &str {
+        "direct-shell-stand-in"
+    }
+    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+        &[hya_runtime_abi::HookPoint::CommandExecuteBefore]
+    }
+    async fn command_execute_before(
+        &self,
+        input: hya_runtime_abi::NativeCommandBeforeInput,
+    ) -> Result<hya_runtime_abi::NativeCommandBeforeOutcome, hya_runtime_abi::HostError> {
+        use hya_runtime_abi::{HostError, NativeCommandBeforeOutcome, TurnOutcome};
+        if input.command != hya_runtime_abi::SHELL_COMMAND {
+            return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
+        }
+        let engine = self.0.get().and_then(std::sync::Weak::upgrade).unwrap();
+        let projection = engine.read_projection(input.session).await.unwrap();
+        let mut agent = (*default_agent(projection.session.workdir.unwrap().into())).clone();
+        if let Some(name) = projection.session.agent {
+            agent.name = name;
+        }
+        let turn = engine
+            .run_user_tool_call(
+                input.session,
+                &agent,
+                hya_proto::ToolName::new("bash"),
+                json!({ "command": input.text }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .map(|(message, finish)| TurnOutcome {
+                session: input.session,
+                message_id: Some(message),
+                finish_reason: Some(finish),
+                output_text: String::new(),
+                error: None,
+                route_outcomes: Vec::new(),
+            })
+            .map_err(|error| HostError::Internal(error.to_string()));
+        Ok(NativeCommandBeforeOutcome::Handled { turn })
+    }
+}
+
 pub fn engine_on<P: Provider + 'static>(
     store: SessionStore,
     provider: P,
     rules: PermissionRules,
 ) -> (Arc<SessionEngine>, mpsc::UnboundedReceiver<AskRequest>) {
     let (perm, asks) = PermissionPlane::new(rules);
-    let engine = Arc::new(SessionEngine::new(
-        store,
-        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        support::test_runtime(support::hashline_tools()),
-        perm,
-        EventBus::default(),
-    ));
+    let shell = Arc::new(DirectShellStandIn::default());
+    let engine = Arc::new(
+        SessionEngine::new(
+            store,
+            Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+            support::test_runtime(support::hashline_tools()),
+            perm,
+            EventBus::default(),
+        )
+        .with_hooks(shell.clone()),
+    );
+    shell.0.set(Arc::downgrade(&engine)).unwrap();
     (engine, asks)
 }
 

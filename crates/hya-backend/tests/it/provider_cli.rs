@@ -109,16 +109,28 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
             "--base-url",
             &srv.base,
             "--protocol",
-            "openai-chat",
+            "openai",
             "--api-key",
             "sk-wrong",
         ],
         "",
     )?;
     assert!(!bad.status.success() && combined_text(&bad).contains("rejected"));
+    // An unknown --protocol fails before any prompt.
+    let unknown = provider(&s, &["add", "--name", "x", "--protocol", "nope"], "")?;
+    assert!(
+        !unknown.status.success()
+            && combined_text(&unknown).contains("unknown provider kind `nope`"),
+        "{}",
+        combined_text(&unknown)
+    );
     assert!(!config(root).contains("bad:") && !root.join("config/hya/auth/bad.yaml").exists());
 
-    let add = provider(&s, &["add"], &format!("{}\n3\nsk-test\nfake\n", srv.base))?;
+    let add = provider(
+        &s,
+        &["add"],
+        &format!("{}\nopenai\nsk-test\nfake\n", srv.base),
+    )?;
     assert_success("provider add", &add);
     let out = combined_text(&add);
     assert!(out.contains("alpha") && out.contains("Saved provider `fake`"));
@@ -126,7 +138,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     let key_file = root.join("config/hya/auth/fake.yaml");
     assert!(
         yaml.contains("fake:")
-            && yaml.contains("kind: anthropic")
+            && yaml.contains("kind: openai")
             && !yaml.contains("sk-test")
             && fs::read_to_string(&key_file)?.contains("sk-test")
     );
@@ -146,7 +158,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     let listed = String::from_utf8(provider(&s, &["list"], "")?.stdout)?;
     for n in [
         "fake",
-        "anthropic-messages",
+        "  openai  ",
         "saved key",
         "config override",
         "config only",
@@ -173,6 +185,27 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     Ok(())
 }
 
+/// A `--protocol` whose provider bundle is disabled names that bundle.
+#[test]
+fn protocol_of_a_disabled_bundle_names_the_bundle() -> TestResult {
+    let s = Scratch::new("hya-provider-bare-protocol")?;
+    let dir = s.0.join("config/hya");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("config.yaml"),
+        "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n",
+    )?;
+    let out = provider(&s, &["add", "--name", "x", "--protocol", "anthropic"], "")?;
+    let text = combined_text(&out);
+    assert!(
+        !out.status.success()
+            && text.contains("unknown provider kind `anthropic`")
+            && text.contains("hya/provider-anthropic (disabled)"),
+        "{text}"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refresh_updates_the_running_backend() -> TestResult {
     let s = Scratch::new("hya-provider-refresh")?;
@@ -188,12 +221,18 @@ async fn refresh_updates_the_running_backend() -> TestResult {
                 "--base-url",
                 &srv.base,
                 "--protocol",
-                "openai-chat",
+                "openai-compatible",
                 "--api-key",
                 "sk-test",
             ],
             "",
         )?,
+    );
+    // An alias is saved as its canonical kind label.
+    let yaml = config(&s.0);
+    assert!(
+        yaml.contains("kind: openai") && !yaml.contains("openai-compatible"),
+        "{yaml}"
     );
     let db = s.0.join("s.db");
     create_db(&db)?;

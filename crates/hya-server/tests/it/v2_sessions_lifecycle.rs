@@ -22,8 +22,7 @@ use hya_engine::{
     SidecarHandle, SidecarStart, TurnBinding,
 };
 use hya_proto::{
-    AgentName, Event, FinishCause, FinishReason, Message, MessageId, ModelRef, Part, Role,
-    SessionId, TokenUsage, UsagePurpose,
+    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -165,6 +164,37 @@ async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
     )
     .await;
     assert!(ok_get(&app, &root_uri).await.get("archived").is_none());
+}
+
+/// With no bundle claiming the `!` command, a shell turn is refused with the
+/// bundle to enable and admits nothing.
+#[tokio::test]
+async fn shell_turn_without_a_bang_runner_names_direct_shell() {
+    let base = state_with_provider(FakeProvider::scripted(vec![])).await;
+    let dir = std::env::temp_dir();
+    let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
+    let state = state_of(engine, &dir);
+    let app = router(state.clone());
+    let session = create_session(&app, &dir).await;
+    let id: SessionId = session.parse().unwrap();
+    let before = state.engine.replay(id).await.unwrap().len();
+
+    let (status, body) = post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "true"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("invalid_argument"));
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("hya/direct-shell"),
+        "{body}"
+    );
+    assert_eq!(state.engine.replay(id).await.unwrap().len(), before);
 }
 
 // ---- RefreshSessionContext ----
@@ -477,183 +507,6 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
     drop(viewer);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-// ---- Automatic Titles ----
-
-struct TitlingProvider {
-    title: Option<String>,
-    calls: Arc<Mutex<Vec<String>>>,
-    called: Arc<Notify>,
-}
-
-#[async_trait]
-impl Provider for TitlingProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
-        (model.as_str() == "fake").then(default_caps)
-    }
-    async fn stream(
-        &self,
-        req: CompletionRequest,
-        session: SessionId,
-        message: MessageId,
-    ) -> Result<EventStream, ProviderError> {
-        let script = if req
-            .system
-            .as_deref()
-            .is_some_and(|s| s.contains("You are a title generator."))
-        {
-            let prompt = req
-                .messages
-                .iter()
-                .filter_map(|m| match m {
-                    Message::User { parts, .. } => Some(
-                        parts
-                            .iter()
-                            .filter_map(|p| match p {
-                                Part::Text { text, .. } => Some(text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<String>(),
-                    ),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.calls.lock().unwrap().push(prompt);
-            self.called.notify_waiters();
-            let Some(title) = &self.title else {
-                return Err(ProviderError::Incompatible("title model down".into()));
-            };
-            vec![
-                FakeStep::Text(format!("{title}\n")),
-                FakeStep::Usage(TokenUsage {
-                    input: 40,
-                    output: 6,
-                    ..Default::default()
-                }),
-                FakeStep::Finish(FinishReason::Stop),
-            ]
-        } else {
-            vec![
-                FakeStep::Text("ok".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ]
-        };
-        Ok(Box::pin(stream::iter(
-            FakeProvider::materialize(&script, session, message)
-                .into_iter()
-                .map(Ok),
-        )))
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn auto_title_runs_once_for_first_root_prompt_and_handles_skip_and_failure() {
-    let store = SessionStore::connect_memory().await.unwrap();
-    let dir = support::tempdir("auto-title");
-    let build_app = |store: SessionStore, title: Option<&str>| {
-        let (calls, called) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
-        let (engine, _) = engine_on(
-            store,
-            TitlingProvider {
-                title: title.map(str::to_owned),
-                calls: Arc::clone(&calls),
-                called: Arc::clone(&called),
-            },
-            PermissionRules::default(),
-        );
-        (
-            router(state_of(Arc::clone(&engine), dir.clone()).with_auto_title(true)),
-            engine,
-            calls,
-            called,
-        )
-    };
-
-    let (app, engine, calls, _) = build_app(store.clone(), Some("Fix login bug"));
-    let session = create_session(&app, &dir).await;
-    let collector = collect_sse(
-        &app,
-        &format!("/v2/sessions/{session}/events/stream"),
-        |f| f["event"]["sessionUpdated"]["title"].is_string(),
-    )
-    .await;
-    run_prompt(&app, &session, "please fix the login bug").await;
-    assert!(
-        collector
-            .await
-            .unwrap()
-            .iter()
-            .any(|f| f["event"]["sessionUpdated"]["title"] == json!("Fix login bug"))
-    );
-    assert_eq!(
-        ok_get(&app, &format!("/v2/sessions/{session}")).await["title"],
-        json!("Fix login bug")
-    );
-    assert_eq!(
-        calls.lock().unwrap().as_slice(),
-        &["please fix the login bug"]
-    );
-    assert!(
-        engine
-            .replay(session.parse().unwrap())
-            .await
-            .unwrap()
-            .iter()
-            .any(|e| matches!(
-                &e.event,
-                Event::UsageRecorded {
-                    purpose: UsagePurpose::Title,
-                    message: None,
-                    ..
-                }
-            ))
-    );
-
-    // Later turn, manual title, child session, and restart never trigger another title call.
-    run_prompt(&app, &session, "second turn").await;
-    let manual = create_session_id(
-        &app,
-        json!({"workdir": dir.to_string_lossy(), "title": "Own"}),
-    )
-    .await;
-    run_prompt(&app, &manual, "do work").await;
-    let child = create_session_id(
-        &app,
-        json!({"workdir": dir.to_string_lossy(), "parent": session}),
-    )
-    .await;
-    run_prompt(&app, &child, "subagent work").await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    assert_eq!(
-        ok_get(&app, &format!("/v2/sessions/{manual}")).await["title"],
-        json!("Own")
-    );
-    assert!(ok_get(&app, &format!("/v2/sessions/{child}")).await["title"].is_null());
-
-    let (restarted, _, restarted_calls, _) = build_app(store.clone(), Some("Other"));
-    run_prompt(&restarted, &session, "after restart").await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(restarted_calls.lock().unwrap().is_empty());
-
-    let (failing, _, fail_calls, fail_called) =
-        build_app(SessionStore::connect_memory().await.unwrap(), None);
-    let s = create_session(&failing, &dir).await;
-    let notified = fail_called.notified();
-    run_prompt(&failing, &s, "hello").await;
-    tokio::time::timeout(Duration::from_secs(5), notified)
-        .await
-        .unwrap();
-    assert_eq!(fail_calls.lock().unwrap().len(), 1);
-    assert!(ok_get(&failing, &format!("/v2/sessions/{s}")).await["title"].is_null());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-// ---- Revert & Fork ----
 
 fn write_turn(content: &str) -> Vec<Vec<FakeStep>> {
     vec![

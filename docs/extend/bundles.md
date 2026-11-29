@@ -157,6 +157,10 @@ apis:
     response_schema: schemas/note.json                  # optional
 ```
 
+### Provider kinds (`capabilities: [providers]`)
+
+A native ABI v2 bundle can add model provider kinds. It declares `providers` in `runtime.capabilities` and pushes one `hya_provider::ProviderKindEntry` per kind in its `export_native_bundle_v2!` registration: the kind's `Protocol` (its `kind` label, request encoder and stream decoder, auth headers, optional native compaction wire, and model-list adapter) and, optionally, a `ProviderAuthFlow` for `hya oauth login --type <oauth_type>` and token refresh. The host keeps the HTTP transport, retries, the bounded model-list loop, and credential storage. A bundle that registers providers without declaring the capability fails to load. The four first-party provider bundles (`bundles/builtin/provider-*`) are the reference. Hya reads provider kinds from the enabled first-party bundles and, except under `--pure`, from the enabled installed bundles when it starts (and when `hya models`, `hya provider add`, or `hya oauth login` runs), so a newly installed or enabled provider bundle takes effect after a restart.
+
 ### Permission modes (`permission_modes:`)
 
 Add selectable modes to `/permissions` (for example `acme/approver/careful` to auto-allow read-only shell commands while deferring everything else to the user) by pairing `permission_modes:` with a `js` `process` runtime (or native hook) that handles `hook/permission.approve`:

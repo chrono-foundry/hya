@@ -133,7 +133,20 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     }
 }
 
+fn full_kinds() -> Arc<hya_provider::ProviderKinds> {
+    Arc::new(
+        hya_app::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
+    )
+}
+
 async fn app(engine_router: hya_provider::ProviderRouter) -> (axum::Router, hya_server::AppState) {
+    app_with_kinds(engine_router, full_kinds()).await
+}
+
+async fn app_with_kinds(
+    engine_router: hya_provider::ProviderRouter,
+    kinds: Arc<hya_provider::ProviderKinds>,
+) -> (axum::Router, hya_server::AppState) {
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
@@ -152,7 +165,7 @@ async fn app(engine_router: hya_provider::ProviderRouter) -> (axum::Router, hya_
             reasoning: None,
         }),
     )
-    .with_provider_control(Arc::new(hya_app::ProviderManager::new(engine)));
+    .with_provider_control(Arc::new(hya_app::ProviderManager::new(engine, kinds)));
     (hya_server::router(state.clone()), state)
 }
 
@@ -189,6 +202,72 @@ fn model<'a>(provider: &'a Value, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|model| model["modelId"] == id)
+}
+
+/// An OAuth flow that is never run: it only gives its kind an OAuth type.
+struct NoLoginFlow;
+
+#[async_trait::async_trait]
+impl hya_provider::ProviderAuthFlow for NoLoginFlow {
+    fn oauth_type(&self) -> &str {
+        "acme-oauth"
+    }
+    fn default_base_url(&self) -> &str {
+        "http://127.0.0.1:9/v1"
+    }
+    fn default_model(&self) -> &str {
+        "m"
+    }
+    async fn login(
+        &self,
+        _: hya_provider::OAuthLoginRequest,
+    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
+        unreachable!("the listing never logs in")
+    }
+    async fn refresh(
+        &self,
+        _: &hya_provider::OAuthCredential,
+    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
+        unreachable!("the listing never refreshes")
+    }
+}
+
+#[tokio::test]
+async fn provider_list_carries_registered_kinds_without_aliases() {
+    let _lock = env_lock().await;
+    let _env = env("protocols", None);
+    let mut kinds = hya_provider::ProviderKinds::core();
+    for (label, auth_flow) in [
+        (
+            "acme-wire",
+            Some(Arc::new(NoLoginFlow) as Arc<dyn hya_provider::ProviderAuthFlow>),
+        ),
+        ("anthropic", None),
+    ] {
+        kinds
+            .register(
+                "test/bundle",
+                hya_provider::ProviderKindEntry {
+                    protocol: hya_provider::test_support::stub_protocol(label),
+                    auth_flow,
+                },
+            )
+            .unwrap();
+    }
+    let (offline, _) = hya_app::offline_router(None);
+    let (app, _) = app_with_kinds(offline, Arc::new(kinds)).await;
+
+    let (status, body) = send(&app, Method::GET, "/v2/providers", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stub = "stub protocol (OpenAI Chat wire)";
+    assert_eq!(
+        body["protocols"],
+        json!([
+            {"kind": "acme-wire", "description": stub, "supportsOauth": true},
+            {"kind": "anthropic", "description": stub},
+            {"kind": "openai", "description": "OpenAI Chat Completions (<base>/chat/completions)"},
+        ])
+    );
 }
 
 #[tokio::test]
@@ -532,7 +611,9 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
         )),
     );
     let store = SessionStore::connect_memory().await.unwrap();
-    let config = hya_app::resolve_runtime(None).await;
+    let config = hya_app::resolve_runtime(None, hya_app::RuntimeFlags::default())
+        .await
+        .unwrap();
     let mut runtime = hya_app::ServerEngine::build(store, config)
         .await
         .unwrap()
@@ -612,7 +693,10 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     )
     .await;
     let started = Instant::now();
-    let loaded = hya_app::config::load().await.unwrap().unwrap();
+    let kinds = full_kinds();
+    let loaded = hya_app::config::resolve(hya_app::config::parse().unwrap().unwrap(), &kinds)
+        .await
+        .unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     let rich = loaded
         .catalog
@@ -653,7 +737,10 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
         ],
     )
     .await;
-    let loaded = hya_app::config::load().await.unwrap().unwrap();
+    let kinds = full_kinds();
+    let loaded = hya_app::config::resolve(hya_app::config::parse().unwrap().unwrap(), &kinds)
+        .await
+        .unwrap();
     let find = |id: &str| {
         loaded
             .catalog
@@ -681,7 +768,10 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
         ),
     );
     let started = Instant::now();
-    let loaded = hya_app::config::load().await.unwrap().unwrap();
+    let kinds = full_kinds();
+    let loaded = hya_app::config::resolve(hya_app::config::parse().unwrap().unwrap(), &kinds)
+        .await
+        .unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(loaded.pending_discovery.len(), 1);
     assert_eq!(loaded.catalog.default_model().as_str(), "gateway/pinned");

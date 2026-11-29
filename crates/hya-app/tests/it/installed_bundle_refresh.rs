@@ -93,6 +93,13 @@ fn first_party_catalog_set_is_every_enabled_bundle_with_runtime_content() {
             "hya/plan",
             "hya/basic-tui-components",
             "hya/compaction",
+            "hya/workspace-files",
+            "hya/session-title",
+            "hya/provider-anthropic",
+            "hya/provider-google",
+            "hya/provider-openai",
+            "hya/provider-grok",
+            "hya/direct-shell",
         ]
     );
     assert!(ids(&hya_bundle::BuiltinBundleSelection::bare()).is_empty());

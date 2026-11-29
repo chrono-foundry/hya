@@ -888,8 +888,14 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     let turn = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move {
-            e.run_shell(session, &a, "echo unused".into(), CancellationToken::new())
-                .await
+            support::user_bash(
+                &e,
+                session,
+                &a,
+                "echo unused".into(),
+                CancellationToken::new(),
+            )
+            .await
         })
     };
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
@@ -1085,8 +1091,7 @@ async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     let turn = {
         let (e, a) = (engine.clone(), agent.clone());
         tokio::spawn(async move {
-            e.run_shell(session, &a, "wait".into(), CancellationToken::new())
-                .await
+            support::user_bash(&e, session, &a, "wait".into(), CancellationToken::new()).await
         })
     };
     tokio::time::timeout(Duration::from_secs(5), shell.entered.notified())
@@ -1182,11 +1187,16 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
             .await
             .unwrap();
         let finish = if shell {
-            engine
-                .run_shell(session, &agent, "write".into(), CancellationToken::new())
-                .await
-                .unwrap()
-                .1
+            support::user_bash(
+                &engine,
+                session,
+                &agent,
+                "write".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .1
         } else {
             engine
                 .run_turn(session, &agent, CancellationToken::new())

@@ -22,9 +22,9 @@ use hya_proto::{
     ToolPartState, ToolSchema,
 };
 use hya_provider::{
-    AnthropicMessagesProtocol, COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest,
-    EventStream, FakeProvider, FakeStep, OpenAiChatProtocol, Protocol, Provider, ProviderError,
-    ProviderRouter, ReasoningEffort, ReasoningReplayPolicy,
+    COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep,
+    OpenAiChatProtocol, Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort,
+    ReasoningReplayPolicy,
 };
 use hya_store::SessionStore;
 use hya_tool::deadline::{self, Stage};
@@ -788,7 +788,7 @@ async fn invalid_argument_json_fails_without_running() {
                  again with its arguments as one valid JSON object."
             )
         );
-        AnthropicMessagesProtocol.encode(request).unwrap();
+        OpenAiChatProtocol.encode(request).unwrap();
     }
 }
 
@@ -1912,17 +1912,21 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
     let wire: Vec<serde_json::Value> = requests
         .iter()
         .map(|req| {
-            AnthropicMessagesProtocol
+            OpenAiChatProtocol
                 .encode_for_model(req, None, true)
                 .unwrap()
         })
         .collect();
-    let result = &wire[1]["messages"][2]["content"][0];
-    assert_eq!(result["type"], "tool_result");
-    assert_eq!(result["is_error"], false);
+    // The read's image follows its tool message as a user message.
+    let messages = wire[1]["messages"].as_array().unwrap();
+    let tool = messages
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .unwrap();
+    assert_eq!(messages[tool + 1]["role"], "user");
     assert_eq!(
-        result["content"][1],
-        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": BOARD_PNG}})
+        messages[tool + 1]["content"][1],
+        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{BOARD_PNG}")}})
     );
     for later in &wire[2..] {
         let s = later.to_string();
@@ -1950,7 +1954,7 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
             None,
         );
         assert_eq!(
-            AnthropicMessagesProtocol
+            OpenAiChatProtocol
                 .encode_for_model(&rebuilt, None, true)
                 .unwrap(),
             *sent
@@ -3843,7 +3847,7 @@ fn write_board(dir: &Path) {
 }
 
 fn attaches_board(request: &CompletionRequest) -> bool {
-    AnthropicMessagesProtocol
+    OpenAiChatProtocol
         .encode_for_model(request, None, true)
         .unwrap()
         .to_string()

@@ -613,7 +613,7 @@ fn fork_title(source: &hya_proto::Projection, id: hya_proto::SessionId) -> Strin
         .as_deref()
         .map(str::trim)
         .filter(|title| {
-            !title.is_empty() && !hya_engine::title::is_default_or_fallback_title(title)
+            !title.is_empty() && !hya_proto::title::is_default_or_fallback_title(title)
         });
     match title {
         Some(title) if title.ends_with(SUFFIX) => title.to_owned(),

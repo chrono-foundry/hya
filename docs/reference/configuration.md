@@ -42,7 +42,7 @@ permission:
 | `provider_retry` | `ProviderRetry` | Defaults | Default retry/replay budget for every provider route (overridden per provider or via `HYA_PROVIDER_RETRY_*`). |
 | `agents` | `map<id, AgentPref>` | `{}` | Per-agent pinned `model` and `reasoning` effort, by Agent id whatever bundle provides the Agent. |
 | `categories` | `map<name, string[]>` | `{}` | Named ordered failover lists of `provider/model` candidates. |
-| `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Controls which of the 14 built-in bundles under `bundles/builtin/` load at startup. |
+| `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Controls which of the 21 built-in bundles under `bundles/builtin/` load at startup, provider bundles included. |
 | `permission` | `PermissionConfig` | `{model: default, rules: []}` | Default permission posture and ordered regex rules. |
 | `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins. |
@@ -52,13 +52,13 @@ permission:
 
 ---
 
-### `bundles.builtin` (Composing `hya-bare` + 14 Built-in Bundles)
+### `bundles.builtin` (Composing `hya-bare` + 21 Built-in Bundles)
 
 ```yaml
 schema_version: 2
 bundles:
   builtin:
-    profile: full          # "full" (all 14 enabled by default) | "bare" (zero enabled by default)
+    profile: full          # "full" (all 20 enabled by default) | "bare" (zero enabled by default)
     enable: []             # Extra built-in IDs to enable on top of `profile: bare`
     disable:               # Built-in IDs to disable when `profile: full`
       - hya/network        # Air-gapped operation (removes webfetch/websearch)
@@ -71,7 +71,15 @@ bundles:
 | `bundles.builtin.enable` | `string[]` | `[]` | Built-in bundle IDs to enable selectively (for example `profile: bare` with `enable: [hya/loop]`). |
 | `bundles.builtin.disable` | `string[]` | `[]` | Built-in bundle IDs to disable selectively (for example `[hya/network]` for air-gapped environments or `[hya/hashline]` to use standard core file tools). |
 
-**Valid built-in bundle IDs (14):** `hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/compaction`, `hya/plan`, `hya/goal`, `hya/loop`, `hya/workflow`, `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`.
+**Valid built-in bundle IDs (21):** `hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/compaction`, `hya/plan`, `hya/goal`, `hya/loop`, `hya/workflow`, `hya/workspace-files`, `hya/session-title`, `hya/direct-shell` (the TUI's `!` shell commands), `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, and the provider bundles `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`.
+
+**Session titles.** `hya/session-title` titles every root session once, from its first prompt, when the session's first model turn starts: one call to the `hya-title` agent (billed as `purpose: title`), in `hya serve`, `hya exec`, and ACP sessions alike. A title the user set before the call returns wins. It requires `hya/core-agents`, which defines `hya-title`; a selection that enables it without `hya/core-agents` fails at startup. Disable it to turn automatic titles off; sessions then keep their default title:
+
+```yaml
+bundles:
+  builtin:
+    disable: [hya/session-title]
+```
 
 ---
 
@@ -95,7 +103,7 @@ providers:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `kind` | `string` | Required protocol: `openai` (alias `openai-compatible`, `openai-completion`), `openai-response`, `openai-codex`, `grok-build`, `anthropic`, or `google`. |
+| `kind` | `string` | Required protocol: `openai` (alias `openai-compatible`, `openai-completion`) from the core, or a kind of an enabled provider bundle: `anthropic` (`hya/provider-anthropic`), `google` (`hya/provider-google`), `openai-response` or `openai-codex` (`hya/provider-openai`), `grok-build` (`hya/provider-grok`). A kind no enabled bundle provides leaves the provider unsupported ([Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)). |
 | `base_url` | `string` | Base HTTP(S) URL of the provider API. |
 | `api_key` | `string` | Optional inline key, `"{env:VAR_NAME}"`, or `"{file:/abs/path}"`. Overridden if a key is saved in `~/.config/hya/auth/<id>.yaml` via `hya login` or `/key`. |
 | `models` | `list` | List of model ID strings or override objects (`{id, name?, limit?: {context?, output?}, reasoning?, modalities?: {input?: [...]}}`). If empty/omitted, Hya fetches `<base_url>/models` into the local model cache. |

@@ -1,4 +1,5 @@
-//! Bundle-driven turns (`HostTurnRunner::run_turn`), agent model resolution
+//! Bundle-driven turns (`HostTurnRunner::run_turn`), the user's own tool
+//! calls (`HostTurnRunner::run_user_tool_call`), agent model resolution
 //! (`HostCatalogReader::resolve_agent_model`) and agent lookup (`get_agent`)
 //! on the app host.
 
@@ -220,6 +221,45 @@ async fn resolve_agent_model_follows_the_task_spawn_precedence() {
 }
 
 #[tokio::test]
+async fn user_tool_call_runs_without_asking_and_refuses_a_busy_session() {
+    let fx = fixture().await;
+    let file = std::env::temp_dir().join(format!("hya-own-call-{}.txt", fx.root));
+    let command = format!("printf own > '{}'", file.display());
+
+    // The default policy asks for `bash`; the user's own command does not.
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fx.host.turn_runner().run_user_tool_call(
+            fx.root,
+            "bash".into(),
+            serde_json::json!({ "command": command }),
+        ),
+    )
+    .await
+    .expect("an own call never waits on an ask")
+    .unwrap();
+    assert_eq!(outcome.session, fx.root);
+    assert_eq!(outcome.finish_reason, Some(hya_proto::FinishReason::Stop));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "own");
+    std::fs::remove_file(&file).unwrap();
+
+    let _active = fx.built.engine().try_begin_turn(fx.root).unwrap();
+    let refused = fx
+        .host
+        .turn_runner()
+        .run_user_tool_call(
+            fx.root,
+            "bash".into(),
+            serde_json::json!({ "command": "true" }),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(HostError::Conflict(_))),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
 async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     let mut fx = fixture().await;
     let catalog = fx.host.catalog_reader();
@@ -235,6 +275,104 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
             .await
             .unwrap()
             .is_none()
+    );
+    fx.built.shutdown().await.unwrap();
+}
+
+type ProbeLog = Arc<std::sync::Mutex<Vec<(&'static str, hya_proto::Envelope)>>>;
+type ProbeBus = Arc<std::sync::Mutex<tokio::sync::broadcast::Receiver<hya_proto::Envelope>>>;
+
+/// Logs, in order, every live envelope the `event` hook chain delivers and,
+/// before each, the envelopes the bus delivered since the last entry.
+struct EventProbe {
+    log: ProbeLog,
+    bus: ProbeBus,
+}
+
+fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_proto::Envelope)>) {
+    let mut bus = bus.lock().unwrap();
+    while let Ok(envelope) = bus.try_recv() {
+        log.push(("bus", envelope));
+    }
+}
+
+#[async_trait::async_trait]
+impl hya_engine::NativeHook for EventProbe {
+    fn id(&self) -> &str {
+        "event-probe"
+    }
+    fn hook_points(&self) -> &[hya_engine::HookPoint] {
+        &[hya_engine::HookPoint::EventObserve]
+    }
+    fn on_event(&self, envelope: &hya_proto::Envelope) {
+        let mut log = self.log.lock().unwrap();
+        drain_bus(&self.bus, &mut log);
+        log.push(("hook", envelope.clone()));
+    }
+}
+
+/// Both bundle write methods publish each committed envelope once, with its
+/// committed seq, to the `event` hooks and then to the bus, in commit order.
+#[tokio::test]
+async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
+    let mut fx = fixture().await;
+    let log = ProbeLog::default();
+    let bus: ProbeBus = Arc::new(std::sync::Mutex::new(fx.built.engine().bus().subscribe()));
+    let probe = hya_engine::RuntimeSource::new(
+        hya_engine::RuntimeSourceId::plugin("event-probe"),
+        [7; 32],
+        Arc::new(()),
+        Vec::new(),
+    )
+    .with_hooks(Arc::new(EventProbe {
+        log: Arc::clone(&log),
+        bus: Arc::clone(&bus),
+    }));
+    fx.built
+        .engine()
+        .runtime_registry()
+        .refresh(|candidate| candidate.upsert_sources(vec![probe]))
+        .unwrap();
+    let fact = |session: SessionId, n: u32| hya_proto::Event::Extension {
+        session,
+        bundle: "acme/probe".to_owned(),
+        kind: "fact".to_owned(),
+        payload: serde_json::json!({ "n": n }),
+    };
+    let store = fx.host.session_store();
+
+    let mut appended = store
+        .append_events(fx.root, None, vec![fact(fx.root, 1), fact(fx.root, 2)])
+        .await
+        .unwrap();
+    appended.extend(
+        store
+            .append_batch(hya_runtime_abi::AppendBatch {
+                events: vec![(fx.child, fact(fx.child, 3)), (fx.root, fact(fx.root, 4))],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .envelopes,
+    );
+
+    let mut log = std::mem::take(&mut *log.lock().unwrap());
+    drain_bus(&bus, &mut log);
+    let delivered: Vec<_> = log
+        .iter()
+        .filter(|(_, envelope)| {
+            matches!(envelope.event.session(), Some(s) if s == fx.root || s == fx.child)
+        })
+        .map(|(to, envelope)| (*to, envelope.seq))
+        .collect();
+    assert_eq!(appended.len(), 4);
+    assert!(appended.iter().all(|envelope| envelope.seq.0 > 0));
+    assert_eq!(
+        delivered,
+        appended
+            .iter()
+            .flat_map(|envelope| [("hook", envelope.seq), ("bus", envelope.seq)])
+            .collect::<Vec<_>>()
     );
     fx.built.shutdown().await.unwrap();
 }

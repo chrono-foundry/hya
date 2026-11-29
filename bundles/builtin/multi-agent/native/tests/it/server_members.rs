@@ -52,7 +52,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> (St
 }
 
 fn state(h: &Harness) -> AppState {
-    AppState::new(h.engine.clone(), Arc::new(h.agent.clone())).with_auto_title(false)
+    AppState::new(h.engine.clone(), Arc::new(h.agent.clone()))
 }
 
 fn refused_as_member((status, body): &(StatusCode, Value)) {

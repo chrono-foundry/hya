@@ -33,6 +33,13 @@ pub const FIRST_PARTY_BUNDLES: &[&str] = &[
     "hya/plan",
     "hya/basic-tui-components",
     "hya/compaction",
+    "hya/workspace-files",
+    "hya/session-title",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/direct-shell",
 ];
 
 /// First-party bundles whose agents run on the full Harness plane
@@ -54,6 +61,12 @@ pub const PRESET_BUNDLES: &[&str] = &[
     "hya/core-agents",
     "hya/agent-channels",
     "hya/compaction",
+    "hya/session-title",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/direct-shell",
 ];
 
 /// In-tree source groups searched for a first-party bundle directory.

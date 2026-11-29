@@ -11,9 +11,9 @@
 //!   [`NativeRegistrations`], and [`export_native_bundle_v2!`].
 //!
 //! Native bundles link only this crate (and `hya-proto`, `hya-tool`,
-//! `hya-context`, `hya-bundle`, `hya-tool-error`, `hya-version`) and never
-//! depend on `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or
-//! `tonic`.
+//! `hya-context`, `hya-bundle`, `hya-provider`, `hya-tool-error`,
+//! `hya-version`) and never depend on `hya-store`, `sqlx`, `hya-engine`,
+//! `hya-server`, `axum`, or `tonic`.
 
 mod abi;
 mod error;
@@ -32,26 +32,27 @@ pub use extensions::{
     DriverReport, DriverRequest, DriverRunOutcome, ExtensionEventContext, HeadlessRunPhase,
     HookPoint, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
     NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeCompactionTrigger, NativeDriver, NativeHeadlessRunInput, NativeHook,
-    NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
-    NativeService, NativeSessionCloseInput, NativeSessionLifecycleInput, NativeSessionRestoreInput,
-    NativeStreamPermit, NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput,
-    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
-    NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput, ProjectionReducer,
-    ServiceHealth, ToolOutputOverride, ToolVisibilityInput, ToolVisibilityOutcome, UriContent,
-    UriResolveCtx, UriSchemaHandleAdapter, UriSchemaHandler, adapt_uri_schema_handler,
-    is_declared_hook_point,
+    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
+    NativeCompactionDecision, NativeCompactionTrigger, NativeDriver, NativeHeadlessRunInput,
+    NativeHook, NativeMessageUserBeforeInput, NativeModelFallbackInput,
+    NativePermissionApproveInput, NativeService, NativeSessionCloseInput,
+    NativeSessionLifecycleInput, NativeSessionRestoreInput, NativeStreamPermit,
+    NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome,
+    NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult, NativeTurnAdmitInput,
+    NativeTurnAdmitOutcome, NativeTurnStopInput, ProjectionReducer, SHELL_COMMAND, ServiceHealth,
+    ToolOutputOverride, ToolVisibilityInput, ToolVisibilityOutcome, UriContent, UriResolveCtx,
+    UriSchemaHandleAdapter, UriSchemaHandler, adapt_uri_schema_handler, is_declared_hook_point,
 };
 pub use host::{
-    AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
-    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
-    ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
-    ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot,
-    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome,
-    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    AgentCallOptions, AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation,
+    BundleApiResult, BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry,
+    ExtensionEntry, ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus,
+    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    ModelCallRequest, ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall,
+    ModelWindowInfo, ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST,
+    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome,
+    TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest,
+    TurnStatus,
 };
 /// HTTP method and mount scope of a [`NativeApiEndpoint`].
 pub use hya_bundle::{ApiMethod, ApiScope};
