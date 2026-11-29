@@ -77,6 +77,7 @@ mod tests {
 
     #[test]
     fn list_shows_the_catalog_and_never_disk_agents() {
+        hya_bundle_tooling::install_source_preparer();
         // Disk agents must never appear: the listing is catalog-only.
         let dir = std::env::temp_dir().join(format!("hya-agent-list-{}", std::process::id()));
         let agents = dir.join(".claude/agents");

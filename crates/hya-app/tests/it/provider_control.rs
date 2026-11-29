@@ -134,6 +134,7 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
 }
 
 fn full_kinds() -> Arc<hya_provider::ProviderKinds> {
+    hya_bundle_prepare::install_source_preparer();
     Arc::new(
         hya_app::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
     )

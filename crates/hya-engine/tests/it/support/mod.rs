@@ -162,6 +162,7 @@ pub fn builtin_only_catalog() -> Arc<AgentCatalog> {
 }
 
 fn multi_agent_catalog() -> Arc<AgentCatalog> {
+    hya_bundle_prepare::install_source_preparer();
     let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").expect("hya/multi-agent");
     let bundles = BundleCatalog::from_verified_catalogs(&[core_agents(), multi_agent])
         .expect("multi-agent catalog");

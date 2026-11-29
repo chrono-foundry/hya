@@ -9,6 +9,7 @@ use tower::ServiceExt;
 
 #[test]
 fn builtin_agent_catalog_includes_first_party_workflow_bundle() {
+    hya_bundle_prepare::install_source_preparer();
     let catalog = builtin_agent_catalog().expect("builtin agent catalog must build");
     assert!(
         catalog.bundles().bundles().len() >= 2,
@@ -94,6 +95,7 @@ fn offline_notice_names_path_offline_mode_and_the_fix() {
 
 #[tokio::test]
 async fn hya_runtime_starts_and_shuts_down_an_offline_server() {
+    hya_bundle_prepare::install_source_preparer();
     let mut runtime = HyaRuntime::start(RuntimeOptions {
         model: None,
         db: String::new(),

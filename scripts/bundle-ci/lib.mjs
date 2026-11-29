@@ -1752,7 +1752,7 @@ export async function inspectCdylibSymbols(libraryPath) {
     process.platform === "darwin"
       ? ["-gU", libraryPath]
       : ["-D", "--defined-only", libraryPath];
-  const res = await runCommand("nm", args, { timeoutMs: 15_000 });
+  const res = await runCommand("nm", args, { timeoutMs: 60_000 });
   if (!res.ok) {
     return {
       ok: false,

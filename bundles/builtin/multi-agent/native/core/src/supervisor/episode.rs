@@ -26,6 +26,7 @@ fn sidecar_lost_suffix(message: &str) -> Option<&str> {
 }
 
 struct WakeAdmission {
+    supervisor: Arc<Supervisor>,
     team: Arc<Team>,
     host: Arc<dyn HostRuntime>,
     claim: Option<ActorClaim>,
@@ -34,16 +35,37 @@ struct WakeAdmission {
     handle: String,
     cursor: u64,
     inbox_len: u64,
-    prompt: WakePrompt,
+    resumed: Option<MessageId>,
+    raw_text: String,
     task_label: String,
     mark_running: bool,
     started_ms: Option<u64>,
     heartbeat: Option<hya_proto::Event>,
+    cancel: CancellationToken,
 }
 
 #[async_trait::async_trait]
 impl TurnAdmission for WakeAdmission {
     async fn admit(&self) -> Result<Option<MessageId>, HostError> {
+        let mut text = self.raw_text.clone();
+        if !text.is_empty() {
+            // Hooks run strictly under the acquired turn lease (after sidecar
+            // readiness) so busy sessions never fire `message.user.before` or
+            // split coalesced mail across wakes.
+            let _wake = self.supervisor.hook_wake(self.session);
+            text = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(HostError::Cancelled),
+                text = self.host.turn_runner().user_text(self.session, text) => text?,
+            };
+        }
+        let prompt = match self.resumed {
+            Some(message) => WakePrompt::Resume {
+                message,
+                append: text,
+            },
+            None => WakePrompt::Text(text),
+        };
         let Some(message) = store::begin_work(
             self.host.as_ref(),
             self.claim,
@@ -51,7 +73,7 @@ impl TurnAdmission for WakeAdmission {
             self.session,
             &self.handle,
             (self.cursor, self.inbox_len),
-            &self.prompt,
+            &prompt,
             &self.task_label,
             self.mark_running,
             self.heartbeat.as_ref(),
@@ -687,28 +709,11 @@ impl Team {
         if sections.is_empty() && prompt_answered {
             sections.push("Continue the unfinished work.".into());
         }
-        let mut text = sections.join("\n\n");
-        if !text.is_empty() {
-            // Hooks see the whole wake before any delivery commits.
-            let _wake = supervisor.hook_wake(session);
-            text = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    return Ok(Outcome::Cancelled { cause: None, mail_owed });
-                }
-                text = host.turn_runner().user_text(session, text) => text?,
-            };
-        }
-        let prompt = match resumed {
-            Some(message) => WakePrompt::Resume {
-                message,
-                append: text,
-            },
-            None => WakePrompt::Text(text),
-        };
+        let raw_text = sections.join("\n\n");
         let started_ms = self.turn_start_heartbeat(session, claim);
         let heartbeat = started_ms.map(|heartbeat_ms| self.heartbeat(&handle, heartbeat_ms));
         let admission: Arc<dyn TurnAdmission> = Arc::new(WakeAdmission {
+            supervisor: Arc::clone(&supervisor),
             team: Arc::clone(self),
             host: Arc::clone(&host),
             claim,
@@ -717,11 +722,13 @@ impl Team {
             handle: handle.clone(),
             cursor,
             inbox_len,
-            prompt,
+            resumed,
+            raw_text,
             task_label,
             mark_running: !is_main,
             started_ms,
             heartbeat,
+            cancel: cancel.clone(),
         });
         let request = TurnStartRequest {
             session,
@@ -745,7 +752,13 @@ impl Team {
                     && outcome.message_id.is_none()
                     && outcome.error.is_none() =>
             {
-                return Ok(if self.owns_slot(session, claim) {
+                let mut state = self.lock();
+                state.turns_used = state.turns_used.saturating_sub(1);
+                let owns = state
+                    .slots
+                    .get(&session)
+                    .is_some_and(|slot| slot.claim() == claim);
+                return Ok(if owns {
                     Outcome::Busy
                 } else {
                     Outcome::NotStarted
@@ -761,6 +774,8 @@ impl Team {
                 }
             }
             Err(HostError::Conflict(_)) => {
+                let mut state = self.lock();
+                state.turns_used = state.turns_used.saturating_sub(1);
                 return Ok(Outcome::Busy);
             }
             Err(HostError::Cancelled) => FinishReason::Cancelled,

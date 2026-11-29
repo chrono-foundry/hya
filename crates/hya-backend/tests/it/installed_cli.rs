@@ -419,16 +419,31 @@ async fn matching_example_library(
     Err("no hya-cli-driver-example cdylib matches this hya build".into())
 }
 
-/// Find the built `libhya_provider_anthropic.so` beside `hya`.
+/// Find the built `libhya_provider_anthropic.so` beside `hya` or in Cargo's
+/// build-unit output directory (`target/debug/build/hya-provider-anthropic/*/out`).
 fn anthropic_provider_library() -> Option<PathBuf> {
+    const PROVIDER_LIB: &str = "libhya_provider_anthropic.so";
     let bin = PathBuf::from(hya_bin());
     let debug = bin.parent()?;
-    [
-        debug.join("libhya_provider_anthropic.so"),
-        debug.join("deps/libhya_provider_anthropic.so"),
+    if let Some(direct) = [
+        debug.join(PROVIDER_LIB),
+        debug.join("deps").join(PROVIDER_LIB),
     ]
     .into_iter()
     .find(|candidate| candidate.is_file())
+    {
+        return Some(direct);
+    }
+    let mut units = std::fs::read_dir(debug.join("build/hya-provider-anthropic"))
+        .into_iter()
+        .flatten()
+        .filter_map(|unit| {
+            let lib = unit.ok()?.path().join("out").join(PROVIDER_LIB);
+            Some((lib.metadata().ok()?.modified().ok()?, lib))
+        })
+        .collect::<Vec<_>>();
+    units.sort_by(|left, right| right.cmp(left));
+    units.into_iter().map(|(_, lib)| lib).next()
 }
 
 /// Installing same-ID replacements for `hya/goal` (claiming `-p`), `hya/workflow`

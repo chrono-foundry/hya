@@ -712,6 +712,7 @@ mod tests {
 
     #[test]
     fn skills_are_skill_prefixed_rows_and_never_shadow_or_yield_to_commands() {
+        hya_bundle_prepare::install_source_preparer();
         let dir = std::env::temp_dir().join(format!(
             "hya-skill-commands-{}-{}",
             std::process::id(),

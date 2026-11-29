@@ -1071,6 +1071,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn headless_interrupt_drain_preserves_user_cancel_without_restore() {
+        hya_bundle_tooling::install_source_preparer();
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model_pure("hya/offline", None);
