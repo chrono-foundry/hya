@@ -1491,3 +1491,38 @@ async fn send_still_delivers_after_the_service_stopped() {
     let team = team_projection(&host.fold(root));
     assert_eq!(team.mail.last().unwrap().body, "late report");
 }
+
+/// `/send/prepare` decides mail without writing it: a directive to a member
+/// the caller's batch registers creates its channels and the mail, decided
+/// on the root's current sequence; the log is unchanged.
+#[tokio::test]
+async fn prepare_decides_mail_for_a_pending_member_without_writing() {
+    let (host, root, _child, _group, _dm) = setup_team();
+    let fresh = SessionId::new();
+    host.register_session(fresh, Some(root));
+    host.set_active_claim(fresh);
+    let before = host.fold(root).last_seq;
+    let request: crate::send::PrepareRequest = serde_json::from_value(json!({
+        "pending": [{ "handle": "main/scout-2", "session": fresh, "mode": "resident" }],
+        "mails": [{ "to": "main/scout-2", "body": "your task" }],
+    }))
+    .unwrap();
+    let prepared = crate::send::prepare(host.as_ref(), root, request)
+        .await
+        .unwrap();
+    assert_eq!(host.fold(root).last_seq, before);
+    assert_eq!(prepared["expect"], json!([[root, before]]));
+    let events: Vec<hya_proto::Event> = serde_json::from_value(prepared["events"].clone()).unwrap();
+    let kinds: Vec<ExtensionEvent> = events
+        .iter()
+        .filter_map(ExtensionEvent::from_event)
+        .collect();
+    assert!(matches!(
+        kinds.as_slice(),
+        [
+            ExtensionEvent::ChannelCreated { kind: ChannelKind::Dm, .. },
+            ExtensionEvent::ChannelCreated { kind: ChannelKind::Group, .. },
+            ExtensionEvent::MailSent { from, body, .. },
+        ] if from == "main" && body == "your task"
+    ), "{kinds:?}");
+}

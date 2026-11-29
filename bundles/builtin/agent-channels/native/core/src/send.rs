@@ -12,7 +12,7 @@ use hya_runtime_abi::{
     HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
     NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
 };
-use hya_tool::extension::{ExtensionEvent, TeamProjection, team_projection};
+use hya_tool::extension::{ExtensionEvent, RosterEntry, TeamProjection, team_projection};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -174,6 +174,57 @@ async fn attempt(
 ) -> Result<Attempt, HostError> {
     let projection = host.session_store().read_projection(root).await?;
     let mut team = team_projection(&projection);
+    let (events, reply) = match decide(host, root, from_session, from, &mut team, request).await? {
+        Decision::Mail { events, reply } => (events, reply),
+        Decision::Revive { target, channel } if !revived => {
+            return Ok(
+                match team_contract::revive(host, from_session, &target, &channel).await {
+                    Ok(_) => Attempt::Revived,
+                    Err(error) => Attempt::Refused(error),
+                },
+            );
+        }
+        Decision::Revive { target, .. } => {
+            return Err(HostError::Internal(format!(
+                "`{target}` is still archived after its revival"
+            )));
+        }
+    };
+    host.session_store()
+        .append_batch(
+            None,
+            vec![(root, EventSeq(projection.last_seq))],
+            events
+                .into_iter()
+                .map(|event| (root, event.into_event()))
+                .collect(),
+        )
+        .await?;
+    Ok(Attempt::Sent(reply))
+}
+
+/// What one mail decision produced.
+enum Decision {
+    /// The events that send it (channels created on first use, then the
+    /// mail) and the receipt.
+    Mail {
+        events: Vec<ExtensionEvent>,
+        reply: Value,
+    },
+    /// The DM peer `target` is an archived direct child to revive first.
+    Revive { target: String, channel: String },
+}
+
+/// Decide `request` from `from` on `team`, folding the channels it creates
+/// into `team` so a later decision on the same state sees them.
+async fn decide(
+    host: &dyn HostRuntime,
+    root: SessionId,
+    from_session: SessionId,
+    from: &str,
+    team: &mut TeamProjection,
+    request: &SendRequest,
+) -> Result<Decision, HostError> {
     let mut events = Vec::new();
     let channel = match MailEndpoint::parse(&request.to) {
         MailEndpoint::Channel(channel) => channel.trim().to_owned(),
@@ -184,8 +235,8 @@ async fn attempt(
                     .to_owned(),
                 other => other.to_owned(),
             };
-            events = missing_channels(&team, root, from, &peer);
-            apply_created(&mut team, &events);
+            events = missing_channels(team, root, from, &peer);
+            apply_created(team, &events);
             team.resolve_dm(from, &handle).ok_or_else(|| {
                 mail_rejected(
                     from,
@@ -212,22 +263,12 @@ async fn attempt(
     }
     let policy = team_contract::policy(host, from_session)?;
     let (kind, recipients) =
-        match authorize_channel_mail(host, root, &team, from, &channel, request.kind, policy)
+        match authorize_channel_mail(host, root, team, from, &channel, request.kind, policy)
             .await?
         {
             MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
-            MailAuthOutcome::ReviveDirectChild { target } if !revived => {
-                return Ok(
-                    match team_contract::revive(host, from_session, &target, &channel).await {
-                        Ok(_) => Attempt::Revived,
-                        Err(error) => Attempt::Refused(error),
-                    },
-                );
-            }
             MailAuthOutcome::ReviveDirectChild { target } => {
-                return Err(HostError::Internal(format!(
-                    "`{target}` is still archived after its revival"
-                )));
+                return Ok(Decision::Revive { target, channel });
             }
         };
     let to = MailEndpoint::Channel(channel);
@@ -238,19 +279,82 @@ async fn attempt(
         kind,
         body: request.body.clone(),
     });
-    host.session_store()
-        .append_batch(
-            None,
-            vec![(root, EventSeq(projection.last_seq))],
-            events
-                .into_iter()
-                .map(|event| (root, event.into_event()))
-                .collect(),
-        )
-        .await?;
-    Ok(Attempt::Sent(
-        json!({ "from": from, "to": to, "recipients": recipients }),
-    ))
+    Ok(Decision::Mail {
+        events,
+        reply: json!({ "from": from, "to": to, "recipients": recipients }),
+    })
+}
+
+/// One `/send/prepare` request: `mails` decided in order as the scoped
+/// session, with the `pending` roster entries the caller registers in the
+/// same batch counted live.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PrepareRequest {
+    /// Members the caller's batch registers.
+    #[serde(default)]
+    pub pending: Vec<RosterEntry>,
+    /// The mails, decided in order on one state.
+    pub mails: Vec<SendRequest>,
+}
+
+/// Decide `request` as `from_session` without committing: the reply is
+/// `{events, expect}`, the root-log events that send every mail and the
+/// root sequence they were decided on. The caller commits them in its own
+/// `append_batch` with that expectation, so its facts and the mail land
+/// together or not at all.
+///
+/// # Errors
+/// As [`send`]; a mail to an archived member is refused (no revival).
+pub async fn prepare(
+    host: &dyn HostRuntime,
+    from_session: SessionId,
+    request: PrepareRequest,
+) -> Result<Value, HostError> {
+    let root = AgentChannelsService::team_root(host, from_session).await?;
+    let projection = host.session_store().read_projection(root).await?;
+    let mut team = team_projection(&projection);
+    for entry in request.pending {
+        team.roster.insert(entry.handle.clone(), entry);
+    }
+    // The lead's own registration may be in the caller's batch: nothing is
+    // written here.
+    let from = match team
+        .roster
+        .values()
+        .find(|entry| entry.session == from_session)
+    {
+        Some(entry) => entry.handle.clone(),
+        None if from_session == root => scope::ROOT_HANDLE.to_owned(),
+        None => {
+            return Err(HostError::InvalidInput(
+                "the sender has no team handle".into(),
+            ));
+        }
+    };
+    let mut events = Vec::new();
+    for mail in &request.mails {
+        if mail.harness {
+            return Err(HostError::InvalidInput(
+                "a harness notice cannot be prepared".into(),
+            ));
+        }
+        match decide(host, root, from_session, &from, &mut team, mail).await? {
+            Decision::Mail { events: decided, .. } => events.extend(decided),
+            Decision::Revive { target, .. } => {
+                return Err(mail_rejected(
+                    &from,
+                    &format!("direct:{target}"),
+                    "a prepared mail cannot revive an archived member",
+                ));
+            }
+        }
+    }
+    let events = events
+        .into_iter()
+        .map(|event| serde_json::to_value(event.into_event()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| HostError::Internal(error.to_string()))?;
+    Ok(json!({ "events": events, "expect": [[root, projection.last_seq]] }))
 }
 
 /// A harness notice to the live resident member `handle` of `root`'s team.
@@ -310,13 +414,22 @@ impl SendApiHandler {
     pub fn new(service: Arc<AgentChannelsService>) -> Self {
         Self {
             service,
-            endpoints: vec![NativeApiEndpoint {
-                id: "channels.send".to_owned(),
-                method: ApiMethod::Post,
-                scope: ApiScope::Session,
-                path: "/send".to_owned(),
-                description: "Send mail as the session (`{to, kind, body, user_steer}`) or a harness notice (`{to, body, harness: true}`).".to_owned(),
-            }],
+            endpoints: vec![
+                NativeApiEndpoint {
+                    id: "channels.send".to_owned(),
+                    method: ApiMethod::Post,
+                    scope: ApiScope::Session,
+                    path: "/send".to_owned(),
+                    description: "Send mail as the session (`{to, kind, body, user_steer}`) or a harness notice (`{to, body, harness: true}`).".to_owned(),
+                },
+                NativeApiEndpoint {
+                    id: "channels.send.prepare".to_owned(),
+                    method: ApiMethod::Post,
+                    scope: ApiScope::Session,
+                    path: crate::contract::SEND_PREPARE_PATH.to_owned(),
+                    description: "Decide mail as the session without sending it (`{pending, mails}`); reply `{events, expect}` for the caller's own batch.".to_owned(),
+                },
+            ],
         }
     }
 }
@@ -349,12 +462,19 @@ impl NativeBundleApiHandler for SendApiHandler {
                 "a session scope is required".into(),
             ));
         };
-        let body: SendRequest = match serde_json::from_value(request.body) {
-            Ok(body) => body,
-            Err(error) => return Ok(reply(400, "invalid_argument", error.to_string())),
-        };
         let host = self.service.runtime()?;
-        Ok(match send(host.as_ref(), session, body).await {
+        let result = if request.path == crate::contract::SEND_PREPARE_PATH {
+            match serde_json::from_value::<PrepareRequest>(request.body) {
+                Ok(body) => prepare(host.as_ref(), session, body).await,
+                Err(error) => return Ok(reply(400, "invalid_argument", error.to_string())),
+            }
+        } else {
+            match serde_json::from_value::<SendRequest>(request.body) {
+                Ok(body) => send(host.as_ref(), session, body).await,
+                Err(error) => return Ok(reply(400, "invalid_argument", error.to_string())),
+            }
+        };
+        Ok(match result {
             Ok(body) => NativeBundleApiReply { status: 200, body },
             Err(HostError::InvalidInput(message) | HostError::PermissionDenied(message)) => {
                 reply(400, "invalid_argument", message)

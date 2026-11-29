@@ -15,3 +15,8 @@ pub const CHANNEL_POLICY_KEY: &str = "channel_policy";
 /// `hya/multi-agent` session-scoped endpoint reviving an archived member:
 /// body `{handle, channel}`, reply `{revived}`.
 pub const REVIVE_PATH: &str = "/members/revive";
+/// This bundle's session-scoped endpoint deciding mail without sending it:
+/// body `{pending, mails}` (`pending`: roster entries the caller's batch
+/// registers; `mails`: `/send` bodies), reply `{events, expect}` for the
+/// caller's `append_batch`.
+pub const SEND_PREPARE_PATH: &str = "/send/prepare";
