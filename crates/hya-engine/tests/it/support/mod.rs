@@ -20,7 +20,6 @@ use hya_proto::{
     AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
 };
 use hya_provider::{Provider, ProviderRouter};
-use hya_runtime_abi::NativeRegistrations;
 use hya_store::SessionStore;
 use hya_tool::{
     PermissionPlane, PermissionRules, SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry,
@@ -157,28 +156,6 @@ pub fn builtin_only_catalog() -> Arc<AgentCatalog> {
     Arc::new(AgentCatalog::new(Arc::new(bundles)).expect("builtin-only agent catalog"))
 }
 
-/// A runtime plus the `hya/agent-channels` registrations from the load that
-/// produced its tools, so [`fixture_engine`] starts the service those tools hold.
-pub struct TestRuntime {
-    pub runtime: Arc<RuntimeRegistry>,
-    pub channels: NativeRegistrations,
-}
-
-/// A custom registry plus a separate `hya/agent-channels` load: the hook, URI
-/// handler, and reducer work, while channels tools in `runtime` (if any) hold
-/// a service that is never started.
-impl From<Arc<RuntimeRegistry>> for TestRuntime {
-    fn from(runtime: Arc<RuntimeRegistry>) -> Self {
-        let mut channels = hya_tool_loader::load_v2(
-            "hya/agent-channels",
-            Arc::new(hya_tool_loader::MinimalHostRuntime::empty()),
-        )
-        .expect("load hya/agent-channels");
-        channels.tools.clear();
-        Self { runtime, channels }
-    }
-}
-
 fn multi_agent_catalog() -> Arc<AgentCatalog> {
     let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").expect("hya/multi-agent");
     let bundles = BundleCatalog::from_verified_catalogs(&[core_agents(), multi_agent])
@@ -196,21 +173,13 @@ pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
 }
 
 /// [`test_runtime`] over every builtin tool bundle.
-pub fn builtin_test_runtime() -> TestRuntime {
+pub fn builtin_test_runtime() -> Arc<RuntimeRegistry> {
     builtin_test_runtime_with_catalog(multi_agent_catalog())
 }
 
 /// [`test_runtime_with_catalog`] over every builtin tool bundle.
-pub fn builtin_test_runtime_with_catalog(catalog: Arc<AgentCatalog>) -> TestRuntime {
-    let (tools, bundles) = hya_tool_loader::builtin_bundles().expect("builtin bundles");
-    let channels = bundles
-        .into_iter()
-        .find_map(|(id, regs)| (id == "hya/agent-channels").then_some(regs))
-        .expect("hya/agent-channels registrations");
-    TestRuntime {
-        runtime: test_runtime_with_catalog(Arc::new(tools), catalog),
-        channels,
-    }
+pub fn builtin_test_runtime_with_catalog(catalog: Arc<AgentCatalog>) -> Arc<RuntimeRegistry> {
+    test_runtime_with_catalog(Arc::new(hya_tool_loader::builtins()), catalog)
 }
 
 /// Runtime backed by a custom agent catalog and workdir/root-only skill discovery.
@@ -258,15 +227,15 @@ pub fn kernel_engine_with_registry(
         .with_pure_context(true)
 }
 
-/// Compose real native extensions for the fixtures that exercise them.
+/// The engine with the `hya/compaction` rewriters and reducers, the native
+/// extension the generic turn fixtures exercise.
 pub async fn fixture_engine(
     store: SessionStore,
     router: Arc<ProviderRouter>,
-    runtime: impl Into<TestRuntime>,
+    runtime: Arc<RuntimeRegistry>,
     permission: PermissionPlane,
     bus: EventBus,
 ) -> SessionEngine {
-    let TestRuntime { runtime, channels } = runtime.into();
     let regs = hya_tool_loader::load_v2(
         "hya/compaction",
         Arc::new(hya_tool_loader::MinimalHostRuntime::empty()),
@@ -274,21 +243,7 @@ pub async fn fixture_engine(
     .expect("load native rewriters");
     let engine =
         SessionEngine::new(store, router, runtime, permission, bus).with_rewriters(regs.rewriters);
-    let host = engine.host_runtime();
-    for service in &channels.services {
-        service
-            .start(Arc::clone(&host))
-            .await
-            .expect("start agent-channels service");
-    }
-    let engine = channels
-        .hooks
-        .into_iter()
-        .fold(engine, SessionEngine::with_hooks)
-        .with_uri_schema_handlers(channels.uri_schema_handlers, host)
-        .with_legacy_coordination();
     engine.register_native_projection_reducers(regs.projection_reducers);
-    engine.register_native_projection_reducers(channels.projection_reducers);
     engine
 }
 
@@ -327,7 +282,7 @@ pub async fn engine_with_provider(
 /// Compact `SessionEngine` with custom router/runtime and zero retry backoff.
 pub async fn engine_with_router_and_runtime(
     router: Arc<ProviderRouter>,
-    runtime: impl Into<TestRuntime>,
+    runtime: Arc<RuntimeRegistry>,
     rules: PermissionRules,
 ) -> SessionEngine {
     let store = SessionStore::connect_memory().await.expect("memory store");
@@ -335,35 +290,6 @@ pub async fn engine_with_router_and_runtime(
     fixture_engine(store, router, runtime, permission, EventBus::default())
         .await
         .with_round_retry_waits(&ZERO_RETRY_WAITS)
-}
-
-/// The unread-mail notice the `hya/agent-channels` steer hook would show
-/// `session` now, under the session's cached channel policy.
-pub async fn steer_notice(engine: &SessionEngine, session: SessionId) -> Option<String> {
-    hya_agent_channels_core::AgentChannelsService::prepare_unread_steer(
-        engine.host_runtime().as_ref(),
-        session,
-    )
-    .await
-    .expect("prepare unread steer")
-    .and_then(|prepared| prepared.notice)
-}
-
-/// Read `channel` as `session` through the `hya/agent-channels` service.
-pub async fn read_channel(
-    engine: &SessionEngine,
-    session: SessionId,
-    channel: &str,
-    last: Option<usize>,
-) -> Result<hya_agent_channels_core::ChannelHistoryRead, hya_runtime_abi::HostError> {
-    hya_agent_channels_core::AgentChannelsService::read_channel_history(
-        engine.host_runtime().as_ref(),
-        None,
-        session,
-        channel,
-        last,
-    )
-    .await
 }
 
 /// Create a root project session on `engine`.
@@ -404,6 +330,75 @@ pub async fn user_bash(
             cancel,
         )
         .await
+}
+
+/// Run one fenced turn of `agent` on a new child of `parent` resolved under
+/// `binding`, the way a bundle drives a member through `run_turn`.
+pub async fn run_fenced_child(
+    engine: &SessionEngine,
+    parent: SessionId,
+    agent: &AgentSpec,
+    binding: hya_engine::TurnBinding,
+    prompt: &str,
+) -> SessionId {
+    let child = engine
+        .create(CreateSession {
+            parent: Some(parent),
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: agent.workdir.to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+        })
+        .await
+        .expect("create child session");
+    let owner = hya_proto::OwnerRunId::new();
+    let fence = engine
+        .store()
+        .acquire_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &child.to_string(),
+            &owner.as_uuid().to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("fence child");
+    let claim = hya_proto::ActorClaim {
+        actor_id: child,
+        epoch: hya_proto::ActorEpoch::from_storage(fence.epoch),
+        owner_run_id: owner,
+    };
+    let stable = agent.name.as_str();
+    let agents = engine
+        .agent_roster_for_binding(&binding, stable)
+        .expect("roster");
+    let resources = engine
+        .agent_resource_policy_for_binding(&binding, stable)
+        .expect("resource policy");
+    let admitted = engine
+        .admit_user_prompt_with_binding(Some(&claim), child, prompt.into(), &binding, stable)
+        .await
+        .expect("admit prompt");
+    engine
+        .run_driven_turn(
+            child,
+            hya_engine::DrivenTurn {
+                agent: agent.clone(),
+                binding,
+                resolved: Some((agents, resources)),
+                claim: Some(claim),
+                guidance: None,
+                route: None,
+                lease: None,
+                admitted_prompt: Some(admitted),
+            },
+            &hya_engine::FencedSidecars::default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("fenced child turn");
+    child
 }
 
 /// Build an ordinary `AgentSpec` for tests.
@@ -609,5 +604,3 @@ impl NativeHook for MaskFirstResult {
         })
     }
 }
-
-pub mod resident;

@@ -6,7 +6,7 @@ use hya_provider::ReasoningEffort;
 use hya_tool::{AgentDef, ResolvedTool};
 
 use super::{
-    SessionEngine, SummarizeOptions, projection_workdir, summarize_options_from_definition,
+    SessionEngine, SideCallOptions, projection_workdir, side_call_options_from_definition,
 };
 use crate::agent_catalog::AgentDefinition;
 use crate::runtime_registry::CompiledResourceView;
@@ -41,26 +41,6 @@ impl SessionEngine {
         agent_from_definition(base, stable_id, binding)
     }
 
-    /// Resolve the exact recorded resident identity and all its capabilities
-    /// from one binding. Recovery and revival keep the recorded member identity.
-    pub fn resolve_resident_runtime(
-        &self,
-        binding: TurnBinding,
-        base: &AgentSpec,
-        recorded: &AgentName,
-    ) -> Result<(AgentSpec, crate::resident::ResolvedResidentRuntime), CoreError> {
-        let stable = recorded.as_str();
-        let agent = self.agent_spec_for_binding(&binding, base, stable)?;
-        let agents = self.agent_roster_for_binding(&binding, stable)?;
-        let resources = self.agent_resource_policy_for_binding(&binding, stable)?;
-        let factory = self
-            .sidecar_environment()
-            .map(|environment| environment.factory_for(&binding, stable))
-            .transpose()?
-            .flatten();
-        Ok((agent, (binding, agents, resources, factory)))
-    }
-
     /// The prompt, effective model, and reasoning of `agent` for a one-off
     /// model call in `session`: its configured model or category, else its
     /// eligible remembered preference. `None` when the session's binding
@@ -72,7 +52,7 @@ impl SessionEngine {
         &self,
         session: SessionId,
         agent: &str,
-    ) -> Result<Option<SummarizeOptions>, CoreError> {
+    ) -> Result<Option<SideCallOptions>, CoreError> {
         let projection = self.store.read_projection_shared(session).await?;
         let workdir = projection_workdir(&projection)
             .ok_or_else(|| CoreError::Invalid(format!("session has no workdir: {session}")))?;
@@ -82,7 +62,7 @@ impl SessionEngine {
             .bind_session_runtime_with_router(session, &workdir, &router)
             .await?;
         Ok(binding.resolve_agent(agent).map(|definition| {
-            summarize_options_from_definition(
+            side_call_options_from_definition(
                 &definition,
                 &self.model_categories,
                 binding.agent_model_preference(definition.stable_id),

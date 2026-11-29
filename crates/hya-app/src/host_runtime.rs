@@ -8,18 +8,16 @@ use std::sync::{Arc, OnceLock, Weak};
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
-use hya_engine::resident::ActivationResult;
 use hya_engine::{
     AgentSpec, BundleApiCall, BundleApiError, CatalogScope, CategoryRegistry, CoreError,
     CreateSession, DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
-    ExplicitTurnRoute, FencedSidecars, HookChain, ResidentSupervisor, SessionEngine,
-    SessionStoreExt as _, SidecarEnvironment as _, TurnBinding, apply_agent_model_preference,
-    apply_spawn_model_policy,
+    ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SessionStoreExt as _,
+    SidecarEnvironment as _, SpawnModelContext, SpawnModelRequest, TurnBinding,
+    apply_agent_model_preference, resolve_configured_agent_model, resolve_spawn_model,
 };
 use hya_proto::{
-    ActorClaim, AgentName, ChannelPolicySnapshot, Envelope, Event, EventSeq, FinishReason, Message,
-    MessageId, ModelRef, OwnerRunId, PartProjection, Projection, Role, SessionId, SessionKind,
-    TokenUsage,
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
+    OwnerRunId, PartProjection, Projection, Role, SessionId, SessionKind, TokenUsage,
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_runtime_abi::{
@@ -27,15 +25,13 @@ use hya_runtime_abi::{
     BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
     ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
     HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    ManagedMemberActivateRequest, ManagedMemberActivationOutcome, ManagedMemberActivationStatus,
-    ManagedMemberHandle, ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest,
-    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
-    NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate, ScopeCatalogSnapshot,
-    SessionCloseKind, SessionListFilter, SessionSummaryMeta, SessionTreeArchive, TurnOutcome,
-    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    ModelCallRequest, ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall,
+    ModelWindowInfo, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
+    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
+    TurnStart, TurnStartRequest, TurnStatus,
 };
 use hya_store::SessionStore;
-use hya_tool::{AgentDef, ReportOutcome, SkillCatalogEntry, SpawnMember};
+use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -54,7 +50,6 @@ pub(crate) struct AppHostRuntime {
     categories: Arc<CategoryRegistry>,
     tokio_handle: tokio::runtime::Handle,
     engine: OnceLock<Weak<SessionEngine>>,
-    resident_supervisor: OnceLock<Weak<ResidentSupervisor>>,
     sidecar_environment: OnceLock<Arc<BundleSidecarEnvironment>>,
     /// Drivers of the loaded bundles, by `<bundle-id>:<name>`.
     drivers: std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn NativeDriver>>>,
@@ -83,7 +78,6 @@ impl AppHostRuntime {
             categories,
             tokio_handle: tokio::runtime::Handle::current(),
             engine: OnceLock::new(),
-            resident_supervisor: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
             drivers: std::sync::RwLock::new(std::collections::BTreeMap::new()),
             declared_hooks: std::sync::RwLock::new(BTreeSet::new()),
@@ -118,14 +112,17 @@ impl AppHostRuntime {
                 "no loaded bundle declares hook point `{point}`"
             )));
         }
-        let engine = self.engine()?;
-        let (workdir, agent) = self.resolve_session_scope(session).await?;
-        let binding = match session {
-            Some(session) => engine.bind_session_runtime(session, &workdir).await,
-            None => engine.bind_root_runtime(&workdir).await,
-        }
-        .map_err(map_core_error)?;
-        Ok(declared_hook_chain(&engine, &binding, &agent, point))
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let (workdir, agent) = self.resolve_session_scope(session).await?;
+            let binding = match session {
+                Some(session) => engine.bind_session_runtime(session, &workdir).await,
+                None => engine.bind_root_runtime(&workdir).await,
+            }
+            .map_err(map_core_error)?;
+            Ok(declared_hook_chain(&engine, &binding, &agent, point))
+        })
+        .await
     }
 
     /// Poll `future` (and drop it on cancellation) with the host's Tokio runtime
@@ -142,11 +139,6 @@ impl AppHostRuntime {
     /// an `Arc` cycle while enabling turn execution, hooks, catalog, and bus).
     pub(crate) fn attach_engine(&self, engine: &Arc<SessionEngine>) {
         let _ = self.engine.set(Arc::downgrade(engine));
-    }
-
-    /// Attach the constructed [`ResidentSupervisor`] via a weak reference.
-    pub(crate) fn attach_resident_supervisor(&self, supervisor: &Arc<ResidentSupervisor>) {
-        let _ = self.resident_supervisor.set(Arc::downgrade(supervisor));
     }
 
     /// Attach the sidecar environment used when spawning bundle-owned agents.
@@ -181,13 +173,6 @@ impl AppHostRuntime {
             .ok_or_else(|| HostError::Unavailable("session engine is not attached".into()))
     }
 
-    fn supervisor(&self) -> Result<Arc<ResidentSupervisor>, HostError> {
-        self.resident_supervisor
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| HostError::Unavailable("resident supervisor is not attached".into()))
-    }
-
     async fn session_workdir_strict(&self, session: SessionId) -> Result<PathBuf, HostError> {
         let projection = self.read_projection(session).await?;
         match (projection.session.id, projection.session.workdir.as_deref()) {
@@ -198,6 +183,8 @@ impl AppHostRuntime {
         }
     }
 
+    /// The spec, roster, and resource policy of `agent` under `binding`, as a
+    /// child of the binding's session runs it.
     fn resolve_managed_member_runtime(
         &self,
         engine: &SessionEngine,
@@ -206,7 +193,7 @@ impl AppHostRuntime {
         caller: Option<&AgentName>,
         agent: &AgentName,
         route: Option<&ResolvedModelRoute>,
-    ) -> Result<(AgentSpec, hya_engine::resident::ResolvedResidentRuntime), HostError> {
+    ) -> Result<(AgentSpec, Arc<[AgentDef]>, hya_engine::AgentResourcePolicy), HostError> {
         let definition = match caller {
             Some(caller) => binding
                 .resolve_agent_run(caller.as_str(), agent.as_str())
@@ -228,22 +215,15 @@ impl AppHostRuntime {
             binding.agent_model_preference(definition.stable_id),
             &is_servable,
         );
-        let empty_member = SpawnMember {
-            description: String::new(),
-            prompt: String::new(),
-            subagent_type: definition.stable_id.to_string(),
-            model: None,
-            category: None,
-            inline_agent: None,
-            effort: None,
-        };
-        spec = apply_spawn_model_policy(
-            spec,
-            &definition,
-            &empty_member,
-            &self.categories,
-            &is_servable,
-        );
+        if let Some(model) =
+            resolve_configured_agent_model(&definition.model_policy, &self.categories, &is_servable)
+        {
+            // An inherited effort belongs to the replaced model.
+            if model != spec.model && definition.model_policy.reasoning.is_none() {
+                spec.reasoning = None;
+            }
+            spec.model = model;
+        }
         if let Some(selected) = route.and_then(ResolvedModelRoute::selected) {
             spec.model = selected.model.clone();
             spec.reasoning = ReasoningEffort::parse(&selected.reasoning);
@@ -254,13 +234,12 @@ impl AppHostRuntime {
         let resources = engine
             .agent_resource_policy_for_binding(binding, definition.stable_id)
             .map_err(map_core_error)?;
-        let sidecar = match self.sidecar_environment.get() {
-            Some(env) => env
-                .factory_for(binding, definition.stable_id)
-                .map_err(map_core_error)?,
-            None => None,
-        };
-        Ok((spec, (binding.clone(), roster, resources, sidecar)))
+        // The agent's sidecar must resolve before it runs.
+        if let Some(env) = self.sidecar_environment.get() {
+            env.factory_for(binding, definition.stable_id)
+                .map_err(map_core_error)?;
+        }
+        Ok((spec, roster, resources))
     }
 
     async fn resolve_session_scope(
@@ -288,11 +267,13 @@ impl AppHostRuntime {
     }
 
     async fn bind_for_workdir(&self, workdir: &Path) -> Result<TurnBinding, HostError> {
-        let engine = self.engine()?;
-        engine
-            .bind_root_runtime(workdir)
-            .await
-            .map_err(map_core_error)
+        self.on_host(async move {
+            self.engine()?
+                .bind_root_runtime(workdir)
+                .await
+                .map_err(map_core_error)
+        })
+        .await
     }
 }
 
@@ -330,15 +311,7 @@ fn map_core_error(error: CoreError) -> HostError {
         CoreError::Cancelled => HostError::Cancelled,
         CoreError::Invalid(msg) => HostError::InvalidInput(msg),
         CoreError::Store(err) => HostError::Storage(err.to_string()),
-        CoreError::MailAuthorizationRejected { .. } => {
-            HostError::PermissionDenied(error.to_string())
-        }
-        CoreError::MailboxRejected(_) | CoreError::MailRevivalRequired { .. } => {
-            HostError::Conflict(error.to_string())
-        }
-        CoreError::CapacityExceeded { .. } | CoreError::TurnAlreadyActive { .. } => {
-            HostError::Unavailable(error.to_string())
-        }
+        CoreError::TurnAlreadyActive { .. } => HostError::Unavailable(error.to_string()),
         other => HostError::Internal(other.to_string()),
     }
 }
@@ -443,6 +416,7 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
                 finish_reason: message.finish,
                 output_text,
                 error: None,
+                route_outcomes: Vec::new(),
             }
         }
         None => TurnOutcome {
@@ -451,6 +425,7 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
             finish_reason: None,
             output_text: String::new(),
             error: None,
+            route_outcomes: Vec::new(),
         },
     }
 }
@@ -574,7 +549,7 @@ impl HostSessionStore for AppHostRuntime {
         self.on_host(async move {
             let appended = if let Some(claim) = claim {
                 self.store
-                    .commit_resident_mutation(&claim, session, events)
+                    .commit_fenced(&claim, session, events)
                     .await
                     .map_err(map_core_error)?
             } else {
@@ -748,10 +723,9 @@ fn store_claim_to_lease(row: hya_store::BundleClaim) -> BundleClaimLease {
 }
 
 /// The session fence `lease` holds, when it is a claim on a session id in
-/// the namespace fenced turns validate against (`hya/multi-agent` until the
-/// session fence namespace lands).
+/// [`hya_proto::SESSION_FENCE_CLAIMS`].
 fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_tool::extension::BUNDLE_MULTI_AGENT {
+    if lease.bundle != hya_proto::SESSION_FENCE_CLAIMS {
         return None;
     }
     Some(ActorClaim {
@@ -968,14 +942,14 @@ impl HostBundleStorage for AppHostRuntime {
             self.store
                 .release_bundle_claim(&claim)
                 .await
-                .map_err(|error| HostError::Storage(error.to_string()))
+                .map_err(|error| HostError::Storage(error.to_string()))?;
+            // A released session fence ends the sidecar its fenced turns kept.
+            if let Some(fence) = lease_fence(lease) {
+                self.fenced_sidecars.release(&fence).await;
+            }
+            Ok(())
         })
-        .await?;
-        // A released session fence ends the sidecar its fenced turns kept.
-        if let Some(fence) = lease_fence(lease) {
-            self.fenced_sidecars.release(&fence).await;
-        }
-        Ok(())
+        .await
     }
 
     async fn read_claim(
@@ -1013,35 +987,38 @@ impl HostBundleStorage for AppHostRuntime {
 #[async_trait]
 impl HostTurnRunner for AppHostRuntime {
     async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        let engine = self.engine()?;
-        let parent_meta = match request.parent {
-            Some(parent) => self.session_metadata(parent).await.ok().flatten(),
-            None => None,
-        };
-        let workdir = request
-            .workdir
-            .or_else(|| {
-                parent_meta
-                    .as_ref()
-                    .and_then(|meta| meta.workdir.as_ref())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| self.default_agent.workdir.clone());
-        let model = request
-            .model
-            .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
-            .unwrap_or_else(|| self.default_agent.model.clone());
-        engine
-            .create(CreateSession {
-                parent: request.parent,
-                agent: request.agent,
-                model,
-                workdir: workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-            })
-            .await
-            .map_err(map_core_error)
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let parent_meta = match request.parent {
+                Some(parent) => self.session_metadata(parent).await.ok().flatten(),
+                None => None,
+            };
+            let workdir = request
+                .workdir
+                .or_else(|| {
+                    parent_meta
+                        .as_ref()
+                        .and_then(|meta| meta.workdir.as_ref())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| self.default_agent.workdir.clone());
+            let model = request
+                .model
+                .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
+                .unwrap_or_else(|| self.default_agent.model.clone());
+            engine
+                .create(CreateSession {
+                    parent: request.parent,
+                    agent: request.agent,
+                    model,
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    project: None,
+                    kind: SessionKind::Project,
+                })
+                .await
+                .map_err(map_core_error)
+        })
+        .await
     }
 
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
@@ -1055,56 +1032,41 @@ impl HostTurnRunner for AppHostRuntime {
         .await
     }
 
-    async fn archive_session_tree(&self, root: SessionId) -> Result<SessionTreeArchive, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            engine
-                .before_session_close(root, SessionCloseKind::Archive)
-                .await
-                .map_err(map_core_error)?;
-            engine
-                .host_runtime()
-                .turn_runner()
-                .archive_session_tree(root)
-                .await
-        })
-        .await
-    }
-
     async fn run_turn(
         &self,
         request: TurnStartRequest,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
-        if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        let engine = self.engine()?;
-        let session = request.session;
-        let meta = self.session_metadata(session).await?;
-        let workdir = meta
-            .as_ref()
-            .and_then(|m| m.workdir.as_deref())
-            .filter(|w| !w.is_empty())
-            .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
-        let agent_name = request
-            .agent
-            .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
-            .unwrap_or_else(|| self.default_agent.name.clone());
-        let (binding, spec, resolved) = match request.actor_claim {
-            // A fenced turn runs as a child of its parent's binding.
-            Some(_) => {
-                let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
-                    HostError::InvalidInput(format!(
-                        "fenced turn on `{session}`, which has no parent session"
-                    ))
-                })?;
-                let parent_binding = engine
-                    .bind_session_runtime(parent, &workdir)
-                    .await
-                    .map_err(map_core_error)?;
-                let (mut spec, (binding, roster, resources, _)) = self
-                    .resolve_managed_member_runtime(
+        // Bundles call from their own runtime; the turn runs on the host's.
+        self.on_host(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled);
+            }
+            let engine = self.engine()?;
+            let session = request.session;
+            let meta = self.session_metadata(session).await?;
+            let workdir = meta
+                .as_ref()
+                .and_then(|m| m.workdir.as_deref())
+                .filter(|w| !w.is_empty())
+                .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
+            let agent_name = request
+                .agent
+                .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
+                .unwrap_or_else(|| self.default_agent.name.clone());
+            let (binding, spec, resolved) = match request.actor_claim {
+                // A fenced turn runs as a child of its parent's binding.
+                Some(_) => {
+                    let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
+                        HostError::InvalidInput(format!(
+                            "fenced turn on `{session}`, which has no parent session"
+                        ))
+                    })?;
+                    let parent_binding = engine
+                        .bind_session_runtime(parent, &workdir)
+                        .await
+                        .map_err(map_core_error)?;
+                    let (mut spec, roster, resources) = self.resolve_managed_member_runtime(
                         &engine,
                         &parent_binding,
                         &workdir,
@@ -1112,84 +1074,91 @@ impl HostTurnRunner for AppHostRuntime {
                         &agent_name,
                         request.route.as_ref(),
                     )?;
-                if let Some(system) = request.system_override {
-                    spec.system_prompt = system;
+                    if let Some(system) = request.system_override {
+                        spec.system_prompt = system;
+                    }
+                    if let Some(model) = request.model {
+                        spec.model = model;
+                    }
+                    (parent_binding, spec, Some((roster, resources)))
                 }
-                if let Some(model) = request.model {
-                    spec.model = model;
+                None => {
+                    let binding = engine
+                        .bind_session_runtime(session, &workdir)
+                        .await
+                        .map_err(map_core_error)?;
+                    let model = request
+                        .model
+                        .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
+                        .unwrap_or_else(|| self.default_agent.model.clone());
+                    let spec = AgentSpec {
+                        name: agent_name.clone(),
+                        model,
+                        system_prompt: request
+                            .system_override
+                            .unwrap_or_else(|| self.default_agent.system_prompt.clone()),
+                        workdir,
+                        reasoning: self.default_agent.reasoning,
+                    };
+                    (binding, spec, None)
                 }
-                (binding, spec, Some((roster, resources)))
+            };
+            let lease = match request.start {
+                TurnStart::Always => None,
+                TurnStart::IfIdle => Some(engine.try_begin_turn(session).map_err(|_| {
+                    HostError::Conflict(format!("session `{session}` has an active turn"))
+                })?),
+            };
+            let admitted_prompt = match request.prompt {
+                Some(prompt) => Some(
+                    engine
+                        .admit_user_prompt_with_binding(
+                            request.actor_claim.as_ref(),
+                            session,
+                            prompt,
+                            &binding,
+                            agent_name.as_str(),
+                        )
+                        .await
+                        .map_err(map_turn_error)?,
+                ),
+                None => None,
+            };
+            let fenced = request.actor_claim.is_some();
+            let route = request.route.as_ref().map(explicit_route_from_resolved);
+            let end = engine
+                .run_driven_turn(
+                    session,
+                    DrivenTurn {
+                        agent: spec,
+                        binding,
+                        resolved,
+                        claim: request.actor_claim,
+                        guidance: request.guidance.map(Arc::from),
+                        route: route.clone(),
+                        lease,
+                        // A fenced turn answers its prompt however it ends.
+                        admitted_prompt: admitted_prompt.filter(|_| fenced),
+                    },
+                    &self.fenced_sidecars,
+                    cancel,
+                )
+                .await
+                .map_err(map_turn_error)?;
+            if end == DrivenTurnEnd::SidecarLost {
+                return Err(HostError::Unavailable(hya_runtime_abi::SIDECAR_LOST.into()));
             }
-            None => {
-                let binding = engine
-                    .bind_session_runtime(session, &workdir)
-                    .await
-                    .map_err(map_core_error)?;
-                let model = request
-                    .model
-                    .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
-                    .unwrap_or_else(|| self.default_agent.model.clone());
-                let spec = AgentSpec {
-                    name: agent_name.clone(),
-                    model,
-                    system_prompt: request
-                        .system_override
-                        .unwrap_or_else(|| self.default_agent.system_prompt.clone()),
-                    workdir,
-                    reasoning: self.default_agent.reasoning,
-                };
-                (binding, spec, None)
-            }
-        };
-        let lease = match request.start {
-            TurnStart::Always => None,
-            TurnStart::IfIdle => Some(engine.try_begin_turn(session).map_err(|_| {
-                HostError::Conflict(format!("session `{session}` has an active turn"))
-            })?),
-        };
-        let admitted_prompt = match request.prompt {
-            Some(prompt) => Some(
-                engine
-                    .admit_user_prompt_with_binding(
-                        request.actor_claim.as_ref(),
-                        session,
-                        prompt,
-                        &binding,
-                        agent_name.as_str(),
-                    )
-                    .await
-                    .map_err(map_turn_error)?,
-            ),
-            None => None,
-        };
-        let fenced = request.actor_claim.is_some();
-        let end = engine
-            .run_driven_turn(
-                session,
-                DrivenTurn {
-                    agent: spec,
-                    binding,
-                    resolved,
-                    claim: request.actor_claim,
-                    guidance: request.guidance.map(Arc::from),
-                    route: request.route.as_ref().map(explicit_route_from_resolved),
-                    lease,
-                    // A fenced turn answers its prompt however it ends.
-                    admitted_prompt: admitted_prompt.filter(|_| fenced),
-                },
-                &self.fenced_sidecars,
-                cancel,
-            )
-            .await
-            .map_err(map_turn_error)?;
-        if end == DrivenTurnEnd::SidecarLost {
-            return Err(HostError::Unavailable("sidecar lost".into()));
-        }
-        let projection = engine
-            .read_projection_shared(session)
-            .await
-            .map_err(map_core_error)?;
-        Ok(extract_turn_outcome(session, &projection))
+            let projection = engine
+                .read_projection_shared(session)
+                .await
+                .map_err(map_core_error)?;
+            let mut outcome = extract_turn_outcome(session, &projection);
+            outcome.route_outcomes = route
+                .as_ref()
+                .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
+            Ok(outcome)
+        })
+        .await
     }
 
     async fn run_user_tool_call(
@@ -1245,72 +1214,75 @@ impl HostTurnRunner for AppHostRuntime {
         request: TurnSpawnRequest,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
-        if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        let engine = self.engine()?;
-        let parent_meta = match request.parent {
-            Some(parent) => self.session_metadata(parent).await.ok().flatten(),
-            None => None,
-        };
-        let workdir = request
-            .workdir
-            .or_else(|| {
-                parent_meta
-                    .as_ref()
-                    .and_then(|meta| meta.workdir.as_ref())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| self.default_agent.workdir.clone());
-        let model = request
-            .model
-            .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
-            .unwrap_or_else(|| self.default_agent.model.clone());
-        let bind_target = request.parent;
-        let child = engine
-            .create(CreateSession {
-                parent: request.parent,
-                agent: request.agent.clone(),
-                model: model.clone(),
-                workdir: workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-            })
-            .await
-            .map_err(map_core_error)?;
-        let binding = engine
-            .bind_session_runtime(bind_target.unwrap_or(child), &workdir)
-            .await
-            .map_err(map_core_error)?;
-        engine
-            .capture_session_bundle_hooks(child, &binding, request.agent.as_str())
-            .await;
-        engine
-            .admit_user_prompt_with_binding(
-                None,
-                child,
-                request.prompt,
-                &binding,
-                request.agent.as_str(),
-            )
-            .await
-            .map_err(map_core_error)?;
-        let spec = AgentSpec {
-            name: request.agent,
-            model,
-            system_prompt: self.default_agent.system_prompt.clone(),
-            workdir,
-            reasoning: self.default_agent.reasoning,
-        };
-        engine
-            .run_bound_turn(child, &spec, binding, cancel, None)
-            .await
-            .map_err(map_core_error)?;
-        let projection = engine
-            .read_projection_shared(child)
-            .await
-            .map_err(map_core_error)?;
-        Ok(extract_turn_outcome(child, &projection))
+        self.on_host(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled);
+            }
+            let engine = self.engine()?;
+            let parent_meta = match request.parent {
+                Some(parent) => self.session_metadata(parent).await.ok().flatten(),
+                None => None,
+            };
+            let workdir = request
+                .workdir
+                .or_else(|| {
+                    parent_meta
+                        .as_ref()
+                        .and_then(|meta| meta.workdir.as_ref())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| self.default_agent.workdir.clone());
+            let model = request
+                .model
+                .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
+                .unwrap_or_else(|| self.default_agent.model.clone());
+            let bind_target = request.parent;
+            let child = engine
+                .create(CreateSession {
+                    parent: request.parent,
+                    agent: request.agent.clone(),
+                    model: model.clone(),
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    project: None,
+                    kind: SessionKind::Project,
+                })
+                .await
+                .map_err(map_core_error)?;
+            let binding = engine
+                .bind_session_runtime(bind_target.unwrap_or(child), &workdir)
+                .await
+                .map_err(map_core_error)?;
+            engine
+                .capture_session_bundle_hooks(child, &binding, request.agent.as_str())
+                .await;
+            engine
+                .admit_user_prompt_with_binding(
+                    None,
+                    child,
+                    request.prompt,
+                    &binding,
+                    request.agent.as_str(),
+                )
+                .await
+                .map_err(map_core_error)?;
+            let spec = AgentSpec {
+                name: request.agent,
+                model,
+                system_prompt: self.default_agent.system_prompt.clone(),
+                workdir,
+                reasoning: self.default_agent.reasoning,
+            };
+            engine
+                .run_bound_turn(child, &spec, binding, cancel, None)
+                .await
+                .map_err(map_core_error)?;
+            let projection = engine
+                .read_projection_shared(child)
+                .await
+                .map_err(map_core_error)?;
+            Ok(extract_turn_outcome(child, &projection))
+        })
+        .await
     }
 
     async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
@@ -1324,303 +1296,39 @@ impl HostTurnRunner for AppHostRuntime {
         session: SessionId,
         reason: Option<String>,
     ) -> Result<bool, HostError> {
-        self.engine()?
-            .host_runtime()
-            .turn_runner()
-            .cancel_turn(session, reason)
-            .await
+        self.on_host(async move {
+            self.engine()?
+                .host_runtime()
+                .turn_runner()
+                .cancel_turn(session, reason)
+                .await
+        })
+        .await
     }
 
     async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
-        self.engine()?
-            .host_runtime()
-            .turn_runner()
-            .turn_status(session)
-            .await
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn preflight_member_capacity(
-        &self,
-        parent: SessionId,
-        wanted: u64,
-    ) -> Result<(), HostError> {
         self.on_host(async move {
-            let engine = self.engine()?;
-            let (root, depth) = engine
-                .session_lineage(parent)
-                .await
-                .map_err(map_core_error)?;
-            let Some(governor) = engine.governor() else {
-                return Ok(());
-            };
-            let limits = governor.limits();
-            if depth.saturating_add(1) > governor.max_depth() {
-                return Err(HostError::InvalidInput(format!(
-                    "subagent max depth {} reached",
-                    governor.max_depth()
-                )));
-            }
-            let live = engine
-                .store()
-                .live_member_count(root)
-                .await
-                .map_err(map_core_error)?;
-            if live.saturating_add(wanted) > limits.per_run_budget {
-                return Err(HostError::Unavailable(format!(
-                    "subagent per-run budget exceeded (live={live}, wanted={wanted}, budget={})",
-                    limits.per_run_budget
-                )));
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn begin_root_activity(
-        &self,
-        parent: SessionId,
-    ) -> Result<Arc<dyn Send + Sync>, HostError> {
-        self.on_host(async move {
-            let supervisor = self.supervisor()?;
-            let guard = supervisor
-                .root_driver_activity(parent)
-                .await
-                .map_err(map_core_error)?;
-            Ok(Arc::new(guard) as Arc<dyn Send + Sync>)
-        })
-        .await
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn spawn_managed_member(
-        &self,
-        request: ManagedMemberSpawnRequest,
-    ) -> Result<ManagedMemberHandle, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let supervisor = self.supervisor()?;
-            let workdir = self.session_workdir_strict(request.parent).await?;
-            let binding = engine
-                .bind_session_runtime(request.parent, &workdir)
-                .await
-                .map_err(map_core_error)?;
-            let (spec, resolved) = self.resolve_managed_member_runtime(
-                &engine,
-                &binding,
-                &workdir,
-                Some(&request.caller),
-                &request.agent,
-                request.route.as_ref(),
-            )?;
-            let guidance: Option<Arc<str>> = request.system_context.map(Arc::from);
-            let (session, handle, member) = supervisor
-                .spawn_resident_parked(
-                    request.parent,
-                    spec,
-                    resolved,
-                    request.label,
-                    request.actor_claim.as_ref(),
-                    guidance,
-                )
-                .await
-                .map_err(map_core_error)?;
-            Ok(ManagedMemberHandle {
-                session,
-                handle,
-                member,
-            })
-        })
-        .await
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn activate_managed_member(
-        &self,
-        request: ManagedMemberActivateRequest,
-        cancel: CancellationToken,
-    ) -> Result<ManagedMemberActivationOutcome, HostError> {
-        self.on_host(async move {
-            if cancel.is_cancelled() {
-                return Ok(ManagedMemberActivationOutcome {
-                    status: ManagedMemberActivationStatus::Cancelled,
-                    output_text: String::new(),
-                    route_outcomes: Vec::new(),
-                });
-            }
-            let engine = self.engine()?;
-            let supervisor = self.supervisor()?;
-            let workdir = self.session_workdir_strict(request.parent).await?;
-            let binding = engine
-                .bind_session_runtime(request.parent, &workdir)
-                .await
-                .map_err(map_core_error)?;
-            let (spec, resolved) = self.resolve_managed_member_runtime(
-                &engine,
-                &binding,
-                &workdir,
-                None,
-                &request.agent,
-                request.route.as_ref(),
-            )?;
-            let explicit_route = request.route.as_ref().map(explicit_route_from_resolved);
-            let mut waiter = supervisor
-                .activate(
-                    request.parent,
-                    request.member.session,
-                    (spec, resolved),
-                    request.directive,
-                    Arc::from(request.system_context),
-                    explicit_route.clone(),
-                    request.actor_claim.as_ref(),
-                )
-                .await
-                .map_err(map_core_error)?;
-            let outcome = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    let _ = self.end_managed_member(request.parent, &request.member.handle).await;
-                    ManagedMemberActivationOutcome {
-                        status: ManagedMemberActivationStatus::Cancelled,
-                        output_text: String::new(),
-                        route_outcomes: explicit_route
-                            .as_ref()
-                            .map_or_else(Vec::new, ExplicitTurnRoute::outcomes),
-                    }
-                }
-                res = waiter.wait() => {
-                    let route_outcomes = explicit_route
-                        .as_ref()
-                        .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
-                    match res.map_err(map_core_error)? {
-                        ActivationResult::Settled { final_text } => ManagedMemberActivationOutcome {
-                            status: ManagedMemberActivationStatus::Done,
-                            output_text: final_text,
-                            route_outcomes,
-                        },
-                        ActivationResult::Reported { outcome, text } => ManagedMemberActivationOutcome {
-                            status: match outcome {
-                                ReportOutcome::Done => ManagedMemberActivationStatus::Done,
-                                ReportOutcome::Failed => ManagedMemberActivationStatus::Failed,
-                            },
-                            output_text: text,
-                            route_outcomes,
-                        },
-                        ActivationResult::Ended { status, note, .. } => ManagedMemberActivationOutcome {
-                            status: match status {
-                                hya_proto::MemberRunStatus::Cancelled => {
-                                    ManagedMemberActivationStatus::Cancelled
-                                }
-                                _ => ManagedMemberActivationStatus::Failed,
-                            },
-                            output_text: note,
-                            route_outcomes,
-                        },
-                    }
-                }
-            };
-            Ok(outcome)
-        })
-        .await
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn end_managed_member(&self, parent: SessionId, handle: &str) -> Result<(), HostError> {
-        let handle = handle.to_owned();
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let supervisor = self.supervisor()?;
-            let (root, _) = engine
-                .session_lineage(parent)
-                .await
-                .map_err(map_core_error)?;
-            supervisor
-                .end_member(root, &handle)
-                .await
-                .map_err(map_core_error)
-        })
-        .await
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn session_channel_policy(
-        &self,
-        session: SessionId,
-    ) -> Result<Option<ChannelPolicySnapshot>, HostError> {
-        Ok(self
-            .engine()
-            .ok()
-            .and_then(|engine| engine.session_channel_policy(session)))
-    }
-
-    // Adapter: removed in CHR-47.
-    fn mail_mark(&self, session: SessionId) -> Option<u64> {
-        self.engine()
-            .ok()
-            .and_then(|engine| engine.mail_mark(session))
-    }
-
-    // Adapter: removed in CHR-47.
-    fn notify_mail_consumed(&self, session: SessionId, mark: u64, consumed_incoming: bool) {
-        if let Ok(engine) = self.engine() {
-            engine.notify_mail_consumed(session, Some(mark), consumed_incoming);
-        }
-    }
-
-    // Adapter: removed in CHR-47.
-    fn is_member_stopped_by_user(&self, root: SessionId, handle: &str) -> bool {
-        self.engine()
-            .ok()
-            .is_some_and(|engine| engine.is_member_stopped_by_user(root, handle))
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn revive_archived_member_with_mail(
-        &self,
-        request: MemberMailRevivalRequest,
-    ) -> Result<usize, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            engine
-                .revive_archived_member_with_mail(request)
-                .await
-                .map_err(map_core_error)
-        })
-        .await
-    }
-
-    // Adapter: removed in CHR-47.
-    async fn archive_subagent(
-        &self,
-        child: SessionId,
-    ) -> Result<hya_tool::ArchiveReceipt, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            engine
+            self.engine()?
                 .host_runtime()
                 .turn_runner()
-                .archive_subagent(child)
+                .turn_status(session)
                 .await
         })
         .await
     }
 
-    // Adapter: removed in CHR-47.
-    async fn steer_subagent(
-        &self,
-        child: SessionId,
-        text: &str,
-    ) -> Result<hya_tool::MailReceipt, HostError> {
-        let text = text.to_owned();
+    async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {
         self.on_host(async move {
-            let engine = self.engine()?;
-            engine
-                .steer_subagent(child, &text)
+            self.engine()?
+                .user_text_for(session, text)
                 .await
                 .map_err(map_core_error)
         })
         .await
+    }
+
+    fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
+        self.engine().ok()?.drain_cause()
     }
 }
 
@@ -1768,10 +1476,26 @@ impl HostCatalogReader for AppHostRuntime {
 
     async fn get_agent(
         &self,
-        _name: &AgentName,
-        _session: Option<SessionId>,
+        name: &AgentName,
+        session: Option<SessionId>,
     ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok(None)
+        self.on_host(async move {
+            let binding = match session {
+                Some(session) => {
+                    let workdir = self.session_workdir_strict(session).await?;
+                    self.engine()?
+                        .bind_session_runtime(session, &workdir)
+                        .await
+                        .map_err(map_core_error)?
+                }
+                None => self.bind_for_workdir(&self.default_agent.workdir).await?,
+            };
+            Ok(binding
+                .bundle_catalog()
+                .resolve_agent(name.as_str())
+                .cloned())
+        })
+        .await
     }
 
     async fn list_skills(
@@ -1934,8 +1658,8 @@ impl HostCatalogReader for AppHostRuntime {
             base.workdir = workdir;
             let providers = engine.provider_snapshot();
             let is_servable = |model: &ModelRef| providers.router().resolve(model).is_some();
-            let resolved = hya_engine::resident::resolve_spawn_member(
-                &hya_engine::resident::ResolveSpawnMemberCtx {
+            resolve_spawn_model(
+                &SpawnModelContext {
                     engine: &engine,
                     binding: &binding,
                     base: &base,
@@ -1943,21 +1667,16 @@ impl HostCatalogReader for AppHostRuntime {
                     allowed_agents: &allowed,
                     categories: &self.categories,
                     is_servable: &is_servable,
-                    guidance: None,
                     sidecar_environment: environment.as_ref(),
                 },
-                SpawnMember {
-                    description: String::new(),
-                    prompt: String::new(),
-                    subagent_type: request.agent.as_str().to_string(),
+                SpawnModelRequest {
+                    agent: request.agent.as_str().to_string(),
                     model: request.model.map(|model| model.to_string()),
                     category: request.category,
-                    inline_agent: None,
                     effort: request.effort,
                 },
             )
-            .map_err(|error| HostError::InvalidInput(error.to_string()))?;
-            Ok(resolved.agent.model)
+            .map_err(|error| HostError::InvalidInput(error.to_string()))
         })
         .await
     }
@@ -2102,11 +1821,14 @@ impl HostExtensionRegistry for AppHostRuntime {
         point: &str,
         input: Value,
     ) -> Result<Option<Value>, HostError> {
-        Ok(self
-            .declared_hook_chain(session, point)
-            .await?
-            .invoke_declared(point, input)
-            .await)
+        self.on_host(async move {
+            Ok(self
+                .declared_hook_chain(session, point)
+                .await?
+                .invoke_declared(point, input)
+                .await)
+        })
+        .await
     }
 }
 

@@ -22,7 +22,6 @@ clap = { workspace = true }
 hya-bundle = { workspace = true }
 hya-proto = { workspace = true }
 hya-store = { workspace = true }
-hya-tool = { workspace = true }
 hya-version = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

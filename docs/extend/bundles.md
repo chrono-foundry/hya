@@ -109,7 +109,7 @@ Hya v2 accepts **`schema_version: 2` only** (upgrade v1 manifests with `hya-migr
 | `identity` | Required `{ id: "<publisher>/<name>", version: "<semver>", publisher: "<name>" }`. |
 | `version_ref` | Optional (`hya`). Used by built-in bundles under `bundles/builtin/` to resolve `0.0.0` to `versions.toml`. |
 | `namespace` | Optional tool/schema prefix (defaults to `<name>`; cannot be `mcp`, `harness`, `builtin`, or `plugin`). |
-| `overrides` | Optional bundle ID whose primitives this bundle overrides (e.g. `overrides: hya/bare` on `hya/hashline`, or per-tool `overrides: hya/multi-agent` on `hya/agent-channels`'s `wait`). Reserved kernel tools `todo` and `rewrite` can never be overridden. |
+| `overrides` | Optional bundle ID whose primitives this bundle overrides (e.g. `overrides: hya/bare` on `hya/hashline`). Reserved kernel tools `todo` and `rewrite` can never be overridden. |
 | `runtime` | Optional runtime declaration `{ kind: static \| js \| native, mode?, entry?, command?, timeout_ms?, abi_version?, crate_dir?, library?, capabilities? }`. |
 | `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` run in an isolated copy during `verify`, `install`, and Bundle CI. |
 | `resources` | Optional `{ tools: [...], skills: [...], commands: [...], mcp: [...], hooks: [...] }` (`{ id, path, aliases?, overrides? }`). See the **[Descriptor Schemas](hyabundle-spec.md#4-standardized-descriptor-file-schemas)**. |
@@ -240,7 +240,7 @@ hya bundle install --claude ./my-claude-plugin
 hya bundle install --claude './marketplace#code-review'
 ```
 
-Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart`/`SessionEnd`, `SubagentStart` → `agent.spawn`) into a deterministic `.hyabundle`. Unsupported Claude hook events (such as `Stop` or `UserPromptSubmit`) fail import with a clear message rather than being silently ignored.
+Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart`/`SessionEnd`, `SubagentStart` → the `hya/multi-agent:spawn` point) into a deterministic `.hyabundle`. Unsupported Claude hook events (such as `Stop` or `UserPromptSubmit`) fail import with a clear message rather than being silently ignored.
 
 ---
 

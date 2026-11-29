@@ -217,6 +217,7 @@ impl HostTurnRunner for MockHostRuntime {
             finish_reason: Some(FinishReason::Stop),
             output_text: "ok".into(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -304,6 +305,7 @@ impl HostTurnRunner for MockHostRuntime {
             finish_reason: Some(FinishReason::Stop),
             output_text: "worker completed step".into(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 

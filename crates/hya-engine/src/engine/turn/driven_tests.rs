@@ -57,7 +57,10 @@ impl SidecarHandle for FakeHandle {
 #[async_trait]
 impl BoundSidecarFactory for FakeSidecars {
     async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        assert_eq!(start.lifecycle, crate::sidecar::SidecarLifecycle::Resident);
+        assert_eq!(
+            start.lifecycle,
+            crate::sidecar::SidecarLifecycle::Persistent
+        );
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeHandle {
             counts: Arc::clone(&self.counts),
@@ -127,7 +130,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
         .host_runtime()
         .bundle_storage()
         .acquire_claim(BundleClaimRequest {
-            bundle: hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
+            bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
             resource_key: child.to_string(),
             owner_id: owner.as_uuid().to_string(),
             ttl_millis: 60_000,

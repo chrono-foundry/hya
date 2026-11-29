@@ -129,7 +129,7 @@ _Avoid_: lead (use *unit leader* for intermediate parents), root agent
 **Subagent (Member)**:
 A child Session spawned via `task` (or a Workflow Stage). Since `0.41.0`
 ([ADR-0015](docs/adr/0015-unified-resident-subagent-lifecycle.md)), **every
-spawned subagent is an episodic resident actor** (`MAX_SUBAGENT_DEPTH = 2`). Use
+spawned subagent is an episodic resident actor** (`hya/multi-agent`'s depth cap: 2). Use
 *member* for spawn/supervision mechanics (`MemberId`, `MemberInfo`) and
 *subagent* for the agent concept.
 _Avoid_: worker thread, blocking transient subagent (retired)
@@ -137,9 +137,9 @@ _Avoid_: worker thread, blocking transient subagent (retired)
 **Episode**:
 One bounded activation of a resident subagent from spawn (or downward DM
 revival) until `report` (or `archive` / drain / budget kill). On `report`, the
-engine generates a state-only **Handoff** anchored on the prior handoff, refunds
-its `SubagentGovernor` budget lease, releases its `ActorClaim`, and archives the
-subagent. A later downward DM from its parent revives the same handle and
+`hya/multi-agent` supervisor generates a state-only **Handoff** anchored on the
+prior handoff, refunds the member's budget, releases its session fence
+(`ActorClaim`), and archives the subagent. A later downward DM from its parent revives the same handle and
 Session into episode `n + 1` with `system prompt + handoff(n) + DM body`.
 
 **Turn**:

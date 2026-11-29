@@ -9,10 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_app::plugin_adapter::PluginHostAdapter;
 use hya_engine::hooks::{
-    NativeAgentSpawnInput, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
-    NativeCompactionDecision, NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput,
-    NativeTextCompleteInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
+    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
+    NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput, NativeTextCompleteInput,
+    NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
 use hya_plugin::PluginHost;
 use hya_plugin::config::PluginSpec;
@@ -55,7 +55,7 @@ for line in sys.stdin:
                 {"name": "compaction.after"},
                 {"name": "session.start"},
                 {"name": "session.end"},
-                {"name": "agent.spawn"},
+                {"name": "hya/multi-agent:spawn"},
                 {"name": "event"},
             ],
             "tools": [],
@@ -88,11 +88,13 @@ for line in sys.stdin:
     else:
         if method == "hook/compaction.after":
             assert p["summaryTokens"] == 128, p
-        elif method == "hook/agent.spawn":
-            assert p["parent"] != p["child"], p
         with open(log, "a") as handle:
             handle.write((method or "?") + "\n")
-        if "id" in msg:
+        if method == "hook/hya/multi-agent:spawn":
+            # An observer of a declared point answers nothing.
+            assert p["parent"] != p["child"], p
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": None}), flush=True)
+        elif "id" in msg:
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
 "#;
     let mut spec = py_spec("multi", script);
@@ -209,13 +211,16 @@ for line in sys.stdin:
         .session_end(NativeSessionLifecycleInput { session })
         .await
         .unwrap();
-    adapter
-        .agent_spawn(NativeAgentSpawnInput {
-            parent: session,
-            child: SessionId::new(),
-        })
-        .await
-        .unwrap();
+    assert_eq!(
+        adapter
+            .invoke_declared(
+                "hya/multi-agent:spawn",
+                json!({ "parent": session, "child": SessionId::new() }),
+            )
+            .await
+            .unwrap(),
+        None
+    );
     adapter
         .compaction_after(NativeCompactionAfterInput {
             session,
@@ -235,7 +240,7 @@ for line in sys.stdin:
     let expected = [
         "hook/session.start",
         "hook/session.end",
-        "hook/agent.spawn",
+        "hook/hya/multi-agent:spawn",
         "hook/compaction.after",
         "event",
     ];

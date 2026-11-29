@@ -331,6 +331,7 @@ impl HostTurnRunner for InMemoryHostRuntime {
             finish_reason: Some(FinishReason::Stop),
             output_text: format!("ran: {}", request.prompt.unwrap_or_default()),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -345,6 +346,7 @@ impl HostTurnRunner for InMemoryHostRuntime {
             finish_reason: Some(FinishReason::Stop),
             output_text: format!("spawned: {}", request.prompt),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -660,6 +662,10 @@ struct MacroUri;
 impl UriSchemaHandler for MacroUri {
     fn scheme(&self) -> &str {
         "macro"
+    }
+
+    fn description(&self) -> &str {
+        "macro test resources"
     }
 
     async fn read(&self, _ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError> {

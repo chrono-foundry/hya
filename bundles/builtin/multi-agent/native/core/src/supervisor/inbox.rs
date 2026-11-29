@@ -1,0 +1,280 @@
+//! Which mail wakes a slot, and the team's reaction to new mail.
+
+use hya_proto::{ActorClaim, SessionId};
+use hya_runtime_abi::HostRuntime;
+use serde::Deserialize;
+
+use super::ending::Ending;
+use super::team::Team;
+use crate::contract::{BIT_FOLLOW_UP, BIT_REPORT, BIT_RESIDENT_MAIL, CHANNEL_POLICY_KEY};
+use crate::model::{CHANNELS_BUNDLE_ID, ChannelKind, MailEndpoint, MailMessage, TeamState, scope};
+
+/// A session's channel policy bits as `hya/agent-channels` publishes them.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct PolicySnapshot {
+    /// Unit leader bits.
+    pub unit_leader: u8,
+    /// Unit member bits.
+    pub unit_member: u8,
+    /// Parent endpoint bits.
+    pub dm_parent: u8,
+    /// Child endpoint bits.
+    pub dm_child: u8,
+}
+
+/// The published snapshot of `session`, when `hya/agent-channels` has one.
+pub fn policy(host: &dyn HostRuntime, session: SessionId) -> Option<PolicySnapshot> {
+    host.bundle_storage()
+        .get_transient_state(CHANNELS_BUNDLE_ID, session, CHANNEL_POLICY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+/// Whether the policy lets `session` report (the default policy does).
+pub fn report_allowed(policy: Option<PolicySnapshot>) -> bool {
+    policy.is_none_or(|policy| policy.dm_child & BIT_REPORT != 0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    UnitLeader,
+    UnitMember,
+    Parent,
+    Child,
+}
+
+fn recipient_role(team: &TeamState, mail: &MailMessage, recipient: &str) -> Option<(bool, Role)> {
+    if let MailEndpoint::Channel(channel) = &mail.to
+        && let Some(view) = team.channels.get(channel)
+        && view.kind == ChannelKind::Group
+    {
+        let role = if view.unit.as_deref() == Some(recipient) {
+            Role::UnitLeader
+        } else {
+            Role::UnitMember
+        };
+        return Some((true, role));
+    }
+    let sender = mail.from.as_str();
+    let own_dm = match &mail.to {
+        MailEndpoint::Handle(_) => false,
+        MailEndpoint::Channel(channel) => team.channels.get(channel).is_some_and(|view| {
+            view.kind == ChannelKind::Dm
+                && view.members.len() == 2
+                && view.members.contains(recipient)
+                && view.members.contains(sender)
+        }),
+    };
+    if !own_dm {
+        return None;
+    }
+    if scope::parent_path(recipient) == Some(sender) {
+        Some((false, Role::Child))
+    } else if scope::parent_path(sender) == Some(recipient) {
+        Some((false, Role::Parent))
+    } else {
+        None
+    }
+}
+
+/// Whether `mail` wakes `recipient` under `policy`.
+pub fn wakes(
+    team: &TeamState,
+    mail: &MailMessage,
+    recipient: &str,
+    policy: Option<PolicySnapshot>,
+) -> bool {
+    if mail.from == scope::HARNESS_HANDLE {
+        return true;
+    }
+    let Some((unit, role)) = recipient_role(team, mail, recipient) else {
+        return false;
+    };
+    // The direct parent's own DM is the member's mandatory work address.
+    if !unit && role == Role::Child {
+        return true;
+    }
+    let Some(policy) = policy else { return true };
+    let bits = match role {
+        Role::UnitLeader => policy.unit_leader,
+        Role::UnitMember => policy.unit_member,
+        Role::Parent => policy.dm_parent,
+        Role::Child => policy.dm_child,
+    };
+    bits & BIT_RESIDENT_MAIL != 0 && bits & BIT_FOLLOW_UP != 0
+}
+
+/// Mail recipients of a `mail_sent`, excluding the sender.
+fn recipients(team: &TeamState, from: &str, to: &MailEndpoint) -> Vec<String> {
+    match to {
+        MailEndpoint::Handle(handle) => vec![handle.clone()],
+        MailEndpoint::Channel(channel) => team
+            .channels
+            .get(channel)
+            .map(|view| {
+                view.members
+                    .iter()
+                    .filter(|member| member.as_str() != from)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+impl Team {
+    /// One `mail_sent` for this team: charge the message budget, count the
+    /// work, and wake every slot it reaches (never the sender).
+    pub(crate) async fn on_mail(&self, from: &str, to: &MailEndpoint) {
+        let Some(supervisor) = self.supervisor() else {
+            return;
+        };
+        let Ok(host) = supervisor.host() else { return };
+        let exceeded = {
+            let mut state = self.lock();
+            if state.phase.killed() {
+                return;
+            }
+            state.messages_used = state.messages_used.saturating_add(1);
+            state.work_seq = state.work_seq.saturating_add(1);
+            let limit = supervisor.limits().per_team_message_budget;
+            limit != 0 && state.messages_used > limit
+        };
+        if exceeded {
+            self.kill(Ending::Killed("per-team message budget exceeded".into()))
+                .await;
+            return;
+        }
+        let Ok(team) = crate::store::team(host.as_ref(), self.root).await else {
+            return;
+        };
+        let handles = recipients(&team, from, to);
+        let targets: Vec<(SessionId, String, Option<ActorClaim>)> = {
+            let state = self.lock();
+            handles
+                .iter()
+                .filter_map(|handle| {
+                    let session = if handle == scope::ROOT_HANDLE {
+                        self.root
+                    } else {
+                        team.roster.get(handle)?.session
+                    };
+                    let slot = state.slots.get(&session)?;
+                    Some((session, slot.handle.clone(), slot.claim()))
+                })
+                .collect()
+        };
+        self.deliver(host.as_ref(), &team, targets).await;
+    }
+
+    /// After a bus lag: re-arm every slot with unconsumed deliverable mail.
+    pub(crate) async fn recover(&self) {
+        let Some(supervisor) = self.supervisor() else {
+            return;
+        };
+        let Ok(host) = supervisor.host() else { return };
+        let read = async {
+            let projection = crate::store::projection(host.as_ref(), self.root).await?;
+            Ok::<_, hya_runtime_abi::HostError>((TeamState::of(&projection)?, projection))
+        };
+        let (team, projection) = match read.await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(root = %self.root, %error, "inbox recovery could not read the team");
+                return;
+            }
+        };
+        let targets = {
+            let mut state = self.lock();
+            if state.phase.killed() {
+                return;
+            }
+            state.routing_mail.retain(|seq| *seq > projection.last_seq);
+            state
+                .slots
+                .iter()
+                .map(|(session, slot)| (*session, slot.handle.clone(), slot.claim()))
+                .collect()
+        };
+        self.deliver(host.as_ref(), &team, targets).await;
+        supervisor.retire_team(self);
+    }
+
+    async fn deliver(
+        &self,
+        host: &dyn HostRuntime,
+        team: &TeamState,
+        targets: Vec<(SessionId, String, Option<ActorClaim>)>,
+    ) {
+        let mut consumed = Vec::new();
+        for (session, handle, claim) in targets {
+            let policy = policy(host, session);
+            let mut state = self.lock();
+            let Some(slot) = state
+                .slots
+                .get_mut(&session)
+                .filter(|slot| slot.claim() == claim)
+            else {
+                continue;
+            };
+            let len = team.inbox_len(&handle);
+            let cursor = slot.cursor.max(team.cursor(&handle));
+            if team
+                .unread(&handle, cursor)
+                .any(|mail| wakes(team, mail, &handle, policy))
+            {
+                slot.pending = true;
+                slot.notify.notify_one();
+            } else if !slot.pending && len > cursor {
+                consumed.push((session, claim, handle, len));
+            }
+        }
+        for (session, claim, handle, through) in consumed {
+            if self
+                .acknowledge(host, claim, &handle, through)
+                .await
+                .is_ok()
+                && let Some(slot) = self
+                    .lock()
+                    .slots
+                    .get_mut(&session)
+                    .filter(|slot| slot.handle == handle && slot.claim() == claim)
+            {
+                slot.cursor = slot.cursor.max(through);
+                if slot.activation.is_some() {
+                    slot.notify.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Acknowledge `handle`'s inbox through `through` without a turn.
+    pub(crate) async fn acknowledge(
+        &self,
+        host: &dyn HostRuntime,
+        claim: Option<ActorClaim>,
+        handle: &str,
+        through: u64,
+    ) -> Result<(), hya_runtime_abi::HostError> {
+        crate::store::commit(
+            host,
+            claim,
+            Vec::new(),
+            vec![(self.root, mail_consumed(self.root, handle, through))],
+        )
+        .await
+        .map(drop)
+    }
+}
+
+/// The `hya/agent-channels` acknowledgement event (same kind and JSON the
+/// core supervisor wrote).
+pub fn mail_consumed(root: SessionId, handle: &str, through: u64) -> hya_proto::Event {
+    hya_proto::Event::Extension {
+        session: root,
+        bundle: CHANNELS_BUNDLE_ID.to_owned(),
+        kind: "mail_consumed".to_owned(),
+        payload: serde_json::json!({ "handle": handle, "through": through }),
+    }
+}

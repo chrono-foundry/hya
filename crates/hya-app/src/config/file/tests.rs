@@ -100,14 +100,7 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
         std::fs::write(loc.file(), body).unwrap();
     };
     write_bundle_cfg("hya/coding-extras", "lsp: false\n");
-    write_bundle_cfg(
-        "hya/multi-agent",
-        "subagents:\n  max_concurrency: 200\n  per_run_budget: 1000\n  per_team_turn_budget: 700\n  per_team_message_budget: 800\n",
-    );
-    write_bundle_cfg(
-        "hya/compaction",
-        "compaction:\n  keep_recent: 12\n  summary_max_tokens: 8192\n",
-    );
+    write_bundle_cfg("hya/compaction", "compaction:\n  keep_recent: 12\n");
     write_bundle_cfg(
         "hya/network",
         "webfetch:\n  enabled: false\nwebsearch:\n  provider: parallel\n  endpoint: https://search.example/mcp\n  key: secret\n  enabled: false\n",
@@ -132,59 +125,29 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     );
     assert_eq!(net_json["websearch"]["enabled"], false);
 
-    let sub = settings.subagents();
     assert_eq!(
-        (
-            sub.max_concurrency,
-            sub.per_run_budget,
-            sub.per_team_turn_budget,
-            sub.per_team_message_budget
-        ),
-        (200, 1000, 700, 800)
+        settings.token_accounting().unwrap(),
+        TokenAccountingMode::Estimate
     );
-    assert_eq!(resolve_subagent_limits(None).per_run_budget, 1024);
+    assert_eq!(resolve_token_accounting(None), TokenAccountingMode::Auto);
 
-    env.set("HYA_SUBAGENT_MESSAGE_BUDGET", "5");
-    env.set("HYA_SUBAGENT_MAX_CONCURRENCY", "64");
-    let over = settings.subagents();
-    assert_eq!(
-        (
-            over.max_concurrency,
-            over.per_team_message_budget,
-            over.per_team_turn_budget
-        ),
-        (64, 5, 700)
-    );
-
-    let ctx = settings.context().unwrap();
-    assert_eq!(
-        (ctx.summary_max_tokens, ctx.token_accounting),
-        (8_192, TokenAccountingMode::Estimate)
-    );
-    assert_eq!(
-        resolve_context_settings(None, None).token_accounting,
-        TokenAccountingMode::Auto
-    );
-
-    env.set("HYA_COMPACTION_SUMMARY_MAX_TOKENS", "2048");
     env.set("HYA_TOKEN_ACCOUNTING", "provider");
-    let ctx_over = settings.context().unwrap();
     assert_eq!(
-        (ctx_over.summary_max_tokens, ctx_over.token_accounting),
-        (2_048, TokenAccountingMode::Provider)
+        settings.token_accounting().unwrap(),
+        TokenAccountingMode::Provider
     );
     env.set("HYA_TOKEN_ACCOUNTING", "banana");
     assert_eq!(
-        settings.context().unwrap().token_accounting,
+        settings.token_accounting().unwrap(),
         TokenAccountingMode::Estimate
     );
 
     // The key moved out of the compaction bundle's file; leaving it there fails startup.
     write_bundle_cfg(
         "hya/compaction",
-        "compaction:\n  summary_max_tokens: 8192\n  token_accounting: estimate\n",
+        "compaction:\n  token_accounting: estimate\n",
     );
-    let moved = settings.context().unwrap_err().to_string();
+    let moved = settings.token_accounting().unwrap_err().to_string();
     assert!(
         moved.contains("config.yaml `context.token_accounting`"),
         "{moved}"

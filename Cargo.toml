@@ -75,7 +75,24 @@ hya-sdk = { path = "crates/hya-sdk" }
 hya-updater = { path = "crates/hya-updater" }
 hya-relay = { path = "crates/hya-relay" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
-tokio = { version = "1", features = ["full", "test-util"] }
+# `full` minus `parking_lot`: host and native bundle libraries each link their
+# own tokio, and tokio objects cross the Lockstep ABI (bus receivers, watch
+# channels, cancellation tokens). parking_lot parks threads in a per-copy global
+# table, so one copy cannot wake a thread the other parked; std locks can.
+tokio = { version = "1", features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "test-util",
+    "time",
+] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = "0.24"

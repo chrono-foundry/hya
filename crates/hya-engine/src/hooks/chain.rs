@@ -433,15 +433,6 @@ impl HookChain {
         }
     }
 
-    /// `agent.spawn` observers.
-    pub async fn agent_spawn(&self, input: NativeAgentSpawnInput) {
-        for hook in self.matching(HookPoint::AgentSpawn) {
-            if let Err(error) = hook.agent_spawn(input.clone()).await {
-                warn(hook.as_ref(), "agent.spawn", &error);
-            }
-        }
-    }
-
     /// `model.stream.permit`: every entry's guard, held together.
     pub async fn model_stream_permit(
         &self,
@@ -458,13 +449,17 @@ impl HookChain {
         permits
     }
 
-    /// `turn.stop` observers, awaited in order.
-    pub async fn turn_stop(&self, input: NativeTurnStopInput) {
+    /// `turn.stop` observers, awaited in order; `true` when one held back
+    /// work of its own.
+    pub async fn turn_stop(&self, input: NativeTurnStopInput) -> bool {
+        let mut held = false;
         for hook in self.matching(HookPoint::TurnStop) {
-            if let Err(error) = hook.turn_stop(input.clone()).await {
-                warn(hook.as_ref(), "turn.stop", &error);
+            match hook.turn_stop(input.clone()).await {
+                Ok(stopped) => held |= stopped,
+                Err(error) => warn(hook.as_ref(), "turn.stop", &error),
             }
         }
+        held
     }
 
     /// `session.close.before`: latest entry first; the first error refuses.
@@ -508,13 +503,20 @@ impl HookChain {
         texts
     }
 
-    /// `runtime.restored` observers.
-    pub async fn runtime_restored(&self) {
+    /// `runtime.restored` observers, every one; the first failure (a
+    /// bundle that could not install its recovered work) is returned.
+    ///
+    /// # Errors
+    /// The first observer's error.
+    pub async fn runtime_restored(&self) -> Result<(), HostError> {
+        let mut first = None;
         for hook in self.matching(HookPoint::RuntimeRestored) {
             if let Err(error) = hook.runtime_restored().await {
                 warn(hook.as_ref(), "runtime.restored", &error);
+                first.get_or_insert(error);
             }
         }
+        first.map_or(Ok(()), Err)
     }
 
     /// Whether any entry implements the bundle-declared point `point`.

@@ -115,7 +115,8 @@ pub(crate) struct HeadlessRuntime {
     default_agent: Option<String>,
     explicit_model: bool,
     responder: RejectResponder,
-    root_drivers: Vec<hya_engine::resident::RootDriverActivity>,
+    /// The session a headless run holds (`run.headless` start), ended at shutdown.
+    session: Option<SessionId>,
 }
 
 impl HeadlessRuntime {
@@ -175,7 +176,7 @@ impl HeadlessRuntime {
             default_agent,
             explicit_model,
             responder,
-            root_drivers: Vec::new(),
+            session: None,
         })
     }
 
@@ -224,18 +225,25 @@ impl HeadlessRuntime {
                 .await
                 .context("create session")?
         };
-        self.root_drivers = self
-            .built
-            .resident_supervisor()
-            .start_recovered_headless(session)
-            .await?;
-        engine.notify_runtime_restored().await;
+        // A headless run drives its root itself: bundles hold back autonomous
+        // root turns before recovered work starts at `runtime.restored`.
+        engine
+            .headless_run_lines(session, hya_runtime_abi::HeadlessRunPhase::Start)
+            .await;
+        self.session = Some(session);
+        engine
+            .notify_runtime_restored()
+            .await
+            .context("start recovered work")?;
         Ok(session)
     }
 
     /// Stop permission intake before awaiting every runtime child.
     pub(crate) async fn shutdown(&mut self) -> anyhow::Result<()> {
         self.responder.0.abort();
+        if let Some(session) = self.session.take() {
+            end_headless_run(&self.built, session).await;
+        }
         shutdown(&mut self.built).await
     }
 }
@@ -245,7 +253,6 @@ pub(crate) struct HeadlessSession {
     pub(crate) agent: AgentSpec,
     pub(crate) session: SessionId,
     responder: RejectResponder,
-    _root_drivers: Vec<hya_engine::resident::RootDriverActivity>,
 }
 
 struct RejectResponder(tokio::task::JoinHandle<()>);
@@ -272,6 +279,7 @@ impl HeadlessSession {
     /// successful and failed headless commands.
     pub(crate) async fn shutdown(&mut self) -> anyhow::Result<()> {
         self.responder.0.abort();
+        end_headless_run(&self.built, self.session).await;
         shutdown(&mut self.built).await
     }
 
@@ -297,7 +305,6 @@ impl HeadlessSession {
             built,
             agent,
             responder,
-            root_drivers,
             ..
         } = runtime;
         Ok(Self {
@@ -305,9 +312,15 @@ impl HeadlessSession {
             agent,
             session,
             responder,
-            _root_drivers: root_drivers,
         })
     }
+}
+
+async fn end_headless_run(built: &BuiltSessionEngine, session: SessionId) {
+    built
+        .engine()
+        .headless_run_lines(session, hya_runtime_abi::HeadlessRunPhase::End)
+        .await;
 }
 
 async fn shutdown(built: &mut BuiltSessionEngine) -> anyhow::Result<()> {
@@ -376,7 +389,7 @@ mod tests {
 
     #[tokio::test]
     async fn o1_headless_start_recovers_crashed_members_without_root_turns() -> anyhow::Result<()> {
-        use hya_proto::{MailEndpoint, MailKind, Role, SessionId};
+        use hya_proto::{Role, SessionId};
         let test = "startup::tests::o1_headless_start_recovers_crashed_members_without_root_turns";
         let mode = std::env::var("HYA_TEST_RECOVERY_CHILD").unwrap_or_default();
         if mode.is_empty() {
@@ -430,33 +443,44 @@ mod tests {
         .await?;
         let engine = headless.built.engine();
         if mode == "seed" {
-            let supervisor = headless.built.resident_supervisor();
-            let binding = engine.bind_runtime(&headless.agent.workdir)?;
-            let agent = engine.agent_spec_for_binding(&binding, &headless.agent, "hya-scout")?;
-            let resources = binding.agent_resource_policy("hya-scout")?;
-            let (_, handle, _) = supervisor
-                .spawn_resident_parked(
-                    headless.session,
-                    agent,
-                    (binding, std::sync::Arc::from([]), resources, None),
-                    "parked".into(),
-                    None,
-                    None,
-                )
+            let reply = headless
+                .built
+                .host_runtime()
+                .extension_registry()
+                .invoke_bundle_api(hya_runtime_abi::BundleApiInvocation {
+                    bundle: "hya/multi-agent".into(),
+                    method: hya_bundle::ApiMethod::Post,
+                    session: Some(headless.session),
+                    path: "/members/spawn".into(),
+                    query: Default::default(),
+                    body: serde_json::json!({
+                        "caller": headless.agent.name,
+                        "agent": "hya-scout",
+                        "label": "parked",
+                    }),
+                })
                 .await?;
+            anyhow::ensure!(reply.status == 200, "spawn failed: {}", reply.body);
+            let handle = reply.body["handle"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("spawn reply without a handle"))?
+                .to_owned();
             for target in [handle, "main".into()] {
                 engine
                     .store()
                     .append_event(
                         headless.session,
-                        &hya_tool::extension::ExtensionEvent::MailSent {
+                        &hya_proto::Event::Extension {
                             session: headless.session,
-                            from: "harness".into(),
-                            to: MailEndpoint::Handle(target),
-                            kind: MailKind::Message,
-                            body: "RECOVER_HEADLESS_WORK".into(),
-                        }
-                        .into_event(),
+                            bundle: "hya/agent-channels".into(),
+                            kind: "mail_sent".into(),
+                            payload: serde_json::json!({
+                                "from": "harness",
+                                "to": {"kind": "handle", "id": target},
+                                "kind": "message",
+                                "body": "RECOVER_HEADLESS_WORK",
+                            }),
+                        },
                     )
                     .await?;
             }
@@ -465,26 +489,17 @@ mod tests {
             std::process::exit(0);
         }
         let root = headless.session;
-        let supervisor = headless.built.resident_supervisor();
         headless
             .run(async |headless| {
-                anyhow::ensure!(
-                    supervisor.episode_count() == 1,
-                    "headless startup left the recovered actor staged"
-                );
-                anyhow::ensure!(
-                    supervisor.start_recovered().await? == 0,
-                    "startup must install recovery exactly once"
-                );
                 let mut bus = engine.bus().subscribe();
                 let projection = engine.read_projection(root).await?;
-                let team = hya_tool::extension::team_projection(&projection);
-                let child = team
-                    .roster
-                    .values()
-                    .find(|entry| entry.session != root)
-                    .ok_or_else(|| anyhow::anyhow!("recovered member missing"))?
-                    .session;
+                let child: SessionId = projection.extensions["hya/multi-agent"]["roster"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|members| members.values())
+                    .filter_map(|entry| entry["session"].as_str()?.parse().ok())
+                    .find(|session| *session != root)
+                    .ok_or_else(|| anyhow::anyhow!("recovered member missing"))?;
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
                         let p = engine.read_projection(child).await?;

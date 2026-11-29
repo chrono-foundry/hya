@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use hya_proto::{ActorClaim, AgentName, ModelRef, SessionId};
 use hya_runtime_abi::{
-    HostError, HostRuntime, ManagedMemberActivateRequest, ManagedMemberActivationStatus,
-    ManagedMemberHandle, ManagedMemberSpawnRequest, ModelRouteEntry, ResolvedModelRoute,
-    TurnRouteFailureClass, TurnRouteOutcome,
+    HostError, HostRuntime, ModelRouteEntry, ResolvedModelRoute, TurnRouteFailureClass,
+    TurnRouteOutcome,
 };
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +24,7 @@ use crate::model::{
     WorkflowStageStatus,
 };
 use crate::reducer::extension_event_parts;
+use members::{ActivationStatus, Member, MemberActivation, MemberSpawn};
 
 /// Terminal status of one workflow stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -158,13 +158,13 @@ impl PreparedWorkflowRun {
         let worker_routes: Arc<[Option<ResolvedModelRoute>]> = Arc::from(worker_routes);
         let verifier_routes: Arc<[Option<ResolvedModelRoute>]> = Arc::from(verifier_routes);
 
-        let _activity = runtime.turn_runner().begin_root_activity(lead).await?;
+        let activity = members::root_activity(&runtime, lead).await?;
 
         let plan = workflow.plan();
         let name = workflow.definition().name();
         let mut reports: Vec<StageReport> = plan.stages().iter().map(pending_report).collect();
-        let mut actors: BTreeMap<String, ManagedMemberHandle> = BTreeMap::new();
-        let mut registered: Vec<ManagedMemberHandle> = Vec::new();
+        let mut actors: BTreeMap<String, Member> = BTreeMap::new();
+        let mut registered: Vec<Member> = Vec::new();
         let run_cancel = cancel.child_token();
         let mut running = tokio::task::JoinSet::new();
 
@@ -258,19 +258,19 @@ impl PreparedWorkflowRun {
                                 Some(key) => format!("Workflow {name} resident actor `{key}`"),
                                 None => format!("Workflow {name} / stage {}", stage.id()),
                             };
-                            let spawned = runtime
-                                .turn_runner()
-                                .spawn_managed_member(ManagedMemberSpawnRequest {
+                            let spawned = members::spawn(
+                                runtime.as_ref(),
+                                MemberSpawn {
                                     parent: lead,
                                     caller: caller.clone(),
                                     agent: AgentName::new(stage.agent()),
                                     label,
                                     route: worker_routes[index].clone(),
                                     system_context: Some(rendered.system_context().to_string()),
-                                    actor_claim,
-                                })
-                                .await
-                                .map_err(map_spawn_host_error)?;
+                                },
+                            )
+                            .await
+                            .map_err(map_spawn_host_error)?;
                             registered.push(spawned.clone());
                             if let Some(key) = stage.actor() {
                                 actors.insert(key.to_string(), spawned.clone());
@@ -376,10 +376,7 @@ impl PreparedWorkflowRun {
                             .await;
 
                             if stage.actor().is_none() {
-                                runtime
-                                    .turn_runner()
-                                    .end_managed_member(lead, &member_handle.handle)
-                                    .await?;
+                                members::end(runtime.as_ref(), lead, &member_handle).await?;
                             }
                             result
                         });
@@ -466,17 +463,26 @@ impl PreparedWorkflowRun {
             run_cancel.cancel();
             while running.join_next().await.is_some() {}
         }
-        if !matches!(&result, Ok(report) if report.status == WorkflowStatus::Completed) {
-            let endings = futures::future::join_all(registered.iter().map(|member| {
-                runtime
-                    .turn_runner()
-                    .end_managed_member(lead, &member.handle)
-            }))
-            .await;
-            for ending in endings {
-                ending?;
+        let settled = if matches!(&result, Ok(report) if report.status == WorkflowStatus::Completed)
+        {
+            // Resident actors stay parked for reuse; the run no longer waits on them.
+            let mut released = Ok(());
+            for member in actors.values() {
+                released = released.and(members::release(runtime.as_ref(), lead, member).await);
             }
-        }
+            released
+        } else {
+            futures::future::join_all(
+                registered
+                    .iter()
+                    .map(|member| members::end(runtime.as_ref(), lead, member)),
+            )
+            .await
+            .into_iter()
+            .collect::<Result<(), HostError>>()
+        };
+        activity.end().await;
+        settled?;
         result
     }
 }
@@ -531,9 +537,7 @@ pub async fn prepare_workflow_run(
     }
 
     validate_resolved_semantics(name, plan.stages(), &worker_routes)?;
-    runtime
-        .turn_runner()
-        .preflight_member_capacity(lead, wanted)
+    members::preflight(runtime.as_ref(), lead, wanted)
         .await
         .map_err(|error| map_preflight_capacity_error(name, error))?;
 
@@ -699,7 +703,7 @@ async fn activate_stage(
     runtime: &dyn HostRuntime,
     lead: SessionId,
     stage: &WorkflowStage,
-    member: &ManagedMemberHandle,
+    member: &Member,
     directive: String,
     system_context: String,
     route: Option<ResolvedModelRoute>,
@@ -716,21 +720,18 @@ async fn activate_stage(
             output: "Workflow activation cancelled".into(),
         });
     }
-    let outcome = runtime
-        .turn_runner()
-        .activate_managed_member(
-            ManagedMemberActivateRequest {
-                parent: lead,
-                member: member.clone(),
-                agent: AgentName::new(stage.agent()),
-                directive,
-                system_context,
-                route,
-                actor_claim,
-            },
-            cancel,
-        )
-        .await;
+    let outcome = members::activate(
+        runtime,
+        MemberActivation {
+            parent: lead,
+            member: member.clone(),
+            directive,
+            system_context,
+            route,
+        },
+        cancel,
+    )
+    .await;
     match outcome {
         Ok(outcome) => {
             if let Some(run) = durable_run {
@@ -748,9 +749,9 @@ async fn activate_stage(
                 .await?;
             }
             let status = match outcome.status {
-                ManagedMemberActivationStatus::Done => StageStatus::Done,
-                ManagedMemberActivationStatus::Failed => StageStatus::Failed,
-                ManagedMemberActivationStatus::Cancelled => StageStatus::Cancelled,
+                ActivationStatus::Done => StageStatus::Done,
+                ActivationStatus::Failed => StageStatus::Failed,
+                ActivationStatus::Cancelled => StageStatus::Cancelled,
             };
             let output = if status == StageStatus::Cancelled && outcome.output_text.is_empty() {
                 "Workflow activation cancelled".to_string()
@@ -796,7 +797,7 @@ async fn drive_loop_stage(
     directive: &str,
     system_context: &str,
     verification_condition: &str,
-    worker: &ManagedMemberHandle,
+    worker: &Member,
     worker_route: Option<ResolvedModelRoute>,
     verifier_route: Option<ResolvedModelRoute>,
     mut report: StageReport,
@@ -833,21 +834,18 @@ async fn drive_loop_stage(
                 )
                 .await?;
             }
-            let worker_outcome = runtime
-                .turn_runner()
-                .activate_managed_member(
-                    ManagedMemberActivateRequest {
-                        parent: lead,
-                        member: worker.clone(),
-                        agent: AgentName::new(stage.agent()),
-                        directive: next_directive.clone(),
-                        system_context: system_context.to_string(),
-                        route: worker_route.clone(),
-                        actor_claim,
-                    },
-                    cancel.clone(),
-                )
-                .await?;
+            let worker_outcome = members::activate(
+                runtime,
+                MemberActivation {
+                    parent: lead,
+                    member: worker.clone(),
+                    directive: next_directive.clone(),
+                    system_context: system_context.to_string(),
+                    route: worker_route.clone(),
+                },
+                cancel.clone(),
+            )
+            .await?;
             if let Some(run) = durable_run {
                 persist_route_outcomes(
                     runtime,
@@ -863,15 +861,15 @@ async fn drive_loop_stage(
                 .await?;
             }
             match worker_outcome.status {
-                ManagedMemberActivationStatus::Done => {
+                ActivationStatus::Done => {
                     latest_output = worker_outcome.output_text;
                 }
-                ManagedMemberActivationStatus::Cancelled => {
+                ActivationStatus::Cancelled => {
                     report.status = StageStatus::Cancelled;
                     report.output = format!("{}\n\n[loop cancelled]", clamp(latest_output));
                     return Ok(report);
                 }
-                ManagedMemberActivationStatus::Failed => {
+                ActivationStatus::Failed => {
                     report.status = StageStatus::Failed;
                     report.output = clamp(worker_outcome.output_text);
                     return Ok(report);
@@ -885,19 +883,19 @@ async fn drive_loop_stage(
             report.output = format!("{}\n\n[loop cancelled]", clamp(latest_output));
             return Ok(report);
         }
-        let verifier_handle = runtime
-            .turn_runner()
-            .spawn_managed_member(ManagedMemberSpawnRequest {
+        let verifier_handle = members::spawn(
+            runtime,
+            MemberSpawn {
                 parent: lead,
                 caller: caller.clone(),
                 agent: AgentName::new(verify.agent()),
                 label: format!("{label} verify"),
                 route: verifier_route.clone(),
                 system_context: Some(system_context.to_string()),
-                actor_claim,
-            })
-            .await
-            .map_err(map_spawn_host_error)?;
+            },
+        )
+        .await
+        .map_err(map_spawn_host_error)?;
 
         let verifier_result = async {
             if let Some(run) = durable_run {
@@ -923,21 +921,18 @@ async fn drive_loop_stage(
                  If you cannot see evidence the condition holds, answer met=false.",
                 clamp(latest_output.clone())
             );
-            let outcome = runtime
-                .turn_runner()
-                .activate_managed_member(
-                    ManagedMemberActivateRequest {
-                        parent: lead,
-                        member: verifier_handle.clone(),
-                        agent: AgentName::new(verify.agent()),
-                        directive: judge_directive,
-                        system_context: system_context.to_string(),
-                        route: verifier_route.clone(),
-                        actor_claim,
-                    },
-                    cancel.clone(),
-                )
-                .await?;
+            let outcome = members::activate(
+                runtime,
+                MemberActivation {
+                    parent: lead,
+                    member: verifier_handle.clone(),
+                    directive: judge_directive,
+                    system_context: system_context.to_string(),
+                    route: verifier_route.clone(),
+                },
+                cancel.clone(),
+            )
+            .await?;
             if let Some(run) = durable_run {
                 persist_route_outcomes(
                     runtime,
@@ -956,24 +951,21 @@ async fn drive_loop_stage(
         }
         .await;
 
-        runtime
-            .turn_runner()
-            .end_managed_member(lead, &verifier_handle.handle)
-            .await?;
+        members::end(runtime, lead, &verifier_handle).await?;
 
         let verifier_outcome = verifier_result?;
         match verifier_outcome.status {
-            ManagedMemberActivationStatus::Cancelled => {
+            ActivationStatus::Cancelled => {
                 report.status = StageStatus::Cancelled;
                 report.output = format!("{}\n\n[loop cancelled]", clamp(latest_output));
                 return Ok(report);
             }
-            ManagedMemberActivationStatus::Failed => {
+            ActivationStatus::Failed => {
                 report.status = StageStatus::Failed;
                 report.output = clamp(verifier_outcome.output_text);
                 return Ok(report);
             }
-            ManagedMemberActivationStatus::Done => {}
+            ActivationStatus::Done => {}
         }
 
         let verdict = parse_verdict(&verifier_outcome.output_text);
@@ -1129,5 +1121,286 @@ fn parse_verdict(text: &str) -> Verdict {
             met: false,
             reason: "verifier returned malformed output".to_string(),
         },
+    }
+}
+
+/// The `hya/multi-agent` member endpoints Workflow drives its stages
+/// through (session scope = the lead; the lead's fence is its own claim).
+pub(crate) mod members {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use hya_bundle::ApiMethod;
+    use hya_proto::SessionId;
+    use hya_proto::{AgentName, MemberId};
+    use hya_runtime_abi::{
+        BundleApiInvocation, HostError, HostRuntime, ResolvedModelRoute, TurnRouteOutcome,
+    };
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    const MULTI_AGENT: &str = "hya/multi-agent";
+
+    /// A parked member `POST /members/spawn` created under the lead.
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    pub(crate) struct Member {
+        /// Member session.
+        pub(crate) session: SessionId,
+        /// Team handle.
+        pub(crate) handle: String,
+        /// Member row on the lead's log.
+        pub(crate) member: MemberId,
+    }
+
+    /// `POST /members/spawn` inputs.
+    pub(crate) struct MemberSpawn {
+        pub(crate) parent: SessionId,
+        pub(crate) caller: AgentName,
+        pub(crate) agent: AgentName,
+        pub(crate) label: String,
+        pub(crate) route: Option<ResolvedModelRoute>,
+        pub(crate) system_context: Option<String>,
+    }
+
+    /// `POST /members/{member}/activate` inputs.
+    pub(crate) struct MemberActivation {
+        pub(crate) parent: SessionId,
+        pub(crate) member: Member,
+        pub(crate) directive: String,
+        pub(crate) system_context: String,
+        pub(crate) route: Option<ResolvedModelRoute>,
+    }
+
+    /// How one activation ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum ActivationStatus {
+        Done,
+        Failed,
+        Cancelled,
+    }
+
+    /// `POST /members/{member}/activate` reply.
+    #[derive(Debug, Deserialize)]
+    pub(crate) struct ActivationOutcome {
+        pub(crate) status: ActivationStatus,
+        pub(crate) output_text: String,
+        pub(crate) route_outcomes: Vec<TurnRouteOutcome>,
+    }
+
+    async fn call(
+        runtime: &dyn HostRuntime,
+        lead: SessionId,
+        method: ApiMethod,
+        path: String,
+        body: Value,
+    ) -> Result<Value, HostError> {
+        let reply = runtime
+            .extension_registry()
+            .invoke_bundle_api(BundleApiInvocation {
+                bundle: MULTI_AGENT.to_owned(),
+                method,
+                session: Some(lead),
+                path,
+                query: BTreeMap::new(),
+                body,
+            })
+            .await?;
+        if (200..300).contains(&reply.status) {
+            return Ok(reply.body);
+        }
+        let message = reply
+            .body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("hya/multi-agent refused the request")
+            .to_owned();
+        Err(match reply.status {
+            400 => HostError::InvalidInput(message),
+            403 => HostError::PermissionDenied(message),
+            404 => HostError::NotFound(message),
+            409 => HostError::Conflict(message),
+            499 => HostError::Cancelled,
+            503 => HostError::Unavailable(message),
+            _ => HostError::Internal(message),
+        })
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, HostError> {
+        serde_json::from_value(body)
+            .map_err(|error| HostError::Internal(format!("hya/multi-agent member reply: {error}")))
+    }
+
+    /// `POST /members/preflight`: depth and capacity for `wanted` members.
+    pub(crate) async fn preflight(
+        runtime: &dyn HostRuntime,
+        lead: SessionId,
+        wanted: u64,
+    ) -> Result<(), HostError> {
+        call(
+            runtime,
+            lead,
+            ApiMethod::Post,
+            "/members/preflight".into(),
+            json!({ "wanted": wanted }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// A root-activity lease; [`RootActivity::end`] releases it, and so does
+    /// dropping it (a cancelled run's future is dropped mid-await).
+    pub(crate) struct RootActivity {
+        runtime: Arc<dyn HostRuntime>,
+        lead: SessionId,
+        id: Option<String>,
+        spawner: tokio::runtime::Handle,
+    }
+
+    async fn release_root_activity(runtime: &dyn HostRuntime, lead: SessionId, id: &str) {
+        let path = format!("/members/root-activity/{id}");
+        if let Err(error) = call(runtime, lead, ApiMethod::Delete, path, Value::Null).await {
+            tracing::warn!(%lead, %error, "Workflow root activity not released");
+        }
+    }
+
+    impl RootActivity {
+        /// `DELETE /members/root-activity/{id}`.
+        pub(crate) async fn end(mut self) {
+            if let Some(id) = self.id.take() {
+                release_root_activity(self.runtime.as_ref(), self.lead, &id).await;
+            }
+        }
+    }
+
+    impl Drop for RootActivity {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.take() {
+                let runtime = Arc::clone(&self.runtime);
+                let lead = self.lead;
+                // A handle spawns without a runtime context: the drop may
+                // run on a host thread outside this library's bridge.
+                self.spawner.spawn(async move {
+                    release_root_activity(runtime.as_ref(), lead, &id).await;
+                });
+            }
+        }
+    }
+
+    /// `POST /members/root-activity`: hold root progress while a run drives it.
+    pub(crate) async fn root_activity(
+        runtime: &Arc<dyn HostRuntime>,
+        lead: SessionId,
+    ) -> Result<RootActivity, HostError> {
+        let reply = call(
+            runtime.as_ref(),
+            lead,
+            ApiMethod::Post,
+            "/members/root-activity".into(),
+            Value::Null,
+        )
+        .await?;
+        let id = reply
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HostError::Internal("root-activity reply without `id`".into()))?
+            .to_owned();
+        Ok(RootActivity {
+            runtime: Arc::clone(runtime),
+            lead,
+            id: Some(id),
+            spawner: tokio::runtime::Handle::current(),
+        })
+    }
+
+    /// `POST /members/spawn`: a parked member under the lead.
+    pub(crate) async fn spawn(
+        runtime: &dyn HostRuntime,
+        request: MemberSpawn,
+    ) -> Result<Member, HostError> {
+        let body = json!({
+            "caller": request.caller,
+            "agent": request.agent,
+            "label": request.label,
+            "route": request.route,
+            "system_context": request.system_context,
+        });
+        decode(
+            call(
+                runtime,
+                request.parent,
+                ApiMethod::Post,
+                "/members/spawn".into(),
+                body,
+            )
+            .await?,
+        )
+    }
+
+    /// `POST /members/{member}/activate`: run one episode and wait for its
+    /// result; a cancel ends the member.
+    pub(crate) async fn activate(
+        runtime: &dyn HostRuntime,
+        request: MemberActivation,
+        cancel: CancellationToken,
+    ) -> Result<ActivationOutcome, HostError> {
+        let cancelled = || ActivationOutcome {
+            status: ActivationStatus::Cancelled,
+            output_text: String::new(),
+            route_outcomes: Vec::new(),
+        };
+        if cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
+        let path = format!("/members/{}/activate", request.member.session);
+        let body = json!({
+            "directive": request.directive,
+            "system_context": request.system_context,
+            "route": request.route,
+        });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                end(runtime, request.parent, &request.member).await?;
+                Ok(cancelled())
+            }
+            reply = call(runtime, request.parent, ApiMethod::Post, path, body) => decode(reply?),
+        }
+    }
+
+    /// `DELETE /members/{member}`: end a member and its descendants.
+    pub(crate) async fn end(
+        runtime: &dyn HostRuntime,
+        lead: SessionId,
+        member: &Member,
+    ) -> Result<(), HostError> {
+        call(
+            runtime,
+            lead,
+            ApiMethod::Delete,
+            format!("/members/{}", member.session),
+            Value::Null,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `POST /members/{member}/release`: a finished run no longer needs the
+    /// parked member, so a headless lead does not wait on it.
+    pub(crate) async fn release(
+        runtime: &dyn HostRuntime,
+        lead: SessionId,
+        member: &Member,
+    ) -> Result<(), HostError> {
+        call(
+            runtime,
+            lead,
+            ApiMethod::Post,
+            format!("/members/{}/release", member.session),
+            Value::Null,
+        )
+        .await
+        .map(drop)
     }
 }

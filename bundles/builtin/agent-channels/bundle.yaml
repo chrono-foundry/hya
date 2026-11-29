@@ -22,11 +22,6 @@ resources:
       path: tools/send.json
     - id: list_channel
       path: tools/list_channel.json
-    - id: report
-      path: tools/report.json
-    - id: wait
-      path: tools/wait.json
-      overrides: hya/multi-agent
 channels:
   - id: unit-default
     kind: unit

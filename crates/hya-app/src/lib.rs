@@ -26,9 +26,9 @@ pub mod code_mode;
 pub mod config;
 mod config_edit;
 mod headless;
+mod headless_run;
 mod host_runtime;
 mod installed_bundle_refresh;
-mod lead_wrapup;
 /// SQLite remote-model cache (`$XDG_CACHE_HOME/hya/model_cache.db`).
 pub mod model_cache;
 mod native_bundles;
@@ -48,7 +48,7 @@ mod project_scope;
 pub mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;
-/// Runtime assembly: store, engine, team supervisor, and [`HyaRuntime`].
+/// Runtime assembly: store, engine, native bundles, and [`HyaRuntime`].
 pub mod runtime;
 mod runtime_extensions_refresh;
 mod runtime_mcp_control;
@@ -64,11 +64,11 @@ pub use agent_model_control::{
 };
 pub use bundle_cli::{CliContribution, cli_contributions};
 pub use headless::prepare_driver;
+pub use headless_run::run_headless_lead;
 pub use hya_tool::InvocationPolicy;
 pub use installed_bundle_refresh::{
     InstalledBundleRefresh, bundle_registry_path, first_party_catalogs, first_party_catalogs_for,
 };
-pub use lead_wrapup::run_headless_lead;
 pub use preset_inventory::{
     TrustedPresetDescriptor, trusted_preset_inventory, trusted_preset_inventory_for,
 };
@@ -83,9 +83,5 @@ pub use runtime::{
     builtin_agent_catalog_for, builtin_selection, compose_builtin_tool_registry,
     discover_context_files, host_info, offline_router, offline_runtime, open_runtime_store,
     open_runtime_store_or_memory, open_store, open_store_or_memory, resolve_headless_agent_name,
-    resolve_runtime, spawn_team_supervisor, today, with_built_session_engine,
+    resolve_runtime, today, with_built_session_engine,
 };
-
-#[cfg(test)]
-#[path = "../../hya-engine/tests/it/support/resident.rs"]
-mod resident_fixture;

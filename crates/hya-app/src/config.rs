@@ -33,7 +33,7 @@ pub use edit::{
     upsert_oauth_provider, upsert_provider_entry,
 };
 pub use file::{
-    BundlesConfig, CONFIG_SCHEMA_VERSION, CodeMode, ContextSettings, CreatedConfig, EngineSettings,
+    BundlesConfig, CONFIG_SCHEMA_VERSION, CodeMode, CreatedConfig, EngineSettings,
     active_config_path, configured_builtin_bundles, configured_code_mode, ensure_config_file,
     ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
     load_configured_plugin_ids, resolve_event_bus_capacity,

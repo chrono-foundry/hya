@@ -72,7 +72,8 @@ the same name.
   environment variables. The parity with oh-my-pi's `compaction.methodOrder`
   no longer holds. `compaction.summary_max_tokens` and
   `HYA_COMPACTION_SUMMARY_MAX_TOKENS` remain as the output cap for the
-  [terminal handoff](../architecture/engine-and-subagents.md) in F4.
+  [terminal handoff](../architecture/engine-and-subagents.md) in F4, read by
+  `hya/multi-agent`, which writes the handoff.
 - Every full-mode request's system prompt changes, so request digests and
   traces are not directly comparable with runs before this change.
 - `hya-main` no longer tells the model to keep working while a todo item is

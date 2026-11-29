@@ -6,8 +6,6 @@ use hya_proto::FinishCause;
 
 use super::{SessionEngine, TurnDrainReport};
 use crate::error::CoreError;
-use crate::hooks::HookPoint;
-use crate::store_bridge::SessionStoreExt as _;
 
 impl SessionEngine {
     /// Inject a queued restore once and return the restore prompt the next
@@ -17,33 +15,25 @@ impl SessionEngine {
         &self,
         session: hya_proto::SessionId,
     ) -> Result<Option<hya_proto::MessageId>, CoreError> {
-        // A bundle that answers `session.restore` owns the restore text;
-        // until one does, the supervisor's interrupted-member suffix applies.
-        let restored = match self
-            .session_hook_dispatcher(session)
-            .filter(|hooks| hooks.handles(HookPoint::SessionRestore))
-        {
-            Some(hooks) => {
-                let suffix: String = hooks
-                    .session_restore(session)
-                    .await
-                    .iter()
-                    .map(|text| format!("\n\n{text}"))
-                    .collect();
-                self.store
-                    .take_restart_resume_with_suffix(
-                        session,
-                        self.runtime_owner,
-                        (!suffix.is_empty()).then_some(suffix.as_str()),
-                    )
-                    .await?
-            }
-            None => {
-                self.store
-                    .take_restart_resume_with_subagents(session, self.runtime_owner)
-                    .await?
-            }
+        // Bundles that answer `session.restore` append their lines to the
+        // one restore message.
+        let suffix: String = match self.session_hook_dispatcher(session) {
+            Some(hooks) => hooks
+                .session_restore(session)
+                .await
+                .iter()
+                .map(|text| format!("\n\n{text}"))
+                .collect(),
+            None => String::new(),
         };
+        let restored = self
+            .store
+            .take_restart_resume_with_suffix(
+                session,
+                self.runtime_owner,
+                (!suffix.is_empty()).then_some(suffix.as_str()),
+            )
+            .await?;
         let Some((prompt, envelopes)) = restored else {
             return Ok(None);
         };
@@ -54,8 +44,15 @@ impl SessionEngine {
     }
 
     /// Dispatch `runtime.restored` once every restore prompt has been admitted.
-    pub async fn notify_runtime_restored(&self) {
-        self.global_hooks().runtime_restored().await;
+    ///
+    /// # Errors
+    /// A bundle failed to start its recovered work: startup fails as it did
+    /// when the core installed recovered episodes.
+    pub async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
+        self.global_hooks()
+            .runtime_restored()
+            .await
+            .map_err(|error| CoreError::Tool(std::sync::Arc::new(error.into())))
     }
 
     /// Cancel active turns; the store indexes their shutdown finishes for restore.

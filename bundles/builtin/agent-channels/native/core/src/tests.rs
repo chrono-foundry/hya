@@ -10,21 +10,20 @@ use hya_bundle::{
     PreparedAgent,
 };
 use hya_proto::{
-    ActorClaim, AgentName, ChannelKind, ChannelPolicySnapshot, Envelope, Event, EventSeq,
-    MailEndpoint, MailKind, MessageId, ModelRef, Projection, SessionId, SubagentMode, ToolCallId,
-    ToolName, ToolSchema,
+    ActorClaim, AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, Projection, SessionId,
+    ToolCallId,
 };
 use hya_runtime_abi::{
     BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
     BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext, ExtensionKind,
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, MemberMailRevivalRequest,
-    ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
     NativeBundleApiRequest, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
-    NativeToolResult, ProjectionReducer, SessionListFilter, SessionSummaryMeta, TurnOutcome,
-    TurnSpawnRequest, TurnStartRequest, TurnStatus, UriResolveCtx, UriSchemaHandler,
+    NativeToolResult, ProjectionReducer, SESSION_FENCE_CLAIMS, SessionListFilter,
+    SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus, UriResolveCtx,
+    UriSchemaHandler,
 };
-use hya_tool::extension::{BUNDLE_CHANNELS, BUNDLE_MULTI_AGENT, ExtensionEvent, team_projection};
 use hya_tool::{
     AgentDef, InteractionPlane, PermissionPlane, PermissionRules, SkillCatalogEntry, Tool, ToolCtx,
     ToolError,
@@ -33,10 +32,12 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::mail::{ChannelKind, ChannelPolicySnapshot, MailEndpoint, MailKind};
+use crate::model::{BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, team_projection};
+use crate::team_reducer::ChannelsTeamReducer;
 use crate::{
-    AgentChannelsBundleApiHandler, AgentChannelsProjectionReducer, AgentChannelsService,
-    ChannelPolicy, ChannelReadTool, ChannelUriSchemaHandler, ListChannelTool, SendTool,
-    UnreadMailSteerHook, append_steer_notice, decode_channels_projection, parse_channel_uri,
+    AgentChannelsBundleApiHandler, AgentChannelsService, ChannelPolicy, ChannelUriSchemaHandler,
+    ListChannelTool, SendTool, UnreadMailSteerHook, append_steer_notice, parse_channel_uri,
 };
 
 /// One `stage_extension_event` call; the test plays the host's commit.
@@ -59,7 +60,11 @@ struct MockHost {
     stopped_by_user: Mutex<Vec<(SessionId, String)>>,
     transient: Mutex<HashMap<(SessionId, String, String), Value>>,
     staged: Mutex<Vec<StagedMock>>,
-    revivals: Mutex<Vec<MemberMailRevivalRequest>>,
+    api_calls: Mutex<Vec<BundleApiInvocation>>,
+    /// The status and message `/members/revive` refuses with.
+    revive_refusal: Mutex<Option<(u16, String)>>,
+    /// Events another writer appends just before the next `append_batch`.
+    interleave: Mutex<Vec<(SessionId, ExtensionEvent)>>,
     bus_tx: broadcast::Sender<Envelope>,
     next_seq: Mutex<u64>,
 }
@@ -77,7 +82,9 @@ impl MockHost {
             stopped_by_user: Mutex::new(Vec::new()),
             transient: Mutex::new(HashMap::new()),
             staged: Mutex::new(Vec::new()),
-            revivals: Mutex::new(Vec::new()),
+            api_calls: Mutex::new(Vec::new()),
+            revive_refusal: Mutex::new(None),
+            interleave: Mutex::new(Vec::new()),
             bus_tx,
             next_seq: Mutex::new(1),
         })
@@ -112,9 +119,9 @@ impl MockHost {
 
     fn set_active_claim(&self, session: SessionId) {
         self.claims.lock().unwrap().insert(
-            (BUNDLE_MULTI_AGENT.to_string(), session.to_string()),
+            (SESSION_FENCE_CLAIMS.to_string(), session.to_string()),
             BundleClaimLease {
-                bundle: BUNDLE_MULTI_AGENT.to_string(),
+                bundle: SESSION_FENCE_CLAIMS.to_string(),
                 resource_key: session.to_string(),
                 owner_id: "owner-1".to_string(),
                 epoch: 1,
@@ -124,9 +131,10 @@ impl MockHost {
         );
     }
 
+    /// Fold `session`'s log as the host does with this bundle's reducer,
+    /// which also observes `hya/multi-agent`.
     fn fold(&self, session: SessionId) -> Projection {
         let mut projection = Projection::default();
-        let reducers = hya_tool::extension::projection_reducers();
         let log = self
             .events
             .lock()
@@ -135,7 +143,36 @@ impl MockHost {
             .cloned()
             .unwrap_or_default();
         for env in &log {
-            projection.apply_with(env, &reducers);
+            let Event::Extension {
+                session,
+                bundle,
+                kind,
+                payload,
+            } = &env.event
+            else {
+                projection.apply(env);
+                continue;
+            };
+            projection.last_seq = projection.last_seq.max(env.seq.0);
+            if bundle == BUNDLE_CHANNELS || bundle == crate::contract::MULTI_AGENT_BUNDLE_ID {
+                let state = projection
+                    .extensions
+                    .entry(BUNDLE_CHANNELS.to_owned())
+                    .or_insert(Value::Null);
+                ChannelsTeamReducer
+                    .apply(
+                        state,
+                        &ExtensionEventContext {
+                            session: *session,
+                            seq: env.seq,
+                            ts_millis: env.ts_millis,
+                            bundle: bundle.clone(),
+                            kind: kind.clone(),
+                            payload: payload.clone(),
+                        },
+                    )
+                    .unwrap();
+            }
         }
         projection
     }
@@ -196,6 +233,41 @@ impl HostSessionStore for MockHost {
             };
             *seq += 1;
             log.push(env.clone());
+            out.push(env);
+        }
+        Ok(out)
+    }
+
+    async fn append_batch(
+        &self,
+        _fence: Option<ActorClaim>,
+        expect: Vec<(SessionId, EventSeq)>,
+        events: Vec<(SessionId, Event)>,
+    ) -> Result<Vec<Envelope>, HostError> {
+        let interleaved = std::mem::take(&mut *self.interleave.lock().unwrap());
+        for (session, event) in interleaved {
+            self.push_extension(session, event);
+        }
+        let mut seq = self.next_seq.lock().unwrap();
+        let mut store = self.events.lock().unwrap();
+        for (session, at) in expect {
+            let last = store
+                .get(&session)
+                .and_then(|log| log.last())
+                .map_or(EventSeq(0), |env| env.seq);
+            if last != at {
+                return Err(HostError::Conflict(format!("{session} moved past {at:?}")));
+            }
+        }
+        let mut out = Vec::with_capacity(events.len());
+        for (session, event) in events {
+            let env = Envelope {
+                seq: EventSeq(*seq),
+                ts_millis: 1_000,
+                event,
+            };
+            *seq += 1;
+            store.entry(session).or_default().push(env.clone());
             out.push(env);
         }
         Ok(out)
@@ -294,12 +366,68 @@ impl HostBundleStorage for MockHost {
         session: SessionId,
         key: &str,
     ) -> Result<Option<Value>, HostError> {
-        Ok(self
-            .transient
-            .lock()
-            .unwrap()
-            .get(&(session, bundle.to_string(), key.to_string()))
-            .cloned())
+        // The supervisor's published keys, played from the fixture fields.
+        let published = match (bundle, key) {
+            (crate::contract::MULTI_AGENT_BUNDLE_ID, crate::contract::MAIL_MARK_KEY) => self
+                .marks
+                .lock()
+                .unwrap()
+                .get(&session)
+                .map(|mark| json!(mark)),
+            (crate::contract::MULTI_AGENT_BUNDLE_ID, crate::contract::USER_STOPPED_KEY) => {
+                let stopped: Vec<String> = self
+                    .stopped_by_user
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(root, _)| *root == session)
+                    .map(|(_, handle)| handle.clone())
+                    .collect();
+                (!stopped.is_empty()).then(|| json!(stopped))
+            }
+            (BUNDLE_CHANNELS, crate::contract::CHANNEL_POLICY_KEY) => {
+                self.policies.lock().unwrap().get(&session).map(|policy| {
+                    json!({
+                        "unit_leader": policy.unit_leader,
+                        "unit_member": policy.unit_member,
+                        "dm_parent": policy.dm_parent,
+                        "dm_child": policy.dm_child,
+                    })
+                })
+            }
+            _ => None,
+        };
+        Ok(published.or_else(|| {
+            self.transient
+                .lock()
+                .unwrap()
+                .get(&(session, bundle.to_string(), key.to_string()))
+                .cloned()
+        }))
+    }
+
+    fn set_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+        value: Option<Value>,
+    ) -> Result<(), HostError> {
+        if key == crate::contract::MAIL_CONSUMED_KEY
+            && let Some(value) = &value
+        {
+            self.notified.lock().unwrap().push((
+                session,
+                value["mark"].as_u64().unwrap(),
+                value["incoming"].as_bool().unwrap(),
+            ));
+        }
+        let entry = (session, bundle.to_string(), key.to_string());
+        match value {
+            Some(value) => self.transient.lock().unwrap().insert(entry, value),
+            None => self.transient.lock().unwrap().remove(&entry),
+        };
+        Ok(())
     }
 
     async fn get_state(
@@ -433,40 +561,6 @@ impl HostTurnRunner for MockHost {
     async fn turn_status(&self, _session: SessionId) -> Result<TurnStatus, HostError> {
         Ok(TurnStatus::Idle)
     }
-
-    async fn session_channel_policy(
-        &self,
-        session: SessionId,
-    ) -> Result<Option<ChannelPolicySnapshot>, HostError> {
-        Ok(self.policies.lock().unwrap().get(&session).copied())
-    }
-
-    fn mail_mark(&self, session: SessionId) -> Option<u64> {
-        self.marks.lock().unwrap().get(&session).copied()
-    }
-
-    fn notify_mail_consumed(&self, session: SessionId, mark: u64, consumed_incoming: bool) {
-        self.notified
-            .lock()
-            .unwrap()
-            .push((session, mark, consumed_incoming));
-    }
-
-    fn is_member_stopped_by_user(&self, root: SessionId, handle: &str) -> bool {
-        self.stopped_by_user
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(r, h)| *r == root && h == handle)
-    }
-
-    async fn revive_archived_member_with_mail(
-        &self,
-        request: MemberMailRevivalRequest,
-    ) -> Result<usize, HostError> {
-        self.revivals.lock().unwrap().push(request);
-        Ok(1)
-    }
 }
 
 #[async_trait]
@@ -575,9 +669,50 @@ impl HostExtensionRegistry for MockHost {
 
     async fn invoke_bundle_api(
         &self,
-        _invocation: BundleApiInvocation,
+        invocation: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("mock".into()))
+        if invocation.path == crate::contract::REVIVE_PATH
+            && let Some((status, message)) = self.revive_refusal.lock().unwrap().take()
+        {
+            self.api_calls.lock().unwrap().push(invocation);
+            return Ok(BundleApiResult {
+                status,
+                body: json!({ "error": { "code": "failed_precondition", "message": message } }),
+            });
+        }
+        if invocation.path == crate::contract::REVIVE_PATH {
+            // Play the supervisor's revival: the member is back on the roster.
+            let root = invocation.session.unwrap();
+            let handle = invocation.body["handle"].as_str().unwrap().to_owned();
+            let entry = team_projection(&self.fold(root)).unwrap().archived[&handle].clone();
+            // The supervisor's revival takes a fresh claim for the member.
+            self.set_active_claim(entry.session);
+            self.push_extension(
+                root,
+                ExtensionEvent::AgentRegistered {
+                    session: root,
+                    agent_session: entry.session,
+                    handle: crate::model::scope::leaf(&handle).to_owned(),
+                    parent: crate::model::scope::parent_path(&handle).map(str::to_owned),
+                    agent_type: AgentName::new("hya-task"),
+                    mode: SubagentMode::Resident,
+                },
+            );
+            self.push_extension(
+                root,
+                ExtensionEvent::AgentRestarted {
+                    session: root,
+                    handle,
+                    child: entry.session,
+                    epoch: hya_proto::ActorEpoch::INITIAL,
+                },
+            );
+        }
+        self.api_calls.lock().unwrap().push(invocation);
+        Ok(BundleApiResult {
+            status: 200,
+            body: json!({ "revived": true }),
+        })
     }
 
     async fn invoke_tool(
@@ -687,7 +822,7 @@ fn setup_team() -> (Arc<MockHost>, SessionId, SessionId, String, String) {
 
 #[test]
 fn projection_reducer_folds_channels_mail_and_cursors() {
-    let reducer = AgentChannelsProjectionReducer;
+    let reducer = ChannelsTeamReducer;
     let session = SessionId::new();
     let mut state = reducer.initial_state();
 
@@ -768,7 +903,7 @@ fn projection_reducer_folds_channels_mail_and_cursors() {
     projection
         .extensions
         .insert(BUNDLE_CHANNELS.to_string(), state);
-    let decoded = decode_channels_projection(&projection);
+    let decoded = team_projection(&projection).unwrap();
     assert_eq!(decoded.mail.len(), 1);
     assert_eq!(decoded.inboxes["main"], vec![0]);
     assert_eq!(decoded.cursors["main"], 1);
@@ -957,8 +1092,21 @@ async fn send_enforces_policy_user_stop_claim_and_revival() {
             session: root,
             handle: "main/scout-1".to_string(),
             child,
-            reason: hya_tool::ArchiveReason::Reported,
         },
+    );
+    // A full team refuses the revival: an overload, asked once.
+    *host.revive_refusal.lock().unwrap() = Some((
+        409,
+        "member capacity exceeded: 1 requested, 2 of 2 live".into(),
+    ));
+    let err = send
+        .execute(&tool_ctx(root), json!({ "channel": dm, "body": "full" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::Overloaded(_)), "{err:?}");
+    assert_eq!(
+        std::mem::take(&mut *host.api_calls.lock().unwrap()).len(),
+        1
     );
     let out = send
         .execute(
@@ -967,11 +1115,15 @@ async fn send_enforces_policy_user_stop_claim_and_revival() {
         )
         .await
         .unwrap();
-    assert_eq!(out["metadata"]["recipients"], 1);
-    let revivals = host.revivals.lock().unwrap();
-    assert_eq!(revivals.len(), 1);
-    assert_eq!(revivals[0].target_handle, "main/scout-1");
-    assert_eq!(revivals[0].body, "revive now");
+    // After the revival the mail is authorized like any DM: both live members count.
+    assert_eq!(out["metadata"]["recipients"], 2);
+    let calls = host.api_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, crate::contract::REVIVE_PATH);
+    assert_eq!(calls[0].body["handle"], "main/scout-1");
+    drop(calls);
+    let team = team_projection(&host.fold(root)).unwrap();
+    assert_eq!(team.mail.last().unwrap().body, "revive now");
 }
 
 /// Root with one unread DM from its child, mail mark 42, and a started hook.
@@ -981,15 +1133,17 @@ async fn steer_fixture() -> (Arc<MockHost>, SessionId, String, UnreadMailSteerHo
     let service = Arc::new(AgentChannelsService::with_runtime(
         Arc::clone(&host) as Arc<dyn HostRuntime>
     ));
-    AgentChannelsService::send(
+    host.set_policy(child, allow_all_policy());
+    crate::send::send(
         host.as_ref(),
         child,
-        MailEndpoint::Channel(dm.clone()),
-        MailKind::Message,
-        "found root cause".to_string(),
-        None,
-        Some(allow_all_policy()),
-        false,
+        crate::send::SendRequest {
+            to: format!("#{dm}"),
+            kind: MailKind::Message,
+            body: "found root cause".to_string(),
+            user_steer: false,
+            harness: false,
+        },
     )
     .await
     .unwrap();
@@ -1023,11 +1177,6 @@ async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool:
 #[tokio::test]
 async fn steer_hook_stages_ack_and_notifies_after_commit() {
     let (host, root, dm, hook) = steer_fixture().await;
-
-    // `wait` owns its own inbox ack.
-    let output = after_hook_output(&hook, root, "wait").await;
-    assert_eq!(output["output"], "done");
-    assert!(host.staged.lock().unwrap().is_empty());
 
     let output = after_hook_output(&hook, root, "bash").await;
     let text = output["output"].as_str().unwrap();
@@ -1074,15 +1223,17 @@ async fn bundle_api_serves_read_only_channels_messages_inbox_and_team_status() {
     let service = Arc::new(AgentChannelsService::with_runtime(
         Arc::clone(&host) as Arc<dyn HostRuntime>
     ));
-    AgentChannelsService::send(
+    host.set_policy(child, allow_all_policy());
+    crate::send::send(
         host.as_ref(),
         child,
-        MailEndpoint::Channel(dm.clone()),
-        MailKind::Message,
-        "peekable message".to_string(),
-        None,
-        Some(allow_all_policy()),
-        false,
+        crate::send::SendRequest {
+            to: format!("#{dm}"),
+            kind: MailKind::Message,
+            body: "peekable message".to_string(),
+            user_steer: false,
+            harness: false,
+        },
     )
     .await
     .unwrap();
@@ -1126,7 +1277,7 @@ async fn bundle_api_serves_read_only_channels_messages_inbox_and_team_status() {
         .unwrap();
     assert_eq!(inbox_reply.status, 200);
     assert_eq!(inbox_reply.body["unread"].as_array().unwrap().len(), 1);
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     assert_eq!(team.roster["main"].resident_cursor, 0);
 }
 
@@ -1151,35 +1302,236 @@ fn channel_read_tool_uri_parser_and_policy_helpers() {
 
     // Verify default policy from empty catalog (loads first-party defaults if available).
     let _ = ChannelPolicy::from_bundle_catalog(&BundleCatalog::from_prepared(&[]).unwrap());
+}
 
-    // Verify ChannelReadTool accepts `#` and `channel://` and rejects file paths.
-    struct Echo;
-    #[async_trait]
-    impl Tool for Echo {
-        fn name(&self) -> &str {
-            "read"
-        }
-        fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: ToolName::new("read"),
-                description: String::new(),
-                input_schema: json!({}),
-                output_schema: None,
-            }
-        }
-        async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            Ok(input["path"].clone())
-        }
+/// A registered root and child with no channels yet.
+fn bare_team() -> (Arc<MockHost>, SessionId, SessionId) {
+    let host = MockHost::new();
+    let root = SessionId::new();
+    let child = SessionId::new();
+    host.register_session(root, None);
+    host.register_session(child, Some(root));
+    host.set_active_claim(child);
+    for (agent_session, handle, parent, mode) in [
+        (root, "main", None, SubagentMode::Transient),
+        (
+            child,
+            "scout-1",
+            Some("main".to_string()),
+            SubagentMode::Resident,
+        ),
+    ] {
+        host.push_extension(
+            root,
+            ExtensionEvent::AgentRegistered {
+                session: root,
+                agent_session,
+                handle: handle.to_string(),
+                parent,
+                agent_type: AgentName::new("scout"),
+                mode,
+            },
+        );
     }
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let tool = ChannelReadTool::new(Arc::new(Echo));
-    let ctx = tool_ctx(SessionId::new());
-    let out = rt
-        .block_on(tool.execute(&ctx, json!({"path": "#DM-12345678"})))
+    (host, root, child)
+}
+
+fn send_request(to: &str, body: &str) -> crate::send::SendRequest {
+    serde_json::from_value(json!({ "to": to, "body": body })).unwrap()
+}
+
+#[tokio::test]
+async fn contract_send_creates_the_pair_channels_and_delivers() {
+    let (host, root, _child) = bare_team();
+    let receipt = crate::send::send(host.as_ref(), root, send_request("main/scout-1", "look"))
+        .await
         .unwrap();
-    assert_eq!(out, "channel://#DM-12345678");
+    assert_eq!(receipt["from"], "main");
+    assert_eq!(receipt["recipients"], 2);
+    let team = team_projection(&host.fold(root)).unwrap();
+    let kinds: Vec<_> = team.channels.values().map(|channel| channel.kind).collect();
     assert!(
-        rt.block_on(tool.execute(&ctx, json!({"path": "src/lib.rs"})))
-            .is_err()
+        kinds.contains(&ChannelKind::Dm) && kinds.contains(&ChannelKind::Group),
+        "{kinds:?}"
+    );
+    let unread: Vec<_> = team
+        .unread_incoming_mail("main/scout-1", 0)
+        .map(|mail| mail.body.clone())
+        .collect();
+    assert_eq!(unread, vec!["look".to_string()]);
+    // A second send reuses the channels.
+    crate::send::send(host.as_ref(), root, send_request("scout-1", "more"))
+        .await
+        .unwrap();
+    assert_eq!(team_projection(&host.fold(root)).unwrap().channels.len(), 2);
+}
+
+#[tokio::test]
+async fn contract_send_retries_on_a_concurrent_first_send_without_duplicating_channels() {
+    let (host, root, _child) = bare_team();
+    let pair = vec!["main".to_string(), "main/scout-1".to_string()];
+    host.interleave.lock().unwrap().push((
+        root,
+        ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: crate::mail::mint_channel_id(ChannelKind::Dm),
+            kind: ChannelKind::Dm,
+            unit: None,
+            members: pair.clone(),
+        },
+    ));
+    crate::send::send(host.as_ref(), root, send_request("main/scout-1", "look"))
+        .await
+        .unwrap();
+    let team = team_projection(&host.fold(root)).unwrap();
+    let dms: Vec<_> = team
+        .channels
+        .iter()
+        .filter(|(_, channel)| channel.kind == ChannelKind::Dm)
+        .collect();
+    assert_eq!(dms.len(), 1, "the retry reuses the other sender's DM");
+    assert_eq!(
+        team.mail.last().unwrap().to,
+        MailEndpoint::Channel(dms[0].0.clone())
+    );
+    assert_eq!(
+        team.channels
+            .values()
+            .filter(|channel| channel.kind == ChannelKind::Group)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn contract_send_honours_user_stops_harness_notices_and_revival() {
+    let (host, root, child) = bare_team();
+    crate::send::send(host.as_ref(), root, send_request("main/scout-1", "first"))
+        .await
+        .unwrap();
+    host.transient.lock().unwrap().insert(
+        (
+            root,
+            "hya/multi-agent".to_string(),
+            "user_stopped".to_string(),
+        ),
+        json!(["main/scout-1"]),
+    );
+    let refused = crate::send::send(host.as_ref(), root, send_request("main/scout-1", "wake"))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("the user stopped"),
+        "{refused}"
+    );
+    let steer: crate::send::SendRequest = serde_json::from_value(
+        json!({ "to": "main/scout-1", "body": "[user] go", "user_steer": true }),
+    )
+    .unwrap();
+    crate::send::send(host.as_ref(), root, steer).await.unwrap();
+    host.transient.lock().unwrap().clear();
+
+    let notice: crate::send::SendRequest = serde_json::from_value(
+        json!({ "to": "main/scout-1", "body": "LEADER FAILED", "harness": true }),
+    )
+    .unwrap();
+    let receipt = crate::send::send(host.as_ref(), root, notice)
+        .await
+        .unwrap();
+    assert_eq!(receipt["from"], "harness");
+    let team = team_projection(&host.fold(root)).unwrap();
+    assert!(team.mail.iter().any(|mail| mail.from == "harness"
+        && mail.to == MailEndpoint::Handle("main/scout-1".to_string())));
+
+    host.push_extension(
+        root,
+        ExtensionEvent::AgentArchived {
+            session: root,
+            handle: "main/scout-1".to_string(),
+            child,
+        },
+    );
+    crate::send::send(
+        host.as_ref(),
+        root,
+        send_request("main/scout-1", "come back"),
+    )
+    .await
+    .unwrap();
+    let calls = host.api_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].bundle, "hya/multi-agent");
+    assert_eq!(calls[0].path, crate::contract::REVIVE_PATH);
+    assert_eq!(calls[0].body["handle"], "main/scout-1");
+    let team = team_projection(&host.fold(root)).unwrap();
+    assert_eq!(team.mail.last().unwrap().body, "come back");
+}
+
+#[test]
+fn the_headless_line_counts_the_leads_unread_mail() {
+    assert_eq!(crate::contract_hook::unread_mail_line(0), None);
+    assert_eq!(
+        crate::contract_hook::unread_mail_line(2).unwrap(),
+        "Your inbox has 2 unread message(s).\n  → Read and integrate the new mail before completing the run."
+    );
+}
+
+/// Services stop concurrently: mail sent after this service stopped (a
+/// member's report committed during shutdown) is still delivered.
+#[tokio::test]
+async fn send_still_delivers_after_the_service_stopped() {
+    use hya_runtime_abi::NativeService as _;
+    let (host, root, _child, _group, dm) = setup_team();
+    host.set_policy(root, allow_all_policy());
+    let service = Arc::new(AgentChannelsService::with_runtime(
+        Arc::clone(&host) as Arc<dyn HostRuntime>
+    ));
+    service.stop().await.unwrap();
+    SendTool::new(Arc::clone(&service))
+        .execute(
+            &tool_ctx(root),
+            json!({ "channel": dm, "body": "late report" }),
+        )
+        .await
+        .unwrap();
+    let team = team_projection(&host.fold(root)).unwrap();
+    assert_eq!(team.mail.last().unwrap().body, "late report");
+}
+
+/// `/send/prepare` decides mail without writing it: a directive to a member
+/// the caller's batch registers creates its channels and the mail, decided
+/// on the root's current sequence; the log is unchanged.
+#[tokio::test]
+async fn prepare_decides_mail_for_a_pending_member_without_writing() {
+    let (host, root, _child, _group, _dm) = setup_team();
+    let fresh = SessionId::new();
+    host.register_session(fresh, Some(root));
+    host.set_active_claim(fresh);
+    let before = host.fold(root).last_seq;
+    let request: crate::send::PrepareRequest = serde_json::from_value(json!({
+        "pending": [{ "handle": "main/scout-2", "session": fresh, "mode": "resident" }],
+        "mails": [{ "to": "main/scout-2", "body": "your task" }],
+    }))
+    .unwrap();
+    let prepared = crate::send::prepare(host.as_ref(), root, request)
+        .await
+        .unwrap();
+    assert_eq!(host.fold(root).last_seq, before);
+    assert_eq!(prepared["expect"], json!([[root, before]]));
+    let events: Vec<hya_proto::Event> = serde_json::from_value(prepared["events"].clone()).unwrap();
+    let kinds: Vec<ExtensionEvent> = events
+        .iter()
+        .filter_map(ExtensionEvent::from_event)
+        .collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                ExtensionEvent::ChannelCreated { kind: ChannelKind::Dm, .. },
+                ExtensionEvent::ChannelCreated { kind: ChannelKind::Group, .. },
+                ExtensionEvent::MailSent { from, body, .. },
+            ] if from == "main" && body == "your task"
+        ),
+        "{kinds:?}"
     );
 }

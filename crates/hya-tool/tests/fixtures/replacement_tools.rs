@@ -1,4 +1,4 @@
-//! Test-only ABI v2 replacement for the `hya/multi-agent` bundle, built as a real shared library.
+//! Test-only ABI v2 replacement for the `hya/agent-channels` bundle, built as a real shared library.
 use async_trait::async_trait;
 use hya_proto::{ToolName, ToolSchema};
 use hya_runtime_abi::HostError;
@@ -34,7 +34,7 @@ impl Tool for Replacement {
 }
 
 hya_runtime_abi::export_native_bundle_v2!(|_ctx, out| {
-    for name in ["list_agents", "task", "search_agent", "archive", "wait"] {
+    for name in ["send", "list_channel"] {
         out.tools.push(Arc::new(Replacement(name)));
     }
     Ok::<(), HostError>(())

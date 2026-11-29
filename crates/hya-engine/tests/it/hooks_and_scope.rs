@@ -391,7 +391,7 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-            support::builtin_test_runtime().runtime,
+            support::builtin_test_runtime(),
             permission,
             EventBus::default(),
         )
@@ -692,7 +692,7 @@ async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindin
         ))
         .unwrap(),
     );
-    let registry = support::builtin_test_runtime_with_catalog(catalog).runtime;
+    let registry = support::builtin_test_runtime_with_catalog(catalog);
     let source_id = RuntimeSourceId::bundle("acme/rewrite");
     let counts = Arc::new(HookCounts::default());
     registry

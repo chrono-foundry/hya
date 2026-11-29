@@ -188,12 +188,6 @@ async fn default_hook_methods_are_noops() {
         .await;
     chain.session_start(session).await;
     chain.session_end(session).await;
-    chain
-        .agent_spawn(NativeAgentSpawnInput {
-            parent: session,
-            child: SessionId::new(),
-        })
-        .await;
     assert!(!chain.declares("test/bundle:point"));
     assert_eq!(
         chain
@@ -225,8 +219,9 @@ async fn declared_points_answer_from_the_latest_admitting_entry() {
     );
 }
 
-/// Records lifecycle calls under its name; refuses `session.close.before`
-/// when `refuse` is set.
+/// Records lifecycle calls under its name; refuses `session.close.before`,
+/// fails `runtime.restored` and holds work on `turn.stop` when `refuse` is
+/// set.
 struct LifecycleHook {
     name: &'static str,
     refuse: bool,
@@ -272,9 +267,9 @@ impl NativeHook for LifecycleHook {
         }))))
     }
 
-    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<(), HostError> {
+    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<bool, HostError> {
         self.record("stop");
-        Ok(())
+        Ok(self.refuse)
     }
 
     async fn session_close(&self, _input: NativeSessionCloseInput) -> Result<(), HostError> {
@@ -301,6 +296,12 @@ impl NativeHook for LifecycleHook {
 
     async fn runtime_restored(&self) -> Result<(), HostError> {
         self.record("restored");
+        if self.refuse {
+            return Err(HostError::Unavailable(format!(
+                "{} cannot restore",
+                self.name
+            )));
+        }
         Ok(())
     }
 }
@@ -353,10 +354,7 @@ async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
     );
 
     let refused = chain
-        .session_close(NativeSessionCloseInput {
-            session,
-            kind: SessionCloseKind::Delete,
-        })
+        .session_close(NativeSessionCloseInput { session })
         .await;
     assert_eq!(
         refused,
@@ -364,13 +362,20 @@ async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
     );
     assert_eq!(taken(), ["second:close", "first:close"]);
 
-    chain
-        .turn_stop(NativeTurnStopInput {
-            session,
-            cause: hya_proto::FinishCause::UserCancel,
-        })
-        .await;
-    chain.runtime_restored().await;
+    // One observer holding back its own work makes the stop take effect.
+    assert!(
+        chain
+            .turn_stop(NativeTurnStopInput {
+                session,
+                cause: hya_proto::FinishCause::UserCancel,
+            })
+            .await
+    );
+    // Every observer runs; the failure is returned so startup fails.
+    assert_eq!(
+        chain.runtime_restored().await,
+        Err(HostError::Unavailable("first cannot restore".into()))
+    );
     assert_eq!(
         taken(),
         [

@@ -207,6 +207,7 @@ impl hya_engine::NativeHook for DirectShellStandIn {
                 finish_reason: Some(finish),
                 output_text: String::new(),
                 error: None,
+                route_outcomes: Vec::new(),
             })
             .map_err(|error| HostError::Internal(error.to_string()));
         Ok(NativeCommandBeforeOutcome::Handled { turn })
@@ -228,7 +229,6 @@ pub fn engine_on<P: Provider + 'static>(
             perm,
             EventBus::default(),
         )
-        .with_legacy_coordination()
         .with_hooks(shell.clone()),
     );
     shell.0.set(Arc::downgrade(&engine)).unwrap();

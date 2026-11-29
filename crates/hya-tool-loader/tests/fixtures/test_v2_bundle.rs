@@ -18,7 +18,7 @@ use hya_runtime_abi::{
     NativeCompactionBeforeInput, NativeCompactionDecision, NativeDriver, NativeHeadlessRunInput,
     NativeHook, NativeService, NativeSessionCloseInput, NativeSessionRestoreInput,
     NativeStreamPermit, NativeStreamPermitInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
-    NativeTurnStopInput, ProjectionReducer, ServiceHealth, SessionCloseKind, ToolVisibilityInput,
+    NativeTurnStopInput, ProjectionReducer, ServiceHealth, ToolVisibilityInput,
     ToolVisibilityOutcome, TurnStart, TurnStartRequest, UriContent, UriResolveCtx,
     UriSchemaHandler,
 };
@@ -51,8 +51,12 @@ impl Tool for TestV2Tool {
         true
     }
 
-    fn suppresses_notices(&self) -> bool {
-        true
+    fn notices(&self, output: &Value) -> hya_tool::Notices {
+        if output["more"] == true {
+            hya_tool::Notices::NotInRound
+        } else {
+            hya_tool::Notices::NotInResult
+        }
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
@@ -153,6 +157,12 @@ impl NativeHook for TestV2Hook {
         ]
     }
 
+    fn on_event(&self, _envelope: &hya_proto::Envelope) {
+        // Panics (and aborts across the C boundary) outside a Tokio runtime
+        // of this library's copy.
+        drop(tokio::spawn(async {}));
+    }
+
     async fn model_stream_permit(
         &self,
         input: NativeStreamPermitInput,
@@ -161,20 +171,20 @@ impl NativeHook for TestV2Hook {
         Ok((input.depth > 0).then(|| NativeStreamPermit(Box::new(input.depth))))
     }
 
-    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<(), HostError> {
+    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
         tokio::task::yield_now().await;
         match input.cause {
-            hya_proto::FinishCause::UserCancel => Ok(()),
+            hya_proto::FinishCause::UserCancel => Ok(true),
             other => Err(HostError::InvalidInput(format!("{other:?}"))),
         }
     }
 
     async fn session_close(&self, input: NativeSessionCloseInput) -> Result<(), HostError> {
         tokio::task::yield_now().await;
-        match input.kind {
-            SessionCloseKind::Delete => Err(HostError::PermissionDenied("probe refuses".into())),
-            SessionCloseKind::Archive => Ok(()),
-        }
+        Err(HostError::PermissionDenied(format!(
+            "probe refuses {}",
+            input.session
+        )))
     }
 
     async fn headless_run(
@@ -303,6 +313,10 @@ struct TestV2UriHandler;
 impl UriSchemaHandler for TestV2UriHandler {
     fn scheme(&self) -> &str {
         "channel"
+    }
+
+    fn description(&self) -> &str {
+        "fixture channels"
     }
 
     fn writable(&self) -> bool {

@@ -117,18 +117,13 @@ async fn bundle_api_state() -> AppState {
         })
         .unwrap();
     let (perm, _) = PermissionPlane::new(PermissionRules::default());
-    let engine = Arc::new(
-        SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
-            Arc::new(
-                ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(Vec::new()))),
-            ),
-            runtime,
-            perm,
-            EventBus::default(),
-        )
-        .with_legacy_coordination(),
-    );
+    let engine = Arc::new(SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(Vec::new())))),
+        runtime,
+        perm,
+        EventBus::default(),
+    ));
     state_of(engine, std::env::temp_dir())
 }
 
@@ -197,22 +192,6 @@ async fn bundle_apis_list_session_and_global_passthrough_all_methods() {
             "item-post",
             "item-put",
             "usage"
-        ]
-    );
-    let multi_agent_apis: Vec<&str> = apis
-        .iter()
-        .filter(|a| a["bundle"] == json!("hya/multi-agent"))
-        .map(|a| a["api"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        multi_agent_apis,
-        [
-            "archive_subagent",
-            "archive_subagent_global",
-            "list_members",
-            "list_members_global",
-            "steer_subagent",
-            "steer_subagent_global",
         ]
     );
     assert_eq!(
@@ -435,13 +414,6 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
         .into_inner()
         .apis;
     assert_eq!(grpc_apis.iter().filter(|a| a.bundle == BUNDLE).count(), 8);
-    assert_eq!(
-        grpc_apis
-            .iter()
-            .filter(|a| a.bundle == "hya/multi-agent")
-            .count(),
-        6
-    );
 
     for (method, path, code) in [
         ("GET", "/missing", tonic::Code::NotFound),

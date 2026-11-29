@@ -422,7 +422,7 @@ async fn private_activation_reports_loss_without_respawning() {
                     root: root.clone(),
                     activation: Some(ActivationMetadata {
                         activation_id: "private".into(),
-                        lifecycle: ActivationLifecycle::Resident,
+                        lifecycle: ActivationLifecycle::Persistent,
                     }),
                 },
             ),

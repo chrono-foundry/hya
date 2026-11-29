@@ -13,12 +13,8 @@ pub mod context;
 
 /// Canonical streaming `Event` enum and ordered `Envelope` unit for the log and bus.
 pub mod event;
-/// Deterministic subagent handle leaf minting (`<prefix>-<operator>`).
-pub mod handle_naming;
 /// Strong id newtypes (`SessionId`, message/part/tool ids, claim epochs, etc.).
 pub mod ids;
-/// Mail address and kind types for event-sourced team messaging (ADR-0001).
-pub mod mail;
 /// Model-facing `Message` / `Part` / finish and usage value types.
 pub mod message;
 /// Agent, model, and tool name newtypes plus the model-facing tool schema.
@@ -27,9 +23,6 @@ pub mod model;
 pub mod projection;
 /// File snapshot and revert value types (`FilesChanged`, `SessionReverted`).
 pub mod revert;
-/// Canonical agent paths and
-/// unit-qualified channel keys (task 08-07).
-pub mod scope;
 /// Default session titles shared by title generation and forks.
 pub mod title;
 /// Session todo rows (`TodosUpdated` event and projection).
@@ -44,16 +37,11 @@ pub mod workspace;
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
 pub use ids::{
     ActorClaim, ActorEpoch, ConfigGeneration, EventSeq, MemberId, MessageId, OperationId,
-    OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SessionId, TeamRunId,
-    ToolCallId,
-};
-pub use mail::{
-    CHANNEL_RANDOM_LEN, ChannelKind, ChannelPolicySnapshot, MailEndpoint, MailKind,
-    is_minted_channel_id, mint_channel_id,
+    OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SESSION_FENCE_CLAIMS,
+    SessionId, ToolCallId,
 };
 pub use message::{
-    FinishCause, FinishReason, MemberRunStatus, Message, Part, Role, RosterStatus, SubagentMode,
-    TokenUsage, ToolPartState, UsagePurpose,
+    FinishCause, FinishReason, Message, Part, Role, TokenUsage, ToolPartState, UsagePurpose,
 };
 pub use model::{AgentName, ModelRef, ToolName, ToolSchema};
 pub use projection::{
@@ -62,7 +50,6 @@ pub use projection::{
     session_archive_event,
 };
 pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState, RevertProjection};
-pub use scope::{HARNESS_HANDLE, ROOT_HANDLE};
 pub use todo::{TodoItem, TodoStatus};
 pub use usage::{MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals};
 #[allow(deprecated, reason = "retain the public compatibility path")]

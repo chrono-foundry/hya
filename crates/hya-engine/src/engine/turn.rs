@@ -55,7 +55,7 @@ struct TurnExecution<'a> {
     /// `ToolCtx::roots` and remembers scoped grants under the grant scope.
     workspace: Arc<super::roots::SessionWorkspace>,
     actor_claim: Option<&'a ActorClaim>,
-    /// Immutable triggering-turn guidance scoped into child SpawnerPlane.
+    /// Immutable triggering-turn guidance carried on every tool call.
     guidance: Option<Arc<str>>,
     /// Explicit model selected for this one request, if any.
     ///
@@ -576,93 +576,6 @@ impl SessionEngine {
         .await
     }
 
-    /// Run a bound turn with one request-local explicit model route.
-    pub(crate) async fn run_bound_turn_with_route(
-        &self,
-        session: SessionId,
-        agent: &AgentSpec,
-        binding: TurnBinding,
-        request: TurnRequestContext<'_>,
-    ) -> Result<FinishReason, CoreError> {
-        self.run_turn_with_external_dirs_and_claim(
-            session,
-            agent,
-            TurnActivation::Bound(binding),
-            request,
-        )
-        .await
-    }
-    /// Run an actor-fenced bound turn with one request-local explicit model route.
-    pub(crate) async fn run_bound_turn_for_actor_with_route(
-        &self,
-        session: SessionId,
-        agent: &AgentSpec,
-        binding: TurnBinding,
-        request: TurnRequestContext<'_>,
-    ) -> Result<FinishReason, CoreError> {
-        self.run_turn_with_external_dirs_and_claim(
-            session,
-            agent,
-            TurnActivation::Bound(binding),
-            request,
-        )
-        .await
-    }
-    /// Run a resolved turn with one request-local explicit model route.
-    pub(crate) async fn run_resolved_turn_with_sidecar_tools_and_route(
-        &self,
-        session: SessionId,
-        agent: &AgentSpec,
-        resolved: (
-            TurnBinding,
-            Arc<[AgentDef]>,
-            AgentResourcePolicy,
-            Arc<[ResolvedTool]>,
-        ),
-        request: TurnRequestContext<'_>,
-    ) -> Result<FinishReason, CoreError> {
-        let (binding, agents, resources, sidecar_tools) = resolved;
-        self.run_turn_with_external_dirs_and_claim(
-            session,
-            agent,
-            TurnActivation::Resolved {
-                binding,
-                agents,
-                resources,
-                sidecar_tools,
-            },
-            request,
-        )
-        .await
-    }
-    /// Run an actor-fenced resolved turn with one request-local explicit model route.
-    pub(crate) async fn run_resolved_turn_with_sidecar_tools_for_actor_and_route(
-        &self,
-        session: SessionId,
-        agent: &AgentSpec,
-        resolved: (
-            TurnBinding,
-            Arc<[AgentDef]>,
-            AgentResourcePolicy,
-            Arc<[ResolvedTool]>,
-        ),
-        request: TurnRequestContext<'_>,
-    ) -> Result<FinishReason, CoreError> {
-        let (binding, agents, resources, sidecar_tools) = resolved;
-        self.run_turn_with_external_dirs_and_claim(
-            session,
-            agent,
-            TurnActivation::Resolved {
-                binding,
-                agents,
-                resources,
-                sidecar_tools,
-            },
-            request,
-        )
-        .await
-    }
-
     /// End a turn whose queued lease claim was cancelled (or hit a drain)
     /// before it started, answering its admitted prompt, if any.
     pub(super) async fn end_queued_turn(
@@ -739,10 +652,6 @@ impl SessionEngine {
         let actor_claim = request.actor_claim;
         let cancel = request.cancel.clone();
         let explicit_route = request.explicit_route.clone();
-        let observer = self.turn_gate.observer();
-        if let Some(observer) = observer.as_ref() {
-            observer.turn_started(session);
-        }
         let mut outcome = scope_held_turn(
             session,
             self.run_claimed_turn(session, message, agent, activation, request),
@@ -788,18 +697,6 @@ impl SessionEngine {
             if let Some(failure) = failure {
                 route.finalize(Some(failure))?;
             }
-        }
-        if let Err(error) = &outcome
-            && !matches!(error, CoreError::Cancelled)
-        {
-            // A lead that failed (provider/runtime error, never a cancel)
-            // stays live and resumable; its team is told to wrap up. The
-            // observer hears it before the lease release can deliver any
-            // deferred wake (quiescence synthesis) to the failed lead.
-            if let Some(observer) = observer.as_ref() {
-                observer.turn_failed(session);
-            }
-            self.broadcast_leader_failed(session, error).await;
         }
         drop(lease);
         outcome
@@ -1299,7 +1196,6 @@ impl SessionEngine {
         let mut tools = filtered_tool_schemas(
             resources,
             &visibility,
-            depth,
             self.exclusive_tool.as_deref(),
             model,
         );

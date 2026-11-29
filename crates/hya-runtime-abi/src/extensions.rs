@@ -115,8 +115,6 @@ pub enum HookPoint {
     SessionStart,
     /// Observe session closure/archive (`session.end`).
     SessionEnd,
-    /// Observe child subagent registration (`agent.spawn`).
-    AgentSpawn,
     /// Rewrite command text before admission, or claim the `!` command
     /// (`command.execute.before`).
     CommandExecuteBefore,
@@ -140,7 +138,7 @@ pub enum HookPoint {
     ModelStreamPermit,
     /// Observe a user stop before the host cancels the turn (`turn.stop`).
     TurnStop,
-    /// Approve or refuse archiving or deleting a session tree (`session.close.before`).
+    /// Approve or refuse deleting a session tree (`session.close.before`).
     SessionClose,
     /// Report pending work around a headless run (`run.headless`).
     HeadlessRun,
@@ -152,7 +150,7 @@ pub enum HookPoint {
 
 impl HookPoint {
     /// Every core hook point, in dispatch-table order.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 22] = [
         Self::ToolExecuteBefore,
         Self::ToolExecuteAfter,
         Self::ToolVisibility,
@@ -160,7 +158,6 @@ impl HookPoint {
         Self::CompactionAfter,
         Self::SessionStart,
         Self::SessionEnd,
-        Self::AgentSpawn,
         Self::CommandExecuteBefore,
         Self::MessageUserBefore,
         Self::TurnAdmit,
@@ -189,7 +186,6 @@ impl HookPoint {
             Self::CompactionAfter => "compaction.after",
             Self::SessionStart => "session.start",
             Self::SessionEnd => "session.end",
-            Self::AgentSpawn => "agent.spawn",
             Self::CommandExecuteBefore => "command.execute.before",
             Self::MessageUserBefore => "message.user.before",
             Self::TurnAdmit => "turn.admit",
@@ -389,15 +385,6 @@ pub struct NativeSessionLifecycleInput {
     pub session: SessionId,
 }
 
-/// Input passed to `agent.spawn` native hooks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeAgentSpawnInput {
-    /// Parent session identifier.
-    pub parent: SessionId,
-    /// Newly registered child session identifier.
-    pub child: SessionId,
-}
-
 /// Command name of a `/v2` shell turn on `command.execute.before`. Its
 /// `arguments` and `text` are the user's shell command line; a hook may
 /// rewrite the text, and a hook that claims it runs the text.
@@ -549,23 +536,11 @@ pub struct NativeTurnStopInput {
     pub cause: FinishCause,
 }
 
-/// What `session.close.before` is about to do to a session tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionCloseKind {
-    /// Archive the session and its descendants.
-    Archive,
-    /// Delete the session log.
-    Delete,
-}
-
 /// Input passed to `session.close.before` native hooks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeSessionCloseInput {
-    /// Session being closed (the root of the closed tree).
+    /// Session about to be deleted (the root of the deleted tree).
     pub session: SessionId,
-    /// Archive or delete.
-    pub kind: SessionCloseKind,
 }
 
 /// Where a headless run is when `run.headless` is dispatched.
@@ -678,11 +653,6 @@ pub trait NativeHook: Send + Sync {
         Ok(())
     }
 
-    /// Notified on child subagent spawn (`agent.spawn`).
-    async fn agent_spawn(&self, _input: NativeAgentSpawnInput) -> Result<(), HostError> {
-        Ok(())
-    }
-
     /// Rewrite command text before admission, or claim and run the command
     /// (`command.execute.before`).
     async fn command_execute_before(
@@ -787,12 +757,14 @@ pub trait NativeHook: Send + Sync {
     }
 
     /// Notified before the host cancels a user-stopped turn (`turn.stop`).
-    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<(), HostError> {
-        Ok(())
+    /// `true` when the stop held back work of the bundle's own (a member's
+    /// owed turn), so it took effect even with no turn active.
+    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<bool, HostError> {
+        Ok(false)
     }
 
-    /// Consulted before a session tree is archived or deleted
-    /// (`session.close.before`); an error refuses the close.
+    /// Consulted before a session tree is deleted (`session.close.before`);
+    /// an error refuses the deletion.
     async fn session_close(&self, _input: NativeSessionCloseInput) -> Result<(), HostError> {
         Ok(())
     }
@@ -951,7 +923,7 @@ pub trait ProjectionReducer: Send + Sync {
 pub struct UriResolveCtx<'a> {
     /// Session id requesting the handle, if known.
     pub session: Option<SessionId>,
-    /// Optional actor claim fencing resident/subagent side effects.
+    /// Optional actor claim fencing the session's side effects.
     pub actor_claim: Option<ActorClaim>,
     /// Session working directory.
     pub workdir: &'a Path,
@@ -975,6 +947,10 @@ pub struct UriContent {
 pub trait UriSchemaHandler: Send + Sync {
     /// URI scheme token before `://` (e.g. `"channel"`).
     fn scheme(&self) -> &str;
+
+    /// Model-facing description of this scheme's URIs: what they name and
+    /// their forms. The host lists it in a `read` that serves only URIs.
+    fn description(&self) -> &str;
 
     /// Whether writes through [`UriSchemaHandler::write`] are permitted.
     fn writable(&self) -> bool {

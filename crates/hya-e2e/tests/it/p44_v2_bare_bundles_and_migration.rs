@@ -14,7 +14,10 @@
 //!   and `hya/session-title` leaving sessions untitled).
 //! - `T2.58`: Standalone `hya-migration` CLI E2E (`check` -> `run` -> v2 `hya`
 //!   replay -> SHA-256 verified `rollback`).
-//! - `T2.59`: Bare plus one provider bundle against fake wire streams: each
+//! - `T2.59`: `--bare serve` and `--bare exec` start no native service and
+//!   offer none of the multi-agent tools; the full set starts
+//!   `hya/multi-agent`'s service.
+//! - `T2.61`: Bare plus one provider bundle against fake wire streams: each
 //!   moved kind answers a tool turn and a text turn, a stored 0.51 Codex OAuth
 //!   credential authenticates, and a disabled provider bundle leaves its
 //!   provider unsupported while an `openai` provider still answers.
@@ -484,6 +487,106 @@ async fn selective_builtin_bundle_disable_matrix() {
         assert!(info["title"].is_null(), "{info}");
         assert!(env.fake.title_requests().unwrap().is_empty());
     }
+}
+
+/// The multi-agent tools: none exists without `hya/multi-agent`.
+const MULTI_AGENT_TOOLS: [&str; 6] = [
+    "task",
+    "wait",
+    "report",
+    "archive",
+    "list_agents",
+    "search_agent",
+];
+
+/// Service ids of the `native_service` startup marks in a JSONL trace.
+fn native_service_marks(trace: &str) -> Vec<String> {
+    trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|mark| mark["mark"] == "native_service")
+        .map(|mark| mark["detail"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// T2.59 — Bare starts no multi-agent runtime: `--bare serve` and `--bare
+/// exec` record no `native_service` startup mark and offer none of the
+/// multi-agent tools, while the full set starts `hya/multi-agent`'s service.
+#[tokio::test]
+async fn bare_startup_starts_no_multi_agent_service() {
+    // 1. `--bare serve`.
+    let serve = E2eEnvBuilder::new()
+        .bare(true)
+        .agent("hya-bare")
+        .startup_trace()
+        .scripts(vec![text_step("BARE_SERVE_NO_SERVICE")])
+        .build()
+        .await
+        .expect("bare serve env");
+    let session = serve.create_session().await.unwrap();
+    let turn = serve.prompt(session, "bare serve turn").await.unwrap();
+    assert!(turn.error_message.is_empty(), "{}", turn.error_message);
+    let services = serve.backend.startup_marks("native_service").unwrap();
+    assert!(services.is_empty(), "bare serve started {services:?}");
+    let tools = offered_tool_names(&serve.fake.requests().unwrap()[0]);
+    for tool in MULTI_AGENT_TOOLS {
+        assert!(
+            !tools.iter().any(|t| t == tool),
+            "bare serve offers `{tool}`: {tools:?}"
+        );
+    }
+
+    // 2. `--bare exec`.
+    let headless = E2eEnvBuilder::new()
+        .scripts(vec![text_step("BARE_EXEC_NO_SERVICE")])
+        .build_headless()
+        .await
+        .expect("headless bare env");
+    let trace = headless.root.join("bare-exec-trace.jsonl");
+    let mut exec = headless.command();
+    exec.env("HYA_STARTUP_TRACE_FILE", &trace)
+        .args(["--bare", "--model", "fake/model", "--yolo", "--db"])
+        .arg(headless.root.join("bare-exec.db"))
+        .args(["exec", "--json", "bare exec turn"]);
+    let out = tokio::time::timeout(Duration::from_secs(30), exec.output())
+        .await
+        .expect("bare exec timed out")
+        .expect("spawn bare exec");
+    assert!(
+        out.status.success(),
+        "bare exec failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let services = native_service_marks(&std::fs::read_to_string(&trace).unwrap());
+    assert!(services.is_empty(), "bare exec started {services:?}");
+    let tools = offered_tool_names(&headless.fake.requests().unwrap()[0]);
+    for tool in MULTI_AGENT_TOOLS {
+        assert!(
+            !tools.iter().any(|t| t == tool),
+            "bare exec offers `{tool}`: {tools:?}"
+        );
+    }
+
+    // 3. The full set starts the multi-agent service.
+    let full = E2eEnvBuilder::new()
+        .startup_trace()
+        .scripts(vec![text_step("FULL_SERVICE")])
+        .build()
+        .await
+        .expect("full serve env");
+    let session = full.create_session().await.unwrap();
+    full.prompt(session, "full serve turn").await.unwrap();
+    let services: Vec<String> = full
+        .backend
+        .startup_marks("native_service")
+        .unwrap()
+        .iter()
+        .map(|mark| mark["detail"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        services.iter().any(|service| service == "multi-agent"),
+        "the full set did not start hya/multi-agent's service: {services:?}"
+    );
 }
 
 /// T1.26 — With `hya/agent-channels` disabled there is no mail surface: no
@@ -1329,7 +1432,7 @@ fn provider_bundle_config(kind: &str, enable: &[&str], base: &str, api_key: bool
     )
 }
 
-/// T2.59 — bare plus one provider bundle against fake wire streams.
+/// T2.61 — bare plus one provider bundle against fake wire streams.
 #[tokio::test]
 async fn bare_plus_one_provider_bundle_matrix() {
     // Each kind's bundle, path, and the auth headers it must put on the wire.

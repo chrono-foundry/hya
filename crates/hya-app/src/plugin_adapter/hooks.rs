@@ -7,12 +7,12 @@ use async_trait::async_trait;
 use hya_engine::{HookPoint, NativeHook};
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_runtime_abi::{
-    HostError, NativeAgentSpawnInput, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
-    NativeCompactionDecision, NativeCompactionTrigger, NativeMessageUserBeforeInput,
-    NativeModelFallbackInput, NativePermissionApproveInput, NativeSessionLifecycleInput,
-    NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
-    NativeToolBeforeOutcome, NativeToolResult,
+    HostError, NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
+    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
+    NativeCompactionTrigger, NativeMessageUserBeforeInput, NativeModelFallbackInput,
+    NativePermissionApproveInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
+    NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    NativeToolResult,
 };
 use hya_tool::{Action, Decision, Resource};
 use serde::Serialize;
@@ -21,13 +21,13 @@ use serde_json::Value;
 
 use hya_plugin::PreparedPlugin;
 use hya_plugin::messages::{
-    AgentSpawnParams, ChatParamsOutcomeWire, ChatParamsParams, CommandBeforeOutcomeWire,
-    CommandExecuteBeforeParams, CompactionAfterParams, CompactionBeforeOutcomeWire,
-    CompactionBeforeParams, HookId, HookName, MessageUserBeforeOutcomeWire,
-    MessageUserBeforeParams, ModelFailureClassWire, ModelFallbackErrorWire,
-    ModelFallbackOutcomeWire, ModelFallbackParams, PermissionApproveParams, SessionLifecycleParams,
-    TextCompleteOutcomeWire, TextCompleteParams, ToolAfterOutcomeWire, ToolBeforeOutcomeWire,
-    ToolExecuteAfterParams, ToolExecuteBeforeParams, WireCompletionRequest, WireToolResult,
+    ChatParamsOutcomeWire, ChatParamsParams, CommandBeforeOutcomeWire, CommandExecuteBeforeParams,
+    CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams, HookId, HookName,
+    MessageUserBeforeOutcomeWire, MessageUserBeforeParams, ModelFailureClassWire,
+    ModelFallbackErrorWire, ModelFallbackOutcomeWire, ModelFallbackParams, PermissionApproveParams,
+    SessionLifecycleParams, TextCompleteOutcomeWire, TextCompleteParams, ToolAfterOutcomeWire,
+    ToolBeforeOutcomeWire, ToolExecuteAfterParams, ToolExecuteBeforeParams, WireCompletionRequest,
+    WireToolResult,
 };
 
 use super::PluginHostAdapter;
@@ -380,17 +380,6 @@ impl NativeHook for PluginHostAdapter {
         };
         for conn in self.with_hook(HookName::SessionEnd) {
             conn.notify_hook(HookName::SessionEnd, &params).await;
-        }
-        Ok(())
-    }
-
-    async fn agent_spawn(&self, input: NativeAgentSpawnInput) -> Result<(), HostError> {
-        let params = AgentSpawnParams {
-            parent: input.parent,
-            child: input.child,
-        };
-        for conn in self.with_hook(HookName::AgentSpawn) {
-            conn.notify_hook(HookName::AgentSpawn, &params).await;
         }
         Ok(())
     }

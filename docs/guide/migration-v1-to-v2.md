@@ -172,7 +172,7 @@ Core kernel events (`session_started`, `message_started`, `message_finished`, `p
 **Table & integrity migration:**
 - Builds a fresh v2 database using `hya_store::SessionStore::connect` so `_sqlx_migrations` carries the exact v2 checksum and `schema_meta.format_version = '2'`.
 - Copies `project`, `project_root`, `session`, `event_log` (with rewritten payloads), `pending_resume`, `saved_permission`, `file_blob` (and drops stale v1 `projection_snapshot` caches so v2 projections re-fold cleanly).
-- Migrates `resident_actor_claim` rows into `bundle_claim` (under `bundle = 'hya/multi-agent'`, preserving fencing epochs) and records migration metadata in `bundle_state`.
+- Migrates `resident_actor_claim` rows into `bundle_claim` (under `bundle = 'hya/session-fence'`, the session fence namespace, preserving fencing epochs) and records migration metadata in `bundle_state`.
 - Runs `PRAGMA foreign_key_check`, `PRAGMA integrity_check`, and `hya_store::SessionStore::connect_read_only` before atomically swapping the temp DB onto `sessions.db` and removing stale `-wal`/`-shm` sidecars.
 
 ### 3.3 Legacy Built-in Bundle ID Mapping (`bundle_ids.rs`)

@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use hya_bundle::BuiltinBundleSelection;
-use hya_engine::{
-    CategoryEntry, CategoryRegistry, SubagentLimits, TerminalHandoffOptions, TokenAccountingMode,
-};
+use hya_engine::{CategoryEntry, CategoryRegistry, TokenAccountingMode};
 use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginEntry;
 use hya_provider::ReasoningEffort;
@@ -122,19 +120,14 @@ impl EngineSettings {
         resolve_categories(&self.file)
     }
 
-    pub(crate) fn subagents(&self) -> SubagentLimits {
-        let block = self
-            .read_bundle_config_value(&["hya/multi-agent", "hya/extended-tools"])
-            .and_then(|val| decode_bundle_section::<SubagentLimitsFile>(&val, Some("subagents")));
-        resolve_subagent_limits(block.as_ref())
-    }
-
-    /// The terminal handoff cap and the token-accounting mode.
+    /// The token-accounting mode: `config.yaml` `context.token_accounting`,
+    /// then `HYA_TOKEN_ACCOUNTING` (env wins; an unrecognized value keeps
+    /// the file's).
     ///
     /// # Errors
     /// Fails when `hya/compaction`'s `config.yml` still sets `token_accounting`,
     /// which moved to `config.yaml` `context.token_accounting`.
-    pub(crate) fn context(&self) -> anyhow::Result<ContextSettings> {
+    pub(crate) fn token_accounting(&self) -> anyhow::Result<TokenAccountingMode> {
         let block = if self.file.bundles.builtin.is_enabled("hya/compaction") {
             self.read_bundle_config_value(&["hya/compaction"])
                 .and_then(|val| decode_bundle_section::<CompactionFile>(&val, Some("compaction")))
@@ -149,10 +142,7 @@ impl EngineSettings {
                 "`token_accounting` in the `hya/compaction` bundle config.yml moved to config.yaml `context.token_accounting`; move the value there"
             );
         }
-        Ok(resolve_context_settings(
-            self.file.context.as_ref(),
-            block.as_ref(),
-        ))
+        Ok(resolve_token_accounting(self.file.context.as_ref()))
     }
 
     pub(crate) fn reasoning(&self) -> Option<ReasoningEffort> {
@@ -324,33 +314,10 @@ impl From<PermissionModeConfig> for Mode {
     }
 }
 
-/// File shape of the `subagents:` block. Every field is optional so a partial
-/// block keeps the [`SubagentLimits`] default for the fields it omits.
-/// Recursion depth is deliberately absent: it is the hardcoded engine
-/// constant `MAX_SUBAGENT_DEPTH` (ADR-0015), not a config knob.
-#[derive(Debug, Default, Deserialize)]
-struct SubagentLimitsFile {
-    #[serde(default)]
-    max_concurrency: Option<usize>,
-    #[serde(default)]
-    per_run_budget: Option<u64>,
-    /// Per-team resident turn budget (ADR-0002); a runaway re-wake trips it.
-    #[serde(default)]
-    per_team_turn_budget: Option<u64>,
-    /// Per-team mail message budget (ADR-0002); a message loop trips it.
-    #[serde(default)]
-    per_team_message_budget: Option<u64>,
-}
-
-/// The keys hya-app reads from the `compaction:` block of `hya/compaction`'s
-/// `config.yml` (the bundle reads `keep_recent` itself).
-///
-/// An absent `summary_max_tokens` keeps the engine default;
-/// `HYA_COMPACTION_SUMMARY_MAX_TOKENS` wins over it.
+/// The key hya-app reads from the `compaction:` block of `hya/compaction`'s
+/// `config.yml` (the bundle reads its own keys itself).
 #[derive(Debug, Deserialize)]
 pub(crate) struct CompactionFile {
-    #[serde(default)]
-    summary_max_tokens: Option<u32>,
     /// Moved to `config.yaml` `context.token_accounting`; read only to say so.
     #[serde(default)]
     token_accounting: Option<serde_norway::Value>,
@@ -543,48 +510,6 @@ pub(super) fn resolve_mcp(file: &FileConfig) -> anyhow::Result<BTreeMap<String, 
     Ok(out)
 }
 
-/// Resolve subagent caps from an optional file block, then apply per-field
-/// `HYA_SUBAGENT_*` env overrides (env wins). Unset file fields and unparseable
-/// env values fall back to the [`SubagentLimits`] default.
-fn resolve_subagent_limits(file: Option<&SubagentLimitsFile>) -> SubagentLimits {
-    let defaults = SubagentLimits::default();
-    let mut limits = SubagentLimits {
-        max_concurrency: file
-            .and_then(|f| f.max_concurrency)
-            .unwrap_or(defaults.max_concurrency),
-        per_run_budget: file
-            .and_then(|f| f.per_run_budget)
-            .unwrap_or(defaults.per_run_budget),
-        per_team_turn_budget: file
-            .and_then(|f| f.per_team_turn_budget)
-            .unwrap_or(defaults.per_team_turn_budget),
-        per_team_message_budget: file
-            .and_then(|f| f.per_team_message_budget)
-            .unwrap_or(defaults.per_team_message_budget),
-    };
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_MAX_CONCURRENCY")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.max_concurrency = parsed;
-    }
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_BUDGET")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.per_run_budget = parsed;
-    }
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_TURN_BUDGET")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.per_team_turn_budget = parsed;
-    }
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_MESSAGE_BUDGET")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.per_team_message_budget = parsed;
-    }
-    limits
-}
-
 /// Resolve the live EventBus capacity: `HYA_EVENT_BUS_CAPACITY` if set and valid,
 /// otherwise the raised [`hya_engine::bus::DEFAULT_BUS_CAPACITY`]. A larger buffer keeps
 /// 100+ concurrently-streaming subagents from lagging subscribers into a resync.
@@ -657,43 +582,14 @@ pub fn load_configured_plugin_ids() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The terminal handoff's output cap and the token-accounting mode.
-#[derive(Clone, Copy, Debug)]
-pub struct ContextSettings {
-    /// Output cap for the summarizer call that writes the terminal handoff.
-    pub summary_max_tokens: u32,
-    /// How window occupancy is measured.
-    pub token_accounting: TokenAccountingMode,
-}
-
-/// Resolve context settings from `config.yaml`'s `context:` block and the
-/// compaction bundle's file, then apply `HYA_COMPACTION_SUMMARY_MAX_TOKENS` and
-/// `HYA_TOKEN_ACCOUNTING` (env wins).
-///
-/// Unset fields and unparseable env values fall back rather than guess: an
-/// unrecognized accounting mode keeps whatever the file asked for, and an
-/// unparseable number keeps the default.
-fn resolve_context_settings(
-    context: Option<&ContextFile>,
-    compaction: Option<&CompactionFile>,
-) -> ContextSettings {
-    let mut settings = ContextSettings {
-        summary_max_tokens: compaction
-            .and_then(|f| f.summary_max_tokens)
-            .unwrap_or(TerminalHandoffOptions::default().max_output_tokens),
-        token_accounting: context.and_then(|f| f.token_accounting).unwrap_or_default(),
-    };
-    if let Ok(v) = std::env::var("HYA_COMPACTION_SUMMARY_MAX_TOKENS")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        settings.summary_max_tokens = parsed;
-    }
-    if let Ok(v) = std::env::var("HYA_TOKEN_ACCOUNTING")
-        && let Some(parsed) = TokenAccountingMode::parse(&v)
-    {
-        settings.token_accounting = parsed;
-    }
-    settings
+/// `config.yaml`'s `context.token_accounting`, then `HYA_TOKEN_ACCOUNTING`
+/// (env wins); an unrecognized env value keeps the file's mode.
+fn resolve_token_accounting(context: Option<&ContextFile>) -> TokenAccountingMode {
+    let file = context.and_then(|f| f.token_accounting).unwrap_or_default();
+    std::env::var("HYA_TOKEN_ACCOUNTING")
+        .ok()
+        .and_then(|value| TokenAccountingMode::parse(&value))
+        .unwrap_or(file)
 }
 
 #[cfg(test)]

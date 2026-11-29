@@ -22,10 +22,9 @@ use hya_migration::tui_v1_to_v2::{
 use hya_migration::{MigrationTargets, RunOptions, check_all, rollback, run_migration};
 use hya_proto::{AgentName, MemberId, MessageId, OwnerRunId, PartId, Role, SessionId, ToolCallId};
 use hya_store::SessionStore;
-use hya_tool::extension::{
-    BUNDLE_MULTI_AGENT, handoff_projection, members_projection, projection_reducers,
-    team_projection,
-};
+
+/// Bundle owning the v2 team, member, and handoff events.
+const BUNDLE_MULTI_AGENT: &str = "hya/multi-agent";
 use serde_json::{Value as JsonValue, json};
 use sqlx::Connection as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -1059,16 +1058,13 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
         let store = SessionStore::connect(&seeded.targets.db.to_string_lossy())
             .await
             .unwrap();
-        let reducers = projection_reducers();
-
         let root_envelopes = store.replay(seeded.root_session).await.unwrap();
         assert_eq!(root_envelopes.len(), 28);
-        let root_proj = hya_proto::Projection::from_events_with(&root_envelopes, &reducers);
 
-        // Compaction and Workflow events replay as their bundles' raw records;
-        // each bundle's reducer folds them when that bundle is enabled.
-        let extension = |owner: &str, kind: &str| {
-            root_envelopes
+        // Bundle events replay as their bundles' raw records; each bundle's
+        // reducer folds them when that bundle is enabled.
+        let extension_in = |envelopes: &[hya_proto::Envelope], owner: &str, kind: &str| {
+            envelopes
                 .iter()
                 .find_map(|envelope| match &envelope.event {
                     hya_proto::Event::Extension {
@@ -1081,6 +1077,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
                 })
                 .unwrap()
         };
+        let extension = |owner: &str, kind: &str| extension_in(&root_envelopes, owner, kind);
         let compaction = |kind: &str| extension("hya/compaction", kind);
         let ctx_status = compaction("context_status");
         assert_eq!(ctx_status["tokens"], 3000);
@@ -1103,26 +1100,31 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
             "completed"
         );
 
-        // Multi-agent members + roster/archive
-        let members = members_projection(&root_proj);
-        assert_eq!(members.len(), 1);
-        assert_eq!(members[0].summary, "all green");
-        let team = team_projection(&root_proj);
-        assert!(team.channels.contains_key("dm-main-worker-1"));
-        assert_eq!(team.mail.len(), 1);
-        assert_eq!(team.mail[0].body, "please verify");
-        assert!(team.archived.contains_key("main/worker-1"));
+        // Multi-agent members, roster and archive; the team's mail.
+        let multi_agent = |kind: &str| extension(BUNDLE_MULTI_AGENT, kind);
+        let channels = |kind: &str| extension("hya/agent-channels", kind);
+        assert_eq!(multi_agent("member_finished")["summary"], "all green");
+        assert_eq!(multi_agent("agent_archived")["handle"], "main/worker-1");
+        assert_eq!(channels("channel_created")["channel"], "dm-main-worker-1");
+        assert_eq!(channels("mail_sent")["body"], "please verify");
 
-        // Child handoff projection
+        // Child handoff
         let child_envelopes = store.replay(seeded.child_session).await.unwrap();
-        let child_proj = hya_proto::Projection::from_events_with(&child_envelopes, &reducers);
-        let handoff = handoff_projection(&child_proj).unwrap();
-        assert_eq!(handoff.generation, 2);
-        assert!(handoff.doc.contains("Finished migration verification."));
+        let handoff = extension_in(&child_envelopes, BUNDLE_MULTI_AGENT, "handoff_committed");
+        assert_eq!(handoff["generation"], 2);
+        assert!(
+            handoff["doc"]
+                .as_str()
+                .unwrap()
+                .contains("Finished migration verification.")
+        );
 
         // `resident_actor_claim` -> `bundle_claim` + `bundle_state`
         let active_claim = store
-            .get_bundle_claim(BUNDLE_MULTI_AGENT, &seeded.child_session.to_string())
+            .get_bundle_claim(
+                hya_proto::SESSION_FENCE_CLAIMS,
+                &seeded.child_session.to_string(),
+            )
             .await
             .unwrap()
             .expect("active migrated claim must be readable via v2 bundle_claim");
@@ -1135,6 +1137,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
             active_claim.metadata["root_session_id"],
             json!(seeded.root_session.to_string())
         );
+        assert_eq!(active_claim.metadata["holder"], json!(BUNDLE_MULTI_AGENT));
 
         let provenance = store
             .get_bundle_state_json(BUNDLE_MULTI_AGENT, "migration/v1_resident_claims")

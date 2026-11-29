@@ -415,15 +415,6 @@
       {}
     ]
   },
-  "agent.spawn": {
-    "params": {
-      "parent": "hysec_00000000000000000000",
-      "child": "hysec_11111111111111111111"
-    },
-    "replies": [
-      {}
-    ]
-  },
   "model.fallback": {
     "params": {
       "session": "hysec_00000000000000000000",

@@ -53,9 +53,9 @@ All 21 bundles in `bundles/builtin/` (17 native ABI v2 bundles—4 of which are 
 | --- | --- | --- | --- | --- |
 | `bundles/builtin/hashline` | `hya/hashline` | **Native ABI v2** (`cdylib`) | 4 tools (`overrides: hya/bare`): `read`, `write`, `edit`, `grep` + `HashlineRuntime` | **Full default** via `hya-tool-loader` (`load_v2`); disable via `bundles.builtin.disable: [hya/hashline]` or `--bare` to fall back to `hya-bare` standard file tools |
 | `bundles/builtin/coding-extras` | `hya/coding-extras` | **Native ABI v2** (`cdylib`) | 7 tools (`ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`), `lsp-formatter` `NativeService`, `tool.execute.after` + `tool.visibility` `NativeHook`s, and a `NativeBundleApiHandler` (`apis`: `GET /lsp/symbols`); the bundle owns its formatter and LSP state, the core has neither | **Full default** via `hya-tool-loader` (`load_v2`); disable via `bundles.builtin.disable: [hya/coding-extras]` or `--bare` |
-| `bundles/builtin/multi-agent` | `hya/multi-agent` | **Native ABI v2** (`cdylib`) + **TUI v2** | 5 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`), 3 built-in subagents (`hya-task`, `hya-scout`, `hya-reviewer`), `MultiAgentService` (`services`) with `bundle_claim`/`bundle_state` leases, `session.end` lifecycle `NativeHook` (`hooks`), `ProjectionReducer` (`extensions["hya/multi-agent"]`), `NativeBundleApiHandler` (`apis`: `/members`, `/archive`, `/steer`), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command | **Full catalog + native ABI v2 + TUI v2** via `hya-tool-loader` & `hya-app`; skipped in `--bare` |
+| `bundles/builtin/multi-agent` | `hya/multi-agent` | **Native ABI v2** (`cdylib`) + **TUI v2** | 6 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`, `report`), 3 built-in subagents (`hya-task`, `hya-scout`, `hya-reviewer`), the team supervisor service (`services`) with session fences (`bundle_claim` under `hya/session-fence`) and `bundle_state` checkpoints, one lifecycle `NativeHook` (`hooks`) declaring `hya/multi-agent:spawn`, `ProjectionReducer` (`extensions["hya/multi-agent"]`, observing `hya/agent-channels` mail), `NativeBundleApiHandler` (`apis`: `/members`, `/archive`, `/steer`, the member endpoints), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command | **Full catalog + native ABI v2 + TUI v2** via `hya-tool-loader` & `hya-app`; skipped in `--bare` |
 | `bundles/builtin/network` | `hya/network` | **Native ABI v2** (`cdylib`) | 2 tools (`webfetch`, `websearch`) + `NetworkService` + `ToolVisibility` hook (`config.yml`) | **Full default** via `hya-tool-loader`; disableable for air-gapped operation & skipped in `--bare` |
-| `bundles/builtin/agent-channels` | `hya/agent-channels` | **Native ABI v2** (`cdylib`) + static `channels:` + **TUI v2** | 4 tools (`send`, `list_channel`, `report`, and mail-aware `wait` with `overrides: hya/multi-agent`), `AgentChannelsService` (`services`), `channel://` `UriSchemaHandler` (`schemas`), `unread-mail-steer` `NativeHook` (`hooks`), read-only `BundleApi` (`apis`), `ProjectionReducer`, 2 default channel templates (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 `send`/`list_channel`/`report` renderers + unread mail status badge | **Full default** via `hya-tool-loader` (`load_v2`); skipped in `--bare` |
+| `bundles/builtin/agent-channels` | `hya/agent-channels` | **Native ABI v2** (`cdylib`) + static `channels:` + **TUI v2** | 2 tools (`send`, `list_channel`), `AgentChannelsService` (`services`), `channel://` `UriSchemaHandler` (`schemas`), `unread-mail-steer` `NativeHook` (`hooks`), read-only `BundleApi` (`apis`), `ProjectionReducer`, 2 default channel templates (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 `send`/`list_channel`/`report` renderers + unread mail status badge | **Full default** via `hya-tool-loader` (`load_v2`); skipped in `--bare` |
 | `bundles/builtin/compaction` | `hya/compaction` | **Native ABI v2** (`cdylib`) | 1 `Rewriter` (`shake` + `remote`, reads `keep_recent` from its own `config.yml`) + 1 `ProjectionReducer` (`extensions["hya/compaction"]`; eviction notices through `tool_output_overrides`) | Loaded through native bundle registration when enabled; disabled by the bare profile |
 | `bundles/builtin/direct-shell` | `hya/direct-shell` | **Native ABI v2** (`cdylib`, `capabilities: [hooks]`) | the `!` command: a `command.execute.before` `NativeHook` claims a `/v2` shell turn (`command: "!"`) and runs its text as the user's own `bash` call through `HostTurnRunner::run_user_tool_call` | **Full default**; skipped in `--bare`; without it shell turns are refused with `invalid_argument`; bare plus `!` is `profile: bare` with `enable: [hya/direct-shell]` |
 | `bundles/builtin/workspace-files` | `hya/workspace-files` | **Native ABI v2** (`cdylib`) | [Filesystem and Git worktree endpoints](../protocol/README.md#workspace-files-and-worktrees) over `BundleApi` | **Full catalog + native ABI v2**, skipped in `--bare` |
@@ -368,12 +368,12 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
 - **`view`** (optional): how agent views receive the tool, whatever their `resource_view.allow` selects.
   - `inject`: `always` adds the tool to every agent view whose tool plane offers it; `spawn_rights` adds it only for agents that may spawn someone (non-empty `can_spawn`), and agents without spawn rights never see it, not even through `allow`. A view that already gives the tool's bare name to one of its own resources or aliases keeps that resource.
   - `undeniable: true`: a `resource_view.deny` naming the tool fails bundle loading.
-  - Example: `hya/agent-channels`' `report` declares `"view": { "inject": "always", "undeniable": true }`; `hya/multi-agent`'s `task` declares `"view": { "inject": "spawn_rights" }`.
+  - Example: `hya/multi-agent`'s `report` declares `"view": { "inject": "always", "undeniable": true }`; `hya/multi-agent`'s `task` declares `"view": { "inject": "spawn_rights" }`.
 - **`entrypoint`**:
   - JS (`managed`): `<module-path>#<exported-tool-name>`.
   - JS (`process`): tool name dispatched via JSON-RPC `tool/call`.
   - Native: matches `Tool::name()` registered into `NativeRegistrations::tools` by `hya_native_register_v2`; mismatches fail bundle loading.
-- **Namespacing & overrides:** Third-party and extra tools register under `<namespace>__<name>`. Trusted built-in bundles (`hya/*`) register under canonical unprefixed names (`read`, `grep`, etc.) and use explicit `overrides:` (such as `overrides: hya/bare` on `hya/hashline` or `overrides: hya/multi-agent` on `hya/agent-channels`'s `wait`). `rewrite` and `todo` remain permanently reserved for `hya-core` ([ADR-0035](../adr/0035-full-mode-follows-the-kernel.md), [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)).
+- **Namespacing & overrides:** Third-party and extra tools register under `<namespace>__<name>`. Trusted built-in bundles (`hya/*`) register under canonical unprefixed names (`read`, `grep`, etc.) and use explicit `overrides:` (such as `overrides: hya/bare` on `hya/hashline`). `rewrite` and `todo` remain permanently reserved for `hya-core` ([ADR-0035](../adr/0035-full-mode-follows-the-kernel.md), [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)).
 
 ### 4.2 Hook Descriptor (`hooks/hooks.json` or `hooks/<id>.json`)
 
@@ -405,14 +405,14 @@ Aligned with Claude Code's `hooks/hooks.json` semantics:
 }
 ```
 
-#### The 16 Core Hook Events
+#### The 15 Core Hook Events
 
 | Category | Hook events |
 | --- | --- |
 | **Tools & Permissions (5)** | `tool.execute.before` *(always fail-closed)*, `tool.execute.after`, `tool.visibility`, `permission.ask`, `permission.approve` |
 | **Requests & Routing (4)** | `chat.params`, `model.fallback`, `message.user.before`, `command.execute.before` |
 | **Text & Context (3)** | `experimental.text.complete`, `compaction.before`, `compaction.after` |
-| **Lifecycle Observation (4)** | `session.start`, `session.end`, `agent.spawn`, `event` |
+| **Lifecycle Observation (3)** | `session.start`, `session.end`, `event` |
 
 A hook may also implement a **bundle-declared hook point**, named
 `<bundle-id>:<point>` (for example `hya/goal:evaluate` or `hya/loop:verifier`).
@@ -526,7 +526,7 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 | `skills/*/SKILL.md` | `resources.skills` |
 | `commands/*.md` | `resources.commands` |
 | `.mcp.json` | `resources.mcp` |
-| `hooks/hooks.json` | `PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart` → `session.start`, `SessionEnd` → `session.end`, `SubagentStart` → `agent.spawn` *(unsupported events fail import explicitly)* |
+| `hooks/hooks.json` | `PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart` → `session.start`, `SessionEnd` → `session.end`, `SubagentStart` → `hya/multi-agent:spawn` *(unsupported events fail import explicitly)* |
 
 ### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
 

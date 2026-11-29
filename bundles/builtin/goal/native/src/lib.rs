@@ -368,6 +368,7 @@ mod tests {
                 finish_reason: Some(FinishReason::Stop),
                 output_text: reply,
                 error: None,
+                route_outcomes: Vec::new(),
             })
         }
 

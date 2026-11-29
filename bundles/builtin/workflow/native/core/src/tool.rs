@@ -107,7 +107,7 @@ impl Tool for WorkflowTool {
                 ctx.permission
                     .assert(
                         Action::Task,
-                        Resource::Subagent(format!(
+                        Resource::Agent(format!(
                             "workflow:{}",
                             name.as_deref().unwrap_or("selected")
                         )),

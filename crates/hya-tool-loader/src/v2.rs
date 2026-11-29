@@ -23,16 +23,16 @@ use hya_provider::{
 };
 use hya_runtime_abi::{
     AbiDigestFn, AbiError, DriverReport, DriverRequest, HookPoint, HostError, HostRuntime,
-    NativeAgentSpawnInput, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
-    NativeCompactionDecision, NativeDriver, NativeHeadlessRunInput, NativeHook,
-    NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
-    NativePluginContext, NativeRegistrations, NativeService, NativeSessionCloseInput,
-    NativeSessionLifecycleInput, NativeSessionRestoreInput, NativeStreamPermit,
-    NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome,
-    NativeToolBeforeInput, NativeToolBeforeOutcome, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
-    NativeTurnStopInput, RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2, SYMBOL_SHARE_DEADLINE_V2,
+    NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply, NativeBundleApiRequest,
+    NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
+    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
+    NativeDriver, NativeHeadlessRunInput, NativeHook, NativeMessageUserBeforeInput,
+    NativeModelFallbackInput, NativePermissionApproveInput, NativePluginContext,
+    NativeRegistrations, NativeService, NativeSessionCloseInput, NativeSessionLifecycleInput,
+    NativeSessionRestoreInput, NativeStreamPermit, NativeStreamPermitInput,
+    NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
+    NativeToolBeforeOutcome, NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput,
+    RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2, SYMBOL_SHARE_DEADLINE_V2,
     SYMBOL_WITH_RUNTIME_V2, ServiceHealth, ShareDeadlineFn, ToolVisibilityInput,
     ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler, abi_digest_v2,
     deadline_cell_v2,
@@ -176,6 +176,18 @@ struct NativeHookAdapter {
     with_runtime: RuntimeEntry,
 }
 
+struct EventCall<'a> {
+    hook: &'a dyn NativeHook,
+    envelope: &'a Envelope,
+}
+
+unsafe extern "C" fn deliver_event(state: *mut libc::c_void) {
+    // SAFETY: `with_runtime` invokes this callback synchronously while the
+    // caller's `EventCall` is live.
+    let call = unsafe { &*state.cast::<EventCall<'_>>() };
+    call.hook.on_event(call.envelope);
+}
+
 #[async_trait]
 impl NativeHook for NativeHookAdapter {
     fn id(&self) -> &str {
@@ -224,10 +236,6 @@ impl NativeHook for NativeHookAdapter {
 
     async fn session_end(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
         poll_host_result(self.inner.session_end(input), self.with_runtime).await
-    }
-
-    async fn agent_spawn(&self, input: NativeAgentSpawnInput) -> Result<(), HostError> {
-        poll_host_result(self.inner.agent_spawn(input), self.with_runtime).await
     }
 
     async fn command_execute_before(
@@ -303,7 +311,25 @@ impl NativeHook for NativeHookAdapter {
     }
 
     fn on_event(&self, envelope: &Envelope) {
-        self.inner.on_event(envelope);
+        // An observer may spawn work, so it runs inside the runtime bridge
+        // like every async method; off a host runtime there is none to enter.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.inner.on_event(envelope);
+            return;
+        };
+        let mut call = EventCall {
+            hook: self.inner.as_ref(),
+            envelope,
+        };
+        // SAFETY: `with_runtime` belongs to the checked lockstep library and
+        // calls `deliver_event` synchronously before `call` and `handle` drop.
+        unsafe {
+            (self.with_runtime)(
+                (&handle as *const tokio::runtime::Handle).cast(),
+                deliver_event,
+                (&mut call as *mut EventCall<'_>).cast(),
+            );
+        }
     }
 
     async fn model_stream_permit(
@@ -313,7 +339,7 @@ impl NativeHook for NativeHookAdapter {
         poll_host_result(self.inner.model_stream_permit(input), self.with_runtime).await
     }
 
-    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<(), HostError> {
+    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
         poll_host_result(self.inner.turn_stop(input), self.with_runtime).await
     }
 
@@ -372,6 +398,10 @@ struct UriSchemaHandlerAdapter {
 impl UriSchemaHandler for UriSchemaHandlerAdapter {
     fn scheme(&self) -> &str {
         self.inner.scheme()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
     }
 
     fn writable(&self) -> bool {

@@ -128,7 +128,7 @@ async fn policy_shell_engine(
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         router,
-        support::builtin_test_runtime().runtime,
+        support::builtin_test_runtime(),
         permission,
         EventBus::default(),
     );
@@ -279,6 +279,7 @@ impl NativeHook for BangClaimer {
                 finish_reason: Some(finish),
                 output_text: String::new(),
                 error: None,
+                route_outcomes: Vec::new(),
             })
             .map_err(|error| match error {
                 hya_engine::CoreError::TurnAlreadyActive { .. } => {
@@ -336,6 +337,7 @@ impl NativeHook for ClaimAll {
                 finish_reason: None,
                 output_text: String::new(),
                 error: None,
+                route_outcomes: Vec::new(),
             }),
         })
     }

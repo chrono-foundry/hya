@@ -624,7 +624,23 @@ impl WorkflowService {
         prepared: PreparedWorkflowRun,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunResult, WorkflowControlError> {
-        let _activity = runtime.turn_runner().begin_root_activity(session).await?;
+        let activity = crate::dag::members::root_activity(runtime, session).await?;
+        let result = self
+            .finish_driven_run(runtime, session, run, prepared, cancel)
+            .await;
+        activity.end().await;
+        result
+    }
+
+    /// [`Self::finish_prepared_run`] while the run holds root progress.
+    async fn finish_driven_run(
+        &self,
+        runtime: &Arc<dyn HostRuntime>,
+        session: SessionId,
+        run: WorkflowRunId,
+        prepared: PreparedWorkflowRun,
+        cancel: CancellationToken,
+    ) -> Result<WorkflowRunResult, WorkflowControlError> {
         let report = match prepared.execute(cancel.clone()).await {
             Ok(report) => report,
             Err(error) => {

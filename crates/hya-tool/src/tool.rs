@@ -99,9 +99,8 @@ impl ErasedPlane {
 /// Type-indexed container of optional domain planes attached to [`ToolCtx`].
 ///
 /// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Extension bundles and
-/// host adapters attach domain planes (such as [`crate::SpawnerPlane`],
-/// [`crate::LifecyclePlane`], [`crate::ProjectActivityPlane`], agent rosters,
-/// or [`ParentSession`])
+/// host adapters attach domain planes (such as
+/// [`crate::ProjectActivityPlane`], agent rosters, or [`ParentSession`])
 /// without coupling [`ToolCtx`] to domain subsystems (ADR-0039).
 #[derive(Clone, Default)]
 pub struct ExtensionPlanes {
@@ -205,6 +204,9 @@ pub struct ToolCtx {
     pub nested: crate::NestedToolPlane,
     /// Optional domain planes attached by extension bundles and host adapters.
     pub extensions: ExtensionPlanes,
+    /// Guidance layer of the calling turn's system prompt (for example the
+    /// project's `AGENTS.md`), for turns the call starts on its behalf.
+    pub guidance: Option<Arc<str>>,
 }
 
 impl ToolCtx {
@@ -226,6 +228,7 @@ impl ToolCtx {
             schemas: UriSchemaPlane::default(),
             nested: crate::NestedToolPlane::disconnected(),
             extensions: ExtensionPlanes::default(),
+            guidance: None,
         }
     }
 
@@ -340,6 +343,19 @@ pub enum ToolResultPolicy {
     CodingWithDiff,
 }
 
+/// Notices `tool.execute.after` hooks may add after a call ([`Tool::notices`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Notices {
+    /// Notices may join this result and later ones.
+    #[default]
+    Allowed,
+    /// The result already shows everything pending: no notice joins it.
+    NotInResult,
+    /// The result shows part of what is pending and leaves the rest to a
+    /// later call: no notice joins it or any later result of the round.
+    NotInRound,
+}
+
 /// Model-callable capability: stable name, advertised schema, and async execution.
 ///
 /// Implementations must not assume a particular UI. They assert permissions on
@@ -366,10 +382,10 @@ pub trait Tool: Send + Sync {
     fn ends_turn(&self) -> bool {
         false
     }
-    /// Whether the call's result already shows everything pending, so
-    /// `tool.execute.after` hooks add no further notices to it.
-    fn suppresses_notices(&self) -> bool {
-        false
+    /// Which notices `tool.execute.after` hooks may add after a successful
+    /// call that returned `output`.
+    fn notices(&self, _output: &Value) -> Notices {
+        Notices::Allowed
     }
     /// Run the tool body with validated (or raw) `input` and the call context.
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError>;
@@ -414,8 +430,8 @@ impl Tool for NamedTool {
         self.inner.ends_turn()
     }
 
-    fn suppresses_notices(&self) -> bool {
-        self.inner.suppresses_notices()
+    fn notices(&self, output: &Value) -> Notices {
+        self.inner.notices(output)
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {

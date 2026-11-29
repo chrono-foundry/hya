@@ -2,32 +2,249 @@ use std::collections::HashMap;
 
 use hya_bundle::ModelPolicy;
 use hya_proto::ModelRef;
+use hya_provider::{ProviderCatalogSnapshot, ReasoningEffort};
+use hya_tool::AgentDef;
 
 use crate::agent_catalog::AgentDefinition;
 use crate::engine::AgentSpec;
-use hya_tool::SpawnMember;
+use crate::{SessionEngine, SidecarEnvironment, TurnBinding};
 
-/// Apply the normal spawn model/category precedence to an already-resolved Agent.
+/// The `task` inputs that choose a spawned child's model.
+#[derive(Clone, Debug, Default)]
+pub struct SpawnModelRequest {
+    /// Agent the child runs; empty means the default task agent.
+    pub agent: String,
+    /// Model the caller named, matched against the provider catalog.
+    pub model: Option<String>,
+    /// Model category the caller named.
+    pub category: Option<String>,
+    /// Reasoning effort the caller named; a `#effort` suffix on `model`
+    /// applies when this is absent.
+    pub effort: Option<String>,
+}
+
+/// Why [`resolve_spawn_model`] refused a request.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SpawnModelError {
+    /// The catalog or the agent's sidecar could not be resolved.
+    #[error("agent runtime unavailable")]
+    Unavailable,
+    /// The agent is not in the catalog.
+    #[error("UNKNOWN_AGENT_ID: `{agent_id}`")]
+    UnknownAgentId {
+        /// Requested agent id.
+        agent_id: String,
+    },
+    /// The caller's roster does not allow the agent.
+    #[error("AGENT_SPAWN_NOT_ALLOWED: `{caller}` cannot spawn `{agent_id}`")]
+    AgentSpawnNotAllowed {
+        /// Calling agent id.
+        caller: String,
+        /// Target agent id.
+        agent_id: String,
+    },
+    /// `effort` is not a known label, or the child's model does not advertise it.
+    #[error("INVALID_EFFORT: `{effort}` for `{model}`")]
+    InvalidEffort {
+        /// Requested effort label.
+        effort: String,
+        /// The child's resolved model.
+        model: String,
+    },
+}
+
+/// The caller's configuration a spawned child's model is resolved under.
+pub struct SpawnModelContext<'a> {
+    /// Runtime supplying agent specs and the provider catalog.
+    pub engine: &'a SessionEngine,
+    /// The caller's runtime binding.
+    pub binding: &'a TurnBinding,
+    /// Process base specification.
+    pub base: &'a AgentSpec,
+    /// Stable caller identity.
+    pub caller: &'a str,
+    /// Caller-visible spawn targets.
+    pub allowed_agents: &'a [AgentDef],
+    /// Configured model categories.
+    pub categories: &'a CategoryRegistry,
+    /// Whether a model is currently servable.
+    pub is_servable: &'a dyn Fn(&ModelRef) -> bool,
+    /// Resolver of the child's sidecar, checked before the child exists.
+    pub sidecar_environment: &'a dyn SidecarEnvironment,
+}
+
+/// Resolve the model (with any `#effort` suffix) of a child the caller may
+/// spawn. From lowest to highest precedence: the base model, the agent's
+/// remembered preference, its category, its model, the request's category,
+/// and the request's model matched against the provider catalog.
 ///
-/// The seven layers, from lowest to highest precedence, are the current base
-/// model, Bundle category, inline category, Bundle model, inline model, spawn
-/// category, and spawn model. Category resolution preserves first-match
-/// servability behavior.
-#[must_use]
-pub fn apply_spawn_model_policy(
+/// # Errors
+/// [`SpawnModelError`] when the caller may not spawn the agent, the agent or
+/// its sidecar cannot be resolved, or the effort is not available.
+pub fn resolve_spawn_model(
+    ctx: &SpawnModelContext<'_>,
+    request: SpawnModelRequest,
+) -> Result<ModelRef, SpawnModelError> {
+    let providers = ctx.engine.provider_snapshot();
+    let definition = authorize_spawn_target(ctx, &request.agent)?;
+    ctx.sidecar_environment
+        .factory_for(ctx.binding, definition.stable_id)
+        .map_err(|_| SpawnModelError::Unavailable)?;
+    let agent = ctx
+        .engine
+        .agent_spec_for_binding(ctx.binding, ctx.base, definition.stable_id)
+        .map_err(|_| SpawnModelError::Unavailable)?;
+    let agent = apply_agent_model_preference(
+        agent,
+        &definition,
+        ctx.binding.agent_model_preference(definition.stable_id),
+        ctx.is_servable,
+    );
+    let request = resolve_request_model(providers.catalog(), request);
+    let agent = apply_spawn_model_policy(
+        agent,
+        &definition,
+        &request,
+        ctx.categories,
+        ctx.is_servable,
+    );
+    apply_spawn_effort(providers.catalog(), agent.model, request.effort.as_deref())
+}
+
+fn authorize_spawn_target<'a>(
+    ctx: &SpawnModelContext<'a>,
+    requested: &str,
+) -> Result<AgentDefinition<'a>, SpawnModelError> {
+    let requested = match requested.trim() {
+        "" => crate::TASK_AGENT_ID,
+        requested => requested,
+    };
+    let definition =
+        ctx.binding
+            .resolve_agent(requested)
+            .ok_or_else(|| SpawnModelError::UnknownAgentId {
+                agent_id: requested.to_string(),
+            })?;
+    if !ctx
+        .allowed_agents
+        .iter()
+        .any(|allowed| allowed.name == definition.stable_id)
+    {
+        return Err(SpawnModelError::AgentSpawnNotAllowed {
+            caller: ctx.caller.to_string(),
+            agent_id: definition.stable_id.to_string(),
+        });
+    }
+    Ok(definition)
+}
+
+/// Match the request's model against the live catalog.
+///
+/// An exact valid id or the first substring match (bare vendor ids
+/// excluded) replaces the request; anything else clears it so the
+/// definition and preference chain applies. A `#effort` suffix is split off
+/// before matching and becomes the request's `effort` unless it named one.
+fn resolve_request_model(
+    catalog: &ProviderCatalogSnapshot,
+    mut request: SpawnModelRequest,
+) -> SpawnModelRequest {
+    let Some(requested) = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    else {
+        request.model = None;
+        return request;
+    };
+    let model_ids: Vec<String> = catalog
+        .models()
+        .iter()
+        .map(|row| format!("{}/{}", row.provider_id, row.model_id))
+        .collect();
+    let provider_ids: Vec<String> = catalog
+        .providers()
+        .iter()
+        .map(|state| state.provider_id.clone())
+        .collect();
+    let (requested, suffix) = match requested.rsplit_once('#') {
+        Some((base, effort)) => (base.to_owned(), Some(effort.to_owned())),
+        None => (requested, None),
+    };
+    if request
+        .effort
+        .as_deref()
+        .is_none_or(|effort| effort.trim().is_empty())
+    {
+        request.effort = suffix.filter(|effort| !effort.trim().is_empty());
+    }
+    request.model = resolve_dispatch_model(&requested, &model_ids, &provider_ids)
+        .map(|model| model.to_string());
+    request
+}
+
+/// Apply a spawn-time `effort` as the model's `#effort` suffix, the effort
+/// resolver's highest layer. An unknown label, or one the model's catalog
+/// row does not advertise, is refused (`none` is always allowed).
+fn apply_spawn_effort(
+    catalog: &ProviderCatalogSnapshot,
+    model: ModelRef,
+    effort: Option<&str>,
+) -> Result<ModelRef, SpawnModelError> {
+    let Some(label) = effort.map(str::trim).filter(|label| !label.is_empty()) else {
+        return Ok(model);
+    };
+    let base = model
+        .as_str()
+        .rsplit_once('#')
+        .map_or(model.as_str(), |(base, _)| base)
+        .to_owned();
+    let invalid = || SpawnModelError::InvalidEffort {
+        effort: label.to_owned(),
+        model: base.clone(),
+    };
+    let parsed = ReasoningEffort::parse(label).ok_or_else(invalid)?;
+    if parsed != ReasoningEffort::Off {
+        let advertised = catalog
+            .models()
+            .iter()
+            .find(|row| {
+                base == format!("{}/{}", row.provider_id, row.model_id) || base == row.model_id
+            })
+            .map(|row| &row.reasoning_variants)
+            .filter(|variants| !variants.is_empty());
+        if let Some(variants) = advertised
+            && !variants
+                .iter()
+                .any(|variant| ReasoningEffort::parse(variant) == Some(parsed))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(ModelRef::new(format!("{base}#{label}")))
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Apply the spawn model/category precedence to an already-resolved Agent:
+/// from lowest to highest, the current model, the Bundle category, the
+/// Bundle model, the request's category, and the request's model. Category
+/// resolution keeps first-match servability.
+fn apply_spawn_model_policy(
     mut agent: AgentSpec,
     definition: &AgentDefinition<'_>,
-    member: &SpawnMember,
+    request: &SpawnModelRequest,
     categories: &CategoryRegistry,
     is_servable: &dyn Fn(&ModelRef) -> bool,
 ) -> AgentSpec {
-    let original_model = agent.model.clone();
     let resolve_category = |name: &str| {
         categories
             .resolve_servable(name, is_servable)
             .map(|resolved| resolved.model)
     };
-
     if let Some(model) = definition
         .model_policy
         .category
@@ -36,52 +253,18 @@ pub fn apply_spawn_model_policy(
     {
         agent.model = model;
     }
-    if let Some(model) = member
-        .inline_agent
-        .as_ref()
-        .and_then(|inline| inline.category.as_deref())
-        .map(str::trim)
-        .filter(|category| !category.is_empty())
-        .and_then(resolve_category)
-    {
-        agent.model = model;
-    }
     if let Some(model) = definition.model_policy.model.as_deref() {
         agent.model = ModelRef::new(model);
     }
-    if let Some(model) = member
-        .inline_agent
-        .as_ref()
-        .and_then(|inline| inline.model.as_deref())
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-    {
-        agent.model = ModelRef::new(model);
-    }
-    if let Some(model) = member
-        .category
-        .as_deref()
-        .map(str::trim)
-        .filter(|category| !category.is_empty())
-        .and_then(resolve_category)
-    {
+    if let Some(model) = non_empty(request.category.as_deref()).and_then(resolve_category) {
         agent.model = model;
     }
-    if let Some(model) = member
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-    {
+    if let Some(model) = non_empty(request.model.as_deref()) {
         agent.model = ModelRef::new(model);
-    }
-    // An inherited effort belongs to the original model. A changed model
-    // must resolve its own preference/default; authored child reasoning stays.
-    if agent.model != original_model && definition.model_policy.reasoning.is_none() {
-        agent.reasoning = None;
     }
     agent
 }
+
 /// Resolve explicit direct/category Agent policy against the current providers.
 ///
 /// A direct model wins without a servability check. A category uses the

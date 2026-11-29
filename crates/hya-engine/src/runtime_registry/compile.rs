@@ -27,6 +27,8 @@ pub(super) struct BindingPlace {
     pub(super) scope: CatalogScope,
     pub(super) project_bundle_dirs: Arc<BTreeMap<String, PathBuf>>,
     pub(super) bundle_efforts: Arc<BTreeMap<String, BTreeMap<String, ReasoningEffort>>>,
+    /// Native URI schemes the engine's `read` resolves (scheme → description).
+    pub(super) uri_schemes: Arc<BTreeMap<String, String>>,
     pub(super) resource_selections: resources::ResourceSelections,
 }
 
@@ -38,6 +40,7 @@ impl BindingPlace {
             scope,
             project_bundle_dirs: Arc::new(BTreeMap::new()),
             bundle_efforts: Arc::new(BTreeMap::new()),
+            uri_schemes: Arc::new(BTreeMap::new()),
             resource_selections: Default::default(),
         })
     }

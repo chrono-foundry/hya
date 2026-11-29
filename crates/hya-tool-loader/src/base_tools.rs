@@ -57,8 +57,8 @@ pub struct BaseToolExposure {
     #[serde(default)]
     aliases: Vec<BaseToolAlias>,
     /// Identity of another tool family whose same-named tool this entry
-    /// replaces whenever both families are loaded (for example `hya/agent-channels`'
-    /// mail-aware `wait` over `hya/multi-agent`'s `wait`). The only way two
+    /// replaces whenever both families are loaded (for example a family's `wait`
+    /// over `hya/multi-agent`'s `wait`). The only way two
     /// families may export one name: the winner is declared, never implied by
     /// load or lexicographic order.
     #[serde(default)]
@@ -699,14 +699,17 @@ tools:
             (
                 "hya/multi-agent",
                 2,
-                &["list_agents", "task", "search_agent", "archive", "wait"],
+                &[
+                    "list_agents",
+                    "task",
+                    "search_agent",
+                    "archive",
+                    "wait",
+                    "report",
+                ],
             ),
             ("hya/network", 2, &["webfetch", "websearch"]),
-            (
-                "hya/agent-channels",
-                2,
-                &["send", "list_channel", "report", "wait"],
-            ),
+            ("hya/agent-channels", 2, &["send", "list_channel"]),
         ];
         assert_eq!(presets.len(), expected_families.len());
         assert_eq!(base_tools_preset().identity(), "hya/coding-extras");
@@ -760,7 +763,6 @@ tools:
             ("search_agent", ToolPermission::ReadOnly, &[]),
             ("report", ToolPermission::Tool, &[]),
             ("archive", ToolPermission::Task, &[]),
-            ("wait", ToolPermission::ReadOnly, &[]),
             ("wait", ToolPermission::ReadOnly, &[]),
             ("ask_user", ToolPermission::Tool, &["question"]),
             ("apply_patch", ToolPermission::Tool, &["patch"]),

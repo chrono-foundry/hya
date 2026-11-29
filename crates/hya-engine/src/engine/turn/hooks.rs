@@ -8,7 +8,6 @@ use hya_proto::{
     ToolName,
 };
 use hya_provider::{CompletionRequest, EventStream, ProviderRouter};
-use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
@@ -57,10 +56,10 @@ pub(super) trait TurnHook: Send {
     }
 }
 
-/// The engine's own turn hook entries. `UserRound` (the user's own call) and
-/// `Route` (a request's explicit model route) are core turn primitives;
-/// `StreamPermit` and `Claim` are temporary adapters for the actor
-/// extensions the engine still wires.
+/// The engine's own turn hook entries: `UserRound` (the user's own call),
+/// `Route` (a request's explicit model route), `HookPermit` (the hooks'
+/// `model.stream.permit` guards), and, for a fenced turn, `Claim` (the fence
+/// re-validated before each round and stream).
 pub(super) fn entries<'a>(
     engine: &'a SessionEngine,
     session: SessionId,
@@ -84,13 +83,6 @@ pub(super) fn entries<'a>(
             candidate: None,
         }));
     }
-    if opens_stream && let Some(governor) = &engine.governor {
-        entries.push(Box::new(StreamPermit {
-            governor,
-            reserved: depth == 0,
-            permit: None,
-        }));
-    }
     if opens_stream {
         entries.push(Box::new(HookPermit {
             engine,
@@ -105,33 +97,19 @@ pub(super) fn entries<'a>(
     entries
 }
 
-/// Resolve the advertised delivery tool. The legacy report capability stays
-/// here until its bundle can declare it directly.
+/// The first offered tool that ends the turn (the deadline notice names it).
 pub(super) fn delivery_tool<'a>(
-    engine: &SessionEngine,
-    binding: &crate::TurnBinding,
-    agent: &super::super::AgentSpec,
     resources: &crate::runtime_registry::CompiledResourceView,
-    parent: Option<SessionId>,
     offered: &'a [hya_proto::ToolSchema],
-) -> Result<Option<&'a str>, CoreError> {
-    for schema in offered {
-        let name = schema.name.as_str();
-        let terminal = resources
-            .resolve_tool(name)
-            .is_some_and(|tool| tool.tool.ends_turn())
-            || (name == "report"
-                && crate::lifecycle::report_available(
-                    engine.lifecycle.is_connected(),
-                    binding,
-                    &agent.name,
-                    parent,
-                )?);
-        if terminal {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
+) -> Option<&'a str> {
+    offered
+        .iter()
+        .map(|schema| schema.name.as_str())
+        .find(|name| {
+            resources
+                .resolve_tool(name)
+                .is_some_and(|tool| tool.tool.ends_turn())
+        })
 }
 
 /// A tool call the user issued themself (`!cmd` runs `bash`).
@@ -207,43 +185,6 @@ impl TurnHook for Claim<'_> {
 
     async fn before_open(&mut self) -> Result<(), CoreError> {
         self.engine.validate_actor_claim(Some(self.claim)).await
-    }
-}
-
-struct StreamPermit<'a> {
-    governor: &'a super::super::StreamGovernor,
-    reserved: bool,
-    permit: Option<OwnedSemaphorePermit>,
-}
-
-#[async_trait]
-impl TurnHook for StreamPermit<'_> {
-    async fn before_open(&mut self) -> Result<(), CoreError> {
-        if self.permit.is_none() {
-            self.permit = if self.reserved {
-                self.governor.acquire_reserved_stream().await
-            } else {
-                self.governor.acquire_general_stream().await
-            };
-        }
-        Ok(())
-    }
-
-    fn failed(
-        &mut self,
-        _failure: &Failure,
-        retry: &mut Option<Duration>,
-    ) -> Result<(), CoreError> {
-        if retry.is_some() {
-            self.permit = None;
-        }
-        Ok(())
-    }
-
-    fn collected(&mut self) -> Result<(), CoreError> {
-        // Tool calls can wait for work that needs its own stream permit.
-        self.permit = None;
-        Ok(())
     }
 }
 

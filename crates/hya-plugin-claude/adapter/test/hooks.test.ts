@@ -50,6 +50,15 @@ describe("parseClaudeHooks", () => {
     expect(hooks.groups["tool.execute.before"]?.[0]?.matcher).toBe("Read")
   })
 
+  test("maps SubagentStart to the declared hya/multi-agent:spawn point", () => {
+    const hooks = parseClaudeHooks({
+      SubagentStart: [{ hooks: [{ type: "command", command: "true" }] }],
+    })
+    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "hya/multi-agent:spawn" }])
+    expect(claudeHookPayload("hya/multi-agent:spawn", { session: "ses_parent" })["hook_event_name"])
+      .toBe("SubagentStart")
+  })
+
   test("tolerates malformed documents", () => {
     for (const document of [undefined, null, "nope", {}, { PreToolUse: "nope" }]) {
       expect(hookRegistrationsFrom(parseClaudeHooks(document))).toEqual([])

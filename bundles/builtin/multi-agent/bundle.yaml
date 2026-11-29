@@ -27,6 +27,8 @@ resources:
       path: tools/archive.json
     - id: wait
       path: tools/wait.json
+    - id: report
+      path: tools/report.json
 agents:
   - path: agents/hya-task.md
   - path: agents/hya-scout.md

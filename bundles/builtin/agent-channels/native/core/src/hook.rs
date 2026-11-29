@@ -17,14 +17,15 @@ use crate::service::{AGENT_CHANNELS_BUNDLE_ID, AgentChannelsService};
 pub const UNREAD_MAIL_STEER_HOOK_ID: &str = "unread-mail-steer";
 
 /// Transient-state key the host sets to `true` around after-hooks whose
-/// result shows no further notices (`report` latch, deferred steer, `wait`,
-/// user shell commands).
+/// result takes no further notices: a turn-ending call and the rest of its
+/// round, a call whose tool withholds notices (`wait`) and, for a paged or
+/// altered one, the rest of its round, and user shell commands.
 pub(crate) const STEER_SUPPRESSED_KEY: &str = "steer_suppressed";
 
 /// In-turn unread-mail steer hook running on `HookPoint::ToolExecuteAfter`.
 ///
-/// For any successful non-`wait` / non-`report` tool call where the host has
-/// not set the `steer_suppressed` transient key, checks the session's durable
+/// For any successful tool call where the host has not set the
+/// `steer_suppressed` transient key, checks the session's durable
 /// team inbox past its acknowledged cursor, splices any policy-permitted
 /// `[NEW MAIL]` notice into the tool result, and stages the `mail_consumed`
 /// event with the tool result so both commit in one store transaction. The
@@ -55,12 +56,6 @@ impl NativeHook for UnreadMailSteerHook {
         &self,
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
-        // `wait` owns its own inbox ack and `report` ends the turn immediately.
-        if input.tool == "wait" || input.tool == "report" {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: input.result,
-            });
-        }
         let NativeToolResult::Ok {
             mut output,
             time_ms,
@@ -109,9 +104,7 @@ impl NativeHook for UnreadMailSteerHook {
                 &kind,
                 payload,
                 Some(Box::new(move || {
-                    notifier
-                        .turn_runner()
-                        .notify_mail_consumed(session, mark, incoming);
+                    crate::team_contract::mail_consumed(notifier.as_ref(), session, mark, incoming);
                 })),
             )?;
             if let Some(notice) = prepared.notice {

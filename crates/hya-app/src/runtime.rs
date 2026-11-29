@@ -11,16 +11,9 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use hya_bundle::BundleCatalog;
 use hya_engine::agent_catalog::AgentCatalog;
-#[cfg(test)]
-use hya_engine::resident::resolve_spawn_member;
-use hya_engine::resident::{
-    ResolveSpawnMemberCtx, resolve_main_activation_context, resolve_spawn_member_with_catalog,
-};
 use hya_engine::{
-    AgentSpec, BoundSpawnRequest, BoundSpawnSender, CategoryRegistry, CoreError, DRAIN_DEADLINE,
-    EventBus, ModelSummarizer, ResidentSupervisor, RuntimeRegistry, RuntimeSourceKind,
-    SessionEngine, SubagentGovernor, Summarizer, TerminalHandoffOptions, TokenAccounting,
-    TurnDrainReport, run_lifecycle_service,
+    AgentSpec, CategoryRegistry, CoreError, DRAIN_DEADLINE, EventBus, RuntimeRegistry,
+    RuntimeSourceKind, SessionEngine, TokenAccounting, TurnDrainReport,
 };
 
 // Single discovery/date implementation lives in hya-engine; re-export for callers.
@@ -34,9 +27,8 @@ use hya_provider::{
 };
 use hya_store::SessionStore;
 use hya_tool::{
-    Action, AliasVisibility, AskRequest, InteractionPlane, InvocationPolicy, LifecyclePlane, Mode,
-    PermissionModel, PermissionPlane, PermissionRules, QuestionRequest, Rule, SpawnError,
-    ToolPermission, ToolRegistry,
+    Action, AliasVisibility, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel,
+    PermissionPlane, PermissionRules, QuestionRequest, Rule, ToolPermission, ToolRegistry,
 };
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -562,7 +554,6 @@ pub use hya_server::RuntimeTaskOwner;
 #[must_use]
 pub struct BuiltSessionEngine {
     engine: Arc<SessionEngine>,
-    resident_supervisor: Arc<ResidentSupervisor>,
     agent_model_control: PersistentAgentModelControl,
     asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
@@ -592,12 +583,6 @@ impl BuiltSessionEngine {
     #[must_use]
     pub fn driver(&self, name: &str) -> Option<Arc<dyn hya_runtime_abi::NativeDriver>> {
         self.app_host_runtime.driver(name)
-    }
-
-    /// Shared resident scheduling owner used by Workflow actor activations.
-    #[must_use]
-    pub fn resident_supervisor(&self) -> Arc<ResidentSupervisor> {
-        Arc::clone(&self.resident_supervisor)
     }
 
     /// Shared durable Agent model preference control for backend and server surfaces.
@@ -647,44 +632,40 @@ impl BuiltSessionEngine {
         Arc::clone(&self.mcp_control)
     }
 
-    /// Admit every daemon restore before starting recovered resident episodes.
-    /// The restore turn owns its root lease before recovered child mail can wake main.
+    /// Admit every daemon restore, then dispatch `runtime.restored`: a
+    /// restore turn owns its root lease before a bundle's recovered work can
+    /// wake it.
     pub async fn resume_interrupted(
         &self,
         state: &hya_server::AppState,
     ) -> Result<Vec<SessionId>, CoreError> {
         let restored = state.resume_interrupted_turns().await;
-        let residents = self.resident_supervisor.start_recovered().await?;
-        crate::startup_trace::mark("residents_recovered", Some(&residents.to_string()));
-        self.engine.notify_runtime_restored().await;
+        self.engine.notify_runtime_restored().await?;
         Ok(restored)
     }
 
-    /// Graceful stop of every in-flight turn in every session (see
-    /// [`ResidentSupervisor::drain`]): new turns are refused, active turns are
-    /// cancelled with `cause` and given [`DRAIN_DEADLINE`] to close their
-    /// messages, then team members are made terminal and each lead is parked.
-    /// Stops and joins composition intake and registrations before draining
-    /// residents. The owned future can be passed to a server shutdown callback.
-    /// Idempotent; the first cause wins.
+    /// Graceful stop of every in-flight turn in every session: new turns are
+    /// refused, composition intake stops, then active turns are cancelled with
+    /// `cause` while every native service stops, all within one
+    /// [`DRAIN_DEADLINE`]. The owned future can be passed to a server
+    /// shutdown callback. Idempotent; the first cause wins.
     pub fn drain(
         &self,
         cause: FinishCause,
     ) -> impl std::future::Future<Output = TurnDrainReport> + Send + 'static + use<> {
         let engine = self.engine.clone();
-        let residents = self.resident_supervisor.clone();
         let native_services = Arc::clone(&self.native_services);
         let shutdown = self.lifecycle.shutdown();
         let io_tasks = self.lifecycle.io_tasks.clone();
         async move {
             engine.begin_drain(cause);
             shutdown.await;
-            for service in native_services.iter() {
+            let stops = futures::future::join_all(native_services.iter().map(|service| async {
                 if let Err(error) = service.stop().await {
                     tracing::warn!(service = service.id(), %error, "native service stop failed");
                 }
-            }
-            let report = residents.drain(cause, DRAIN_DEADLINE).await;
+            }));
+            let (report, _) = tokio::join!(engine.drain_turns(cause, DRAIN_DEADLINE), stops);
             engine.runtime_registry().shutdown_sources().await;
             io_tasks.close();
             io_tasks.wait().await;
@@ -712,8 +693,8 @@ impl BuiltSessionEngine {
     }
 }
 
-/// Start recovered residents, run a body, and always attempt supervisor shutdown.
-/// Server embedders admit restore prompts with `resume_interrupted` first.
+/// Dispatch `runtime.restored`, run a body, and always attempt shutdown.
+/// Server embedders admit restore prompts with `resume_interrupted` instead.
 pub async fn with_built_session_engine<T, E, F, Fut>(
     mut built: BuiltSessionEngine,
     body: F,
@@ -723,153 +704,17 @@ where
     Fut: std::future::Future<Output = Result<T, E>>,
     E: From<CoreError>,
 {
-    let body_result = match built.resident_supervisor.start_recovered().await {
-        Ok(_) => {
-            built.engine.notify_runtime_restored().await;
-            body(&mut built).await
-        }
-        Err(error) => Err(E::from(error)),
-    };
+    if let Err(error) = built.engine.notify_runtime_restored().await {
+        built.shutdown().await?;
+        return Err(error.into());
+    }
+    let body_result = body(&mut built).await;
     let shutdown_result = built.shutdown().await.map_err(E::from);
     match (body_result, shutdown_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),
     }
-}
-
-/// Spawn the background task that admits multi-agent team/member spawn requests.
-///
-/// Keep the returned owner alive; call its `shutdown().await` before teardown.
-pub fn spawn_team_supervisor(
-    rx: tokio::sync::mpsc::Receiver<BoundSpawnRequest>,
-    engine: Arc<SessionEngine>,
-    base: AgentSpec,
-    categories: Arc<CategoryRegistry>,
-    resident_supervisor: Arc<ResidentSupervisor>,
-) -> RuntimeTaskOwner {
-    let owner = RuntimeTaskOwner::new();
-    let sidecar_environment =
-        Arc::new(BundleSidecarEnvironment::production(owner.io_tasks.clone()));
-    let lifecycle = spawn_team_supervisor_with_environment(
-        rx,
-        engine.clone(),
-        base,
-        categories,
-        resident_supervisor.clone(),
-        sidecar_environment,
-        RuntimeTaskOwner::new(),
-    );
-    // The standalone owner must perform the same ordered teardown as a built engine.
-    let stop = owner.stop.clone();
-    let io_tasks = owner.io_tasks.clone();
-    owner.tasks.spawn(async move {
-        stop.cancelled().await;
-        engine.begin_drain(FinishCause::Shutdown);
-        lifecycle.shutdown().await;
-        resident_supervisor
-            .drain(FinishCause::Shutdown, DRAIN_DEADLINE)
-            .await;
-        engine.runtime_registry().shutdown_sources().await;
-        io_tasks.close();
-        io_tasks.wait().await;
-    });
-    owner
-}
-
-fn spawn_team_supervisor_with_environment(
-    mut rx: tokio::sync::mpsc::Receiver<BoundSpawnRequest>,
-    engine: Arc<SessionEngine>,
-    base: AgentSpec,
-    categories: Arc<CategoryRegistry>,
-    resident_supervisor: Arc<ResidentSupervisor>,
-    sidecar_environment: Arc<BundleSidecarEnvironment>,
-    lifecycle: RuntimeTaskOwner,
-) -> RuntimeTaskOwner {
-    let stop_child = lifecycle.stop.clone();
-    let tasks = lifecycle.tasks.clone();
-    lifecycle.tasks.spawn(async move {
-        loop {
-            let bound_request = tokio::select! {
-                biased;
-                _ = stop_child.cancelled() => break,
-                bound_request = rx.recv() => match bound_request {
-                    Some(request) => request,
-                    None => break,
-                },
-            };
-            let (binding, req) = bound_request.into_parts();
-            let parent = match engine.read_projection_shared(req.parent).await {
-                Ok(parent) => parent,
-                Err(error) => {
-                    eprintln!("hya: failed to resolve spawn parent ({error})");
-                    let _ = req.reply.send(Err(SpawnError::Unavailable));
-                    continue;
-                }
-            };
-            let Some(caller) = parent.session.agent.as_ref() else {
-                let _ = req.reply.send(Err(SpawnError::Unavailable));
-                continue;
-            };
-            let providers = engine.provider_snapshot();
-            let is_servable = |model: &ModelRef| providers.router().resolve(model).is_some();
-            // Guidance is request-scoped: one Arc cloned to every resolved member.
-            let request_guidance = req.guidance.clone();
-            // Scope the ctx so the non-Sync `is_servable` borrow ends before any await.
-            let resolved = {
-                let resolve_ctx = ResolveSpawnMemberCtx {
-                    engine: &engine,
-                    binding: &binding,
-                    base: &base,
-                    caller: caller.as_str(),
-                    allowed_agents: &req.agents,
-                    categories: &categories,
-                    is_servable: &is_servable,
-                    guidance: request_guidance.clone(),
-                    sidecar_environment: sidecar_environment.as_ref(),
-                };
-                req.members
-                    .iter()
-                    .cloned()
-                    .map(|member| {
-                        resolve_spawn_member_with_catalog(&resolve_ctx, member, providers.catalog())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            };
-            let resolved = match resolved {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    let _ = req.reply.send(Err(error));
-                    continue;
-                }
-            };
-            // Every batch needs team-root main activation context resolved from
-            // the same captured TurnBinding before any durable admission
-            // (ADR-0015: all members are residents). Nested callers must not
-            // supply their own roster/resource policy for main.
-            let main_activation = {
-                match resolve_main_activation_context(
-                    &engine,
-                    &binding,
-                    &base,
-                    req.parent,
-                    request_guidance.clone(),
-                )
-                .await
-                {
-                    Ok(context) => context,
-                    Err(error) => {
-                        let _ = req.reply.send(Err(error));
-                        continue;
-                    }
-                }
-            };
-            resident_supervisor
-                .dispatch_spawn(req, resolved, main_activation, stop_child.clone(), &tasks)
-                .await;
-        }
-    });
-    lifecycle
 }
 
 /// When true (default), MCP connect runs after the engine is built so HTTP can
@@ -1073,8 +918,6 @@ async fn build_session_engine_with_mcp_defer(
         .await
         .context("close turns a stopped process left open")?;
     crate::startup_trace::mark("interrupted_turns_recovered", None);
-    let recovered_claims =
-        hya_engine::resident::recover_resident_claims(&store, owner_run_id).await?;
     crate::startup_trace::mark("store_recovery", None);
     let (invocation_policy, settings) = tool_config;
     let builtins = settings.builtin_bundles().clone();
@@ -1176,6 +1019,7 @@ async fn build_session_engine_with_mcp_defer(
             .ok()
             .flatten()
             .is_some();
+    let spawns = registry.get("task").is_some();
     let runtime_registry = RuntimeRegistry::new(registry, catalog);
     let runtime_registry = if use_core_skills {
         runtime_registry.with_skill_discovery(
@@ -1200,8 +1044,7 @@ async fn build_session_engine_with_mcp_defer(
         crate::code_mode::plugin_spec_for_mode(
             settings.code_mode(),
             &crate::config::active_config_path(),
-            &builtins,
-            &[],
+            spawns,
         )
         .context("prepare core code-mode runtime specification")?
     };
@@ -1227,24 +1070,15 @@ async fn build_session_engine_with_mcp_defer(
     ]);
     let (permission, asks) = PermissionPlane::new_with_policy(rules, invocation_policy);
     let (interaction, questions) = InteractionPlane::new();
-    let subagent_limits = settings.subagents();
-    let spawn_queue_capacity = usize::try_from(subagent_limits.per_run_budget)
-        .unwrap_or(tokio::sync::Semaphore::MAX_PERMITS)
-        .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
-    let (spawn_sender, spawn_rx) = BoundSpawnSender::with_capacity(spawn_queue_capacity);
-    let (lifecycle_plane, lifecycle_rx) = LifecyclePlane::new();
 
     let bus = EventBus::new(crate::config::resolve_event_bus_capacity());
     let sidecar_environment = Arc::new(BundleSidecarEnvironment::production(
         lifecycle.io_tasks.clone(),
     ));
-    let context_settings = settings.context()?;
+    let token_accounting = settings.token_accounting()?;
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
         .with_rewriters(std::mem::take(&mut native.registrations.rewriters));
-    let summarizer: Arc<dyn Summarizer> =
-        Arc::new(ModelSummarizer::for_engine(&engine, agent.model.clone()));
     let engine_builder = engine
-        .with_base_system_prompt(agent.system_prompt.clone())
         .with_pure_context(options.pure)
         .with_hook_list(std::mem::take(&mut native.registrations.hooks))
         .with_uri_schema_handlers(
@@ -1262,27 +1096,12 @@ async fn build_session_engine_with_mcp_defer(
         // plane so turn-time pre-stream failures advance through the ordered
         // candidates instead of failing the whole turn.
         .with_model_fallbacks(category_model_fallbacks(&categories))
-        .with_terminal_handoff(
-            summarizer,
-            TerminalHandoffOptions {
-                max_output_tokens: context_settings.summary_max_tokens,
-            },
-        )
-        .with_token_accounting(TokenAccounting::new(context_settings.token_accounting))
+        .with_token_accounting(TokenAccounting::new(token_accounting))
         .with_exclusive_tool(
             (settings.code_mode() == config::CodeMode::Only)
                 .then(|| config::CodeMode::TOOL.to_string()),
         )
-        .with_interaction(interaction)
-        // Explicit cancellation closes intake: the engine owns each sender while
-        // its receiver service retains the engine.
-        .with_spawn_sender(spawn_sender)
-        .with_lifecycle(lifecycle_plane);
-    let engine_builder = if native_ids.contains(&"hya/multi-agent") {
-        engine_builder.with_governor(SubagentGovernor::new(subagent_limits))
-    } else {
-        engine_builder
-    };
+        .with_interaction(interaction);
 
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
@@ -1357,16 +1176,6 @@ async fn build_session_engine_with_mcp_defer(
         }
     }
     crate::startup_trace::mark("engine_runtime", None);
-    // Drive resident (long-lived actor) subagents + quiescence (ADR-0002). Started
-    // before the team supervisor so its bus subscription is live for the first mail.
-    let resident_supervisor = ResidentSupervisor::start_with_recovery(
-        engine.clone(),
-        owner_run_id,
-        agent,
-        recovered_claims,
-    )
-    .await?;
-    app_host_runtime.attach_resident_supervisor(&resident_supervisor);
     app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
     let started_services = match native.start_services(&host_runtime).await {
         Ok(started) => started,
@@ -1377,15 +1186,6 @@ async fn build_session_engine_with_mcp_defer(
     };
     engine.register_native_services(started_services.clone());
     let native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]> = started_services.into();
-    let lifecycle = spawn_team_supervisor_with_environment(
-        spawn_rx,
-        engine.clone(),
-        agent.clone(),
-        categories,
-        resident_supervisor.clone(),
-        sidecar_environment,
-        lifecycle,
-    );
     // Release idle Project scopes (and their plugin/bundle processes) even
     // when nothing binds.
     lifecycle.tasks.spawn(run_catalog_scope_sweeper(
@@ -1393,15 +1193,8 @@ async fn build_session_engine_with_mcp_defer(
         lifecycle.stop.clone(),
         CATALOG_SCOPE_SWEEP_PERIOD,
     ));
-    lifecycle.tasks.spawn(run_lifecycle_service(
-        engine.clone(),
-        resident_supervisor.clone(),
-        lifecycle_rx,
-        lifecycle.stop.clone(),
-    ));
     Ok(BuiltSessionEngine {
         engine,
-        resident_supervisor,
         asks: Some(asks),
         questions: Some(questions),
         mcp_control,

@@ -103,7 +103,6 @@ async fn admit(
             attachments,
         } => {
             super::session::unarchive_for_turn(st, session).await?;
-            st.engine.resume_after_user_stop(session);
             st.engine
                 .admit_user_prompt_with_attachments(session, message, text, attachments)
                 .await?
@@ -115,7 +114,6 @@ async fn admit(
             text,
         } => {
             super::session::unarchive_for_turn(st, session).await?;
-            st.engine.resume_after_user_stop(session);
             if let Some(model) = &turn.explicit_model {
                 st.engine.switch_model(session, model.clone()).await?;
             }
@@ -573,11 +571,17 @@ async fn cancel_turn(
             .map_err(|error| V2Error::invalid_argument(error.to_string()))?
             .only_if_current
     {
-        st.cancel_run(session)
+        st.cancel_run(session).await
     } else {
-        st.runs.cancel_matching(session, &turn, || {
+        // The lead's turn records `user_cancel` while the run is still the
+        // matching one; the `turn.stop` hooks and the subtree follow.
+        let matched = st.runs.cancel_matching(session, &turn, || {
             st.engine.cancel_user_turn(session);
-        })
+        });
+        if matched {
+            st.engine.stop_user_turn(session).await;
+        }
+        matched
     };
     let projection = st.engine.read_projection_shared(session).await?;
     let mut info = turn_info(&st, session, &turn, &projection);

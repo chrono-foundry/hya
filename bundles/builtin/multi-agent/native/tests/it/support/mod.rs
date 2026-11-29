@@ -1,0 +1,120 @@
+//! Shared fixtures: the team as this bundle folds it, its durable facts, and
+//! the live member claims.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+pub mod lifecycle;
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use hya_engine::{ApiMethod, BundleApiCall, SessionEngine};
+use hya_multi_agent::model::{Fact, MemberProjection, TeamState};
+use hya_proto::{Envelope, Projection, SessionId};
+use hya_store::SessionStore;
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, RwLockReadGuard};
+
+/// The `hya/multi-agent` state of `projection` (roster, archive, members,
+/// handoff; channels and inboxes once the bundle reducer observes mail).
+pub fn team(projection: &Projection) -> TeamState {
+    TeamState::of(projection).unwrap()
+}
+
+/// Member rows `projection`'s session spawned.
+pub fn members(projection: &Projection) -> Vec<MemberProjection> {
+    team(projection).members
+}
+
+/// `hya/multi-agent` facts of a replayed log, in order.
+pub fn facts(events: &[Envelope]) -> Vec<Fact> {
+    events
+        .iter()
+        .filter_map(|envelope| Fact::from_event(&envelope.event).map(|(_, fact)| fact))
+        .collect()
+}
+
+/// Sessions holding a live member claim.
+pub async fn active_members(store: &SessionStore) -> Vec<SessionId> {
+    store
+        .list_active_bundle_claims(hya_proto::SESSION_FENCE_CLAIMS)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|claim| claim.claim_key.parse().unwrap())
+        .collect()
+}
+
+/// `POST /send` of `hya/agent-channels` as `sender`: the one send path.
+///
+/// # Errors
+/// The reply's error message when the send is refused.
+pub async fn send(
+    engine: &SessionEngine,
+    sender: SessionId,
+    to: &str,
+    body: &str,
+) -> Result<Value, String> {
+    send_body(
+        engine,
+        sender,
+        json!({"to": to, "kind": "message", "body": body}),
+    )
+    .await
+}
+
+/// `POST /send` with an explicit request body.
+///
+/// # Errors
+/// The reply's error message when the send is refused.
+pub async fn send_body(
+    engine: &SessionEngine,
+    sender: SessionId,
+    body: Value,
+) -> Result<Value, String> {
+    let reply = api(
+        engine,
+        "hya/agent-channels",
+        ApiMethod::Post,
+        sender,
+        "/send",
+        body,
+    )
+    .await;
+    if reply.0 == 200 {
+        Ok(reply.1)
+    } else {
+        Err(reply.1["error"]["message"]
+            .as_str()
+            .map_or_else(|| reply.1.to_string(), str::to_owned))
+    }
+}
+
+/// One session-scoped BundleApi call; `(status, body)`.
+pub async fn api(
+    engine: &SessionEngine,
+    bundle: &str,
+    method: ApiMethod,
+    session: SessionId,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
+    let reply = engine
+        .invoke_bundle_api(BundleApiCall {
+            bundle: bundle.to_owned(),
+            method,
+            session: Some(session),
+            path: path.to_owned(),
+            query: BTreeMap::new(),
+            body,
+        })
+        .await
+        .unwrap();
+    (reply.status, reply.body)
+}
+
+static ENV_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+
+/// Shared gate for tests that read process environment.
+pub async fn env_read_lock() -> RwLockReadGuard<'static, ()> {
+    ENV_LOCK.get_or_init(|| RwLock::new(())).read().await
+}

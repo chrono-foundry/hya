@@ -18,8 +18,8 @@ use hya_engine::{
     UsageScope,
 };
 use hya_proto::{
-    AgentName, Event, FileState, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
-    PartId, Role, SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
+    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
+    SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -490,7 +490,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
                     json!({"path": "a.txt", "content": "after"}),
                 )))),
             ),
-            support::builtin_test_runtime().runtime,
+            support::builtin_test_runtime(),
             perm.clone(),
             EventBus::default(),
         );
@@ -531,7 +531,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
     let engine = SessionEngine::new(
         slow_store,
         Arc::new(ProviderRouter::new()),
-        support::builtin_test_runtime().runtime,
+        support::builtin_test_runtime(),
         perm,
         EventBus::default(),
     );
@@ -965,10 +965,7 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
 
 #[tokio::test]
 async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
-    let store = SessionStore::connect_memory()
-        .await
-        .unwrap()
-        .with_projection_reducers(hya_tool::extension::projection_reducers());
+    let store = SessionStore::connect_memory().await.unwrap();
     let (root, child, grandchild) = (SessionId::new(), SessionId::new(), SessionId::new());
     for (session, parent, agent) in [
         (root, None, "build"),
@@ -987,25 +984,6 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
                     project: None,
                     kind: hya_proto::SessionKind::Project,
                 },
-            )
-            .await
-            .unwrap();
-    }
-    for (parent, c) in [(root, child), (child, grandchild)] {
-        store
-            .append_event(
-                parent,
-                &hya_tool::extension::ExtensionEvent::MemberSpawned {
-                    session: parent,
-                    member: MemberId::new(),
-                    child: Some(c),
-                    subagent_type: AgentName::new("explore"),
-                    description: "look".into(),
-                    depth: 1,
-                    directive: String::new(),
-                    tool_call: None,
-                }
-                .into_event(),
             )
             .await
             .unwrap();

@@ -12,8 +12,8 @@ use crate::hooks::HookEntry;
 pub enum SidecarLifecycle {
     /// One-shot sidecar for a single member turn.
     Transient,
-    /// Long-lived sidecar co-lived with a resident actor.
-    Resident,
+    /// Long-lived sidecar kept across a fenced session's turns.
+    Persistent,
 }
 
 /// Opaque sidecar activation metadata bound to one member turn.
@@ -21,7 +21,7 @@ pub enum SidecarLifecycle {
 pub struct SidecarStart {
     /// Opaque activation id for this start.
     pub activation_id: String,
-    /// Transient vs resident scheduling.
+    /// One-shot or kept across turns.
     pub lifecycle: SidecarLifecycle,
 }
 
@@ -36,7 +36,7 @@ impl SidecarStart {
     pub(crate) fn persistent() -> Self {
         Self {
             activation_id: format!("activation-{}", MemberId::new()),
-            lifecycle: SidecarLifecycle::Resident,
+            lifecycle: SidecarLifecycle::Persistent,
         }
     }
 }

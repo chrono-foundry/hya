@@ -29,8 +29,8 @@ pub use abi::{
 pub use error::{AbiError, HostError};
 pub use extensions::{
     DriverReport, DriverRequest, DriverRunOutcome, ExtensionEventContext, HeadlessRunPhase,
-    HookPoint, NativeAgentSpawnInput, NativeApiEndpoint, NativeBundleApiHandler,
-    NativeBundleApiReply, NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
+    HookPoint, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
+    NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
     NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
     NativeCompactionDecision, NativeCompactionTrigger, NativeDriver, NativeHeadlessRunInput,
     NativeHook, NativeMessageUserBeforeInput, NativeModelFallbackInput,
@@ -39,21 +39,20 @@ pub use extensions::{
     NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult, NativeTurnAdmitInput,
     NativeTurnAdmitOutcome, NativeTurnStopInput, ProjectionReducer, SHELL_COMMAND, ServiceHealth,
-    SessionCloseKind, ToolOutputOverride, ToolVisibilityInput, ToolVisibilityOutcome, UriContent,
-    UriResolveCtx, UriSchemaHandleAdapter, UriSchemaHandler, adapt_uri_schema_handler,
-    is_declared_hook_point,
+    ToolOutputOverride, ToolVisibilityInput, ToolVisibilityOutcome, UriContent, UriResolveCtx,
+    UriSchemaHandleAdapter, UriSchemaHandler, adapt_uri_schema_handler, is_declared_hook_point,
 };
 pub use host::{
     AgentCallOptions, AgentModelRequest, BundleApiInvocation, BundleApiResult,
     BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
     ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ManagedMemberActivateRequest,
-    ManagedMemberActivationOutcome, ManagedMemberActivationStatus, ManagedMemberHandle,
-    ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest, ModelCallResponse,
-    ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, ResolvedModelRoute,
-    ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
-    SessionTreeArchive, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest,
-    TurnStart, TurnStartRequest, TurnStatus,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
+    ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot,
+    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome,
+    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
 };
 /// HTTP method and mount scope of a [`NativeApiEndpoint`].
 pub use hya_bundle::{ApiMethod, ApiScope};
+/// Claim namespace of the fences `run_turn` and `append_batch` accept.
+pub use hya_proto::SESSION_FENCE_CLAIMS;

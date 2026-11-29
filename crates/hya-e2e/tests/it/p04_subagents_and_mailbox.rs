@@ -4,7 +4,6 @@
 //! server-side `TEAM QUIESCED` synthesis.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use hya_e2e::{
@@ -170,22 +169,29 @@ async fn subagent_roster_spawn_batch_nested_and_model_routing() {
     let single_events = env.events(s_single, None).await.unwrap();
     let dm = single_events
         .iter()
-        .find_map(
-            |e| match hya_tool::extension::ExtensionEvent::from_event(&e.event) {
-                Some(hya_tool::extension::ExtensionEvent::MailSent {
-                    from,
-                    to: hya_proto::MailEndpoint::Channel(ch),
-                    body,
-                    ..
-                }) if from == "main" && body == "do the child work" => Some(ch),
-                _ => None,
-            },
-        )
+        .find_map(|e| match &e.event {
+            hya_proto::Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } if bundle == "hya/agent-channels"
+                && kind == "mail_sent"
+                && payload["from"] == "main"
+                && payload["body"] == "do the child work"
+                && payload["to"]["kind"] == "channel" =>
+            {
+                payload["to"]["id"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        })
         .expect("DM MailSent event");
-    assert!(single_events.iter().any(|e| matches!(
-        hya_tool::extension::ExtensionEvent::from_event(&e.event),
-        Some(hya_tool::extension::ExtensionEvent::ChannelCreated { ref channel, kind: hya_proto::ChannelKind::Dm, .. }) if channel == &dm
-    )));
+    assert!(single_events.iter().any(|e| matches!(&e.event,
+        hya_proto::Event::Extension { bundle, kind, payload, .. }
+            if bundle == "hya/agent-channels"
+                && kind == "channel_created"
+                && payload["kind"] == "dm"
+                && payload["channel"] == dm.as_str())));
 
     // 3. T2.1 (batch spawn: two distinct children with independent outputs).
     let s_batch = env.create_session().await.unwrap();
@@ -512,19 +518,10 @@ async fn mailbox_dm_broadcast_worker_report_and_quiesce() {
 #[tokio::test]
 async fn wait_report_plain_answer_stall_archive_and_wake() {
     const SEED: u64 = 36;
-    let mut rng = hya_proto::handle_naming::SplitMix64::seeded(SEED);
-    let handle_report = format!(
-        "main/{}",
-        hya_proto::handle_naming::mint_leaf("hya-task", &BTreeSet::new(), &mut rng)
-    );
-    let _handle_plain = format!(
-        "main/{}",
-        hya_proto::handle_naming::mint_leaf("hya-task", &BTreeSet::new(), &mut rng)
-    );
-    let handle_stall = format!(
-        "main/{}",
-        hya_proto::handle_naming::mint_leaf("hya-task", &BTreeSet::new(), &mut rng)
-    );
+    let mut rng = crate::handles::SeededHandles::new(SEED);
+    let handle_report = format!("main/{}", rng.next("hya-task"));
+    let _handle_plain = format!("main/{}", rng.next("hya-task"));
+    let handle_stall = format!("main/{}", rng.next("hya-task"));
 
     let spawn_inline = |marker: &str| {
         tool_step(
@@ -669,11 +666,8 @@ async fn wait_report_plain_answer_stall_archive_and_wake() {
 async fn channel_uri_read_works_with_both_hashline_and_bare_read_and_bundle_api() {
     for (label, disable_hashline) in [("hashline", false), ("bare-read", true)] {
         const SEED: u64 = 99;
-        let mut rng = hya_proto::handle_naming::SplitMix64::seeded(SEED);
-        let child_handle = format!(
-            "main/{}",
-            hya_proto::handle_naming::mint_leaf("hya-task", &BTreeSet::new(), &mut rng)
-        );
+        let mut rng = crate::handles::SeededHandles::new(SEED);
+        let child_handle = format!("main/{}", rng.next("hya-task"));
         let prompt = format!("channel uri read probe ({label})");
         let marker = format!("MARKER_URI_{}", label.replace('-', "_"));
 

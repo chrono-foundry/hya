@@ -1,12 +1,11 @@
-//! Turn end invariants (graceful drain, restart restore, user cancel, lead
-//! failure broadcast, archive/interrupt, partial flush, sidecar loss) and
-//! resident crash recovery & claim fencing.
+//! Turn end invariants (graceful drain, restart restore, stop, partial
+//! flush) and fenced appends of a superseded writer.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::support;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,26 +14,22 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
 use hya_engine::{
-    AgentSpec, BoundSidecarFactory, CoreError, CreateSession, EventBus, ResidentRecovery,
-    ResidentSupervisor, RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine,
-    SessionStoreExt as _, SidecarEnvironment, SidecarHandle, SidecarStart, SubagentGovernor,
-    SubagentLimits, TurnBinding,
+    AgentSpec, BoundSidecarFactory, CoreError, CreateSession, DrivenTurn, EventBus, FencedSidecars,
+    RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
+    SidecarStart, TurnBinding,
 };
 use hya_proto::{
-    AgentName, Envelope, Event, FinishCause, FinishReason, MailEndpoint, MailKind, MemberId,
-    MemberRunStatus, MessageId, ModelRef, PartId, PartProjection, Role, RosterStatus, SessionId,
-    SubagentMode, ToolCallId, ToolName, ToolPartState, ToolSchema,
+    ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
+    ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
+    ToolSchema,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, FakeProvider, FakeStep, Provider,
     ProviderError, ProviderRouter,
 };
 use hya_store::{OwnerRunId, SessionStore, StoreError};
-use hya_tool::ArchiveReason;
-use hya_tool::extension::{ExtensionEvent, members_projection, team_projection};
 use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolRegistry};
 use serde_json::json;
-use sqlx::{Connection, SqliteConnection};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -43,8 +38,6 @@ enum Script {
     PartialText,
     Write,
     Hang,
-    Gate,
-    Fail,
     Tool,
 }
 
@@ -52,7 +45,6 @@ enum Script {
 struct ScriptProvider {
     scripts: Mutex<HashMap<SessionId, Script>>,
     entered: Notify,
-    release: Notify,
     streams: Mutex<HashMap<SessionId, usize>>,
 }
 
@@ -165,12 +157,6 @@ impl Provider for ScriptProvider {
                 Ok(Box::pin(
                     stream::iter(vec![Ok(open)]).chain(stream::pending()),
                 ))
-            }
-            Some(Script::Fail) => Err(ProviderError::Decode("upstream exploded".into())),
-            Some(Script::Gate) => {
-                self.entered.notify_one();
-                self.release.notified().await;
-                Ok(text_answer(session, message))
             }
             Some(Script::Tool) => {
                 let events = FakeProvider::materialize(
@@ -355,56 +341,6 @@ impl SidecarHandle for StartingSidecar {
     }
 }
 
-#[derive(Clone)]
-struct LossSidecar {
-    loss: CancellationToken,
-    terminated: Arc<Notify>,
-    hooks: bool,
-}
-
-#[async_trait]
-impl BoundSidecarFactory for LossSidecar {
-    async fn start(&self, _: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        Ok(Box::new(self.clone()))
-    }
-}
-
-#[async_trait]
-impl SidecarHandle for LossSidecar {
-    async fn ready(&mut self) -> Result<(), CoreError> {
-        Ok(())
-    }
-    async fn shutdown(&mut self) -> Result<(), CoreError> {
-        Ok(())
-    }
-    fn is_healthy(&self) -> bool {
-        !self.loss.is_cancelled()
-    }
-    fn loss_token(&self) -> Option<CancellationToken> {
-        Some(self.loss.clone())
-    }
-    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
-        self.hooks
-            .then(|| hya_engine::HookEntry::new(Arc::new(LossSidecarHook)))
-    }
-    async fn terminate(&mut self) -> Result<(), CoreError> {
-        self.terminated.notify_one();
-        Ok(())
-    }
-}
-
-struct LossSidecarHook;
-
-impl hya_engine::NativeHook for LossSidecarHook {
-    fn id(&self) -> &str {
-        "loss-sidecar"
-    }
-
-    fn hook_points(&self) -> &[hya_engine::HookPoint] {
-        &[]
-    }
-}
-
 #[derive(Default)]
 struct BoundaryHooks {
     bind_pause: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -463,8 +399,7 @@ async fn scripted_engine_with_perm(
             perm,
             EventBus::default(),
         )
-        .with_runtime_owner(owner)
-        .with_governor(SubagentGovernor::new(SubagentLimits::default())),
+        .with_runtime_owner(owner),
     );
     let mut agent = support::agent_spec("hya-task", "hya/offline", "/tmp");
     agent.system_prompt = "x".into();
@@ -488,7 +423,7 @@ fn next_engine(engine: &SessionEngine, provider: Arc<ScriptProvider>) -> Session
     SessionEngine::new(
         engine.store().clone(),
         Arc::new(ProviderRouter::new().with(provider)),
-        support::builtin_test_runtime().runtime,
+        support::builtin_test_runtime(),
         perm,
         EventBus::default(),
     )
@@ -507,31 +442,6 @@ async fn make_session(engine: &SessionEngine, parent: Option<SessionId>, agent: 
         })
         .await
         .unwrap()
-}
-
-async fn register_main(
-    supervisor: &ResidentSupervisor,
-    engine: &SessionEngine,
-    agent: &AgentSpec,
-    root: SessionId,
-) {
-    let binding = engine.bind_runtime(&agent.workdir).unwrap();
-    let agents = engine
-        .agent_roster_for_binding(&binding, "hya-main")
-        .unwrap();
-    let resources = engine
-        .agent_resource_policy_for_binding(&binding, "hya-main")
-        .unwrap();
-    supervisor
-        .ensure_main(
-            root,
-            agent.clone(),
-            (binding, agents, resources),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
 }
 
 async fn run_prompt(
@@ -612,33 +522,6 @@ async fn open_tool_parts(engine: &SessionEngine, session: SessionId) -> usize {
         .count()
 }
 
-async fn roster_status(
-    engine: &SessionEngine,
-    root: SessionId,
-    leaf: &str,
-) -> Option<RosterStatus> {
-    team_projection(&engine.read_projection(root).await.unwrap())
-        .roster
-        .values()
-        .find(|e| hya_proto::scope::leaf(&e.handle) == leaf)
-        .map(|e| e.status)
-}
-
-async fn harness_mail_to(engine: &SessionEngine, root: SessionId, leaf: &str) -> Vec<String> {
-    let team = team_projection(&engine.read_projection(root).await.unwrap());
-    team.inboxes
-        .get(&format!("main/{leaf}"))
-        .map(|inbox| {
-            inbox
-                .iter()
-                .map(|i| &team.mail[*i])
-                .filter(|m| m.from == hya_proto::HARNESS_HANDLE)
-                .map(|m| m.body.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 async fn restore_prompt_count(engine: &SessionEngine, session: SessionId) -> usize {
     engine
         .replay(session)
@@ -652,7 +535,7 @@ async fn restore_prompt_count(engine: &SessionEngine, session: SessionId) -> usi
 async fn pending_prompt(engine: &SessionEngine, session: SessionId) -> String {
     engine
         .store()
-        .take_restart_resume_with_subagents(session, engine.runtime_owner())
+        .take_restart_resume_with_suffix(session, engine.runtime_owner(), None)
         .await
         .unwrap()
         .unwrap()
@@ -716,35 +599,6 @@ async fn stop_mid_turn(
         .await
         .unwrap();
     assert_eq!(turn.await.unwrap().unwrap(), FinishReason::Cancelled);
-}
-
-async fn hanging_member(
-    engine: &Arc<SessionEngine>,
-    supervisor: &Arc<ResidentSupervisor>,
-    provider: &ScriptProvider,
-    agent: &AgentSpec,
-    root: SessionId,
-    handle: &str,
-) -> SessionId {
-    let member = make_session(engine, Some(root), "hya-task").await;
-    provider.script(member, Script::Hang);
-    supervisor
-        .register_existing_resident(
-            root,
-            member,
-            handle.into(),
-            agent.clone(),
-            Some("work".into()),
-        )
-        .await
-        .unwrap();
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            engine.turn_active(member) && open_tool_parts(engine, member).await == 1
-        })
-        .await
-    );
-    member
 }
 
 fn tool_event_order(log: &[Envelope]) -> Vec<&Event> {
@@ -1112,412 +966,8 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
 }
 
 #[tokio::test]
-async fn drain_closes_every_session_turn_with_cause_and_archives_members() {
-    let (engine, agent, provider) = engine_with_script().await;
-    let root = make_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    provider.script(root, Script::Hang);
-    engine.admit_user_prompt(root, "lead".into()).await.unwrap();
-    let lead = {
-        let (e, a) = (engine.clone(), agent.clone());
-        tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
-    };
-    tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
-        .await
-        .unwrap();
-    register_main(&supervisor, &engine, &agent, root).await;
-    let a = hanging_member(&engine, &supervisor, &provider, &agent, root, "worker-a").await;
-    let b = hanging_member(&engine, &supervisor, &provider, &agent, root, "worker-b").await;
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            open_tool_parts(&engine, root).await == 1
-        })
-        .await
-    );
-
-    let report = supervisor
-        .drain(FinishCause::Shutdown, Duration::from_secs(5))
-        .await;
-    assert!(report.stragglers.is_empty());
-    assert_eq!(
-        report.cancelled.iter().copied().collect::<HashSet<_>>(),
-        HashSet::from([root, a, b])
-    );
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), lead)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap(),
-        FinishReason::Cancelled
-    );
-
-    for session in [root, a, b] {
-        let finishes = assistant_finishes(&engine.replay(session).await.unwrap(), session);
-        assert_eq!(
-            finishes[0].1,
-            vec![(FinishReason::Cancelled, Some(FinishCause::Shutdown))]
-        );
-        assert_eq!(open_tool_parts(&engine, session).await, 0);
-        assert!(!engine.turn_active(session));
-    }
-    let team = team_projection(&engine.read_projection(root).await.unwrap());
-    for leaf in ["worker-a", "worker-b"] {
-        assert_eq!(
-            team.archived[&format!("main/{leaf}")].reason,
-            ArchiveReason::Shutdown
-        );
-        assert!(!team.roster.contains_key(&format!("main/{leaf}")));
-    }
-    assert!(roster_status(&engine, root, "main").await.is_some());
-
-    let prompt = engine
-        .admit_user_prompt(root, "again".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        run_prompt(&engine, root, &agent, prompt).await.unwrap(),
-        FinishReason::Cancelled
-    );
-    assert_eq!(provider.streams_for(root), 1);
-}
-
-#[tokio::test]
-async fn user_cancel_does_not_broadcast_while_lead_failure_broadcasts_wrap_up() {
-    // 1. User cancel records UserCancel and sends no leader-failed mail.
-    let (engine, agent, provider) = engine_with_script().await;
-    let root = make_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    register_main(&supervisor, &engine, &agent, root).await;
-    let scout = make_session(&engine, Some(root), "hya-task").await;
-    supervisor
-        .register_existing_resident(root, scout, "scout".into(), agent.clone(), None)
-        .await
-        .unwrap();
-    provider.script(root, Script::Hang);
-    engine.admit_user_prompt(root, "lead".into()).await.unwrap();
-    let lead = {
-        let (e, a) = (engine.clone(), agent.clone());
-        tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
-    };
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            open_tool_parts(&engine, root).await == 1
-        })
-        .await
-    );
-    assert!(engine.cancel_turn(root, FinishCause::UserCancel));
-    assert_eq!(lead.await.unwrap().unwrap(), FinishReason::Cancelled);
-    assert_eq!(
-        assistant_finishes(&engine.replay(root).await.unwrap(), root)[0].1,
-        vec![(FinishReason::Cancelled, Some(FinishCause::UserCancel))]
-    );
-    assert_eq!(open_tool_parts(&engine, root).await, 0);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            !engine.turn_active(root)
-        })
-        .await
-    );
-    assert!(harness_mail_to(&engine, root, "scout").await.is_empty());
-    assert!(!engine.cancel_turn(root, FinishCause::UserCancel));
-
-    // 2. Direct lead provider failure broadcasts LEADER FAILED, never archives lead, and stays resumable.
-    let (engine, agent, provider) = engine_with_script().await;
-    let root = make_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    register_main(&supervisor, &engine, &agent, root).await;
-    let worker = make_session(&engine, Some(root), "hya-task").await;
-    provider.script(worker, Script::Gate);
-    supervisor
-        .register_existing_resident(
-            root,
-            worker,
-            "worker".into(),
-            agent.clone(),
-            Some("build".into()),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
-        .await
-        .unwrap();
-    provider.script(root, Script::Fail);
-    engine.admit_user_prompt(root, "lead".into()).await.unwrap();
-    assert!(
-        engine
-            .run_turn(root, &agent, CancellationToken::new())
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        assistant_finishes(&engine.replay(root).await.unwrap(), root)[0].1,
-        vec![(FinishReason::Error, Some(FinishCause::ProviderError))]
-    );
-    assert!(harness_mail_to(&engine, root, "worker").await[0].contains("LEADER FAILED"));
-    provider.release.notify_one();
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            provider.streams_for(worker) >= 2
-                && roster_status(&engine, root, "worker").await == Some(RosterStatus::Idle)
-        })
-        .await
-    );
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(provider.streams_for(root), 1);
-    assert!(roster_status(&engine, root, "main").await.is_some());
-    engine
-        .admit_user_prompt(root, "resume".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        engine
-            .run_turn(root, &agent, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
-
-    // 3. Failed harness-woken lead turn does not archive main either.
-    let (engine, agent, provider) = engine_with_script().await;
-    let root = make_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    register_main(&supervisor, &engine, &agent, root).await;
-    let worker = make_session(&engine, Some(root), "hya-task").await;
-    supervisor
-        .register_existing_resident(root, worker, "worker".into(), agent.clone(), None)
-        .await
-        .unwrap();
-    provider.script(root, Script::Fail);
-    engine
-        .mail_send(
-            worker,
-            MailEndpoint::Handle("main".into()),
-            MailKind::Message,
-            "halfway".into(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            !harness_mail_to(&engine, root, "worker").await.is_empty()
-                && !assistant_finishes(&engine.replay(root).await.unwrap(), root).is_empty()
-        })
-        .await
-    );
-    assert!(roster_status(&engine, root, "main").await.is_some());
-    assert_eq!(provider.streams_for(root), 1);
-}
-
-#[tokio::test]
-async fn archive_member_and_user_archive_cancel_busy_turn_with_cause_archived() {
-    for via_user_api in [false, true] {
-        let (engine, agent, provider) = engine_with_script().await;
-        let root = make_session(&engine, None, "hya-main").await;
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        register_main(&supervisor, &engine, &agent, root).await;
-        let worker = hanging_member(&engine, &supervisor, &provider, &agent, root, "worker").await;
-
-        let receipt = if via_user_api {
-            assert!(
-                engine
-                    .archive_subagent(root)
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not a subagent")
-            );
-            engine.archive_subagent(worker).await.unwrap()
-        } else {
-            supervisor
-                .archive_member(root, "worker", "no longer needed")
-                .await
-                .unwrap()
-        };
-        assert_eq!(
-            (
-                receipt.handle.as_str(),
-                receipt.session,
-                receipt.cancelled_turn
-            ),
-            ("main/worker", worker, true)
-        );
-        assert!(!engine.turn_active(worker));
-        assert_eq!(
-            assistant_finishes(&engine.replay(worker).await.unwrap(), worker)[0].1,
-            vec![(FinishReason::Cancelled, Some(FinishCause::Archived))]
-        );
-        assert_eq!(open_tool_parts(&engine, worker).await, 0);
-        let team = team_projection(&engine.read_projection(root).await.unwrap());
-        assert!(!team.roster.contains_key("main/worker"));
-        assert_eq!(
-            team.archived["main/worker"].reason,
-            ArchiveReason::ArchivedByParent
-        );
-        assert!(
-            !engine
-                .store()
-                .active_actor_ids()
-                .await
-                .unwrap()
-                .contains(&worker)
-        );
-    }
-}
-
-#[tokio::test]
-async fn interrupting_lead_or_subagent_stops_until_user_acts_and_idle_stops_nothing() {
-    // 1. Cancelling root stops all subagents, refuses lead mail, and resumes on user action.
-    let (engine, agent, provider) = engine_with_script().await;
-    let root = make_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    register_main(&supervisor, &engine, &agent, root).await;
-    let first = hanging_member(&engine, &supervisor, &provider, &agent, root, "first").await;
-    let second = hanging_member(&engine, &supervisor, &provider, &agent, root, "second").await;
-
-    assert!(engine.cancel_user_turn(root));
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            !engine.turn_active(first) && !engine.turn_active(second)
-        })
-        .await
-    );
-    for m in [first, second] {
-        assert_eq!(
-            assistant_finishes(&engine.replay(m).await.unwrap(), m)[0].1,
-            vec![(FinishReason::Cancelled, Some(FinishCause::UserCancel))]
-        );
-    }
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(
-        (
-            provider.streams_for(first),
-            provider.streams_for(second),
-            provider.streams_for(root)
-        ),
-        (1, 1, 0)
-    );
-    assert!(
-        engine
-            .mail_send(
-                root,
-                MailEndpoint::Handle("main/first".into()),
-                MailKind::Message,
-                "resume".into()
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("the user stopped `main/first`")
-    );
-    engine.resume_after_user_stop(root);
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            let team = team_projection(&engine.read_projection(root).await.unwrap());
-            provider.streams_for(first) == 2
-                && provider.streams_for(second) == 2
-                && ["main/first", "main/second"].iter().all(|h| {
-                    team.roster[*h].status == RosterStatus::Idle
-                        && team.roster[*h].resident_work.is_none()
-                })
-        })
-        .await
-    );
-    // Interrupting an idle member stops nothing; lead mail still wakes it.
-    assert!(!engine.cancel_user_turn(first) && !engine.stopped_by_user(first));
-    engine
-        .mail_send(
-            root,
-            MailEndpoint::Handle("main/first".into()),
-            MailKind::Message,
-            "next".into(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            provider.streams_for(first) == 3
-        })
-        .await
-    );
-
-    // 2. Interrupting one subagent leaves sibling running, refuses lead mail, and resumes on steer_subagent.
-    let (engine, agent, provider) = engine_with_script().await;
-    let root = make_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    register_main(&supervisor, &engine, &agent, root).await;
-    let first = hanging_member(&engine, &supervisor, &provider, &agent, root, "first").await;
-    let second = hanging_member(&engine, &supervisor, &provider, &agent, root, "second").await;
-    assert!(engine.cancel_user_turn(first));
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            !engine.turn_active(first)
-        })
-        .await
-    );
-    assert!(engine.turn_active(second));
-    assert!(
-        engine
-            .mail_send(
-                root,
-                MailEndpoint::Handle("main/first".into()),
-                MailKind::Message,
-                "go".into()
-            )
-            .await
-            .is_err()
-    );
-    engine.steer_subagent(first, "carry on").await.unwrap();
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            provider.streams_for(first) == 2
-        })
-        .await
-    );
-    assert!(engine.cancel_turn(second, FinishCause::UserCancel));
-}
-
-#[tokio::test]
-async fn stop_cancels_root_child_tools_and_shell_skipping_after_hooks() {
-    // 1. Stop cancels root + child, queues only root with interrupted subagent note.
-    let (engine, agent, provider) = engine_with_script().await;
-    let root = make_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    provider.script(root, Script::Hang);
-    engine
-        .admit_user_prompt(root, "continue".into())
-        .await
-        .unwrap();
-    let task = {
-        let (e, a) = (engine.clone(), agent.clone());
-        tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
-    };
-    register_main(&supervisor, &engine, &agent, root).await;
-    let _child = hanging_member(&engine, &supervisor, &provider, &agent, root, "worker").await;
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            open_tool_parts(&engine, root).await == 1
-        })
-        .await
-    );
-    let report = engine
-        .stop_for_restart(Duration::from_secs(2))
-        .await
-        .unwrap();
-    assert_eq!((report.cancelled.len(), report.stragglers.len()), (2, 0));
-    assert_eq!(task.await.unwrap().unwrap(), FinishReason::Cancelled);
-    let pending = engine.store().list_pending_resumes().await.unwrap();
-    assert_eq!((pending.len(), pending[0].session), (1, root));
-    supervisor
-        .drain(FinishCause::Shutdown, Duration::from_secs(2))
-        .await;
-    let prompt = pending_prompt(&engine, root).await;
-    assert!(
-        prompt.contains("bash (call ") && prompt.contains("Interrupted subagents: main/worker.")
-    );
-
-    // 2. Stop interrupts a running tool without recording ToolResult.
+async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
+    // 1. Stop interrupts a running tool without recording ToolResult.
     let provider = Arc::new(ScriptProvider::default());
     let tools = Arc::new(hya_tool_loader::builtins());
     tools
@@ -1562,7 +1012,7 @@ async fn stop_cancels_root_child_tools_and_shell_skipping_after_hooks() {
             .any(|e| matches!(e.event, Event::ToolResult { .. }))
     );
 
-    // 3. Shutdown IO error in direct shell skips after-hooks and queues shutdown restore.
+    // 2. Shutdown IO error in direct shell skips after-hooks and queues shutdown restore.
     let shell = Arc::new(ShutdownErrorShell {
         entered: Notify::new(),
     });
@@ -1751,114 +1201,6 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
 }
 
 #[tokio::test]
-async fn root_mail_and_synthesis_wakes_stopped_during_binding_own_prompt() {
-    for mail in [true, false] {
-        let (engine, agent, provider) = engine_with_script().await;
-        let root = make_session(&engine, None, "hya-main").await;
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        let binding = engine.bind_runtime(&agent.workdir).unwrap();
-        let worker_agent = engine
-            .agent_spec_for_binding(&binding, &agent, "hya-task")
-            .unwrap();
-        let agents = engine
-            .agent_roster_for_binding(&binding, "hya-task")
-            .unwrap();
-        let resources = engine
-            .agent_resource_policy_for_binding(&binding, "hya-task")
-            .unwrap();
-        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let hooks = Arc::new(BoundaryHooks {
-            bind_pause: Some((entered.clone(), release.clone())),
-            ..BoundaryHooks::default()
-        });
-        let plugin = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
-            "wake-bind",
-            vec![hya_bundle::SourceFile::new(
-                "bundle.yaml",
-                "schema_version: 2\nkind: Bundle\nidentity: { id: test/wake-bind, version: 1.0.0, publisher: test }\n",
-            )],
-        ))
-        .unwrap();
-        let catalog = hya_engine::AgentCatalog::new(Arc::new(
-            hya_bundle::BundleCatalog::from_verified_catalogs(&[&plugin, support::core_agents()])
-                .unwrap(),
-        ))
-        .unwrap();
-        engine
-            .runtime_registry()
-            .refresh(|c| {
-                c.replace_catalog(Arc::new(catalog));
-                c.upsert_sources(vec![
-                    hya_engine::RuntimeSource::new(
-                        hya_engine::RuntimeSourceId::bundle("test/wake-bind"),
-                        [1; 32],
-                        Arc::new(()),
-                        Vec::new(),
-                    )
-                    .with_hooks(hooks),
-                ])
-            })
-            .unwrap();
-        register_main(&supervisor, &engine, &agent, root).await;
-        let (worker, handle) = supervisor
-            .spawn_resident(
-                root,
-                worker_agent,
-                (binding, agents, resources, None),
-                String::new(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let (sender, to) = if mail {
-            (worker, "main".to_string())
-        } else {
-            (root, handle)
-        };
-        engine
-            .mail_send(
-                sender,
-                MailEndpoint::Handle(to),
-                MailKind::Message,
-                "wake work".into(),
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
-        let runner = engine.clone();
-        let stop =
-            tokio::spawn(async move { runner.stop_for_restart(Duration::from_secs(5)).await });
-        assert!(
-            support::poll_until(Duration::from_secs(2), || async {
-                engine.draining().is_some()
-            })
-            .await
-        );
-        release.notify_one();
-        assert!(stop.await.unwrap().unwrap().stragglers.is_empty());
-        supervisor
-            .drain(FinishCause::Shutdown, Duration::from_secs(5))
-            .await;
-        assert_eq!(
-            assistant_finishes(&engine.replay(root).await.unwrap(), root)[0].1,
-            vec![(FinishReason::Cancelled, Some(FinishCause::Shutdown))]
-        );
-        let pending = engine.store().list_pending_resumes().await.unwrap();
-        assert_eq!(
-            (
-                pending.len(),
-                pending[0].session,
-                provider.streams_for(root)
-            ),
-            (1, root, 0)
-        );
-    }
-}
-
-#[tokio::test]
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
@@ -1964,95 +1306,6 @@ async fn permission_pending_user_edit_snapshot_boundary() {
     }
 }
 
-#[tokio::test]
-async fn sidecar_loss_flushes_resident_text_and_tool_changes() {
-    for (hooks, writing) in [(false, false), (true, false), (false, true), (true, true)] {
-        let provider = Arc::new(ScriptProvider::default());
-        let tools = Arc::new(hya_tool_loader::builtins());
-        tools.remove("write");
-        let tool = Arc::new(WriteThenWait {
-            written: Notify::new(),
-        });
-        tools.register(tool.clone()).unwrap();
-        let (perm, _) = PermissionPlane::new(PermissionRules::default());
-        let (engine, mut agent) = scripted_engine_with_perm(provider.clone(), tools, perm).await;
-        let dir = support::TestDir::new("sidecar-flush");
-        agent.workdir = dir.path().into();
-        let root = make_session(&engine, None, "hya-main").await;
-        let sidecar = Arc::new(LossSidecar {
-            loss: CancellationToken::new(),
-            terminated: Arc::new(Notify::new()),
-            hooks,
-        });
-        let mut live = engine.bus().subscribe();
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        let binding = engine.bind_runtime(&agent.workdir).unwrap();
-        let resources = binding.agent_resource_policy(agent.name.as_str()).unwrap();
-        let (child, handle, _) = supervisor
-            .spawn_resident_parked(
-                root,
-                agent.clone(),
-                (binding, Arc::from([]), resources, Some(sidecar.clone())),
-                "flush".into(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        provider.script(
-            child,
-            if writing {
-                Script::Write
-            } else {
-                Script::PartialText
-            },
-        );
-        engine
-            .mail_send(
-                root,
-                MailEndpoint::parse(&handle),
-                MailKind::Message,
-                "work".into(),
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            if writing {
-                tool.written.notified().await;
-            } else {
-                loop {
-                    if matches!(live.recv().await.unwrap().event, Event::TextDelta { session, ref delta, .. } if session == child && delta == "partial answer") {
-                        break;
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-        sidecar.loss.cancel();
-        tokio::time::timeout(Duration::from_secs(5), sidecar.terminated.notified())
-            .await
-            .unwrap();
-        let events = engine.replay(child).await.unwrap();
-        supervisor.end_member(root, &handle).await.unwrap();
-        assert_eq!(
-            assistant_finishes(&events, child)[0].1[0].0,
-            FinishReason::Cancelled
-        );
-        if writing {
-            assert!(
-                events
-                    .iter()
-                    .any(|e| matches!(e.event, Event::FilesChanged { .. }))
-            );
-        } else {
-            for expected in ["partial answer", "thinking"] {
-                assert!(events.iter().any(|e| matches!(&e.event, Event::TextReplace { text, .. } | Event::ReasoningReplace { text, .. } if text == expected)));
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Resident recovery & superseded claim fencing
 // ---------------------------------------------------------------------------
@@ -2062,10 +1315,54 @@ async fn recovery_engine(store: SessionStore) -> SessionEngine {
     SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new()),
-        support::builtin_test_runtime().runtime,
+        support::builtin_test_runtime(),
         permission,
         EventBus::default(),
     )
+}
+
+/// Fence `session` for a new owner in the session-fence namespace.
+async fn acquire_fence(store: &SessionStore, session: SessionId) -> ActorClaim {
+    let owner = OwnerRunId::new();
+    let claim = store
+        .acquire_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &session.to_string(),
+            &owner.as_uuid().to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    ActorClaim {
+        actor_id: session,
+        epoch: ActorEpoch::from_storage(claim.epoch),
+        owner_run_id: owner,
+    }
+}
+
+/// Take `session`'s fence over for `owner`, the runtime owner of `store`.
+async fn take_over_fence(
+    store: &SessionStore,
+    session: SessionId,
+    owner: OwnerRunId,
+) -> ActorClaim {
+    let (claim, _) = store
+        .takeover_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &session.to_string(),
+            &owner.as_uuid().to_string(),
+            owner,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    ActorClaim {
+        actor_id: session,
+        epoch: ActorEpoch::from_storage(claim.epoch),
+        owner_run_id: owner,
+    }
 }
 
 #[tokio::test]
@@ -2076,11 +1373,8 @@ async fn stale_claim_fences_tool_and_child_mutations() {
     let engine = recovery_engine(store.clone()).await;
     let root = SessionId::new();
     let old_binding = engine.runtime_registry().bind_turn(Path::new(".")).unwrap();
-    let old_claim = store
-        .try_claim_new(root, root, OwnerRunId::new())
-        .await
-        .unwrap();
-    let recovered = store.recover_claim(root, owner).await.unwrap();
+    let old_claim = acquire_fence(&store, root).await;
+    let recovered = take_over_fence(&store, root, owner).await;
 
     for stale_event in [
         Event::ToolResult {
@@ -2091,17 +1385,15 @@ async fn stale_claim_fences_tool_and_child_mutations() {
             output: json!({"stale": true}),
             time_ms: 1,
         },
-        ExtensionEvent::MemberFinished {
+        Event::Extension {
             session: root,
-            member: MemberId::new(),
-            status: MemberRunStatus::Done,
-            summary: "late".into(),
-            child: Some(SessionId::new()),
-        }
-        .into_event(),
+            bundle: "t/bundle".into(),
+            kind: "late".into(),
+            payload: json!({}),
+        },
     ] {
         assert!(matches!(
-            engine.commit_resident_mutation(&old_claim, root, vec![stale_event]).await,
+            engine.emit_for_actor(Some(&old_claim), root, stale_event).await,
             Err(CoreError::Store(StoreError::StaleBundleClaim { claim_key, .. })) if claim_key == root.to_string()
         ));
     }
@@ -2109,360 +1401,21 @@ async fn stale_claim_fences_tool_and_child_mutations() {
         store.replay(root).await.unwrap().is_empty() && old_binding.resolve_tool("read").is_some()
     );
     engine
-        .commit_resident_mutation(
-            &recovered.claim,
+        .emit_for_actor(
+            Some(&recovered),
             root,
-            vec![Event::ToolResult {
+            Event::ToolResult {
                 session: root,
                 message: MessageId::new(),
                 part: PartId::new(),
                 call: ToolCallId::new(),
                 output: json!({"current": true}),
                 time_ms: 1,
-            }],
-        )
-        .await
-        .unwrap();
-    assert_eq!(store.replay(root).await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn queued_resident_resumes_running_aborts_and_repeat_recovery_is_idempotent() {
-    let store = SessionStore::connect_memory().await.unwrap();
-    let owner = OwnerRunId::new();
-    store.claim_runtime_owner(owner).unwrap();
-    let engine = recovery_engine(store.clone()).await;
-
-    // 1. Queued mail resumes at inbox cursor 0.
-    let (q_root, q_actor) = (SessionId::new(), SessionId::new());
-    let _q_claim = store
-        .try_claim_new(q_root, q_actor, OwnerRunId::new())
-        .await
-        .unwrap();
-    for event in [
-        ExtensionEvent::AgentRegistered {
-            session: q_root,
-            agent_session: q_actor,
-            handle: "queued-1".into(),
-            parent: Some("main".into()),
-            agent_type: AgentName::new("queued"),
-            mode: SubagentMode::Resident,
-        }
-        .into_event(),
-        ExtensionEvent::ChannelCreated {
-            session: q_root,
-            channel: "DM-1".into(),
-            kind: hya_proto::ChannelKind::Dm,
-            unit: None,
-            members: vec!["main".into(), "main/queued-1".into()],
-        }
-        .into_event(),
-        ExtensionEvent::MailSent {
-            session: q_root,
-            from: "main".into(),
-            to: MailEndpoint::Channel("DM-1".into()),
-            kind: MailKind::Message,
-            body: "queued".into(),
-        }
-        .into_event(),
-    ] {
-        store.append_event(q_root, &event).await.unwrap();
-    }
-    let q_rec = store.recover_claim(q_actor, owner).await.unwrap();
-    assert_eq!(
-        engine
-            .recover_resident_actor(&q_rec, q_root, "main/queued-1")
-            .await
-            .unwrap()
-            .work,
-        ResidentRecovery::Queued { inbox_cursor: 0 }
-    );
-
-    // 2. Running turn aborts open tool + child + assistant, keeps queued-after flag, and repeat recovery is idempotent.
-    let (r_root, r_actor) = (SessionId::new(), SessionId::new());
-    let r_claim = store
-        .try_claim_new(r_root, r_actor, OwnerRunId::new())
-        .await
-        .unwrap();
-    let (msg, member) = (MessageId::new(), MemberId::new());
-    for event in [
-        Event::MessageStarted {
-            session: r_actor,
-            message: msg,
-            role: Role::Assistant,
-            agent: None,
-            model: None,
-        },
-        Event::ToolCallRequested {
-            session: r_actor,
-            message: msg,
-            part: PartId::new(),
-            call: ToolCallId::new(),
-            name: ToolName::new("read"),
-            input: json!({"path": "README.md"}),
-            provider_data: None,
-        },
-        ExtensionEvent::MemberSpawned {
-            session: r_actor,
-            member,
-            child: Some(SessionId::new()),
-            subagent_type: AgentName::new("child"),
-            description: "running".into(),
-            depth: 2,
-            directive: String::new(),
-            tool_call: None,
-        }
-        .into_event(),
-        ExtensionEvent::MemberStatusChanged {
-            session: r_actor,
-            member,
-            status: MemberRunStatus::Running,
-        }
-        .into_event(),
-    ] {
-        store.append_event(r_actor, &event).await.unwrap();
-    }
-    for event in [
-        ExtensionEvent::AgentRegistered {
-            session: r_root,
-            agent_session: r_actor,
-            handle: "running-1".into(),
-            parent: Some("main".into()),
-            agent_type: AgentName::new("running"),
-            mode: SubagentMode::Resident,
-        }
-        .into_event(),
-        ExtensionEvent::ChannelCreated {
-            session: r_root,
-            channel: "DM-1".into(),
-            kind: hya_proto::ChannelKind::Dm,
-            unit: None,
-            members: vec!["main".into(), "main/running-1".into()],
-        }
-        .into_event(),
-        ExtensionEvent::MailSent {
-            session: r_root,
-            from: "main".into(),
-            to: MailEndpoint::Channel("DM-1".into()),
-            kind: MailKind::Message,
-            body: "running".into(),
-        }
-        .into_event(),
-    ] {
-        store.append_event(r_root, &event).await.unwrap();
-    }
-    engine
-        .commit_resident_mutation(
-            &r_claim,
-            r_root,
-            vec![
-                ExtensionEvent::ResidentWorkStarted {
-                    session: r_root,
-                    actor_session: r_actor,
-                    handle: "main/running-1".into(),
-                    epoch: r_claim.epoch,
-                    inbox_through: 1,
-                }
-                .into_event(),
-                ExtensionEvent::AgentActivityChanged {
-                    session: r_root,
-                    handle: "main/running-1".into(),
-                    status: RosterStatus::Busy,
-                    current_task: Some("mail".into()),
-                }
-                .into_event(),
-            ],
-        )
-        .await
-        .unwrap();
-    store
-        .append_event(
-            r_root,
-            &ExtensionEvent::MailSent {
-                session: r_root,
-                from: "main".into(),
-                to: MailEndpoint::Channel("DM-1".into()),
-                kind: MailKind::Message,
-                body: "after".into(),
-            }
-            .into_event(),
-        )
-        .await
-        .unwrap();
-
-    let r_rec = store.recover_claim(r_actor, owner).await.unwrap();
-    assert_eq!(
-        engine
-            .recover_resident_actor(&r_rec, r_root, "main/running-1")
-            .await
-            .unwrap()
-            .work,
-        ResidentRecovery::AbortedRunning {
-            inbox_cursor: 1,
-            queued_after: true
-        }
-    );
-    let proj_after = store.read_projection(r_root).await.unwrap();
-    let team_after = team_projection(&proj_after);
-    let entry = &team_after.roster["main/running-1"];
-    assert_eq!(
-        (
-            entry.status,
-            entry.resident_cursor,
-            entry.resident_work.is_none()
-        ),
-        (RosterStatus::Failed, 1, true)
-    );
-    let actor_proj = store.read_projection(r_actor).await.unwrap();
-    assert_eq!(
-        members_projection(&actor_proj)[0].status,
-        MemberRunStatus::Cancelled
-    );
-    assert_eq!(
-        actor_proj.session.messages.last().unwrap().finish,
-        Some(FinishReason::Cancelled)
-    );
-
-    // Repeating recovery emits no duplicate Failed status and keeps projection identical.
-    let r_rec2 = store.recover_claim(r_actor, owner).await.unwrap();
-    assert_eq!(
-        engine
-            .recover_resident_actor(&r_rec2, r_root, "main/running-1")
-            .await
-            .unwrap()
-            .work,
-        ResidentRecovery::Queued { inbox_cursor: 1 }
-    );
-    assert_eq!(store.read_projection(r_root).await.unwrap(), proj_after);
-    assert_eq!(
-        store
-            .replay(r_root)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|e| matches!(
-                ExtensionEvent::from_event(&e.event),
-                Some(ExtensionEvent::AgentActivityChanged {
-                    status: RosterStatus::Failed,
-                    ..
-                })
-            ))
-            .count(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn resident_recovery_rolls_back_actor_and_root_failure_atomically() {
-    let dir = support::TestDir::new("recovery-atomic");
-    let db = dir
-        .path()
-        .join("sessions.db")
-        .to_string_lossy()
-        .into_owned();
-    let store = SessionStore::connect(&db).await.unwrap();
-    let owner = OwnerRunId::new();
-    store.claim_runtime_owner(owner).unwrap();
-    let engine = recovery_engine(store.clone()).await;
-    let (root, actor, handle) = (SessionId::new(), SessionId::new(), "main/recovery-atomic-1");
-    let old_claim = store
-        .try_claim_new(root, actor, OwnerRunId::new())
-        .await
-        .unwrap();
-    for event in [
-        ExtensionEvent::AgentRegistered {
-            session: root,
-            agent_session: actor,
-            handle: "recovery-atomic-1".into(),
-            parent: Some("main".into()),
-            agent_type: AgentName::new("resident"),
-            mode: SubagentMode::Resident,
-        }
-        .into_event(),
-        ExtensionEvent::ChannelCreated {
-            session: root,
-            channel: "DM-1".into(),
-            kind: hya_proto::ChannelKind::Dm,
-            unit: None,
-            members: vec!["main".into(), handle.into()],
-        }
-        .into_event(),
-        ExtensionEvent::MailSent {
-            session: root,
-            from: "main".into(),
-            to: MailEndpoint::Channel("DM-1".into()),
-            kind: MailKind::Message,
-            body: "recovery".into(),
-        }
-        .into_event(),
-    ] {
-        store.append_event(root, &event).await.unwrap();
-    }
-    store
-        .append_event(
-            actor,
-            &Event::MessageStarted {
-                session: actor,
-                message: MessageId::new(),
-                role: Role::Assistant,
-                agent: None,
-                model: None,
             },
         )
         .await
         .unwrap();
-    engine
-        .commit_resident_mutation(
-            &old_claim,
-            root,
-            vec![
-                ExtensionEvent::ResidentWorkStarted {
-                    session: root,
-                    actor_session: actor,
-                    handle: handle.into(),
-                    epoch: old_claim.epoch,
-                    inbox_through: 1,
-                }
-                .into_event(),
-                ExtensionEvent::AgentActivityChanged {
-                    session: root,
-                    handle: handle.into(),
-                    status: RosterStatus::Busy,
-                    current_task: Some("mail".into()),
-                }
-                .into_event(),
-            ],
-        )
-        .await
-        .unwrap();
-
-    let recovered = store.recover_claim(actor, owner).await.unwrap();
-    let (root_before, actor_before) = (
-        store.replay(root).await.unwrap(),
-        store.replay(actor).await.unwrap(),
-    );
-    let mut conn = SqliteConnection::connect(&format!("sqlite://{db}"))
-        .await
-        .unwrap();
-    sqlx::query(&format!(
-        "CREATE TRIGGER test_recovery_fail BEFORE INSERT ON event_log \
-         WHEN instr(NEW.payload, '\"kind\":\"agent_activity_changed\"') > 0 \
-         AND instr(NEW.payload, '\"session\":\"{root}\"') > 0 \
-         AND instr(NEW.payload, '\"current_task\":\"aborted by resident recovery\"') > 0 \
-         BEGIN SELECT RAISE(ABORT, 'test recovery root failure'); END;"
-    ))
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    assert!(
-        engine
-            .recover_resident_actor(&recovered, root, handle)
-            .await
-            .is_err()
-    );
-    assert_eq!(store.replay(root).await.unwrap(), root_before);
-    assert_eq!(store.replay(actor).await.unwrap(), actor_before);
-    assert!(store.validate_actor_claim(&recovered.claim).await.is_ok());
+    assert_eq!(store.replay(root).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2564,20 +1517,51 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
             reasoning: None,
         };
         let root = make_session(&engine, None, "hya-main").await;
-        let root_turn = engine.try_begin_turn(root).unwrap();
         let child = make_session(&engine, Some(root), "hya-task").await;
-        let supervisor = ResidentSupervisor::start(engine.clone());
+        let claim = acquire_fence(&store, child).await;
         let mut live = engine.bus().subscribe();
-        supervisor
-            .register_existing_resident(
-                root,
+        let binding = engine
+            .bind_session_runtime(root, Path::new("/tmp"))
+            .await
+            .unwrap();
+        let agents = engine
+            .agent_roster_for_binding(&binding, "hya-task")
+            .unwrap();
+        let resources = engine
+            .agent_resource_policy_for_binding(&binding, "hya-task")
+            .unwrap();
+        let prompt = engine
+            .admit_user_prompt_with_binding(
+                Some(&claim),
                 child,
-                "worker-1".into(),
-                agent,
-                Some("stream".into()),
+                "stream".into(),
+                &binding,
+                "hya-task",
             )
             .await
             .unwrap();
+        let turn = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                engine
+                    .run_driven_turn(
+                        child,
+                        DrivenTurn {
+                            agent,
+                            binding,
+                            resolved: Some((agents, resources)),
+                            claim: Some(claim),
+                            guidance: None,
+                            route: None,
+                            lease: None,
+                            admitted_prompt: Some(prompt),
+                        },
+                        &FencedSidecars::default(),
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
         tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
             .await
             .unwrap();
@@ -2647,7 +1631,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         }).await.unwrap();
         let owner = OwnerRunId::new();
         other.claim_runtime_owner(owner).unwrap();
-        other.recover_claim(child, owner).await.unwrap();
+        take_over_fence(&other, child, owner).await;
         let (before_child, before_root) = (
             store.replay(child).await.unwrap(),
             store.replay(root).await.unwrap(),
@@ -2687,22 +1671,48 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
             },
         }));
         drop(tx);
-        assert!(
-            support::poll_until(Duration::from_secs(2), || async {
-                !engine.turn_active(child) && supervisor.episode_count() == 0
-            })
+        // The superseded writer's turn ends without another append.
+        let _ = tokio::time::timeout(Duration::from_secs(5), turn)
             .await
-        );
+            .unwrap();
         let (after_child, after_root) = (
             store.replay(child).await.unwrap(),
             store.replay(root).await.unwrap(),
         );
-        engine.begin_drain(FinishCause::Shutdown);
-        drop(root_turn);
-        supervisor
-            .drain(FinishCause::Shutdown, Duration::from_secs(5))
-            .await;
         assert_eq!(dispatches.load(Ordering::SeqCst), 0);
         assert_eq!((after_child, after_root), (before_child, before_root));
     }
+}
+
+/// Holds work of its own on every `turn.stop`, like a bundle with a member
+/// that owes a turn.
+struct HoldingStop;
+
+#[async_trait]
+impl hya_runtime_abi::NativeHook for HoldingStop {
+    fn id(&self) -> &str {
+        "holding-stop"
+    }
+    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+        &[hya_runtime_abi::HookPoint::TurnStop]
+    }
+    async fn turn_stop(
+        &self,
+        _input: hya_runtime_abi::NativeTurnStopInput,
+    ) -> Result<bool, hya_runtime_abi::HostError> {
+        Ok(true)
+    }
+}
+
+/// A stop that only held a hook's own work still took effect.
+#[tokio::test]
+async fn a_stop_that_held_only_hook_work_reports_it_took_effect() {
+    let (engine, _agent, _provider) = engine_with_script().await;
+    let session = make_session(&engine, None, "hya-task").await;
+    assert!(
+        !engine.stop_user_turn(session).await,
+        "nothing ran and nothing was held"
+    );
+    let engine = Arc::unwrap_or_clone(engine).with_hooks(Arc::new(HoldingStop));
+    assert!(engine.stop_user_turn(session).await);
 }

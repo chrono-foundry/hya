@@ -449,13 +449,13 @@ path = "crates/hya-e2e/tests/it/p43_store_robustness.rs"
 id = "I.nested"
 title = "nested spawn tree (in-process)"
 track = "I"
-path = "crates/hya-app/tests/it/nested_spawn_tree.rs"
+path = "bundles/builtin/multi-agent/native/tests/it/nested_spawn_tree.rs"
 
 [[scenario]]
 id = "I.subagent"
 title = "subagent/resident core"
 track = "I"
-path = "crates/hya-engine/tests/it/subagent_lifecycle.rs"
+path = "bundles/builtin/multi-agent/native/tests/it/resident_lifecycle.rs"
 
 [[scenario]]
 id = "I.v2_api"
@@ -521,15 +521,15 @@ reason = "never defined — same as T1.1; the tier list it came from was not com
 
 [[retired]]
 id = "T2.10"
-reason = "the explicit swarm `join` tool was removed by ADR-0016's simplified channel plane; channel membership rules live in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs)"
+reason = "the explicit swarm `join` tool was removed by ADR-0016's simplified channel plane; channel membership rules live in Track I (bundles/builtin/multi-agent/native/tests/it/team_mail.rs)"
 
 [[retired]]
 id = "T2.11"
-reason = "the explicit swarm `leave` tool was removed by ADR-0016's simplified channel plane; channel delivery and policy denial live in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs) and Track P T2.25"
+reason = "the explicit swarm `leave` tool was removed by ADR-0016's simplified channel plane; channel delivery and policy denial live in Track I (bundles/builtin/multi-agent/native/tests/it/mail_routing.rs) and Track P T2.25"
 
 [[retired]]
 id = "T2.12"
-reason = "cross-unit channel isolation is enforced and exhaustively tested in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs); Track P covers installed channel policy enforcement in T2.25"
+reason = "cross-unit channel isolation is enforced and exhaustively tested in Track I (bundles/builtin/multi-agent/native/tests/it/mail_routing.rs); Track P covers installed channel policy enforcement in T2.25"
 
 [[retired]]
 id = "T2.18"
@@ -568,13 +568,19 @@ track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
 
 [[scenario]]
+id = "T2.59"
+title = "bare serve and exec start no native service and offer no multi-agent tool; the full set starts hya/multi-agent's service"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
 id = "T2.60"
 title = "the `!` command is hya/direct-shell's: shell turns refused when it is disabled or under --bare, run with only it on a bare profile"
 track = "P"
 path = "crates/hya-e2e/tests/it/p01_core_session.rs"
 
 [[scenario]]
-id = "T2.59"
+id = "T2.61"
 title = "bare plus one provider bundle against fake wire streams (Anthropic, Google, Responses, stored Codex OAuth, Grok; disabled bundle leaves its provider unsupported)"
 track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"

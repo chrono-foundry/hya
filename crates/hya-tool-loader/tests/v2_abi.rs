@@ -229,6 +229,7 @@ impl HostTurnRunner for MockHostRuntime {
             finish_reason: Some(FinishReason::Stop),
             output_text: format!("goal-turn: {}", request.prompt.unwrap_or_default()),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -243,6 +244,7 @@ impl HostTurnRunner for MockHostRuntime {
             finish_reason: Some(FinishReason::Stop),
             output_text: request.prompt,
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -625,11 +627,13 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         })
         .await?;
     assert!(permit.is_some());
-    hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
-        session,
-        cause: hya_proto::FinishCause::UserCancel,
-    })
-    .await?;
+    assert!(
+        hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
+            session,
+            cause: hya_proto::FinishCause::UserCancel,
+        })
+        .await?
+    );
     assert!(
         hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
             session,
@@ -639,18 +643,10 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         .is_err()
     );
     assert!(matches!(
-        hook.session_close(hya_runtime_abi::NativeSessionCloseInput {
-            session,
-            kind: hya_runtime_abi::SessionCloseKind::Delete,
-        })
+        hook.session_close(hya_runtime_abi::NativeSessionCloseInput { session })
         .await,
-        Err(HostError::PermissionDenied(_))
+        Err(HostError::PermissionDenied(message)) if message == format!("probe refuses {session}")
     ));
-    hook.session_close(hya_runtime_abi::NativeSessionCloseInput {
-        session,
-        kind: hya_runtime_abi::SessionCloseKind::Archive,
-    })
-    .await?;
     assert_eq!(
         hook.headless_run(hya_runtime_abi::NativeHeadlessRunInput {
             session,
@@ -669,12 +665,28 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         hook.runtime_restored().await,
         Err(HostError::Unavailable("probe restored".into()))
     );
+    // A synchronous observer runs inside the bundle's runtime bridge too.
+    hook.on_event(&Envelope {
+        seq: EventSeq(1),
+        ts_millis: 1,
+        event: Event::SessionMetadataSet {
+            session,
+            metadata: json!({}),
+        },
+    });
     assert_eq!(
         regs.projection_reducers[0].observed_bundles(),
         ["hya/observed"]
     );
     assert!(regs.tools[0].ends_turn());
-    assert!(regs.tools[0].suppresses_notices());
+    assert_eq!(
+        regs.tools[0].notices(&json!({"more": true})),
+        hya_tool::Notices::NotInRound
+    );
+    assert_eq!(
+        regs.tools[0].notices(&json!({})),
+        hya_tool::Notices::NotInResult
+    );
 
     // NativeBundleApiHandler
     let api_reply = regs.api_handlers[0]
@@ -708,6 +720,10 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
     assert_eq!(ext_state, json!({"count": 1, "kinds": ["started"]}));
 
     // UriSchemaHandler
+    assert_eq!(
+        regs.uri_schema_handlers[0].description(),
+        "fixture channels"
+    );
     let uri_ctx = UriResolveCtx {
         session: Some(session),
         actor_claim: None,

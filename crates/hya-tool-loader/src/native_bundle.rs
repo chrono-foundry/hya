@@ -93,8 +93,8 @@ impl Tool for NativeTool {
         self.inner.ends_turn()
     }
 
-    fn suppresses_notices(&self) -> bool {
-        self.inner.suppresses_notices()
+    fn notices(&self, output: &Value) -> hya_tool::Notices {
+        self.inner.notices(output)
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
@@ -876,7 +876,7 @@ mod tests {
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         let deps = executable.parent().ok_or("test binary has no parent")?;
         let filename = format!(
-            "{}hya_multi_agent{}",
+            "{}hya_hashline{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         );
@@ -887,13 +887,13 @@ mod tests {
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let extracted = directory.join(&filename);
         let Some(super::LibrarySource::Local(built)) =
-            super::library_source(deps, &filename, "hya_multi_agent")
+            super::library_source(deps, &filename, "hya_hashline")
         else {
-            return Err("cargo test builds the multi-agent library".into());
+            return Err("cargo test builds the hashline library".into());
         };
         std::fs::copy(&built[0], &extracted).map_err(|error| error.to_string())?;
 
-        let _ = super::load_extracted("hya_multi_agent", &extracted);
+        let _ = super::load_extracted("hya_hashline", &extracted);
         assert!(
             !extracted.exists(),
             "extracted library must not outlive loading"

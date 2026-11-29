@@ -1,43 +1,39 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_bundle::{ApiMethod, ApiScope, Bundle, PreparedAgent};
+use hya_bundle::{Bundle, PreparedAgent};
 use hya_proto::{
-    ActorClaim, ActorEpoch, AgentName, Envelope, Event, EventSeq, FinishReason, MailEndpoint,
-    MemberId, MemberRunStatus, Message, MessageId, ModelRef, OwnerRunId, PartId, Projection,
-    ProjectionReducerRegistry, Role, SessionId, SessionKind, SubagentMode, ToolCallId, now_millis,
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
+    OwnerRunId, PartId, Projection, ProjectionReducerRegistry, Role, SessionId, SessionKind,
+    now_millis,
 };
 use hya_runtime_abi::{
     BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
     BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext, ExtensionKind,
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
     HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler as _,
-    NativeBundleApiRequest, NativeHook as _, NativeService as _, NativeSessionLifecycleInput,
-    ProjectionReducer as _, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
-    TurnStartRequest, TurnStatus,
+    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, ProjectionReducer as _,
+    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
+    TurnStatus,
 };
-use hya_tool::extension::{BUNDLE_MULTI_AGENT, ExtensionEvent, MultiAgentExtensionState};
-use hya_tool::{
-    AgentDef, ArchiveReason, ArchiveReceipt, MailReceipt, PermissionModel, PermissionPlane,
-    PermissionRules, ReportOutcome, Tool, ToolCtx, WaitMode, WaitSpec, WaitWake,
-};
+use hya_tool::{AgentDef, PermissionModel, PermissionPlane, PermissionRules, Tool, ToolCtx};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::model::{
+    AgentArchived, AgentRegistered, ArchiveReason, BUNDLE_ID as BUNDLE_MULTI_AGENT, Fact,
+    HandoffCommitted, SubagentMode,
+};
 use crate::{
     ArchiveTool, ArchivedAgentRow, HandleNamer, HandleRng, ListAgentsTool, MAX_SUBAGENT_DEPTH,
-    MULTI_AGENT_BUNDLE_ID, MultiAgentBundleApiHandler, MultiAgentLifecycleHook,
-    MultiAgentProjectionReducer, MultiAgentService, SearchAgentTool, SubagentGovernor,
-    SubagentLimits, TaskTool, TeamCheckpoint, TerminalHandoffOptions, acquire_actor_claim,
-    build_handoff_messages, decode_multi_agent_projection, generate_terminal_handoff,
+    SearchAgentTool, SubagentGovernor, SubagentLimits, TaskTool, TeamCheckpoint,
+    TerminalHandoffOptions, acquire_actor_claim, build_handoff_messages, generate_terminal_handoff,
     list_active_actor_claims, load_team_checkpoint, mint_leaf, operator_names, read_actor_claim,
-    recover_stale_actor_claims, release_actor_claim, renew_actor_claim, resolve_member_target,
-    save_team_checkpoint, team_leaves,
+    recover_stale_actor_claims, release_actor_claim, renew_actor_claim, save_team_checkpoint,
 };
 
 struct MockHost {
@@ -47,8 +43,6 @@ struct MockHost {
     state: Mutex<HashMap<(String, String, String), BundleStateEntry>>,
     claims: Mutex<HashMap<(String, String), BundleClaimLease>>,
     model_reply: Mutex<Option<Result<String, HostError>>>,
-    archive_result: Mutex<Option<Result<ArchiveReceipt, HostError>>>,
-    steer_result: Mutex<Option<Result<MailReceipt, HostError>>>,
     bundle_cfg: Mutex<Value>,
 }
 
@@ -62,8 +56,6 @@ impl MockHost {
             state: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
             model_reply: Mutex::new(None),
-            archive_result: Mutex::new(None),
-            steer_result: Mutex::new(None),
             bundle_cfg: Mutex::new(Value::Null),
         }
     }
@@ -129,7 +121,7 @@ impl hya_proto::ProjectionReducer for LocalReducerBridge {
         kind: &str,
         payload: &Value,
     ) {
-        let reducer = MultiAgentProjectionReducer;
+        let reducer = crate::fold::TeamReducer;
         let state = projection
             .extensions
             .entry(BUNDLE_MULTI_AGENT.to_string())
@@ -183,7 +175,7 @@ impl HostSessionStore for MockHost {
         if let Some(claim) = claim {
             let claims = self.claims.lock().unwrap();
             let active = claims.get(&(
-                MULTI_AGENT_BUNDLE_ID.to_string(),
+                hya_runtime_abi::SESSION_FENCE_CLAIMS.to_string(),
                 claim.actor_id.to_string(),
             ));
             let valid = active.is_some_and(|lease| {
@@ -441,6 +433,7 @@ impl HostTurnRunner for MockHost {
             finish_reason: Some(FinishReason::Stop),
             output_text: String::new(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -455,6 +448,7 @@ impl HostTurnRunner for MockHost {
             finish_reason: Some(FinishReason::Stop),
             output_text: String::new(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -472,34 +466,6 @@ impl HostTurnRunner for MockHost {
 
     async fn turn_status(&self, _session: SessionId) -> Result<TurnStatus, HostError> {
         Ok(TurnStatus::Idle)
-    }
-
-    async fn archive_subagent(&self, _child: SessionId) -> Result<ArchiveReceipt, HostError> {
-        self.archive_result
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| {
-                Err(HostError::InvalidInput(
-                    "subagents are not supervised by this process".into(),
-                ))
-            })
-    }
-
-    async fn steer_subagent(
-        &self,
-        _child: SessionId,
-        _text: &str,
-    ) -> Result<MailReceipt, HostError> {
-        self.steer_result
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| {
-                Err(HostError::PermissionDenied(
-                    "mail authorization rejected".into(),
-                ))
-            })
     }
 }
 
@@ -698,116 +664,6 @@ fn handle_namer_mints_unique_leaves_and_releases_reservations() {
     assert_eq!(namer.reserved_count(root), 0);
 }
 
-#[test]
-fn projection_reducer_folds_full_multi_agent_lifecycle() {
-    let reducer = MultiAgentProjectionReducer;
-    let root = SessionId::new();
-    let child = SessionId::new();
-    let member = MemberId::new();
-    let mut state = reducer.initial_state();
-
-    let events = vec![
-        ExtensionEvent::MemberSpawned {
-            session: root,
-            member,
-            child: Some(child),
-            subagent_type: AgentName::new("hya-task"),
-            description: "unit task".into(),
-            depth: 1,
-            directive: "do unit".into(),
-            tool_call: Some(ToolCallId::new()),
-        },
-        ExtensionEvent::AgentRegistered {
-            session: root,
-            agent_session: child,
-            handle: "hya-task-amiya".into(),
-            parent: Some("main".into()),
-            agent_type: AgentName::new("hya-task"),
-            mode: SubagentMode::Resident,
-        },
-        ExtensionEvent::ResidentWorkStarted {
-            session: root,
-            actor_session: child,
-            handle: "main/hya-task-amiya".into(),
-            epoch: ActorEpoch::from_storage(1),
-            inbox_through: 3,
-        },
-        ExtensionEvent::AgentHeartbeat {
-            session: root,
-            handle: "main/hya-task-amiya".into(),
-            heartbeat_ms: 42_000,
-        },
-        ExtensionEvent::ResidentWorkFinished {
-            session: root,
-            handle: "main/hya-task-amiya".into(),
-            epoch: ActorEpoch::from_storage(1),
-            inbox_through: 3,
-        },
-        ExtensionEvent::SubagentReported {
-            session: root,
-            member,
-            child,
-            handle: "main/hya-task-amiya".into(),
-            outcome: ReportOutcome::Done,
-            report: "finished cleanly".into(),
-        },
-        ExtensionEvent::HandoffCommitted {
-            session: root,
-            handle: "main/hya-task-amiya".into(),
-            generation: 1,
-            doc: "1. Goal - unit\n".into(),
-            degraded: false,
-        },
-        ExtensionEvent::AgentArchived {
-            session: root,
-            handle: "main/hya-task-amiya".into(),
-            child,
-            reason: ArchiveReason::Reported,
-        },
-    ];
-
-    for (idx, ext) in events.into_iter().enumerate() {
-        let Event::Extension {
-            session,
-            bundle,
-            kind,
-            payload,
-        } = ext.into_event()
-        else {
-            panic!("expected extension event");
-        };
-        reducer
-            .apply(
-                &mut state,
-                &ExtensionEventContext {
-                    session,
-                    seq: EventSeq((idx as u64) + 1),
-                    ts_millis: 1000,
-                    bundle,
-                    kind,
-                    payload,
-                },
-            )
-            .unwrap();
-    }
-
-    let decoded: MultiAgentExtensionState = serde_json::from_value(state).unwrap();
-    assert_eq!(decoded.members.len(), 1);
-    assert_eq!(decoded.members[0].status, MemberRunStatus::Done);
-    assert_eq!(decoded.members[0].summary, "finished cleanly");
-    assert!(decoded.roster.is_empty());
-    assert!(decoded.archived.contains_key("main/hya-task-amiya"));
-    assert_eq!(decoded.handoff.as_ref().unwrap().generation, 1);
-
-    let mut proj = Projection::default();
-    proj.extensions.insert(
-        BUNDLE_MULTI_AGENT.to_string(),
-        serde_json::to_value(&decoded).unwrap(),
-    );
-    assert_eq!(decode_multi_agent_projection(&proj), decoded);
-    assert!(team_leaves(&proj).contains("hya-task-amiya"));
-}
-
 #[tokio::test]
 async fn actor_claims_fencing_recovery_and_checkpoints_persist_via_host_storage() {
     let host = Arc::new(MockHost::new());
@@ -943,229 +799,12 @@ async fn terminal_handoff_supports_model_and_deterministic_degraded_fallback() {
 }
 
 #[tokio::test]
-async fn service_lifecycle_bundle_api_and_wait_work_over_host_runtime() {
-    let host = Arc::new(MockHost::new());
-    *host.bundle_cfg.lock().unwrap() = json!({
-        "subagents": { "max_concurrency": 12, "per_run_budget": 64 }
-    });
-    let service = Arc::new(MultiAgentService::new());
-    assert!(!service.health().await.healthy);
-    service.start(host.clone()).await.unwrap();
-    assert!(service.health().await.healthy);
-    assert_eq!(service.governor().limits().max_concurrency, 12);
-    assert_eq!(service.governor().limits().per_run_budget, 64);
-
-    let root = SessionId::new();
-    let child = SessionId::new();
-    host.seed_session(root, None, "hya-main");
-    host.seed_session(child, Some(root), "hya-task");
-
-    let (lease, _member) = service
-        .register_resident_actor(
-            host.as_ref(),
-            root,
-            root,
-            "main",
-            child,
-            "hya-task-suzuran",
-            AgentName::new("hya-task"),
-            "investigate".into(),
-            1,
-            "check files".into(),
-        )
-        .await
-        .unwrap();
-
-    // Target resolution handles session id, full handle, and leaf.
-    let proj = host.read_projection(root).await.unwrap();
-    assert_eq!(
-        resolve_member_target(&proj, root, "main", "hya-task-suzuran")
-            .unwrap()
-            .session,
-        child
-    );
-
-    let api = MultiAgentBundleApiHandler::new(Arc::clone(&service));
-    assert_eq!(api.id(), MULTI_AGENT_BUNDLE_ID);
-    assert_eq!(api.endpoints().len(), 6);
-
-    // GET /members (session-scoped)
-    let members_reply = api
-        .handle(NativeBundleApiRequest {
-            api: "list_members".into(),
-            method: ApiMethod::Get,
-            scope: ApiScope::Session,
-            path: "/members".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: Value::Null,
-            session: Some(root),
-        })
-        .await
-        .unwrap();
-    assert_eq!(members_reply.status, 200);
-    assert_eq!(members_reply.body["members"].as_array().unwrap().len(), 1);
-    assert_eq!(members_reply.body["roster"].as_array().unwrap().len(), 1);
-
-    // GET /members (global-scoped via ?session=...)
-    let global_members = api
-        .handle(NativeBundleApiRequest {
-            api: "list_members_global".into(),
-            method: ApiMethod::Get,
-            scope: ApiScope::Global,
-            path: "/members".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::from([("session".into(), root.to_string())]),
-            body: Value::Null,
-            session: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(global_members.status, 200);
-    assert_eq!(global_members.body["members"].as_array().unwrap().len(), 1);
-
-    // POST /archive (unsupervised -> 400 invalid_argument)
-    let err_archive = api
-        .handle(NativeBundleApiRequest {
-            api: "archive_subagent".into(),
-            method: ApiMethod::Post,
-            scope: ApiScope::Session,
-            path: "/archive".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: json!({}),
-            session: Some(child),
-        })
-        .await
-        .unwrap();
-    assert_eq!(err_archive.status, 400);
-    assert_eq!(err_archive.body["error"]["code"], json!("invalid_argument"));
-
-    // POST /archive (success)
-    *host.archive_result.lock().unwrap() = Some(Ok(ArchiveReceipt {
-        handle: "main/hya-task-suzuran".into(),
-        session: child,
-        cancelled_turn: true,
-        descendants: vec![],
-    }));
-    let ok_archive = api
-        .handle(NativeBundleApiRequest {
-            api: "archive_subagent".into(),
-            method: ApiMethod::Post,
-            scope: ApiScope::Session,
-            path: "/archive".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: json!({}),
-            session: Some(child),
-        })
-        .await
-        .unwrap();
-    assert_eq!(ok_archive.status, 200);
-    assert_eq!(ok_archive.body["handle"], json!("main/hya-task-suzuran"));
-    assert_eq!(ok_archive.body["cancelledTurn"], json!(true));
-
-    // POST /steer (empty text -> 400 invalid_argument)
-    let empty_steer = api
-        .handle(NativeBundleApiRequest {
-            api: "steer_subagent".into(),
-            method: ApiMethod::Post,
-            scope: ApiScope::Session,
-            path: "/steer".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: json!({ "text": "   " }),
-            session: Some(child),
-        })
-        .await
-        .unwrap();
-    assert_eq!(empty_steer.status, 400);
-
-    // POST /steer (permission denied -> 403 permission_denied)
-    let denied_steer = api
-        .handle(NativeBundleApiRequest {
-            api: "steer_subagent".into(),
-            method: ApiMethod::Post,
-            scope: ApiScope::Session,
-            path: "/steer".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: json!({ "text": "continue" }),
-            session: Some(child),
-        })
-        .await
-        .unwrap();
-    assert_eq!(denied_steer.status, 403);
-    assert_eq!(
-        denied_steer.body["error"]["code"],
-        json!("permission_denied")
-    );
-
-    // POST /steer (success)
-    *host.steer_result.lock().unwrap() = Some(Ok(MailReceipt {
-        from: "main".into(),
-        to: MailEndpoint::Channel("DM-12345678".into()),
-        recipients: 1,
-    }));
-    let ok_steer = api
-        .handle(NativeBundleApiRequest {
-            api: "steer_subagent".into(),
-            method: ApiMethod::Post,
-            scope: ApiScope::Session,
-            path: "/steer".into(),
-            path_params: BTreeMap::new(),
-            query: BTreeMap::new(),
-            body: json!({ "text": "continue" }),
-            session: Some(child),
-        })
-        .await
-        .unwrap();
-    assert_eq!(ok_steer.status, 200);
-    assert_eq!(ok_steer.body["from"], json!("main"));
-
-    // Archive actor via service and verify wait sees nothing left to wait for.
-    let handoff = service
-        .commit_actor_archive(
-            host.as_ref(),
-            &lease,
-            "main/hya-task-suzuran",
-            ArchiveReason::Reported,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(handoff.degraded);
-    let wait_out = service
-        .wait_for_members(
-            host.as_ref(),
-            root,
-            WaitSpec {
-                targets: Vec::new(),
-                mode: WaitMode::Any,
-                timeout: std::time::Duration::from_millis(50),
-                wake_on_mail: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(wait_out.woke_by, WaitWake::NothingToWaitFor);
-
-    // Lifecycle hook clears session state cleanly.
-    let hook = MultiAgentLifecycleHook::new(Arc::clone(&service));
-    hook.session_end(NativeSessionLifecycleInput { session: root })
-        .await
-        .unwrap();
-
-    service.stop().await.unwrap();
-    assert!(!service.health().await.healthy);
-}
-
-#[tokio::test]
 async fn native_tools_validate_schemas_and_execute() {
+    let supervisor = crate::Supervisor::new();
     let list = ListAgentsTool;
-    let task = TaskTool;
-    let search = SearchAgentTool::new(Arc::new(MultiAgentService::new()));
-    let archive = ArchiveTool;
+    let task = TaskTool::new(Arc::clone(&supervisor));
+    let search = SearchAgentTool::new(Arc::clone(&supervisor));
+    let archive = ArchiveTool::new(supervisor);
     assert_eq!(list.name(), "list_agents");
     assert_eq!(task.name(), "task");
     assert_eq!(search.name(), "search_agent");
@@ -1227,15 +866,14 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
     ] {
         host.push_event(
             root,
-            ExtensionEvent::AgentRegistered {
-                session: root,
+            Fact::AgentRegistered(AgentRegistered {
                 agent_session,
                 handle: handle.into(),
                 parent: Some(parent.into()),
                 agent_type: AgentName::new(agent),
                 mode: SubagentMode::Resident,
-            }
-            .into_event(),
+            })
+            .into_event(root),
         );
     }
     for (child, handle) in [
@@ -1245,26 +883,24 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
     ] {
         host.push_event(
             root,
-            ExtensionEvent::AgentArchived {
-                session: root,
+            Fact::AgentArchived(AgentArchived {
                 handle: handle.into(),
                 child,
                 reason: ArchiveReason::Reported,
-            }
-            .into_event(),
+            })
+            .into_event(root),
         );
     }
     host.push_event(
         worker,
-        ExtensionEvent::HandoffCommitted {
-            session: worker,
+        Fact::HandoffCommitted(HandoffCommitted {
             handle: "main/hya-task-amiya".into(),
             generation: 1,
             doc: "1. Goal\nFix the quartz parser\n2. Current state\nhalf done\n3. Pending tasks\nwire tests\n"
                 .into(),
             degraded: false,
-        }
-        .into_event(),
+        })
+        .into_event(worker),
     );
 
     let worker_row = ArchivedAgentRow {
@@ -1286,37 +922,37 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
 
     // The root (unregistered, so `main`) sees only its own archived children,
     // sorted by handle; the live lead and the grandchild are excluded.
-    let all = MultiAgentService::search_archived(&*host, root, "  ")
+    let all = crate::service::search_archived(&*host, root, "  ")
         .await
         .unwrap();
     assert_eq!(all, vec![scout_row.clone(), worker_row.clone()]);
     // The query matches goal/pending digests and the agent type, case-insensitively.
     assert_eq!(
-        MultiAgentService::search_archived(&*host, root, "QUARTZ")
+        crate::service::search_archived(&*host, root, "QUARTZ")
             .await
             .unwrap(),
         vec![worker_row.clone()]
     );
     assert_eq!(
-        MultiAgentService::search_archived(&*host, root, "wire")
+        crate::service::search_archived(&*host, root, "wire")
             .await
             .unwrap(),
         vec![worker_row]
     );
     assert_eq!(
-        MultiAgentService::search_archived(&*host, root, "scout")
+        crate::service::search_archived(&*host, root, "scout")
             .await
             .unwrap(),
         vec![scout_row]
     );
     assert!(
-        MultiAgentService::search_archived(&*host, root, "nothing")
+        crate::service::search_archived(&*host, root, "nothing")
             .await
             .unwrap()
             .is_empty()
     );
     // A live member sees its own archived children only.
-    let lead_rows = MultiAgentService::search_archived(&*host, lead, "")
+    let lead_rows = crate::service::search_archived(&*host, lead, "")
         .await
         .unwrap();
     assert_eq!(
@@ -1328,33 +964,49 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
     );
     // A session with no team handle is rejected.
     assert!(matches!(
-        MultiAgentService::search_archived(&*host, stray, "").await,
+        crate::service::search_archived(&*host, stray, "").await,
         Err(HostError::InvalidInput(_))
     ));
+}
 
-    // The `search_agent` tool reads the same rows through the started service.
-    let service = Arc::new(MultiAgentService::new());
-    service.start(host.clone()).await.unwrap();
-    let permission = PermissionPlane::new(PermissionRules::new(Vec::new()))
-        .0
-        .with_invocation_model(PermissionModel::Danger);
-    let mut ctx = ToolCtx::new(std::env::temp_dir(), permission, CancellationToken::new());
-    ctx.session = Some(root);
-    let out = SearchAgentTool::new(Arc::clone(&service))
-        .execute(&ctx, json!({ "query": "wire" }))
+/// A session fence another bundle took is not a member: recovery leaves it
+/// alone and capacity does not count it.
+#[tokio::test]
+async fn recovery_and_capacity_ignore_fences_another_bundle_holds() {
+    let host = Arc::new(MockHost::new());
+    let root = SessionId::new();
+    let foreign = host
+        .bundle_storage()
+        .acquire_claim(hya_runtime_abi::BundleClaimRequest {
+            bundle: hya_runtime_abi::SESSION_FENCE_CLAIMS.to_string(),
+            resource_key: SessionId::new().to_string(),
+            owner_id: OwnerRunId::new().as_uuid().to_string(),
+            ttl_millis: 0,
+            metadata: json!({ "root_session_id": root.to_string(), "holder": "acme/other" }),
+        })
         .await
         .unwrap();
-    assert_eq!(out["title"], json!("1 archived agent(s)"));
+    let member = acquire_actor_claim(host.as_ref(), root, SessionId::new(), OwnerRunId::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(member.lease.metadata["holder"], json!(BUNDLE_MULTI_AGENT));
     assert_eq!(
-        out["agents"],
-        json!([{
-            "handle": "main/hya-task-amiya",
-            "agent_type": "hya-task",
-            "session": worker.to_string(),
-            "goal": "Goal Fix the quartz parser",
-            "pending": "Pending tasks wire tests",
-            "degraded": false,
-        }])
+        crate::claims::live_member_claim_count(host.as_ref(), root)
+            .await
+            .unwrap(),
+        1
     );
-    service.stop().await.unwrap();
+    let recovered = recover_stale_actor_claims(host.as_ref(), OwnerRunId::new())
+        .await
+        .unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].0.claim.actor_id, member.claim.actor_id);
+    let still = host
+        .bundle_storage()
+        .read_claim(hya_runtime_abi::SESSION_FENCE_CLAIMS, &foreign.resource_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.owner_id, foreign.owner_id);
+    assert_eq!(still.epoch, foreign.epoch);
 }

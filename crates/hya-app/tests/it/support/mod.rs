@@ -1,7 +1,5 @@
 #![allow(dead_code, clippy::expect_used)]
 
-pub mod lifecycle;
-
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 

@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_bundle::BuiltinBundleSelection;
 use hya_engine::{
     CoreError, HostSessionReads, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
 };
@@ -28,9 +27,6 @@ pub const PLUGIN_ID: &str = "code-mode";
 
 /// Provider-facing tool name exposed when Code Mode is enabled.
 pub const TOOL_NAME: &str = CodeMode::TOOL;
-
-/// Built-in bundle identity that gates `agent()` / `agents.run` inside the VM.
-pub const MULTI_AGENT_BUNDLE_ID: &str = "hya/multi-agent";
 
 /// Environment override pointing to the directory containing `runtime.ts`.
 pub const CODE_MODE_DIR_ENV: &str = "HYA_CODE_MODE_DIR";
@@ -109,16 +105,6 @@ pub fn config_file_path(config_file: &Path) -> Option<PathBuf> {
     legacy.is_file().then_some(legacy)
 }
 
-/// Whether `agent()` / `agents.run` should be exposed inside the Code Mode VM.
-///
-/// Returns `true` when `hya/multi-agent` is present in `loaded_bundles` or
-/// enabled by `selection`, and `false` otherwise (for example under
-/// `profile: bare` or `disable: [hya/multi-agent]`).
-#[must_use]
-pub fn multi_agent_enabled(selection: &BuiltinBundleSelection, loaded_bundles: &[&str]) -> bool {
-    loaded_bundles.contains(&MULTI_AGENT_BUNDLE_ID) || selection.is_enabled(MULTI_AGENT_BUNDLE_ID)
-}
-
 /// Build the [`PluginSpec`] for the core Code Mode Bun process.
 ///
 /// # Errors
@@ -172,22 +158,19 @@ pub fn plugin_spec(config_file: &Path, multi_agent: bool) -> Result<PluginSpec, 
 }
 
 /// Build the core Code Mode [`PluginSpec`] for `mode`, returning `Ok(None)` when
-/// `mode == CodeMode::Normal`.
+/// `mode == CodeMode::Normal`. `spawns`: a `task` tool is registered, so
+/// `agent()` / `agents.run` are exposed inside the VM.
 ///
 /// # Errors
 /// Propagates [`plugin_spec`] errors when Code Mode is enabled.
 pub fn plugin_spec_for_mode(
     mode: CodeMode,
     config_file: &Path,
-    selection: &BuiltinBundleSelection,
-    loaded_bundles: &[&str],
+    spawns: bool,
 ) -> Result<Option<PluginSpec>, CoreError> {
     match mode {
         CodeMode::Normal => Ok(None),
-        CodeMode::WithTools | CodeMode::Only => {
-            let multi_agent = multi_agent_enabled(selection, loaded_bundles);
-            plugin_spec(config_file, multi_agent).map(Some)
-        }
+        CodeMode::WithTools | CodeMode::Only => plugin_spec(config_file, spawns).map(Some),
     }
 }
 
@@ -342,35 +325,11 @@ mod tests {
     }
 
     #[test]
-    fn multi_agent_enabled_tracks_selection_and_loaded_bundles() {
-        assert!(multi_agent_enabled(&BuiltinBundleSelection::full(), &[]));
-        assert!(!multi_agent_enabled(&BuiltinBundleSelection::bare(), &[]));
-        assert!(multi_agent_enabled(
-            &BuiltinBundleSelection::bare(),
-            &[MULTI_AGENT_BUNDLE_ID],
-        ));
-        assert!(!multi_agent_enabled(
-            &BuiltinBundleSelection {
-                disable: vec![MULTI_AGENT_BUNDLE_ID.to_string()],
-                ..BuiltinBundleSelection::full()
-            },
-            &[],
-        ));
-        assert!(multi_agent_enabled(
-            &BuiltinBundleSelection {
-                enable: vec![MULTI_AGENT_BUNDLE_ID.to_string()],
-                ..BuiltinBundleSelection::bare()
-            },
-            &[],
-        ));
-    }
-
-    #[test]
     fn plugin_spec_for_mode_respects_normal_with_tools_only_and_multi_agent_env() {
         let root = tempdir("spec");
         let cfg = root.join("config.yaml");
         assert!(
-            plugin_spec_for_mode(CodeMode::Normal, &cfg, &BuiltinBundleSelection::full(), &[])
+            plugin_spec_for_mode(CodeMode::Normal, &cfg, true)
                 .unwrap()
                 .is_none()
         );
@@ -378,14 +337,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(root);
             return;
         }
-        let bare_spec = plugin_spec_for_mode(
-            CodeMode::WithTools,
-            &cfg,
-            &BuiltinBundleSelection::bare(),
-            &[],
-        )
-        .unwrap()
-        .expect("with_tools enables code-mode in bare");
+        let bare_spec = plugin_spec_for_mode(CodeMode::WithTools, &cfg, false)
+            .unwrap()
+            .expect("with_tools enables code-mode without `task`");
         assert_eq!(bare_spec.id, PLUGIN_ID);
         assert_eq!(
             bare_spec
@@ -395,10 +349,9 @@ mod tests {
             Some("0")
         );
 
-        let full_spec =
-            plugin_spec_for_mode(CodeMode::Only, &cfg, &BuiltinBundleSelection::full(), &[])
-                .unwrap()
-                .expect("only enables code-mode");
+        let full_spec = plugin_spec_for_mode(CodeMode::Only, &cfg, true)
+            .unwrap()
+            .expect("only enables code-mode");
         assert_eq!(
             full_spec
                 .env

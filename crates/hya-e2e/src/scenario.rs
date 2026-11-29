@@ -611,39 +611,50 @@ impl E2eEnv {
         self.get_json(&format!("/v2/sessions/{session}/todo")).await
     }
 
-    /// Fetch the nested tree from spawning-session edges and roster rows in the event log.
+    /// Fetch the nested tree from the member rows and roster `hya/multi-agent`
+    /// folds into each session's snapshot.
     pub async fn session_tree(&self, session: &SessionId) -> Result<Value, E2eError> {
         const DEPTH_LIMIT: usize = 8;
         // session -> [(child, subagent_type)]
         let mut nodes: std::collections::BTreeMap<String, Vec<(String, String)>> =
             std::collections::BTreeMap::new();
-        let mut roster: std::collections::BTreeMap<String, hya_tool::extension::RosterEntry> =
+        let mut roster: std::collections::BTreeMap<String, Value> =
             std::collections::BTreeMap::new();
         let mut queue: Vec<(hya_proto::SessionId, usize)> = vec![(*session, 0)];
         let mut seen: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::from([session.to_string()]);
-        let reducers = hya_tool::extension::projection_reducers();
         while let Some((current, depth)) = queue.pop() {
-            let envelopes = self.events(current, None).await?;
-            let projection = hya_proto::Projection::from_events_with(&envelopes, &reducers);
+            let snapshot = self.get_json(&format!("/v2/sessions/{current}")).await?;
+            let state = &snapshot["extensions"]["hya/multi-agent"];
             if depth == 0 {
-                let team = hya_tool::extension::team_projection(&projection);
-                for entry in team.roster.into_values() {
-                    roster.insert(entry.session.to_string(), entry);
+                for entry in state["roster"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|r| r.values())
+                {
+                    if let Some(member) = entry["session"].as_str() {
+                        roster.insert(member.to_owned(), entry.clone());
+                    }
                 }
             }
             if depth >= DEPTH_LIMIT {
                 continue;
             }
-            for member in &hya_tool::extension::members_projection(&projection) {
-                let Some(child) = member.child else {
+            for member in state["members"].as_array().into_iter().flatten() {
+                let Some(child) = member["child"]
+                    .as_str()
+                    .and_then(|child| child.parse::<hya_proto::SessionId>().ok())
+                else {
                     continue;
                 };
                 let child_key = child.to_string();
-                nodes
-                    .entry(current.to_string())
-                    .or_default()
-                    .push((child_key.clone(), member.subagent_type.to_string()));
+                nodes.entry(current.to_string()).or_default().push((
+                    child_key.clone(),
+                    member["subagent_type"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ));
                 if seen.insert(child_key) {
                     queue.push((child, depth + 1));
                 }
@@ -652,7 +663,7 @@ impl E2eEnv {
         fn assemble(
             key: &str,
             nodes: &std::collections::BTreeMap<String, Vec<(String, String)>>,
-            roster: &mut std::collections::BTreeMap<String, hya_tool::extension::RosterEntry>,
+            roster: &mut std::collections::BTreeMap<String, Value>,
         ) -> Value {
             let mut children = Vec::new();
             if let Some(spawns) = nodes.get(key) {
@@ -660,7 +671,7 @@ impl E2eEnv {
                     let mut node = assemble(child, nodes, roster);
                     node["member"] = serde_json::json!({ "subagent_type": subagent_type });
                     if let Some(entry) = roster.remove(child) {
-                        node["roster"] = serde_json::to_value(entry).unwrap_or(Value::Null);
+                        node["roster"] = entry;
                     }
                     children.push(node);
                 }

@@ -1,6 +1,7 @@
 //! Bundle-driven turns (`HostTurnRunner::run_turn`), the user's own tool
-//! calls (`HostTurnRunner::run_user_tool_call`), and agent model
-//! resolution (`HostCatalogReader::resolve_agent_model`) on the app host.
+//! calls (`HostTurnRunner::run_user_tool_call`), agent model resolution
+//! (`HostCatalogReader::resolve_agent_model`) and agent lookup (`get_agent`)
+//! on the app host.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -62,7 +63,7 @@ async fn fixture() -> Fixture {
 async fn fence(host: &dyn HostRuntime, session: SessionId, root: SessionId) -> BundleClaimLease {
     host.bundle_storage()
         .acquire_claim(BundleClaimRequest {
-            bundle: hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
+            bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
             resource_key: session.to_string(),
             owner_id: OwnerRunId::new().as_uuid().to_string(),
             ttl_millis: 60_000,
@@ -256,4 +257,24 @@ async fn user_tool_call_runs_without_asking_and_refuses_a_busy_session() {
         matches!(refused, Err(HostError::Conflict(_))),
         "{refused:?}"
     );
+}
+
+#[tokio::test]
+async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
+    let mut fx = fixture().await;
+    let catalog = fx.host.catalog_reader();
+    let scout = catalog
+        .get_agent(&AgentName::new("hya-scout"), Some(fx.child))
+        .await
+        .unwrap()
+        .expect("hya-scout is a catalog agent");
+    assert_eq!(scout.id, AgentName::new("hya-scout"));
+    assert!(
+        catalog
+            .get_agent(&AgentName::new("no-such-agent"), Some(fx.child))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fx.built.shutdown().await.unwrap();
 }

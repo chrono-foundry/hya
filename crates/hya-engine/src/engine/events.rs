@@ -57,11 +57,7 @@ impl SessionEngine {
         events: Vec<Event>,
     ) -> Result<(), CoreError> {
         let envelopes = match actor_claim {
-            Some(claim) => {
-                self.store
-                    .commit_resident_mutation(claim, session, events)
-                    .await?
-            }
+            Some(claim) => self.store.commit_fenced(claim, session, events).await?,
             None => self.store.append_events(session, events).await?,
         };
         self.publish_envelopes(envelopes);
@@ -90,33 +86,6 @@ impl SessionEngine {
         }
     }
 
-    /// Append one `UsageRecorded` side-call record per call drained from `usage`.
-    ///
-    /// Side calls (title, summarizer) carry no message or step and never touch
-    /// the transcript. Best-effort: a failed append is logged, never surfaced,
-    /// so accounting cannot fail the work it describes.
-    pub(crate) async fn record_side_call_usage(
-        &self,
-        actor_claim: Option<&ActorClaim>,
-        session: SessionId,
-        purpose: hya_proto::UsagePurpose,
-        usage: &crate::UsageCollector,
-    ) {
-        for (model, tokens) in usage.take() {
-            let event = Event::UsageRecorded {
-                session,
-                message: None,
-                step: None,
-                model,
-                purpose,
-                tokens,
-            };
-            if let Err(error) = self.emit_for_actor(actor_claim, session, event).await {
-                tracing::warn!(%session, "side-call usage record was not appended: {error:#}");
-            }
-        }
-    }
-
     /// Append and publish one event under an optional actor claim fence.
     ///
     /// # Errors
@@ -129,7 +98,7 @@ impl SessionEngine {
     ) -> Result<(), CoreError> {
         match actor_claim {
             Some(claim) => {
-                self.commit_resident_mutation(claim, session, vec![event])
+                self.emit_batch_for_actor(Some(claim), session, vec![event])
                     .await
             }
             None => self.emit(session, event).await,
@@ -144,19 +113,6 @@ impl SessionEngine {
             self.store.validate_actor_claim(claim).await?;
         }
         Ok(())
-    }
-
-    /// Commit resident-owned canonical events only while the supplied actor
-    /// capability is current. Publication happens after the SQLite transaction,
-    /// so a stale completion cannot advance live observers or replay state.
-    pub async fn commit_resident_mutation(
-        &self,
-        claim: &ActorClaim,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> Result<(), CoreError> {
-        self.emit_batch_for_actor(Some(claim), session, events)
-            .await
     }
 
     pub(super) fn publish_live(&self, event: Event) {

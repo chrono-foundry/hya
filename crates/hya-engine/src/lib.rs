@@ -1,26 +1,17 @@
 //! Full-mode agent runtime on the `hya-core` kernel: session engine, turn
-//! loop, orchestration, and live event fan-out.
+//! loop, extension host, and live event fan-out.
 //!
 //! This crate owns:
 //! - **[`SessionEngine`]** — create/delete sessions, admit prompts, run turns,
 //!   compact/summarize, and emit canonical events through the store and bus.
 //! - **[`EventBus`]** — in-process broadcast of [`hya_proto::Envelope`] for SSE/TUI.
 //! - **Extension traits** implemented by the app/plugin layers:
-//!   [`HookDispatcher`], [`RuntimeCatalogRefresh`], [`Summarizer`],
-//!   and [`RuntimeSourceOwner`].
-//! - **Team/subagent orchestration** — admission, governors, resident supervisors,
-//!   and mail delivery over the same event-sourced log.
+//!   [`HookChain`], [`RuntimeCatalogRefresh`], and [`RuntimeSourceOwner`].
 //!
 //! Downstream crates wire planes (permission, tools) and plugins; this
 //! crate stays free of terminal UI and HTTP routing.
 
 pub use hya_core::{error, kernel};
-
-/// Hardcoded subagent recursion cap (ADR-0015): the interactive root is depth
-/// 0 and may open exactly two subagent layers beneath it. Not configurable —
-/// admission depth checks and the depth-2 tool advertisement filter both
-/// read this constant.
-pub const MAX_SUBAGENT_DEPTH: u32 = 2;
 
 /// Built-ins plus installed bundles resolved as one agent namespace.
 pub mod agent_catalog;
@@ -37,39 +28,25 @@ pub mod bus;
 pub mod catalog_scope;
 /// Model category resolution and member-agent construction.
 pub mod category;
-/// Trusted defaults and restrictive bundle policy for runtime channels.
-pub mod channel_policy;
-/// Mail-only `read` for views without file reading while `hya/agent-channels` is loaded.
-pub(crate) use hya_agent_channels_core::coordination;
 /// Effective reasoning effort resolution shared by request and display layers.
 pub mod effort;
 /// Session engine, agent specs, and turn admission.
 pub mod engine;
-/// Subagent handle naming: `<prefix>-<operator>` leaves, never reused per team.
-pub mod handle_naming;
 /// Plugin/host hook dispatch contract and native payload types.
 pub mod hooks;
-/// Lifecycle service loop (`report`, `archive`, `wait`) into the resident supervisor.
-pub mod lifecycle;
-mod member_wait;
-/// Subagent concurrency governor and team budgets.
-pub mod orchestrator;
 pub(crate) mod project_activity;
 
 /// Session permission modes (`manual`, `yolo`, bundle-declared approvers).
 pub mod permission_mode;
 /// System prompt construction and context file discovery.
 pub mod prompt;
-/// Long-lived resident actors and recovery.
-#[path = "actor/mod.rs"]
-pub mod resident;
 /// Immutable runtime snapshots, sources, and turn bindings.
 pub mod runtime_registry;
 /// Bundle sidecar lifecycle for executable public packages.
 pub mod sidecar;
 /// Filesystem and trusted builtin skill discovery for full-mode hosts.
 pub mod skill_catalog;
-/// Domain store operations over `hya-store` v2 primitives.
+/// Fenced session appends over `hya-store` v2 claims.
 pub mod store_bridge;
 /// Token accounting: local estimation and provider-usage reliability.
 pub use hya_context::tokens;
@@ -88,35 +65,29 @@ pub use bundle_apis::{
 pub use bus::EventBus;
 pub use catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay};
 pub use category::{
-    CategoryEntry, CategoryRegistry, ResolvedCategory, apply_agent_model_preference,
-    apply_spawn_model_policy, eligible_agent_model_preference, resolve_configured_agent_model,
-    resolve_dispatch_model,
+    CategoryEntry, CategoryRegistry, ResolvedCategory, SpawnModelContext, SpawnModelError,
+    SpawnModelRequest, apply_agent_model_preference, eligible_agent_model_preference,
+    resolve_configured_agent_model, resolve_dispatch_model, resolve_spawn_model,
 };
-pub use channel_policy::{AGENT_CHANNELS_PRESET_ID, ChannelPolicy};
 pub use effort::{AgentEffortSource, EffectiveEffort, EffortSource, agent_effort, resolve_effort};
-pub use engine::terminal_handoff;
 pub use engine::{
-    AgentSpec, BoundSpawnRequest, BoundSpawnSender, BundleRefresh, CatalogScopeCacheConfig,
-    CreateSession, DRAIN_DEADLINE, DrivenTurn, DrivenTurnEnd, ExplicitModelRoute,
-    ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, ForkAt, ForkError,
-    MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT,
-    ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
-    RuntimeCatalogRefresh, SessionEngine, TurnBoundaryObserver, TurnDrainReport, TurnLease,
-    advertise_tool, fork_cut,
+    AgentSpec, BundleRefresh, CatalogScopeCacheConfig, CreateSession, DRAIN_DEADLINE, DrivenTurn,
+    DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
+    FencedSidecars, ForkAt, ForkError, MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES,
+    MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT, ModelProbeReply, ProviderSnapshot, RevertError,
+    RevertOutcome, RevertTarget, RuntimeCatalogRefresh, SessionEngine, SideCallOptions,
+    TurnDrainReport, TurnLease, advertise_tool, fork_cut,
 };
 pub use error::CoreError;
 pub use hooks::{
     HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook, apply_chat_params,
     chat_params_value,
 };
-pub use lifecycle::run_lifecycle_service;
-pub use orchestrator::{SubagentGovernor, SubagentLimits};
 pub use permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode};
 pub use prompt::{
     ContextFileEntry, PromptEnv, context_file_entries, discover_context_files,
     render_environment_and_context, today,
 };
-pub use resident::{ResidentRecovery, ResidentRecoveryReport, ResidentSupervisor, TaskSpawnOrigin};
 pub use runtime_registry::{
     AgentModelConfiguration, AgentResourcePolicy, RuntimeCandidate, RuntimeEffectiveManifest,
     RuntimeRefreshError, RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
@@ -125,15 +96,7 @@ pub use runtime_registry::{
 pub use sidecar::{
     BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
 };
-pub use store_bridge::{
-    EpisodeRegistration, RecoveredActorClaim, RecoveredResidentOutcome, RecoveredResidentWork,
-    ResidentArchive, ResidentArchiveOutcome, ResidentArchiveOwner, ResidentWorkPrompt,
-    SessionStoreExt,
-};
-pub use terminal_handoff::{
-    ModelSummarizer, SummarizeOptions, Summarizer, TerminalHandoff, TerminalHandoffOptions,
-    UsageCollector,
-};
+pub use store_bridge::SessionStoreExt;
 pub use tokens::{
     CalibratedTokenizer, TokenAccounting, TokenAccountingMode, TokenCount, TokenSource, Tokenizer,
 };

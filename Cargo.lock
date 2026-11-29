@@ -1295,10 +1295,12 @@ dependencies = [
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
+ "rand_core 0.9.5",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1329,7 +1331,6 @@ dependencies = [
  "hya-core",
  "hya-engine",
  "hya-mcp",
- "hya-multi-agent",
  "hya-plugin",
  "hya-proto",
  "hya-provider",
@@ -1543,7 +1544,6 @@ dependencies = [
  "hya-proto",
  "hya-sdk",
  "hya-store",
- "hya-tool",
  "libc",
  "rcgen",
  "reqwest",
@@ -1563,15 +1563,12 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
- "hya-agent-channels-core",
  "hya-bundle",
  "hya-coding-extras",
  "hya-compaction",
  "hya-context",
  "hya-core",
  "hya-hashline",
- "hya-multi-agent",
- "hya-multi-agent-core",
  "hya-network",
  "hya-plan",
  "hya-proto",
@@ -1676,7 +1673,6 @@ dependencies = [
  "hya-bundle",
  "hya-proto",
  "hya-store",
- "hya-tool",
  "hya-version",
  "serde",
  "serde_json",
@@ -1694,8 +1690,29 @@ dependencies = [
 name = "hya-multi-agent"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "axum 0.7.9",
+ "futures",
+ "http-body-util",
+ "hya-agent-channels",
+ "hya-api",
+ "hya-app",
+ "hya-bundle",
+ "hya-engine",
  "hya-multi-agent-core",
+ "hya-plugin",
+ "hya-proto",
+ "hya-provider",
  "hya-runtime-abi",
+ "hya-server",
+ "hya-store",
+ "hya-tool",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tower",
 ]
 
 [[package]]
@@ -1703,6 +1720,7 @@ name = "hya-multi-agent-core"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "futures",
  "hya-bundle",
  "hya-proto",
  "hya-runtime-abi",
@@ -1711,6 +1729,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2039,7 +2059,6 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-context",
- "hya-multi-agent",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool-error",
@@ -4444,7 +4463,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.5",
@@ -5234,7 +5252,6 @@ dependencies = [
  "hya-provider",
  "hya-store",
  "hya-tool",
- "hya-tool-loader",
  "hya-version",
  "pbjson-build",
  "proc-macro2",

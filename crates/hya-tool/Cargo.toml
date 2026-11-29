@@ -30,7 +30,6 @@ regex = { workspace = true }
 futures = { workspace = true }
 hya-tool-loader = { workspace = true }
 hya-runtime-abi = { workspace = true }
-hya-multi-agent = { workspace = true }
 
 [[example]]
 name = "replacement_tools"

@@ -141,8 +141,8 @@ pub fn trusted_preset_inventory_for(
         });
     }
 
-    if let Some(channels) = load_enabled(hya_engine::AGENT_CHANNELS_PRESET_ID)? {
-        let bundle = single_bundle(channels.bundles(), hya_engine::AGENT_CHANNELS_PRESET_ID)?;
+    if let Some(channels) = load_enabled("hya/agent-channels")? {
+        let bundle = single_bundle(channels.bundles(), "hya/agent-channels")?;
         presets.push(TrustedPresetDescriptor {
             id: bundle.identity().id.clone(),
             kind: bundle.kind().as_str().to_string(),
