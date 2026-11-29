@@ -223,6 +223,51 @@ pub fn load_first_party(
     }
 }
 
+/// Environment variable overriding `config.yaml`'s `bundles.builtin` selection
+/// using the same comma-separated grammar as `--bundles <SPEC>`.
+pub const BUILTIN_BUNDLES_ENV: &str = "HYA_BUILTIN_BUNDLES";
+
+/// Named preset groups accepted by [`BuiltinBundleSelection::parse_spec`].
+///
+/// Each entry pairs an alias name with the built-in first-party bundle
+/// identities it expands to.
+pub const BUILTIN_BUNDLE_PRESETS: &[(&str, &[&str])] = &[
+    (
+        "static",
+        &["hya/core-agents", "hya/core-skills", "hya/core-commands"],
+    ),
+    (
+        "presets",
+        &["hya/core-agents", "hya/core-skills", "hya/core-commands"],
+    ),
+    (
+        "tui",
+        &[
+            "hya/basic-tui-components",
+            "hya/core-agents",
+            "hya/core-skills",
+            "hya/core-commands",
+        ],
+    ),
+    (
+        "providers",
+        &[
+            "hya/provider-anthropic",
+            "hya/provider-google",
+            "hya/provider-openai",
+            "hya/provider-grok",
+        ],
+    ),
+];
+
+/// Known manifest `requires:` prerequisites among [`FIRST_PARTY_BUNDLES`].
+///
+/// [`BuiltinBundleSelection::parse_spec`] automatically closes over these
+/// prerequisites so enabling a bundle such as `session-title` also enables
+/// `hya/core-agents` unless the user explicitly negated it (`-core-agents`).
+pub const FIRST_PARTY_PREREQUISITES: &[(&str, &[&str])] =
+    &[("hya/session-title", &["hya/core-agents"])];
+
 /// Built-in first-party bundle profile (`config.yaml` -> `bundles.builtin.profile`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -246,6 +291,44 @@ pub struct BuiltinBundleSelection {
     pub disable: Vec<String>,
 }
 
+fn valid_builtin_tokens_help() -> String {
+    let presets = BUILTIN_BUNDLE_PRESETS
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bundles = FIRST_PARTY_BUNDLES
+        .iter()
+        .map(|id| id.strip_prefix("hya/").unwrap_or(id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "valid profiles: bare, full; presets: {presets}; bundles (short or `hya/<name>`): {bundles}"
+    )
+}
+
+fn expand_builtin_token(token: &str) -> Option<Vec<&'static str>> {
+    if let Some((_, members)) = BUILTIN_BUNDLE_PRESETS
+        .iter()
+        .find(|(alias, _)| *alias == token)
+    {
+        return Some(members.to_vec());
+    }
+    if let Some(&identity) = FIRST_PARTY_BUNDLES
+        .iter()
+        .find(|&&id| id == token || id.strip_prefix("hya/").is_some_and(|short| short == token))
+    {
+        return Some(vec![identity]);
+    }
+    None
+}
+
+fn push_unique(list: &mut Vec<String>, value: &str) {
+    if !list.iter().any(|existing| existing == value) {
+        list.push(value.to_string());
+    }
+}
+
 impl BuiltinBundleSelection {
     /// Select all built-in bundles (`profile: full`).
     #[must_use]
@@ -264,6 +347,162 @@ impl BuiltinBundleSelection {
             profile: BuiltinBundleProfile::Bare,
             enable: Vec::new(),
             disable: Vec::new(),
+        }
+    }
+
+    /// Parse a `--bundles <SPEC>` / `HYA_BUILTIN_BUNDLES=<SPEC>` specification.
+    ///
+    /// Grammar:
+    /// - `bare` — zero built-in bundles (`profile: bare`).
+    /// - `full` — all built-in bundles (`profile: full`).
+    /// - Comma-separated bundle names/IDs and preset aliases (additive on
+    ///   `bare` unless `full` appears as the first token):
+    ///   - Full IDs (`hya/workflow`) or short names (`workflow`).
+    ///   - Preset group aliases (`static` / `presets`, `tui`, `providers`; see
+    ///     [`BUILTIN_BUNDLE_PRESETS`]).
+    ///   - Negation prefix `-<name>` or `-<preset>` (for example
+    ///     `full,-network,-multi-agent` or `tui,-core-commands`).
+    /// - Automatic prerequisite closure over [`FIRST_PARTY_PREREQUISITES`]
+    ///   (for example enabling `session-title` automatically enables
+    ///   `hya/core-agents` unless `-core-agents` was explicitly requested).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BundleError::InvalidBuiltinSelection`] when `spec` is empty,
+    /// contains an empty comma-separated segment, places `bare`/`full` after
+    /// the first token or negates a profile, or names an unknown bundle or
+    /// preset.
+    pub fn parse_spec(spec: &str) -> Result<Self, BundleError> {
+        let trimmed = spec.trim();
+        let invalid = |detail: String| BundleError::InvalidBuiltinSelection {
+            spec: spec.to_string(),
+            detail,
+        };
+        if trimmed.is_empty() {
+            return Err(invalid(format!(
+                "specification cannot be empty ({})",
+                valid_builtin_tokens_help()
+            )));
+        }
+
+        let mut selection = Self::bare();
+        for (index, raw_part) in trimmed.split(',').enumerate() {
+            let token = raw_part.trim();
+            if token.is_empty() {
+                return Err(invalid(
+                    "empty entry in comma-separated bundle list".to_string(),
+                ));
+            }
+            if token == "bare" {
+                if index != 0 {
+                    return Err(invalid(
+                        "`bare` profile must be the first token when combined with other entries"
+                            .to_string(),
+                    ));
+                }
+                selection.profile = BuiltinBundleProfile::Bare;
+                continue;
+            }
+            if token == "full" {
+                if index != 0 {
+                    return Err(invalid(
+                        "`full` profile must be the first token when combined with other entries"
+                            .to_string(),
+                    ));
+                }
+                selection.profile = BuiltinBundleProfile::Full;
+                continue;
+            }
+
+            let (negated, target) = match token.strip_prefix('-') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, token),
+            };
+            if target.is_empty() {
+                return Err(invalid(format!(
+                    "expected a bundle or preset name after `-` ({})",
+                    valid_builtin_tokens_help()
+                )));
+            }
+            if negated && matches!(target, "bare" | "full") {
+                return Err(invalid(format!(
+                    "cannot negate profile `{target}`; pass `bare` or `full` directly"
+                )));
+            }
+            let Some(identities) = expand_builtin_token(target) else {
+                return Err(invalid(format!(
+                    "unknown bundle or preset `{token}`; {}",
+                    valid_builtin_tokens_help()
+                )));
+            };
+            for identity in identities {
+                if negated {
+                    push_unique(&mut selection.disable, identity);
+                } else {
+                    selection.disable.retain(|entry| entry != identity);
+                    if selection.profile == BuiltinBundleProfile::Bare {
+                        push_unique(&mut selection.enable, identity);
+                    }
+                }
+            }
+        }
+
+        // Fixed-point prerequisite closure for known built-in `requires` edges.
+        // Explicit `-<prereq>` negations stay respected.
+        loop {
+            let mut added = Vec::new();
+            for &(bundle_id, requires) in FIRST_PARTY_PREREQUISITES {
+                if !selection.is_enabled(bundle_id) {
+                    continue;
+                }
+                for &prereq in requires {
+                    if !selection.is_enabled(prereq)
+                        && !selection.disable.iter().any(|entry| entry == prereq)
+                    {
+                        added.push(prereq);
+                    }
+                }
+            }
+            if added.is_empty() {
+                break;
+            }
+            for prereq in added {
+                push_unique(&mut selection.enable, prereq);
+            }
+        }
+
+        Ok(selection)
+    }
+
+    /// Format this selection as a canonical `--bundles <SPEC>` string that
+    /// round-trips through [`Self::parse_spec`].
+    #[must_use]
+    pub fn to_spec(&self) -> String {
+        fn short(id: &str) -> &str {
+            id.strip_prefix("hya/").unwrap_or(id)
+        }
+        match self.profile {
+            BuiltinBundleProfile::Full => {
+                if self.disable.is_empty() {
+                    "full".to_string()
+                } else {
+                    let mut parts = vec!["full".to_string()];
+                    for id in FIRST_PARTY_BUNDLES {
+                        if !self.is_enabled(id) {
+                            parts.push(format!("-{}", short(id)));
+                        }
+                    }
+                    parts.join(",")
+                }
+            }
+            BuiltinBundleProfile::Bare => {
+                let enabled = self.enabled_identities();
+                if enabled.is_empty() {
+                    "bare".to_string()
+                } else {
+                    enabled.into_iter().map(short).collect::<Vec<_>>().join(",")
+                }
+            }
         }
     }
 

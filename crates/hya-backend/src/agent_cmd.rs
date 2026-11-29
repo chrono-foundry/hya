@@ -14,14 +14,14 @@ pub(crate) enum AgentCommand {
     List,
 }
 
-pub(crate) fn run(command: AgentCommand, bare: bool) -> anyhow::Result<()> {
+pub(crate) fn run(command: AgentCommand, bare: bool, bundles: Option<&str>) -> anyhow::Result<()> {
     match command {
-        AgentCommand::List => list(bare),
+        AgentCommand::List => list(bare, bundles),
     }
 }
 
-fn list(bare: bool) -> anyhow::Result<()> {
-    let text = list_text(bare)?;
+fn list(bare: bool, bundles: Option<&str>) -> anyhow::Result<()> {
+    let text = list_text(bare, bundles)?;
     let mut out = std::io::stdout().lock();
     if let Err(error) = out.write_all(text.as_bytes()) {
         if error.kind() == std::io::ErrorKind::BrokenPipe {
@@ -35,8 +35,9 @@ fn list(bare: bool) -> anyhow::Result<()> {
 /// Render the catalog's selectable agents, one block each: `id (mode)` plus
 /// its origin, then the description when it has one. Private agents (such as
 /// the `hya-title` system agent) are excluded; so is anything from disk.
-fn list_text(bare: bool) -> anyhow::Result<String> {
-    let catalog = hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection(bare)?)?;
+fn list_text(bare: bool, bundles: Option<&str>) -> anyhow::Result<String> {
+    let catalog =
+        hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection_for(bare, bundles)?)?;
     let mut ordinary = catalog.selectable();
     ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
 
@@ -88,7 +89,7 @@ mod tests {
         )
         .expect("write agent file");
 
-        let text = list_text(false).expect("render agent list");
+        let text = list_text(false, None).expect("render agent list");
         std::fs::remove_dir_all(&dir).ok();
         let names = listed_agent_names(&text);
 

@@ -95,11 +95,21 @@ pub(crate) enum Parsed {
     Bundle { cli: Cli, route: Route, args: Value },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FlagScan {
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     ambiguous: bool,
+}
+
+fn is_global_flag_token(token: &OsString) -> bool {
+    token.to_str().is_some_and(|text| {
+        text == "--bare"
+            || text == "--pure"
+            || text == "--bundles"
+            || text.starts_with("--bundles=")
+    })
 }
 
 fn takes_required_value(arg: &Arg) -> bool {
@@ -151,9 +161,9 @@ fn find_short_arg<'a>(stack: &[&'a ClapCommand], ch: char) -> Option<&'a Arg> {
     None
 }
 
-/// Scan `argv` for genuine global `--bare` / `--pure` flags, stopping at `--`
-/// and never misreading values of preceding value-taking flags (such as
-/// `--target --bare` or `-p --bare`).
+/// Scan `argv` for genuine global `--bare` / `--bundles` / `--pure` flags,
+/// stopping at `--` and never misreading values of preceding value-taking flags
+/// (such as `--target --bare`, `--target --bundles`, or `-p --bare`).
 fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
     let mut scan = FlagScan::default();
     let mut active: Vec<&ClapCommand> = vec![root];
@@ -176,6 +186,20 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
             i += 1;
             continue;
         }
+        if let Some(spec) = token.strip_prefix("--bundles=") {
+            scan.bundles = Some(spec.to_string());
+            i += 1;
+            continue;
+        }
+        if token == "--bundles" {
+            if let Some(value) = argv.get(i + 1).and_then(|value| value.to_str()) {
+                scan.bundles = Some(value.to_string());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if let Some(rest) = token.strip_prefix("--") {
             if rest.contains('=') {
                 i += 1;
@@ -189,9 +213,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                 }
             } else {
                 scan.ambiguous = true;
-                let next_is_global = argv
-                    .get(i + 1)
-                    .is_some_and(|next| next == "--bare" || next == "--pure");
+                let next_is_global = argv.get(i + 1).is_some_and(is_global_flag_token);
                 i += if next_is_global { 2 } else { 1 };
             }
             continue;
@@ -209,11 +231,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                     }
                 } else {
                     scan.ambiguous = true;
-                    if chars.peek().is_none()
-                        && argv
-                            .get(i + 1)
-                            .is_some_and(|next| next == "--bare" || next == "--pure")
-                    {
+                    if chars.peek().is_none() && argv.get(i + 1).is_some_and(is_global_flag_token) {
                         advance = 2;
                     }
                     break;
@@ -243,27 +261,36 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
         _ => {
             let initial = scan_global_flags(&argv, &Cli::command());
             let contributions = if initial.ambiguous {
-                // Unknown flags preceded `--bare` or `--pure`; resolve against
-                // the full CLI schema (still respecting `initial.pure` so
-                // `--pure` never opens the installed bundle registry).
-                let candidate = hya_app::cli_contributions(false, initial.pure)
+                // Unknown flags preceded `--bare`, `--bundles`, or `--pure`;
+                // resolve against the full CLI schema (still respecting
+                // `initial.pure` so `--pure` never opens the installed bundle
+                // registry).
+                let candidate = hya_app::cli_contributions_for(false, None, initial.pure)
                     .await
                     .context("load bundle CLI contributions")?;
                 let refined = match build_command(&candidate) {
                     Ok((full, _, _)) => scan_global_flags(&argv, &full),
-                    Err(_) => initial,
+                    Err(_) => initial.clone(),
                 };
-                if refined.bare || (refined.pure && !initial.pure) {
-                    hya_app::cli_contributions(refined.bare, refined.pure)
-                        .await
-                        .context("load bundle CLI contributions")?
+                if refined.bare || refined.bundles.is_some() || (refined.pure && !initial.pure) {
+                    hya_app::cli_contributions_for(
+                        refined.bare,
+                        refined.bundles.as_deref(),
+                        refined.pure,
+                    )
+                    .await
+                    .context("load bundle CLI contributions")?
                 } else {
                     candidate
                 }
             } else {
-                hya_app::cli_contributions(initial.bare, initial.pure)
-                    .await
-                    .context("load bundle CLI contributions")?
+                hya_app::cli_contributions_for(
+                    initial.bare,
+                    initial.bundles.as_deref(),
+                    initial.pure,
+                )
+                .await
+                .context("load bundle CLI contributions")?
             };
             parse_with(argv, &contributions).map_err(|error| {
                 match error.downcast::<clap::Error>() {
@@ -770,6 +797,7 @@ mod tests {
             scan_global_flags(&argv("hya loop --target --bare"), &full),
             FlagScan {
                 bare: false,
+                bundles: None,
                 pure: false,
                 ambiguous: false,
             }
@@ -778,15 +806,29 @@ mod tests {
             scan_global_flags(&argv("hya -p --bare"), &full),
             FlagScan {
                 bare: false,
+                bundles: None,
                 pure: false,
                 ambiguous: false,
             }
         );
-        // Arguments after `--` are never read as `--bare` / `--pure`.
         assert_eq!(
-            scan_global_flags(&argv("hya loop --target ok -- --bare --pure"), &full),
+            scan_global_flags(&argv("hya loop --target --bundles"), &full),
             FlagScan {
                 bare: false,
+                bundles: None,
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        // Arguments after `--` are never read as `--bare` / `--bundles` / `--pure`.
+        assert_eq!(
+            scan_global_flags(
+                &argv("hya loop --target ok -- --bare --bundles workflow --pure"),
+                &full,
+            ),
+            FlagScan {
+                bare: false,
+                bundles: None,
                 pure: false,
                 ambiguous: false,
             }
@@ -796,7 +838,26 @@ mod tests {
             scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()),
             FlagScan {
                 bare: true,
+                bundles: None,
                 pure: true,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya --bundles workflow,tui workflow list"), &full),
+            FlagScan {
+                bare: false,
+                bundles: Some("workflow,tui".to_string()),
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya workflow list --json --bundles=workflow"), &full),
+            FlagScan {
+                bare: false,
+                bundles: Some("workflow".to_string()),
+                pure: false,
                 ambiguous: false,
             }
         );
@@ -804,6 +865,7 @@ mod tests {
             scan_global_flags(&argv("hya workflow list --json --bare"), &full),
             FlagScan {
                 bare: true,
+                bundles: None,
                 pure: false,
                 ambiguous: false,
             }
@@ -812,6 +874,7 @@ mod tests {
             scan_global_flags(&argv("hya --connect --bare"), &Cli::command()),
             FlagScan {
                 bare: true,
+                bundles: None,
                 pure: false,
                 ambiguous: false,
             }

@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Composable target builder for `hya-bare` + selected first-party bundles.
+
+Builds only `hya-backend --bin hya` plus the Cargo packages for the requested
+native bundles, skipping static/TUI-only bundles from Cargo `-p` while keeping
+them in the resolved `--bundles` / `HYA_BUILTIN_BUNDLES` launch specification.
+
+Examples:
+  ./scripts/hya-build --bare
+  ./scripts/hya-build workflow provider-openai
+  ./scripts/hya-build --bundles workflow,tui,provider-openai
+  ./scripts/hya-build --all
+  ./scripts/hya-build --dry-run full,-network,-multi-agent
+  ./scripts/hya-build --print-env workflow,tui
+  ./scripts/hya-build workflow,tui --run -- --model hya/offline exec "hello"
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None
+
+
+PRESETS: dict[str, tuple[str, ...]] = {
+    "static": ("hya/core-agents", "hya/core-skills", "hya/core-commands"),
+    "presets": ("hya/core-agents", "hya/core-skills", "hya/core-commands"),
+    "tui": (
+        "hya/basic-tui-components",
+        "hya/core-agents",
+        "hya/core-skills",
+        "hya/core-commands",
+    ),
+    "providers": (
+        "hya/provider-anthropic",
+        "hya/provider-google",
+        "hya/provider-openai",
+        "hya/provider-grok",
+    ),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class BuiltinBundle:
+    """Metadata discovered from `bundles/builtin/<dir>/bundle.yaml`."""
+
+    identity: str
+    short_name: str
+    native_crate: str | None
+    requires: tuple[str, ...]
+
+
+def repo_root() -> pathlib.Path:
+    """Return the workspace root containing `bundles/builtin/`."""
+    return pathlib.Path(__file__).resolve().parent.parent
+
+
+def _parse_bundle_yaml(path: pathlib.Path) -> tuple[str, str | None, tuple[str, ...]]:
+    """Extract `(identity.id, native_crate_dir_if_native, requires)` from `bundle.yaml`."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    identity: str | None = None
+    runtime_kind: str | None = None
+    crate_dir: str | None = None
+    requires: list[str] = []
+
+    section: str | None = None
+    in_requires_block = False
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_requires_block = False
+            key, sep, rest = stripped.partition(":")
+            if not sep:
+                section = None
+                continue
+            section = key.strip()
+            val = rest.strip()
+            if section == "requires":
+                if val.startswith("[") and val.endswith("]"):
+                    inner = val[1:-1].strip()
+                    if inner:
+                        for item in inner.split(","):
+                            cleaned = item.strip().strip("'\"")
+                            if cleaned:
+                                requires.append(cleaned)
+                elif not val:
+                    in_requires_block = True
+            continue
+
+        if in_requires_block and stripped.startswith("- "):
+            cleaned = stripped[2:].strip().strip("'\"")
+            if cleaned:
+                requires.append(cleaned)
+            continue
+
+        if section == "identity" and identity is None:
+            m = re.match(r"^id\s*:\s*([^\s#]+)", stripped)
+            if m:
+                identity = m.group(1).strip("'\"")
+        elif section == "runtime":
+            m_kind = re.match(r"^kind\s*:\s*([^\s#]+)", stripped)
+            if m_kind:
+                runtime_kind = m_kind.group(1).strip("'\"")
+            m_dir = re.match(r"^crate_dir\s*:\s*([^\s#]+)", stripped)
+            if m_dir:
+                crate_dir = m_dir.group(1).strip("'\"")
+
+    if not identity:
+        raise ValueError(f"missing `identity.id` in {path}")
+    native_dir = crate_dir if runtime_kind == "native" else None
+    return identity, native_dir, tuple(requires)
+
+
+def _read_cargo_package_name(cargo_toml: pathlib.Path) -> str:
+    """Read `[package].name` from a native bundle's `Cargo.toml`."""
+    text = cargo_toml.read_text(encoding="utf-8")
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        name = data.get("package", {}).get("name")
+        if isinstance(name, str) and name:
+            return name
+    m = re.search(r'^name\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    if not m:
+        raise ValueError(f"missing `[package].name` in {cargo_toml}")
+    return m.group(1)
+
+
+def discover_builtin_bundles(root: pathlib.Path | None = None) -> dict[str, BuiltinBundle]:
+    """Discover every first-party bundle under `bundles/builtin/*/bundle.yaml`."""
+    workspace = root or repo_root()
+    builtin_dir = workspace / "bundles" / "builtin"
+    if not builtin_dir.is_dir():
+        raise FileNotFoundError(f"builtin bundles directory not found: {builtin_dir}")
+
+    bundles: dict[str, BuiltinBundle] = {}
+    for manifest in sorted(builtin_dir.glob("*/bundle.yaml")):
+        identity, native_dir, requires = _parse_bundle_yaml(manifest)
+        short_name = identity.removeprefix("hya/")
+        native_crate: str | None = None
+        if native_dir is not None:
+            cargo_toml = manifest.parent / native_dir / "Cargo.toml"
+            if cargo_toml.is_file():
+                native_crate = _read_cargo_package_name(cargo_toml)
+        bundles[identity] = BuiltinBundle(
+            identity=identity,
+            short_name=short_name,
+            native_crate=native_crate,
+            requires=requires,
+        )
+    return bundles
+
+
+def valid_tokens_help(bundles: dict[str, BuiltinBundle]) -> str:
+    """Format valid profiles, presets, and bundle names for error messages."""
+    preset_names = ", ".join(PRESETS.keys())
+    bundle_names = ", ".join(b.short_name for b in bundles.values())
+    return (
+        f"valid profiles: bare, full; presets: {preset_names}; "
+        f"bundles (short or `hya/<name>`): {bundle_names}"
+    )
+
+
+def resolve_selection(
+    raw_tokens: list[str],
+    bundles: dict[str, BuiltinBundle],
+) -> tuple[str, list[BuiltinBundle]]:
+    """Parse a bundle selection spec into `(canonical_spec, enabled_bundles)`."""
+    tokens: list[str] = []
+    for item in raw_tokens:
+        for part in item.split(","):
+            tokens.append(part.strip())
+
+    if not tokens or any(tok == "" for tok in tokens):
+        raise ValueError(
+            f"invalid empty bundle entry in specification ({valid_tokens_help(bundles)})"
+        )
+
+    short_to_id = {b.short_name: b.identity for b in bundles.values()}
+    profile = "bare"
+    enable: list[str] = []
+    disable: list[str] = []
+
+    def expand(target: str) -> list[str] | None:
+        if target in PRESETS:
+            return [m for m in PRESETS[target] if m in bundles]
+        if target in bundles:
+            return [target]
+        if target in short_to_id:
+            return [short_to_id[target]]
+        return None
+
+    for idx, token in enumerate(tokens):
+        if token in ("bare", "full"):
+            if idx != 0:
+                raise ValueError(
+                    f"`{token}` profile must be the first token when combined with other entries"
+                )
+            profile = token
+            continue
+
+        negated = token.startswith("-")
+        target = token[1:].strip() if negated else token
+        if not target:
+            raise ValueError(
+                f"expected a bundle or preset name after `-` ({valid_tokens_help(bundles)})"
+            )
+        if negated and target in ("bare", "full"):
+            raise ValueError(
+                f"cannot negate profile `{target}`; pass `bare` or `full` directly"
+            )
+
+        members = expand(target)
+        if members is None:
+            raise ValueError(
+                f"unknown bundle or preset `{token}`; {valid_tokens_help(bundles)}"
+            )
+        for identity in members:
+            if negated:
+                if identity not in disable:
+                    disable.append(identity)
+            else:
+                if identity in disable:
+                    disable.remove(identity)
+                if profile == "bare" and identity not in enable:
+                    enable.append(identity)
+
+    def is_enabled(identity: str) -> bool:
+        if identity in disable:
+            return False
+        if profile == "full":
+            return True
+        return identity in enable
+
+    # Fixed-point prerequisite closure for manifest `requires:` edges.
+    while True:
+        added: list[str] = []
+        for bundle in bundles.values():
+            if not is_enabled(bundle.identity):
+                continue
+            for req in bundle.requires:
+                if req in bundles and not is_enabled(req) and req not in disable:
+                    added.append(req)
+        if not added:
+            break
+        for req in added:
+            if req not in enable:
+                enable.append(req)
+
+    enabled = [b for b in bundles.values() if is_enabled(b.identity)]
+    if profile == "full":
+        if not disable:
+            canonical_spec = "full"
+        else:
+            disabled_shorts = [
+                f"-{b.short_name}" for b in bundles.values() if not is_enabled(b.identity)
+            ]
+            canonical_spec = ",".join(["full", *disabled_shorts])
+    else:
+        if not enabled:
+            canonical_spec = "bare"
+        else:
+            canonical_spec = ",".join(b.short_name for b in enabled)
+
+    return canonical_spec, enabled
+
+
+def profile_target_subdir(profile: str | None) -> str:
+    """Map a Cargo profile name to its `target/<subdir>` directory name."""
+    if not profile or profile == "dev":
+        return "debug"
+    if profile == "release":
+        return "release"
+    return profile
+
+
+def build_cargo_command(
+    enabled: list[BuiltinBundle],
+    profile: str | None,
+) -> tuple[list[str], list[str]]:
+    """Build the `cargo build ...` argv and return `(cargo_argv, native_crates)`."""
+    native_crates: list[str] = []
+    for bundle in enabled:
+        if bundle.native_crate and bundle.native_crate not in native_crates:
+            native_crates.append(bundle.native_crate)
+
+    cmd = ["cargo", "build"]
+    if native_crates:
+        cmd.append("--lib")
+    if profile == "release":
+        cmd.append("--release")
+    elif profile and profile != "dev":
+        cmd.extend(["--profile", profile])
+
+    cmd.extend(["-p", "hya-backend", "--bin", "hya"])
+    for crate in native_crates:
+        cmd.extend(["-p", crate])
+    return cmd, native_crates
+
+
+def binary_path(root: pathlib.Path, profile: str | None) -> pathlib.Path:
+    """Compute the path to the built `hya` binary for `profile`."""
+    target_dir_env = os.environ.get("CARGO_TARGET_DIR")
+    target_root = pathlib.Path(target_dir_env) if target_dir_env else (root / "target")
+    return target_root / profile_target_subdir(profile) / "hya"
+
+
+def split_run_args(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split `argv` on the first `--` into `(script_args, hya_run_args)`."""
+    if "--" in argv:
+        idx = argv.index("--")
+        return argv[:idx], argv[idx + 1 :]
+    return argv, []
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hya-build",
+        description=(
+            "Build `hya-bare` (`hya-backend --bin hya`) plus only the selected "
+            "first-party native bundles."
+        ),
+    )
+    parser.add_argument(
+        "targets",
+        nargs="*",
+        metavar="BUNDLE",
+        help=(
+            "Bundle short names (`workflow`), full IDs (`hya/workflow`), "
+            "presets (`static`, `presets`, `tui`, `providers`), or "
+            "comma-separated specs (e.g. `full,-network`)."
+        ),
+    )
+    parser.add_argument(
+        "--bare",
+        action="store_true",
+        help="Build only `hya-backend --bin hya` (0 native `.so` libraries).",
+    )
+    parser.add_argument(
+        "--all",
+        "--full",
+        dest="all_bundles",
+        action="store_true",
+        help="Build `hya` plus all 17 first-party native bundles.",
+    )
+    parser.add_argument(
+        "--bundles",
+        metavar="SPEC",
+        help="Comma-separated bundle specification (same syntax as `hya --bundles`).",
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help="Build with Cargo's `release` profile.",
+    )
+    parser.add_argument(
+        "--profile",
+        metavar="NAME",
+        help="Cargo build profile (e.g. `dev`, `dev-full`, `release`).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved Cargo build command and launch hint without executing.",
+    )
+    parser.add_argument(
+        "--print-env",
+        action="store_true",
+        help="Print `export HYA_BUILTIN_BUNDLES=<spec>` to stdout (logs go to stderr).",
+    )
+    parser.add_argument(
+        "--run",
+        action="store_true",
+        help="After building, launch `./target/<profile>/hya --bundles <spec> [ARGS...]` (pass args after `--`).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    script_argv, run_args = split_run_args(raw_argv)
+    parser = build_parser()
+    args = parser.parse_args(script_argv)
+
+    if run_args and not args.run:
+        parser.error("arguments after `--` require `--run`")
+    if args.release and args.profile and args.profile != "release":
+        parser.error("cannot combine `--release` with a different `--profile`")
+
+    profile = "release" if args.release else args.profile
+
+    raw_specs: list[str] = []
+    if args.bundles is not None:
+        raw_specs.append(args.bundles)
+    raw_specs.extend(args.targets)
+
+    if args.bare and (args.all_bundles or raw_specs):
+        parser.error("`--bare` cannot be combined with `--all`, `--bundles`, or positional bundles")
+    if args.all_bundles and raw_specs:
+        parser.error("`--all` cannot be combined with `--bundles` or positional bundles")
+
+    if args.bare:
+        raw_specs = ["bare"]
+    elif args.all_bundles:
+        raw_specs = ["full"]
+    elif not raw_specs:
+        parser.error(
+            "specify `--bare`, `--all`, `--bundles <SPEC>`, or one or more bundle names/presets "
+            "(e.g. `./scripts/hya-build workflow tui`)"
+        )
+
+    root = repo_root()
+    try:
+        bundles = discover_builtin_bundles(root)
+        canonical_spec, enabled = resolve_selection(raw_specs, bundles)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"hya-build: {exc}", file=sys.stderr)
+        return 2
+
+    cargo_cmd, native_crates = build_cargo_command(enabled, profile)
+    hya_bin = binary_path(root, profile)
+    launch_cmd = [str(hya_bin), "--bundles", canonical_spec, *run_args]
+
+    if args.dry_run:
+        if args.print_env:
+            print(f"export HYA_BUILTIN_BUNDLES={shlex.quote(canonical_spec)}")
+            print(f"cargo: {shlex.join(cargo_cmd)}", file=sys.stderr)
+        else:
+            print(f"bundles: {canonical_spec}")
+            print(
+                "native crates: "
+                + (", ".join(native_crates) if native_crates else "(none — 0 .so libraries)")
+            )
+            print(f"cargo: {shlex.join(cargo_cmd)}")
+            if args.run:
+                print(f"run: {shlex.join(launch_cmd)}")
+            else:
+                print(
+                    f"hint: {shlex.join([str(hya_bin), '--bundles', canonical_spec])} "
+                    f"(or `export HYA_BUILTIN_BUNDLES={shlex.quote(canonical_spec)}`)"
+                )
+        return 0
+
+    status_stream = sys.stderr if args.print_env else sys.stdout
+    print(f"hya-build: running {shlex.join(cargo_cmd)}", file=status_stream, flush=True)
+    completed = subprocess.run(
+        cargo_cmd,
+        cwd=root,
+        stdout=sys.stderr if args.print_env else None,
+    )
+    if completed.returncode != 0:
+        return completed.returncode
+
+    if args.print_env:
+        print(f"export HYA_BUILTIN_BUNDLES={shlex.quote(canonical_spec)}")
+    elif not args.run:
+        print(
+            f"hya-build: built {len(native_crates)} native bundle(s). Launch with:\n"
+            f"  {shlex.join([str(hya_bin), '--bundles', canonical_spec])}\n"
+            f"  # or: export HYA_BUILTIN_BUNDLES={shlex.quote(canonical_spec)}"
+        )
+
+    if args.run:
+        ran = subprocess.run(launch_cmd)
+        return ran.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

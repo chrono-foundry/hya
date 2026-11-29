@@ -90,6 +90,12 @@ pub(crate) struct Cli {
     /// and the minimal `hya-bare` default agent.
     #[arg(long, global = true)]
     pub(crate) bare: bool,
+    /// Select built-in first-party bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
+    /// and `config.yaml` `bundles.builtin`). Accepts `bare`, `full`, or a
+    /// comma-separated list of bundle names/IDs, presets (`static`, `presets`,
+    /// `tui`, `providers`), and negations (`-network`, `-multi-agent`).
+    #[arg(long, global = true, conflicts_with = "bare", value_name = "SPEC")]
+    pub(crate) bundles: Option<String>,
     /// Skip external `AGENTS.md` context, MCP servers, disk skills, and plugins.
     /// Combine with `--bare` (`--bare --pure`) for pure kernel benchmarks.
     #[arg(long, global = true)]
@@ -894,5 +900,30 @@ mod tests {
         }
         let bare_pure = p("hya exec --bare --pure hi");
         assert!(bare_pure.bare && bare_pure.pure);
+
+        // Global `--bundles <SPEC>` routes across interactive `hya`, `serve`,
+        // `serve start|restart`, `exec`, `acp`, `agent list`, `bundle list`,
+        // `oauth`, and `models`, and conflicts with `--bare`.
+        for (cmd, expected) in [
+            ("hya --bundles workflow,tui", "workflow,tui"),
+            ("hya --bundles=bare", "bare"),
+            ("hya serve --bundles workflow", "workflow"),
+            ("hya serve start --bundles workflow,tui", "workflow,tui"),
+            ("hya serve restart --bundles full,-network", "full,-network"),
+            ("hya exec --bundles workflow hi", "workflow"),
+            (
+                "hya --bundles workflow,provider-openai exec hi",
+                "workflow,provider-openai",
+            ),
+            ("hya --bundles tui acp", "tui"),
+            ("hya --bundles workflow agent list", "workflow"),
+            ("hya --bundles workflow bundle list", "workflow"),
+        ] {
+            assert_eq!(p(cmd).bundles.as_deref(), Some(expected), "{cmd}");
+        }
+        assert!(
+            Cli::try_parse_from(["hya", "--bare", "--bundles", "workflow"]).is_err(),
+            "--bare and --bundles must conflict"
+        );
     }
 }

@@ -41,16 +41,56 @@ pub struct CliContribution {
 /// bundles, after applying installed-over-first-party shadowing.
 ///
 /// # Errors
-/// A first-party bundle or the installed registry fails to load.
+/// A first-party bundle or the installed registry fails to load, or an explicit
+/// `HYA_BUILTIN_BUNDLES` specification is invalid.
 pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<CliContribution>> {
-    // CLI subcommand discovery (`hya --help`, read-only `hya workflow info`)
-    // must keep working even when `config.yaml` is malformed; runtime and
-    // provider/OAuth commands surface `configured_builtin_bundles()` errors.
-    let selection = crate::builtin_selection(bare).unwrap_or_default();
+    cli_contributions_for(bare, None, pure).await
+}
+
+/// [`cli_contributions`] with an explicit `--bundles <SPEC>` override.
+///
+/// Precedence matches [`crate::builtin_selection_for`], except malformed
+/// `config.yaml` falls back to default built-ins so `hya --help` and read-only
+/// inspection keep working. Explicit `--bundles` or `HYA_BUILTIN_BUNDLES`
+/// syntax errors are still returned so typos surface immediately.
+///
+/// # Errors
+/// A `--bundles` / `HYA_BUILTIN_BUNDLES` specification is invalid, or a
+/// first-party bundle or the installed registry fails to load.
+pub async fn cli_contributions_for(
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<Vec<CliContribution>> {
+    // Let clap report the `--bare` vs `--bundles` conflict cleanly.
+    if bare && bundles.is_some() {
+        return Ok(Vec::new());
+    }
+    let selection = resolve_cli_selection(bare, bundles)?;
     let active = resolve_active_bundles(&selection, pure)
         .await
         .context("resolve active bundle CLI contributions")?;
     Ok(contributions_of(&active))
+}
+
+fn resolve_cli_selection(
+    bare: bool,
+    bundles: Option<&str>,
+) -> anyhow::Result<BuiltinBundleSelection> {
+    if bare {
+        return Ok(BuiltinBundleSelection::bare());
+    }
+    if let Some(spec) = bundles {
+        return BuiltinBundleSelection::parse_spec(spec).map_err(Into::into);
+    }
+    if let Some(spec) = crate::runtime::env_builtin_bundles() {
+        return BuiltinBundleSelection::parse_spec(&spec)
+            .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV));
+    }
+    // CLI subcommand discovery (`hya --help`, read-only `hya workflow info`)
+    // must keep working even when `config.yaml` is malformed; runtime and
+    // provider/OAuth commands surface `configured_builtin_bundles()` errors.
+    Ok(crate::config::configured_builtin_bundles().unwrap_or_default())
 }
 
 fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
@@ -89,9 +129,39 @@ pub async fn invoke_read_only_bundle_api(
     bare: bool,
     pure: bool,
 ) -> anyhow::Result<Option<NativeBundleApiReply>> {
+    invoke_read_only_bundle_api_for(
+        bundle_id,
+        api_id,
+        body,
+        cwd,
+        project_roots,
+        bare,
+        None,
+        pure,
+    )
+    .await
+}
+
+/// [`invoke_read_only_bundle_api`] with an explicit `--bundles <SPEC>` override.
+///
+/// # Errors
+/// Selection parsing, active bundle resolution, native library loading,
+/// endpoint lookup, or the handler invocation fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_read_only_bundle_api_for(
+    bundle_id: &str,
+    api_id: &str,
+    body: Value,
+    cwd: PathBuf,
+    project_roots: Vec<PathBuf>,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<Option<NativeBundleApiReply>> {
     // Read-only catalog inspection must remain usable even when runtime
-    // `config.yaml` is malformed.
-    let selection = crate::builtin_selection(bare).unwrap_or_default();
+    // `config.yaml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
+    // errors still surface.
+    let selection = resolve_cli_selection(bare, bundles)?;
     let active = resolve_active_bundles(&selection, pure)
         .await
         .context("resolve active bundles for read-only CLI command")?;

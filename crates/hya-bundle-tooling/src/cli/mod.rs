@@ -232,6 +232,29 @@ pub async fn run(
     db: String,
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
+    run_inner(command, db, find_backend, None).await
+}
+
+/// [`run`] evaluated against an explicit built-in bundle selection (from
+/// `--bare`, `--bundles`, or `HYA_BUILTIN_BUNDLES`).
+///
+/// # Errors
+/// Propagates bundle command errors.
+pub async fn run_with_selection(
+    command: BundleCommand,
+    db: String,
+    find_backend: &FindBackend,
+    selection: &hya_bundle::BuiltinBundleSelection,
+) -> anyhow::Result<()> {
+    run_inner(command, db, find_backend, Some(selection)).await
+}
+
+async fn run_inner(
+    command: BundleCommand,
+    db: String,
+    find_backend: &FindBackend,
+    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+) -> anyhow::Result<()> {
     crate::install_source_preparer();
     match command {
         BundleCommand::Install {
@@ -255,8 +278,8 @@ pub async fn run(
         BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
         BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
         BundleCommand::Refresh => refresh_daemon(&db, None, find_backend).await,
-        BundleCommand::List { scope } => list(scope.filter()).await,
-        BundleCommand::Search { query, scope } => search(&query, scope.filter()).await,
+        BundleCommand::List { scope } => list(scope.filter(), selection).await,
+        BundleCommand::Search { query, scope } => search(&query, scope.filter(), selection).await,
         BundleCommand::Remove { name, scope, yes } => {
             remove(&name, scope.target(), yes, &db, find_backend).await
         }

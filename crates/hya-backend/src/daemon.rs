@@ -48,11 +48,12 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 pub(crate) struct DaemonSpec {
     /// The database (a file path; in-memory stores cannot be shared).
     pub(crate) db: String,
-    /// `--model`, `--yolo`, `--bare`, `--pure` of the command that starts it; they
-    /// shape that daemon for every client until it stops.
+    /// `--model`, `--yolo`, `--bare`, `--bundles`, `--pure` of the command that
+    /// starts it; they shape that daemon for every client until it stops.
     pub(crate) model: Option<String>,
     pub(crate) yolo: bool,
     pub(crate) bare: bool,
+    pub(crate) bundles: Option<String>,
     pub(crate) pure: bool,
     /// `--allow-host` names the daemon accepts besides loopback (Host
     /// allowlist; docs/cli.md "Allowed Host names").
@@ -227,6 +228,9 @@ fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -
     }
     if spec.bare {
         command.arg("--bare");
+    }
+    if let Some(bundles) = &spec.bundles {
+        command.args(["--bundles", bundles]);
     }
     if spec.pure {
         command.arg("--pure");
@@ -519,6 +523,7 @@ mod tests {
             model: Some("hya/echo".into()),
             yolo: true,
             bare: true,
+            bundles: None,
             pure: true,
             allow_hosts: vec!["hya.example.lan".into()],
             exe: PathBuf::from("/bin/hya"),
@@ -548,10 +553,31 @@ mod tests {
                 && removed.contains(&"HYA_SERVER_TOKEN".into())
         );
 
+        let selective = DaemonSpec {
+            model: None,
+            yolo: false,
+            bare: false,
+            bundles: Some("workflow,tui".into()),
+            pure: false,
+            allow_hosts: Vec::new(),
+            ..spec.clone()
+        };
+        let scmd = serve_command(
+            &selective,
+            &RelayFlags::default(),
+            std::path::Path::new("/"),
+        );
+        let sargs: Vec<&str> = scmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            sargs.join(" "),
+            "serve --bind 127.0.0.1:0 --db /state/hya/sessions.db --bundles workflow,tui"
+        );
+
         let plain = DaemonSpec {
             model: None,
             yolo: false,
             bare: false,
+            bundles: None,
             pure: false,
             allow_hosts: Vec::new(),
             ..spec
@@ -579,6 +605,7 @@ mod tests {
             model: None,
             yolo: false,
             bare: false,
+            bundles: None,
             pure: false,
             allow_hosts: Vec::new(),
             exe: PathBuf::from("/nonexistent/hya"),

@@ -199,12 +199,15 @@ pub(super) async fn run(
     db: String,
     model: Option<String>,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
 ) -> anyhow::Result<()> {
+    let _ = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
     let spec = daemon::DaemonSpec {
         db,
         model: model.clone(),
         bare,
+        bundles,
         pure,
         yolo: false,
         allow_hosts: Vec::new(),

@@ -349,11 +349,15 @@ pub(crate) async fn connect(
         };
         return Ok((link, vec![format!("hya: using --backend {url}")]));
     }
+    // Validate `--bundles` / `HYA_BUILTIN_BUNDLES` before spawning a daemon so
+    // invalid specs fail immediately instead of waiting on daemon exit.
+    let _ = hya_app::builtin_selection_for(request.bare, request.bundles.as_deref())?;
     let spec = daemon::DaemonSpec {
         db: request.db.clone(),
         model: request.model.clone(),
         yolo: request.yolo,
         bare: request.bare,
+        bundles: request.bundles.clone(),
         pure: request.pure,
         allow_hosts: request.allow_hosts.clone(),
         exe: exe.to_path_buf(),
@@ -371,7 +375,7 @@ pub(crate) async fn connect(
         )
     } else {
         format!(
-            "hya: using the running backend daemon pid {} at {} (hya {}); --model/--yolo/--bare/--pure/--allow-host of this launch do not apply",
+            "hya: using the running backend daemon pid {} at {} (hya {}); --model/--yolo/--bare/--bundles/--pure/--allow-host of this launch do not apply",
             found.pid, found.url, found.version
         )
     }];
@@ -448,6 +452,7 @@ pub(crate) struct LaunchRequest {
     pub(crate) model: Option<String>,
     pub(crate) yolo: bool,
     pub(crate) bare: bool,
+    pub(crate) bundles: Option<String>,
     pub(crate) pure: bool,
     /// `$XDG_STATE_HOME/hya` (created), home of the log file.
     pub(crate) state_dir: PathBuf,
@@ -1121,6 +1126,7 @@ mod tests {
             model: None,
             yolo: false,
             bare: false,
+            bundles: None,
             pure: false,
             state_dir: PathBuf::from("/nonexistent/hya"),
             connect: None,

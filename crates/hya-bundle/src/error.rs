@@ -301,4 +301,12 @@ pub enum BundleError {
         /// Why it could not be loaded.
         detail: String,
     },
+    /// A `--bundles` / `HYA_BUILTIN_BUNDLES` selection specification is invalid.
+    #[error("invalid built-in bundle selection `{spec}`: {detail}")]
+    InvalidBuiltinSelection {
+        /// The raw specification string supplied by the caller.
+        spec: String,
+        /// Diagnostic detail (including valid bundle names and preset aliases).
+        detail: String,
+    },
 }

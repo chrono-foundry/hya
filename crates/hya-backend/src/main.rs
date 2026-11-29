@@ -120,6 +120,7 @@ async fn exec_entry(
     yolo: bool,
     output: ExecOutput,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     time_budget: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -139,6 +140,14 @@ async fn exec_entry(
                     db,
                     &server,
                     "--bare cannot apply to a running server (it loaded its own bundle profile)",
+                );
+            }
+            if bundles.is_some() {
+                db_writer::exit_unroutable(
+                    "exec",
+                    db,
+                    &server,
+                    "--bundles cannot apply to a running server (it loaded its own bundle profile)",
                 );
             }
             if pure {
@@ -176,6 +185,7 @@ async fn exec_entry(
                 yolo,
                 output,
                 bare,
+                bundles,
                 pure,
                 time_budget,
             )
@@ -210,6 +220,7 @@ async fn cmd_exec(
     yolo: bool,
     output: ExecOutput,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     time_budget: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -218,9 +229,17 @@ async fn cmd_exec(
         hya_tool::deadline::install(std::time::Duration::from_secs(seconds));
     }
     let exit_store = store.clone();
-    let mut headless =
-        start_headless_with_signals(&mut signals, store, model_override, yolo, bare, pure, None)
-            .await?;
+    let mut headless = start_headless_with_signals(
+        &mut signals,
+        store,
+        model_override,
+        yolo,
+        bare,
+        bundles,
+        pure,
+        None,
+    )
+    .await?;
     let body_result: anyhow::Result<(
         anyhow::Result<hya_proto::FinishReason>,
         Option<stop_signals::StopSignal>,
@@ -341,6 +360,7 @@ async fn cmd_driver(
     model_override: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
 ) -> anyhow::Result<()> {
     let mut signals = StopSignals::install()?;
@@ -350,6 +370,7 @@ async fn cmd_driver(
         model_override,
         yolo,
         bare,
+        bundles,
         pure,
         None,
     )
@@ -394,13 +415,14 @@ async fn cmd_database_api(
     if database.read {
         let (cwd, project_roots) = read_scope_roots(&cli.db).await?;
         let body = serde_json::json!({ "args": args, "cwd": cwd.to_string_lossy() });
-        if let Some(reply) = hya_app::invoke_read_only_bundle_api(
+        if let Some(reply) = hya_app::invoke_read_only_bundle_api_for(
             bundle,
             api,
             body,
             cwd,
             project_roots,
             cli.bare,
+            cli.bundles.as_deref(),
             cli.pure,
         )
         .await?
@@ -409,7 +431,18 @@ async fn cmd_database_api(
         }
         let store = read_scope_store(&cli.db).await?;
         return cmd_bundle_api(
-            bundle, api, args, store, None, command, model, cli.yolo, cli.bare, cli.pure, true,
+            bundle,
+            api,
+            args,
+            store,
+            None,
+            command,
+            model,
+            cli.yolo,
+            cli.bare,
+            cli.bundles.clone(),
+            cli.pure,
+            true,
         )
         .await;
     }
@@ -445,7 +478,17 @@ async fn cmd_database_api(
         }
         db_writer::Writer::Direct(store) => {
             cmd_bundle_api(
-                bundle, api, args, store, session, command, model, cli.yolo, cli.bare, cli.pure,
+                bundle,
+                api,
+                args,
+                store,
+                session,
+                command,
+                model,
+                cli.yolo,
+                cli.bare,
+                cli.bundles.clone(),
+                cli.pure,
                 false,
             )
             .await
@@ -525,6 +568,7 @@ async fn cmd_bundle_api(
     model_override: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     offline: bool,
 ) -> anyhow::Result<()> {
@@ -534,9 +578,11 @@ async fn cmd_bundle_api(
     let mut signals = StopSignals::install()?;
     let started = async {
         let mut runtime = if offline {
-            startup::HeadlessRuntime::start_offline(store, model_override, bare, pure).await?
+            startup::HeadlessRuntime::start_offline(store, model_override, bare, bundles, pure)
+                .await?
         } else {
-            startup::HeadlessRuntime::start(store, model_override, yolo, bare, pure).await?
+            startup::HeadlessRuntime::start(store, model_override, yolo, bare, bundles, pure)
+                .await?
         };
         let prepared = async {
             let endpoint = runtime
@@ -706,9 +752,17 @@ async fn run_prompt(
     match route {
         Some(route) => {
             let label = route.label().to_string();
-            run_route(route, args, model, cli.yolo, cli.bare, cli.pure)
-                .await
-                .inspect_err(|error| eprintln!("{label} error: {error:#}"))
+            run_route(
+                route,
+                args,
+                model,
+                cli.yolo,
+                cli.bare,
+                cli.bundles,
+                cli.pure,
+            )
+            .await
+            .inspect_err(|error| eprintln!("{label} error: {error:#}"))
         }
         None => {
             exec_entry(
@@ -718,6 +772,7 @@ async fn run_prompt(
                 cli.yolo,
                 ExecOutput::Transcript,
                 cli.bare,
+                cli.bundles,
                 cli.pure,
                 None,
             )
@@ -742,7 +797,16 @@ async fn run_bundle_command(
     {
         return cmd_database_api(&cli, bundle, api, database, args, model).await;
     }
-    run_route(route, args, model, cli.yolo, cli.bare, cli.pure).await
+    run_route(
+        route,
+        args,
+        model,
+        cli.yolo,
+        cli.bare,
+        cli.bundles,
+        cli.pure,
+    )
+    .await
 }
 
 async fn run_route(
@@ -751,11 +815,12 @@ async fn run_route(
     model: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
 ) -> anyhow::Result<()> {
     match route {
         bundle_cli::Route::Driver(driver) => {
-            cmd_driver(&driver, args, model, yolo, bare, pure).await
+            cmd_driver(&driver, args, model, yolo, bare, bundles, pure).await
         }
         bundle_cli::Route::Api { bundle, api, .. } => {
             cmd_bundle_api(
@@ -768,6 +833,7 @@ async fn run_route(
                 model,
                 yolo,
                 bare,
+                bundles,
                 pure,
                 false,
             )
@@ -799,6 +865,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
     let yolo = cli.yolo;
     let bare = cli.bare;
+    let bundles = cli.bundles;
     let pure = cli.pure;
     let db = cli.db.clone();
     match cli.command {
@@ -834,6 +901,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     model,
                     yolo,
                     bare,
+                    bundles,
                     pure,
                     state_dir: state_dir(),
                     connect,
@@ -855,7 +923,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Acp) => {
             anyhow::ensure!(!yolo, "hya acp uses the daemon's permission policy");
-            acp::run(absolute_db(resolve_interactive_db(&db)), model, bare, pure).await
+            acp::run(
+                absolute_db(resolve_interactive_db(&db)),
+                model,
+                bare,
+                bundles,
+                pure,
+            )
+            .await
         }
         Some(Command::Exec {
             mut prompt,
@@ -880,7 +955,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 ExecOutput::Transcript
             };
-            exec_entry(prompt, model, &db, yolo, output, bare, pure, time_budget).await
+            exec_entry(
+                prompt,
+                model,
+                &db,
+                yolo,
+                output,
+                bare,
+                bundles,
+                pure,
+                time_budget,
+            )
+            .await
         }
         Some(Command::Serve {
             action: Some(action),
@@ -896,6 +982,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 model,
                 yolo,
                 bare,
+                bundles,
                 pure,
                 relay,
                 allow_host,
@@ -916,6 +1003,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 model,
                 yolo,
                 bare,
+                bundles,
                 pure,
                 relay,
                 allow_host,
@@ -927,16 +1015,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             cmd_tail_session(id, resolve_interactive_db(&path)).await
         }
         Some(Command::Login { provider, token }) => auth_cmd::login(provider, token).await,
-        Some(Command::Oauth { command }) => auth_cmd::run_oauth(command, bare, pure).await,
-        Some(Command::Provider { command }) => {
-            provider_cmd::run(command, absolute_db(resolve_interactive_db(&db))).await
+        Some(Command::Oauth { command }) => {
+            auth_cmd::run_oauth(command, bare, bundles.as_deref(), pure).await
         }
-        Some(Command::Agent { command }) => agent_cmd::run(command, bare),
+        Some(Command::Provider { command }) => {
+            provider_cmd::run(
+                command,
+                absolute_db(resolve_interactive_db(&db)),
+                bare,
+                bundles.as_deref(),
+                pure,
+            )
+            .await
+        }
+        Some(Command::Agent { command }) => agent_cmd::run(command, bare, bundles.as_deref()),
         Some(Command::Bundle { command }) => {
-            hya_bundle_tooling::cli::run(
+            let selection = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
+            hya_bundle_tooling::cli::run_with_selection(
                 command,
                 absolute_db(resolve_interactive_db(&db)),
                 &daemon::find_backend,
+                &selection,
             )
             .await
         }
@@ -946,11 +1045,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             refresh,
         }) => {
             first_run_config_bootstrap(false)?;
-            // With a running backend (and no `--bare`/`--pure` override that
-            // could diverge from the daemon's bundle selection), route
-            // `--refresh` through it so TUI/WebUI see the new models and
+            // With a running backend (and no `--bare`/`--bundles`/`--pure`
+            // override that could diverge from the daemon's bundle selection),
+            // route `--refresh` through it so TUI/WebUI see the new models and
             // `resolve_runtime` reuses the updated cache.
-            let refreshed = if refresh && !bare && !pure {
+            let refreshed = if refresh && !bare && bundles.is_none() && !pure {
                 provider_cmd::refresh_through_backend(
                     &absolute_db(resolve_interactive_db(&db)),
                     provider.as_deref(),
@@ -959,7 +1058,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let mut runtime = resolve_runtime(model, hya_app::RuntimeFlags { bare, pure }).await?;
+            let mut runtime = resolve_runtime(
+                model,
+                hya_app::RuntimeFlags {
+                    bare,
+                    bundles,
+                    pure,
+                },
+            )
+            .await?;
             if let Some(refreshed) = &refreshed {
                 runtime
                     .pending_discovery

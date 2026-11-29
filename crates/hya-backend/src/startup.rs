@@ -17,6 +17,7 @@ pub(crate) async fn start(
     model: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
 ) -> anyhow::Result<StartedEngine> {
     let exit_store = store.clone();
@@ -26,7 +27,15 @@ pub(crate) async fn start(
             .await;
         return Err(error);
     }
-    let runtime = match hya_app::resolve_runtime(model, hya_app::RuntimeFlags { bare, pure }).await
+    let runtime = match hya_app::resolve_runtime(
+        model,
+        hya_app::RuntimeFlags {
+            bare,
+            bundles,
+            pure,
+        },
+    )
+    .await
     {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -125,10 +134,15 @@ impl HeadlessRuntime {
         model: Option<String>,
         yolo: bool,
         bare: bool,
+        bundles: Option<String>,
         pure: bool,
     ) -> anyhow::Result<Self> {
         let explicit_model = model.is_some();
-        Self::from_started(start(store, model, yolo, bare, pure).await?, explicit_model).await
+        Self::from_started(
+            start(store, model, yolo, bare, bundles, pure).await?,
+            explicit_model,
+        )
+        .await
     }
 
     /// A runtime on the offline provider that reads no `config.yaml`
@@ -138,13 +152,18 @@ impl HeadlessRuntime {
         store: SessionStore,
         model: Option<String>,
         bare: bool,
+        bundles: Option<String>,
         pure: bool,
     ) -> anyhow::Result<Self> {
         let explicit_model = model.is_some();
-        let selection = hya_app::builtin_selection(bare)?;
+        let selection = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
         let kinds = std::sync::Arc::new(hya_provider::ProviderKinds::core());
-        let mut runtime = hya_app::offline_runtime(model, false, kinds)
-            .with_flags(hya_app::RuntimeFlags { bare, pure });
+        let mut runtime =
+            hya_app::offline_runtime(model, false, kinds).with_flags(hya_app::RuntimeFlags {
+                bare,
+                bundles,
+                pure,
+            });
         runtime.settings.set_builtin_bundles(selection);
         Self::from_started(
             start_with(store, runtime, false, false).await?,
@@ -287,10 +306,11 @@ impl HeadlessSession {
         model: Option<String>,
         yolo: bool,
         bare: bool,
+        bundles: Option<String>,
         pure: bool,
         session: Option<SessionId>,
     ) -> anyhow::Result<Self> {
-        let mut runtime = HeadlessRuntime::start(store, model, yolo, bare, pure).await?;
+        let mut runtime = HeadlessRuntime::start(store, model, yolo, bare, bundles, pure).await?;
         let session = match runtime.open_session(session, "headless").await {
             Ok(session) => session,
             Err(error) => {
@@ -361,6 +381,7 @@ mod tests {
             Some("hya/offline".into()),
             false,
             false,
+            None,
             true,
             None,
         )
@@ -436,6 +457,7 @@ mod tests {
             Some("hya/offline".into()),
             true,
             false,
+            None,
             true,
             session,
         )

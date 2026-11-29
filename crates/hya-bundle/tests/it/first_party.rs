@@ -815,3 +815,152 @@ fn authoring_permission_mode_example_prepares_and_answers_the_hook() {
         serde_json::json!({"jsonrpc": "2.0", "id": 6, "result": {}})
     );
 }
+
+#[test]
+fn parse_spec_handles_profiles_presets_negations_prerequisites_and_errors() {
+    use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection, FIRST_PARTY_PREREQUISITES};
+
+    assert_eq!(
+        BuiltinBundleSelection::parse_spec("bare").unwrap(),
+        BuiltinBundleSelection::bare()
+    );
+    assert_eq!(
+        BuiltinBundleSelection::parse_spec("full").unwrap(),
+        BuiltinBundleSelection::full()
+    );
+
+    // Short names and full IDs compose additively onto `bare`.
+    let workflow_openai =
+        BuiltinBundleSelection::parse_spec("workflow, hya/provider-openai").unwrap();
+    assert_eq!(workflow_openai.profile, BuiltinBundleProfile::Bare);
+    assert_eq!(
+        workflow_openai.enabled_identities(),
+        vec!["hya/workflow", "hya/provider-openai"]
+    );
+    assert_eq!(
+        BuiltinBundleSelection::parse_spec(&workflow_openai.to_spec())
+            .unwrap()
+            .enabled_identities(),
+        workflow_openai.enabled_identities()
+    );
+
+    // Zero-compile preset aliases (`static`, `presets`, `tui`, `providers`).
+    let static_sel = BuiltinBundleSelection::parse_spec("static").unwrap();
+    let presets_sel = BuiltinBundleSelection::parse_spec("presets").unwrap();
+    assert_eq!(static_sel, presets_sel);
+    assert_eq!(
+        static_sel.enabled_identities(),
+        vec!["hya/core-skills", "hya/core-commands", "hya/core-agents"]
+    );
+
+    let tui_sel = BuiltinBundleSelection::parse_spec("tui").unwrap();
+    assert_eq!(
+        tui_sel.enabled_identities(),
+        vec![
+            "hya/core-skills",
+            "hya/core-commands",
+            "hya/core-agents",
+            "hya/basic-tui-components",
+        ]
+    );
+
+    let providers_sel = BuiltinBundleSelection::parse_spec("providers").unwrap();
+    assert_eq!(
+        providers_sel.enabled_identities(),
+        vec![
+            "hya/provider-anthropic",
+            "hya/provider-google",
+            "hya/provider-openai",
+            "hya/provider-grok",
+        ]
+    );
+
+    // Negation on `full` and on presets.
+    let slim_full = BuiltinBundleSelection::parse_spec("full,-network,-hya/multi-agent").unwrap();
+    assert_eq!(slim_full.profile, BuiltinBundleProfile::Full);
+    assert_eq!(
+        slim_full.disable,
+        vec!["hya/network".to_string(), "hya/multi-agent".to_string()]
+    );
+    assert!(!slim_full.is_enabled("hya/network"));
+    assert!(!slim_full.is_enabled("hya/multi-agent"));
+    assert!(slim_full.is_enabled("hya/workflow"));
+    assert_eq!(
+        BuiltinBundleSelection::parse_spec(&slim_full.to_spec())
+            .unwrap()
+            .enabled_identities(),
+        slim_full.enabled_identities()
+    );
+
+    let full_no_providers = BuiltinBundleSelection::parse_spec("full,-providers").unwrap();
+    for id in [
+        "hya/provider-anthropic",
+        "hya/provider-google",
+        "hya/provider-openai",
+        "hya/provider-grok",
+    ] {
+        assert!(!full_no_providers.is_enabled(id), "{id} must be disabled");
+    }
+
+    // Re-enabling a previously negated bundle works left-to-right.
+    let reenabled = BuiltinBundleSelection::parse_spec("full,-providers,provider-openai").unwrap();
+    assert!(reenabled.is_enabled("hya/provider-openai"));
+    assert!(!reenabled.is_enabled("hya/provider-anthropic"));
+
+    // Automatic prerequisite closure (`session-title` -> `core-agents`).
+    let title = BuiltinBundleSelection::parse_spec("session-title").unwrap();
+    assert!(title.is_enabled("hya/session-title"));
+    assert!(title.is_enabled("hya/core-agents"));
+
+    // Explicit negation of a prerequisite is respected instead of silently overridden.
+    let title_no_agents = BuiltinBundleSelection::parse_spec("session-title,-core-agents").unwrap();
+    assert!(title_no_agents.is_enabled("hya/session-title"));
+    assert!(!title_no_agents.is_enabled("hya/core-agents"));
+
+    // Verify `FIRST_PARTY_PREREQUISITES` matches every builtin manifest's `requires:`.
+    hya_bundle_prepare::install_source_preparer();
+    let mut manifest_prereqs = Vec::new();
+    for &id in FIRST_PARTY_BUNDLES {
+        let catalog = first_party_bundle(id).expect("load builtin");
+        let requires = catalog.bundles()[0].requires();
+        if !requires.is_empty() {
+            manifest_prereqs.push((id, requires.to_vec()));
+        }
+    }
+    let declared_prereqs: Vec<(&str, Vec<String>)> = FIRST_PARTY_PREREQUISITES
+        .iter()
+        .map(|&(id, reqs)| (id, reqs.iter().map(|r| (*r).to_string()).collect()))
+        .collect();
+    assert_eq!(
+        declared_prereqs, manifest_prereqs,
+        "FIRST_PARTY_PREREQUISITES must stay in sync with bundles/builtin/*/bundle.yaml"
+    );
+
+    // Invalid specs return typed errors listing valid tokens.
+    for bad in [
+        "",
+        "   ",
+        "workflow,",
+        ",workflow",
+        "workflow,bare",
+        "workflow,full",
+        "-bare",
+        "-full",
+        "-",
+        "does-not-exist",
+        "hya/does-not-exist",
+    ] {
+        let err = BuiltinBundleSelection::parse_spec(bad)
+            .expect_err(&format!("expected `{bad}` to fail"));
+        assert!(
+            matches!(err, BundleError::InvalidBuiltinSelection { .. }),
+            "unexpected error for `{bad}`: {err:?}"
+        );
+    }
+    let unknown = BuiltinBundleSelection::parse_spec("not-a-bundle").unwrap_err();
+    let msg = unknown.to_string();
+    assert!(
+        msg.contains("workflow") && msg.contains("tui") && msg.contains("providers"),
+        "{msg}"
+    );
+}

@@ -43,9 +43,59 @@ hya [OPTIONS] [COMMAND]
 | `--allow-host <HOST>` | Loopback only | Extra `Host` header name accepted by the server (repeatable, e.g. `--allow-host hya.lan`). |
 | `--resume [<ID>]` | — | Reopen a specific session ID in bare `hya`, or open the session picker when `<ID>` is omitted. |
 | `--yolo` | `false` | Auto-approve every tool and command without asking. |
-| `--bare` | `false` | Run with the empty built-in bundle set (`bundles.builtin` is ignored; "bare plus some bundles" is `profile: bare` with an `enable:` list in `config.yaml`) across `hya`, `hya serve` (including `start`/`restart` and daemon auto-start), `hya exec`, `-p`, `hya loop`, `hya acp`, `hya agent list`, `hya oauth`, and `hya models`: loads zero built-in bundles (so their contributed commands, such as `hya workflow` and `hya loop`, and their provider kinds/OAuth flows do not exist) (`bundles/builtin/`), exposes the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`), uses the core's minimal `hya-bare` default agent (no enabled bundle declares `default_agent`), and retains `AGENTS.md`, disk skills, MCP, and user/project bundle/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to also skip external `AGENTS.md`, disk skills, MCP, and user/project plugins. |
-| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and their CLI/provider contributions, user/project plugins, disk skills, and `code-mode` sidecar) across runtime commands, `hya oauth`, and `hya models`. Can be combined with `--bare`. |
+| `--bare` | `false` | Run with the empty built-in bundle set (`bundles.builtin` and `HYA_BUILTIN_BUNDLES` are ignored; conflicts with `--bundles`) across `hya`, `hya serve` (including `start`/`restart` and daemon auto-start), `hya exec`, `-p`, `hya loop`, `hya acp`, `hya agent list`, `hya bundle list`, `hya oauth`, `hya provider`, and `hya models`: loads zero built-in bundles (so their contributed commands, such as `hya workflow` and `hya loop`, and their provider kinds/OAuth flows do not exist), exposes the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`), uses the core's minimal `hya-bare` default agent (no enabled bundle declares `default_agent`), and retains `AGENTS.md`, disk skills, MCP, and user/project bundle/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to also skip external `AGENTS.md`, disk skills, MCP, and user/project plugins. |
+| `--bundles <SPEC>` | `HYA_BUILTIN_BUNDLES` or `config.yaml` | Select which built-in first-party bundles (`bundles/builtin/`) are enabled for this run (conflicts with `--bare`). Propagates to auto-started daemons (`hya`, `hya acp`, `hya serve start\|restart`) and works across `serve`, `exec`, `-p`, `agent list`, `bundle list`, `oauth`, `provider`, `models`, and bundle-contributed CLI commands (`hya workflow`, `hya loop`). See **[Built-in bundle selection (`--bundles`)](#built-in-bundle-selection---bundles)** below for grammar, presets, and precedence. |
+| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and their CLI/provider contributions, user/project plugins, disk skills, and `code-mode` sidecar) across runtime commands, `hya oauth`, and `hya models`. Can be combined with `--bare` or `--bundles`. |
 | `--db <PATH>` | Command-dependent | SQLite database file path (`""` or `":memory:"` for in-memory on `exec` and foreground `serve`). |
+
+### Built-in bundle selection (`--bundles`)
+
+`--bundles <SPEC>` and `HYA_BUILTIN_BUNDLES=<SPEC>` let you compose `hya-bare` with any subset of first-party bundles without editing `config.yaml`.
+
+**Precedence (highest to lowest):**
+
+1. `--bare` or `--bundles <SPEC>` (mutually exclusive; passing both is a CLI error)
+2. `HYA_BUILTIN_BUNDLES=<SPEC>` (when set and non-empty)
+3. `config.yaml` `bundles.builtin` (defaults to `full`)
+
+**Specification grammar (`<SPEC>`):**
+
+- `bare` — zero built-in bundles (`profile: bare`).
+- `full` — all 21 built-in bundles (`profile: full`).
+- Comma-separated bundle tokens (additive on `bare` unless `full` is the first token):
+  - **Bundle short names or full IDs:** e.g. `workflow` or `hya/workflow`, `provider-openai` or `hya/provider-openai`.
+  - **Zero-compile / group presets:**
+    - `static` / `presets`: `hya/core-agents`, `hya/core-skills`, `hya/core-commands`
+    - `tui`: `hya/basic-tui-components`, `hya/core-agents`, `hya/core-skills`, `hya/core-commands`
+    - `providers`: `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`
+  - **Negation (`-<name>` or `-<preset>`):** disables a bundle or preset group (e.g. `full,-network,-multi-agent` or `full,-providers,provider-openai`).
+- **Automatic prerequisite closure:** enabling a built-in bundle automatically enables its manifest `requires:` prerequisites (e.g. `session-title` automatically enables `hya/core-agents`) unless the prerequisite was explicitly negated (`-core-agents`).
+- Unknown bundle/preset tokens or misplaced `bare`/`full` fail immediately with a typed error listing valid profiles, presets, and bundle names.
+
+**Worked examples:**
+
+```sh
+# Standalone bare core (zero built-in bundles)
+hya --bundles bare --model hya/offline exec "hello"
+
+# Workflow + TUI static presets + OpenAI provider only
+hya --bundles workflow,tui,provider-openai
+
+# Full profile minus network and multi-agent
+hya --bundles full,-network,-multi-agent serve --bind 127.0.0.1:8080
+
+# Inspect enabled built-in commands/agents/bundles via environment variable
+HYA_BUILTIN_BUNDLES=workflow,tui hya workflow list
+HYA_BUILTIN_BUNDLES=workflow,tui hya bundle list
+```
+
+### Runtime environment variables
+
+| Variable | Value | Description |
+| --- | --- | --- |
+| `HYA_BUILTIN_BUNDLES` | `<SPEC>` | Built-in bundle selection specification using the exact same grammar as `--bundles <SPEC>`. Overridden by `--bare` or `--bundles`. |
+| `HYA_PREBUILT_BUNDLES_DIR` | `<DIR>[:<DIR>...]` | Colon-separated fallback directories searched for prebuilt native bundle shared libraries (`.so`/`.dylib`) **after** fresh local Cargo build outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and **before** staged `.hyabundle` packages. Every candidate is verified against the running binary's lockstep `abi_digest_v2()` before registration. |
+| `HYA_DEV_SKIP_MISSING_BUNDLES` | `1` \| `true` | **Dev-only opt-in** (strictly ignored when the executable lives in `<prefix>/bin/`). When enabled in a Cargo dev layout, engine native bundles that fail with `AbiError::DisabledOrMissing` are logged at `WARN` and skipped individually instead of failing startup. Default (unset) is strictly fail-closed; ABI mismatches and registration errors always fail hard. |
 
 ---
 
@@ -234,7 +284,7 @@ hya-migration [--json] rollback --backup <DIR>
 
 Only **one writer** may hold a file-backed SQLite database (`<db>.runtime-owner.lock`) at a time:
 - When a daemon holds `<db>` (and published `<db>.server.json`), commands like `hya --db <db> exec`, `hya workflow run`, and `hya sessions archive` automatically route through that running server over `/v2`!
-- Commands with flags a running server cannot honor per-call (such as `exec --bare`, `exec --pure`, or a second `hya serve` on the same DB) refuse cleanly with exit code **`75`**.
+- Commands with flags a running server cannot honor per-call (such as `exec --bare`, `exec --bundles`, `exec --pure`, or a second `hya serve` on the same DB) refuse cleanly with exit code **`75`**.
 - Read-only commands (`hya sessions`, `hya tail-session`, and `database: read` bundle commands such as `hya workflow list|info`) never take the write lock and work anytime.
 
 | Exit code | Meaning |
