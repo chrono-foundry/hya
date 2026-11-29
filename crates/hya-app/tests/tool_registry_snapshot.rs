@@ -41,7 +41,7 @@ fn describe(selection: &BuiltinBundleSelection) -> Value {
                 "aliases": aliases,
                 "view": format!("{:?}", snapshot.view_flags(&name)),
                 "prompt": snapshot.prompt_line(&name),
-                "protected": hya_tool_loader::is_protected_tool_name(&name),
+                "protected": snapshot.is_protected(&name),
             }),
         );
     }

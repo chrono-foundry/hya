@@ -876,3 +876,110 @@ fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std:
     );
     Ok(())
 }
+
+/// A packaged bundle around the `test_v2_bundle` library (which exports
+/// `v2_probe`), declaring one tool `id` with `descriptor`.
+fn probe_package(
+    id: &str,
+    descriptor: &str,
+) -> Result<hya_bundle::PreparedCatalog, Box<dyn std::error::Error>> {
+    use hya_bundle::{BundleSource, SourceFile};
+    let library = std::fs::read(find_example_cdylib("test_v2_bundle")?)?;
+    let manifest = format!(
+        "kind: Bundle
+schema_version: 2
+identity: {{ id: acme/probe, version: 1.0.0, publisher: acme }}
+runtime:
+  kind: native
+  abi_version: 2
+  library: native/libprobe.so
+  capabilities: [tools]
+resources:
+  tools:
+    - {{ id: {id}, path: tools/{id}.json }}
+"
+    );
+    Ok(hya_bundle::prepare_package(BundleSource::new(
+        "acme-probe",
+        vec![
+            SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
+            SourceFile::new(format!("tools/{id}.json"), descriptor.as_bytes().to_vec()),
+            SourceFile::new("native/libprobe.so", library),
+        ],
+    ))?)
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_bundle_registers_its_descriptor_metadata_through_the_one_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let catalog = probe_package(
+        "v2_probe",
+        r#"{ "schema_version": 2, "name": "v2_probe", "description": "Probe.",
+             "permission": "read_only", "prompt_hint": "probe the host", "protected": true,
+             "aliases": [{ "name": "probe", "visibility": "hidden" }],
+             "view": { "inject": "always" }, "entrypoint": { "native": "v2_probe" } }"#,
+    )?;
+    let [bundle] = catalog.bundles() else {
+        return Err("one bundle".into());
+    };
+    let runtime: Arc<dyn HostRuntime> = Arc::new(MockHostRuntime::default());
+    let registry = hya_tool::ToolRegistry::default();
+    let regs =
+        hya_tool_loader::load_installed_native_bundle(&registry, bundle, Arc::clone(&runtime))?;
+    assert!(regs.tools.is_empty(), "tools go to the registry");
+    assert!(!regs.drivers.is_empty());
+
+    let snapshot = registry.snapshot();
+    assert_eq!(
+        registry.builtin_bundle_origin("v2_probe"),
+        Some("acme/probe")
+    );
+    assert_eq!(
+        registry
+            .resolve("probe")
+            .map(|resolved| resolved.permission),
+        Some(hya_tool::ToolPermission::ReadOnly)
+    );
+    assert_eq!(snapshot.prompt_line("v2_probe"), Some("probe the host"));
+    assert!(snapshot.is_protected("v2_probe"));
+    assert!(snapshot.view_flags("v2_probe").inject.is_some());
+    assert!(
+        registry
+            .schemas()
+            .iter()
+            .all(|schema| schema.name.as_str() != "probe"),
+        "a hidden alias is not advertised"
+    );
+
+    // The same bundle again: the name is taken and neither side overrides.
+    let error = hya_tool_loader::load_installed_native_bundle(&registry, bundle, runtime)
+        .err()
+        .ok_or("a second load must fail")?;
+    assert!(error.contains("exactly one must declare"), "{error}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn library_tools_must_equal_the_declared_tools() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = probe_package(
+        "other_tool",
+        r#"{ "name": "other_tool", "description": "Not exported.", "entrypoint": { "native": "other_tool" } }"#,
+    )?;
+    let [bundle] = catalog.bundles() else {
+        return Err("one bundle".into());
+    };
+    let error = hya_tool_loader::load_installed_native_bundle(
+        &hya_tool::ToolRegistry::default(),
+        bundle,
+        Arc::new(MockHostRuntime::default()),
+    )
+    .err()
+    .ok_or("a mismatched declaration must fail")?;
+    assert!(
+        error.contains("other_tool") && error.contains("v2_probe"),
+        "{error}"
+    );
+    Ok(())
+}

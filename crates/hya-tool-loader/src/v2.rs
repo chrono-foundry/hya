@@ -35,12 +35,10 @@ use hya_runtime_abi::{
 };
 use hya_tool::{Action, Decision, Resource, Tool};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::native_bundle::{
-    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, cache_library, library_source,
-    native_cache_root, record_library_source, symbol,
+use crate::library::{
+    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, library_source, stage_library, symbol,
 };
 
 struct GenericPollState<R> {
@@ -692,7 +690,6 @@ fn load_v2_inner(
         let candidate = dir.join(&filename);
         if candidate.is_file() {
             let checked = open_or_cached_v2(identity, &stem, &candidate)?;
-            record_library_source(&stem, &candidate);
             return invoke_register_v2(identity, checked, runtime);
         }
     }
@@ -771,7 +768,6 @@ fn open_discovered_v2(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(stem.to_string(), checked.handle);
-                        record_library_source(stem, library);
                         return Ok(checked);
                     }
                     Err(error) => failures.push(error),
@@ -792,7 +788,6 @@ fn open_discovered_v2(
             })
         }
         Some(LibrarySource::Package(package)) => {
-            record_library_source(stem, &package);
             let extracted = extract_packaged_library_v2(parent, &package, identity, filename)?;
             let checked = load_checked_v2(identity, &extracted);
             cleanup_extracted_temp(&extracted);
@@ -830,7 +825,7 @@ fn cleanup_extracted_temp(extracted: &Path) {
         directory
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.starts_with("hya-native-v2-"))
+            .is_some_and(|name| name.starts_with("hya-native-tool-"))
     }) {
         let _ = std::fs::remove_file(extracted);
         let _ = std::fs::remove_dir(directory);
@@ -844,8 +839,6 @@ fn extract_packaged_library_v2(
     identity: &str,
     filename: &str,
 ) -> Result<PathBuf, AbiError> {
-    use std::os::unix::fs::DirBuilderExt as _;
-
     let map_bundle_err = |detail: String| AbiError::LoadFailed {
         bundle: identity.to_string(),
         detail,
@@ -882,49 +875,7 @@ fn extract_packaged_library_v2(
     let payload = library
         .source_bytes()
         .map_err(|error| map_bundle_err(error.to_string()))?;
-
-    if let Some(root) = native_cache_root()
-        && let Ok(path) = cache_library(&root, &payload, filename)
-    {
-        return Ok(path);
-    }
-
-    let digest = Sha256::digest(&payload);
-    let prefix = digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let directory =
-        std::env::temp_dir().join(format!("hya-native-v2-{}-{prefix}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .map_err(|error| map_bundle_err(format!("create private native directory: {error}")))?;
-    let path = directory.join(filename);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            file.write_all(&payload)
-                .map_err(|error| map_bundle_err(error.to_string()))?;
-            file.sync_all()
-                .map_err(|error| map_bundle_err(error.to_string()))?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::read(&path).map_err(|err| map_bundle_err(err.to_string()))? != payload {
-                return Err(map_bundle_err(format!(
-                    "native library cache collision at {}",
-                    path.display()
-                )));
-            }
-        }
-        Err(error) => return Err(map_bundle_err(error.to_string())),
-    }
-    Ok(path)
+    stage_library(&payload, filename).map_err(map_bundle_err)
 }
 
 #[cfg(unix)]

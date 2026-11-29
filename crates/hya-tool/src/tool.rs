@@ -29,6 +29,9 @@ pub fn is_reserved_kernel_tool(name: &str) -> bool {
     RESERVED_KERNEL_TOOLS.contains(&name)
 }
 
+/// The standard tool no contributed alias may mask, whoever registers it.
+const PROTECTED_STANDARD_TOOL: &str = "read";
+
 /// Source files of this crate whose types cross the Native ABI v2 boundary
 /// (every file a [`ToolCtx`] field type, or a type such a field holds, lives
 /// in); `hya-runtime-abi` hashes them into its lockstep digest.
@@ -631,6 +634,11 @@ struct ToolRegistryInner {
     /// Replacements for the kernel prompt's file-operations rule, in
     /// registration order: the canonical tools that enable one, and its text.
     file_operations_rules: Vec<(Vec<String>, String)>,
+    /// Canonical builtins registered as protected: no contributed alias may
+    /// mask them.
+    protected: BTreeSet<String>,
+    /// Canonical builtin name → the bundle whose same-named tool it replaces.
+    overrides: HashMap<String, String>,
 }
 
 /// Immutable, lock-free tool view retained by an admitted turn.
@@ -731,6 +739,8 @@ impl ToolRegistry {
             && candidate.prompt_lines == snapshot.inner.prompt_lines
             && candidate.view_flags == snapshot.inner.view_flags
             && candidate.file_operations_rules == snapshot.inner.file_operations_rules
+            && candidate.protected == snapshot.inner.protected
+            && candidate.overrides == snapshot.inner.overrides
     }
 
     /// Register a tool on this candidate builder through a shared reference.
@@ -828,6 +838,13 @@ impl ToolRegistry {
         self.read().bundle_origins.get(canonical).copied()
     }
 
+    /// The bundle whose same-named tool the registered builtin `canonical`
+    /// declares it replaces (its descriptor's `overrides`).
+    #[must_use]
+    pub fn declared_override(&self, canonical: &str) -> Option<String> {
+        self.read().overrides.get(canonical).cloned()
+    }
+
     /// Resolve name or alias to the full [`ResolvedTool`] (tool + permission class).
     #[must_use]
     pub fn resolve(&self, name: &str) -> Option<ResolvedTool> {
@@ -847,6 +864,8 @@ impl ToolRegistry {
             inner.bundle_origins.remove(name);
             inner.prompt_lines.remove(name);
             inner.view_flags.remove(name);
+            inner.protected.remove(name);
+            inner.overrides.remove(name);
         }
         inner
             .aliases
@@ -928,7 +947,7 @@ impl ToolRegistry {
             );
             assert!(
                 replaced.is_none() && !inner.tools.contains_key(alias),
-                "duplicate tool-family preset alias `{alias}`"
+                "duplicate built-in tool alias `{alias}`"
             );
             if visibility == AliasVisibility::Public {
                 inner.advertised_aliases.insert(alias.to_string());
@@ -947,7 +966,23 @@ impl ToolRegistry {
         }
     }
 
-    /// Record a loaded tool family's replacement for the kernel prompt's
+    /// Mark the registered builtin `canonical` as protected: no contributed
+    /// alias may mask it.
+    #[doc(hidden)]
+    pub fn set_protected(&self, canonical: &str) {
+        self.write().protected.insert(canonical.to_string());
+    }
+
+    /// Record that the registered builtin `canonical` replaces the same-named
+    /// tool of bundle `target`.
+    #[doc(hidden)]
+    pub fn set_overrides(&self, canonical: &str, target: &str) {
+        self.write()
+            .overrides
+            .insert(canonical.to_string(), target.to_string());
+    }
+
+    /// Record a loaded bundle's replacement for the kernel prompt's
     /// file-operations rule: `text` applies to a round that offers one of
     /// `tools`. The first recorded rule that applies wins.
     #[doc(hidden)]
@@ -1033,6 +1068,15 @@ impl ToolRegistrySnapshot {
             .get(canonical)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Whether a contributed alias may not mask `name`: a kernel-reserved
+    /// name, the standard `read`, or a builtin registered as protected.
+    #[must_use]
+    pub fn is_protected(&self, name: &str) -> bool {
+        is_reserved_kernel_tool(name)
+            || name == PROTECTED_STANDARD_TOOL
+            || self.inner.protected.contains(name)
     }
 
     /// The first recorded file-operations rule naming a tool `offered` accepts.
