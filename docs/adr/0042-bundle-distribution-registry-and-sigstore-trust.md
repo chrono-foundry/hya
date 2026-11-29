@@ -50,7 +50,7 @@ External native bundle authors depend on **one** facade crate (`hya-runtime-abi`
 ### 4. Open Static Registry Protocol v1 & Hybrid Prebuilt + Source Fallback
 
 - Registries serve static JSON documents (`/.well-known/hya-registry.json`, `/v1/index.json`, `/v1/bundles/<publisher>/<name>.json`, `/v1/profiles/<name>.json`, `/v1/abi/<abi_digest>.json`, `/v1/advisories.json`, optional `search_api_url`) over HTTPS (plus `http://localhost` and `file://` offline mirrors).
-- Multi-registry federation is configured via `[[bundles.registries]]` (defaulting to official `https://registry.hya.ed-aisys.com`) and managed via `hya bundle registry add|list|remove|refresh`.
+- Multi-registry federation is configured via `[[bundles.registries]]` (defaulting temporarily to the official GitHub HTTPS registry URL `https://raw.githubusercontent.com/chrono-foundry/hya-registry/main`, replaceable with a custom domain at any time via config or `HYA_REGISTRY_URL`) and managed via `hya bundle registry add|list|remove|refresh`.
 - Native bundles distribute compact per-target `.hyabundle` archives matched by `(target, abi_version, abi_digest)` first, with an explicit `--from-source` fallback that builds pinned commits against the cached `hya-abi-sdk-<abi_id>` and verifies `hya_native_abi_v2` parity.
 - `hya update` performs ABI pre-flight checks and atomic bundle staging/rollback whenever `abi_digest_v2` changes.
 
