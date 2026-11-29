@@ -23,7 +23,7 @@ fn start_serve(
     db: &Path,
 ) -> Result<ForegroundServer, Box<dyn std::error::Error>> {
     let mut cmd = scratch.hya();
-    cmd.args(["serve", "--bind", "127.0.0.1:0", "--db"]).arg(db);
+    cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"]).arg(db);
     ForegroundServer::start(cmd, "hya server listening on ", Some(&discovery_path(db)))
 }
 
@@ -48,7 +48,7 @@ fn serve_locks_the_database_publishes_discovery_and_a_second_serve_fails_fast() 
     let started = Instant::now();
     let second = scratch
         .hya()
-        .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+        .args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
         .arg(&db)
         .output()?;
     let stderr = String::from_utf8(second.stderr)?;
@@ -92,7 +92,7 @@ fn an_in_memory_serve_takes_no_lock() -> TestResult {
     let scratch = Scratch::new("hya-serve-memory")?;
     let mut child = scratch
         .hya()
-        .args(["serve", "--bind", "127.0.0.1:0", "--db", ""])
+        .args(["server", "run", "--bind", "127.0.0.1:0", "--ephemeral"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;

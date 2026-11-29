@@ -15,7 +15,7 @@ use crate::common::{
 
 fn serve(scratch: &Scratch, db: &Path, args: &[&str]) -> Command {
     let mut cmd = scratch.hya();
-    cmd.arg("serve").args(args).arg("--db").arg(db);
+    cmd.arg("server").args(args).arg("--db").arg(db);
     cmd
 }
 
@@ -256,7 +256,7 @@ fn strict_open_rejects_unopenable_database_across_serve_and_short_commands() -> 
     std::fs::create_dir(&db)?;
 
     let fg = run_bounded(
-        &mut serve(&scratch, &db, &["--bind", "127.0.0.1:0"]),
+        &mut serve(&scratch, &db, &["run", "--bind", "127.0.0.1:0"]),
         Duration::from_secs(10),
     )?;
     let fg_err = String::from_utf8_lossy(&fg.stderr);
@@ -283,7 +283,7 @@ fn strict_open_rejects_unopenable_database_across_serve_and_short_commands() -> 
 
     let sid = hya_proto::SessionId::new().to_string();
     for args in [
-        vec!["sessions", "archive", &sid],
+        vec!["session", "archive", &sid],
         vec!["workflow", "state", "--session", &sid],
     ] {
         let out = run_bounded(
@@ -315,6 +315,7 @@ fn serve_relay_failure_cleans_discovery_and_locks() -> TestResult {
             &scratch,
             &db,
             &[
+                "run",
                 "--bind",
                 "127.0.0.1:0",
                 "--relay",
