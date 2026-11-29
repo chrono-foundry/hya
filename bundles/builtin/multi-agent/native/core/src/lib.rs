@@ -109,6 +109,7 @@ pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) {
             as Arc<dyn hya_runtime_abi::NativeBundleApiHandler>);
     out.projection_reducers
         .push(Arc::new(fold::TeamReducer) as Arc<dyn hya_runtime_abi::ProjectionReducer>);
+    out.hook_points.push(contract::SPAWN_POINT_NAME.to_owned());
 }
 
 #[cfg(test)]

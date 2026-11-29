@@ -26,6 +26,10 @@ pub const BIT_FOLLOW_UP: u8 = 1 << 3;
 /// Channel policy bit: `resident_mail`.
 pub const BIT_RESIDENT_MAIL: u8 = 1 << 4;
 
+/// Local name of the hook point this bundle declares; the host namespaces it
+/// as [`SPAWN_POINT`].
+pub const SPAWN_POINT_NAME: &str = "spawn";
+
 /// Name of the declared hook point dispatched once per created member with
 /// `{parent, child}`.
 pub const SPAWN_POINT: &str = "hya/multi-agent:spawn";
