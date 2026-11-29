@@ -183,7 +183,7 @@ impl HostSessionStore for MockHost {
         if let Some(claim) = claim {
             let claims = self.claims.lock().unwrap();
             let active = claims.get(&(
-                MULTI_AGENT_BUNDLE_ID.to_string(),
+                hya_runtime_abi::SESSION_FENCE_CLAIMS.to_string(),
                 claim.actor_id.to_string(),
             ));
             let valid = active.is_some_and(|lease| {

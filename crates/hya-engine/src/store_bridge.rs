@@ -19,15 +19,15 @@ use hya_store::{
 };
 use hya_tool::ChannelPolicySnapshot;
 use hya_tool::extension::{
-    BUNDLE_MULTI_AGENT, ExtensionEvent, ResidentWorkProjection, RosterEntry, handoff_projection,
-    members_projection, projection_reducers, team_projection,
+    ExtensionEvent, ResidentWorkProjection, RosterEntry, handoff_projection, members_projection,
+    projection_reducers, team_projection,
 };
 use hya_tool::{ArchiveReason, ReportOutcome};
 use serde_json::{Value, json};
 
 use crate::error::CoreError;
 
-const CLAIM_BUNDLE: &str = BUNDLE_MULTI_AGENT;
+const CLAIM_BUNDLE: &str = hya_proto::SESSION_FENCE_CLAIMS;
 
 /// Result of recovering (taking over) a resident actor claim after restart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

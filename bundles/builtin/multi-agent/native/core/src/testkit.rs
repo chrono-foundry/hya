@@ -20,8 +20,8 @@ use hya_runtime_abi::{
     ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
     HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
     ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, ProjectionReducer as _,
-    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
-    TurnStatus,
+    SESSION_FENCE_CLAIMS, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
+    TurnStartRequest, TurnStatus,
 };
 use hya_tool::AgentDef;
 use serde_json::{Value, json};
@@ -205,7 +205,7 @@ impl FakeHost {
         self.claims
             .lock()
             .unwrap()
-            .get(&(BUNDLE_ID.to_owned(), actor.to_string()))
+            .get(&(SESSION_FENCE_CLAIMS.to_owned(), actor.to_string()))
             .cloned()
     }
 
@@ -220,7 +220,7 @@ impl FakeHost {
     fn check_fence(&self, claim: &ActorClaim) -> Result<(), HostError> {
         let claims = self.claims.lock().unwrap();
         let valid = claims
-            .get(&(BUNDLE_ID.to_owned(), claim.actor_id.to_string()))
+            .get(&(SESSION_FENCE_CLAIMS.to_owned(), claim.actor_id.to_string()))
             .is_some_and(|lease| {
                 lease.epoch == claim.epoch.get()
                     && lease.owner_id == claim.owner_run_id.as_uuid().to_string()

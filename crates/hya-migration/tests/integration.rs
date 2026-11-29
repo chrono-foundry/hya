@@ -1122,7 +1122,10 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
 
         // `resident_actor_claim` -> `bundle_claim` + `bundle_state`
         let active_claim = store
-            .get_bundle_claim(BUNDLE_MULTI_AGENT, &seeded.child_session.to_string())
+            .get_bundle_claim(
+                hya_proto::SESSION_FENCE_CLAIMS,
+                &seeded.child_session.to_string(),
+            )
             .await
             .unwrap()
             .expect("active migrated claim must be readable via v2 bundle_claim");

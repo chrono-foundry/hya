@@ -822,7 +822,7 @@ async fn run_db_migration(
                 "INSERT OR REPLACE INTO bundle_claim (bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at, state)
                  VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
             )
-            .bind(BUNDLE_MULTI_AGENT)
+            .bind(hya_proto::SESSION_FENCE_CLAIMS)
             .bind(&claim_key)
             .bind(&owner)
             .bind(epoch)
@@ -1143,7 +1143,8 @@ async fn run_db_migration(
     ];
     if claims_migrated > 0 {
         notes.push(format!(
-            "migrated {claims_migrated} `resident_actor_claim` row(s) to `bundle_claim` (`{BUNDLE_MULTI_AGENT}`)"
+            "migrated {claims_migrated} `resident_actor_claim` row(s) to `bundle_claim` (`{}`)",
+            hya_proto::SESSION_FENCE_CLAIMS
         ));
     }
 

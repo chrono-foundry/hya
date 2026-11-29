@@ -752,10 +752,9 @@ fn store_claim_to_lease(row: hya_store::BundleClaim) -> BundleClaimLease {
 }
 
 /// The session fence `lease` holds, when it is a claim on a session id in
-/// the namespace fenced turns validate against (`hya/multi-agent` until the
-/// session fence namespace lands).
+/// [`hya_proto::SESSION_FENCE_CLAIMS`].
 fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_tool::extension::BUNDLE_MULTI_AGENT {
+    if lease.bundle != hya_proto::SESSION_FENCE_CLAIMS {
         return None;
     }
     Some(ActorClaim {

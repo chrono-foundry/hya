@@ -42,8 +42,8 @@ pub mod workspace;
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
 pub use ids::{
     ActorClaim, ActorEpoch, ConfigGeneration, EventSeq, MemberId, MessageId, OperationId,
-    OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SessionId, TeamRunId,
-    ToolCallId,
+    OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SESSION_FENCE_CLAIMS,
+    SessionId, TeamRunId, ToolCallId,
 };
 pub use mail::{
     CHANNEL_RANDOM_LEN, ChannelKind, ChannelPolicySnapshot, MailEndpoint, MailKind,

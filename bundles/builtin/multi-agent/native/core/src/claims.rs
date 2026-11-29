@@ -1,15 +1,17 @@
 //! Actor lease/fence claim and state persistence via [`HostBundleStorage`].
 //!
-//! All actor lease fencing and team supervisor checkpoints flow exclusively
-//! through `HostRuntime::bundle_storage()` under bundle id `"hya/multi-agent"`,
-//! backed by `bundle_claim` and `bundle_state` in `hya-store` v2.
+//! Member fences are claims in the host's session fence namespace
+//! ([`SESSION_FENCE_CLAIMS`]); team supervisor checkpoints live in
+//! `bundle_state` under bundle id `"hya/multi-agent"`.
 
 use hya_proto::{ActorClaim, ActorEpoch, OwnerRunId, SessionId};
-use hya_runtime_abi::{BundleClaimLease, BundleClaimRequest, HostError, HostRuntime};
+use hya_runtime_abi::{
+    BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, SESSION_FENCE_CLAIMS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Canonical bundle id owning multi-agent storage claims and extension events.
+/// Canonical bundle id owning multi-agent storage state and extension events.
 pub const MULTI_AGENT_BUNDLE_ID: &str = hya_tool::extension::BUNDLE_MULTI_AGENT;
 
 /// Active actor claim lease paired with its typed [`ActorClaim`] fence token.
@@ -77,7 +79,7 @@ pub fn lease_root_session(lease: &BundleClaimLease) -> Option<SessionId> {
         .and_then(|raw| raw.parse().ok())
 }
 
-/// Acquire a fenced actor claim in `bundle_claim` under `"hya/multi-agent"`.
+/// Acquire a fenced actor claim in `bundle_claim` under [`SESSION_FENCE_CLAIMS`].
 ///
 /// Passing `ttl_millis = 0` requests an indefinite claim (released explicitly
 /// on archive or taken over by a newer `OwnerRunId` after restart).
@@ -91,7 +93,7 @@ pub async fn acquire_actor_claim(
     let lease = runtime
         .bundle_storage()
         .acquire_claim(BundleClaimRequest {
-            bundle: MULTI_AGENT_BUNDLE_ID.to_string(),
+            bundle: SESSION_FENCE_CLAIMS.to_string(),
             resource_key: actor.to_string(),
             owner_id: owner.as_uuid().to_string(),
             ttl_millis,
@@ -148,7 +150,7 @@ pub async fn read_actor_claim(
 ) -> Result<Option<FencedActorLease>, HostError> {
     let Some(lease) = runtime
         .bundle_storage()
-        .read_claim(MULTI_AGENT_BUNDLE_ID, &actor.to_string())
+        .read_claim(SESSION_FENCE_CLAIMS, &actor.to_string())
         .await?
     else {
         return Ok(None);
@@ -158,15 +160,14 @@ pub async fn read_actor_claim(
     Ok(Some(FencedActorLease { root, claim, lease }))
 }
 
-/// List all active actor claims owned by `"hya/multi-agent"`, optionally
-/// filtered to one team root.
+/// List all active session fences, optionally filtered to one team root.
 pub async fn list_active_actor_claims(
     runtime: &dyn HostRuntime,
     root_filter: Option<SessionId>,
 ) -> Result<Vec<FencedActorLease>, HostError> {
     let leases = runtime
         .bundle_storage()
-        .list_claims(MULTI_AGENT_BUNDLE_ID)
+        .list_claims(SESSION_FENCE_CLAIMS)
         .await?;
     let mut out = Vec::new();
     for lease in leases {

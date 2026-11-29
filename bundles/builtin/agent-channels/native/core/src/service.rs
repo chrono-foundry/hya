@@ -14,8 +14,7 @@ use hya_proto::{
 };
 use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
 use hya_tool::extension::{
-    BUNDLE_CHANNELS, BUNDLE_MULTI_AGENT, ChannelProjection, ExtensionEvent, TeamProjection,
-    team_projection,
+    BUNDLE_CHANNELS, ChannelProjection, ExtensionEvent, TeamProjection, team_projection,
 };
 
 use crate::mail::{
@@ -554,7 +553,10 @@ pub(crate) async fn authorize_channel_mail(
             {
                 let claim = runtime
                     .bundle_storage()
-                    .read_claim(BUNDLE_MULTI_AGENT, &entry.session.to_string())
+                    .read_claim(
+                        hya_runtime_abi::SESSION_FENCE_CLAIMS,
+                        &entry.session.to_string(),
+                    )
                     .await?;
                 if claim.is_none() {
                     return Err(mail_rejected(

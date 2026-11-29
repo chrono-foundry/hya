@@ -300,6 +300,10 @@ impl Default for OwnerRunId {
     }
 }
 
+/// `bundle_claim` namespace of session fences: an [`ActorClaim`] is the claim
+/// held under this id with its session id as the key.
+pub const SESSION_FENCE_CLAIMS: &str = "hya/session-fence";
+
 /// Internal, non-wire capability for one resident actor incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActorClaim {

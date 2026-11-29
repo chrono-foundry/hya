@@ -1374,7 +1374,7 @@ mod tests {
         let lease = host
             .bundle_storage()
             .acquire_claim(hya_runtime_abi::BundleClaimRequest {
-                bundle: hya_tool::extension::BUNDLE_MULTI_AGENT.into(),
+                bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
                 resource_key: b.to_string(),
                 owner_id: owner.as_uuid().to_string(),
                 ttl_millis: 60_000,

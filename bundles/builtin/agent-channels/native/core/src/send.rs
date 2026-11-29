@@ -10,13 +10,12 @@ use hya_bundle::{ApiMethod, ApiScope};
 use hya_proto::{ChannelKind, EventSeq, MailEndpoint, MailKind, SessionId, SubagentMode, scope};
 use hya_runtime_abi::{
     HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest,
+    NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
 };
 use hya_tool::extension::{ExtensionEvent, TeamProjection, team_projection};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::contract::MULTI_AGENT_BUNDLE_ID;
 use crate::service::{
     AgentChannelsService, MailAuthOutcome, append_extension, authorize_channel_mail, mail_rejected,
 };
@@ -263,7 +262,7 @@ async fn notice(
         .ok_or_else(|| reject(format!("unknown mail target `{handle}`")))?;
     let claimed = host
         .bundle_storage()
-        .read_claim(MULTI_AGENT_BUNDLE_ID, &entry.session.to_string())
+        .read_claim(SESSION_FENCE_CLAIMS, &entry.session.to_string())
         .await?
         .is_some();
     if entry.session == root

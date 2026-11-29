@@ -21,10 +21,11 @@ use hya_runtime_abi::{
     HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
     ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
     NativeBundleApiRequest, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
-    NativeToolResult, ProjectionReducer, SessionListFilter, SessionSummaryMeta, TurnOutcome,
-    TurnSpawnRequest, TurnStartRequest, TurnStatus, UriResolveCtx, UriSchemaHandler,
+    NativeToolResult, ProjectionReducer, SESSION_FENCE_CLAIMS, SessionListFilter,
+    SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus, UriResolveCtx,
+    UriSchemaHandler,
 };
-use hya_tool::extension::{BUNDLE_CHANNELS, BUNDLE_MULTI_AGENT, ExtensionEvent, team_projection};
+use hya_tool::extension::{BUNDLE_CHANNELS, ExtensionEvent, team_projection};
 use hya_tool::{
     AgentDef, InteractionPlane, PermissionPlane, PermissionRules, SkillCatalogEntry, Tool, ToolCtx,
     ToolError,
@@ -115,9 +116,9 @@ impl MockHost {
 
     fn set_active_claim(&self, session: SessionId) {
         self.claims.lock().unwrap().insert(
-            (BUNDLE_MULTI_AGENT.to_string(), session.to_string()),
+            (SESSION_FENCE_CLAIMS.to_string(), session.to_string()),
             BundleClaimLease {
-                bundle: BUNDLE_MULTI_AGENT.to_string(),
+                bundle: SESSION_FENCE_CLAIMS.to_string(),
                 resource_key: session.to_string(),
                 owner_id: "owner-1".to_string(),
                 epoch: 1,
