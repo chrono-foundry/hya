@@ -1194,12 +1194,25 @@ async fn example_mini_agents_replaces_builtin_task() {
         ],
         "bare offers the standard tools plus the example's `task`"
     );
-    // The child's turn answered; the parent's next request carries its result.
-    let child_result = requests[2].to_string();
+    // requests[1] is the child's turn: its last message is the task prompt.
+    let child_messages = requests[1]["messages"].as_array().unwrap();
+    let child_prompt = child_messages.last().unwrap();
     assert!(
-        child_result.contains("CHILD_OK") && child_result.contains("child_session_id"),
-        "parent's task result: {child_result}"
+        child_prompt["role"] == "user" && child_prompt["content"] == "Reply CHILD_OK.",
+        "child request: {}",
+        requests[1]
     );
+    // The parent's next request carries the task result as its tool message.
+    let tool_message = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap_or_else(|| panic!("no tool message: {}", requests[2]));
+    let child_result: Value =
+        serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(child_result["output_text"], "CHILD_OK", "{child_result}");
+    assert!(child_result["error"].is_null(), "{child_result}");
 
     let sessions = env.list_sessions().await.unwrap().sessions;
     let child = sessions
@@ -1211,8 +1224,5 @@ async fn example_mini_agents_replaces_builtin_task() {
         .await
         .unwrap();
     assert_eq!(info["parent"], session.to_string(), "{info}");
-    assert!(
-        child_result.contains(&child.id),
-        "the result names the child: {child_result}"
-    );
+    assert_eq!(child_result["child_session_id"], child.id, "{child_result}");
 }
