@@ -21,7 +21,7 @@
 
 ---
 
-Enabled bundles can add their own commands (`cli:` in `bundle.yaml`, see **[`hyabundle` CLI commands](../extend/hyabundle-spec.md#cli-commands-cli)**). They appear in `hya --help` and disappear when their bundle is disabled; `hya --bare` has none from built-in bundles.
+Enabled bundles can add their own commands (`cli:` in `bundle.yaml`, see **[`hyabundle` CLI commands](../extend/hyabundle-spec.md#cli-commands-cli)**). They appear in `hya --help` and disappear when their bundle is disabled; `hya --bare` has none from built-in bundles, `hya --pure` has none from user-installed bundles, and an enabled user-installed bundle with the same ID (or `overrides:`) cleanly shadows its non-preset first-party counterpart.
 
 ## Global options
 
@@ -44,7 +44,7 @@ hya [OPTIONS] [COMMAND]
 | `--resume [<ID>]` | — | Reopen a specific session ID in bare `hya`, or open the session picker when `<ID>` is omitted. |
 | `--yolo` | `false` | Auto-approve every tool and command without asking. |
 | `--bare` | `false` | Run with the empty built-in bundle set (`bundles.builtin` is ignored; "bare plus some bundles" is `profile: bare` with an `enable:` list in `config.yaml`) across `hya`, `hya serve` (including `start`/`restart` and daemon auto-start), `hya exec`, `-p`, `hya loop`, `hya acp`, and `hya agent list`: loads zero built-in bundles (so their contributed commands, such as `hya workflow` and `hya loop`, do not exist) (`bundles/builtin/`), exposes the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`), uses the core's minimal `hya-bare` default agent (no enabled bundle declares `default_agent`), and retains `AGENTS.md`, disk skills, MCP, and user/project bundle/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to also skip external `AGENTS.md`, disk skills, MCP, and user/project plugins. |
-| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project plugins, disk skills, and `code-mode` sidecar). Can be combined with `--bare`. |
+| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and their CLI contributions, user/project plugins, disk skills, and `code-mode` sidecar). Can be combined with `--bare`. |
 | `--db <PATH>` | Command-dependent | SQLite database file path (`""` or `":memory:"` for in-memory on `exec` and foreground `serve`). |
 
 ---
@@ -91,7 +91,7 @@ hya -p "<GOAL>" [--max-iterations <N>] [--evaluator-model <MODEL>]
 
 `hya/goal` claims `-p` (a `kind: prompt` CLI contribution) and adds `--max-iterations` and `--evaluator-model`. It runs iterative turns in memory through its `hya/goal:goal` driver until an independent evaluator (a `hya/goal:evaluate` hook or the tool-free verifier model) confirms `<GOAL>` is met or `--max-iterations` (default `6`) is reached. The default judge model is `goal.evaluator_model` in `~/.config/hya/bundles/hya%2Fgoal/config.yml`, else the worker's model.
 
-When no enabled bundle claims `-p` (`hya --bare -p "…"`, or `hya/goal` disabled in `config.yaml`), `hya -p "<PROMPT>"` runs **one** headless turn, prints its transcript like `hya exec`, and exits: no iterations, no evaluator. The goal-mode flags do not exist then.
+When no enabled bundle claims `-p` (`hya --bare -p "…"` without an installed `-p` bundle, `hya --bare --pure -p "…"`, or `hya/goal` disabled in `config.yaml`), `hya -p "<PROMPT>"` runs **one** headless turn, prints its transcript like `hya exec`, and exits: no iterations, no evaluator. `-p`-contributed flags (`--max-iterations`, `--evaluator-model`) require `-p`, and bare-only flags (`--port`, `--backend`, `--resume`, `--connect`, `--allow-host`) are rejected on `-p` and bundle subcommands.
 
 ### `hya loop`
 
@@ -176,7 +176,7 @@ Uses `~/.local/state/hya/sessions.db` unless `--db <PATH>` is given:
 
 Contributed by the built-in ABI v2 native bundle `hya/workflow` (`bundles/builtin/workflow/`, `cli:` in its `bundle.yaml`); each subcommand calls one of the bundle's `cli_*` endpoints and prints its reply. Under `--bare`, or with `hya/workflow` disabled in `config.yaml`, there is no `workflow` command: `hya` reports `unrecognized subcommand 'workflow'` and exits `2`.
 
-`list` and `info` (`database: read`) only read `--db`: they never take its lock or go through its server; an existing database is opened read-only to find the working directory's Project, and the catalog is built with the offline provider (no `config.yaml` providers, MCP servers, or plugins, and no `.hya/plugins` project plugins). Installed bundles that cannot be read and project bundles that fail to load are printed as `warning: …` lines on stderr. `use`, `run`, and `state` (`database: true`) hold the database lock or go through the server that owns `--db`; a routed `run` exits `75` with `--revision`, `--pure`, or `--yolo`.
+`list` and `info` (`database: read`) only read `--db`: they never take its lock or go through its server; an existing database is opened read-only to find the working directory's Project, and `hya` invokes `hya/workflow`'s handler directly without starting `SessionEngine`, native services, provider libraries, or the `code-mode` subprocess, while honoring `config.yaml` `bundles.builtin`. User-tier workflows are discovered from `$HYA_CONFIG_HOME/workflows`, else `$XDG_CONFIG_HOME/hya/workflows`, else `~/.config/hya/workflows`. Installed bundles that cannot be read and project bundles that fail to load are printed as `warning: …` lines on stderr. `use`, `run`, and `state` (`database: true`) hold the database lock or go through the server that owns `--db`; a routed `run` forwards `--revision` to the server and exits `75` with `--pure` or `--yolo`.
 
 ```sh
 hya workflow list [--json]

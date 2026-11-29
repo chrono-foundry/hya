@@ -132,8 +132,8 @@ impl HeadlessRuntime {
     }
 
     /// A runtime on the offline provider that reads no `config.yaml`
-    /// providers, MCP servers, or plugins, loads no project plugins, and
-    /// writes no config file.
+    /// providers, MCP servers, or plugins, loads no project plugins or provider
+    /// cdylibs, honors `bundles.builtin`, and writes no config file.
     pub(crate) async fn start_offline(
         store: SessionStore,
         model: Option<String>,
@@ -141,14 +141,11 @@ impl HeadlessRuntime {
         pure: bool,
     ) -> anyhow::Result<Self> {
         let explicit_model = model.is_some();
-        let selection = if bare {
-            hya_bundle::BuiltinBundleSelection::bare()
-        } else {
-            hya_bundle::BuiltinBundleSelection::default()
-        };
-        let kinds = hya_app::provider_kinds::load(&selection, pure).await?;
-        let runtime = hya_app::offline_runtime(model, false, kinds)
+        let selection = hya_app::builtin_selection(bare);
+        let kinds = std::sync::Arc::new(hya_provider::ProviderKinds::core());
+        let mut runtime = hya_app::offline_runtime(model, false, kinds)
             .with_flags(hya_app::RuntimeFlags { bare, pure });
+        runtime.settings.set_builtin_bundles(selection);
         Self::from_started(
             start_with(store, runtime, false, false).await?,
             explicit_model,

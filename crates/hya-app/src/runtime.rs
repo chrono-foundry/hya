@@ -822,6 +822,17 @@ fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, 
     fallbacks
 }
 
+/// Whether `bundle` runs a native ABI v2 library at engine time. Provider-only
+/// bundles are left out: their kinds register once at config time
+/// ([`crate::provider_kinds`]).
+fn is_engine_native_bundle(bundle: &hya_bundle::Bundle) -> bool {
+    bundle.runtime().is_some_and(|runtime| {
+        runtime.kind == hya_bundle::PreparedRuntimeKind::Native
+            && runtime.abi_version == Some(2)
+            && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
+    })
+}
+
 /// The enabled, present first-party bundles that run a native library at
 /// engine time, in first-party order. Provider-only bundles are left out:
 /// their kinds are registered once, at config time ([`crate::provider_kinds`]).
@@ -835,14 +846,43 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
                 .ok()
                 .flatten()
                 .and_then(|catalog| catalog.bundles().first())
-                .and_then(|bundle| bundle.runtime())
-                .is_some_and(|runtime| {
-                    runtime.kind == hya_bundle::PreparedRuntimeKind::Native
-                        && runtime.abi_version == Some(2)
-                        && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
-                })
+                .is_some_and(is_engine_native_bundle)
         })
         .collect()
+}
+
+/// Releases a claimed runtime owner on early return, cancellation, or panic
+/// until disarmed when ownership transfers into [`BuiltSessionEngine`].
+struct RuntimeOwnerGuard {
+    store: SessionStore,
+    owner: Option<OwnerRunId>,
+}
+
+impl RuntimeOwnerGuard {
+    fn new(store: SessionStore, owner: OwnerRunId) -> Self {
+        Self {
+            store,
+            owner: Some(owner),
+        }
+    }
+
+    fn disarm(&mut self) -> Option<OwnerRunId> {
+        self.owner.take()
+    }
+}
+
+impl Drop for RuntimeOwnerGuard {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take()
+            && let Err(error) = self.store.release_runtime_owner(owner)
+        {
+            tracing::warn!(
+                owner = ?owner,
+                error = %error,
+                "failed to release runtime owner during engine startup cleanup"
+            );
+        }
+    }
 }
 
 /// Compose the built-in [`ToolRegistry`] for `selection` (`config.yaml` -> `bundles.builtin`).
@@ -886,6 +926,7 @@ async fn build_session_engine_with_mcp_defer(
     store
         .claim_runtime_owner(owner_run_id)
         .context("claim runtime owner before startup recovery")?;
+    let mut owner_guard = RuntimeOwnerGuard::new(store.clone(), owner_run_id);
     // Crash recovery: close every assistant turn a dead process left open
     // (`MessageFinished { cancelled, cause: interrupted }`, open tool parts
     // errored, member rows cancelled) before any turn of this process runs.
@@ -909,60 +950,42 @@ async fn build_session_engine_with_mcp_defer(
         Arc::clone(&categories),
     ));
     let host_runtime: Arc<dyn hya_runtime_abi::HostRuntime> = app_host_runtime.clone();
-    let native_ids = enabled_native_bundles(&builtins);
+    // Resolve active first-party and installed bundles once so an enabled
+    // installed replacement cleanly shadows its first-party counterpart before
+    // any native library or catalog entry loads (`--pure` loads no installed
+    // extensions).
+    let active =
+        crate::installed_bundle_refresh::resolve_active_bundles(&builtins, options.pure).await?;
+    for (bundle_id, warning) in &active.unsatisfied {
+        tracing::warn!(bundle_id = %bundle_id, "{warning}");
+    }
+    let known_bundle_tools =
+        crate::installed_bundle_refresh::known_bundle_tools(&active.all_installed)?;
+    let native_ids = active
+        .first_party
+        .iter()
+        .filter(|(_, catalog)| {
+            catalog
+                .bundles()
+                .first()
+                .is_some_and(is_engine_native_bundle)
+        })
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
     let registry = hya_core::kernel::tools::standard_registry();
-    let native_regs = match hya_tool_loader::load_native_bundles(
-        &registry,
-        &native_ids,
-        Arc::clone(&host_runtime),
-    ) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            store.release_runtime_owner(owner_run_id)?;
-            return Err(anyhow::anyhow!("load native bundles: {error}"));
-        }
-    };
+    let native_regs =
+        hya_tool_loader::load_native_bundles(&registry, &native_ids, Arc::clone(&host_runtime))
+            .map_err(|error| anyhow::anyhow!("load native bundles: {error}"))?;
     let mut native = crate::native_bundles::NativeInstall::default();
     for (bundle_id, regs) in native_regs {
         native.add(&app_host_runtime, &bundle_id, regs);
     }
-    // Installed native bundles load the same way as first-party ones
-    // (`--pure` loads no installed extensions).
-    let (installed, disabled) = if options.pure {
-        Default::default()
-    } else {
-        crate::bundle_registry::BundleRegistry::installed_catalogs(
-            &crate::installed_bundle_refresh::bundle_registry_path(),
-        )
-        .await
-        .context("read installed bundles")?
-    };
-    let known_bundle_tools = crate::installed_bundle_refresh::known_bundle_tools(&installed)?;
-    let installed = match crate::installed_bundle_refresh::retain_satisfied(
-        &builtins,
-        installed
+    for catalog in &active.installed {
+        for bundle in catalog
+            .bundles()
             .iter()
-            .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id))
-            .collect(),
-    ) {
-        Ok((kept, unsatisfied)) => {
-            for (bundle_id, warning) in unsatisfied {
-                tracing::warn!(bundle_id = %bundle_id, "{warning}");
-            }
-            kept
-        }
-        Err(error) => {
-            store.release_runtime_owner(owner_run_id)?;
-            return Err(error.into());
-        }
-    };
-    for catalog in installed {
-        for bundle in catalog.bundles().iter().filter(|bundle| {
-            bundle.runtime().is_some_and(|runtime| {
-                runtime.kind == hya_bundle::PreparedRuntimeKind::Native
-                    && runtime.abi_version == Some(2)
-            })
-        }) {
+            .filter(|bundle| is_engine_native_bundle(bundle))
+        {
             let bundle_id = bundle.identity().id.clone();
             let regs = hya_tool_loader::load_installed_native_bundle(
                 &registry,
@@ -986,11 +1009,26 @@ async fn build_session_engine_with_mcp_defer(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
-    let catalog = builtin_agent_catalog_for(&builtins)?;
-    // The startup catalog holds only the enabled first-party bundles, so its
-    // schema rows come straight from the same prepared document.
-    let first_party = crate::installed_bundle_refresh::first_party_catalogs_for(&builtins)?;
-    let schema_rows = first_party
+    // The startup catalog holds only the active unshadowed first-party bundles,
+    // so its schema rows come straight from the same prepared documents.
+    let first_party_refs = active
+        .first_party
+        .iter()
+        .map(|(_, catalog)| *catalog)
+        .filter(|catalog| {
+            catalog
+                .bundles()
+                .iter()
+                .any(crate::installed_bundle_refresh::composes_into_catalog)
+        })
+        .collect::<Vec<_>>();
+    let startup_bundles = BundleCatalog::from_verified_catalogs(&first_party_refs)
+        .context("build startup first-party bundle catalog")?;
+    let catalog = Arc::new(
+        AgentCatalog::new(Arc::new(startup_bundles))
+            .context("build agent catalog over active built-ins")?,
+    );
+    let schema_rows = first_party_refs
         .iter()
         .flat_map(|catalog| catalog.schemas().to_vec())
         .collect::<Vec<_>>();
@@ -1168,13 +1206,7 @@ async fn build_session_engine_with_mcp_defer(
     }
     crate::startup_trace::mark("engine_runtime", None);
     app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
-    let started_services = match native.start_services(&host_runtime).await {
-        Ok(started) => started,
-        Err(error) => {
-            store.release_runtime_owner(owner_run_id)?;
-            return Err(error);
-        }
-    };
+    let started_services = native.start_services(&host_runtime).await?;
     engine.register_native_services(started_services.clone());
     let native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]> = started_services.into();
     // Release idle Project scopes (and their plugin/bundle processes) even
@@ -1197,7 +1229,7 @@ async fn build_session_engine_with_mcp_defer(
         native_services,
         lifecycle,
         agent_model_control,
-        runtime_owner: Some(owner_run_id),
+        runtime_owner: owner_guard.disarm(),
     })
 }
 
@@ -1558,5 +1590,36 @@ mod open_store_tests {
         assert!(fallback.memory_fallback().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_owner_guard_releases_on_drop_unless_disarmed() {
+        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let first = hya_proto::OwnerRunId::new();
+        store.claim_runtime_owner(first).unwrap();
+        {
+            let _guard = super::RuntimeOwnerGuard::new(store.clone(), first);
+            // While held, another owner cannot claim the store.
+            assert!(
+                store
+                    .claim_runtime_owner(hya_proto::OwnerRunId::new())
+                    .is_err()
+            );
+        }
+        // Dropping the guard released `first`, so `second` can now claim cleanly.
+        let second = hya_proto::OwnerRunId::new();
+        store.claim_runtime_owner(second).unwrap();
+        let disarmed = {
+            let mut guard = super::RuntimeOwnerGuard::new(store.clone(), second);
+            guard.disarm()
+        };
+        assert_eq!(disarmed, Some(second));
+        // Still owned because the guard was disarmed before drop.
+        assert!(
+            store
+                .claim_runtime_owner(hya_proto::OwnerRunId::new())
+                .is_err()
+        );
+        store.release_runtime_owner(second).unwrap();
     }
 }

@@ -205,7 +205,19 @@ async fn workflow_use_run_state_and_sessions_archive_route_through_server() -> T
         server.child.id().to_string()
     );
 
-    let bad = s.run(&[
+    // `--yolo` is still refused with exit 75 before creating any session.
+    let bad = s.run(&["--yolo", "workflow", "run", "echo-input", "--input", "v=x"])?;
+    assert_eq!(
+        bad.status.code(),
+        Some(EXIT_DB_IN_USE),
+        "{}",
+        combined_text(&bad)
+    );
+    assert_eq!(server_sessions(&server.url).await?.len(), 1);
+
+    // `--revision` is now routed to the server's `/cli/run` endpoint instead of
+    // being refused with exit 75: a mismatched revision fails with stale revision.
+    let stale = s.run(&[
         "workflow",
         "run",
         "echo-input",
@@ -214,13 +226,13 @@ async fn workflow_use_run_state_and_sessions_archive_route_through_server() -> T
         "--revision",
         &"0".repeat(64),
     ])?;
-    assert_eq!(
-        bad.status.code(),
-        Some(EXIT_DB_IN_USE),
+    assert_eq!(stale.status.code(), Some(1), "{}", combined_text(&stale));
+    assert!(
+        combined_text(&stale).contains("WORKFLOW_STALE_REVISION")
+            || combined_text(&stale).contains("revision changed"),
         "{}",
-        combined_text(&bad)
+        combined_text(&stale)
     );
-    assert_eq!(server_sessions(&server.url).await?.len(), 1);
     Ok(())
 }
 

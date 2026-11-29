@@ -99,7 +99,7 @@ fn catalog_precedence_and_folded_bundle_revisions() {
     let roots = || WorkflowCatalogRoots::new(vec![proj_wf.clone()], Some(user_wf.clone()));
 
     // Precedence: Project > User > Installed, while qualified refs bypass bare shadowing.
-    let cat = WorkflowCatalog::from_bundles(roots(), &old_bundles).unwrap();
+    let cat = WorkflowCatalog::from_bundles(roots(), &old_bundles);
     assert!(matches!(
         cat.resolve("collision").unwrap().owner(),
         WorkflowCatalogOwner::Project
@@ -117,7 +117,6 @@ fn catalog_precedence_and_folded_bundle_revisions() {
     std::fs::remove_file(proj_wf.join("collision.hya.md")).unwrap();
     assert!(matches!(
         WorkflowCatalog::from_bundles(roots(), &old_bundles)
-            .unwrap()
             .resolve("collision")
             .unwrap()
             .owner(),
@@ -126,7 +125,6 @@ fn catalog_precedence_and_folded_bundle_revisions() {
     std::fs::remove_file(user_wf.join("collision.hya.md")).unwrap();
     assert!(matches!(
         WorkflowCatalog::from_bundles(roots(), &old_bundles)
-            .unwrap()
             .resolve("collision")
             .unwrap()
             .owner(),
@@ -138,7 +136,6 @@ fn catalog_precedence_and_folded_bundle_revisions() {
         bundles(&prepare_package(workflow_bundle("hya/cat-inst", "collision", "NEW")).unwrap());
     let revision = |bundles: &[Bundle]| {
         WorkflowCatalog::from_bundles(roots(), bundles)
-            .unwrap()
             .resolve(inst_ref)
             .unwrap()
             .identity()
@@ -165,8 +162,7 @@ fn multi_root_catalog_dedupes_by_source_and_name_first_root_wins() {
     let cat = WorkflowCatalog::from_bundles(
         WorkflowCatalogRoots::new(vec![wf_a.clone(), wf_b.clone()], None),
         &[],
-    )
-    .unwrap();
+    );
     assert_eq!(
         cat.summaries()
             .into_iter()
@@ -253,8 +249,7 @@ fn bad_bundle_workflow_sources_are_invalid_rows_beside_valid_ones() {
             prepare_package(asset_bundle(bundle_id, agent, spawns, id, path, &source)).unwrap();
         let bundles = [bad.bundles(), valid.bundles()].concat();
         let catalog =
-            WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles)
-                .unwrap();
+            WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles);
         let summaries = catalog.summaries();
         let error = summaries[0].error.as_deref().unwrap_or_default();
         assert!(error.contains(expected), "{bundle_id}: {error}");
@@ -273,7 +268,7 @@ fn bad_bundle_workflow_sources_are_invalid_rows_beside_valid_ones() {
 }
 
 #[test]
-fn a_bare_name_two_bundles_ship_resolves_only_qualified() {
+fn a_bare_name_two_bundles_ship_reports_ambiguity_and_resolves_qualified() {
     let one = prepare_package(workflow_bundle("acme/one", "demo", "One.")).unwrap();
     let two = prepare_package(asset_bundle(
         "acme/two",
@@ -286,16 +281,101 @@ fn a_bare_name_two_bundles_ship_resolves_only_qualified() {
     .unwrap();
     let bundles = [one.bundles(), two.bundles()].concat();
     let catalog =
-        WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles)
-            .unwrap();
-    assert!(matches!(
-        catalog.resolve("demo"),
-        Err(WorkflowControlError::NotFound { .. })
-    ));
+        WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), &bundles);
+    let summaries = catalog.summaries();
+    assert_eq!(summaries.len(), 2, "both colliding bundle workflows listed");
+    assert_eq!(
+        summaries
+            .iter()
+            .filter_map(|row| row.source.as_ref().map(|s| s.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            "bundle:acme/one/workflow/demo",
+            "bundle:acme/two/workflow/demo"
+        ]
+    );
+    match catalog.resolve("demo") {
+        Err(WorkflowControlError::Ambiguous { name, sources }) => {
+            assert_eq!(name, "demo");
+            assert_eq!(
+                sources,
+                [
+                    "bundle:acme/one/workflow/demo",
+                    "bundle:acme/two/workflow/demo"
+                ]
+            );
+        }
+        other => panic!("expected Ambiguous error, got {:?}", other.err()),
+    }
     for bundle_id in ["acme/one", "acme/two"] {
         assert!(matches!(
             catalog.resolve(&format!("bundle:{bundle_id}/workflow/demo")).unwrap().owner(),
             WorkflowCatalogOwner::Installed { bundle_id: owner } if owner == bundle_id
         ));
     }
+}
+
+#[test]
+fn bundle_workflow_accepts_stage_agent_with_wildcard_can_spawn() {
+    let pkg = prepare_package(BundleSource::new(
+        "acme/wildcard",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                concat!(
+                    "kind: Bundle\n",
+                    "schema_version: 2\n",
+                    "identity: { id: acme/wildcard, version: 1.0.0, publisher: acme }\n",
+                    "agents:\n",
+                    "  - { id: lead, role: subagent, prompt: prompts/p.md, can_spawn: [\"*\"] }\n",
+                    "  - { id: helper, role: subagent, prompt: prompts/p.md }\n",
+                    "assets:\n",
+                    "  - { id: demo, path: workflows/demo.hya.md }\n",
+                ),
+            ),
+            SourceFile::new("workflows/demo.hya.md", stage("lead")),
+            SourceFile::new("prompts/p.md", "Work."),
+        ],
+    ))
+    .unwrap();
+    let catalog =
+        WorkflowCatalog::from_bundles(WorkflowCatalogRoots::new(Vec::new(), None), pkg.bundles());
+    let [summary] = catalog.summaries().try_into().unwrap();
+    assert_eq!(summary.error, None, "{summary:?}");
+    assert!(catalog.resolve("demo").is_ok());
+
+    // Wildcard still traverses non-private bundle agents' transitive `can_spawn` targets.
+    let broken = prepare_package(BundleSource::new(
+        "acme/wildcard-bad",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                concat!(
+                    "kind: Bundle\n",
+                    "schema_version: 2\n",
+                    "identity: { id: acme/wildcard-bad, version: 1.0.0, publisher: acme }\n",
+                    "agents:\n",
+                    "  - { id: lead, role: subagent, prompt: prompts/p.md, can_spawn: [\"*\"] }\n",
+                    "  - { id: helper, role: subagent, prompt: prompts/p.md, can_spawn: [ghost] }\n",
+                    "assets:\n",
+                    "  - { id: demo, path: workflows/demo.hya.md }\n",
+                ),
+            ),
+            SourceFile::new("workflows/demo.hya.md", stage("lead")),
+            SourceFile::new("prompts/p.md", "Work."),
+        ],
+    ))
+    .unwrap();
+    let bad_catalog = WorkflowCatalog::from_bundles(
+        WorkflowCatalogRoots::new(Vec::new(), None),
+        broken.bundles(),
+    );
+    let [bad_summary] = bad_catalog.summaries().try_into().unwrap();
+    assert!(
+        bad_summary
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("missing reachable Agent `ghost`")),
+        "{bad_summary:?}"
+    );
 }

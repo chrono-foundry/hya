@@ -84,8 +84,30 @@ fn validate_own_workflows() -> Result<(), String> {
 /// # Errors
 /// Returns the compile error of one of this bundle's own Workflow sources.
 pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) -> Result<(), String> {
+    register_bundle_inner(None, out)
+}
+
+/// Register all `hya/workflow` extensions into `out` with a registration-time
+/// [`hya_runtime_abi::HostRuntime`] fallback for read-only CLI inspection.
+///
+/// # Errors
+/// Returns the compile error of one of this bundle's own Workflow sources.
+pub fn register_bundle_with_runtime(
+    runtime: &Arc<dyn hya_runtime_abi::HostRuntime>,
+    out: &mut hya_runtime_abi::NativeRegistrations,
+) -> Result<(), String> {
+    register_bundle_inner(Some(Arc::clone(runtime)), out)
+}
+
+fn register_bundle_inner(
+    runtime: Option<Arc<dyn hya_runtime_abi::HostRuntime>>,
+    out: &mut hya_runtime_abi::NativeRegistrations,
+) -> Result<(), String> {
     validate_own_workflows()?;
-    let service = Arc::new(WorkflowService::new());
+    let service = Arc::new(match runtime {
+        Some(runtime) => WorkflowService::with_host_runtime(runtime),
+        None => WorkflowService::new(),
+    });
     out.services
         .push(Arc::clone(&service) as Arc<dyn hya_runtime_abi::NativeService>);
     out.tools

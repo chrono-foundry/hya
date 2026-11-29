@@ -63,6 +63,17 @@ pub enum WorkflowControlError {
         /// Requested declared name.
         name: String,
     },
+    /// Multiple bundles declare the requested bare Workflow name; caller must qualify it.
+    #[error(
+        "Workflow `{name}` is ambiguous across multiple bundles ({}); specify a qualified source id",
+        sources.join(", ")
+    )]
+    Ambiguous {
+        /// Requested bare name.
+        name: String,
+        /// Qualified source ids that matched.
+        sources: Vec<String>,
+    },
     /// A discovered source did not compile.
     #[error("invalid Workflow source: {0}")]
     InvalidSource(String),
@@ -126,6 +137,7 @@ impl WorkflowControlError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::NotFound { .. } => "WORKFLOW_NOT_FOUND",
+            Self::Ambiguous { .. } => "WORKFLOW_AMBIGUOUS",
             Self::InvalidSource(_) => "WORKFLOW_INVALID_SOURCE",
             Self::StaleRevision { .. } => "WORKFLOW_STALE_REVISION",
             Self::SessionNotFound { .. } => "SESSION_NOT_FOUND",
@@ -145,7 +157,9 @@ impl WorkflowControlError {
     pub const fn http_status_and_v2_code(&self) -> (u16, &'static str) {
         match self {
             Self::SessionNotFound { .. } => (404, "session_not_found"),
-            Self::InvalidInput(_) | Self::InvalidSource(_) => (400, "invalid_argument"),
+            Self::InvalidInput(_) | Self::InvalidSource(_) | Self::Ambiguous { .. } => {
+                (400, "invalid_argument")
+            }
             Self::NotFound { .. } | Self::MissingSelection { .. } => (404, "not_found"),
             Self::Unauthorized(_) => (403, "permission_denied"),
             Self::Busy { .. } | Self::OperationConflict { .. } | Self::StaleRevision { .. } => {

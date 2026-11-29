@@ -161,7 +161,7 @@ pub enum CliValue {
     /// A string.
     #[default]
     String,
-    /// An unsigned integer.
+    /// An unsigned 32-bit integer.
     Integer,
     /// A boolean switch that takes no value.
     Flag,
@@ -196,8 +196,6 @@ pub struct CliRoutedRefusal {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CliGlobalFlag {
-    /// `--bare`.
-    Bare,
     /// `--pure`.
     Pure,
     /// `--yolo`.

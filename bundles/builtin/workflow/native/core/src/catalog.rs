@@ -26,10 +26,29 @@ pub fn workflow_project_dir(root: &Path) -> PathBuf {
     root.join(".hya/workflows")
 }
 
-/// The user-tier Workflow directory, when the process has a home directory.
+/// The user-tier Workflow directory: `$HYA_CONFIG_HOME/workflows`, else
+/// `$XDG_CONFIG_HOME/hya/workflows`, else `~/.config/hya/workflows`.
 #[must_use]
 pub fn workflow_user_dir() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| home.join(".config/hya/workflows"))
+    workflow_user_dir_from(
+        std::env::var_os("HYA_CONFIG_HOME").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::home_dir(),
+    )
+}
+
+pub(crate) fn workflow_user_dir_from(
+    hya_config_home: Option<&std::ffi::OsStr>,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = hya_config_home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir).join("workflows"));
+    }
+    if let Some(dir) = xdg_config_home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir).join("hya/workflows"));
+    }
+    home_dir.map(|home| home.join(".config/hya/workflows"))
 }
 
 /// Return Workflow discovery roots in project-before-user precedence order.
@@ -319,12 +338,24 @@ fn check_agent_closure(bundle: &Bundle, workflow: &CompiledWorkflow) -> Result<(
             ));
         };
         if seen.insert(agent_id.clone()) {
-            pending.extend(
-                agent
-                    .can_spawn
-                    .iter()
-                    .map(|target| (target.as_str().to_string(), format!("agent:{agent_id}"))),
-            );
+            for target in &agent.can_spawn {
+                if target.as_str() == hya_bundle::SPAWN_ANY_AGENT {
+                    pending.extend(
+                        bundle
+                            .agents()
+                            .iter()
+                            .filter(|candidate| !candidate.private)
+                            .map(|candidate| {
+                                (
+                                    candidate.id.as_str().to_string(),
+                                    format!("agent:{agent_id}"),
+                                )
+                            }),
+                    );
+                } else {
+                    pending.push((target.as_str().to_string(), format!("agent:{agent_id}")));
+                }
+            }
         }
     }
     Ok(())
@@ -341,14 +372,8 @@ impl WorkflowCatalog {
     /// A source that fails to compile or validate becomes an invalid row
     /// (`INVALID:` in `hya workflow list`), so one bad source never hides the
     /// others.
-    ///
-    /// # Errors
-    /// None: every failure is a row. The `Result` stays until its callers
-    /// drop their `?`.
-    pub fn from_bundles(
-        roots: WorkflowCatalogRoots,
-        bundles: &[Bundle],
-    ) -> Result<Self, WorkflowControlError> {
+    #[must_use]
+    pub fn from_bundles(roots: WorkflowCatalogRoots, bundles: &[Bundle]) -> Self {
         let mut catalog = Self {
             entries: Vec::new(),
             rows: Vec::new(),
@@ -366,20 +391,55 @@ impl WorkflowCatalog {
                 catalog.push_row(bundle_row(bundle, asset));
             }
         }
-        Ok(catalog)
+        catalog
+    }
+
+    /// Compute a stable cache digest over `roots` (discovered `*.hya.md` paths
+    /// and bytes) and `bundles` (bundle identity and prepared digest).
+    #[must_use]
+    pub fn cache_digest(roots: &WorkflowCatalogRoots, bundles: &[Bundle]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"hya.workflow.catalog-cache/v1\0");
+        for root in &roots.project {
+            hash_fs_root(&mut hasher, "project", root);
+        }
+        if let Some(user) = roots.user.as_deref() {
+            hash_fs_root(&mut hasher, "user", user);
+        }
+        hasher.update(b"bundles\0");
+        for bundle in bundles {
+            if !bundle.extensions().iter().any(is_workflow_asset) {
+                continue;
+            }
+            hasher.update(bundle.identity().id.as_bytes());
+            hasher.update(b"=");
+            hasher.update(bundle.digest().as_bytes());
+            hasher.update(b"\0");
+        }
+        hasher.finalize().into()
     }
 
     /// Return the effective list in source precedence order.
     #[must_use]
     pub fn summaries(&self) -> Vec<WorkflowSummary> {
-        let mut seen = BTreeSet::new();
+        let mut seen_fs_names = BTreeSet::new();
         let mut summaries = Vec::new();
         for row in &self.rows {
             match row {
                 WorkflowCatalogRow::Valid(index) => {
                     let entry = &self.entries[*index];
-                    if !seen.insert(entry.identity.name.clone()) {
-                        continue;
+                    match &entry.owner {
+                        WorkflowCatalogOwner::Project | WorkflowCatalogOwner::User => {
+                            if !seen_fs_names.insert(entry.identity.name.clone()) {
+                                continue;
+                            }
+                        }
+                        WorkflowCatalogOwner::Installed { .. }
+                        | WorkflowCatalogOwner::FirstParty { .. } => {
+                            if seen_fs_names.contains(&entry.identity.name) {
+                                continue;
+                            }
+                        }
                     }
                     summaries.push(WorkflowSummary {
                         name: entry.identity.name.clone(),
@@ -414,7 +474,8 @@ impl WorkflowCatalog {
     /// Resolve a qualified source or an effective bare Workflow name.
     ///
     /// # Errors
-    /// Returns [`WorkflowControlError::NotFound`] or [`WorkflowControlError::InvalidSource`].
+    /// Returns [`WorkflowControlError::NotFound`], [`WorkflowControlError::Ambiguous`],
+    /// or [`WorkflowControlError::InvalidSource`].
     pub fn resolve(&self, reference: &str) -> Result<&ResolvedWorkflow, WorkflowControlError> {
         if reference.starts_with("bundle:")
             || reference.starts_with("project:")
@@ -440,7 +501,7 @@ impl WorkflowCatalog {
             });
         }
 
-        let mut bundle_match = None;
+        let mut bundle_matches = Vec::new();
         for row in &self.rows {
             let WorkflowCatalogRow::Valid(index) = row else {
                 continue;
@@ -455,14 +516,20 @@ impl WorkflowCatalog {
             ) {
                 return Ok(entry);
             }
-            if bundle_match.is_some() {
-                bundle_match = None;
-                break;
-            }
-            bundle_match = Some(entry);
+            bundle_matches.push(entry);
         }
-        if let Some(entry) = bundle_match {
-            return Ok(entry);
+        match bundle_matches.as_slice() {
+            [entry] => return Ok(entry),
+            [_, _, ..] => {
+                return Err(WorkflowControlError::Ambiguous {
+                    name: reference.to_string(),
+                    sources: bundle_matches
+                        .iter()
+                        .map(|entry| entry.identity.source.as_str().to_string())
+                        .collect(),
+                });
+            }
+            [] => {}
         }
         for row in &self.rows {
             if let WorkflowCatalogRow::Invalid(invalid) = row
@@ -597,6 +664,29 @@ fn workflow_info(entry: &ResolvedWorkflow) -> WorkflowInfo {
             })
             .collect(),
         path: entry.display_path().to_string(),
+    }
+}
+
+fn hash_fs_root(hasher: &mut Sha256, tier: &str, root: &Path) {
+    hasher.update(tier.as_bytes());
+    hasher.update(b":");
+    hasher.update(root.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    for path in discover_workflow_files_in_root(root) {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update(b"=");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                hasher.update(b"ok:");
+                hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+                hasher.update(&bytes);
+            }
+            Err(error) => {
+                hasher.update(b"err:");
+                hasher.update(error.to_string().as_bytes());
+            }
+        }
+        hasher.update(b"\0");
     }
 }
 

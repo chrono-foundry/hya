@@ -1757,6 +1757,7 @@ impl HostCatalogReader for AppHostRuntime {
                 .bundle_catalog()
                 .bundles()
                 .iter()
+                .filter(|bundle| !bundle.agents().is_empty() || !bundle.extensions().is_empty())
                 .map(|bundle| (**bundle).clone())
                 .collect();
             let base_fingerprint = engine

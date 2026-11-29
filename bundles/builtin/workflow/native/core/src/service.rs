@@ -1,7 +1,7 @@
 //! Managed [`NativeService`] owning durable workflow selection, admission,
 //! execution, cancellation, and restart recovery over [`HostRuntime`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -82,9 +82,18 @@ impl Drop for WorkflowAdmissionGuard {
     }
 }
 
+/// Maximum cached compiled [`WorkflowCatalog`] entries retained by a
+/// [`WorkflowService`].
+const MAX_CACHED_CATALOGS: usize = 32;
+
 /// Long-lived workflow control and execution service owned by `hya/workflow`.
 pub struct WorkflowService {
     runtime: RwLock<Option<Arc<dyn HostRuntime>>>,
+    /// Host runtime supplied at bundle registration so read-only CLI
+    /// inspection (`database: read`) can query `HostCatalogReader` without
+    /// starting this [`NativeService`].
+    fallback_runtime: Option<Arc<dyn HostRuntime>>,
+    catalog_cache: Mutex<HashMap<[u8; 32], Arc<WorkflowCatalog>>>,
     active_runs: Arc<Mutex<BTreeMap<SessionId, ActiveWorkflowRun>>>,
     session_locks: Mutex<BTreeMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
     tasks: TaskTracker,
@@ -101,8 +110,21 @@ impl WorkflowService {
     /// Construct a new stopped [`WorkflowService`].
     #[must_use]
     pub fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    /// Construct a new stopped [`WorkflowService`] with a registration-time
+    /// [`HostRuntime`] fallback for read-only catalog queries.
+    #[must_use]
+    pub fn with_host_runtime(runtime: Arc<dyn HostRuntime>) -> Self {
+        Self::new_inner(Some(runtime))
+    }
+
+    fn new_inner(fallback_runtime: Option<Arc<dyn HostRuntime>>) -> Self {
         Self {
             runtime: RwLock::new(None),
+            fallback_runtime,
+            catalog_cache: Mutex::new(HashMap::new()),
             active_runs: Arc::new(Mutex::new(BTreeMap::new())),
             session_locks: Mutex::new(BTreeMap::new()),
             tasks: TaskTracker::new(),
@@ -131,6 +153,52 @@ impl WorkflowService {
             .ok_or(WorkflowControlError::RuntimeUnavailable)
     }
 
+    fn read_runtime(&self) -> Result<Arc<dyn HostRuntime>, WorkflowControlError> {
+        if self.stop.is_cancelled() {
+            return Err(WorkflowControlError::RuntimeUnavailable);
+        }
+        if let Some(runtime) = self
+            .runtime
+            .read()
+            .map_err(|_| WorkflowControlError::RuntimeUnavailable)?
+            .clone()
+        {
+            return Ok(runtime);
+        }
+        self.fallback_runtime
+            .clone()
+            .ok_or(WorkflowControlError::RuntimeUnavailable)
+    }
+
+    /// Return a cached compiled [`WorkflowCatalog`] keyed by the digest of
+    /// `roots` and workflow-carrying `bundles`, compiling only on cache miss.
+    pub(crate) fn cached_catalog(
+        &self,
+        roots: WorkflowCatalogRoots,
+        bundles: &[hya_bundle::Bundle],
+    ) -> Arc<WorkflowCatalog> {
+        let digest = WorkflowCatalog::cache_digest(&roots, bundles);
+        if let Some(hit) = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&digest)
+            .cloned()
+        {
+            return hit;
+        }
+        let compiled = Arc::new(WorkflowCatalog::from_bundles(roots, bundles));
+        let mut cache = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED_CATALOGS {
+            cache.clear();
+        }
+        cache.insert(digest, Arc::clone(&compiled));
+        compiled
+    }
+
     fn session_lock(&self, session: SessionId) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self
             .session_locks
@@ -151,7 +219,7 @@ impl WorkflowService {
         &self,
         directory: Option<&Path>,
     ) -> Result<Vec<WorkflowSummary>, WorkflowControlError> {
-        let runtime = self.runtime()?;
+        let runtime = self.read_runtime()?;
         let scope = runtime
             .catalog_reader()
             .resolve_scope_catalog(None, directory)
@@ -162,7 +230,7 @@ impl WorkflowService {
             Some(scope.workdir.as_path())
         };
         let roots = WorkflowCatalogRoots::for_scope(dir, &scope.project_roots);
-        let catalog = WorkflowCatalog::from_bundles(roots, &scope.bundles)?;
+        let catalog = self.cached_catalog(roots, &scope.bundles);
         Ok(catalog.summaries())
     }
 
@@ -172,7 +240,7 @@ impl WorkflowService {
         cwd: &Path,
     ) -> Result<hya_runtime_abi::ScopeCatalogSnapshot, WorkflowControlError> {
         Ok(self
-            .runtime()?
+            .read_runtime()?
             .catalog_reader()
             .resolve_scope_catalog(None, Some(cwd))
             .await?)
@@ -281,12 +349,12 @@ impl WorkflowService {
     async fn session_catalog(
         &self,
         session: SessionId,
-    ) -> Result<WorkflowCatalog, WorkflowControlError> {
+    ) -> Result<Arc<WorkflowCatalog>, WorkflowControlError> {
         let runtime = self.runtime()?;
         let (scope, _) = self.resolve_session_scope(&runtime, session).await?;
         let roots =
             WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
-        WorkflowCatalog::from_bundles(roots, &scope.bundles)
+        Ok(self.cached_catalog(roots, &scope.bundles))
     }
 
     async fn resolve_session_scope(
@@ -325,6 +393,11 @@ impl WorkflowService {
         if projection.session.id.is_none() || projection.session.workdir.is_none() {
             return Err(WorkflowControlError::SessionNotFound { session });
         }
+        let mut state =
+            decode_workflow_projection(projection.extensions.get(WORKFLOW_BUNDLE_ID).cloned());
+        if state.selection.is_none() {
+            return Ok(state);
+        }
         let workdir = projection
             .session
             .workdir
@@ -337,9 +410,7 @@ impl WorkflowService {
             .await?;
         let roots =
             WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
-        let catalog = WorkflowCatalog::from_bundles(roots, &scope.bundles)?;
-        let mut state =
-            decode_workflow_projection(projection.extensions.get(WORKFLOW_BUNDLE_ID).cloned());
+        let catalog = self.cached_catalog(roots, &scope.bundles);
         decorate_projection(&catalog, &mut state);
         Ok(state)
     }
@@ -396,7 +467,14 @@ impl WorkflowService {
             .session_store()
             .append_extension_event(target_session, &bundle, &kind, payload, actor_claim)
             .await?;
-        self.state_inner(session).await
+        let mut state = decode_workflow_projection(
+            runtime
+                .session_store()
+                .read_extension_state(session, WORKFLOW_BUNDLE_ID)
+                .await?,
+        );
+        decorate_projection(&catalog, &mut state);
+        Ok(state)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,7 +522,7 @@ impl WorkflowService {
             .ok_or(WorkflowControlError::MissingSelection { session })?;
         let roots =
             WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
-        let catalog = WorkflowCatalog::from_bundles(roots, &scope.bundles)?;
+        let catalog = self.cached_catalog(roots, &scope.bundles);
         let entry = catalog.resolve(workflow_name)?;
 
         let selected_same_name = selected

@@ -324,3 +324,161 @@ fn workflow_is_an_unknown_command_in_bare_or_when_bundle_disabled() -> TestResul
     assert!(unknown(&disabled_out), "{}", combined_text(&disabled_out));
     Ok(())
 }
+
+/// `hya workflow list` / `info` run directly without spawning `bun` or
+/// starting any `NativeService`, honor `config.yaml` `bundles.builtin`,
+/// discover user workflows from `HYA_CONFIG_HOME` / `XDG_CONFIG_HOME`, accept
+/// bundle workflows whose stage agents declare `can_spawn: ["*"]`, and report
+/// an explicit ambiguity error when two bundles ship the same bare name.
+#[test]
+fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let s = Scratch::new("hya-wf-lightweight")?;
+
+    // Poison `bun` binary first on PATH: if `workflow list` tried to spawn
+    // `code-mode` (or anything via Bun), this marker file would be created.
+    let fake_bin = s.0.join("fake-bin");
+    fs::create_dir_all(&fake_bin)?;
+    let bun_marker = s.0.join("BUN_WAS_SPAWNED");
+    let fake_bun = fake_bin.join("bun");
+    fs::write(
+        &fake_bun,
+        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", bun_marker.display()),
+    )?;
+    fs::set_permissions(&fake_bun, fs::Permissions::from_mode(0o755))?;
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Configure `bundles.builtin: { profile: bare, enable: [hya/workflow] }`.
+    let cfg_dir = s.0.join("config/hya");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::write(
+        cfg_dir.join("config.yaml"),
+        "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n    enable:\n      - hya/workflow\n",
+    )?;
+
+    // User workflow under `HYA_CONFIG_HOME/workflows`.
+    let custom_cfg = s.0.join("custom-hya-cfg");
+    fs::create_dir_all(custom_cfg.join("workflows"))?;
+    fs::write(
+        custom_cfg.join("workflows/user-xdg.hya.md"),
+        "---\nkind: Workflow\nname: user-xdg\ndescription: From HYA_CONFIG_HOME.\nnodes:\n  step: { agent: hya-task, directive: go }\n---\nflowchart TD\n  step\n",
+    )?;
+
+    // Project bundle with `can_spawn: ["*"]` on its stage agent.
+    let wild_dir = s.0.join(".hya/bundles/acme__wild");
+    fs::create_dir_all(wild_dir.join("workflows"))?;
+    fs::create_dir_all(wild_dir.join("prompts"))?;
+    fs::write(
+        wild_dir.join("bundle.yaml"),
+        concat!(
+            "kind: Bundle\n",
+            "schema_version: 2\n",
+            "identity: { id: acme/wild, version: 1.0.0, publisher: acme }\n",
+            "agents:\n",
+            "  - { id: wild-lead, role: subagent, prompt: prompts/p.md, can_spawn: [\"*\"] }\n",
+            "  - { id: wild-helper, role: subagent, prompt: prompts/p.md }\n",
+            "assets:\n",
+            "  - { id: wild-flow, path: workflows/wild-flow.hya.md }\n",
+        ),
+    )?;
+    fs::write(wild_dir.join("prompts/p.md"), "Work.\n")?;
+    fs::write(
+        wild_dir.join("workflows/wild-flow.hya.md"),
+        "---\nkind: Workflow\nname: wild-flow\ndescription: Wildcard can_spawn.\nnodes:\n  run: { agent: wild-lead, directive: run }\n---\nflowchart TD\n  run\n",
+    )?;
+
+    // Two project bundles shipping the same bare workflow name `shared-wf`.
+    for (slug, id, agent) in [
+        ("acme__one", "acme/one", "one-worker"),
+        ("acme__two", "acme/two", "two-worker"),
+    ] {
+        let dir = s.0.join(".hya/bundles").join(slug);
+        fs::create_dir_all(dir.join("workflows"))?;
+        fs::create_dir_all(dir.join("prompts"))?;
+        fs::write(
+            dir.join("bundle.yaml"),
+            format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: acme }}\nagents:\n  - {{ id: {agent}, role: subagent, prompt: prompts/p.md }}\nassets:\n  - {{ id: shared-wf, path: workflows/shared-wf.hya.md }}\n"
+            ),
+        )?;
+        fs::write(dir.join("prompts/p.md"), "Work.\n")?;
+        fs::write(
+            dir.join("workflows/shared-wf.hya.md"),
+            format!(
+                "---\nkind: Workflow\nname: shared-wf\ndescription: From {id}.\nnodes:\n  run: {{ agent: {agent}, directive: run }}\n---\nflowchart TD\n  run\n"
+            ),
+        )?;
+    }
+
+    let trace = s.0.join("startup-trace.jsonl");
+    let list = s
+        .hya()
+        .env("PATH", &path_env)
+        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .env("HYA_STARTUP_TRACE", &trace)
+        .args(["workflow", "list"])
+        .output()?;
+    assert_success("lightweight workflow list", &list);
+    assert!(
+        !bun_marker.exists(),
+        "`hya workflow list` must spawn zero `bun` child processes"
+    );
+    let trace_text = if trace.is_file() {
+        fs::read_to_string(&trace)?
+    } else {
+        String::new()
+    };
+    assert!(
+        !trace_text.contains("native_service"),
+        "`hya workflow list` must start zero NativeServices, trace:\n{trace_text}"
+    );
+    let stdout = String::from_utf8(list.stdout)?;
+    assert!(stdout.contains("user-xdg\n"), "missing user-xdg:\n{stdout}");
+    assert!(
+        stdout.contains("wild-flow\n") && !stdout.contains("INVALID:"),
+        "wildcard can_spawn workflow must be valid:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("acme/one:workflows/shared-wf.hya.md")
+            && stdout.contains("acme/two:workflows/shared-wf.hya.md"),
+        "both colliding bundle workflows must be listed:\n{stdout}"
+    );
+
+    let wild_info = s
+        .hya()
+        .env("PATH", &path_env)
+        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .args(["workflow", "info", "wild-flow"])
+        .output()?;
+    assert_success("workflow info wild-flow", &wild_info);
+    assert!(!bun_marker.exists());
+
+    let ambig = s
+        .hya()
+        .env("PATH", &path_env)
+        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .args(["workflow", "info", "shared-wf"])
+        .output()?;
+    assert!(!ambig.status.success());
+    let ambig_err = String::from_utf8(ambig.stderr)?;
+    assert!(
+        ambig_err.contains("WORKFLOW_AMBIGUOUS")
+            && ambig_err.contains("bundle:acme/one/workflow/shared-wf")
+            && ambig_err.contains("bundle:acme/two/workflow/shared-wf"),
+        "expected explicit ambiguity error, got:\n{ambig_err}"
+    );
+
+    let qualified = s
+        .hya()
+        .env("PATH", &path_env)
+        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .args(["workflow", "info", "bundle:acme/one/workflow/shared-wf"])
+        .output()?;
+    assert_success("workflow info qualified", &qualified);
+    Ok(())
+}
