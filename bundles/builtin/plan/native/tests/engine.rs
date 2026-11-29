@@ -19,10 +19,13 @@ use tokio_util::sync::CancellationToken;
 /// The tool names the first round offers, with or without a live question
 /// receiver.
 async fn offered_tools(interactive: bool) -> Vec<String> {
-    let (registry, mut regs) =
-        hya_tool_loader::load_native_bundles(&["hya/plan"], hya_tool_loader::noop_host_runtime())
-            .unwrap();
-    hya_engine::kernel::tools::register_missing_standard_tools(&registry);
+    let registry = hya_engine::kernel::tools::standard_registry();
+    let mut regs = hya_tool_loader::load_native_bundles(
+        &registry,
+        &["hya/plan"],
+        hya_tool_loader::noop_host_runtime(),
+    )
+    .unwrap();
     let hooks = regs.pop().unwrap().1.hooks;
     let roster = hya_bundle::first_party_bundle("hya/core-agents").unwrap();
     let catalog = AgentCatalog::new(Arc::new(

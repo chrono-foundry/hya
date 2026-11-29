@@ -336,7 +336,9 @@ pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
 /// `hya/hashline`'s `read`/`write`/`edit`/`grep`, loaded through the production
 /// native path, for fixtures whose scripted turns call those tools.
 pub fn hashline_tools() -> Arc<ToolRegistry> {
-    let (tools, _) = hya_tool_loader::load_native_bundles(
+    let tools = ToolRegistry::default();
+    hya_tool_loader::load_native_bundles(
+        &tools,
         &["hya/hashline"],
         hya_tool_loader::noop_host_runtime(),
     )

@@ -18,20 +18,19 @@ use std::sync::Arc;
 use hya_bundle::first_party_bundle;
 use hya_tool::ToolRegistry;
 
-/// Load the first-party native bundles `identities`, in order, into one
-/// fresh [`ToolRegistry`] through [`load_native_bundle`], returning the
-/// registry and each bundle's other [`NativeRegistrations`] keyed by bundle
-/// id, in load order.
+/// Load the first-party native bundles `identities`, in order, into
+/// `registry` through [`load_native_bundle`], returning each bundle's other
+/// [`NativeRegistrations`] keyed by bundle id, in load order.
 ///
 /// # Errors
 ///
 /// Returns a diagnostic string when an identity is no first-party bundle or
 /// [`load_native_bundle`] fails for it.
 pub fn load_native_bundles(
+    registry: &ToolRegistry,
     identities: &[&str],
     runtime: Arc<dyn HostRuntime>,
-) -> Result<(ToolRegistry, Vec<(String, NativeRegistrations)>), String> {
-    let registry = ToolRegistry::default();
+) -> Result<Vec<(String, NativeRegistrations)>, String> {
     let mut loaded = Vec::with_capacity(identities.len());
     for &identity in identities {
         let catalog =
@@ -39,8 +38,8 @@ pub fn load_native_bundles(
         let [bundle] = catalog.bundles() else {
             return Err(format!("load {identity}: expected one prepared bundle"));
         };
-        let regs = load_native_bundle(&registry, bundle, Arc::clone(&runtime))?;
+        let regs = load_native_bundle(registry, bundle, Arc::clone(&runtime))?;
         loaded.push((identity.to_string(), regs));
     }
-    Ok((registry, loaded))
+    Ok(loaded)
 }

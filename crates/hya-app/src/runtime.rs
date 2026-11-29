@@ -800,11 +800,11 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
 
 /// Compose the built-in [`ToolRegistry`] for `selection` (`config.yaml` -> `bundles.builtin`).
 ///
-/// Enabled native bundles load first (`hya/hashline` via ABI v2 overriding
-/// `hya/bare`'s standard `read`/`write`/`edit`/`grep`). Any non-kernel-exclusive
-/// `hya/bare` standard primitive (`read`, `write`, `edit`, `bash`, `grep`,
-/// `skill`) not overridden by an enabled bundle is registered from `hya-core`
-/// with origin `"hya/bare"`.
+/// The non-kernel-exclusive `hya/bare` standard primitives (`read`, `write`,
+/// `edit`, `bash`, `grep`, `skill`) register first from `hya-core` with origin
+/// `"hya/bare"`; enabled native bundles then load over them through the same
+/// path as installed ones, so one replaces a standard tool only by declaring
+/// `overrides: hya/bare` (`hya/hashline`'s `read`/`write`/`edit`/`grep`).
 ///
 /// Kernel-exclusive primitives (`todo`, `rewrite`) are never registered into
 /// [`ToolRegistry`] and remain permanently owned by the kernel loop.
@@ -815,11 +815,12 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
 pub fn compose_builtin_tool_registry(
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<ToolRegistry, String> {
-    let (registry, _) = hya_tool_loader::load_native_bundles(
+    let registry = hya_core::kernel::tools::standard_registry();
+    hya_tool_loader::load_native_bundles(
+        &registry,
         &enabled_native_bundles(selection),
         hya_tool_loader::noop_host_runtime(),
     )?;
-    hya_core::kernel::tools::register_missing_standard_tools(&registry);
     Ok(registry)
 }
 
@@ -861,15 +862,18 @@ async fn build_session_engine_with_mcp_defer(
     ));
     let host_runtime: Arc<dyn hya_runtime_abi::HostRuntime> = app_host_runtime.clone();
     let native_ids = enabled_native_bundles(&builtins);
-    let (registry, native_regs) =
-        match hya_tool_loader::load_native_bundles(&native_ids, Arc::clone(&host_runtime)) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                store.release_runtime_owner(owner_run_id)?;
-                return Err(anyhow::anyhow!("load native bundles: {error}"));
-            }
-        };
-    hya_core::kernel::tools::register_missing_standard_tools(&registry);
+    let registry = hya_core::kernel::tools::standard_registry();
+    let native_regs = match hya_tool_loader::load_native_bundles(
+        &registry,
+        &native_ids,
+        Arc::clone(&host_runtime),
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            store.release_runtime_owner(owner_run_id)?;
+            return Err(anyhow::anyhow!("load native bundles: {error}"));
+        }
+    };
     let mut native = crate::native_bundles::NativeInstall::default();
     for (bundle_id, regs) in native_regs {
         native.add(&app_host_runtime, &bundle_id, regs);

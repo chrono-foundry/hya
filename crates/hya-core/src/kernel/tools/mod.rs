@@ -87,20 +87,15 @@ pub fn bare_tools() -> Vec<Arc<dyn Tool>> {
 
 /// A [`ToolRegistry`] holding the six registry-backed standard tools
 /// (`read`, `write`, `edit`, `bash`, `grep`, `skill`), origin `hya/bare`.
+/// Bundles load into it afterwards, so one replaces a standard tool only by
+/// declaring `overrides: hya/bare`. `todo` and `rewrite` stay kernel-exclusive
+/// and are never registered.
 #[must_use]
 pub fn standard_registry() -> ToolRegistry {
     let registry = ToolRegistry::default();
-    register_missing_standard_tools(&registry);
-    registry
-}
-
-/// Register each registry-backed standard tool `registry` does not already
-/// resolve by name (an enabled bundle overriding it registered first).
-/// `todo` and `rewrite` stay kernel-exclusive and are never registered.
-pub fn register_missing_standard_tools(registry: &ToolRegistry) {
     for tool in bare_tools() {
         let name = tool.name();
-        if is_reserved(name) || registry.resolve(name).is_some() {
+        if is_reserved(name) {
             continue;
         }
         let (permission, aliases): (ToolPermission, &[(&str, AliasVisibility)]) = match name {
@@ -113,6 +108,7 @@ pub fn register_missing_standard_tools(registry: &ToolRegistry) {
         };
         registry.register_builtin(tool, permission, aliases.iter().copied(), "hya/bare", None);
     }
+    registry
 }
 
 /// Schema of the `rewrite` tool, for a tool set the kernel loop intercepts it in.

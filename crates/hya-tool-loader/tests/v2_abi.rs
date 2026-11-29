@@ -23,7 +23,9 @@ use hya_runtime_abi::{
     ToolVisibilityInput, ToolVisibilityOutcome, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
     TurnStatus, UriResolveCtx,
 };
-use hya_tool::{AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx};
+use hya_tool::{
+    AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx, ToolRegistry,
+};
 use hya_tool_loader::{load_native_bundles, load_v2, load_v2_from_path};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -795,9 +797,10 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
     assert!(matches!(missing_err, AbiError::DisabledOrMissing { .. }));
 
     // An id that is no first-party native bundle fails to load, cleanly.
-    let unknown_err = load_native_bundles(&["hya/unknown-family"], runtime)
-        .err()
-        .ok_or("expected a load error for an unknown bundle")?;
+    let unknown_err =
+        load_native_bundles(&ToolRegistry::default(), &["hya/unknown-family"], runtime)
+            .err()
+            .ok_or("expected a load error for an unknown bundle")?;
     assert!(
         unknown_err.contains("load hya/unknown-family"),
         "{unknown_err}"
@@ -812,6 +815,7 @@ fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std:
     if std::env::var_os(CHILD).is_some() {
         // The host's startup load path (`hya-app` runtime) for an enabled bundle.
         let Err(error) = hya_tool_loader::load_native_bundles(
+            &ToolRegistry::default(),
             &["hya/compaction"],
             Arc::new(hya_tool_loader::MinimalHostRuntime::empty()),
         ) else {
