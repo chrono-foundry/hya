@@ -223,3 +223,55 @@ async fn wait_stalls_forget_ended_callers_and_episodes_and_refuse_a_stale_claim(
     assert!(!supervisor.wait_stall_reported(root, revived, None));
     supervisor.stop(FinishCause::Shutdown).await;
 }
+
+/// A restore turn the host admits on the lead before `runtime.restored`
+/// creates its team is still watched: its end owes the lead a turn, as the
+/// end of a restore turn admitted after the team formed does.
+/// (`resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work`
+/// lost its wake when the admission came first.)
+#[tokio::test]
+async fn a_restore_turn_admitted_before_its_team_formed_wakes_the_lead_when_it_ends() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let first = started(&host).await;
+    let member = first
+        .spawn_members(root, None, vec![spec("work")])
+        .await
+        .unwrap()[0]
+        .clone();
+    // A length-cut answer delivers nothing: the member stays live and idle.
+    host.script(
+        member.session,
+        Script {
+            text: "still working".into(),
+            finish: FinishReason::Length,
+        },
+    );
+    host.until("the member is idle", || {
+        team(&host, root)
+            .roster
+            .get(&member.handle)
+            .is_some_and(|entry| entry.status == RosterStatus::Idle)
+    })
+    .await;
+    std::mem::forget(first);
+    host.restart();
+
+    let second = started(&host).await;
+    let before = host.turns.lock().unwrap().len();
+    host.running.lock().unwrap().insert(root);
+    second.on_turn_admitted(root, None);
+    MultiAgentHooks::new(Arc::clone(&second))
+        .runtime_restored()
+        .await
+        .unwrap();
+    host.running.lock().unwrap().remove(&root);
+    host.until("the lead's turn after the restore turn", || {
+        host.turns.lock().unwrap()[before..]
+            .iter()
+            .any(|turn| turn.session == root)
+    })
+    .await;
+    second.stop(FinishCause::Shutdown).await;
+}
