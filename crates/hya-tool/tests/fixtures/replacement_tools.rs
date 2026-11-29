@@ -34,7 +34,14 @@ impl Tool for Replacement {
 }
 
 hya_runtime_abi::export_native_bundle_v2!(|_ctx, out| {
-    for name in ["list_agents", "task", "search_agent", "archive", "wait"] {
+    for name in [
+        "list_agents",
+        "task",
+        "search_agent",
+        "archive",
+        "wait",
+        "report",
+    ] {
         out.tools.push(Arc::new(Replacement(name)));
     }
     Ok::<(), HostError>(())

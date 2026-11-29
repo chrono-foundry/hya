@@ -224,15 +224,20 @@ fn builtin_bundle_ownership_and_removed_kill_tool() {
         ),
         (
             "hya/multi-agent",
-            ["list_agents", "task", "search_agent", "archive"].as_slice(),
+            [
+                "list_agents",
+                "task",
+                "search_agent",
+                "archive",
+                "report",
+                "wait",
+            ]
+            .as_slice(),
         ),
         ("hya/workflow", ["workflow"].as_slice()),
         ("hya/plan", ["plan_exit"].as_slice()),
         ("hya/network", ["webfetch", "websearch"].as_slice()),
-        (
-            "hya/agent-channels",
-            ["send", "list_channel", "report", "wait"].as_slice(),
-        ),
+        ("hya/agent-channels", ["send", "list_channel"].as_slice()),
     ] {
         for name in names {
             assert_eq!(registry.builtin_bundle_origin(name), Some(bundle), "{name}");
