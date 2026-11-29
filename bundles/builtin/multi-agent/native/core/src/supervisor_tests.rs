@@ -634,7 +634,10 @@ async fn with_channels_the_directive_is_mailed_by_the_parent() {
         json!([{ "to": member.handle, "kind": "message", "body": "look" }])
     );
     assert_eq!(calls[0].body["pending"][0]["handle"], json!(member.handle));
-    assert_eq!(calls[0].body["pending"][0]["session"], json!(member.session));
+    assert_eq!(
+        calls[0].body["pending"][0]["session"],
+        json!(member.session)
+    );
     assert!(
         host.turns.lock().unwrap().is_empty(),
         "the mail, not the spawn, wakes the member"

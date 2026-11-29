@@ -267,9 +267,7 @@ impl NativeHook for MultiAgentHooks {
             }
             HeadlessRunPhase::End => {
                 let mut headless = crate::supervisor::lock(&self.headless);
-                let driver = headless
-                    .get_mut(&input.session)
-                    .and_then(Vec::pop);
+                let driver = headless.get_mut(&input.session).and_then(Vec::pop);
                 if headless.get(&input.session).is_some_and(Vec::is_empty) {
                     headless.remove(&input.session);
                 }
