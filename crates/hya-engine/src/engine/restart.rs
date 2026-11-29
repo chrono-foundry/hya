@@ -54,8 +54,15 @@ impl SessionEngine {
     }
 
     /// Dispatch `runtime.restored` once every restore prompt has been admitted.
-    pub async fn notify_runtime_restored(&self) {
-        self.global_hooks().runtime_restored().await;
+    ///
+    /// # Errors
+    /// A bundle failed to start its recovered work: startup fails as it did
+    /// when the core installed recovered episodes.
+    pub async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
+        self.global_hooks()
+            .runtime_restored()
+            .await
+            .map_err(|error| CoreError::Tool(std::sync::Arc::new(error.into())))
     }
 
     /// Cancel active turns; the store indexes their shutdown finishes for restore.

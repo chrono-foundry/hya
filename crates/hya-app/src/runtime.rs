@@ -602,7 +602,7 @@ impl BuiltSessionEngine {
         state: &hya_server::AppState,
     ) -> Result<Vec<SessionId>, CoreError> {
         let restored = state.resume_interrupted_turns().await;
-        self.engine.notify_runtime_restored().await;
+        self.engine.notify_runtime_restored().await?;
         Ok(restored)
     }
 
@@ -666,7 +666,10 @@ where
     Fut: std::future::Future<Output = Result<T, E>>,
     E: From<CoreError>,
 {
-    built.engine.notify_runtime_restored().await;
+    if let Err(error) = built.engine.notify_runtime_restored().await {
+        built.shutdown().await?;
+        return Err(error.into());
+    }
     let body_result = body(&mut built).await;
     let shutdown_result = built.shutdown().await.map_err(E::from);
     match (body_result, shutdown_result) {

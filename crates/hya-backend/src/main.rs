@@ -1049,7 +1049,7 @@ mod tests {
         engine
             .headless_run_lines(root, hya_runtime_abi::HeadlessRunPhase::Start)
             .await;
-        engine.notify_runtime_restored().await;
+        engine.notify_runtime_restored().await.unwrap();
         let host = built.host_runtime();
         let members = |method, path: String, body| {
             let host = Arc::clone(&host);

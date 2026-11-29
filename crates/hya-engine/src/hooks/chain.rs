@@ -503,13 +503,20 @@ impl HookChain {
         texts
     }
 
-    /// `runtime.restored` observers.
-    pub async fn runtime_restored(&self) {
+    /// `runtime.restored` observers, every one; the first failure (a
+    /// bundle that could not install its recovered work) is returned.
+    ///
+    /// # Errors
+    /// The first observer's error.
+    pub async fn runtime_restored(&self) -> Result<(), HostError> {
+        let mut first = None;
         for hook in self.matching(HookPoint::RuntimeRestored) {
             if let Err(error) = hook.runtime_restored().await {
                 warn(hook.as_ref(), "runtime.restored", &error);
+                first.get_or_insert(error);
             }
         }
+        first.map_or(Ok(()), Err)
     }
 
     /// Whether any entry implements the bundle-declared point `point`.

@@ -226,7 +226,7 @@ async fn declared_points_answer_from_the_latest_admitting_entry() {
 }
 
 /// Records lifecycle calls under its name; refuses `session.close.before`
-/// when `refuse` is set.
+/// and fails `runtime.restored` when `refuse` is set.
 struct LifecycleHook {
     name: &'static str,
     refuse: bool,
@@ -301,6 +301,9 @@ impl NativeHook for LifecycleHook {
 
     async fn runtime_restored(&self) -> Result<(), HostError> {
         self.record("restored");
+        if self.refuse {
+            return Err(HostError::Unavailable(format!("{} cannot restore", self.name)));
+        }
         Ok(())
     }
 }
@@ -370,7 +373,11 @@ async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
             cause: hya_proto::FinishCause::UserCancel,
         })
         .await;
-    chain.runtime_restored().await;
+    // Every observer runs; the failure is returned so startup fails.
+    assert_eq!(
+        chain.runtime_restored().await,
+        Err(HostError::Unavailable("first cannot restore".into()))
+    );
     assert_eq!(
         taken(),
         [

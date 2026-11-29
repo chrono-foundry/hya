@@ -217,7 +217,10 @@ impl HeadlessRuntime {
             .headless_run_lines(session, hya_runtime_abi::HeadlessRunPhase::Start)
             .await;
         self.session = Some(session);
-        engine.notify_runtime_restored().await;
+        engine
+            .notify_runtime_restored()
+            .await
+            .context("start recovered work")?;
         Ok(session)
     }
 
