@@ -241,6 +241,7 @@ async fn project_activity_lists_project_peer_and_created_file_but_not_outsider_o
     assert_eq!(peer["relation"], "unrelated");
     assert_eq!(peer["status"], "idle");
     assert_eq!(peer["lineage_root"], b.to_string());
+    assert_eq!(peer["agent"], "hya-main");
     assert!(!sessions.iter().any(|r| r["id"] == a.to_string()));
     assert!(!sessions.iter().any(|r| r["id"] == outsider.to_string()));
 
