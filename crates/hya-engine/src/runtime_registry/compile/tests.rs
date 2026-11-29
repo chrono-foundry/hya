@@ -2182,7 +2182,10 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
         )
         .unwrap(),
     );
-    assert_eq!(quiet, BTreeSet::from(["grep".into(), "wait".into()]));
+    assert_eq!(
+        quiet,
+        BTreeSet::from(["grep".into(), "report".into(), "wait".into()])
+    );
 
     let explicit = compile_bundle_agent(
         hya_tool_loader::builtins(),
