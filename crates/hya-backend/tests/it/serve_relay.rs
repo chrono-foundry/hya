@@ -19,13 +19,13 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use crate::common::{Scratch, assert_success, create_db, wait_until};
 
 fn run(s: &Scratch, db: &Path, args: &[&str]) -> Output {
-    s.hya()
-        .arg("serve")
-        .args(args)
-        .arg("--db")
-        .arg(db)
-        .output()
-        .unwrap()
+    let mut cmd = s.hya();
+    if args.first().copied() == Some("relay") {
+        cmd.args(args);
+    } else {
+        cmd.arg("server").args(args);
+    }
+    cmd.arg("--db").arg(db).output().unwrap()
 }
 
 fn stdout(out: &Output) -> String {
@@ -97,7 +97,7 @@ impl Foreground {
     fn start(s: &Scratch, db: &Path, args: &[&str]) -> Self {
         let mut child = s
             .hya()
-            .arg("serve")
+            .args(["server", "run"])
             .args(args)
             .arg("--db")
             .arg(db)

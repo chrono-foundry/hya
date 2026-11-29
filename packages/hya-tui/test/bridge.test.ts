@@ -44,8 +44,8 @@ export function fakeBridge() {
 }
 
 test("bridgeArgv never carries the link and passes --transport / --relay-ca through", () => {
-  expect(bridgeArgv("/bin/hya")).toEqual(["/bin/hya", "bridge", "-", "--json", "--exit-with-stdin"])
-  expect(bridgeArgv("/bin/hya", { transport: "ws", relayCa: "/ca.pem" })).toEqual(["/bin/hya", "bridge", "-", "--json", "--exit-with-stdin", "--transport", "ws", "--relay-ca", "/ca.pem"])
+  expect(bridgeArgv("/bin/hya")).toEqual(["/bin/hya", "relay", "bridge", "-", "--json", "--exit-with-stdin"])
+  expect(bridgeArgv("/bin/hya", { transport: "ws", relayCa: "/ca.pem" })).toEqual(["/bin/hya", "relay", "bridge", "-", "--json", "--exit-with-stdin", "--transport", "ws", "--ca", "/ca.pem"])
 })
 
 test("parseConnectRemote: link, flags, and errors that never echo the link", () => {
@@ -87,7 +87,7 @@ test("startBridge writes the link to stdin, keeps it open, and resolves on the r
   fake.stderr("hya bridge: relay hya+insecure://127.0.0.1:8766: grpc binding")
   fake.stdout(readyLine)
   const bridge = await starting
-  expect(argvs).toEqual([["/bin/hya", "bridge", "-", "--json", "--exit-with-stdin"]])
+  expect(argvs).toEqual([["/bin/hya", "relay", "bridge", "-", "--json", "--exit-with-stdin"]])
   expect(argvs.flat().join(" ")).not.toContain("SECRET")
   expect(fake.stdin).toEqual([`${link}\n`])
   expect(fake.ended).toBe(false)

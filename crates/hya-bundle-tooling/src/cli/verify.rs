@@ -67,10 +67,11 @@ pub(super) async fn verify(
     scope: Scope,
     strict: bool,
     protocol_smoke: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
     crate::install_source_preparer();
     if package.is_dir() {
-        return verify_directory(package, policy, scope, strict, protocol_smoke).await;
+        return verify_directory(package, policy, scope, strict, protocol_smoke, json).await;
     }
     let public = bundle_admin::inspect_installable(package)?;
     report_self_check(bundle_admin::run_self_check(&public).await?);
@@ -91,6 +92,26 @@ pub(super) async fn verify(
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     let identity = bundle.identity();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": identity.id,
+                "version": identity.version,
+                "format": "public-v1",
+                "kind": bundle.kind().as_str(),
+                "source_digest": hex_digest(&public.source_digest),
+                "prepared_digest": public.prepared.digest(),
+                "scope": scope.as_str(),
+                "target": preview.target,
+                "action": action_label(&preview.action),
+                "removes": preview.displaced,
+                "strict": strict.then_some("passed"),
+                "protocol_smoke": smoke_status,
+            }))?
+        );
+        return Ok(());
+    }
     println!("verified {} {}", identity.id, identity.version);
     println!("format=public-v1");
     println!("kind={}", bundle.kind().as_str());
@@ -117,6 +138,7 @@ async fn verify_directory(
     scope: Scope,
     strict: bool,
     protocol_smoke: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
     let source = BundleSource::read_directory(dir)
         .with_context(|| format!("read bundle source directory {}", dir.display()))?;
@@ -157,13 +179,8 @@ async fn verify_directory(
         .iter()
         .any(|preset| preset.id == identity.id);
 
-    println!("verified {} {}", identity.id, identity.version);
-    println!("format=source");
-    println!("kind={}", bundle.kind().as_str());
-    println!("prepared_digest={}", prepared.digest());
-    println!("scope={}", scope.as_str());
-    if is_preset {
-        println!("action=builtin-source");
+    let (target, action, removes) = if is_preset {
+        (None, "builtin-source".to_string(), Vec::new())
     } else {
         let staged = tempfile::tempdir().context("create temp dir for directory verify preview")?;
         let pkg_path = staged.path().join("verify.hyabundle");
@@ -174,11 +191,42 @@ async fn verify_directory(
             Scope::Project => None,
         };
         let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
-        println!("target={}", preview.target);
-        println!("action={}", action_label(&preview.action));
-        for displaced in preview.displaced {
-            println!("removes={displaced}");
-        }
+        (
+            Some(preview.target),
+            action_label(&preview.action).to_string(),
+            preview.displaced,
+        )
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": identity.id,
+                "version": identity.version,
+                "format": "source",
+                "kind": bundle.kind().as_str(),
+                "prepared_digest": prepared.digest(),
+                "scope": scope.as_str(),
+                "target": target,
+                "action": action,
+                "removes": removes,
+                "strict": strict.then_some("passed"),
+                "protocol_smoke": smoke_status,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("verified {} {}", identity.id, identity.version);
+    println!("format=source");
+    println!("kind={}", bundle.kind().as_str());
+    println!("prepared_digest={}", prepared.digest());
+    println!("scope={}", scope.as_str());
+    if let Some(target) = target {
+        println!("target={target}");
+    }
+    println!("action={action}");
+    for displaced in removes {
+        println!("removes={displaced}");
     }
     if strict {
         println!("strict=passed");

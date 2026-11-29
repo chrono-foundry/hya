@@ -536,9 +536,7 @@ fn map_oauth_error(err: crate::oauth::OAuthError) -> hya_provider::ProviderError
             reason,
         } => ProviderError::AuthExpired {
             provider: provider.clone(),
-            hint: format!(
-                "{reason}. Re-login: hya oauth login --provider {provider} --type {oauth_type}"
-            ),
+            hint: format!("{reason}. Re-login: hya auth login {provider} --oauth {oauth_type}"),
         },
         crate::oauth::OAuthError::TypeMismatch {
             provider,
@@ -547,7 +545,7 @@ fn map_oauth_error(err: crate::oauth::OAuthError) -> hya_provider::ProviderError
         } => ProviderError::AuthExpired {
             provider,
             hint: format!(
-                "saved OAuth credential changed from `{expected}` to `{actual}`; reload provider routes (`hya models --refresh` or restart the backend) before retrying"
+                "saved OAuth credential changed from `{expected}` to `{actual}`; reload provider routes (`hya model list --refresh` or restart the backend) before retrying"
             ),
         },
         crate::oauth::OAuthError::Entitlement { provider, detail } => ProviderError::AuthExpired {

@@ -51,7 +51,7 @@ impl WriterScratch {
     fn start_server(&self) -> Result<ForegroundServer, Box<dyn std::error::Error>> {
         create_db(&self.db())?;
         let mut cmd = self.hya();
-        cmd.args(["serve", "--bind", "127.0.0.1:0", "--db"])
+        cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
             .arg(self.db());
         let disc = PathBuf::from(format!("{}.server.json", self.db().display()));
         ForegroundServer::start(cmd, "hya server listening on ", Some(&disc))
@@ -82,7 +82,7 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
     let server = s.start_server()?;
 
     for (args, needle) in [
-        (&["--pure", "exec", "pure"][..], "hya serve stop"),
+        (&["--pure", "exec", "pure"][..], "hya server stop"),
         (
             &["exec", "--time-budget", "30", "clock"][..],
             "--time-budget cannot apply to a running server",
@@ -126,9 +126,12 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
                 .any(|l| l.to_string().contains("hello routed json"))
     );
 
-    let tail = s.run(&["tail-session", &first[0]])?;
+    let tail = s.run(&["session", "events", &first[0]])?;
     assert!(tail.status.success() && String::from_utf8(tail.stdout)?.contains("hello routed exec"));
-    let mem = s.hya().args(["exec", "in memory"]).output()?;
+    let mem = s
+        .hya()
+        .args(["exec", "--ephemeral", "in memory"])
+        .output()?;
     assert!(mem.status.success() && String::from_utf8(mem.stdout)?.contains("in memory"));
     assert!(s.run(&["workflow", "list"])?.status.success());
     assert_eq!(server_sessions(&server.url).await?.len(), 2);
@@ -191,7 +194,7 @@ async fn workflow_use_run_state_and_sessions_archive_route_through_server() -> T
     );
 
     for (action, archived) in [("archive", true), ("unarchive", false)] {
-        assert!(s.run(&["sessions", action, session])?.status.success());
+        assert!(s.run(&["session", action, session])?.status.success());
         assert_eq!(
             hya_sdk::Sdk::new(&server.url, "")
                 .get_session(session)
@@ -242,21 +245,12 @@ fn goal_and_loop_leave_no_temporary_databases_on_success_or_error() -> TestResul
     let tmp = s.0.0.join("tmp");
     std::fs::create_dir(&tmp)?;
     for (args, ok) in [
-        (&["-p", "one goal", "--max-iterations", "1"][..], true),
-        (&["--model", "missing/model", "-p", "fail"][..], false),
-        (&["loop", "--target", "done", "--until", "true"][..], true),
-        (
-            &["loop", "--target", "broken", "--until", "exit 2"][..],
-            false,
-        ),
+        (&["goal", "one goal", "--max-iterations", "1"][..], true),
+        (&["--model", "missing/model", "goal", "fail"][..], false),
+        (&["loop", "done", "--until", "true"][..], true),
+        (&["loop", "broken", "--until", "exit 2"][..], false),
     ] {
-        let out = s
-            .hya()
-            .env("TMPDIR", &tmp)
-            .arg("--db")
-            .arg(s.db())
-            .args(args)
-            .output()?;
+        let out = s.hya().env("TMPDIR", &tmp).args(args).output()?;
         assert_eq!(
             out.status.success(),
             ok,
@@ -312,7 +306,7 @@ fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestR
         let pid = exec.id().to_string();
         let srv = s
             .hya()
-            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
             .arg(s.db())
             .output()?;
         assert_eq!(srv.status.code(), Some(EXIT_DB_IN_USE));
@@ -321,7 +315,7 @@ fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestR
         for args in [
             &["exec", "second"][..],
             &["workflow", "run", "echo-input", "--input", "v=x"][..],
-            &["sessions", "archive", &sid][..],
+            &["session", "archive", &sid][..],
         ] {
             let out = s.run(args)?;
             let err = String::from_utf8(out.stderr)?;

@@ -150,28 +150,37 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
             "    models:\n      - id: alpha\n        name: Alpha Custom\n      - gamma",
         ),
     )?;
-    assert_success(
-        "login orphan",
-        &s.hya().args(["login", "orphan", "sk-orphan"]).output()?,
-    );
+    let mut login_child = s
+        .hya()
+        .args(["auth", "login", "orphan", "--api-key-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    login_child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(b"sk-orphan\n")?;
+    let login_out = login_child.wait_with_output()?;
+    assert_success("auth login orphan", &login_out);
 
     let listed = String::from_utf8(provider(&s, &["list"], "")?.stdout)?;
-    for n in [
-        "fake",
-        "  openai  ",
-        "saved key",
-        "config override",
-        "config only",
-        "orphan",
-    ] {
+    for n in ["fake", "openai", "saved key", "orphan"] {
         assert!(listed.contains(n), "list lacks `{n}`:\n{listed}");
     }
-    assert_eq!(
-        String::from_utf8(s.hya().args(["providers", "list"]).output()?.stdout)?,
-        listed
-    );
+    let models_listed = String::from_utf8(s.hya().args(["model", "list"]).output()?.stdout)?;
+    for n in ["fake/alpha", "fake/beta", "fake/gamma"] {
+        assert!(
+            models_listed.contains(n),
+            "model list lacks `{n}`:\n{models_listed}"
+        );
+    }
 
-    assert_success("logout", &provider(&s, &["logout", "fake"], "")?);
+    assert_success(
+        "auth logout",
+        &s.hya().args(["auth", "logout", "fake"]).output()?,
+    );
     assert!(
         !key_file.exists()
             && config(root).contains("fake:")
@@ -239,9 +248,9 @@ async fn refresh_updates_the_running_backend() -> TestResult {
     let db_s = db.to_str().ok_or("db")?;
     let started = s
         .hya()
-        .args(["serve", "start", "--json", "--db", db_s])
+        .args(["server", "start", "--json", "--db", db_s])
         .output()?;
-    assert_success("serve start", &started);
+    assert_success("server start", &started);
     let url = serde_json::from_slice::<serde_json::Value>(&started.stdout)?["url"]
         .as_str()
         .ok_or("url")?
@@ -263,9 +272,9 @@ async fn refresh_updates_the_running_backend() -> TestResult {
             .args(["provider", "list", "--refresh", "--db", db_s])
             .output()?;
         assert!(
-            listed.status.success()
-                && combined_text(&listed).contains("fake/gamma")
-                && srv.fetches.load(Ordering::SeqCst) == 3
+            listed.status.success() && srv.fetches.load(Ordering::SeqCst) == 3,
+            "{}",
+            combined_text(&listed)
         );
         assert!(fetch().await?.text().await?.contains("fake/gamma"));
 
@@ -274,7 +283,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         }
         let models = s
             .hya()
-            .args(["models", "fake", "--refresh", "--db", db_s])
+            .args(["model", "list", "fake", "--refresh", "--db", db_s])
             .output()?;
         assert!(
             models.status.success()
@@ -285,6 +294,6 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
-    let _ = s.hya().args(["serve", "stop", "--db", db_s]).output();
+    let _ = s.hya().args(["server", "stop", "--db", db_s]).output();
     result
 }

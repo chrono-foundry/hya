@@ -390,6 +390,28 @@ pub fn remove_provider_entry(
     Ok(true)
 }
 
+/// Set `default_model` in `config.yaml`, creating the file with schema_version 2
+/// if it does not exist and preserving every other key.
+///
+/// # Errors
+/// [`ConfigEditError::Io`] for read/parse/write failures.
+pub fn set_default_model(config_path: &Path, model: &str) -> Result<(), ConfigEditError> {
+    let _lock = crate::agent_model_config::lock_for(config_path)?;
+    let source = read_config_source(config_path)?;
+    let mut root = source.root.clone();
+    let Some(map) = root.as_mapping_mut() else {
+        return Err(ConfigEditError::Io(anyhow::anyhow!(
+            "config.yaml root must be a YAML mapping"
+        )));
+    };
+    map.insert(
+        key("default_model"),
+        Value::String(model.trim().to_string()),
+    );
+    write_config_value(config_path, &source, &root)?;
+    Ok(())
+}
+
 /// Dotted paths of config values outside `providers` that name a model of
 /// `provider_id` (`default_model: <id>/…`, `agents.<agent>.model`, …), so a
 /// removal can warn about references it leaves dangling.

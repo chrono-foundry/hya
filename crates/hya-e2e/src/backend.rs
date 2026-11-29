@@ -447,7 +447,7 @@ impl ServeOptions {
             .arg(&self.model_ref)
             .arg("--db")
             .arg(db)
-            .args(["serve", "--bind", "127.0.0.1:0"])
+            .args(["server", "run", "--bind", "127.0.0.1:0"])
             .args(&self.args)
             .current_dir(project)
             .env("HOME", root.join("home"))

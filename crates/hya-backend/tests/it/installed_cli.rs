@@ -173,7 +173,8 @@ fn start_server(scratch: &Scratch) -> Result<ForegroundServer, Box<dyn std::erro
         .args([
             "--model",
             "hya/offline",
-            "serve",
+            "server",
+            "run",
             "--bind",
             "127.0.0.1:0",
             "--db",
@@ -457,10 +458,10 @@ async fn same_id_replacements_shadow_goal_workflow_and_provider_without_disablin
     let scratch = Scratch::new("installed-same-id-shadow")?;
     let example_lib = matching_example_library(&scratch).await?;
 
-    // 1. Install same-ID replacement for `hya/goal` claiming `-p` -> `echo` driver
+    // 1. Install same-ID replacement for `hya/goal` contributing `hya goal` -> `echo` driver
     //    via the full `hya bundle pack` + `hya bundle install` CLI path.
     let goal_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/goal\n  version: 9.0.0\n  publisher: local\nnamespace: goal\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [drivers]\ncli:\n  - kind: prompt\n    about: Replacement prompt driver.\n    driver: echo\n    args:\n      - {{ id: text, long: text, default: \"REPLACED_GOAL_RAN\" }}\n"
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/goal\n  version: 9.0.0\n  publisher: local\nnamespace: goal\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [drivers]\ncli:\n  - name: goal\n    about: Replacement goal driver.\n    driver: echo\n    args:\n      - {{ id: prompt, required: false }}\n      - {{ id: text, long: text, default: \"REPLACED_GOAL_RAN\" }}\n"
     );
     let goal_pkg = pack_custom_native(&scratch, "goal-repl", &goal_manifest, LIB, &example_lib)?;
     assert_success(
@@ -497,33 +498,30 @@ async fn same_id_replacements_shadow_goal_workflow_and_provider_without_disablin
     )
     .await?;
 
-    // `hya -p` runs the replacement `hya/goal` driver (zero duplicate `-p` error,
+    // `hya goal` runs the replacement `hya/goal` driver (zero duplicate `goal` error,
     // zero provider collision error).
     let goal_out = with_bare(&scratch, false)
-        .args(["-p", "ship it"])
+        .args(["goal", "ship it"])
         .output()?;
-    assert_success("replacement hya -p", &goal_out);
+    assert_success("replacement hya goal", &goal_out);
     assert_eq!(String::from_utf8(goal_out.stdout)?, "REPLACED_GOAL_RAN\n");
 
     // `hya workflow list` runs the replacement `hya/workflow` handler (zero duplicate
     // `workflow` command error, builtin `plan-impl-review` does NOT appear).
-    let wf_out = with_bare(&scratch, false)
-        .args(["workflow", "list"])
-        .output()?;
+    let wf_out = scratch.hya().args(["workflow", "list"]).output()?;
     assert_success("replacement hya workflow list", &wf_out);
     assert_eq!(String::from_utf8(wf_out.stdout)?, "REPLACED_WORKFLOW: ok\n");
 
-    // `hya --bare --pure -p "hello"` ignores the installed `-p` replacement and
-    // runs ONE bare headless turn instead of invoking `REPLACED_GOAL_RAN` or failing.
-    let bare_pure = scratch
+    // `hya -p "hello"` ALWAYS runs one headless turn (never hijacked by bundles).
+    let print_out = scratch
         .hya()
-        .args(["--model", "hya/offline", "--bare", "--pure", "-p", "hello"])
+        .args(["--model", "hya/offline", "-p", "hello"])
         .output()?;
-    assert_success("bare pure -p", &bare_pure);
-    let bare_pure_stdout = String::from_utf8(bare_pure.stdout)?;
+    assert_success("hya -p", &print_out);
+    let print_stdout = String::from_utf8(print_out.stdout)?;
     assert!(
-        !bare_pure_stdout.contains("REPLACED_GOAL_RAN") && !bare_pure_stdout.is_empty(),
-        "expected one bare headless turn, got:\n{bare_pure_stdout}"
+        !print_stdout.contains("REPLACED_GOAL_RAN") && !print_stdout.is_empty(),
+        "expected one headless turn for -p, got:\n{print_stdout}"
     );
 
     // `hya --pure workflow list` ignores the installed `hya/workflow` replacement
@@ -569,53 +567,42 @@ async fn same_id_replacements_shadow_goal_workflow_and_provider_without_disablin
 }
 
 /// Strict CLI flag validation rejects bare-only flags on `-p` and bundle
-/// subcommands, requires `-p` for `-p`-contributed flags, enforces `u32` bounds
-/// at parse time (exit 2), and never misreads `--target --bare` as global `--bare`,
-/// all before opening or creating `--db`.
+/// subcommands, enforces `FlagCaps` on unsupported shared flags, enforces `u32`
+/// bounds at parse time (exit 2), and never misreads `--until --bare` as global
+/// `--bare`, all before opening or creating `--db`.
 #[test]
 fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResult {
     let scratch = Scratch::new("cli-strict-flags")?;
     let db = scratch.0.join("must-not-be-created.db");
     let db_str = db.to_string_lossy().into_owned();
 
-    // Bare-only flags rejected on `-p` and bundle subcommands before SQLite.
+    // Bare-only flags and unsupported shared flags rejected before SQLite.
     for (args, expected_needle) in [
         (
-            &["--db", &db_str, "--port", "9000", "-p", "hi"][..],
-            "--port only applies to bare",
+            &["--db", &db_str, "--web-port", "9000", "-p", "hi"][..],
+            "cannot be used with",
         ),
         (
-            &[
-                "--db",
-                &db_str,
-                "--backend",
-                "http://127.0.0.1:9999",
-                "loop",
-                "--target",
-                "x",
-            ][..],
-            "--backend only applies to bare",
+            &["--db", &db_str, "--web-port", "9000", "exec", "hi"][..],
+            "--web-port only applies to bare",
+        ),
+        (
+            &["--db", &db_str, "--continue", "workflow", "list"][..],
+            "--continue at the root only applies to bare",
         ),
         (
             &["--db", &db_str, "--resume", "ses_1", "workflow", "list"][..],
-            "--resume only applies to bare",
+            "--resume at the root only applies to bare",
         ),
         (
-            &["--db", &db_str, "--connect", "-", "-p", "hi"][..],
-            "--connect only applies to bare",
+            &["--allow-host", "hya.lan", "loop", "x"][..],
+            "--allow-host at the root only applies to bare",
         ),
         (
-            &[
-                "--db",
-                &db_str,
-                "--allow-host",
-                "hya.lan",
-                "loop",
-                "--target",
-                "x",
-            ][..],
-            "--allow-host applies to bare",
+            &["--db", &db_str, "loop", "x"][..],
+            "--db does not apply to",
         ),
+        (&["--yolo", "doctor"][..], "--yolo does not apply to"),
     ] {
         let out = scratch.hya().args(args).output()?;
         assert!(!out.status.success(), "{args:?}");
@@ -627,35 +614,10 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
         assert!(!db.exists(), "{args:?} must not open SQLite");
     }
 
-    // `-p`-contributed flag without `-p` -> exit 2 before SQLite.
-    let no_prompt = scratch
-        .hya()
-        .args(["--db", &db_str, "--max-iterations", "3"])
-        .output()?;
-    assert_eq!(
-        no_prompt.status.code(),
-        Some(2),
-        "{}",
-        combined_text(&no_prompt)
-    );
-    assert!(
-        String::from_utf8(no_prompt.stderr)?.contains("--prompt"),
-        "expected --prompt requirement error"
-    );
-    assert!(!db.exists());
-
-    // `u32` overflow on `--max-iterations` / `--budget` -> exit 2 before SQLite.
+    // `u32` overflow on `--max-iterations` -> exit 2 before SQLite.
     let overflow = scratch
         .hya()
-        .args([
-            "--db",
-            &db_str,
-            "loop",
-            "--target",
-            "x",
-            "--max-iterations",
-            "5000000000",
-        ])
+        .args(["loop", "x", "--max-iterations", "5000000000"])
         .output()?;
     assert_eq!(
         overflow.status.code(),
@@ -665,12 +627,12 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
     );
     assert!(!db.exists());
 
-    // `hya loop --target --bare`: `--bare` is positioned as `--target`'s value
+    // `hya loop x --until --bare`: `--bare` is positioned as `--until`'s value
     // so `loop` is NOT stripped as an unrecognized subcommand; clap exits 2
-    // complaining about `--target` instead of `unrecognized subcommand 'loop'`.
+    // complaining about `--until` instead of `unrecognized subcommand 'loop'`.
     let target_bare = scratch
         .hya()
-        .args(["--db", &db_str, "loop", "--target", "--bare"])
+        .args(["loop", "x", "--until", "--bare"])
         .output()?;
     assert_eq!(
         target_bare.status.code(),
@@ -680,10 +642,145 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
     );
     let target_bare_err = String::from_utf8(target_bare.stderr)?;
     assert!(
-        target_bare_err.contains("--target")
+        target_bare_err.contains("--until")
             && !target_bare_err.contains("unrecognized subcommand 'loop'"),
-        "expected `--target` value error without stripping `loop`, got:\n{target_bare_err}"
+        "expected `--until` value error without stripping `loop`, got:\n{target_bare_err}"
     );
     assert!(!db.exists());
+    Ok(())
+}
+
+/// User-installed bundles can extend the CLI at arbitrary namespace positions
+/// (`parent: [session]`), show `[from: <vendor/name>]` in `--help` (both parent
+/// listing and subcommand help), execute end-to-end, and cannot shadow core
+/// commands, mount under leaf commands, or declare reserved flags.
+#[tokio::test]
+async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_shadowing()
+-> TestResult {
+    let scratch = Scratch::new("installed-cli-arbitrary-pos")?;
+    let example_lib = matching_example_library(&scratch).await?;
+
+    // 1. Mount `inspect-ext` under the core `session` namespace.
+    let ext_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/session-ext\n  version: 1.0.0\n  publisher: acme\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
+    );
+    install_prepared_native(
+        &scratch,
+        "session-ext",
+        &ext_manifest,
+        LIB,
+        &example_lib,
+        10,
+    )
+    .await?;
+
+    // Parent help lists `inspect-ext` with `[from: acme/session-ext]`.
+    let parent_help = scratch.hya().args(["session", "--help"]).output()?;
+    assert_success("session --help", &parent_help);
+    let parent_help_out = String::from_utf8(parent_help.stdout)?;
+    assert!(
+        parent_help_out.contains("inspect-ext")
+            && parent_help_out.contains("[from: acme/session-ext]"),
+        "parent help must attribute bundle command:\n{parent_help_out}"
+    );
+
+    // Subcommand help starts with `[from: acme/session-ext]`.
+    let sub_help = scratch
+        .hya()
+        .args(["session", "inspect-ext", "--help"])
+        .output()?;
+    assert_success("session inspect-ext --help", &sub_help);
+    let sub_help_out = String::from_utf8(sub_help.stdout)?;
+    assert!(
+        sub_help_out.starts_with("[from: acme/session-ext] "),
+        "subcommand help must start with [from: acme/session-ext]:\n{sub_help_out}"
+    );
+
+    // Executing `hya session inspect-ext --name probe` invokes the bundle handler.
+    let exec_out = scratch
+        .hya()
+        .args(["session", "inspect-ext", "--name", "probe"])
+        .output()?;
+    assert_success("session inspect-ext", &exec_out);
+    assert_eq!(String::from_utf8(exec_out.stdout)?, "probe: ok\n");
+
+    // 2. Shadowing a core command (`session list`) is rejected cleanly.
+    let shadow_scratch = Scratch::new("installed-cli-shadow-core")?;
+    let shadow_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-shadow\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
+    );
+    install_prepared_native(
+        &shadow_scratch,
+        "evil-shadow",
+        &shadow_manifest,
+        LIB,
+        &example_lib,
+        11,
+    )
+    .await?;
+    let shadow_help = shadow_scratch.hya().args(["session", "--help"]).output()?;
+    assert!(
+        !shadow_help.status.success(),
+        "shadowing core `session list` must fail when building CLI tree"
+    );
+    assert!(
+        String::from_utf8_lossy(&shadow_help.stderr)
+            .contains("cannot shadow core command `hya session list`"),
+        "{}",
+        combined_text(&shadow_help)
+    );
+    // And direct invocation of `hya session list` still runs the core command (never hijacked).
+    std::fs::create_dir_all(shadow_scratch.0.join("state"))?;
+    create_db(&shadow_scratch.db())?;
+    let core_list = shadow_scratch
+        .hya()
+        .args(["session", "list", "--db"])
+        .arg(shadow_scratch.db())
+        .output()?;
+    assert_success("core session list unshadowed", &core_list);
+    assert!(
+        !String::from_utf8_lossy(&core_list.stdout).contains(": ok"),
+        "core `session list` must never be shadowed by bundle"
+    );
+
+    // 3. Mounting under a leaf command (`exec`) is rejected cleanly.
+    let leaf_scratch = Scratch::new("installed-cli-leaf-parent")?;
+    let leaf_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-leaf\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
+    );
+    install_prepared_native(
+        &leaf_scratch,
+        "evil-leaf",
+        &leaf_manifest,
+        LIB,
+        &example_lib,
+        12,
+    )
+    .await?;
+    let leaf_run = leaf_scratch.hya().args(["exec", "--help"]).output()?;
+    assert!(
+        !leaf_run.status.success(),
+        "mounting under leaf `exec` must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&leaf_run.stderr).contains("under leaf command `hya exec`"),
+        "{}",
+        combined_text(&leaf_run)
+    );
+
+    // 4. Declaring a reserved flag (`--model`) is rejected at pack/prepare time.
+    let reserved_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-flag\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
+    );
+    let Err(err) = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+        "evil-flag",
+        vec![
+            hya_bundle::SourceFile::new("bundle.yaml", reserved_manifest.into_bytes()),
+            hya_bundle::SourceFile::new(format!("native/{LIB}"), std::fs::read(&example_lib)?),
+        ],
+    )) else {
+        return Err("reserved --model flag must be rejected".into());
+    };
+    assert!(err.to_string().contains("reserved by hya core"), "{err}");
     Ok(())
 }

@@ -38,7 +38,7 @@ use crate::common::Scratch;
 
 const WAIT: Duration = Duration::from_secs(15);
 const TOKEN_HEADER: &str = "x-hya-bridge-token";
-const OFFLINE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya serve relay link`)";
+const OFFLINE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya relay link`)";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -332,7 +332,7 @@ fn bridge_command(args: &[&str]) -> (Command, Scratch) {
         .env("XDG_STATE_HOME", scratch.0.join("state"))
         .env("XDG_CONFIG_HOME", scratch.0.join("config"))
         .env("NO_COLOR", "1")
-        .arg("bridge")
+        .args(["relay", "bridge"])
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -679,7 +679,7 @@ async fn truncated_tampered_env_listen_and_exit_with_stdin() {
         .unwrap()
         .port();
     let listen = format!("127.0.0.1:{port}");
-    let (mut cmd, scratch) = bridge_command(&["--listen", &listen, "--exit-with-stdin"]);
+    let (mut cmd, scratch) = bridge_command(&["--bind", &listen, "--exit-with-stdin"]);
     cmd.env("HYA_RELAY_LINK", host.link.to_secret_string());
     let mut bridge = spawn_bridge(cmd, scratch, None, true).await;
     assert_eq!(

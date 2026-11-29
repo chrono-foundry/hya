@@ -25,9 +25,9 @@ Add `hya` with argument `"acp"` to your editor's custom agent settings. For exam
 Open a project folder in Zed, open the Agent panel, pick **hya**, and start chatting!
 
 ### Tips for first-time setup
-- **Set up your API key once:** `hya acp` uses whatever model and credentials you already configured in Hya (`hya provider add`, `hya login`, or `/key` in the TUI). Override the model per editor entry with `"args": ["--model", "anthropic/claude-sonnet-4-6", "acp"]`.
+- **Set up your API key once:** `hya acp` uses whatever model and credentials you already configured in Hya (`hya provider add`, `hya auth login`, or `/key` in the TUI). Override the model per editor entry with `"args": ["--model", "anthropic/claude-sonnet-4-6", "acp"]`.
 - **Quick offline test (no API key needed):** Set `"args": ["--db", "/tmp/hya-editor.db", "--model", "hya/offline", "acp"]` and send `"hello"`—the built-in offline model echoes your message right inside your editor.
-- **Requires Hya `0.50.0` or newer:** If you just ran `hya update` while an older background server was still running, run `hya serve restart` once so the daemon matches your new binary.
+- **Requires Hya `0.50.0` or newer:** If you just ran `hya update` while an older background server was still running, run `hya server restart` once so the daemon matches your new binary.
 
 ---
 

@@ -351,7 +351,7 @@ async fn p43_clean_exit_durability_and_strict_open_smoke() {
         let archive = tokio::time::timeout(
             Duration::from_secs(15),
             env.command(&db)
-                .args(["sessions", "archive", &session.to_string()])
+                .args(["session", "archive", &session.to_string()])
                 .output(),
         )
         .await
@@ -389,7 +389,7 @@ async fn p43_clean_exit_durability_and_strict_open_smoke() {
         let fg = tokio::time::timeout(
             Duration::from_secs(15),
             env.command(&dir_db)
-                .args(["serve", "--bind", "127.0.0.1:0"])
+                .args(["server", "run", "--bind", "127.0.0.1:0"])
                 .output(),
         )
         .await
@@ -774,7 +774,7 @@ async fn assert_strict_open_rejects(env: &IsolatedRunEnv, bad_db: &Path, label: 
     let fg = tokio::time::timeout(
         Duration::from_secs(15),
         env.command(bad_db)
-            .args(["serve", "--bind", "127.0.0.1:0"])
+            .args(["server", "run", "--bind", "127.0.0.1:0"])
             .output(),
     )
     .await
@@ -799,7 +799,7 @@ async fn assert_strict_open_rejects(env: &IsolatedRunEnv, bad_db: &Path, label: 
     let detached = tokio::time::timeout(
         Duration::from_secs(15),
         env.command(bad_db)
-            .args(["serve", "start", "--json"])
+            .args(["server", "start", "--json"])
             .output(),
     )
     .await
@@ -829,7 +829,7 @@ async fn assert_strict_open_rejects(env: &IsolatedRunEnv, bad_db: &Path, label: 
     let archive = tokio::time::timeout(
         Duration::from_secs(15),
         env.command(bad_db)
-            .args(["sessions", "archive", &random_session])
+            .args(["session", "archive", &random_session])
             .output(),
     )
     .await
@@ -880,7 +880,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
         let spawned = StdCommand::new(&env.binary)
             .args(["--yolo", "--model", "fake/model", "--db"])
             .arg(&healthy_db)
-            .args(["serve", "--bind", "127.0.0.1:0"])
+            .args(["server", "run", "--bind", "127.0.0.1:0"])
             .current_dir(&env.project)
             .env("HOME", &env.home)
             .env("XDG_CONFIG_HOME", &env.xdg_config_home)
@@ -1025,7 +1025,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
         let output = tokio::time::timeout(
             Duration::from_secs(15),
             env.command(&db)
-                .args(["sessions", "archive", &session.to_string()])
+                .args(["session", "archive", &session.to_string()])
                 .output(),
         )
         .await

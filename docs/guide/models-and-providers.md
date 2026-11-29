@@ -34,13 +34,13 @@ If you use a ChatGPT / Codex subscription or xAI Grok Build, you can sign in thr
 
 ```sh
 # ChatGPT / OpenAI Codex (prints a URL and one-time code—works great over SSH or WSL!)
-hya oauth login --provider codex --type openai-codex
+hya auth login codex --oauth openai-codex
 
 # xAI SuperGrok / Grok Build
-hya oauth login --provider grok --type grok-build
+hya auth login grok --oauth grok-build
 
 # Check login status anytime
-hya oauth status
+hya auth status
 ```
 
 Add `--browser` if you want Hya to open the login URL in your default browser automatically.
@@ -76,12 +76,12 @@ providers:
 Notice `"{env:ANTHROPIC_API_KEY}"`—that tells Hya to read the key from your environment variable so you never commit secrets to Git. Even better, you can leave `api_key` out of `config.yaml` completely and save the key separately in `~/.local/share/hya/auth/<provider>.yaml` (`0600` permissions) by running:
 
 ```sh
-hya login anthropic "$ANTHROPIC_API_KEY"
+printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin
 ```
 
-Saved keys from `hya login` or `/key` always take priority over `api_key` in `config.yaml`.
+Saved keys from `hya auth login` or `/key` always take priority over `api_key` in `config.yaml`.
 
-> **Note:** If Hya's background server is already running when you edit `config.yaml` by hand in a text editor, run `hya serve restart` (or open `/key` and press `r`) so the server picks up your changes.
+> **Note:** If Hya's background server is already running when you edit `config.yaml` by hand in a text editor, run `hya server restart` (or open `/key` and press `r`) so the server picks up your changes.
 
 ---
 
@@ -115,7 +115,7 @@ A provider is unsupported when its `kind`, or the `kind` of one of its `models:`
 hya: provider claude: kind `anthropic` is not provided by any enabled bundle (enabled kinds: openai, openai-compatible, openai-completion; provider bundles not loaded: hya/provider-anthropic (disabled), hya/provider-google (disabled), hya/provider-openai (disabled), hya/provider-grok (disabled))
 ```
 
-`hya models` does not list its models, and the `/v2` provider summary reports `result: unavailable` with that reason as its error. Enable the bundle that provides the kind (or reinstall, for a missing library), or change the `kind`, and restart.
+`hya model list` does not list its models, and the `/v2` provider summary reports `result: unavailable` with that reason as its error. Enable the bundle that provides the kind (or reinstall, for a missing library), or change the `kind`, and restart.
 
 Adding or editing a provider (`/key`, `hya provider add`, `PUT /v2/providers/{id}`) checks only the kind it writes: an unregistered kind is rejected, and other providers with unregistered kinds do not block the edit.
 

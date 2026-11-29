@@ -89,7 +89,7 @@ fn offline_notice_names_path_offline_mode_and_the_fix() {
     assert!(text.contains("OFFLINE"));
     assert!(text.contains("echoes"));
     // (c) how to fix it.
-    assert!(text.contains("hya login"));
+    assert!(text.contains("hya auth login"));
     assert!(text.contains("docs/configuration.md"));
 }
 

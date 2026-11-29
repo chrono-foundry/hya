@@ -362,7 +362,7 @@ impl Drop for RestartDaemon<'_> {
         let db = self.0.db.to_str().unwrap();
         let _ = self
             .0
-            .cli(&["serve", "stop", "--force", "--timeout", "5", "--db", db]);
+            .cli(&["server", "stop", "--force", "--timeout", "5", "--db", db]);
     }
 }
 
@@ -438,7 +438,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
         ])
         .unwrap();
     let db = env.backend.db.to_str().unwrap().to_string();
-    let stopped = env.backend.cli(&["serve", "stop", "--db", &db]).unwrap();
+    let stopped = env.backend.cli(&["server", "stop", "--db", &db]).unwrap();
     assert!(
         stopped.status.success(),
         "{}",
@@ -448,7 +448,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
 
     let _daemon = RestartDaemon(&env.backend);
     let args = [
-        "serve",
+        "server",
         "start",
         "--db",
         &db,
@@ -566,13 +566,13 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
     // Invalid URI-form `--db` values are rejected before creating any files.
     let dir = unique_temp_dir("hya-db-arguments").unwrap();
     let commands: &[&[&str]] = &[
-        &["serve", "status"],
-        &["serve", "start"],
-        &["serve"],
+        &["server", "status"],
+        &["server", "start"],
+        &["server", "run"],
         &["exec", "hello"],
         &["workflow", "list"],
-        &["sessions"],
-        &["tail-session", "invalid-session"],
+        &["session", "list"],
+        &["session", "events", "invalid-session"],
         &[],
     ];
     for uri in ["sqlite::memory:", "file:events.db?mode=memory"] {
@@ -713,11 +713,11 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
             .is_some_and(|text| text.starts_with("[hya] Completion check"))
     );
 
-    // `tail-session` matches `--json` byte-for-byte.
+    // `session events` matches `--json` byte-for-byte.
     let mut tail = env.command();
     tail.arg("--db")
         .arg(&db)
-        .arg("tail-session")
+        .args(["session", "events"])
         .arg(session.to_string());
     let replay = tokio::time::timeout(Duration::from_secs(20), tail.output())
         .await

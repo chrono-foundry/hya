@@ -29,8 +29,8 @@ pub use catalog::{
 };
 pub use edit::{
     ConfigEditError, ModelEntryOverride, ProviderDeclaration, provider_declarations,
-    provider_model_references, remove_model_entry, remove_provider_entry, set_model_entry,
-    upsert_oauth_provider, upsert_provider_entry,
+    provider_model_references, remove_model_entry, remove_provider_entry, set_default_model,
+    set_model_entry, upsert_oauth_provider, upsert_provider_entry,
 };
 pub use file::{
     BundlesConfig, CONFIG_SCHEMA_VERSION, CodeMode, CreatedConfig, EngineSettings,

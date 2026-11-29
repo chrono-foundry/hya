@@ -76,22 +76,20 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long open connections may finish after a stop was requested.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
-/// `hya bridge` flags.
-#[derive(clap::Args, Debug, Clone)]
+/// `hya relay bridge` flags.
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BridgeArgs {
     /// The relay link (`hya://…#…`, the credential). `-` reads it from stdin
     /// (recommended: an argument is visible in process listings); without
     /// it, `$HYA_RELAY_LINK`.
     #[arg(value_name = "LINK")]
     pub(crate) link: Option<String>,
-    /// Loopback address to listen on (`127.0.0.1:PORT`, `[::1]:PORT`,
-    /// `localhost:PORT`, or a port). Other addresses are refused: the
-    /// bridge gives full control of the remote backend to anyone who can
-    /// connect to it.
-    #[arg(long, default_value = DEFAULT_LISTEN, value_name = "ADDR")]
+    /// Loopback address to bind (`127.0.0.1:PORT`, `[::1]:PORT`,
+    /// `localhost:PORT`, or a port). Non-loopback addresses are refused.
+    #[arg(long = "bind", default_value = DEFAULT_LISTEN, value_name = "ADDR")]
     pub(crate) listen: String,
     /// Extra trusted CA certificates (PEM) for a relay behind a private CA.
-    #[arg(long, value_name = "PEM")]
+    #[arg(long = "ca", value_name = "PEM")]
     pub(crate) relay_ca: Option<PathBuf>,
     /// Relay binding, overriding the link's `t=`.
     #[arg(long, value_parser = ["auto", "grpc", "ws"])]
@@ -333,7 +331,7 @@ struct Ready<'a> {
 /// Why no tunnel opened when the proxy says the room is not there. The
 /// proxy answers a wrong or rotated link's open token exactly like a room
 /// without a host, so the bridge cannot tell the two apart.
-pub(crate) const OFFLINE_MESSAGE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya serve relay link`)";
+pub(crate) const OFFLINE_MESSAGE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya relay link`)";
 
 /// The HTTP answer to a request that cannot reach the remote backend.
 pub(crate) fn unavailable_response(message: &str) -> String {
@@ -341,7 +339,7 @@ pub(crate) fn unavailable_response(message: &str) -> String {
 }
 
 /// The message of the `401` answer to a connection without the token.
-pub(crate) const UNAUTHENTICATED_MESSAGE: &str = "the hya bridge needs its token: send the x-hya-bridge-token header (the token is the `token` of `hya bridge --json`, or HYA_SERVER_TOKEN for the TUIs of bare `hya --connect`)";
+pub(crate) const UNAUTHENTICATED_MESSAGE: &str = "the hya bridge needs its token: send the x-hya-bridge-token header (the token is the `token` of `hya relay bridge --json`, or HYA_SERVER_TOKEN for `hya attach`)";
 
 /// The HTTP answer to a connection whose first request lacks the token.
 pub(crate) fn unauthenticated_response() -> String {
@@ -540,7 +538,7 @@ impl Shared {
             ),
             Health::Unreachable => format!("{detail}; retrying on the next connection"),
             Health::Rejected => {
-                "the remote backend rejected the relay link (rotated or wrong link); ask for a new one (`hya serve relay link`)"
+                "the remote backend rejected the relay link (rotated or wrong link); ask for a new one (`hya relay link`)"
                     .to_owned()
             }
             Health::Unknown => return,
@@ -621,7 +619,7 @@ impl Bridge {
                 shared.report(Health::Online, "").await;
             }
             Err(OpenError::Rejected) => anyhow::bail!(
-                "the remote backend rejected the relay link {} (rotated or wrong link); ask for a new one (`hya serve relay link`)",
+                "the remote backend rejected the relay link {} (rotated or wrong link); ask for a new one (`hya relay link`)",
                 shared.link.redacted()
             ),
             Err(error) => shared.report(error.health(), &error.message()).await,

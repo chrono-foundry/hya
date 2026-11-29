@@ -533,7 +533,7 @@ impl HostCatalogReader for ReadOnlyCliHostRuntime {
 mod tests {
     use super::*;
     use crate::installed_bundle_refresh::resolve_active_bundles_from;
-    use hya_bundle::{BundleSource, CliCommandKind, SourceFile};
+    use hya_bundle::{BundleSource, SourceFile};
 
     fn prepare(yaml: &str) -> PreparedCatalog {
         let mut files = vec![SourceFile::new("bundle.yaml", yaml.as_bytes().to_vec())];
@@ -550,23 +550,23 @@ mod tests {
     fn installed_same_id_shadows_first_party_cli_with_or_without_cli_section() {
         let selection = BuiltinBundleSelection::full();
 
-        // Replacement with its own `-p` claim: only replacement appears, no duplicate.
+        // Replacement with its own `goal` command: only replacement appears, no duplicate.
         let replacement_goal = prepare(
-            "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [drivers] }\ncli:\n  - { kind: prompt, driver: custom-goal }\n",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [drivers] }\ncli:\n  - { name: goal, driver: custom-goal }\n",
         );
         let active =
             resolve_active_bundles_from(&selection, vec![replacement_goal], BTreeSet::new())
                 .unwrap();
         let contribs = contributions_of(&active);
-        let prompts: Vec<_> = contribs
+        let goals: Vec<_> = contribs
             .iter()
-            .filter(|c| c.command.kind == CliCommandKind::Prompt)
+            .filter(|c| c.command.name == "goal" && c.command.parent.is_empty())
             .collect();
-        assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].bundle, "hya/goal");
-        assert_eq!(prompts[0].command.driver.as_deref(), Some("custom-goal"));
+        assert_eq!(goals.len(), 1);
+        assert_eq!(goals[0].bundle, "hya/goal");
+        assert_eq!(goals[0].command.driver.as_deref(), Some("custom-goal"));
 
-        // Replacement that omits `cli:` completely: first-party `-p` claim is suppressed!
+        // Replacement that omits `cli:` completely: first-party `goal` command is suppressed!
         let silent_goal = prepare(
             "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\n",
         );
@@ -576,8 +576,8 @@ mod tests {
         assert!(
             contribs
                 .iter()
-                .all(|c| c.command.kind != CliCommandKind::Prompt),
-            "shadowed first-party `hya/goal` `-p` claim must be suppressed: {contribs:?}"
+                .all(|c| !(c.command.name == "goal" && c.command.parent.is_empty())),
+            "shadowed first-party `hya/goal` command must be suppressed: {contribs:?}"
         );
 
         // Replacement using `overrides: hya/workflow` with a different id suppresses first-party `hya workflow`.
@@ -590,7 +590,7 @@ mod tests {
         let contribs = contributions_of(&active);
         let wf_cmds: Vec<_> = contribs
             .iter()
-            .filter(|c| c.command.name.as_deref() == Some("workflow"))
+            .filter(|c| c.command.name == "workflow")
             .collect();
         assert_eq!(wf_cmds.len(), 1);
         assert_eq!(wf_cmds[0].bundle, "acme/my-workflow");

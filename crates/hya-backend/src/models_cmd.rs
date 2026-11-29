@@ -1,71 +1,152 @@
+//! `hya model list|default`: inspect the effective model catalog and read/set
+//! `default_model` in `config.yaml`.
+
 use anyhow::Context as _;
+use clap::Subcommand;
 use hya_provider::{ProviderCatalogSnapshot, ProviderModel};
+
+use crate::config;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ModelCommand {
+    /// List the effective model catalog (model cache ∪ config entries).
+    List {
+        /// Optional provider id filter.
+        provider: Option<String>,
+        /// Fetch remote model lists into the model cache before listing.
+        #[arg(long)]
+        refresh: bool,
+        /// Emit structured JSON instead of plain lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or set `default_model` in `config.yaml`.
+    Default {
+        /// New default model (`provider/model` or `provider/model#effort`). Omit to display current.
+        #[arg(id = "default_model", value_name = "MODEL")]
+        model: Option<String>,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
 
 pub(crate) fn cmd_models(
     catalog: &ProviderCatalogSnapshot,
     provider: Option<String>,
-    verbose: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
-    let lines = model_lines(catalog.models(), provider.as_deref())
-        .map_err(anyhow::Error::msg)
-        .context("list models")?;
-    for line in lines {
-        println!("{line}");
-        if verbose {
-            let (provider, id) = line.split_once('/').unwrap_or(("hya", line.as_str()));
-            let row = catalog
-                .models()
-                .iter()
-                .find(|model| model.provider_id == provider && model.model_id == id);
-            println!("{}", verbose_line(provider, id, row));
+    let mut rows: Vec<&ProviderModel> = catalog
+        .models()
+        .iter()
+        .filter(|model| provider.as_deref().is_none_or(|p| model.provider_id == p))
+        .collect();
+    rows.sort_by(|a, b| (&a.provider_id, &a.model_id).cmp(&(&b.provider_id, &b.model_id)));
+    if rows.is_empty() {
+        anyhow::bail!("Provider not found: {}", provider.unwrap_or_default());
+    }
+    if json {
+        let items: Vec<serde_json::Value> = rows.into_iter().map(model_json).collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else {
+        for model in rows {
+            println!("{}/{}", model.provider_id, model.model_id);
         }
     }
     Ok(())
 }
 
-/// One `--verbose` JSON line: id, provider, source (`remote`, `config`,
-/// `override`, or `offline`), and the known metadata.
-fn verbose_line(provider: &str, id: &str, row: Option<&ProviderModel>) -> serde_json::Value {
-    let mut line = serde_json::json!({
-        "id": id,
-        "provider": provider,
-        "source": row.map_or("unknown", |model| model.source.as_str()),
-    });
-    if let Some(model) = row {
-        if let Some(name) = model.display_name.as_deref() {
-            line["name"] = serde_json::json!(name);
+pub(crate) fn cmd_default(model: Option<String>, json: bool) -> anyhow::Result<()> {
+    let config_path = config::active_config_path();
+    match model {
+        None => {
+            let current =
+                config::parse()?.and_then(|parsed| parsed.default_model().map(str::to_string));
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "default_model": current,
+                        "config": config_path.display().to_string(),
+                    }))?
+                );
+            } else if let Some(current) = current {
+                println!("{current}");
+            } else {
+                println!("(not set)");
+            }
+            Ok(())
         }
-        // Unknown metadata is omitted rather than reported as a default.
-        if model.capabilities.max_context > 0 {
-            line["context"] = serde_json::json!(model.capabilities.max_context);
-        }
-        if model.capabilities.max_output > 0 {
-            line["output"] = serde_json::json!(model.capabilities.max_output);
-        }
-        if let Some(reasoning) = model.reasoning {
-            line["reasoning"] = serde_json::json!(reasoning);
+        Some(value) => {
+            let trimmed = value.trim();
+            validate_model_ref(trimmed)?;
+            config::set_default_model(&config_path, trimmed)
+                .map_err(|error| anyhow::anyhow!("{error}"))
+                .with_context(|| format!("update {}", config_path.display()))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "default_model": trimmed,
+                        "config": config_path.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Set default_model to `{trimmed}` in {}",
+                    config_path.display()
+                );
+            }
+            Ok(())
         }
     }
-    line
 }
 
-fn model_lines(models: &[ProviderModel], provider: Option<&str>) -> Result<Vec<String>, String> {
-    let mut lines = models
-        .iter()
-        .filter(|model| provider.is_none_or(|provider| model.provider_id == provider))
-        .map(|model| format!("{}/{}", model.provider_id, model.model_id))
-        .collect::<Vec<_>>();
-    lines.sort();
-    if lines.is_empty() {
-        return Err(format!(
-            "Provider not found: {}",
-            provider.unwrap_or_default()
-        ));
+fn validate_model_ref(value: &str) -> anyhow::Result<()> {
+    let (base, effort) = match value.split_once('#') {
+        Some((b, e)) => (b, Some(e)),
+        None => (value, None),
+    };
+    let Some((provider, model)) = base.split_once('/') else {
+        anyhow::bail!(
+            "default model must be `<provider>/<model>` (optionally `#<effort>`), got `{value}`"
+        );
+    };
+    anyhow::ensure!(
+        !provider.is_empty() && !model.is_empty() && !value.chars().any(char::is_whitespace),
+        "default model must be `<provider>/<model>` without whitespace, got `{value}`"
+    );
+    if let Some(effort) = effort {
+        hya_provider::ReasoningEffort::parse(effort)
+            .ok_or_else(|| anyhow::anyhow!("invalid reasoning effort `{effort}` in `{value}`"))?;
     }
-    Ok(lines)
+    Ok(())
+}
+
+fn model_json(model: &ProviderModel) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "ref": format!("{}/{}", model.provider_id, model.model_id),
+        "id": model.model_id,
+        "provider": model.provider_id,
+        "source": model.source.as_str(),
+    });
+    if let Some(name) = model.display_name.as_deref() {
+        entry["name"] = serde_json::json!(name);
+    }
+    if model.capabilities.max_context > 0 {
+        entry["context"] = serde_json::json!(model.capabilities.max_context);
+    }
+    if model.capabilities.max_output > 0 {
+        entry["output"] = serde_json::json!(model.capabilities.max_output);
+    }
+    if let Some(reasoning) = model.reasoning {
+        entry["reasoning"] = serde_json::json!(reasoning);
+    }
+    entry
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use hya_provider::ModelCatalogSource;
@@ -84,58 +165,23 @@ mod tests {
     }
 
     #[test]
-    fn model_lines_and_verbose_rows_filter_format_and_reject_unknown_provider() {
-        let models = vec![
-            model("openai", "gpt-5.5", ModelCatalogSource::Configured),
-            model(
-                "anthropic",
-                "claude-sonnet-4-6",
-                ModelCatalogSource::Discovered,
-            ),
-        ];
-        assert_eq!(
-            super::model_lines(&models, None),
-            Ok(vec![
-                "anthropic/claude-sonnet-4-6".into(),
-                "openai/gpt-5.5".into()
-            ])
-        );
-        assert_eq!(
-            super::model_lines(&models, Some("openai")),
-            Ok(vec!["openai/gpt-5.5".into()])
-        );
-        assert_eq!(
-            super::model_lines(&models, Some("missing")),
-            Err("Provider not found: missing".to_string())
-        );
-
+    fn model_json_and_default_validation() {
         let mut row = model("gw", "vendor/m", ModelCatalogSource::Overridden);
         row.display_name = Some("Vendor M".to_string());
         row.capabilities.max_context = 64_000;
         row.capabilities.max_output = 4_096;
         row.reasoning = Some(false);
         assert_eq!(
-            super::verbose_line("gw", "vendor/m", Some(&row)),
+            model_json(&row),
             serde_json::json!({
-                "id": "vendor/m", "provider": "gw", "source": "override",
+                "ref": "gw/vendor/m", "id": "vendor/m", "provider": "gw", "source": "override",
                 "name": "Vendor M", "context": 64000, "output": 4096, "reasoning": false,
             })
         );
-        assert_eq!(
-            super::verbose_line(
-                "gw",
-                "r",
-                Some(&model("gw", "r", ModelCatalogSource::Discovered))
-            )["source"],
-            "remote"
-        );
-        assert_eq!(
-            super::verbose_line(
-                "gw",
-                "c",
-                Some(&model("gw", "c", ModelCatalogSource::Configured))
-            )["source"],
-            "config"
-        );
+        assert!(validate_model_ref("openai/gpt-5").is_ok());
+        assert!(validate_model_ref("openai/gpt-5#high").is_ok());
+        assert!(validate_model_ref("gpt-5").is_err());
+        assert!(validate_model_ref("openai/gpt-5#bogus").is_err());
+        assert!(validate_model_ref("openai/").is_err());
     }
 }

@@ -145,7 +145,7 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
 export async function startBackend(root: string, setup: BackendSetup): Promise<{ child: ChildProcess; backend: Backend }> {
   const { dir, env } = await prepareBackend(root, setup)
   const { HYA_MODEL: _model, ...inherited } = process.env
-  const args = ["serve", "--bind", "127.0.0.1:0", "--db", join(root, "hya.db"), ...(setup.bare ? ["--bare"] : [])]
+  const args = ["server", "run", "--bind", "127.0.0.1:0", "--db", join(root, "hya.db"), ...(setup.bare ? ["--bare"] : [])]
   const child = spawn(hyaBin, args, {
     cwd: dir,
     env: { ...inherited, ...env },

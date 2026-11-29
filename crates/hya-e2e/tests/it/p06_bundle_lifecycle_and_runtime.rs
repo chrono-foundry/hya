@@ -64,7 +64,7 @@ fn uninstall(env: &E2eEnv, id: &str) {
             "--db",
             env.backend.db.to_str().unwrap(),
             "bundle",
-            "uninstall",
+            "remove",
             "-y",
             id,
         ])

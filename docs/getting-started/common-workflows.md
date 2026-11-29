@@ -63,16 +63,16 @@ Every chat inside that project reads `AGENTS.md` automatically. If you edit `AGE
 
 ---
 
-## 5. Hand off a slow job to autopilot (`-p` and `loop`)
+## 5. Hand off a slow job to autopilot (`goal` and `loop`)
 
 When a task takes several rounds of "edit → run tests → fix remaining errors," you don't have to babysit it in the chat window.
 
-### Goal mode (`hya -p`)
+### Goal mode (`hya goal`)
 
 Hya works on your goal, and after each round a separate **judge model** checks whether the goal is genuinely done:
 
 ```sh
-hya -p "Migrate all files in src/utils/ from CommonJS to TypeScript and make the build pass" \
+hya goal "Migrate all files in src/utils/ from CommonJS to TypeScript and make the build pass" \
   --max-iterations 8
 ```
 
@@ -82,12 +82,12 @@ Even stricter: Hya keeps iterating until an actual **shell command exits `0`**:
 
 ```sh
 hya loop \
-  --target "Fix all TypeScript type errors across the workspace" \
+  "Fix all TypeScript type errors across the workspace" \
   --until "pnpm run typecheck" \
-  --budget 6
+  --max-iterations 6
 ```
 
-Hya never takes the AI's word for it—if `pnpm run typecheck` still fails, the loop keeps going (up to `--budget` rounds).
+Hya never takes the AI's word for it—if `pnpm run typecheck` still fails, the loop keeps going (up to `--max-iterations` rounds).
 
 ---
 
@@ -111,16 +111,16 @@ Leaving your desk while your workstation has your code, GPUs, and environment se
 
 1. On a small cloud server or Tailscale node, start the blind relay once:
    ```sh
-   hya proxy --port 8766
+   hya relay proxy --bind 0.0.0.0:8766
    ```
 2. On your desktop machine, attach your Hya server to that relay:
    ```sh
-   hya serve start --relay http://your-relay-host:8766
+   hya server start --relay http://your-relay-host:8766
    ```
    Copy the `hya://...` secret link it prints.
 3. On your laptop, connect from anywhere:
    ```sh
-   hya --connect -
+   hya attach -
    ```
    Paste the link when asked. Your laptop opens the exact same TUI and WebUI, end-to-end encrypted—the relay server in the middle cannot read a single byte of your code or prompts.
 
