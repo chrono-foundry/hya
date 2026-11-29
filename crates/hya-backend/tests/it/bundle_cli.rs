@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 use hya_bundle::{BundleSource, SourceFile, write_public_package};
 
-use crate::common::{Scratch, TestResult, assert_success, hya_bin};
+use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin};
 
 const LIST_HEADER: &str = "NAME VERSION AGENT STATE KIND SCOPE";
 const BUNDLE_ID: &str = "hya/valid-public";
@@ -107,7 +107,9 @@ struct BundleDaemon {
 
 impl BundleDaemon {
     fn start(root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let db = root.join("s.db").to_string_lossy().into_owned();
+        let db = root.join("s.db");
+        create_db(&db)?;
+        let db = db.to_string_lossy().into_owned();
         let out = bundle_cmd(root)
             .args(["serve", "start", "--json", "--db", &db])
             .output()?;

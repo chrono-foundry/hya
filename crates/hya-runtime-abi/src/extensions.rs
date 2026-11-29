@@ -898,6 +898,9 @@ pub trait ProjectionReducer: Send + Sync {
     }
 
     /// Fold one extension event into `state` deterministically and idempotently.
+    ///
+    /// On `Err` the host keeps `state` as `apply` left it, so a reducer that
+    /// edits in place may leave the edits made before the error.
     fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError>;
 
     /// Tool outputs `event` replaces in the transcript, applied by the host

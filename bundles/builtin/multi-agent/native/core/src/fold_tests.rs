@@ -36,6 +36,12 @@ fn fold(events: &[Event]) -> TeamState {
                 },
             )
             .unwrap();
+        // The in-place fold stores exactly what encoding the typed state writes.
+        let typed: TeamState = serde_json::from_value(state.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&state).unwrap(),
+            serde_json::to_string(&typed).unwrap()
+        );
     }
     serde_json::from_value(state).unwrap()
 }

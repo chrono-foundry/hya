@@ -1,22 +1,25 @@
 //! `POST /send`: the one send path for other bundles. Mail goes out as the
 //! scoped session (or as the harness, to a live member), with the
-//! parent/child channels ensured on first use and an archived direct child
-//! revived through `hya/multi-agent` before its mail is appended.
+//! parent/child channels ensured on first use; an archived direct child is
+//! revived through `hya/multi-agent`, which commits the mail with the
+//! revival.
 
 use std::sync::Arc;
 
 use crate::mail::{ChannelKind, MailEndpoint, MailKind, mint_channel_id};
 use crate::model::{
-    ExtensionEvent, RosterEntry, SubagentMode, TeamProjection, scope, team_projection,
+    BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, TeamProjection, scope, team_projection,
 };
+use crate::team_reducer::ChannelsTeamReducer;
 use async_trait::async_trait;
 use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::{EventSeq, SessionId};
+use hya_proto::{AgentName, EventSeq, SessionId};
 use hya_runtime_abi::{
-    HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
+    AppendBatch, ExtensionEventContext, HostError, HostRuntime, NativeApiEndpoint,
+    NativeBundleApiHandler, NativeBundleApiReply, NativeBundleApiRequest, ProjectionReducer as _,
+    SESSION_FENCE_CLAIMS,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::service::{
@@ -25,7 +28,7 @@ use crate::service::{
 use crate::team_contract;
 
 /// One `/send` request.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendRequest {
     /// Target handle (or `#channel`).
     pub to: String,
@@ -143,11 +146,10 @@ pub async fn send(
     if request.harness {
         return notice(host, root, &request.to, request.body).await;
     }
-    let from = AgentChannelsService::resolve_handle(host, root, from_session).await?;
     let mut revived = false;
     let mut conflicts = 0;
     loop {
-        match attempt(host, root, from_session, &from, &request, revived).await {
+        match attempt(host, root, from_session, &request, revived).await {
             Ok(Attempt::Sent(reply)) => return Ok(reply),
             Ok(Attempt::Revived) => revived = true,
             Ok(Attempt::Refused(error)) => return Err(error),
@@ -161,7 +163,7 @@ pub async fn send(
 
 enum Attempt {
     Sent(Value),
-    /// An archived direct child was revived; decide again on the new log.
+    /// The peer was live again before its revival; decide again on the new log.
     Revived,
     /// `hya/multi-agent` refused the revival; not a moved log to retry.
     Refused(HostError),
@@ -171,18 +173,35 @@ async fn attempt(
     host: &dyn HostRuntime,
     root: SessionId,
     from_session: SessionId,
-    from: &str,
     request: &SendRequest,
     revived: bool,
 ) -> Result<Attempt, HostError> {
     let projection = host.session_store().read_projection(root).await?;
+    let seq = EventSeq(projection.last_seq);
     let mut team = team_projection(&projection)?;
-    let (events, reply) = match decide(host, root, from_session, from, &mut team, request).await? {
+    // The commit would copy a projection still held here.
+    drop(projection);
+    let Some(from) = team
+        .roster
+        .values()
+        .find(|entry| entry.session == from_session)
+        .map(|entry| entry.handle.clone())
+    else {
+        // Registers the lead on first use (its mail is then decided on the
+        // log that has it) or refuses a session without a handle.
+        AgentChannelsService::resolve_handle(host, root, from_session).await?;
+        return Err(HostError::Conflict("the team lead was registered".into()));
+    };
+    let (events, reply) = match decide(host, root, from_session, &from, &mut team, request, &[])
+        .await?
+    {
         Decision::Mail { events, reply } => (events, reply),
+        // The revival commits this mail in its own batch.
         Decision::Revive { target, channel } if !revived => {
             return Ok(
-                match team_contract::revive(host, from_session, &target, &channel).await {
-                    Ok(_) => Attempt::Revived,
+                match team_contract::revive(host, from_session, &target, &channel, request).await {
+                    Ok(Some(sent)) => Attempt::Sent(sent),
+                    Ok(None) => Attempt::Revived,
                     Err(error) => Attempt::Refused(error),
                 },
             );
@@ -194,14 +213,14 @@ async fn attempt(
         }
     };
     host.session_store()
-        .append_batch(
-            None,
-            vec![(root, EventSeq(projection.last_seq))],
-            events
+        .append_batch(AppendBatch {
+            expect: vec![(root, seq)],
+            events: events
                 .into_iter()
                 .map(|event| (root, event.into_event()))
                 .collect(),
-        )
+            ..AppendBatch::default()
+        })
         .await?;
     Ok(Attempt::Sent(reply))
 }
@@ -219,7 +238,8 @@ enum Decision {
 }
 
 /// Decide `request` from `from` on `team`, folding the channels it creates
-/// into `team` so a later decision on the same state sees them.
+/// into `team` so a later decision on the same state sees them. Sessions in
+/// `fenced` take their fences in the caller's batch.
 async fn decide(
     host: &dyn HostRuntime,
     root: SessionId,
@@ -227,6 +247,7 @@ async fn decide(
     from: &str,
     team: &mut TeamProjection,
     request: &SendRequest,
+    fenced: &[SessionId],
 ) -> Result<Decision, HostError> {
     let mut events = Vec::new();
     let channel = match MailEndpoint::parse(&request.to) {
@@ -265,14 +286,23 @@ async fn decide(
         )));
     }
     let policy = team_contract::policy(host, from_session)?;
-    let (kind, recipients) =
-        match authorize_channel_mail(host, root, team, from, &channel, request.kind, policy).await?
-        {
-            MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
-            MailAuthOutcome::ReviveDirectChild { target } => {
-                return Ok(Decision::Revive { target, channel });
-            }
-        };
+    let (kind, recipients) = match authorize_channel_mail(
+        host,
+        root,
+        team,
+        from,
+        &channel,
+        request.kind,
+        policy,
+        fenced,
+    )
+    .await?
+    {
+        MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
+        MailAuthOutcome::ReviveDirectChild { target } => {
+            return Ok(Decision::Revive { target, channel });
+        }
+    };
     let to = MailEndpoint::Channel(channel);
     events.push(ExtensionEvent::MailSent {
         session: root,
@@ -288,22 +318,52 @@ async fn decide(
 }
 
 /// One `/send/prepare` request: `mails` decided in order as the scoped
-/// session, with the `pending` roster entries the caller registers in the
-/// same batch counted live.
+/// session, on the state the `pending` members the caller registers (and
+/// fences) in the same batch fold to, with them counted fenced.
 #[derive(Clone, Debug, Deserialize)]
 pub struct PrepareRequest {
     /// Members the caller's batch registers.
     #[serde(default)]
-    pub pending: Vec<RosterEntry>,
+    pub pending: Vec<PendingMember>,
     /// The mails, decided in order on one state.
     pub mails: Vec<SendRequest>,
 }
 
+/// A member the caller's batch registers (or revives).
+#[derive(Clone, Debug, Deserialize)]
+pub struct PendingMember {
+    /// Canonical handle path.
+    pub handle: String,
+    /// Member session.
+    pub session: SessionId,
+    /// Agent it runs.
+    #[serde(default)]
+    pub agent_type: AgentName,
+    /// How it is scheduled.
+    #[serde(default)]
+    pub mode: SubagentMode,
+}
+
+impl PendingMember {
+    /// The `agent_registered` its batch commits on `root`'s log.
+    fn registration(&self, root: SessionId) -> hya_proto::Event {
+        ExtensionEvent::AgentRegistered {
+            session: root,
+            agent_session: self.session,
+            handle: scope::leaf(&self.handle).to_owned(),
+            parent: scope::parent_path(&self.handle).map(str::to_owned),
+            agent_type: self.agent_type.clone(),
+            mode: self.mode,
+        }
+        .into_event()
+    }
+}
+
 /// Decide `request` as `from_session` without committing: the reply is
-/// `{events, expect}`, the root-log events that send every mail and the
-/// root sequence they were decided on. The caller commits them in its own
-/// `append_batch` with that expectation, so its facts and the mail land
-/// together or not at all.
+/// `{events, expect, replies}`, the root-log events that send every mail,
+/// the root sequence they were decided on, and each mail's `/send` reply.
+/// The caller commits them in its own `append_batch` with that
+/// expectation, so its facts and the mail land together or not at all.
 ///
 /// # Errors
 /// As [`send`]; a mail to an archived member is refused (no revival).
@@ -314,10 +374,38 @@ pub async fn prepare(
 ) -> Result<Value, HostError> {
     let root = AgentChannelsService::team_root(host, from_session).await?;
     let projection = host.session_store().read_projection(root).await?;
-    let mut team = team_projection(&projection)?;
-    for entry in request.pending {
-        team.roster.insert(entry.handle.clone(), entry);
-    }
+    // Decide on the state the caller's registrations fold to: a revived
+    // member is back on the roster and in its unit group.
+    let mut team = if request.pending.is_empty() {
+        team_projection(&projection)?
+    } else {
+        let mut state = projection.extensions.get(BUNDLE_CHANNELS).cloned();
+        let state = state.get_or_insert_with(|| ChannelsTeamReducer.initial_state());
+        for member in &request.pending {
+            let hya_proto::Event::Extension {
+                session,
+                bundle,
+                kind,
+                payload,
+            } = member.registration(root)
+            else {
+                unreachable!("a registration is an extension event")
+            };
+            ChannelsTeamReducer.apply(
+                state,
+                &ExtensionEventContext {
+                    session,
+                    seq: EventSeq(projection.last_seq),
+                    ts_millis: 0,
+                    bundle,
+                    kind,
+                    payload,
+                },
+            )?;
+        }
+        TeamProjection::from_state(Some(state))?
+    };
+    let fenced: Vec<SessionId> = request.pending.iter().map(|entry| entry.session).collect();
     // The lead's own registration may be in the caller's batch: nothing is
     // written here.
     let from = match team
@@ -334,16 +422,21 @@ pub async fn prepare(
         }
     };
     let mut events = Vec::new();
+    let mut replies = Vec::with_capacity(request.mails.len());
     for mail in &request.mails {
         if mail.harness {
             return Err(HostError::InvalidInput(
                 "a harness notice cannot be prepared".into(),
             ));
         }
-        match decide(host, root, from_session, &from, &mut team, mail).await? {
+        match decide(host, root, from_session, &from, &mut team, mail, &fenced).await? {
             Decision::Mail {
-                events: decided, ..
-            } => events.extend(decided),
+                events: decided,
+                reply,
+            } => {
+                events.extend(decided);
+                replies.push(reply);
+            }
             Decision::Revive { target, .. } => {
                 return Err(mail_rejected(
                     &from,
@@ -358,7 +451,11 @@ pub async fn prepare(
         .map(|event| serde_json::to_value(event.into_event()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| HostError::Internal(error.to_string()))?;
-    Ok(json!({ "events": events, "expect": [[root, projection.last_seq]] }))
+    Ok(json!({
+        "events": events,
+        "expect": [[root, projection.last_seq]],
+        "replies": replies,
+    }))
 }
 
 /// A harness notice to the live resident member `handle` of `root`'s team.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::common::{Daemons, Scratch, TestResult};
+use crate::common::{Daemons, Scratch, TestResult, create_db};
 
 const BUNDLE: &str = "e2e/tui-panel";
 
@@ -76,6 +76,7 @@ impl Api {
 async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResult {
     let scratch = Scratch::new("hya-bundle-api")?;
     let root = &scratch.0;
+    create_db(&root.join("s.db"))?;
     let started = scratch
         .hya()
         .args(["serve", "start", "--json", "--db"])

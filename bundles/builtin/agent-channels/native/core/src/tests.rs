@@ -14,11 +14,11 @@ use hya_proto::{
     ToolCallId,
 };
 use hya_runtime_abi::{
-    BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
-    BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
+    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
+    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiHandler,
     NativeBundleApiRequest, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolResult, ProjectionReducer, SESSION_FENCE_CLAIMS, SessionListFilter,
     SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus, UriResolveCtx,
@@ -238,12 +238,8 @@ impl HostSessionStore for MockHost {
         Ok(out)
     }
 
-    async fn append_batch(
-        &self,
-        _fence: Option<ActorClaim>,
-        expect: Vec<(SessionId, EventSeq)>,
-        events: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, HostError> {
+    async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
+        let AppendBatch { expect, events, .. } = batch;
         let interleaved = std::mem::take(&mut *self.interleave.lock().unwrap());
         for (session, event) in interleaved {
             self.push_extension(session, event);
@@ -270,7 +266,10 @@ impl HostSessionStore for MockHost {
             store.entry(session).or_default().push(env.clone());
             out.push(env);
         }
-        Ok(out)
+        Ok(AppendedBatch {
+            envelopes: out,
+            acquired: Vec::new(),
+        })
     }
 
     async fn append_extension_event(

@@ -15,13 +15,13 @@ use hya_proto::{
     OwnerRunId, PartId, Projection, ProjectionReducerRegistry, Role, SessionId, SessionKind,
 };
 use hya_runtime_abi::{
-    AgentModelRequest, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext,
-    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
-    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, ProjectionReducer as _,
-    SESSION_FENCE_CLAIMS, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
-    TurnStartRequest, TurnStatus,
+    AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
+    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
+    ExtensionEventContext, ExtensionKind, HostBundleStorage, HostCatalogReader, HostError,
+    HostEventBus, HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore,
+    HostTurnRunner, ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo,
+    ProjectionReducer as _, SESSION_FENCE_CLAIMS, SessionListFilter, SessionSummaryMeta,
+    TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
 };
 use hya_tool::AgentDef;
 use serde_json::{Value, json};
@@ -124,6 +124,15 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
+    /// Park a claim acquisition while `hold_claims` is set.
+    async fn wait_for_claims(&self) {
+        while self.hold_claims.load(Ordering::SeqCst) {
+            let released = self.claims_released.notified();
+            self.held_claims.fetch_add(1, Ordering::SeqCst);
+            released.await;
+        }
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             owner: Mutex::new(OwnerRunId::new()),
@@ -461,24 +470,34 @@ impl HostSessionStore for FakeHost {
         Ok(())
     }
 
-    async fn append_batch(
-        &self,
-        fence: Option<ActorClaim>,
-        expect: Vec<(SessionId, EventSeq)>,
-        events: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        if let Some(claim) = &fence {
+    async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
+        if !batch.acquire.is_empty() {
+            self.wait_for_claims().await;
+        }
+        if let Some(claim) = &batch.fence {
             self.check_fence(claim)?;
         }
-        for (session, seq) in expect {
+        for (session, seq) in batch.expect {
             if self.last_seq(session) != seq {
                 return Err(HostError::Conflict(format!("{session} moved")));
             }
         }
-        Ok(events
+        let mut acquired = Vec::with_capacity(batch.acquire.len());
+        for request in batch.acquire {
+            acquired.push(HostBundleStorage::acquire_claim(self, request).await?);
+        }
+        let envelopes = batch
+            .events
             .into_iter()
             .map(|(session, event)| self.push(session, event))
-            .collect())
+            .collect();
+        for lease in &batch.release {
+            HostBundleStorage::release_claim(self, lease).await?;
+        }
+        Ok(AppendedBatch {
+            envelopes,
+            acquired,
+        })
     }
 }
 
@@ -566,11 +585,7 @@ impl HostBundleStorage for FakeHost {
         &self,
         request: BundleClaimRequest,
     ) -> Result<BundleClaimLease, HostError> {
-        while self.hold_claims.load(Ordering::SeqCst) {
-            let released = self.claims_released.notified();
-            self.held_claims.fetch_add(1, Ordering::SeqCst);
-            released.await;
-        }
+        self.wait_for_claims().await;
         let mut claims = self.claims.lock().unwrap();
         let key = (request.bundle.clone(), request.resource_key.clone());
         let epoch = claims
@@ -882,7 +897,12 @@ impl HostExtensionRegistry for FakeHost {
             while let Some(parent) = self.fold(root).session.parent {
                 root = parent;
             }
-            json!({ "events": [], "expect": [[root, self.fold(root).last_seq]] })
+            let replies = vec![json!({}); call.body["mails"].as_array().map_or(0, Vec::len)];
+            json!({
+                "events": [],
+                "expect": [[root, self.fold(root).last_seq]],
+                "replies": replies,
+            })
         } else {
             json!({})
         };

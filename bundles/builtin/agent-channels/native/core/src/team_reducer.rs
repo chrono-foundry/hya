@@ -1,15 +1,22 @@
 //! Reducer for `hya/agent-channels` that also observes `hya/multi-agent`
 //! roster facts: mail reaches only members that still accept it, an
 //! archived member leaves its unit group, and a revived one rejoins it.
+//!
+//! The fold edits the stored JSON in place ([`StateEdit`]): each event
+//! decodes and re-encodes only the channel, inbox, or roster entry it
+//! touches, so its cost does not grow with the team's mail.
 
-use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer};
+use std::collections::BTreeSet;
+
+use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer, StateEdit};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::contract::MULTI_AGENT_BUNDLE_ID;
 use crate::mail::{ChannelKind, MailEndpoint};
 use crate::model::{
-    ArchivedEntry, BUNDLE_CHANNELS, ExtensionEvent, MailMessage, ResidentWork, RosterEntry,
-    RosterStatus, TeamProjection, scope,
+    ArchivedEntry, BUNDLE_CHANNELS, ChannelProjection, ExtensionEvent, MailMessage, ResidentWork,
+    RosterEntry, RosterStatus, TeamProjection, scope,
 };
 
 /// The reducer; observes `hya/multi-agent`.
@@ -18,14 +25,85 @@ pub struct ChannelsTeamReducer;
 
 const OBSERVED: &[&str] = &[MULTI_AGENT_BUNDLE_ID];
 
-fn inbox_len(state: &TeamProjection, handle: &str) -> u64 {
+const MAIL: &str = "mail";
+const INBOXES: &str = "inboxes";
+const CHANNELS: &str = "channels";
+const CURSORS: &str = "cursors";
+const ROSTER: &str = "roster";
+const ARCHIVED: &str = "archived";
+/// [`TeamProjection`]'s fields in declaration order.
+const FIELDS: &[&str] = &[MAIL, INBOXES, CHANNELS, CURSORS, ROSTER, ARCHIVED];
+
+/// The fields of a channel that select and address it, without its log.
+#[derive(Deserialize)]
+struct ChannelHead {
+    #[serde(default)]
+    kind: ChannelKind,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    members: BTreeSet<String>,
+}
+
+fn inbox_len(state: &StateEdit<'_>, handle: &str) -> u64 {
     state
-        .inboxes
-        .get(handle)
+        .raw(INBOXES, handle)
+        .and_then(Value::as_array)
         .map_or(0, |inbox| inbox.len() as u64)
 }
 
-fn fold(state: &mut TeamProjection, event: ExtensionEvent) {
+fn deliver(state: &mut StateEdit<'_>, handle: &str, index: usize) {
+    match state.raw_mut(INBOXES, handle).and_then(Value::as_array_mut) {
+        Some(inbox) => inbox.push(Value::from(index)),
+        None => state.put_raw(INBOXES, handle, Value::Array(vec![Value::from(index)])),
+    }
+}
+
+fn recipient_is_live(state: &StateEdit<'_>, handle: &str) -> Result<bool, HostError> {
+    Ok(state
+        .get::<RosterEntry>(ROSTER, handle)?
+        .is_none_or(|entry| entry.accepts_mail()))
+}
+
+fn update_roster(
+    state: &mut StateEdit<'_>,
+    handle: &str,
+    update: impl FnOnce(&mut RosterEntry) -> bool,
+) -> Result<(), HostError> {
+    if let Some(mut entry) = state.get::<RosterEntry>(ROSTER, handle)?
+        && update(&mut entry)
+    {
+        state.put(ROSTER, handle, &entry)?;
+    }
+    Ok(())
+}
+
+/// Group channels in key order, with their unit.
+fn groups(state: &StateEdit<'_>) -> Result<Vec<(String, Option<String>)>, HostError> {
+    let mut out = Vec::new();
+    for key in state.keys(CHANNELS) {
+        if let Some(head) = state.get::<ChannelHead>(CHANNELS, &key)?
+            && head.kind == ChannelKind::Group
+        {
+            out.push((key, head.unit));
+        }
+    }
+    Ok(out)
+}
+
+fn update_channel(
+    state: &mut StateEdit<'_>,
+    channel: &str,
+    update: impl FnOnce(&mut ChannelProjection) -> bool,
+) -> Result<(), HostError> {
+    let mut view: ChannelProjection = state.get(CHANNELS, channel)?.unwrap_or_default();
+    if update(&mut view) {
+        state.put(CHANNELS, channel, &view)?;
+    }
+    Ok(())
+}
+
+fn fold(state: &mut StateEdit<'_>, event: ExtensionEvent) -> Result<(), HostError> {
     match event {
         ExtensionEvent::ChannelJoined { .. } => {}
         ExtensionEvent::ChannelCreated {
@@ -34,14 +112,14 @@ fn fold(state: &mut TeamProjection, event: ExtensionEvent) {
             unit,
             members,
             ..
-        } => {
-            let view = state.channels.entry(channel).or_default();
+        } => update_channel(state, &channel, |view| {
             view.kind = kind;
             if unit.is_some() {
                 view.unit = unit;
             }
             view.members.extend(members);
-        }
+            true
+        })?,
         ExtensionEvent::MailSent {
             from,
             to,
@@ -49,24 +127,51 @@ fn fold(state: &mut TeamProjection, event: ExtensionEvent) {
             body,
             ..
         } => {
-            let index = state.mail.len();
-            state.mail.push(MailMessage {
-                from,
-                to: to.clone(),
-                kind,
-                body,
-            });
+            let index = state.push(
+                MAIL,
+                &MailMessage {
+                    from,
+                    to: to.clone(),
+                    kind,
+                    body,
+                },
+            )?;
             match to {
-                MailEndpoint::Handle(handle) => {
-                    state.inboxes.entry(handle).or_default().push(index)
-                }
+                MailEndpoint::Handle(handle) => deliver(state, &handle, index),
                 MailEndpoint::Channel(channel) => {
-                    let view = state.channels.entry(channel).or_default();
-                    view.log.push(index);
-                    let members: Vec<String> = view.members.iter().cloned().collect();
+                    let members = match state.get::<ChannelHead>(CHANNELS, &channel)? {
+                        Some(head) => {
+                            let view = state
+                                .raw_mut(CHANNELS, &channel)
+                                .and_then(Value::as_object_mut)
+                                .ok_or_else(|| HostError::Internal("channel vanished".into()))?;
+                            match view.get_mut("log").and_then(Value::as_array_mut) {
+                                Some(log) => log.push(Value::from(index)),
+                                // `log` is the last field of a channel.
+                                None => {
+                                    view.insert(
+                                        "log".to_owned(),
+                                        Value::Array(vec![Value::from(index)]),
+                                    );
+                                }
+                            }
+                            head.members
+                        }
+                        None => {
+                            state.put(
+                                CHANNELS,
+                                &channel,
+                                &ChannelProjection {
+                                    log: vec![index],
+                                    ..ChannelProjection::default()
+                                },
+                            )?;
+                            BTreeSet::new()
+                        }
+                    };
                     for member in members {
-                        if state.mail_recipient_is_live(&member) {
-                            state.inboxes.entry(member).or_default().push(index);
+                        if recipient_is_live(state, &member)? {
+                            deliver(state, &member, index);
                         }
                     }
                 }
@@ -75,8 +180,11 @@ fn fold(state: &mut TeamProjection, event: ExtensionEvent) {
         ExtensionEvent::MailConsumed {
             handle, through, ..
         } => {
-            let cursor = state.cursors.entry(handle).or_insert(0);
-            *cursor = (*cursor).max(through);
+            let cursor = state
+                .get::<u64>(CURSORS, &handle)?
+                .unwrap_or(0)
+                .max(through);
+            state.put(CURSORS, &handle, &cursor)?;
         }
         ExtensionEvent::AgentRegistered {
             agent_session,
@@ -89,35 +197,39 @@ fn fold(state: &mut TeamProjection, event: ExtensionEvent) {
                 || handle.clone(),
                 |parent| scope::join_path(parent, &handle),
             );
-            if state.archived.remove(&path).is_some()
+            if state.remove::<ArchivedEntry>(ARCHIVED, &path)?.is_some()
                 && let Some(parent) = parent
-                && let Some(view) = state.channels.values_mut().find(|view| {
-                    view.kind == ChannelKind::Group && view.unit.as_ref() == Some(&parent)
-                })
+                && let Some((group, _)) = groups(state)?
+                    .into_iter()
+                    .find(|(_, unit)| unit.as_ref() == Some(&parent))
             {
-                view.members.insert(path.clone());
+                update_channel(state, &group, |view| {
+                    view.members.insert(path.clone());
+                    true
+                })?;
             }
             // A member registers having read the mail it already has.
-            let cursor = inbox_len(state, &path);
-            let entry = state
-                .roster
-                .entry(path.clone())
-                .or_insert_with(|| RosterEntry {
-                    handle: path,
+            let mut entry = match state.get::<RosterEntry>(ROSTER, &path)? {
+                Some(entry) => entry,
+                None => RosterEntry {
+                    handle: path.clone(),
                     session: agent_session,
                     mode,
                     status: RosterStatus::default(),
-                    resident_cursor: cursor,
+                    resident_cursor: inbox_len(state, &path),
                     heartbeat_ms: 0,
                     resident_work: None,
-                });
+                },
+            };
             entry.session = agent_session;
             entry.mode = mode;
+            state.put(ROSTER, &path, &entry)?;
         }
         ExtensionEvent::AgentActivityChanged { handle, status, .. } => {
-            if let Some(entry) = state.roster.get_mut(&handle) {
+            update_roster(state, &handle, |entry| {
                 entry.status = status;
-            }
+                true
+            })?;
         }
         ExtensionEvent::ResidentWorkStarted {
             actor_session,
@@ -125,63 +237,58 @@ fn fold(state: &mut TeamProjection, event: ExtensionEvent) {
             epoch,
             inbox_through,
             ..
-        } => {
-            if let Some(entry) = state
-                .roster
-                .get_mut(&handle)
-                .filter(|entry| entry.session == actor_session && entry.mode.is_resident())
-            {
-                entry.status = RosterStatus::Busy;
-                entry.resident_work = Some(ResidentWork {
-                    epoch,
-                    inbox_through,
-                });
+        } => update_roster(state, &handle, |entry| {
+            if entry.session != actor_session || !entry.mode.is_resident() {
+                return false;
             }
-        }
+            entry.status = RosterStatus::Busy;
+            entry.resident_work = Some(ResidentWork {
+                epoch,
+                inbox_through,
+            });
+            true
+        })?,
         ExtensionEvent::ResidentWorkFinished {
             handle,
             epoch,
             inbox_through,
             ..
-        } => {
-            if let Some(entry) = state
-                .roster
-                .get_mut(&handle)
-                .filter(|entry| entry.resident_work.is_some_and(|work| work.epoch == epoch))
-            {
-                entry.resident_work = None;
-                entry.resident_cursor = entry.resident_cursor.max(inbox_through);
+        } => update_roster(state, &handle, |entry| {
+            if entry.resident_work.is_none_or(|work| work.epoch != epoch) {
+                return false;
             }
-        }
+            entry.resident_work = None;
+            entry.resident_cursor = entry.resident_cursor.max(inbox_through);
+            true
+        })?,
         ExtensionEvent::AgentHeartbeat {
             handle,
             heartbeat_ms,
             ..
-        } => {
-            if let Some(entry) = state.roster.get_mut(&handle) {
-                entry.heartbeat_ms = entry.heartbeat_ms.max(heartbeat_ms);
-            }
-        }
+        } => update_roster(state, &handle, |entry| {
+            entry.heartbeat_ms = entry.heartbeat_ms.max(heartbeat_ms);
+            true
+        })?,
         ExtensionEvent::AgentArchived { handle, child, .. } => {
-            if state.roster.remove(&handle).is_some() {
-                state.archived.insert(
-                    handle.clone(),
-                    ArchivedEntry {
+            if state.remove::<RosterEntry>(ROSTER, &handle)?.is_some() {
+                state.put(
+                    ARCHIVED,
+                    &handle,
+                    &ArchivedEntry {
                         handle: handle.clone(),
                         session: child,
                     },
-                );
+                )?;
             }
-            for view in state.channels.values_mut() {
-                if view.kind == ChannelKind::Group {
-                    view.members.remove(&handle);
-                }
+            for (group, _) in groups(state)? {
+                update_channel(state, &group, |view| view.members.remove(&handle))?;
             }
         }
         ExtensionEvent::AgentRestarted { handle, .. } => {
-            state.archived.remove(&handle);
+            state.remove::<ArchivedEntry>(ARCHIVED, &handle)?;
         }
     }
+    Ok(())
 }
 
 impl ProjectionReducer for ChannelsTeamReducer {
@@ -203,15 +310,9 @@ impl ProjectionReducer for ChannelsTeamReducer {
         else {
             return Ok(());
         };
-        let mut folded: TeamProjection = if state.is_null() {
-            TeamProjection::default()
-        } else {
-            serde_json::from_value(state.clone())
-                .map_err(|error| HostError::Internal(format!("decode channels state: {error}")))?
-        };
-        fold(&mut folded, fact);
-        *state = serde_json::to_value(&folded)
-            .map_err(|error| HostError::Internal(format!("encode channels state: {error}")))?;
+        let mut edit = StateEdit::new(state)?;
+        fold(&mut edit, fact)?;
+        edit.finish(FIELDS);
         Ok(())
     }
 }
@@ -321,6 +422,12 @@ mod tests {
                     },
                 )
                 .unwrap();
+            // The in-place fold stores exactly what encoding the typed state writes.
+            let typed: TeamProjection = serde_json::from_value(state.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_string(&state).unwrap(),
+                serde_json::to_string(&typed).unwrap()
+            );
         }
         let team: TeamProjection = serde_json::from_value(state).unwrap();
         assert_eq!(team.mail.len(), 5);

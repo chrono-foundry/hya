@@ -246,7 +246,7 @@ impl Fact {
 }
 
 fn decode<T: DeserializeOwned>(payload: &Value) -> Option<T> {
-    serde_json::from_value(payload.clone()).ok()
+    T::deserialize(payload).ok()
 }
 
 /// `member_spawned` on the parent log.
@@ -615,15 +615,6 @@ impl Inbox {
             .iter()
             .skip(usize::try_from(skip).unwrap_or(usize::MAX))
     }
-
-    fn acknowledge(&mut self, through: u64) {
-        let target = through.min(self.len());
-        if target > self.base {
-            let drop = usize::try_from(target - self.base).unwrap_or(usize::MAX);
-            self.mail.drain(..drop);
-            self.base = target;
-        }
-    }
 }
 
 /// State folded under `projection.extensions["hya/multi-agent"]`.
@@ -658,7 +649,7 @@ impl TeamState {
         projection.extensions.get(BUNDLE_ID).map_or_else(
             || Ok(Self::default()),
             |value| {
-                serde_json::from_value(value.clone()).map_err(|error| {
+                Self::deserialize(value).map_err(|error| {
                     HostError::Internal(format!("undecodable {BUNDLE_ID} state: {error}"))
                 })
             },
@@ -733,12 +724,5 @@ impl TeamState {
             .values()
             .find(|entry| entry.session == session)
             .map(|entry| entry.handle.clone())
-    }
-
-    pub(crate) fn acknowledge(&mut self, handle: &str) {
-        let cursor = self.cursor(handle);
-        if let Some(inbox) = self.inboxes.get_mut(handle) {
-            inbox.acknowledge(cursor);
-        }
     }
 }

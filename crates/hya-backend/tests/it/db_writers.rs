@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::common::{ForegroundServer, Scratch, TestResult, assert_success, combined_text};
+use crate::common::{
+    ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success,
+    combined_text, create_db,
+};
 
 const EXIT_DB_IN_USE: i32 = 75;
 const ECHO_WF: &str = "---\nkind: Workflow\nname: echo-input\ndescription: Echo.\ninputs:\n  v: Any value.\nnodes:\n  capture:\n    agent: hya-task\n    directive: captured={{input.v}}\n---\nflowchart TD\n  capture\n";
@@ -46,6 +49,7 @@ impl WriterScratch {
         Ok(serde_json::from_slice(&out.stdout)?)
     }
     fn start_server(&self) -> Result<ForegroundServer, Box<dyn std::error::Error>> {
+        create_db(&self.db())?;
         let mut cmd = self.hya();
         cmd.args(["serve", "--bind", "127.0.0.1:0", "--db"])
             .arg(self.db());
@@ -258,7 +262,10 @@ fn goal_and_loop_leave_no_temporary_databases_on_success_or_error() -> TestResul
 #[test]
 fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestResult {
     let s = WriterScratch::new("hya-writers-direct")?;
-    assert!(s.run(&["exec", "direct"])?.status.success());
+    create_db(&s.db())?;
+    let direct = s.run(&["exec", "direct"])?;
+    assert_success("exec direct", &direct);
+    assert_no_memory_fallback("exec direct", &direct);
     assert!(std::fs::read_to_string(s.lock())?.trim().is_empty());
 
     let listener = TcpListener::bind("127.0.0.1:0")?;

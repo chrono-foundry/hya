@@ -1,22 +1,49 @@
 //! Task lifecycle measurements through the real app composition, and their baseline gate.
 //!
 //! `hya/multi-agent` and `hya/agent-channels` load from the libraries `cargo build-hya` builds,
-//! as in a product build; every lifecycle step is a tool call an offline scripted provider
-//! makes: the lead's `task` and `send`, the members' `read` and `report`.
+//! as in a product build, and are reached only through public surfaces: the lead's `task` tool
+//! call, the members' `read` and `report` tool calls (an offline scripted provider makes them),
+//! and `POST /send` of `hya/agent-channels` through the host's BundleApi invoke path, as a client
+//! sends. `spawn` and `revive` measure the same work as the core-supervisor bench they replace
+//! (main at 8a7d52dc), so their wall times compare with its rows. `work` and `report+archive`
+//! split a member's chain at a different point than main's did, so only their sum compares:
 //!
-//! The baseline was re-recorded when the bench moved onto the bundles (CHR-43). Statements,
-//! transactions, and events at N=64 (old core-supervisor bench -> bundle bench):
+//! - `spawn`: from the lead's turn start until every member asked for its first model round and
+//!   the lead's `task` returned.
+//! - `work`: release the members' first rounds and wait until each asks for its second round,
+//!   which calls `report`. Main's member answered in that round and went idle within this phase.
+//! - `report+archive`: release one member's `report` round at a time and wait for its
+//!   `agent_archived`, as main submitted one report at a time (concurrent archives race on the
+//!   root log's compare-and-swap). Reporting is only a member's own tool call (no BundleApi
+//!   endpoint of `hya/multi-agent` submits a report), so this phase runs the second model round,
+//!   the `report` tool's checks, the turn's end, and the archive with its model-written handoff,
+//!   in series, where main ran the second round concurrently in `work`; that move counts against
+//!   this bench in the sum.
+//! - `revive`: `POST /send` to each archived member, until each revived member asks for its first
+//!   model round. Each send waits for its member's wake: `/send` decides on the root log under
+//!   compare-and-swap and a wake writes the root log, so overlapping them retries a varying number
+//!   of times (5 runs at N=64: 5468 to 5696 statements; serialized, 5441 in each). Main overlapped
+//!   the wakes with later sends, so its row also paid those retries, where this row pays each
+//!   wake's latency in turn; which way that moves the wall time is not measured.
+//!
+//! Counts at N=64, main -> now:
 //!
 //! | phase | statements | transactions | events | why |
 //! | --- | --- | --- | --- | --- |
-//! | spawn | 4094 -> 6042 | 395 -> 393 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
-//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which the old phase ran as its final answer |
-//! | report+archive | 1344 -> 4861 | 64 -> 576 | 320 -> 896 | the member's `report` round, the archive batch, and the model-written handoff; the old bench called the supervisor's `submit_report` |
-//! | revive | 5121 -> 7031 | 448 -> 642 | 1280 -> 1474 | the lead's `send` round through `hya/agent-channels` and `/members/revive`; the old bench called `mail_send` |
+//! | spawn | 4094 -> 5398 | 395 -> 265 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
+//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which main's phase ran as its final answer |
+//! | report+archive | 1344 -> 4480 | 64 -> 512 | 320 -> 896 | the member's `report` round, the report checks, and the archive batch with its model-written handoff; main called the supervisor's `submit_report` |
+//! | revive | 5121 -> 5441 | 448 -> 256 | 1280 -> 1216 | the mail that wakes a member commits in its revival's batch |
+//!
+//! Statements are the median of seven runs. Transactions and events must match exactly;
+//! statements may drift by `2 + N/16`, and by `4 + N/2` on `work` rows, which stays under one
+//! statement per member; bytes by `3·(N+1)`. A `work` row's statements vary with its members'
+//! concurrent turns, and `spawn`'s are merged into it (seven runs at N=64 drifted up to 6 from
+//! the median with `spawn`'s; earlier splits of the phase drifted up to 23).
 use anyhow::{Context, bail};
 use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
-use hya_engine::{AgentSpec, CreateSession, SessionEngine};
+use hya_engine::{AgentSpec, ApiMethod, BundleApiCall, CreateSession, SessionEngine};
 use hya_proto::{AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -35,7 +62,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// The handoff `hya/multi-agent` asks the model for when it archives a member.
@@ -43,11 +70,11 @@ const HANDOFF: &str = "1. Goal\nAnswer\n2. Current state\nDone\n3. Files and cod
 
 /// A provider request reached the bench's control point.
 enum Signal {
-    /// The lead's round after `task` or `send`.
+    /// The lead's round after `task`; it never answers.
     Lead,
     /// A member's work round (`read` plus a streamed answer), held by `work`.
     Work,
-    /// A member's `report` round, held by `report`.
+    /// A member's second round, which calls `report`; held by `report`.
     Report,
 }
 
@@ -58,9 +85,6 @@ struct Script {
     work: Semaphore,
     report: Semaphore,
     signals: mpsc::UnboundedSender<Signal>,
-    /// Handles the lead's next round mails; set before `revive` is notified.
-    revive_handles: Mutex<Vec<String>>,
-    revive: Notify,
 }
 
 fn tool_round(calls: impl IntoIterator<Item = (&'static str, Value)>) -> Vec<FakeStep> {
@@ -81,45 +105,29 @@ impl Script {
         let _ = self.signals.send(signal);
     }
 
-    async fn lead(&self, call: usize) -> Vec<FakeStep> {
-        if call == 0 {
-            let tasks = (0..self.n)
-                .map(|i| json!({"description": format!("worker {i:02}"), "prompt": "Read input.txt and answer.", "subagent_type": "bench-worker", "model": "fake"}))
-                .collect::<Vec<_>>();
-            return tool_round([("task", json!({ "tasks": tasks }))]);
-        }
-        self.signal(Signal::Lead);
-        if call > 1 {
-            std::future::pending::<()>().await;
-        }
-        self.revive.notified().await;
-        let handles = std::mem::take(
-            &mut *self
-                .revive_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        tool_round(handles.into_iter().map(|handle| {
-            (
-                "send",
-                json!({"channel": handle, "body": "Read input.txt and answer."}),
-            )
-        }))
-    }
-
-    async fn member(&self, call: usize) -> Result<Vec<FakeStep>, ProviderError> {
-        let work = call.is_multiple_of(2);
-        let (signal, gate) = if work {
-            (Signal::Work, &self.work)
-        } else {
-            (Signal::Report, &self.report)
-        };
+    async fn gate(&self, signal: Signal, gate: &Semaphore) -> Result<(), ProviderError> {
         self.signal(signal);
         gate.acquire()
             .await
             .map_err(|e| ProviderError::Transport(e.to_string()))?
             .forget();
-        Ok(if work {
+        Ok(())
+    }
+
+    async fn lead(&self, call: usize) -> Vec<FakeStep> {
+        if call > 0 {
+            self.signal(Signal::Lead);
+            std::future::pending::<()>().await;
+        }
+        let tasks = (0..self.n)
+            .map(|i| json!({"description": format!("worker {i:02}"), "prompt": "Read input.txt and answer.", "subagent_type": "bench-worker", "model": "fake"}))
+            .collect::<Vec<_>>();
+        tool_round([("task", json!({ "tasks": tasks }))])
+    }
+
+    async fn member(&self, call: usize) -> Result<Vec<FakeStep>, ProviderError> {
+        Ok(if call.is_multiple_of(2) {
+            self.gate(Signal::Work, &self.work).await?;
             let mut steps = vec![
                 FakeStep::Text("Measured ".into()),
                 FakeStep::Text("answer.".into()),
@@ -127,6 +135,7 @@ impl Script {
             steps.extend(tool_round([("read", json!({"path": "input.txt"}))]));
             steps
         } else {
+            self.gate(Signal::Report, &self.report).await?;
             tool_round([("report", json!({"result": "Measured answer."}))])
         })
     }
@@ -318,8 +327,6 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
         work: Semaphore::new(0),
         report: Semaphore::new(0),
         signals,
-        revive_handles: Mutex::new(Vec::new()),
-        revive: Notify::new(),
     });
     let agent = AgentSpec {
         name: AgentName::new("bench-root"),
@@ -384,13 +391,20 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
             if scenario == "B" {
                 let before = snapshot();
                 let start = Instant::now();
-                *provider
-                    .revive_handles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    handles.iter().cloned().collect();
-                provider.revive.notify_one();
-                observer.until(|t| t.work == n && t.lead == 1).await?;
+                for handle in &handles {
+                    let sent = engine
+                        .invoke_bundle_api(BundleApiCall {
+                            bundle: "hya/agent-channels".into(),
+                            method: ApiMethod::Post,
+                            session: Some(root),
+                            path: "/send".into(),
+                            query: BTreeMap::new(),
+                            body: json!({"to": handle, "body": "Read input.txt and answer."}),
+                        })
+                        .await?;
+                    anyhow::ensure!(sent.status == 200, "send to {handle}: {}", sent.body);
+                    observer.until(|t| t.work == 1).await?;
+                }
                 rows.push(row(scenario, n, "revive", start, before));
             }
             let before = snapshot();
@@ -405,8 +419,8 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
             );
             let before = snapshot();
             let start = Instant::now();
-            // One report at a time: `hya/multi-agent` orphans a member whose archive loses the
-            // root-log compare-and-swap to a concurrent archive ("terminal transition failed").
+            // One member at a time, as main's bench reported: concurrent archives race on the
+            // root log's compare-and-swap.
             handles.clear();
             for _ in 0..n {
                 provider.report.add_permits(1);
@@ -482,7 +496,7 @@ fn check(rows: &[Row], expected: Vec<Row>) -> anyhow::Result<()> {
     merge_spawn_statements(&mut actual_rows);
     merge_spawn_statements(&mut expected_rows);
     for (a, b) in actual_rows.iter().zip(expected_rows.iter()) {
-        check_row(a, b)?;
+        check_row(a, b, a.phase == "work")?;
     }
     Ok(())
 }
@@ -501,7 +515,10 @@ fn merge_spawn_statements(rows: &mut [Row]) {
     }
 }
 
-fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
+/// `racing` rows (`work`, with `spawn` merged into it) vary run to run with their members'
+/// concurrent turns, and woken members still read when `spawn` ends. Their statements may drift
+/// by `4 + N/2`, below the N of one more statement per member.
+fn check_row(actual: &Row, expected: &Row, racing: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         (actual.n, &actual.scenario, &actual.phase)
             == (expected.n, &expected.scenario, &expected.phase),
@@ -512,9 +529,11 @@ fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
             .counts
             .get(metric)
             .with_context(|| format!("missing metric {metric}"))?;
+        let n = actual.n as u64;
         let tolerance = match metric.as_str() {
-            "statements" => 2 + actual.n as u64 / 16,
-            "bytes" => 3 * (actual.n as u64 + 1),
+            "statements" if racing => 4 + n / 2,
+            "statements" => 2 + n / 16,
+            "bytes" => 3 * (n + 1),
             _ => 0,
         };
         anyhow::ensure!(
@@ -588,7 +607,7 @@ mod tests {
         actual.counts.insert("statements".into(), 12);
         actual.counts.insert("bytes".into(), 106);
         actual.counts.insert("projection_clones".into(), 10);
-        check_row(&actual, &expected)?;
+        check_row(&actual, &expected, false)?;
         for (metric, value) in [
             ("bytes", 107),
             ("statements", 13),
@@ -598,7 +617,7 @@ mod tests {
             let mut changed: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
             changed.counts.insert(metric.into(), value);
             assert!(
-                check_row(&changed, &expected).is_err(),
+                check_row(&changed, &expected, false).is_err(),
                 "{metric} regression must fail"
             );
         }
@@ -606,24 +625,55 @@ mod tests {
     }
 
     #[test]
-    fn statement_tolerance_scales_with_fanout() -> anyhow::Result<()> {
-        for (n, tolerance) in [(1, 2), (16, 3), (64, 6)] {
+    fn statement_tolerance_scales_with_fanout_and_widens_on_racing_rows() -> anyhow::Result<()> {
+        for (n, racing, tolerance) in [
+            (1, false, 2),
+            (16, false, 3),
+            (64, false, 6),
+            (1, true, 4),
+            (16, true, 12),
+            (64, true, 36),
+        ] {
             let expected = Row {
                 scenario: "B".into(),
                 n,
                 phase: "work".into(),
                 wall_ms: 0.0,
-                counts: BTreeMap::from([("statements".into(), 100)]),
+                counts: BTreeMap::from([("statements".into(), 1000)]),
             };
             let mut actual: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
-            actual.counts.insert("statements".into(), 100 + tolerance);
-            check_row(&actual, &expected)?;
-            actual.counts.insert("statements".into(), 101 + tolerance);
+            for value in [1000 + tolerance, 1000 - tolerance] {
+                actual.counts.insert("statements".into(), value);
+                check_row(&actual, &expected, racing)?;
+            }
+            actual.counts.insert("statements".into(), 1001 + tolerance);
             assert!(
-                check_row(&actual, &expected).is_err(),
-                "N={n} must reject SQL beyond {tolerance}"
+                check_row(&actual, &expected, racing).is_err(),
+                "N={n} racing={racing} must reject SQL beyond {tolerance}"
             );
         }
+        // Spawn statements count on the following work row, a racing row.
+        let mut rows = vec![
+            Row {
+                scenario: "A".into(),
+                n: 16,
+                phase: "spawn".into(),
+                wall_ms: 0.0,
+                counts: BTreeMap::from([("statements".into(), 900)]),
+            },
+            Row {
+                scenario: "A".into(),
+                n: 16,
+                phase: "work".into(),
+                wall_ms: 0.0,
+                counts: BTreeMap::from([("statements".into(), 100)]),
+            },
+        ];
+        let expected = rows.clone();
+        rows[0].counts.insert("statements".into(), 888);
+        check(&rows, expected.clone())?;
+        rows[0].counts.insert("statements".into(), 887);
+        assert!(check(&rows, expected).is_err());
         Ok(())
     }
 }

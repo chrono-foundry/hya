@@ -96,14 +96,24 @@ pub(crate) async fn commit_ending(
         ..TerminalHandoffOptions::default()
     };
     let child = claim.actor_id;
-    let (handle, cancel, agent) = {
+    let (handle, cancel, agent, lease) = {
         let state = team.lock();
-        let slot = state
+        let (slot, lease) = state
             .slots
             .get(&child)
-            .filter(|slot| slot.claim() == Some(claim))
+            .and_then(|slot| {
+                Some((
+                    slot,
+                    slot.lease.clone().filter(|lease| lease.claim == claim)?,
+                ))
+            })
             .ok_or_else(|| HostError::InvalidInput("episode ownership changed".into()))?;
-        (slot.handle.clone(), slot.cancel.clone(), slot.agent.clone())
+        (
+            slot.handle.clone(),
+            slot.cancel.clone(),
+            slot.agent.clone(),
+            lease,
+        )
     };
     let root_team = store::team(host.as_ref(), team.root).await?;
     let expected_work = root_team
@@ -158,7 +168,7 @@ pub(crate) async fn commit_ending(
         .map_or(team.root, |entry| entry.session);
     let finalized = store::finalize(
         host.as_ref(),
-        claim,
+        &lease,
         team.root,
         &handle,
         Archive {
@@ -255,14 +265,16 @@ pub(crate) async fn finish_episode(
         .and_then(|slot| slot.lease.clone());
     let result = match result {
         Ok(Finalized::Refused(notice)) => Err(HostError::Conflict(notice)),
-        Ok(finalized) => {
+        // A committed archive released the claim in its batch.
+        Ok(Finalized::AlreadyArchived) => {
             if let (Some(host), Some(lease)) = (&host, &lease)
                 && let Err(error) = release_actor_claim(host.as_ref(), lease).await
             {
                 tracing::warn!(session = %claim.actor_id, %error, "archived member claim not released");
             }
-            Ok(finalized)
+            Ok(Finalized::AlreadyArchived)
         }
+        Ok(finalized) => Ok(finalized),
         Err(error) => Err(error),
     };
     if let Err(error) = &result {
@@ -581,7 +593,7 @@ impl Supervisor {
         let (reason, member_status, note) = ending.forced_fields();
         let finalized = store::finalize(
             host.as_ref(),
-            lease.claim,
+            &lease,
             root,
             handle,
             Archive {
@@ -600,8 +612,10 @@ impl Supervisor {
             },
         )
         .await?;
-        release(host.as_ref(), &lease).await;
         debug_assert!(!matches!(finalized, Finalized::Refused(_)));
+        if finalized == Finalized::AlreadyArchived {
+            release(host.as_ref(), &lease).await;
+        }
         Ok(())
     }
 

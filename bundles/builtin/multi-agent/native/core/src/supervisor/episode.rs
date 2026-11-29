@@ -135,6 +135,8 @@ enum Outcome {
     Busy,
     Finished {
         inbox_through: u64,
+        /// The turn's closing heartbeat, recorded with the work completion.
+        heartbeat_ms: Option<u64>,
     },
     Cancelled {
         cause: Option<FinishCause>,
@@ -270,24 +272,23 @@ pub(crate) async fn episode_task(
                     team.finish_run(session, claim);
                     match result {
                         Ok(Outcome::NotStarted | Outcome::Busy) => {}
-                        Ok(Outcome::Finished { inbox_through }) => {
-                            if let Some(claim) = claim {
-                                if let Err(error) =
-                                    team.work_finished(claim, &handle, inbox_through).await
-                                {
-                                    finish_episode(
-                                        &team,
-                                        claim,
-                                        Ending::Failed(format!("work completion error: {error}")),
-                                        None,
-                                    )
-                                    .await;
-                                    return;
-                                }
-                            } else {
-                                let _ = team
-                                    .record_activity(None, &handle, RosterStatus::Idle, None)
-                                    .await;
+                        Ok(Outcome::Finished {
+                            inbox_through,
+                            heartbeat_ms,
+                        }) => {
+                            let finished = team
+                                .work_finished(claim, &handle, inbox_through, heartbeat_ms)
+                                .await;
+                            // The lead's idle activity is best effort.
+                            if let (Some(claim), Err(error)) = (claim, finished) {
+                                finish_episode(
+                                    &team,
+                                    claim,
+                                    Ending::Failed(format!("work completion error: {error}")),
+                                    None,
+                                )
+                                .await;
+                                return;
                             }
                         }
                         Ok(Outcome::Cancelled { .. }) | Err(HostError::Cancelled) => {
@@ -439,40 +440,43 @@ impl Team {
         Action::Run(Box::new(plan))
     }
 
+    /// A finished turn at rest: its closing `heartbeat`, the settled wake
+    /// (members), and the idle activity, in one batch.
     async fn work_finished(
         &self,
-        claim: ActorClaim,
+        claim: Option<ActorClaim>,
         handle: &str,
         inbox_through: u64,
+        heartbeat_ms: Option<u64>,
     ) -> Result<(), HostError> {
         let host = self.supervisor().ok_or(HostError::Cancelled)?.host()?;
-        store::commit(
-            host.as_ref(),
-            Some(claim),
-            Vec::new(),
-            vec![
-                (
-                    self.root,
-                    crate::model::Fact::ResidentWorkFinished(crate::model::ResidentWorkFinished {
-                        handle: handle.to_owned(),
-                        epoch: claim.epoch,
-                        inbox_through,
-                    })
-                    .into_event(self.root),
-                ),
-                (
-                    self.root,
-                    crate::model::Fact::AgentActivityChanged(crate::model::AgentActivityChanged {
-                        handle: handle.to_owned(),
-                        status: RosterStatus::Idle,
-                        current_task: None,
-                    })
-                    .into_event(self.root),
-                ),
-            ],
-        )
-        .await
-        .map(drop)
+        let mut events: Vec<(SessionId, hya_proto::Event)> = heartbeat_ms
+            .map(|heartbeat_ms| (self.root, self.heartbeat(handle, heartbeat_ms)))
+            .into_iter()
+            .collect();
+        if let Some(claim) = claim {
+            events.push((
+                self.root,
+                crate::model::Fact::ResidentWorkFinished(crate::model::ResidentWorkFinished {
+                    handle: handle.to_owned(),
+                    epoch: claim.epoch,
+                    inbox_through,
+                })
+                .into_event(self.root),
+            ));
+        }
+        events.push((
+            self.root,
+            crate::model::Fact::AgentActivityChanged(crate::model::AgentActivityChanged {
+                handle: handle.to_owned(),
+                status: RosterStatus::Idle,
+                current_task: None,
+            })
+            .into_event(self.root),
+        ));
+        store::commit(host.as_ref(), claim, Vec::new(), events)
+            .await
+            .map(drop)
     }
 
     /// Run exactly one turn for `session`, coalescing every owed input.
@@ -631,6 +635,8 @@ impl Team {
             },
             None => WakePrompt::Text(text),
         };
+        let started_ms = self.turn_start_heartbeat(session, claim);
+        let heartbeat = started_ms.map(|heartbeat_ms| self.heartbeat(&handle, heartbeat_ms));
         if store::begin_work(
             host.as_ref(),
             claim,
@@ -640,19 +646,14 @@ impl Team {
             (cursor, inbox_len),
             &prompt,
             &task_label,
+            !is_main,
+            heartbeat.as_ref(),
         )
         .await?
         .is_none()
         {
             return Ok(Outcome::Busy);
         }
-        if !self.owns_slot(session, claim) {
-            return Ok(Outcome::NotStarted);
-        }
-        if !is_main && let Err(error) = store::mark_running(host.as_ref(), claim, session).await {
-            tracing::warn!(%session, %error, "member row not marked running");
-        }
-        self.heartbeat_turn_start(session, claim, &handle).await;
         {
             let mut state = self.lock();
             let Some(slot) = state
@@ -663,6 +664,11 @@ impl Team {
                 return Ok(Outcome::NotStarted);
             };
             slot.cursor = slot.cursor.max(inbox_len);
+            // Liveness moves only for an admitted turn.
+            if let Some(started_ms) = started_ms {
+                slot.last_activity = Some(started_ms);
+                slot.last_heartbeat = Some(Instant::now());
+            }
         }
         let request = TurnStartRequest {
             session,
@@ -693,14 +699,18 @@ impl Team {
             Err(HostError::Cancelled) => FinishReason::Cancelled,
             Err(error) => return Err(error),
         };
-        self.heartbeat_turn_finish(session, claim, &handle).await;
+        let heartbeat_ms = self.turn_finish_heartbeat(session, claim);
         if finish == FinishReason::Stop && !is_main && inbox::report_allowed(policy) {
             self.report_final_answer(session, claim, &handle).await?;
         }
         if finish != FinishReason::Cancelled {
             return Ok(Outcome::Finished {
                 inbox_through: inbox_len,
+                heartbeat_ms,
             });
+        }
+        if let Some(heartbeat_ms) = heartbeat_ms {
+            self.record_heartbeat(claim, &handle, heartbeat_ms).await;
         }
         let actor = store::projection(host.as_ref(), session).await?;
         let team = store::team(host.as_ref(), self.root).await?;

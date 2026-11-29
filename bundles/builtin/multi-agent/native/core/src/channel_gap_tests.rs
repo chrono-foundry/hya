@@ -11,9 +11,9 @@ use hya_proto::{
     Projection, Role, SessionId,
 };
 use hya_runtime_abi::{
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, SessionListFilter,
-    SessionSummaryMeta,
+    AppendBatch, AppendedBatch, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    SessionListFilter, SessionSummaryMeta,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -261,13 +261,8 @@ impl HostSessionStore for HeldReads {
             .stage_extension_event(during, target, bundle, kind, payload, on_commit)
     }
 
-    async fn append_batch(
-        &self,
-        fence: Option<ActorClaim>,
-        expect: Vec<(SessionId, EventSeq)>,
-        events: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        self.inner.append_batch(fence, expect, events).await
+    async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
+        self.inner.append_batch(batch).await
     }
 }
 

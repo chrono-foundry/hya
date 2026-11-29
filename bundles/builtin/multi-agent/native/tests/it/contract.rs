@@ -116,8 +116,9 @@ async fn send_to_an_archived_member_revives_it_through_the_supervisor() {
     assert!(mark.expect("the lead's mail mark").is_u64());
 }
 
-/// `POST /members/revive` revives an archived member and replies
-/// `{revived: true}`; a live member is not revived again.
+/// `POST /members/revive` revives an archived member, committing the mail
+/// that wakes it with the revival, and replies `{revived: true, sent}`; a
+/// live member is not revived again and gets no mail from the call.
 #[tokio::test]
 async fn members_revive_replies_whether_it_revived() {
     let mut h = Harness::new().await;
@@ -130,7 +131,19 @@ async fn members_revive_replies_whether_it_revived() {
         .expect("lead/member DM")
         .to_owned();
 
-    let body = json!({"handle": handle, "channel": channel});
+    let channels_created = |events: &[hya_proto::Envelope]| {
+        events
+            .iter()
+            .filter(|envelope| {
+                matches!(&envelope.event, hya_proto::Event::Extension { kind, .. }
+                    if kind == "channel_created")
+            })
+            .count()
+    };
+    let created = channels_created(&h.engine.replay(h.root).await.unwrap());
+    h.provider.script(vec![Round::unfinished("woken")]);
+    let mail = json!({"to": handle, "kind": "message", "body": "wake up"});
+    let body = json!({"handle": handle, "channel": channel, "mail": mail});
     let first = support::api(
         &h.engine,
         "hya/multi-agent",
@@ -149,11 +162,28 @@ async fn members_revive_replies_whether_it_revived() {
         body,
     )
     .await;
+    h.idle(child, &handle).await;
     let root = h.engine.read_projection(h.root).await.unwrap();
+    let events = h.engine.replay(h.root).await.unwrap();
     h.shutdown().await;
-    assert_eq!(first, (200, json!({"revived": true})));
+    assert_eq!(first.0, 200);
+    assert_eq!(first.1["revived"], true, "{first:?}");
+    assert_eq!(first.1["sent"]["recipients"], 2, "{first:?}");
     assert_eq!(second, (200, json!({"revived": false})));
     assert!(team(&root).roster.contains_key(&handle));
+    let woken = events
+        .iter()
+        .filter(|envelope| {
+            matches!(&envelope.event, hya_proto::Event::Extension { kind, payload, .. }
+                if kind == "mail_sent" && payload["body"] == "wake up")
+        })
+        .count();
+    assert_eq!(woken, 1, "one wake mail, from the revival");
+    assert_eq!(
+        channels_created(&events),
+        created,
+        "the revival's registration puts the member back in its channels"
+    );
 }
 
 /// A user stop of the lead's turn holds a streaming member: it is listed

@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use super::episode::{Activation, ActivationWaiter, await_episode};
 use super::team::{Slot, SlotStatus};
 use super::{Supervisor, handle_in, lineage, mail};
-use crate::claims::{FencedActorLease, acquire_actor_claim, live_member_claim_count};
+use crate::claims::{acquire_actor_claim, fence_request, fenced, live_member_claim_count};
 use crate::contract::SPAWN_POINT;
 use crate::governor::MAX_SUBAGENT_DEPTH;
 use crate::model::{Fact, MemberSpawned, TeamState, scope};
@@ -219,60 +219,47 @@ impl Supervisor {
             reservations.push(reservation);
         }
         let owner = self.owner()?;
-        let mut leases: Vec<FencedActorLease> = Vec::with_capacity(prepared.len());
-        for (registration, _, _) in &prepared {
-            match acquire_actor_claim(host.as_ref(), root, registration.session, owner, 0).await {
-                Ok(lease) => leases.push(lease),
-                Err(error) => {
-                    for lease in &leases {
-                        super::ending::release(host.as_ref(), lease).await;
-                    }
-                    return Err(error);
-                }
-            }
-        }
         let mut registrations = Vec::with_capacity(prepared.len());
+        let mut fences = Vec::with_capacity(prepared.len());
         let mut installs = Vec::with_capacity(prepared.len());
         let mut directives = Vec::new();
-        for ((registration, member, spec), lease) in prepared.into_iter().zip(leases) {
+        for (registration, member, spec) in prepared {
             if channels && spec.deliver && !spec.directive.trim().is_empty() {
                 directives.push((
                     scope::join_path(&parent_path, &registration.leaf),
                     spec.directive.clone(),
                 ));
             }
+            fences.push(fence_request(root, registration.session, owner, 0));
             installs.push((
                 registration.session,
                 registration.leaf.clone(),
                 member,
                 spec,
-                lease,
             ));
             registrations.push(registration);
         }
-        // The directives are mailed in the registration's batch: a failed
-        // mail registers nobody.
+        // The directives are mailed and the fences taken in the
+        // registration's batch: a failed mail registers nobody.
         let directives = store::Directives {
             from: parent,
             mails: directives,
         };
-        if let Err(error) = store::register(
+        let leases = store::register(
             host.as_ref(),
             parent_claim,
             root,
             registrations,
             Some(directives),
+            fences,
         )
-        .await
-        {
-            for (_, _, _, _, lease) in &installs {
-                super::ending::release(host.as_ref(), lease).await;
-            }
-            return Err(error);
-        }
+        .await?
+        .into_iter()
+        .map(|lease| fenced(root, lease))
+        .collect::<Result<Vec<_>, _>>()?;
         drop(reservations);
         let mut spawned = Vec::with_capacity(installs.len());
-        for (session, leaf, member, spec, lease) in installs {
+        for ((session, leaf, member, spec), lease) in installs.into_iter().zip(leases) {
             let handle = scope::join_path(&parent_path, &leaf);
             let mut slot = Slot::new(handle.clone(), spec.agent.clone(), Some(lease));
             slot.guidance = spec.guidance;
@@ -311,25 +298,30 @@ impl Supervisor {
         Ok(spawned)
     }
 
-    /// Revive the archived member `handle` of `root` under a fresh claim;
-    /// `false` when it is already live. The caller delivers the mail that
-    /// wakes it.
+    /// Revive the archived member `handle` of `root` under a fresh claim,
+    /// committing the `mail` that wakes it with the revival; `false` (and
+    /// nothing sent) when it is already live. Returns the mail's `/send`
+    /// reply.
     ///
     /// Like [`Self::spawn_members`], the revival completes even when the
     /// caller stops waiting.
     ///
     /// # Errors
-    /// Capacity and store failures, or an unknown handle.
+    /// Capacity and store failures, an unknown handle, or refused mail.
     pub async fn revive(
         &self,
         root: SessionId,
         handle: &str,
         parent_claim: Option<ActorClaim>,
-    ) -> Result<bool, HostError> {
+        mail: Option<store::WakeMail>,
+    ) -> Result<(bool, Option<serde_json::Value>), HostError> {
         let me = self.me.upgrade().ok_or(HostError::Cancelled)?;
         let handle = handle.to_owned();
-        self.detached(async move { me.revive_with(root, &handle, parent_claim, None).await })
-            .await
+        self.detached(async move {
+            me.revive_with(root, &handle, parent_claim, None, mail.as_ref())
+                .await
+        })
+        .await
     }
 
     /// Run `admission` on the task set and wait for it; dropping the wait
@@ -349,7 +341,8 @@ impl Supervisor {
         handle: &str,
         parent_claim: Option<ActorClaim>,
         armed: Option<Armed>,
-    ) -> Result<bool, HostError> {
+        mail: Option<&store::WakeMail>,
+    ) -> Result<(bool, Option<serde_json::Value>), HostError> {
         let host = self.host()?;
         let registration = self.team_for(root);
         self.track_root_turn(host.as_ref(), root).await?;
@@ -357,7 +350,7 @@ impl Supervisor {
         let (child, agent) = loop {
             let team = store::team(host.as_ref(), root).await?;
             if team.roster.contains_key(handle) {
-                return Ok(false);
+                return Ok((false, None));
             }
             let entry = team
                 .archived
@@ -378,9 +371,10 @@ impl Supervisor {
         };
         self.check_capacity(host.as_ref(), root, 1).await?;
         let lease = acquire_actor_claim(host.as_ref(), root, child, self.owner()?, 0).await?;
-        let cursor =
-            match store::revive(host.as_ref(), parent_claim, root, handle, lease.claim).await {
-                Ok(cursor) => cursor,
+        let (cursor, sent) =
+            match store::revive(host.as_ref(), parent_claim, root, handle, lease.claim, mail).await
+            {
+                Ok(revived) => revived,
                 Err(error) => {
                     super::ending::release(host.as_ref(), &lease).await;
                     return Err(error);
@@ -388,6 +382,8 @@ impl Supervisor {
             };
         let mut slot = Slot::new(handle.to_owned(), agent, Some(lease));
         slot.cursor = cursor;
+        // The wake mail committed before the slot existed: wake on it.
+        slot.pending = sent.is_some();
         if let Some((guidance, route, done, initial)) = armed {
             slot.guidance = guidance;
             slot.route = route;
@@ -398,7 +394,7 @@ impl Supervisor {
         registration.install_episode(child, slot);
         drop(write);
         self.set_released(root, handle, false);
-        Ok(true)
+        Ok((true, sent))
     }
 
     /// Arm an idle (or archived) member with a Workflow directive; the
@@ -445,6 +441,7 @@ impl Supervisor {
                 &target,
                 parent_claim,
                 Some((guidance, route, done, initial)),
+                None,
             )
             .await?;
             if channels {

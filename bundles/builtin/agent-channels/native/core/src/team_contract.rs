@@ -120,8 +120,10 @@ pub async fn publish_policy(
     )
 }
 
-/// Ask the supervisor to revive the archived direct child `handle` for mail
-/// `from_session` sends on `channel`; `false` when it was already live.
+/// Ask the supervisor to revive the archived direct child `handle` for
+/// `mail` that `from_session` sends on `channel`, committing the mail with
+/// the revival: its `/send` reply, or `None` when `handle` was already live
+/// (nothing is sent then).
 ///
 /// # Errors
 /// The supervisor's refusal, or `Unavailable` without `hya/multi-agent`.
@@ -130,7 +132,8 @@ pub async fn revive(
     from_session: SessionId,
     handle: &str,
     channel: &str,
-) -> Result<bool, HostError> {
+    mail: &crate::send::SendRequest,
+) -> Result<Option<Value>, HostError> {
     let reply = host
         .extension_registry()
         .invoke_bundle_api(BundleApiInvocation {
@@ -139,7 +142,7 @@ pub async fn revive(
             session: Some(from_session),
             path: REVIVE_PATH.to_owned(),
             query: BTreeMap::new(),
-            body: json!({ "handle": handle, "channel": channel }),
+            body: json!({ "handle": handle, "channel": channel, "mail": mail }),
         })
         .await?;
     if !(200..300).contains(&reply.status) {
@@ -156,9 +159,5 @@ pub async fn revive(
             _ => HostError::InvalidInput(message),
         });
     }
-    Ok(reply
-        .body
-        .get("revived")
-        .and_then(Value::as_bool)
-        .unwrap_or(false))
+    Ok(reply.body.get("sent").cloned())
 }

@@ -1,7 +1,8 @@
 //! Durable writes of the supervisor: each one reads the projections it
-//! decides on, builds the events, and commits them with one
-//! `append_batch(fence, expect, events)`. A `Conflict` (a log moved between
-//! the read and the write) decides again, up to [`MAX_CONFLICTS`] times.
+//! decides on, builds the events, and commits them with one `append_batch`
+//! (with the fences it takes or gives up). A `Conflict` (a log moved
+//! between the read and the write) decides again, up to [`MAX_CONFLICTS`]
+//! times.
 
 use std::sync::Arc;
 
@@ -9,9 +10,10 @@ use hya_proto::{
     ActorClaim, Envelope, Event, EventSeq, FinishCause, FinishReason, MessageId, PartId,
     PartProjection, Projection, Role, SessionId, ToolPartState,
 };
-use hya_runtime_abi::{HostError, HostRuntime};
+use hya_runtime_abi::{AppendBatch, BundleClaimLease, BundleClaimRequest, HostError, HostRuntime};
 use serde_json::json;
 
+use crate::claims::FencedActorLease;
 use crate::model::{
     AgentActivityChanged, AgentArchived, AgentRegistered, AgentRestarted, ArchiveReason, Fact,
     HandoffCommitted, MemberFinished, MemberProjection, MemberRunStatus, MemberStatusChanged,
@@ -64,8 +66,14 @@ pub async fn commit(
         return Ok(Vec::new());
     }
     host.session_store()
-        .append_batch(fence, expect, events)
+        .append_batch(AppendBatch {
+            fence,
+            expect,
+            events,
+            ..AppendBatch::default()
+        })
         .await
+        .map(|batch| batch.envelopes)
 }
 
 /// Commit one fact on `session`'s log.
@@ -178,10 +186,11 @@ pub enum WakePrompt {
 
 /// Admit one wake: the prompt on the member's log plus the work marker
 /// (members) or the inbox acknowledgement (the lead) and the busy activity
-/// on the root log, in one batch. `None` when the lead's own log holds a
-/// turn (a user's), or a turn read the lead's mail past `cursor` (the
-/// cursor the wake was planned on) since: nothing is written, the wake
-/// waits for that turn or is planned again.
+/// on the root log, then (`mark_running`) the member row on its parent log
+/// turned `running` and the turn's `heartbeat`, in one batch. `None` when
+/// the lead's own log holds a turn (a user's), or a turn read the lead's
+/// mail past `cursor` (the cursor the wake was planned on) since: nothing
+/// is written, the wake waits for that turn or is planned again.
 #[allow(clippy::too_many_arguments)]
 pub async fn begin_work(
     host: &dyn HostRuntime,
@@ -192,6 +201,8 @@ pub async fn begin_work(
     (cursor, inbox_through): (u64, u64),
     prompt: &WakePrompt,
     current_task: &str,
+    mark_running: bool,
+    heartbeat: Option<&Event>,
 ) -> Result<Option<MessageId>, HostError> {
     let attempt = || async {
         let actor = projection(host, session).await?;
@@ -295,10 +306,41 @@ pub async fn begin_work(
             })
             .into_event(root),
         ));
+        if mark_running && let Some(parent) = actor.session.parent {
+            events.extend(running(host, session, parent).await?);
+        }
+        events.extend(heartbeat.map(|event| (root, event.clone())));
+        // The commit would copy a projection still held here.
+        drop(actor);
         commit(host, claim, expect, events).await?;
         Ok(Some(message))
     };
     retry_conflicts(attempt).await
+}
+
+/// `session`'s member row on its `parent` log turned `running`, unless it
+/// already is.
+async fn running(
+    host: &dyn HostRuntime,
+    session: SessionId,
+    parent: SessionId,
+) -> Result<Option<(SessionId, Event)>, HostError> {
+    let row = TeamState::of(&*projection(host, parent).await?)?
+        .members
+        .into_iter()
+        .find(|row| row.child == Some(session));
+    Ok(row
+        .filter(|row| row.status != MemberRunStatus::Running)
+        .map(|row| {
+            (
+                parent,
+                Fact::MemberStatusChanged(MemberStatusChanged {
+                    member: row.member,
+                    status: MemberRunStatus::Running,
+                })
+                .into_event(parent),
+            )
+        }))
 }
 
 /// One member of a registration batch.
@@ -327,14 +369,16 @@ pub struct Directives {
 
 /// Commit a registration batch: the lead's roster row (once), then each
 /// member's session, member row, and roster row, then the `directives`
-/// mail, all or nothing.
+/// mail, with the members' `fences` taken, all or nothing. Returns the
+/// leases of `fences`, in order.
 pub async fn register(
     host: &dyn HostRuntime,
     parent_claim: Option<ActorClaim>,
     root: SessionId,
     members: Vec<Registration>,
     directives: Option<Directives>,
-) -> Result<Vec<Envelope>, HostError> {
+    fences: Vec<BundleClaimRequest>,
+) -> Result<Vec<BundleClaimLease>, HostError> {
     retry_conflicts(|| {
         register_once(
             host,
@@ -342,6 +386,7 @@ pub async fn register(
             root,
             members.clone(),
             directives.as_ref(),
+            fences.clone(),
         )
     })
     .await
@@ -353,7 +398,8 @@ async fn register_once(
     root: SessionId,
     members: Vec<Registration>,
     directives: Option<&Directives>,
-) -> Result<Vec<Envelope>, HostError> {
+    fences: Vec<BundleClaimRequest>,
+) -> Result<Vec<BundleClaimLease>, HostError> {
     let root_projection = projection(host, root).await?;
     let pending: Vec<serde_json::Value> = members
         .iter()
@@ -406,9 +452,13 @@ async fn register_once(
     // the root's current state, needs it unchanged.
     let mut expect = Vec::new();
     if let Some(directives) = directives.filter(|directives| !directives.mails.is_empty()) {
+        let mails = directives
+            .mails
+            .iter()
+            .map(|(to, body)| crate::supervisor::mail::message(to, body))
+            .collect();
         let prepared =
-            crate::supervisor::mail::prepare(host, directives.from, pending, &directives.mails)
-                .await?;
+            crate::supervisor::mail::prepare(host, directives.from, pending, mails).await?;
         let seq = last_seq(&root_projection);
         if prepared.expect != (root, seq) {
             return Err(HostError::Conflict(format!(
@@ -418,27 +468,62 @@ async fn register_once(
         events.extend(prepared.events.into_iter().map(|event| (root, event)));
         expect.push((root, seq));
     }
-    commit(host, parent_claim, expect, events).await
+    // The commit would copy a projection still held here.
+    drop(root_projection);
+    host.session_store()
+        .append_batch(AppendBatch {
+            fence: parent_claim,
+            expect,
+            events,
+            acquire: fences,
+            release: Vec::new(),
+        })
+        .await
+        .map(|batch| batch.acquired)
+}
+
+/// The mail that wakes a revived member: the `/send` body `from` sends.
+pub struct WakeMail {
+    /// The sending session.
+    pub from: SessionId,
+    /// Its `/send` body.
+    pub body: serde_json::Value,
 }
 
 /// Revive an archived member under a fresh claim: roster row, restart
-/// marker, and the prior handoff as a context boundary on its log.
+/// marker, the prior handoff as a context boundary on its log, and the
+/// `mail` that wakes it, in one batch. Returns the member's inbox cursor and
+/// the mail's `/send` reply.
 pub async fn revive(
     host: &dyn HostRuntime,
     parent_claim: Option<ActorClaim>,
     root: SessionId,
     handle: &str,
     claim: ActorClaim,
-) -> Result<u64, HostError> {
+    mail: Option<&WakeMail>,
+) -> Result<(u64, Option<serde_json::Value>), HostError> {
+    retry_conflicts(|| revive_once(host, parent_claim, root, handle, claim, mail)).await
+}
+
+async fn revive_once(
+    host: &dyn HostRuntime,
+    parent_claim: Option<ActorClaim>,
+    root: SessionId,
+    handle: &str,
+    claim: ActorClaim,
+    mail: Option<&WakeMail>,
+) -> Result<(u64, Option<serde_json::Value>), HostError> {
     let root_projection = projection(host, root).await?;
+    let root_seq = last_seq(&root_projection);
     let team = TeamState::of(&root_projection)?;
+    // The commit would copy a projection still held here.
+    drop(root_projection);
     let archived = team
         .archived
         .get(handle)
         .filter(|entry| entry.session == claim.actor_id)
         .ok_or_else(|| HostError::InvalidInput(format!("`{handle}` is not archived")))?;
-    let actor = projection(host, claim.actor_id).await?;
-    let handoff = TeamState::of(&actor)?
+    let handoff = TeamState::of(&*projection(host, claim.actor_id).await?)?
         .handoff
         .ok_or_else(|| HostError::Internal("archived resident has no handoff".into()))?;
     let boundary = format!(
@@ -473,8 +558,35 @@ pub async fn revive(
     let (_, message) = text_message(claim.actor_id, Role::System, boundary);
     events.extend(message.into_iter().map(|event| (claim.actor_id, event)));
     let cursor = team.inbox_len(handle);
-    commit(host, parent_claim, Vec::new(), events).await?;
-    Ok(cursor)
+    let mut expect = Vec::new();
+    let mut sent = None;
+    // The wake mail is decided with the member back on the roster, on the
+    // root state read above.
+    if let Some(mail) = mail {
+        let pending = json!({
+            "handle": handle,
+            "session": claim.actor_id,
+            "agent_type": archived.agent_type,
+            "mode": SubagentMode::Resident,
+        });
+        let prepared = crate::supervisor::mail::prepare(
+            host,
+            mail.from,
+            vec![pending],
+            vec![mail.body.clone()],
+        )
+        .await?;
+        if prepared.expect != (root, root_seq) {
+            return Err(HostError::Conflict(format!(
+                "the root log of `{root}` moved while `{handle}`'s wake mail was decided"
+            )));
+        }
+        events.extend(prepared.events.into_iter().map(|event| (root, event)));
+        expect.push((root, root_seq));
+        sent = prepared.replies.into_iter().next();
+    }
+    commit(host, parent_claim, expect, events).await?;
+    Ok((cursor, sent))
 }
 
 /// Close every open assistant turn and running tool on `session`'s log.
@@ -631,20 +743,26 @@ pub fn gate_refusal(team: &TeamState, handle: &str) -> Option<String> {
         .map(|child| format!("live subagent `{child}`; answer or archive it first"))
 }
 
-/// Archive `handle` under `claim`: terminal rows, handoff, report, and the
-/// archive marker in one batch. The caller releases the claim afterwards.
+/// Archive `handle` under `lease`: terminal rows, handoff, report, and the
+/// archive marker in one batch that also releases `lease`. On
+/// [`Finalized::AlreadyArchived`] or [`Finalized::Refused`] nothing is
+/// written and `lease` stays held.
 pub async fn finalize(
     host: &dyn HostRuntime,
-    claim: ActorClaim,
+    lease: &FencedActorLease,
     root: SessionId,
     handle: &str,
     archive: Archive,
 ) -> Result<Finalized, HostError> {
+    let claim = lease.claim;
     let attempt = || {
         let archive = archive.clone();
         async move {
             let root_projection = projection(host, root).await?;
+            let root_seq = last_seq(&root_projection);
             let team = TeamState::of(&root_projection)?;
+            // Commits below would copy a projection still held here.
+            drop(root_projection);
             let Some(entry) = team.roster.get(handle) else {
                 if team
                     .archived
@@ -696,10 +814,10 @@ pub async fn finalize(
                         host,
                         claim.actor_id,
                         Vec::new(),
-                        &[(parent_handle.to_owned(), text.clone())],
+                        vec![crate::supervisor::mail::message(parent_handle, text)],
                     )
                     .await?;
-                    if prepared.expect != (root, last_seq(&root_projection)) {
+                    if prepared.expect != (root, root_seq) {
                         return Err(HostError::Conflict(format!(
                             "the root log of `{root}` moved while `{handle}`'s report mail was decided"
                         )));
@@ -708,9 +826,13 @@ pub async fn finalize(
                 }
                 _ => Vec::new(),
             };
-            let parent_projection = projection(host, parent).await?;
-            let rows: Vec<MemberProjection> = TeamState::of(&parent_projection)?
-                .members
+            // The lead's member rows are on the root state the gate read.
+            let parent_rows = if parent == root {
+                team.members
+            } else {
+                TeamState::of(&*projection(host, parent).await?)?.members
+            };
+            let rows: Vec<MemberProjection> = parent_rows
                 .into_iter()
                 .filter(|row| row.child == Some(claim.actor_id))
                 .collect();
@@ -720,6 +842,7 @@ pub async fn finalize(
                     .into_iter()
                     .map(|event| (claim.actor_id, event))
                     .collect();
+            drop(actor);
             match &archive.report {
                 Some((outcome, report)) => {
                     let row = rows.last().ok_or_else(|| {
@@ -796,20 +919,22 @@ pub async fn finalize(
                 })
                 .into_event(root),
             ));
-            commit(
-                host,
-                Some(claim),
-                // The report gate and the report mail decided on this root
-                // state; forced endings decide on nothing another writer can
-                // change.
-                if archive.check_gate || !mail.is_empty() {
-                    vec![(root, last_seq(&root_projection))]
-                } else {
-                    Vec::new()
-                },
-                events,
-            )
-            .await?;
+            host.session_store()
+                .append_batch(AppendBatch {
+                    fence: Some(claim),
+                    // The report gate and the report mail decided on this
+                    // root state; forced endings decide on nothing another
+                    // writer can change.
+                    expect: if archive.check_gate || !mail.is_empty() {
+                        vec![(root, root_seq)]
+                    } else {
+                        Vec::new()
+                    },
+                    events,
+                    acquire: Vec::new(),
+                    release: vec![lease.lease.clone()],
+                })
+                .await?;
             Ok(Finalized::Committed {
                 report: archive.report,
             })
@@ -909,36 +1034,4 @@ pub async fn recover_member(
     Ok(Recovered::Aborted {
         queued_after: team.unread(handle, work.inbox_through).next().is_some(),
     })
-}
-
-/// Mark `session`'s member row on its parent `running`, unless it already is.
-pub async fn mark_running(
-    host: &dyn HostRuntime,
-    claim: Option<ActorClaim>,
-    session: SessionId,
-) -> Result<(), HostError> {
-    let Some(parent) = projection(host, session).await?.session.parent else {
-        return Ok(());
-    };
-    let Some(row) = TeamState::of(&*projection(host, parent).await?)?
-        .members
-        .into_iter()
-        .find(|row| row.child == Some(session))
-    else {
-        return Ok(());
-    };
-    if row.status == MemberRunStatus::Running {
-        return Ok(());
-    }
-    record(
-        host,
-        claim,
-        parent,
-        Fact::MemberStatusChanged(MemberStatusChanged {
-            member: row.member,
-            status: MemberRunStatus::Running,
-        }),
-    )
-    .await
-    .map(drop)
 }

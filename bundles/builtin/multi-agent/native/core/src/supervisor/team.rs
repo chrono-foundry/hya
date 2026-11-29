@@ -446,7 +446,12 @@ impl Team {
         .await
     }
 
-    async fn record_heartbeat(&self, claim: Option<ActorClaim>, handle: &str, heartbeat_ms: u64) {
+    pub(crate) async fn record_heartbeat(
+        &self,
+        claim: Option<ActorClaim>,
+        handle: &str,
+        heartbeat_ms: u64,
+    ) {
         let Some(host) = self
             .supervisor()
             .and_then(|supervisor| supervisor.host().ok())
@@ -454,14 +459,11 @@ impl Team {
             return;
         };
         // A lost heartbeat is a dropped liveness hint, never an error.
-        let _ = crate::store::record(
+        let _ = crate::store::commit(
             host.as_ref(),
             claim,
-            self.root,
-            crate::model::Fact::AgentHeartbeat(crate::model::AgentHeartbeat {
-                handle: handle.to_owned(),
-                heartbeat_ms,
-            }),
+            Vec::new(),
+            vec![(self.root, self.heartbeat(handle, heartbeat_ms))],
         )
         .await;
     }
@@ -487,47 +489,38 @@ impl Team {
         }
     }
 
-    pub(crate) async fn heartbeat_turn_start(
-        &self,
-        session: SessionId,
-        claim: Option<ActorClaim>,
-        handle: &str,
-    ) {
-        let heartbeat_ms = now_ms();
-        {
-            let mut state = self.lock();
-            let Some(slot) = state
-                .slots
-                .get_mut(&session)
-                .filter(|slot| slot.claim() == claim)
-            else {
-                return;
-            };
-            slot.last_activity = Some(heartbeat_ms);
-            slot.last_heartbeat = Some(Instant::now());
-        }
-        self.record_heartbeat(claim, handle, heartbeat_ms).await;
+    /// The `agent_heartbeat` of `handle` at `heartbeat_ms`.
+    pub(crate) fn heartbeat(&self, handle: &str, heartbeat_ms: u64) -> hya_proto::Event {
+        crate::model::Fact::AgentHeartbeat(crate::model::AgentHeartbeat {
+            handle: handle.to_owned(),
+            heartbeat_ms,
+        })
+        .into_event(self.root)
     }
 
-    pub(crate) async fn heartbeat_turn_finish(
+    /// The heartbeat a turn's start records: now, while `session`'s slot
+    /// still runs under `claim`. The slot shows it once the turn is admitted.
+    pub(crate) fn turn_start_heartbeat(
         &self,
         session: SessionId,
         claim: Option<ActorClaim>,
-        handle: &str,
-    ) {
-        let heartbeat_ms = {
-            let mut state = self.lock();
-            let Some(slot) = state
-                .slots
-                .get_mut(&session)
-                .filter(|slot| slot.claim() == claim)
-            else {
-                return;
-            };
-            slot.last_heartbeat = Some(Instant::now());
-            slot.last_activity.unwrap_or_else(now_ms)
-        };
-        self.record_heartbeat(claim, handle, heartbeat_ms).await;
+    ) -> Option<u64> {
+        self.owns_slot(session, claim).then(now_ms)
+    }
+
+    /// The heartbeat a turn's end records: the slot's last activity.
+    pub(crate) fn turn_finish_heartbeat(
+        &self,
+        session: SessionId,
+        claim: Option<ActorClaim>,
+    ) -> Option<u64> {
+        let mut state = self.lock();
+        let slot = state
+            .slots
+            .get_mut(&session)
+            .filter(|slot| slot.claim() == claim)?;
+        slot.last_heartbeat = Some(Instant::now());
+        Some(slot.last_activity.unwrap_or_else(now_ms))
     }
 
     pub(crate) fn owns_slot(&self, session: SessionId, claim: Option<ActorClaim>) -> bool {

@@ -88,10 +88,40 @@ pub fn lease_root_session(lease: &BundleClaimLease) -> Option<SessionId> {
         .and_then(|raw| raw.parse().ok())
 }
 
-/// Acquire a fenced actor claim in `bundle_claim` under [`SESSION_FENCE_CLAIMS`].
+/// The request for `actor`'s session fence in `root`'s team, held by this
+/// bundle for `owner`. `ttl_millis = 0` requests an indefinite claim
+/// (released explicitly on archive or taken over by a newer `OwnerRunId`
+/// after restart).
+#[must_use]
+pub fn fence_request(
+    root: SessionId,
+    actor: SessionId,
+    owner: OwnerRunId,
+    ttl_millis: u64,
+) -> BundleClaimRequest {
+    BundleClaimRequest {
+        bundle: SESSION_FENCE_CLAIMS.to_string(),
+        resource_key: actor.to_string(),
+        owner_id: owner.as_uuid().to_string(),
+        ttl_millis,
+        metadata: json!({
+            "root_session_id": root.to_string(),
+            FENCE_HOLDER_KEY: MULTI_AGENT_BUNDLE_ID,
+        }),
+    }
+}
+
+/// `lease`, a fence taken in `root`'s team, with its typed claim.
 ///
-/// Passing `ttl_millis = 0` requests an indefinite claim (released explicitly
-/// on archive or taken over by a newer `OwnerRunId` after restart).
+/// # Errors
+/// As [`lease_to_actor_claim`].
+pub fn fenced(root: SessionId, lease: BundleClaimLease) -> Result<FencedActorLease, HostError> {
+    let claim = lease_to_actor_claim(&lease)?;
+    Ok(FencedActorLease { root, claim, lease })
+}
+
+/// Acquire a fenced actor claim in `bundle_claim` under [`SESSION_FENCE_CLAIMS`]
+/// (see [`fence_request`]).
 pub async fn acquire_actor_claim(
     runtime: &dyn HostRuntime,
     root: SessionId,
@@ -101,19 +131,9 @@ pub async fn acquire_actor_claim(
 ) -> Result<FencedActorLease, HostError> {
     let lease = runtime
         .bundle_storage()
-        .acquire_claim(BundleClaimRequest {
-            bundle: SESSION_FENCE_CLAIMS.to_string(),
-            resource_key: actor.to_string(),
-            owner_id: owner.as_uuid().to_string(),
-            ttl_millis,
-            metadata: json!({
-                "root_session_id": root.to_string(),
-                FENCE_HOLDER_KEY: MULTI_AGENT_BUNDLE_ID,
-            }),
-        })
+        .acquire_claim(fence_request(root, actor, owner, ttl_millis))
         .await?;
-    let claim = lease_to_actor_claim(&lease)?;
-    Ok(FencedActorLease { root, claim, lease })
+    fenced(root, lease)
 }
 
 /// Take over `stale`, a fence its holder can no longer release (a previous

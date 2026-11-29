@@ -13,10 +13,12 @@ pub const MAIL_CONSUMED_KEY: &str = "mail_consumed";
 /// Transient `(hya/agent-channels, session, key)`: the session's policy snapshot.
 pub const CHANNEL_POLICY_KEY: &str = "channel_policy";
 /// `hya/multi-agent` session-scoped endpoint reviving an archived member:
-/// body `{handle, channel}`, reply `{revived}`.
+/// body `{handle, channel, mail}` (`mail`: the `/send` body that wakes it,
+/// committed with the revival), reply `{revived, sent}` (`sent`: the mail's
+/// `/send` reply, absent when the member was already live).
 pub const REVIVE_PATH: &str = "/members/revive";
 /// This bundle's session-scoped endpoint deciding mail without sending it:
 /// body `{pending, mails}` (`pending`: roster entries the caller's batch
-/// registers; `mails`: `/send` bodies), reply `{events, expect}` for the
-/// caller's `append_batch`.
+/// registers with their fences; `mails`: `/send` bodies), reply
+/// `{events, expect, replies}` for the caller's `append_batch`.
 pub const SEND_PREPARE_PATH: &str = "/send/prepare";

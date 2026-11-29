@@ -75,6 +75,49 @@ pub fn assert_success(label: &str, output: &Output) {
     );
 }
 
+/// Create the store database at `db` and wait until it is closed, so a `hya`
+/// process given it opens an existing file. A fresh file's switch to WAL
+/// fsyncs, which can outlast the 5s open bound (ADR-0036) on a busy disk:
+/// serve then fails and exec runs in memory, persisting nothing.
+pub fn create_db(db: &Path) -> TestResult {
+    let path = db.to_string_lossy().into_owned();
+    // On its own thread, so callers inside a tokio runtime can use it too.
+    std::thread::spawn(move || -> Result<(), String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| err.to_string())?;
+        let store = runtime.block_on(hya_store::SessionStore::connect(&path));
+        drop(store.map_err(|err| format!("create {path}: {err}"))?);
+        // The store's writer task holds the last pool handle, so dropping the
+        // runtime closes the connection.
+        drop(runtime);
+        Ok(())
+    })
+    .join()
+    .map_err(|_| "database creation panicked")??;
+    // The last close checkpoints under a database lock and then removes the
+    // WAL; the next open must not wait on it.
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    wait_until(
+        "the created database to close",
+        Duration::from_secs(60),
+        || !wal.exists(),
+    )
+}
+
+/// A database command that falls back to memory (ADR-0036) still exits 0, so
+/// fail at the fallback rather than at a later missing read.
+pub fn assert_no_memory_fallback(label: &str, output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("running in memory"),
+        "{label} fell back to memory:\n{stderr}"
+    );
+}
+
 pub fn wait_until(what: &str, limit: Duration, mut check: impl FnMut() -> bool) -> TestResult {
     let deadline = Instant::now() + limit;
     while !check() {

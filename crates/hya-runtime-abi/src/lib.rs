@@ -19,6 +19,7 @@ mod abi;
 mod error;
 mod extensions;
 mod host;
+mod state;
 
 pub use abi::{
     ABI_VERSION_V2, AbiDigestFn, IntoRegistrationResult, NativeAbiV2, NativePluginContext,
@@ -43,16 +44,18 @@ pub use extensions::{
     UriSchemaHandleAdapter, UriSchemaHandler, adapt_uri_schema_handler, is_declared_hook_point,
 };
 pub use host::{
-    AgentCallOptions, AgentModelRequest, BundleApiInvocation, BundleApiResult,
-    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
-    ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
-    ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot,
-    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome,
-    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    AgentCallOptions, AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation,
+    BundleApiResult, BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry,
+    ExtensionEntry, ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus,
+    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    ModelCallRequest, ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall,
+    ModelWindowInfo, ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST,
+    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome,
+    TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest,
+    TurnStatus,
 };
 /// HTTP method and mount scope of a [`NativeApiEndpoint`].
 pub use hya_bundle::{ApiMethod, ApiScope};
 /// Claim namespace of the fences `run_turn` and `append_batch` accept.
 pub use hya_proto::SESSION_FENCE_CLAIMS;
+pub use state::StateEdit;

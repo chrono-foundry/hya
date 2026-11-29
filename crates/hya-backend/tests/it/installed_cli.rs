@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::common::{
-    ForegroundServer, Scratch, TestResult, assert_success, combined_text, hya_bin,
+    ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success,
+    combined_text, create_db, hya_bin,
 };
 
 const LIB: &str = "libhya_cli_driver_example.so";
@@ -136,6 +137,7 @@ fn session_on_db(scratch: &Scratch, extra: &[&str]) -> Result<String, Box<dyn st
         .args(extra)
         .output()?;
     assert_success("example-session", &out);
+    assert_no_memory_fallback("example-session", &out);
     let stdout = String::from_utf8(out.stdout)?;
     let mut lines = stdout.lines();
     let session = lines
@@ -212,6 +214,7 @@ fn database_commands_claim_the_db_and_run_in_process() -> TestResult {
 fn database_commands_in_process_ignore_refusals_and_reject_bad_targets() -> TestResult {
     let scratch = installed_example("installed-cli-db-errors")?;
     std::fs::create_dir_all(scratch.0.join("state"))?;
+    create_db(&scratch.db())?;
     session_on_db(&scratch, &["--slow"])?;
 
     let missing = hya_proto::SessionId::new().to_string();
@@ -241,6 +244,7 @@ fn database_commands_in_process_ignore_refusals_and_reject_bad_targets() -> Test
 async fn database_commands_route_through_the_owning_server() -> TestResult {
     let scratch = installed_example("installed-cli-routed")?;
     std::fs::create_dir_all(scratch.0.join("state"))?;
+    create_db(&scratch.db())?;
     let server = start_server(&scratch)?;
 
     let status = with_bare(&scratch, false)

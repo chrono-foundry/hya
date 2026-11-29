@@ -16,7 +16,7 @@ use hya_relay::server::{RelayServer, RelayServerConfig};
 use hya_relay::tunnel::{NoiseStream, TunnelConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::common::{Scratch, assert_success, wait_until};
+use crate::common::{Scratch, assert_success, create_db, wait_until};
 
 fn run(s: &Scratch, db: &Path, args: &[&str]) -> Output {
     s.hya()
@@ -152,6 +152,7 @@ async fn serve_relay_joins_prints_the_link_once_and_is_controlled_over_loopback(
     let (relay, _stop) = start_relay().await;
     let s = Scratch::new("hya-serve-relay").unwrap();
     let db = s.0.join("s.db");
+    create_db(&db).unwrap();
     let mut srv = Foreground::start(&s, &db, &["--bind", "127.0.0.1:0", "--relay", &relay]);
     srv.wait_line("hya server listening on ");
     let link = marked_link(&srv.wait_line("hya relay link: ")).unwrap();
@@ -222,6 +223,7 @@ async fn a_relay_daemon_rejoins_with_the_same_link_after_restart() {
     let (relay, _stop) = start_relay().await;
     let s = Scratch::new("hya-serve-relay-daemon").unwrap();
     let db = s.0.join("s.db");
+    create_db(&db).unwrap();
     let started = run(&s, &db, &["start", "--json", "--relay", &relay]);
     let first_pid = json(&started)["pid"].as_i64().unwrap();
     let link = marked_link(&String::from_utf8_lossy(&started.stderr)).expect("start prints link");
