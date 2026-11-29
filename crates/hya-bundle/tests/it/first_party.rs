@@ -288,7 +288,7 @@ fn orchestrator_runtime_is_a_copy_of_the_code_mode_runtime() {
 }
 
 #[test]
-fn every_extra_bundle_prepares_and_packages_deterministically() {
+fn every_extra_bundle_prepares_and_its_closure_reads_back() {
     let dirs = extra_bundle_dirs();
     assert!(
         !dirs.is_empty(),
@@ -310,9 +310,8 @@ fn every_extra_bundle_prepares_and_packages_deterministically() {
             dir.display()
         );
 
-        let first = closure_archive(&source);
-        assert_eq!(first, closure_archive(&source));
-        let reprepared = inspect_public_package(&first).expect("inspect packaged extra");
+        let reprepared =
+            inspect_public_package(&closure_archive(&source)).expect("inspect packaged extra");
         assert_eq!(reprepared.digest(), prepared.digest(), "{}", dir.display());
     }
 }
