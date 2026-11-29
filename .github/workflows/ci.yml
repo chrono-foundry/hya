@@ -149,11 +149,12 @@ jobs:
           test -x target/debug/hya
           test -x target/debug/hya-migration
           test -x target/debug/xtask
-      # Pure frontend PRs skip Rust tests and only need `hya` + `xtask` for `tui`.
+      # Pure frontend PRs skip Rust tests and only need `hya` + `xtask` for `tui`;
+      # the example cdylib is built too because the stage step ships one file set.
       - name: build hya and xtask binaries
         id: build-only
         if: ${{ needs.changes.outputs.rust != 'true' }}
-        run: cargo build-hya --locked -p hya-migration --bin hya-migration -p xtask --bin xtask
+        run: cargo build-hya --locked -p hya-migration --bin hya-migration -p xtask --bin xtask -p hya-mini-agents-example
       - name: generated v2 API drift check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
         run: |
