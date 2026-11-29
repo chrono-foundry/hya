@@ -19,35 +19,20 @@ use tokio::sync::{Mutex, OnceCell};
 use crate::bundle_config::BundleConfigResolver;
 use crate::bundle_runtime::source::{bundle_schema_claims, prepared_static_bundle_source};
 
-/// First-party bundles published with the runtime catalog, including workflows,
-/// `hya/core-agents`, `hya/coding-extras`, `hya/multi-agent`,
-/// `hya/agent-channels`, `hya/plan`, `hya/goal`, `hya/loop`, and the TUI
-/// extension of the built-in panes.
-const FIRST_PARTY_CATALOG_BUNDLES: [&str; 9] = [
-    "hya/core-agents",
-    "hya/coding-extras",
-    "hya/multi-agent",
-    "hya/agent-channels",
-    "hya/plan",
-    "hya/goal",
-    "hya/loop",
-    "hya/workflow",
-    "hya/basic-tui-components",
-];
-
 /// Load every enabled, present first-party runtime bundle using the active
 /// `config.yaml` [`hya_bundle::BuiltinBundleSelection`].
 pub fn first_party_catalogs() -> Result<Vec<PreparedCatalog>, CoreError> {
     first_party_catalogs_for(&crate::config::configured_builtin_bundles())
 }
 
-/// Load every enabled, present first-party runtime bundle for `selection` in
-/// deterministic order, skipping disabled or missing built-ins without panicking.
+/// Load every enabled, present first-party bundle the runtime catalog composes
+/// for `selection`, in [`hya_bundle::FIRST_PARTY_BUNDLES`] order, skipping
+/// disabled or missing built-ins without panicking.
 pub fn first_party_catalogs_for(
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<Vec<PreparedCatalog>, CoreError> {
     let mut catalogs = Vec::new();
-    for identity in FIRST_PARTY_CATALOG_BUNDLES {
+    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
         if !selection.is_enabled(identity) {
             continue;
         }
@@ -56,13 +41,29 @@ pub fn first_party_catalogs_for(
         else {
             continue;
         };
-        catalogs.push(
-            PreparedCatalog::decode(loaded.bytes(), loaded.digest()).map_err(|error| {
-                CoreError::Invalid(format!("first-party `{identity}`: {error}"))
-            })?,
-        );
+        let catalog = PreparedCatalog::decode(loaded.bytes(), loaded.digest())
+            .map_err(|error| CoreError::Invalid(format!("first-party `{identity}`: {error}")))?;
+        if catalog.bundles().iter().any(composes_into_catalog) {
+            catalogs.push(catalog);
+        }
     }
     Ok(catalogs)
+}
+
+/// Whether the runtime catalog composes anything of `bundle`: an agent, a
+/// tool, MCP, a hook, a runtime or process extension, a TUI extension, or a
+/// CLI contribution. A bundle of only skills and assets is content the host
+/// reads from its prepared document (`hya/core-skills`, `hya/core-commands`),
+/// so composing it too would register that content twice.
+fn composes_into_catalog(bundle: &Bundle) -> bool {
+    !bundle.agents().is_empty()
+        || !bundle.tools().is_empty()
+        || !bundle.mcp().is_empty()
+        || !bundle.hooks().is_empty()
+        || bundle.runtime().is_some()
+        || bundle.process.is_some()
+        || bundle.tui().is_some()
+        || !bundle.cli().is_empty()
 }
 
 /// Tool ids every known bundle declares under `resources.tools`: each
