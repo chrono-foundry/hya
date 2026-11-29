@@ -2162,7 +2162,6 @@ dependencies = [
  "hya-proto",
  "hya-tool-error",
  "hya-version",
- "image",
  "libc",
  "regex",
  "serde",

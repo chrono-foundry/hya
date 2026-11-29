@@ -6,20 +6,23 @@
 //! [`hya_tool::PermissionPlane`], [`hya_tool::ProjectScope`], and coding output
 //! capping with zero hashline or `channel://` coupling.
 
+use std::io::Cursor;
 use std::path::Path;
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hya_proto::ToolSchema;
 use hya_tool::handle::HandleError;
-use hya_tool::media::{max_image_attachment_bytes, sniff_image_mime, validate_image_decode};
+use hya_tool::media::{max_image_attachment_bytes, sniff_image_mime};
 use hya_tool::path::display_path;
 use hya_tool::{
     Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy, cap_tool_output_with_policy,
     serialized_string_len,
 };
+use image::{ImageFormat, ImageReader, ImageResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::task::JoinError;
 
 use super::{
     MAX_CODING_OUTPUT_BYTES, assert_external_directory, check_cancel, closed_obj_schema,
@@ -136,7 +139,9 @@ impl Tool for Read {
 
         let bytes = tokio::fs::read(&resolved).await?;
         check_cancel(ctx)?;
-        if let Some((mime, format)) = sniff_image_mime(&bytes) {
+        if let Some(mime) = sniff_image_mime(&bytes)
+            && let Some(format) = ImageFormat::from_mime_type(mime)
+        {
             let limit = max_image_attachment_bytes(mime);
             let size = bytes.len();
             if size > limit {
@@ -437,4 +442,17 @@ fn split_lines_preserving_count(content: &str) -> Vec<&str> {
         lines.pop();
     }
     lines
+}
+
+async fn validate_image_decode(
+    bytes: Vec<u8>,
+    format: ImageFormat,
+) -> Result<(Vec<u8>, ImageResult<()>), JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let decoded = ImageReader::with_format(Cursor::new(&bytes), format)
+            .decode()
+            .map(drop);
+        (bytes, decoded)
+    })
+    .await
 }
