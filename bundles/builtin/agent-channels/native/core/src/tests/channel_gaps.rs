@@ -231,6 +231,35 @@ fn catalog_channel_templates_are_canonicalized_and_validated() {
     assert!(refused[0].error.contains("file name"), "{refused:?}");
 }
 
+/// The templates compiled in as this bundle's own are exactly the
+/// `channels/*.yaml` assets its manifest declares.
+#[test]
+fn own_templates_are_the_manifests_channel_assets() {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        assets: Vec<Asset>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Asset {
+        path: String,
+    }
+    let manifest: Manifest =
+        serde_norway::from_str(include_str!("../../../../bundle.yaml")).unwrap();
+    let mut declared: Vec<_> = manifest
+        .assets
+        .into_iter()
+        .map(|asset| asset.path)
+        .filter(|path| path.starts_with("channels/"))
+        .collect();
+    declared.sort();
+    let mut own: Vec<_> = crate::template::OWN_TEMPLATES
+        .iter()
+        .map(|(path, _)| (*path).to_string())
+        .collect();
+    own.sort();
+    assert_eq!(own, declared);
+}
+
 /// A long multibyte mail is previewed on a character boundary with its
 /// channel; mail addressed to a handle shows the DM it went over; a harness
 /// notice names no channel.

@@ -101,7 +101,7 @@ pub struct ChannelTemplate {
 }
 
 /// This bundle's own templates (`channels/<id>.yaml`, path and source).
-const OWN_TEMPLATES: [(&str, &str); 2] = [
+pub(crate) const OWN_TEMPLATES: [(&str, &str); 2] = [
     (
         "channels/parent-dm-default.yaml",
         include_str!("../../../channels/parent-dm-default.yaml"),
