@@ -789,17 +789,22 @@ async fn loads_provider_kind_and_bridges_auth_flow_login() -> Result<(), Box<dyn
 
     // Both async calls sleep on the bundle's Tokio timer, so they only
     // complete when the adapter enters the bundle runtime on every poll.
+    let http: Arc<dyn hya_provider::OAuthHttpClient> =
+        Arc::new(hya_provider::ReqwestOAuthHttpClient::new()?);
     let credential = flow
-        .login(OAuthLoginRequest {
-            loopback: true,
-            browser: None,
-            timeout: std::time::Duration::from_secs(5),
-        })
+        .login(
+            OAuthLoginRequest {
+                loopback: true,
+                browser: None,
+                timeout: std::time::Duration::from_secs(5),
+            },
+            Arc::clone(&http),
+        )
         .await?;
     assert_eq!(credential.oauth_type, "probe-oauth");
     assert_eq!(credential.access_token, "access-loopback-true");
     let refresh = flow
-        .refresh(&credential)
+        .refresh(&credential, http)
         .await
         .err()
         .ok_or("expected refresh to need a login")?;

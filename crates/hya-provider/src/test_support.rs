@@ -378,10 +378,10 @@ pub fn json_ok(body: &str) -> String {
 /// A route credential with `token` and an optional account id.
 #[must_use]
 pub fn credential(token: &str, account_id: Option<&str>) -> Option<crate::RouteCredential> {
-    Some(crate::RouteCredential {
-        token: token.to_string(),
-        account_id: account_id.map(str::to_string),
-    })
+    Some(crate::RouteCredential::new(
+        token,
+        account_id.map(str::to_string),
+    ))
 }
 
 /// A retry policy of `max_attempts` with millisecond backoff.

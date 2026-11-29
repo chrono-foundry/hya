@@ -404,7 +404,11 @@ impl ProviderAuthFlow for TestV2AuthFlow {
         "probe-model"
     }
 
-    async fn login(&self, request: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError> {
+    async fn login(
+        &self,
+        request: OAuthLoginRequest,
+        _http: Arc<dyn hya_provider::OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
         // A Tokio timer only resolves when the bridge entered this library's runtime.
         tokio::time::sleep(Duration::from_millis(2)).await;
         Ok(OAuthCredential {
@@ -417,7 +421,11 @@ impl ProviderAuthFlow for TestV2AuthFlow {
         })
     }
 
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<OAuthCredential, OAuthError> {
+    async fn refresh(
+        &self,
+        credential: &OAuthCredential,
+        _http: Arc<dyn hya_provider::OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
         tokio::time::sleep(Duration::from_millis(2)).await;
         Err(OAuthError::needs_login(
             "probe",

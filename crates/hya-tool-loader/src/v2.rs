@@ -19,7 +19,8 @@ use hya_bundle::{FirstPartySource, first_party_bundle, first_party_source, load_
 use hya_context::rewrite::Rewriter;
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_provider::{
-    OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow, ProviderKindEntry,
+    OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow,
+    ProviderKindEntry,
 };
 use hya_runtime_abi::{
     AbiDigestFn, AbiError, DriverReport, DriverRequest, HookPoint, HostError, HostRuntime,
@@ -465,12 +466,20 @@ impl ProviderAuthFlow for ProviderAuthFlowAdapter {
         self.inner.supports_loopback()
     }
 
-    async fn login(&self, request: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError> {
-        poll_oauth_result(self.inner.login(request), self.with_runtime).await
+    async fn login(
+        &self,
+        request: OAuthLoginRequest,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        poll_oauth_result(self.inner.login(request, http), self.with_runtime).await
     }
 
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<OAuthCredential, OAuthError> {
-        poll_oauth_result(self.inner.refresh(credential), self.with_runtime).await
+    async fn refresh(
+        &self,
+        credential: &OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        poll_oauth_result(self.inner.refresh(credential, http), self.with_runtime).await
     }
 }
 

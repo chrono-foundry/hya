@@ -22,7 +22,6 @@ hya-provider = { workspace = true }
 hya-provider-openai-core = { workspace = true }
 hya-runtime-abi = { workspace = true }
 rand_core = { workspace = true }
-reqwest = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }

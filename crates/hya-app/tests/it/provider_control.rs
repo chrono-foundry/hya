@@ -221,12 +221,14 @@ impl hya_provider::ProviderAuthFlow for NoLoginFlow {
     async fn login(
         &self,
         _: hya_provider::OAuthLoginRequest,
+        _: Arc<dyn hya_provider::OAuthHttpClient>,
     ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
         unreachable!("the listing never logs in")
     }
     async fn refresh(
         &self,
         _: &hya_provider::OAuthCredential,
+        _: Arc<dyn hya_provider::OAuthHttpClient>,
     ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
         unreachable!("the listing never refreshes")
     }

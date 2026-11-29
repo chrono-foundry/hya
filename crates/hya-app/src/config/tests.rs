@@ -130,6 +130,7 @@ impl hya_provider::ProviderAuthFlow for TestFlow {
     async fn login(
         &self,
         _request: hya_provider::OAuthLoginRequest,
+        _http: std::sync::Arc<dyn hya_provider::OAuthHttpClient>,
     ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
         Err(hya_provider::OAuthError::Protocol(
             "no login in tests".into(),
@@ -138,6 +139,7 @@ impl hya_provider::ProviderAuthFlow for TestFlow {
     async fn refresh(
         &self,
         _credential: &hya_provider::OAuthCredential,
+        _http: std::sync::Arc<dyn hya_provider::OAuthHttpClient>,
     ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
         Err(hya_provider::OAuthError::Protocol(
             "no refresh in tests".into(),
@@ -546,7 +548,8 @@ fn cache_and_config_merge_preserves_overrides_unknowns_and_constraints() {
         &[shared.clone(), remote.clone(), bare.clone()],
         &kinds(),
     )
-    .unwrap();
+    .unwrap()
+    .models;
     let by_id = |id: &str| merged.iter().find(|m| m.id == id).unwrap();
     assert_eq!(by_id("shared").source, ModelCatalogSource::Overridden);
     assert_eq!(
@@ -895,4 +898,277 @@ async fn edit_succeeds_while_another_providers_kind_is_unregistered() {
     assert_eq!(file.providers["gw"].kind, "openai");
     assert_eq!(file.providers["claude"].kind, "anthropic");
     assert!(!file.providers.contains_key("other"));
+}
+
+#[test]
+fn unavailable_model_override_keeps_servable_partitions_online_and_skips_cached_override() {
+    const MIXED_GATEWAY: &str = "
+schema_version: 2
+providers:
+  gw:
+    kind: openai
+    base_url: https://gw.example.test/v1
+    models:
+      - gpt-5
+      - id: claude-sonnet
+        kind: anthropic
+";
+    let provider = parse_providers(MIXED_GATEWAY).unwrap().remove(0);
+    // Even if `claude-sonnet` is also in the model cache, its unavailable
+    // `kind: anthropic` override must be skipped rather than routed as `openai`.
+    let cached = vec![cached("claude-sonnet"), cached("gpt-4o-cached")];
+    let merged = merge_provider_models(&provider, &cached, &bare_kinds()).unwrap();
+    assert_eq!(merged.skipped.len(), 1);
+    assert_eq!(merged.skipped[0].model_id, "claude-sonnet");
+    assert_eq!(merged.skipped[0].kind, "anthropic");
+    let servable_ids: Vec<&str> = merged.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(servable_ids, vec!["gpt-4o-cached", "gpt-5"]);
+
+    let plan = plan_for_provider(&provider, &no_key(), &cached, None, &bare_kinds()).unwrap();
+    assert_eq!(
+        plan.state.result,
+        hya_provider::ProviderCatalogResult::Models
+    );
+    assert_eq!(plan.routes.len(), 1);
+    assert_eq!(plan.routes[0].kind(), "openai");
+    let catalog_ids: Vec<&str> = plan.models.iter().map(|m| m.model_id.as_str()).collect();
+    assert_eq!(catalog_ids, vec!["gpt-4o-cached", "gpt-5"]);
+}
+
+#[tokio::test]
+async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_partition() {
+    use hya_provider::{
+        Provider as _, RequestHeader, RequestPurpose, RouteCredential, bearer_header,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    struct SessionHeaderProtocol {
+        kind: &'static str,
+    }
+    impl hya_provider::Protocol for SessionHeaderProtocol {
+        fn kind(&self) -> &str {
+            self.kind
+        }
+        fn description(&self) -> &str {
+            self.kind
+        }
+        fn auth_headers(
+            &self,
+            credential: Option<&RouteCredential>,
+            _purpose: RequestPurpose,
+            model: Option<&str>,
+        ) -> Vec<RequestHeader> {
+            let mut headers: Vec<_> = bearer_header(credential).into_iter().collect();
+            if self.kind == "grok-build" {
+                headers.push(RequestHeader::new("x-xai-token-auth", "xai-grok-cli", true));
+                headers.push(RequestHeader::new(
+                    "x-grok-client-identifier",
+                    "grok-cli",
+                    true,
+                ));
+                if let Some(m) = model {
+                    headers.push(RequestHeader::new("x-grok-model-override", m, true));
+                }
+            }
+            if self.kind == "openai-codex"
+                && let Some(acct) = credential.and_then(|c| c.account_id.as_deref())
+            {
+                headers.push(RequestHeader::new("chatgpt-account-id", acct, true));
+            }
+            headers
+        }
+        fn gateway_auth_headers(
+            &self,
+            credential: Option<&RouteCredential>,
+            _purpose: RequestPurpose,
+            _model: Option<&str>,
+        ) -> Vec<RequestHeader> {
+            bearer_header(credential).into_iter().collect()
+        }
+        fn encode(
+            &self,
+            req: &hya_provider::CompletionRequest,
+        ) -> Result<serde_json::Value, hya_provider::ProviderError> {
+            OpenAiChatProtocol.encode(req)
+        }
+        fn decoder(
+            &self,
+            session: hya_proto::SessionId,
+            message: hya_proto::MessageId,
+            reasoning: Option<ReasoningEffort>,
+        ) -> Box<dyn hya_provider::Decoder> {
+            OpenAiChatProtocol.decoder(session, message, reasoning)
+        }
+    }
+
+    let mut kinds = ProviderKinds::core();
+    for kind in ["grok-build", "openai-codex"] {
+        kinds
+            .register(
+                "test",
+                hya_provider::ProviderKindEntry {
+                    protocol: std::sync::Arc::new(SessionHeaderProtocol { kind }),
+                    auth_flow: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for _ in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            captured.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+        captured
+    });
+
+    let yaml = format!(
+        "
+schema_version: 2
+providers:
+  gw:
+    kind: openai
+    base_url: http://{addr}/v1
+    models:
+      - gpt-5
+      - id: grok-via-gw
+        kind: grok-build
+      - id: codex-via-gw
+        kind: openai-codex
+  grok_direct:
+    kind: grok-build
+    base_url: http://{addr}/v1
+    models: [grok-4.5]
+  codex_direct:
+    kind: openai-codex
+    base_url: http://{addr}/v1
+    models: [gpt-5-codex]
+"
+    );
+    let providers = parse_providers(&yaml).unwrap();
+    let shared_cred = ProviderCredential {
+        token: Some("tok-123".into()),
+        account_id: Some("acct-secret".into()),
+        oauth_type: None,
+    };
+
+    let gw = providers.iter().find(|p| p.id == "gw").unwrap();
+    let gw_plan = plan_for_provider(gw, &shared_cred, &[], None, &kinds).unwrap();
+    let grok_gw_route = gw_plan
+        .routes
+        .iter()
+        .find(|r| r.kind() == "grok-build")
+        .unwrap();
+    let codex_gw_route = gw_plan
+        .routes
+        .iter()
+        .find(|r| r.kind() == "openai-codex")
+        .unwrap();
+
+    let grok_direct = providers.iter().find(|p| p.id == "grok_direct").unwrap();
+    let grok_direct_plan = plan_for_provider(grok_direct, &shared_cred, &[], None, &kinds).unwrap();
+    let codex_direct = providers.iter().find(|p| p.id == "codex_direct").unwrap();
+    let codex_direct_plan =
+        plan_for_provider(codex_direct, &shared_cred, &[], None, &kinds).unwrap();
+
+    let make_req = |model: &str| hya_provider::CompletionRequest {
+        model: hya_proto::ModelRef::new(model),
+        system: None,
+        messages: vec![],
+        tools: vec![],
+        max_output_tokens: None,
+        temperature: None,
+        reasoning: None,
+        headers: Default::default(),
+    };
+
+    let _ = grok_gw_route
+        .stream(
+            make_req("grok-via-gw"),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+        .unwrap();
+    let _ = codex_gw_route
+        .stream(
+            make_req("codex-via-gw"),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+        .unwrap();
+    let _ = grok_direct_plan.routes[0]
+        .stream(
+            make_req("grok-4.5"),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+        .unwrap();
+    let _ = codex_direct_plan.routes[0]
+        .stream(
+            make_req("gpt-5-codex"),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+        .unwrap();
+
+    let reqs = server.await.unwrap();
+    // Mixed OpenAI gateway partitions must NOT leak Grok or Codex session headers.
+    assert!(!reqs[0].contains("x-xai-token-auth"), "{}", reqs[0]);
+    assert!(!reqs[0].contains("x-grok-client-identifier"), "{}", reqs[0]);
+    assert!(!reqs[0].contains("x-grok-model-override"), "{}", reqs[0]);
+    assert!(!reqs[1].contains("chatgpt-account-id"), "{}", reqs[1]);
+    // Direct Grok and Codex partitions MUST still send their session headers.
+    assert!(
+        reqs[2].contains("x-xai-token-auth: xai-grok-cli"),
+        "{}",
+        reqs[2]
+    );
+    assert!(
+        reqs[2].contains("x-grok-client-identifier: grok-cli"),
+        "{}",
+        reqs[2]
+    );
+    assert!(
+        reqs[3].contains("chatgpt-account-id: acct-secret"),
+        "{}",
+        reqs[3]
+    );
+}
+
+#[test]
+fn configured_builtin_bundles_surfaces_config_parse_errors() {
+    let broken = temp_config("broken-bundles", "schema_version: 2\nbundles: [\n");
+    let err = super::file::configured_builtin_bundles_at(&broken).unwrap_err();
+    assert!(
+        err.to_string().contains("parse hya config.yaml"),
+        "expected parse error, got: {err:#}"
+    );
+
+    let v1 = temp_config("v1-bundles", "default_model: hya/offline\n");
+    let err = super::file::configured_builtin_bundles_at(&v1).unwrap_err();
+    assert!(
+        err.to_string().contains("schema_version: 2"),
+        "expected schema_version error, got: {err:#}"
+    );
+
+    let blank = temp_config("blank-bundles", "   \n");
+    assert_eq!(
+        super::file::configured_builtin_bundles_at(&blank).unwrap(),
+        hya_bundle::BuiltinBundleSelection::full()
+    );
 }

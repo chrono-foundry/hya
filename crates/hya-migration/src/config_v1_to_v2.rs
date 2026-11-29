@@ -213,6 +213,12 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
         }
     }
 
+    for (bundle, reason) in missing_moved_provider_bundles(&root, config_path) {
+        reasons.push(format!(
+            "bundles.builtin.enable: bare config needs `{bundle}` ({reason})"
+        ));
+    }
+
     let status = if reasons.is_empty() {
         ConfigCheckStatus::AlreadyV2
     } else {
@@ -309,7 +315,7 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
     // Remap legacy bundle IDs in `bundles.builtin.{enable,disable}`, or ensure a
     // default `bundles.builtin` block exists so v2 config is self-documenting.
     remap_bundles_section(&mut root, &mut notes);
-    enable_moved_provider_bundles(&mut root, &mut notes);
+    enable_moved_provider_bundles(&mut root, config_path, &mut notes);
 
     // Emit `schema_version: 2` first, preserving remaining top-level key order.
     root.remove(Value::String("schema_version".to_owned()));
@@ -472,11 +478,109 @@ const MOVED_PROVIDER_KINDS: [(&str, &str); 5] = [
     ("grok-build", "hya/provider-grok"),
 ];
 
-/// A bare selection no longer reaches the kinds that moved into provider
-/// bundles, so keep a bare config's providers working by enabling the bundle
-/// of every moved kind its providers or models use.
-fn enable_moved_provider_bundles(root: &mut Mapping, notes: &mut Vec<String>) {
+/// OAuth credential types whose login/refresh flows moved into a provider bundle.
+const MOVED_OAUTH_TYPES: [(&str, &str); 2] = [
+    ("openai-codex", "hya/provider-openai"),
+    ("grok-build", "hya/provider-grok"),
+];
+
+/// Read stored OAuth credential `oauth_type` values from `<config-dir>/auth/*.yaml`.
+fn stored_auth_oauth_types(config_path: &Path) -> Vec<String> {
+    let Some(auth_dir) = config_path.parent().map(|dir| dir.join("auth")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&auth_dir) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+            continue;
+        }
+        if path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.starts_with('.'))
+        {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(Value::Mapping(map)) = serde_norway::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let kind = map
+            .get(Value::String("type".to_owned()))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !kind.eq_ignore_ascii_case("oauth") {
+            continue;
+        }
+        if let Some(oauth_type) = map
+            .get(Value::String("oauth_type".to_owned()))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            out.push(oauth_type.to_owned());
+        }
+    }
+    out
+}
+
+/// Moved provider bundles that a `profile: bare` config needs (either for a
+/// provider/model `kind` or a stored OAuth credential under `auth/*.yaml`) and
+/// has not yet enabled (or explicitly disabled).
+fn missing_moved_provider_bundles(
+    root: &Mapping,
+    config_path: &Path,
+) -> Vec<(&'static str, String)> {
     let key = |name: &str| Value::String(name.to_owned());
+    let Some(builtin) = root
+        .get(key("bundles"))
+        .and_then(Value::as_mapping)
+        .and_then(|bundles| bundles.get(key("builtin")))
+        .and_then(Value::as_mapping)
+    else {
+        return Vec::new();
+    };
+    if builtin.get(key("profile")).and_then(Value::as_str) != Some("bare") {
+        return Vec::new();
+    }
+
+    let enabled: Vec<String> = builtin
+        .get(key("enable"))
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            let ids: Vec<String> = seq
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            remap_bundle_id_list(&ids).0
+        })
+        .unwrap_or_default();
+    let disabled: Vec<String> = builtin
+        .get(key("disable"))
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            let ids: Vec<String> = seq
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            remap_bundle_id_list(&ids).0
+        })
+        .unwrap_or_default();
+
     let mut kinds = Vec::new();
     if let Some(providers) = root.get(key("providers")).and_then(Value::as_mapping) {
         for provider in providers.values().filter_map(Value::as_mapping) {
@@ -491,11 +595,50 @@ fn enable_moved_provider_bundles(root: &mut Mapping, notes: &mut Vec<String>) {
             }
         }
     }
-    let needed: Vec<&str> = MOVED_PROVIDER_KINDS
-        .iter()
-        .filter(|(kind, _)| kinds.contains(kind))
-        .map(|(_, bundle)| *bundle)
-        .collect();
+
+    let mut missing: Vec<(&'static str, String)> = Vec::new();
+    let mut record = |bundle: &'static str, reason: String| {
+        if enabled.iter().any(|id| id == bundle)
+            || disabled.iter().any(|id| id == bundle)
+            || missing.iter().any(|(existing, _)| *existing == bundle)
+        {
+            return;
+        }
+        missing.push((bundle, reason));
+    };
+
+    for &(kind, bundle) in &MOVED_PROVIDER_KINDS {
+        if kinds.contains(&kind) {
+            record(
+                bundle,
+                format!("provides provider kind `{kind}` used by this bare config"),
+            );
+        }
+    }
+
+    let oauth_types = stored_auth_oauth_types(config_path);
+    for &(oauth_type, bundle) in &MOVED_OAUTH_TYPES {
+        if oauth_types.iter().any(|found| found == oauth_type) {
+            record(
+                bundle,
+                format!("provides OAuth flow `{oauth_type}` for saved credentials in `auth/`"),
+            );
+        }
+    }
+
+    missing
+}
+
+/// A bare selection no longer reaches the kinds or OAuth flows that moved into
+/// provider bundles, so keep a bare config's providers and saved OAuth
+/// credentials working by enabling the bundle for every moved kind or stored
+/// OAuth type it uses.
+fn enable_moved_provider_bundles(root: &mut Mapping, config_path: &Path, notes: &mut Vec<String>) {
+    let key = |name: &str| Value::String(name.to_owned());
+    let missing = missing_moved_provider_bundles(root, config_path);
+    if missing.is_empty() {
+        return;
+    }
     let Some(builtin) = root
         .get_mut(key("bundles"))
         .and_then(Value::as_mapping_mut)
@@ -504,23 +647,25 @@ fn enable_moved_provider_bundles(root: &mut Mapping, notes: &mut Vec<String>) {
     else {
         return;
     };
-    if builtin.get(key("profile")).and_then(Value::as_str) != Some("bare") || needed.is_empty() {
-        return;
-    }
     let enable = builtin
         .entry(key("enable"))
         .or_insert_with(|| Value::Sequence(Vec::new()));
     let Some(enable) = enable.as_sequence_mut() else {
         return;
     };
-    for bundle in needed {
+    for (bundle, reason) in missing {
         if enable.iter().any(|id| id.as_str() == Some(bundle)) {
             continue;
         }
         enable.push(Value::String(bundle.to_owned()));
-        notes.push(format!(
-            "bundles.builtin.enable: added `{bundle}`, which now provides a provider kind this bare config uses"
-        ));
+        let note = if reason.contains("provider kind") {
+            format!(
+                "bundles.builtin.enable: added `{bundle}`, which now provides a provider kind this bare config uses"
+            )
+        } else {
+            format!("bundles.builtin.enable: added `{bundle}` ({reason})")
+        };
+        notes.push(note);
     }
 }
 

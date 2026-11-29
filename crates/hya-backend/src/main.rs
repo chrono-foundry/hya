@@ -926,7 +926,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             cmd_tail_session(id, resolve_interactive_db(&path)).await
         }
         Some(Command::Login { provider, token }) => auth_cmd::login(provider, token).await,
-        Some(Command::Oauth { command }) => auth_cmd::run_oauth(command).await,
+        Some(Command::Oauth { command }) => auth_cmd::run_oauth(command, bare, pure).await,
         Some(Command::Provider { command }) => {
             provider_cmd::run(command, absolute_db(resolve_interactive_db(&db))).await
         }
@@ -945,11 +945,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             refresh,
         }) => {
             first_run_config_bootstrap(false)?;
-            // With a running backend the refresh goes through it (one fetch,
-            // and its TUI/WebUI see the new models); `resolve_runtime` then
-            // reads the model cache it wrote, so those providers are not
-            // fetched again as pending.
-            let refreshed = if refresh {
+            // With a running backend (and no `--bare`/`--pure` override that
+            // could diverge from the daemon's bundle selection), route
+            // `--refresh` through it so TUI/WebUI see the new models and
+            // `resolve_runtime` reuses the updated cache.
+            let refreshed = if refresh && !bare && !pure {
                 provider_cmd::refresh_through_backend(
                     &absolute_db(resolve_interactive_db(&db)),
                     provider.as_deref(),
@@ -958,7 +958,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let mut runtime = resolve_runtime(model, hya_app::RuntimeFlags::default()).await?;
+            let mut runtime = resolve_runtime(model, hya_app::RuntimeFlags { bare, pure }).await?;
             if let Some(refreshed) = &refreshed {
                 runtime
                     .pending_discovery

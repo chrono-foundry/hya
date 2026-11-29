@@ -1753,6 +1753,122 @@ fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
 }
 
 #[test]
+fn existing_v2_bare_config_with_moved_kind_and_stored_oauth_upgrades_and_rolls_back() {
+    use hya_migration::backup::{create_backup_snapshot, rollback_from_backup};
+    use hya_migration::config_v1_to_v2::{
+        ConfigCheckStatus, apply_config_plan, check_config, plan_config_migration,
+    };
+
+    let ws = TempWorkspace::new("v2-bare-upgrade");
+    let cfg_path = ws.root.join("config.yaml");
+    let original_yaml = "\
+schema_version: 2
+bundles:
+  builtin:
+    profile: bare
+    enable:
+      - hya/plan
+    disable: []
+providers:
+  claude:
+    kind: anthropic
+    base_url: https://api.anthropic.com/v1
+    models:
+      - claude-sonnet-4-6
+  gw:
+    kind: openai
+    base_url: https://gw.example/v1
+    models:
+      - gpt-5
+";
+    fs::write(&cfg_path, original_yaml).unwrap();
+
+    // Stored OAuth credentials under sibling `auth/` for `gw` (gateway on core
+    // `openai` kind using a Codex OAuth credential) and a saved Grok credential.
+    let auth_dir = ws.root.join("auth");
+    fs::create_dir_all(&auth_dir).unwrap();
+    fs::write(
+        auth_dir.join("gw.yaml"),
+        "type: oauth\noauth_type: openai-codex\naccess_token: a\nrefresh_token: r\nexpires_at: 2030-01-01T00:00:00Z\n",
+    )
+    .unwrap();
+    fs::write(
+        auth_dir.join("grok.yaml"),
+        "type: oauth\noauth_type: grok-build\naccess_token: a\nrefresh_token: r\nexpires_at: 2030-01-01T00:00:00Z\n",
+    )
+    .unwrap();
+
+    let pre_sha = file_sha256(&cfg_path).unwrap().0;
+
+    // `check_config` must detect the needed provider bundles even though `schema_version` is already 2.
+    let report = check_config(&cfg_path).unwrap();
+    assert_eq!(report.status, ConfigCheckStatus::NeedsMigration);
+    assert_eq!(report.schema_version, Some(2));
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|r| r.contains("hya/provider-anthropic")),
+        "{:?}",
+        report.reasons
+    );
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|r| r.contains("hya/provider-openai")),
+        "{:?}",
+        report.reasons
+    );
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|r| r.contains("hya/provider-grok")),
+        "{:?}",
+        report.reasons
+    );
+
+    // `plan_config_migration` + SHA-256 backup + `apply_config_plan`.
+    let plan = plan_config_migration(&cfg_path).unwrap();
+    assert!(plan.needs_migration);
+    assert_eq!(plan.backup_targets().len(), 1);
+    let backup_dir = ws.root.join("backup");
+    create_backup_snapshot(&backup_dir, &plan.backup_targets()).unwrap();
+    let applied = apply_config_plan(&plan, false).unwrap();
+    assert!(applied.migrated);
+
+    let upgraded: serde_norway::Value =
+        serde_norway::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(upgraded["schema_version"].as_u64(), Some(2));
+    let enabled: Vec<&str> = upgraded["bundles"]["builtin"]["enable"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        enabled,
+        [
+            "hya/plan",
+            "hya/provider-anthropic",
+            "hya/provider-openai",
+            "hya/provider-grok",
+        ]
+    );
+
+    // Re-running `check_config` after upgrade must report AlreadyV2 (idempotent).
+    let after = check_config(&cfg_path).unwrap();
+    assert_eq!(after.status, ConfigCheckStatus::AlreadyV2);
+    assert!(after.reasons.is_empty(), "{:?}", after.reasons);
+
+    // Rollback restores the exact byte-identical original v2 `config.yaml`.
+    rollback_from_backup(&backup_dir).unwrap();
+    assert_eq!(file_sha256(&cfg_path).unwrap().0, pre_sha);
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original_yaml);
+}
+
+#[test]
 fn tui_v1_binary_layout_upgrades_to_v4_with_dynamic_extension_panes() {
     use hya_migration::tui_v1_to_v2::migrate_pane_layout_value;
 

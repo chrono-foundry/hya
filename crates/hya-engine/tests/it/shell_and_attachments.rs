@@ -855,10 +855,7 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
         "openai",
         Arc::new(hya_provider::OpenAiChatProtocol),
         &base_url,
-        Some(RouteCredential {
-            token: "test-token".into(),
-            account_id: None,
-        }),
+        Some(RouteCredential::new("test-token", None)),
         ["gpt-5.6-luna".to_string()],
     )
     .unwrap();

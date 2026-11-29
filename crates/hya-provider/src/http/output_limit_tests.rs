@@ -22,10 +22,7 @@ fn route(protocol: impl Protocol + 'static, output: u32) -> HttpProvider {
         "12th",
         Arc::new(protocol),
         "https://api.12th.day/v1",
-        Some(RouteCredential {
-            token: "key".to_string(),
-            account_id: None,
-        }),
+        Some(RouteCredential::new("key", None)),
         [LIMITED.to_string(), UNLIMITED.to_string()],
     )
     .unwrap()

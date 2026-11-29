@@ -56,7 +56,7 @@ impl CatalogDiscoveryRequest {
             provider_id: provider_id.into(),
             protocol,
             base_url: base_url.into(),
-            credential: credential.filter(|credential| !credential.token.is_empty()),
+            credential: credential.filter(|credential| !credential.token().is_empty()),
         }
     }
 }

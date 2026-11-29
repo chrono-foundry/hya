@@ -23,10 +23,10 @@ pub async fn fetch_oauth_models(
         "oauth-preview",
         protocol,
         base_url,
-        Some(hya_provider::RouteCredential {
-            token: access_token.to_owned(),
-            account_id: account_id.map(str::to_owned),
-        }),
+        Some(hya_provider::RouteCredential::new(
+            access_token,
+            account_id.map(str::to_owned),
+        )),
     ))
     .await;
     preview_models_from_outcome(outcome)

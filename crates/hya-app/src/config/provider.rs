@@ -274,7 +274,9 @@ pub(crate) struct ParsedProvider {
     pub(super) prompt_cache: Option<bool>,
 }
 /// Resolved optional authentication material for one configured provider.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Implements a manual [`std::fmt::Debug`] that redacts secret token material.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProviderCredential {
     /// Hya-owned bearer or API-key material, when configured.
     pub(super) token: Option<String>,
@@ -283,6 +285,16 @@ pub(crate) struct ProviderCredential {
     /// OAuth type of a saved OAuth credential with a token; its registered
     /// flow re-resolves the bearer on each stream.
     pub(super) oauth_type: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderCredential")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("account_id", &self.account_id)
+            .field("oauth_type", &self.oauth_type)
+            .finish()
+    }
 }
 
 impl ProviderCredential {
@@ -299,10 +311,9 @@ impl ProviderCredential {
 
     /// The credential a route or discovery request sends, when there is a token.
     pub(super) fn route_credential(&self) -> Option<RouteCredential> {
-        self.token.clone().map(|token| RouteCredential {
-            token,
-            account_id: self.account_id.clone(),
-        })
+        self.token
+            .as_deref()
+            .map(|token| RouteCredential::new(token, self.account_id.clone()))
     }
 }
 
@@ -529,6 +540,16 @@ fn map_oauth_error(err: crate::oauth::OAuthError) -> hya_provider::ProviderError
                 "{reason}. Re-login: hya oauth login --provider {provider} --type {oauth_type}"
             ),
         },
+        crate::oauth::OAuthError::TypeMismatch {
+            provider,
+            expected,
+            actual,
+        } => ProviderError::AuthExpired {
+            provider,
+            hint: format!(
+                "saved OAuth credential changed from `{expected}` to `{actual}`; reload provider routes (`hya models --refresh` or restart the backend) before retrying"
+            ),
+        },
         crate::oauth::OAuthError::Entitlement { provider, detail } => ProviderError::AuthExpired {
             provider,
             hint: format!(
@@ -594,34 +615,36 @@ pub(super) struct ProviderSupport {
     pub(super) auth_flow: Option<Arc<dyn ProviderAuthFlow>>,
 }
 
-/// Look up `provider`'s kind, every model `kind:` override, and its saved
-/// OAuth type in `kinds`; the error says which one no enabled bundle provides.
+/// One model override skipped because no enabled bundle provides its `kind`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SkippedModel {
+    pub(super) model_id: String,
+    pub(super) kind: String,
+    pub(super) reason: String,
+}
+
+/// Effective servable models of a provider plus any model overrides skipped
+/// due to unavailable provider bundles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MergedProviderModels {
+    pub(super) models: Vec<EffectiveModel>,
+    pub(super) skipped: Vec<SkippedModel>,
+}
+
+/// Look up `provider`'s base kind and its saved OAuth type in `kinds`; the
+/// error says which one no enabled bundle provides.
+///
+/// Per-model `kind:` overrides are resolved partition-by-partition in
+/// [`merge_provider_models`] so one unavailable model override does not take
+/// the provider's other servable models offline.
 pub(super) fn provider_support(
     provider: &ParsedProvider,
     credential: &ProviderCredential,
     kinds: &ProviderKinds,
 ) -> Result<ProviderSupport, String> {
-    let missing_kind = |owner: String, label: &str| {
-        format!(
-            "{owner}: kind `{label}` is not provided by any enabled bundle (enabled kinds: {}{})",
-            kinds.labels().collect::<Vec<_>>().join(", "),
-            unavailable_bundles(kinds)
-        )
-    };
-    let protocol = kinds
-        .protocol(&provider.kind)
-        .cloned()
-        .ok_or_else(|| missing_kind(format!("provider {}", provider.id), &provider.kind))?;
-    if let Some(model) = provider
-        .models
-        .iter()
-        .find(|model| kinds.protocol(&model.kind).is_none())
-    {
-        return Err(missing_kind(
-            format!("provider {} model {}", provider.id, model.id),
-            &model.kind,
-        ));
-    }
+    let protocol = kinds.protocol(&provider.kind).cloned().ok_or_else(|| {
+        missing_kind_reason(&format!("provider {}", provider.id), &provider.kind, kinds)
+    })?;
     let auth_flow = match &credential.oauth_type {
         Some(oauth_type) => Some(kinds.auth_flow(oauth_type).cloned().ok_or_else(|| {
             format!(
@@ -636,6 +659,14 @@ pub(super) fn provider_support(
         protocol,
         auth_flow,
     })
+}
+
+fn missing_kind_reason(owner: &str, label: &str, kinds: &ProviderKinds) -> String {
+    format!(
+        "{owner}: kind `{label}` is not provided by any enabled bundle (enabled kinds: {}{})",
+        kinds.labels().collect::<Vec<_>>().join(", "),
+        unavailable_bundles(kinds)
+    )
 }
 
 /// `; provider bundles not loaded: <id> (<reason>), …` for the kind sources
@@ -668,15 +699,36 @@ fn variant_labels(protocol: &dyn Protocol) -> Vec<String> {
 /// entries (config order). Kind labels resolve against `kinds`: an entry
 /// without configured variants gets its kind's menu, and its configured
 /// default must be on it.
+///
+/// Configured model entries whose override `kind` is not registered in `kinds`
+/// are skipped and reported in [`MergedProviderModels::skipped`] instead of
+/// dropping the provider's other servable partitions. Skipped model ids are
+/// also excluded from remote cached rows so an explicitly overridden model
+/// never silently falls back to the provider's base protocol.
 pub(super) fn merge_provider_models(
     provider: &ParsedProvider,
     cached: &[crate::model_cache::CachedModel],
     kinds: &ProviderKinds,
-) -> anyhow::Result<Vec<EffectiveModel>> {
+) -> anyhow::Result<MergedProviderModels> {
     let provider_protocol = kind_protocol(kinds, &provider.id, None, &provider.kind)?;
     let mut configured = Vec::with_capacity(provider.models.len());
+    let mut skipped = Vec::new();
+    let mut skipped_ids = BTreeSet::new();
     for model in &provider.models {
-        let protocol = kind_protocol(kinds, &provider.id, Some(&model.id), &model.kind)?;
+        let Some(protocol) = kinds.protocol(&model.kind).cloned() else {
+            let reason = missing_kind_reason(
+                &format!("provider {} model {}", provider.id, model.id),
+                &model.kind,
+                kinds,
+            );
+            skipped_ids.insert(model.id.as_str());
+            skipped.push(SkippedModel {
+                model_id: model.id.clone(),
+                kind: model.kind.clone(),
+                reason,
+            });
+            continue;
+        };
         let mut model = model.clone();
         model.kind = protocol.kind().to_string();
         if !model.variants_configured {
@@ -702,7 +754,11 @@ pub(super) fn merge_provider_models(
     let mut out = Vec::new();
     for row in cached {
         let id = row.id.trim();
-        if id.is_empty() || (provider.id == "hya" && id == "offline") || !seen.insert(id) {
+        if id.is_empty()
+            || (provider.id == "hya" && id == "offline")
+            || skipped_ids.contains(id)
+            || !seen.insert(id)
+        {
             continue;
         }
         out.push(match configured.iter().find(|model| model.id == id) {
@@ -725,7 +781,10 @@ pub(super) fn merge_provider_models(
             });
         }
     }
-    Ok(out)
+    Ok(MergedProviderModels {
+        models: out,
+        skipped,
+    })
 }
 
 fn cached_variants(fallback: &[String], row: &crate::model_cache::CachedModel) -> Vec<String> {
@@ -828,6 +887,7 @@ pub(super) fn route_for_models(
     protocol: Arc<dyn Protocol>,
     auth_flow: Option<&Arc<dyn ProviderAuthFlow>>,
     models: &[EffectiveModel],
+    session_headers: bool,
 ) -> anyhow::Result<HttpProvider> {
     let prompt_cache = provider
         .prompt_cache
@@ -840,6 +900,7 @@ pub(super) fn route_for_models(
         models.iter().map(|model| model.id.clone()),
     )?
     .with_prompt_cache(prompt_cache)
+    .with_session_headers(session_headers)
     .with_catalog_source(ModelCatalogSource::Configured)
     .with_retry(provider.retry)
     .with_model_sources(models.iter().map(|model| (model.id.clone(), model.source)))
@@ -881,18 +942,29 @@ pub(super) fn route_for_models(
         let resolver_flow = Arc::clone(flow);
         let refresher_flow = Arc::clone(flow);
         let resolver: BearerResolver = Arc::new(move || {
-            crate::oauth::ensure_access_token(&resolver_id, resolver_flow.as_ref())
-                .map_err(map_oauth_error)
+            let id = resolver_id.clone();
+            let flow = Arc::clone(&resolver_flow);
+            Box::pin(async move {
+                crate::oauth::ensure_access_token(&id, flow.as_ref())
+                    .await
+                    .map_err(map_oauth_error)
+            })
         });
         route = route.with_bearer_resolver(resolver);
-        let refresher: AuthRefresher = Arc::new(move |stale_token: &str| {
-            crate::oauth::force_refresh_access_token(
-                &refresher_id,
-                stale_token,
-                refresher_flow.as_ref(),
-            )
-            .map(|_fresh| ())
-            .map_err(map_oauth_error)
+        let refresher: AuthRefresher = Arc::new(move |stale_token: hya_provider::SecretString| {
+            let id = refresher_id.clone();
+            let flow = Arc::clone(&refresher_flow);
+            Box::pin(async move {
+                use hya_provider::ExposeSecret as _;
+                crate::oauth::force_refresh_access_token(
+                    &id,
+                    stale_token.expose_secret(),
+                    flow.as_ref(),
+                )
+                .await
+                .map(|_fresh| ())
+                .map_err(map_oauth_error)
+            })
         });
         route = route.with_auth_refresher(refresher);
     }

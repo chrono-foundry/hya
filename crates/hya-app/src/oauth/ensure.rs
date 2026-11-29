@@ -1,12 +1,12 @@
 //! Load OAuth credentials and refresh access tokens when near expiry.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use hya_provider::ProviderAuthFlow;
+use hya_provider::{OAuthHttpClient, ProviderAuthFlow, ReqwestOAuthHttpClient, SecretString};
 
 use crate::auth::{AuthCredential, OAuthCredential, load_credential_in, save_credential_in};
 
@@ -17,6 +17,15 @@ const DEFAULT_SKEW: Duration = Duration::from_secs(5 * 60);
 fn refresh_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(super) fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthError> {
+    static CLIENT: OnceLock<Arc<dyn OAuthHttpClient>> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(Arc::clone(client));
+    }
+    let built: Arc<dyn OAuthHttpClient> = Arc::new(ReqwestOAuthHttpClient::new()?);
+    Ok(Arc::clone(CLIENT.get_or_init(|| built)))
 }
 
 /// Non-secret status line for `oauth status`.
@@ -32,23 +41,50 @@ pub struct OAuthStatus {
 
 /// Ensure a valid access token for `provider` in the user auth dir,
 /// refreshing through `flow` if needed.
-pub fn ensure_access_token(
+///
+/// Runs asynchronously so dropping/cancelling the calling stream future
+/// aborts the refresh immediately without blocking a Tokio worker.
+pub async fn ensure_access_token(
     provider: &str,
     flow: &dyn ProviderAuthFlow,
-) -> Result<String, OAuthError> {
+) -> Result<SecretString, OAuthError> {
     let dir =
         crate::auth::auth_dir().ok_or_else(|| OAuthError::Config("no config directory".into()))?;
-    ensure_access_token_in(&dir, provider, flow)
+    ensure_access_token_in(&dir, provider, flow).await
 }
 
 /// Ensure a valid access token under an explicit auth directory.
-pub fn ensure_access_token_in(
+pub async fn ensure_access_token_in(
     dir: &Path,
     provider: &str,
     flow: &dyn ProviderAuthFlow,
-) -> Result<String, OAuthError> {
-    // Runtime path is sync (BearerResolver); block on refresh via current runtime or new one.
-    pollster_or_block(ensure_access_token_in_async_ref(dir, provider, flow))
+) -> Result<SecretString, OAuthError> {
+    let http = default_oauth_http()?;
+    ensure_access_token_in_with_http(dir, provider, flow, http).await
+}
+
+async fn ensure_access_token_in_with_http(
+    dir: &Path,
+    provider: &str,
+    flow: &dyn ProviderAuthFlow,
+    http: Arc<dyn OAuthHttpClient>,
+) -> Result<SecretString, OAuthError> {
+    let cred = load_credential_in(dir, provider)?.ok_or_else(|| OAuthError::NeedsLogin {
+        provider: provider.to_string(),
+        oauth_type: flow.oauth_type().to_string(),
+        reason: "no saved credentials".into(),
+    })?;
+
+    match cred {
+        AuthCredential::Api { token } => Ok(SecretString::new(token)),
+        AuthCredential::OAuth(oauth) => {
+            verify_oauth_type(provider, flow.oauth_type(), &oauth.oauth_type)?;
+            if !is_expired(&oauth.expires_at, DEFAULT_SKEW)? {
+                return Ok(SecretString::new(oauth.access_token));
+            }
+            refresh_and_store(dir, provider, flow, http).await
+        }
+    }
 }
 
 /// Force-refresh `provider`'s access token, bypassing the expiry skew check.
@@ -56,124 +92,149 @@ pub fn ensure_access_token_in(
 /// Entry point for the 401/403 auth-recovery level: the upstream just rejected
 /// the credential we resolved, so freshness by local clock no longer matters.
 /// Single-flight and rotated-refresh-token safe — see [`force_refresh_with`].
-pub fn force_refresh_access_token(
+pub async fn force_refresh_access_token(
     provider: &str,
     stale_access_token: &str,
     flow: &dyn ProviderAuthFlow,
-) -> Result<String, OAuthError> {
+) -> Result<SecretString, OAuthError> {
     let dir =
         crate::auth::auth_dir().ok_or_else(|| OAuthError::Config("no config directory".into()))?;
-    force_refresh_access_token_in(&dir, provider, stale_access_token, flow)
+    force_refresh_access_token_in(&dir, provider, stale_access_token, flow).await
 }
 
 /// [`force_refresh_access_token`] under an explicit auth directory.
-pub fn force_refresh_access_token_in(
+pub async fn force_refresh_access_token_in(
     dir: &Path,
     provider: &str,
     stale_access_token: &str,
     flow: &dyn ProviderAuthFlow,
-) -> Result<String, OAuthError> {
-    pollster_or_block(force_refresh_with(
+) -> Result<SecretString, OAuthError> {
+    let http = default_oauth_http()?;
+    force_refresh_access_token_in_with_http(dir, provider, stale_access_token, flow, http).await
+}
+
+async fn force_refresh_access_token_in_with_http(
+    dir: &Path,
+    provider: &str,
+    stale_access_token: &str,
+    flow: &dyn ProviderAuthFlow,
+    http: Arc<dyn OAuthHttpClient>,
+) -> Result<SecretString, OAuthError> {
+    force_refresh_with(
         dir,
         provider,
         stale_access_token,
-        |latest| async move { refresh_credential(provider, &latest, flow).await },
-    ))
+        flow.oauth_type(),
+        |latest| {
+            let http = Arc::clone(&http);
+            async move { refresh_credential(provider, &latest, flow, http).await }
+        },
+    )
+    .await
 }
 
-async fn ensure_access_token_in_async_ref(
-    dir: &Path,
-    provider: &str,
-    flow: &dyn ProviderAuthFlow,
-) -> Result<String, OAuthError> {
-    let cred = load_credential_in(dir, provider)?.ok_or_else(|| OAuthError::NeedsLogin {
-        provider: provider.to_string(),
-        oauth_type: "unknown".into(),
-        reason: "no saved credentials".into(),
-    })?;
-
-    match cred {
-        AuthCredential::Api { token } => Ok(token),
-        AuthCredential::OAuth(oauth) => {
-            if !is_expired(&oauth.expires_at, DEFAULT_SKEW)? {
-                return Ok(oauth.access_token);
-            }
-            refresh_and_store(dir, provider, oauth, flow).await
-        }
+fn verify_oauth_type(provider: &str, expected: &str, actual: &str) -> Result<(), OAuthError> {
+    if actual != expected {
+        return Err(OAuthError::TypeMismatch {
+            provider: provider.to_string(),
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
     }
+    Ok(())
 }
 
 async fn refresh_and_store(
     dir: &Path,
     provider: &str,
-    oauth: OAuthCredential,
     flow: &dyn ProviderAuthFlow,
-) -> Result<String, OAuthError> {
+    http: Arc<dyn OAuthHttpClient>,
+) -> Result<SecretString, OAuthError> {
     // Single-flight process lock so concurrent streams don't burn a rotated refresh token.
     let _guard = refresh_lock().lock().await;
 
-    // Re-read: another task may have refreshed while we waited.
-    if let Some(AuthCredential::OAuth(latest)) = load_credential_in(dir, provider)? {
-        if !is_expired(&latest.expires_at, DEFAULT_SKEW).unwrap_or(true) {
-            return Ok(latest.access_token.clone());
+    // Re-read past the lock: another task may have refreshed, removed, or
+    // re-logged this provider under a different oauth_type while we waited.
+    match load_credential_in(dir, provider)? {
+        Some(AuthCredential::OAuth(latest)) => {
+            verify_oauth_type(provider, flow.oauth_type(), &latest.oauth_type)?;
+            if !is_expired(&latest.expires_at, DEFAULT_SKEW).unwrap_or(true) {
+                return Ok(SecretString::new(latest.access_token));
+            }
+            let refreshed = refresh_credential(provider, &latest, flow, http).await?;
+            save_credential_in(dir, provider, &AuthCredential::OAuth(refreshed.clone()))?;
+            Ok(SecretString::new(refreshed.access_token))
         }
-        let refreshed = refresh_credential(provider, &latest, flow).await?;
-        save_credential_in(dir, provider, &AuthCredential::OAuth(refreshed.clone()))?;
-        return Ok(refreshed.access_token);
+        Some(AuthCredential::Api { token }) => Ok(SecretString::new(token)),
+        None => Err(OAuthError::NeedsLogin {
+            provider: provider.to_string(),
+            oauth_type: flow.oauth_type().to_string(),
+            reason: "saved credentials were removed before refresh".into(),
+        }),
     }
-    let refreshed = refresh_credential(provider, &oauth, flow).await?;
-    save_credential_in(dir, provider, &AuthCredential::OAuth(refreshed.clone()))?;
-    Ok(refreshed.access_token)
 }
 
 async fn force_refresh_with<F, Fut>(
     dir: &Path,
     provider: &str,
     stale_access_token: &str,
+    expected_oauth_type: &str,
     network_refresh: F,
-) -> Result<String, OAuthError>
+) -> Result<SecretString, OAuthError>
 where
     F: Fn(OAuthCredential) -> Fut,
     Fut: std::future::Future<Output = Result<OAuthCredential, OAuthError>>,
 {
     let cred = load_credential_in(dir, provider)?.ok_or_else(|| OAuthError::NeedsLogin {
         provider: provider.to_string(),
-        oauth_type: "unknown".into(),
+        oauth_type: expected_oauth_type.to_string(),
         reason: "no saved credentials".into(),
     })?;
-    let oauth = match cred {
-        AuthCredential::Api { token } => return Ok(token),
-        AuthCredential::OAuth(oauth) => oauth,
-    };
+    match cred {
+        AuthCredential::Api { token } => return Ok(SecretString::new(token)),
+        AuthCredential::OAuth(oauth) => {
+            verify_oauth_type(provider, expected_oauth_type, &oauth.oauth_type)?;
+        }
+    }
 
     // Same single-flight process lock as refresh_and_store so concurrent
     // streams recovering from 401 cannot burn a rotated refresh token.
     let _guard = refresh_lock().lock().await;
 
-    // Re-read past the lock. Unlike refresh_and_store the comparison is not a
-    // skew check but token identity: when storage already moved past the exact
-    // access token that failed upstream, some other stream refreshed for us,
-    // so skip the network refresh entirely and reuse its result.
-    if let Some(AuthCredential::OAuth(latest)) = load_credential_in(dir, provider)? {
-        if latest.access_token != stale_access_token {
-            return Ok(latest.access_token);
+    // Re-read past the lock. Always verify `latest.oauth_type` before either
+    // reusing a fresh token or invoking `network_refresh`, so a provider ID
+    // switched to another OAuth issuer never sends its refresh token to the
+    // old issuer or sends its new access token to the old endpoint.
+    match load_credential_in(dir, provider)? {
+        Some(AuthCredential::OAuth(latest)) => {
+            verify_oauth_type(provider, expected_oauth_type, &latest.oauth_type)?;
+            if latest.access_token != stale_access_token {
+                return Ok(SecretString::new(latest.access_token));
+            }
+            let refreshed = network_refresh(latest).await?;
+            verify_oauth_type(provider, expected_oauth_type, &refreshed.oauth_type)?;
+            save_credential_in(dir, provider, &AuthCredential::OAuth(refreshed.clone()))?;
+            Ok(SecretString::new(refreshed.access_token))
         }
-        let refreshed = network_refresh(latest).await?;
-        save_credential_in(dir, provider, &AuthCredential::OAuth(refreshed.clone()))?;
-        return Ok(refreshed.access_token);
+        Some(AuthCredential::Api { token }) => Ok(SecretString::new(token)),
+        None => Err(OAuthError::NeedsLogin {
+            provider: provider.to_string(),
+            oauth_type: expected_oauth_type.to_string(),
+            reason: "saved credentials were removed before refresh".into(),
+        }),
     }
-    let refreshed = network_refresh(oauth).await?;
-    save_credential_in(dir, provider, &AuthCredential::OAuth(refreshed.clone()))?;
-    Ok(refreshed.access_token)
 }
 
 async fn refresh_credential(
     provider: &str,
     oauth: &OAuthCredential,
     flow: &dyn ProviderAuthFlow,
+    http: Arc<dyn OAuthHttpClient>,
 ) -> Result<OAuthCredential, OAuthError> {
-    match flow.refresh(oauth).await {
+    verify_oauth_type(provider, flow.oauth_type(), &oauth.oauth_type)?;
+    match flow.refresh(oauth, http).await {
         Ok(mut cred) => {
+            verify_oauth_type(provider, flow.oauth_type(), &cred.oauth_type)?;
             // Preserve account_id if refresh response omitted id_token claims.
             if cred.account_id.is_none() {
                 cred.account_id = oauth.account_id.clone();
@@ -186,6 +247,13 @@ async fn refresh_credential(
             provider: provider.to_string(),
             oauth_type,
             reason,
+        }),
+        Err(OAuthError::TypeMismatch {
+            expected, actual, ..
+        }) => Err(OAuthError::TypeMismatch {
+            provider: provider.to_string(),
+            expected,
+            actual,
         }),
         Err(OAuthError::Entitlement { detail, .. }) => Err(OAuthError::Entitlement {
             provider: provider.to_string(),
@@ -232,39 +300,35 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
     Ok(out)
 }
 
-/// Run an async future from a sync context without requiring an existing runtime handle.
-fn pollster_or_block<F, T>(fut: F) -> Result<T, OAuthError>
-where
-    F: std::future::Future<Output = Result<T, OAuthError>>,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| OAuthError::Network(format!("build oauth refresh runtime: {e}")))?;
-            rt.block_on(fut)
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::auth::{save_credential_in, save_token_in};
+    use hya_provider::ExposeSecret as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// A flow whose refresh rotates the tokens without any network.
-    struct FakeFlow(&'static str);
+    struct FakeFlow {
+        oauth_type: &'static str,
+        refresh_calls: Arc<AtomicUsize>,
+    }
+
+    impl FakeFlow {
+        fn new(oauth_type: &'static str) -> Self {
+            Self {
+                oauth_type,
+                refresh_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl ProviderAuthFlow for FakeFlow {
         fn oauth_type(&self) -> &str {
-            self.0
+            self.oauth_type
         }
         fn default_base_url(&self) -> &str {
             "http://127.0.0.1:9/v1"
@@ -275,21 +339,57 @@ mod tests {
         async fn login(
             &self,
             _request: hya_provider::OAuthLoginRequest,
+            _http: Arc<dyn OAuthHttpClient>,
         ) -> Result<OAuthCredential, OAuthError> {
             Err(OAuthError::Protocol("no login in tests".into()))
         }
         async fn refresh(
             &self,
             credential: &OAuthCredential,
+            _http: Arc<dyn OAuthHttpClient>,
         ) -> Result<OAuthCredential, OAuthError> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
             Ok(OAuthCredential {
                 oauth_type: credential.oauth_type.clone(),
-                access_token: format!("{}-refreshed-by-{}", credential.access_token, self.0),
+                access_token: format!(
+                    "{}-refreshed-by-{}",
+                    credential.access_token, self.oauth_type
+                ),
                 refresh_token: format!("{}-next", credential.refresh_token),
                 expires_at: "2099-01-01T00:00:00Z".into(),
                 account_id: None,
                 id_token: None,
             })
+        }
+    }
+
+    struct SlowFlow;
+
+    #[async_trait::async_trait]
+    impl ProviderAuthFlow for SlowFlow {
+        fn oauth_type(&self) -> &str {
+            "openai-codex"
+        }
+        fn default_base_url(&self) -> &str {
+            "http://127.0.0.1:9/v1"
+        }
+        fn default_model(&self) -> &str {
+            "m"
+        }
+        async fn login(
+            &self,
+            _request: hya_provider::OAuthLoginRequest,
+            _http: Arc<dyn OAuthHttpClient>,
+        ) -> Result<OAuthCredential, OAuthError> {
+            Err(OAuthError::Protocol("no login".into()))
+        }
+        async fn refresh(
+            &self,
+            _credential: &OAuthCredential,
+            _http: Arc<dyn OAuthHttpClient>,
+        ) -> Result<OAuthCredential, OAuthError> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(OAuthError::Timeout("unreachable".into()))
         }
     }
 
@@ -309,16 +409,18 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn api_token_returns_without_refresh() {
+    #[tokio::test]
+    async fn api_token_returns_without_refresh() {
         let dir = tempdir();
         save_token_in(&dir, "anthropic", "sk-test").unwrap();
-        let token = ensure_access_token_in(&dir, "anthropic", &FakeFlow("openai-codex")).unwrap();
-        assert_eq!(token, "sk-test");
+        let token = ensure_access_token_in(&dir, "anthropic", &FakeFlow::new("openai-codex"))
+            .await
+            .unwrap();
+        assert_eq!(token.expose_secret(), "sk-test");
     }
 
-    #[test]
-    fn fresh_oauth_token_returned_as_is() {
+    #[tokio::test]
+    async fn fresh_oauth_token_returned_as_is() {
         let dir = tempdir();
         let far = time::OffsetDateTime::now_utc() + time::Duration::hours(2);
         let expires = far
@@ -337,8 +439,10 @@ mod tests {
             }),
         )
         .unwrap();
-        let token = ensure_access_token_in(&dir, "codex", &FakeFlow("openai-codex")).unwrap();
-        assert_eq!(token, "fresh-access");
+        let token = ensure_access_token_in(&dir, "codex", &FakeFlow::new("openai-codex"))
+            .await
+            .unwrap();
+        assert_eq!(token.expose_secret(), "fresh-access");
     }
 
     #[test]
@@ -371,6 +475,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switching_provider_from_codex_to_grok_refuses_cross_issuer_refresh() {
+        let dir = tempdir();
+        let expired = "2020-01-01T00:00:00Z".to_string();
+        let fresh = (time::OffsetDateTime::now_utc() + time::Duration::hours(2))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+
+        // Live route was constructed for `openai-codex`.
+        let codex_flow = FakeFlow::new("openai-codex");
+
+        // Case 1: Stored auth/<id>.yaml is switched to an expired `grok-build` credential.
+        save_credential_in(
+            &dir,
+            "shared",
+            &AuthCredential::OAuth(OAuthCredential {
+                oauth_type: "grok-build".into(),
+                access_token: "grok-access".into(),
+                refresh_token: "grok-secret-refresh".into(),
+                expires_at: expired.clone(),
+                account_id: None,
+                id_token: None,
+            }),
+        )
+        .unwrap();
+        let err = ensure_access_token_in(&dir, "shared", &codex_flow)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OAuthError::TypeMismatch {
+                    ref provider,
+                    ref expected,
+                    ref actual,
+                } if provider == "shared" && expected == "openai-codex" && actual == "grok-build"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            codex_flow.refresh_calls.load(Ordering::SeqCst),
+            0,
+            "OpenAI Codex flow must never receive a Grok refresh token"
+        );
+
+        // Case 2: Forced refresh after 401 also refuses cross-issuer refresh.
+        let err = force_refresh_access_token_in(&dir, "shared", "grok-access", &codex_flow)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OAuthError::TypeMismatch { .. }), "{err:?}");
+        assert_eq!(codex_flow.refresh_calls.load(Ordering::SeqCst), 0);
+
+        // Case 3: Even a fresh `grok-build` access token is refused on the stale `openai-codex` route.
+        save_credential_in(
+            &dir,
+            "shared",
+            &AuthCredential::OAuth(OAuthCredential {
+                oauth_type: "grok-build".into(),
+                access_token: "grok-fresh-access".into(),
+                refresh_token: "grok-secret-refresh".into(),
+                expires_at: fresh,
+                account_id: None,
+                id_token: None,
+            }),
+        )
+        .unwrap();
+        let err = ensure_access_token_in(&dir, "shared", &codex_flow)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OAuthError::TypeMismatch { .. }), "{err:?}");
+        assert_eq!(codex_flow.refresh_calls.load(Ordering::SeqCst), 0);
+
+        // Case 4: Credential changes from `openai-codex` to `grok-build` *while waiting*
+        // on the single-flight refresh lock (post-lock re-read catches it).
+        save_credential_in(
+            &dir,
+            "shared",
+            &AuthCredential::OAuth(OAuthCredential {
+                oauth_type: "openai-codex".into(),
+                access_token: "codex-stale".into(),
+                refresh_token: "codex-rt".into(),
+                expires_at: expired.clone(),
+                account_id: Some("acct-1".into()),
+                id_token: None,
+            }),
+        )
+        .unwrap();
+        let guard = refresh_lock().lock().await;
+        let waiter_dir = dir.clone();
+        let waiter = tokio::spawn(async move {
+            let flow = FakeFlow::new("openai-codex");
+            let calls = Arc::clone(&flow.refresh_calls);
+            let res = ensure_access_token_in(&waiter_dir, "shared", &flow).await;
+            (res, calls.load(Ordering::SeqCst))
+        });
+        // Give the waiter task time to read the pre-lock Codex credential and park on refresh_lock.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Overwrite auth/shared.yaml with a Grok credential before releasing the lock.
+        save_credential_in(
+            &dir,
+            "shared",
+            &AuthCredential::OAuth(OAuthCredential {
+                oauth_type: "grok-build".into(),
+                access_token: "grok-after-lock".into(),
+                refresh_token: "grok-rt-after-lock".into(),
+                expires_at: expired,
+                account_id: None,
+                id_token: None,
+            }),
+        )
+        .unwrap();
+        drop(guard);
+        let (res, calls) = waiter.await.unwrap();
+        assert!(
+            matches!(res, Err(OAuthError::TypeMismatch { .. })),
+            "expected TypeMismatch after post-lock swap, got {res:?}"
+        );
+        assert_eq!(calls, 0, "must not call codex flow after post-lock swap");
+    }
+
+    #[tokio::test]
+    async fn dropping_in_flight_refresh_future_cancels_immediately() {
+        let dir = tempdir();
+        save_credential_in(
+            &dir,
+            "codex",
+            &AuthCredential::OAuth(OAuthCredential {
+                oauth_type: "openai-codex".into(),
+                access_token: "stale".into(),
+                refresh_token: "rt".into(),
+                expires_at: "2020-01-01T00:00:00Z".into(),
+                account_id: None,
+                id_token: None,
+            }),
+        )
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(25),
+            ensure_access_token_in(&dir, "codex", &SlowFlow),
+        )
+        .await;
+        assert!(cancelled.is_err(), "outer timeout should cancel refresh");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
     async fn concurrent_forced_refreshes_perform_one_network_refresh() {
         let dir = tempdir();
         let expires = (time::OffsetDateTime::now_utc() - time::Duration::hours(1))
@@ -399,26 +649,32 @@ mod tests {
             let task_dir = dir.clone();
             let task_calls = Arc::clone(&network_calls);
             handles.push(tokio::spawn(async move {
-                force_refresh_with(&task_dir, "codex", "stale-t0", move |latest| {
-                    let calls = Arc::clone(&task_calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        // Widen the contention window so slower followers must
-                        // queue behind the refresh instead of racing past it.
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        Ok::<_, OAuthError>(OAuthCredential {
-                            oauth_type: latest.oauth_type,
-                            access_token: format!("rotated-{}", latest.access_token),
-                            refresh_token: format!("rt-next-{}", latest.refresh_token),
-                            expires_at: (time::OffsetDateTime::now_utc()
-                                + time::Duration::hours(2))
-                            .format(&time::format_description::well_known::Rfc3339)
-                            .unwrap(),
-                            account_id: latest.account_id.clone(),
-                            id_token: latest.id_token.clone(),
-                        })
-                    }
-                })
+                force_refresh_with(
+                    &task_dir,
+                    "codex",
+                    "stale-t0",
+                    "openai-codex",
+                    move |latest| {
+                        let calls = Arc::clone(&task_calls);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            // Widen the contention window so slower followers must
+                            // queue behind the refresh instead of racing past it.
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            Ok::<_, OAuthError>(OAuthCredential {
+                                oauth_type: latest.oauth_type,
+                                access_token: format!("rotated-{}", latest.access_token),
+                                refresh_token: format!("rt-next-{}", latest.refresh_token),
+                                expires_at: (time::OffsetDateTime::now_utc()
+                                    + time::Duration::hours(2))
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap(),
+                                account_id: latest.account_id.clone(),
+                                id_token: latest.id_token.clone(),
+                            })
+                        }
+                    },
+                )
                 .await
                 .expect("forced refresh should succeed for every waiter")
             }));
@@ -428,7 +684,11 @@ mod tests {
             tokens.push(handle.await.expect("task join"));
         }
 
-        assert!(tokens.iter().all(|token| token == "rotated-stale-t0"));
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.expose_secret() == "rotated-stale-t0")
+        );
         assert_eq!(network_calls.load(Ordering::SeqCst), 1);
         match load_credential_in(&dir, "codex").unwrap() {
             Some(AuthCredential::OAuth(stored)) => {
@@ -444,8 +704,8 @@ mod tests {
     const CODEX_051: &str = "type: oauth\ntoken: null\noauth_type: openai-codex\naccess_token: codex-access\nrefresh_token: codex-refresh\nexpires_at: 2020-01-01T00:00:00Z\naccount_id: acct-051\nid_token: id.jwt\n";
     const GROK_051: &str = "type: oauth\ntoken: null\noauth_type: grok-build\naccess_token: grok-access\nrefresh_token: grok-refresh\nexpires_at: 2020-01-01T00:00:00Z\naccount_id: null\nid_token: null\n";
 
-    #[test]
-    fn stored_051_credentials_load_and_refresh_through_registered_flow() {
+    #[tokio::test]
+    async fn stored_051_credentials_load_and_refresh_through_registered_flow() {
         let dir = tempdir();
         for (id, body) in [("api", API_051), ("codex", CODEX_051), ("grok", GROK_051)] {
             std::fs::write(dir.join(format!("{id}.yaml")), body).unwrap();
@@ -458,7 +718,10 @@ mod tests {
             );
         }
         assert_eq!(
-            ensure_access_token_in(&dir, "api", &FakeFlow("openai-codex")).unwrap(),
+            ensure_access_token_in(&dir, "api", &FakeFlow::new("openai-codex"))
+                .await
+                .unwrap()
+                .expose_secret(),
             "sk-051"
         );
 
@@ -467,7 +730,7 @@ mod tests {
         // these two types).
         let mut kinds = hya_provider::ProviderKinds::core();
         for oauth_type in ["openai-codex", "grok-build"] {
-            let flow: Arc<dyn ProviderAuthFlow> = Arc::new(FakeFlow(oauth_type));
+            let flow: Arc<dyn ProviderAuthFlow> = Arc::new(FakeFlow::new(oauth_type));
             kinds
                 .register(
                     "test",
@@ -483,15 +746,17 @@ mod tests {
                 panic!("{id} is not an OAuth credential");
             };
             let flow = kinds.auth_flow(&stored.oauth_type).unwrap();
-            let token = ensure_access_token_in(&dir, id, flow.as_ref()).unwrap();
+            let token = ensure_access_token_in(&dir, id, flow.as_ref())
+                .await
+                .unwrap();
             assert_eq!(
-                token,
+                token.expose_secret().as_str(),
                 format!("{access}-refreshed-by-{}", stored.oauth_type)
             );
             let Some(AuthCredential::OAuth(saved)) = load_credential_in(&dir, id).unwrap() else {
                 panic!("{id} lost its OAuth credential");
             };
-            assert_eq!(saved.access_token, token);
+            assert_eq!(saved.access_token.as_str(), token.expose_secret().as_str());
             // A refresh that omits account claims keeps the stored account.
             assert_eq!(saved.account_id, stored.account_id);
         }

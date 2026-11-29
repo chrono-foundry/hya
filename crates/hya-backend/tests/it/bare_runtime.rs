@@ -497,3 +497,124 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     assert_success("hya serve stop", &stopped);
     Ok(())
 }
+
+#[test]
+fn bare_and_pure_propagate_to_oauth_and_models_and_login_validates_provider_id() -> TestResult {
+    let scratch = Scratch::new("hya-bare-oauth-models")?;
+    let cfg_dir = scratch.0.join("config/hya");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::write(
+        cfg_dir.join("config.yaml"),
+        r#"schema_version: 2
+default_model: gw/gpt-5
+providers:
+  gw:
+    kind: openai
+    base_url: https://gw.example.test/v1
+    models:
+      - gpt-5
+      - id: claude-sonnet
+        kind: anthropic
+  claude:
+    kind: anthropic
+    base_url: https://api.anthropic.com/v1
+    models:
+      - claude-opus
+"#,
+    )?;
+
+    // 1. `hya --bare --pure oauth login --provider p --type openai-codex` must
+    //    respect `--bare` and fail before any network request because no OAuth
+    //    provider bundle is loaded in the bare selection.
+    let oauth_bare = scratch
+        .hya()
+        .args([
+            "--bare",
+            "--pure",
+            "oauth",
+            "login",
+            "--provider",
+            "codex",
+            "--type",
+            "openai-codex",
+        ])
+        .output()?;
+    assert!(
+        !oauth_bare.status.success(),
+        "expected bare oauth login to fail without provider bundles: {}",
+        combined_text(&oauth_bare)
+    );
+    let oauth_out = combined_text(&oauth_bare);
+    assert!(
+        oauth_out.contains("unknown OAuth type `openai-codex`")
+            && oauth_out.contains("no OAuth types are registered"),
+        "{oauth_out}"
+    );
+
+    // 2. `hya --bare --pure models` must keep servable `gw/gpt-5` online while
+    //    skipping `gw/claude-sonnet` and marking `claude` unsupported.
+    let models_bare = scratch
+        .hya()
+        .args(["--bare", "--pure", "models"])
+        .output()?;
+    assert_success("hya --bare --pure models", &models_bare);
+    let models_stdout = String::from_utf8_lossy(&models_bare.stdout);
+    let models_stderr = String::from_utf8_lossy(&models_bare.stderr);
+    assert!(
+        models_stdout.contains("gw/gpt-5"),
+        "expected servable openai partition in stdout: {models_stdout}"
+    );
+    assert!(
+        !models_stdout.contains("gw/claude-sonnet"),
+        "unavailable anthropic model override must be skipped: {models_stdout}"
+    );
+    assert!(
+        !models_stdout.contains("claude/claude-opus"),
+        "unavailable anthropic provider must not appear under --bare: {models_stdout}"
+    );
+    assert!(
+        models_stderr.contains("claude-sonnet"),
+        "skipped model should be reported on stderr: {models_stderr}"
+    );
+
+    // 3. `hya login` rejects unsafe provider IDs (path traversal).
+    let bad_login = scratch
+        .hya()
+        .args(["login", "../escape", "sk-secret"])
+        .output()?;
+    assert!(
+        !bad_login.status.success(),
+        "expected traversal provider id to be rejected: {}",
+        combined_text(&bad_login)
+    );
+    assert!(
+        combined_text(&bad_login).contains("invalid provider id"),
+        "{}",
+        combined_text(&bad_login)
+    );
+
+    // 4. Malformed `config.yaml` surfaces parse errors instead of silently
+    //    falling back to default bundle selection.
+    fs::write(
+        cfg_dir.join("config.yaml"),
+        "schema_version: 2\nbundles: [\n",
+    )?;
+    let broken_oauth = scratch
+        .hya()
+        .args([
+            "oauth",
+            "login",
+            "--provider",
+            "p",
+            "--type",
+            "openai-codex",
+        ])
+        .output()?;
+    assert!(!broken_oauth.status.success());
+    let broken_out = combined_text(&broken_oauth);
+    assert!(
+        broken_out.contains("parse hya config.yaml"),
+        "expected config parse error to surface: {broken_out}"
+    );
+    Ok(())
+}

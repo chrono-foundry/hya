@@ -98,9 +98,20 @@ pub fn first_party(selection: &BuiltinBundleSelection) -> anyhow::Result<Provide
 /// bundles.
 ///
 /// # Errors
-/// Same as [`load`].
+/// Same as [`load`], or `config.yaml` cannot be read or parsed.
 pub async fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
-    load(&crate::config::configured_builtin_bundles(), false).await
+    load_for_flags(false, false).await
+}
+
+/// [`load`] honoring global `--bare` and `--pure` flags: `--bare` forces the
+/// empty built-in selection without reading `config.yaml`, else uses the active
+/// `config.yaml` `bundles.builtin`; `--pure` excludes installed bundles.
+///
+/// # Errors
+/// Same as [`load`], or `config.yaml` cannot be read or parsed when `!bare`.
+pub async fn load_for_flags(bare: bool, pure: bool) -> anyhow::Result<Arc<ProviderKinds>> {
+    let selection = crate::builtin_selection(bare)?;
+    load(&selection, pure).await
 }
 
 /// Register the kinds of every installed native ABI v2 bundle that declares

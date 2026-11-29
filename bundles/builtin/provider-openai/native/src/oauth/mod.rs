@@ -9,12 +9,16 @@
 //! - pending is HTTP 403 (not OAuth `authorization_pending`)
 //! - success returns `authorization_code` **and** server-issued PKCE pair
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_provider::{OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow};
+use hya_provider::{
+    OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow,
+};
 use hya_provider_openai_core::oauth_support::{
-    decode_jwt_claims, expires_at_from_secs, http_client, json_str, open_browser, post_form,
+    decode_jwt_claims, expires_at_from_secs, format_upstream_error, json_str, open_browser,
+    post_form, post_json, sanitize_error_code, sanitize_error_detail,
 };
 
 use callback::{bind_callback, wait_for_callback};
@@ -50,17 +54,32 @@ impl ProviderAuthFlow for CodexAuthFlow {
     /// Codex CLI default: device code, printing the URL and code without
     /// opening a browser. `--loopback` runs the localhost PKCE callback and
     /// opens the browser.
-    async fn login(&self, request: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError> {
+    async fn login(
+        &self,
+        request: OAuthLoginRequest,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
         let open = request.browser.unwrap_or(request.loopback);
         if request.loopback {
-            login_openai_codex(request.timeout, open).await
+            login_openai_codex(http.as_ref(), request.timeout, open).await
         } else {
-            login_openai_codex_device(request.timeout, open).await
+            login_openai_codex_device(http.as_ref(), request.timeout, open).await
         }
     }
 
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<OAuthCredential, OAuthError> {
-        refresh_openai_codex(&credential.refresh_token).await
+    async fn refresh(
+        &self,
+        credential: &OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        if credential.oauth_type != OAUTH_TYPE {
+            return Err(OAuthError::TypeMismatch {
+                provider: "?".into(),
+                expected: OAUTH_TYPE.into(),
+                actual: credential.oauth_type.clone(),
+            });
+        }
+        refresh_openai_codex(http.as_ref(), &credential.refresh_token).await
     }
 }
 
@@ -103,12 +122,16 @@ const DEFAULT_REDIRECT_PORT: u16 = 1455;
 const DEFAULT_REDIRECT_PATH: &str = "/auth/callback";
 
 /// Browser loopback PKCE login for openai-codex.
-async fn login_openai_codex(timeout: Duration, open: bool) -> Result<OAuthCredential, OAuthError> {
+async fn login_openai_codex(
+    http: &dyn OAuthHttpClient,
+    timeout: Duration,
+    open: bool,
+) -> Result<OAuthCredential, OAuthError> {
     let redirect_uri =
         format!("http://{DEFAULT_REDIRECT_HOST}:{DEFAULT_REDIRECT_PORT}{DEFAULT_REDIRECT_PATH}");
     let state = generate_state()?;
     let (verifier, challenge) = generate_pkce_pair()?;
-    let listener = bind_callback(DEFAULT_REDIRECT_PORT)?;
+    let listener = bind_callback(DEFAULT_REDIRECT_PORT).await?;
     let authorize_url = build_authorize_url(&redirect_uri, &state, &challenge);
 
     println!(
@@ -119,11 +142,7 @@ async fn login_openai_codex(timeout: Duration, open: bool) -> Result<OAuthCreden
         open_browser(&authorize_url);
     }
 
-    let params = tokio::task::spawn_blocking(move || {
-        wait_for_callback(listener, DEFAULT_REDIRECT_PATH, timeout)
-    })
-    .await
-    .map_err(|e| OAuthError::Protocol(e.to_string()))??;
+    let params = wait_for_callback(listener, DEFAULT_REDIRECT_PATH, timeout).await?;
 
     if params.get("state").map(String::as_str) != Some(state.as_str()) {
         return Err(OAuthError::Protocol(
@@ -131,21 +150,22 @@ async fn login_openai_codex(timeout: Duration, open: bool) -> Result<OAuthCreden
         ));
     }
     if let Some(err) = params.get("error") {
+        let code = sanitize_error_code(err);
         let desc = params
             .get("error_description")
-            .map(String::as_str)
-            .unwrap_or("");
-        return Err(OAuthError::Protocol(format!(
-            "authorization error: {err} {desc}"
-        )));
+            .map(|s| sanitize_error_detail(s))
+            .filter(|s| !s.is_empty());
+        return Err(OAuthError::Protocol(match desc {
+            Some(desc) => format!("authorization error: {code}: {desc}"),
+            None => format!("authorization error: {code}"),
+        }));
     }
     let code = params
         .get("code")
         .ok_or_else(|| OAuthError::Protocol("callback missing authorization code".into()))?;
 
-    let client = http_client()?;
     let token_json = post_form(
-        &client,
+        http,
         TOKEN_URL,
         &[
             ("grant_type", "authorization_code"),
@@ -164,13 +184,13 @@ async fn login_openai_codex(timeout: Duration, open: bool) -> Result<OAuthCreden
 /// Matches official Codex CLI field names and JSON bodies — not RFC 8628 form
 /// encoding.
 async fn login_openai_codex_device(
+    http: &dyn OAuthHttpClient,
     timeout: Duration,
     open: bool,
 ) -> Result<OAuthCredential, OAuthError> {
-    let client = http_client()?;
     // Codex only sends client_id; PKCE is issued by the server on poll success.
     let start = post_json(
-        &client,
+        http,
         &device_code_url(),
         &serde_json::json!({ "client_id": CLIENT_ID }),
     )
@@ -209,26 +229,20 @@ async fn login_openai_codex_device(
                 "timed out waiting for ChatGPT device authorization".into(),
             ));
         }
-        let poll = client
-            .post(device_token_url())
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .json(&serde_json::json!({
-                "device_auth_id": device_auth_id,
-                "user_code": user_code,
-            }))
-            .send()
-            .await
-            .map_err(|e| OAuthError::Network(e.to_string()))?;
-        let status = poll.status();
-        let body = poll
-            .text()
-            .await
-            .map_err(|e| OAuthError::Network(e.to_string()))?;
+        let poll = http
+            .post_json(
+                &device_token_url(),
+                &serde_json::json!({
+                    "device_auth_id": device_auth_id,
+                    "user_code": user_code,
+                }),
+            )
+            .await?;
+        let status = poll.status;
         let json: serde_json::Value =
-            serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+            serde_json::from_str(&poll.body).unwrap_or_else(|_| serde_json::json!({}));
 
-        if status.is_success() {
+        if (200..300).contains(&status) {
             let authorization_code = json_str(&json, "authorization_code")
                 .ok_or_else(|| {
                     OAuthError::Protocol(
@@ -248,7 +262,7 @@ async fn login_openai_codex_device(
         }
 
         // Codex treats 403/404 as "still pending" while the user enters the code.
-        if status.as_u16() == 403 || status.as_u16() == 404 {
+        if status == 403 || status == 404 {
             let code = json
                 .pointer("/error/code")
                 .and_then(|v| v.as_str())
@@ -259,27 +273,23 @@ async fn login_openai_codex_device(
                 || code == "deviceauth_denied"
             {
                 return Err(OAuthError::Protocol(format!(
-                    "device authorization denied: {code}"
+                    "device authorization denied: {}",
+                    sanitize_error_code(code)
                 )));
             }
             tokio::time::sleep(poll_interval).await;
             continue;
         }
 
-        let message = json
-            .pointer("/error/message")
-            .and_then(|v| v.as_str())
-            .or_else(|| json_str(&json, "error_description"))
-            .or_else(|| json_str(&json, "error"))
-            .unwrap_or(body.as_str());
         return Err(OAuthError::Protocol(format!(
-            "device auth failed with status {status}: {message}"
+            "device auth failed ({})",
+            format_upstream_error(status, &poll.body)
         )));
     };
 
     let (authorization_code, code_verifier) = code_success;
     let token_json = post_form(
-        &client,
+        http,
         TOKEN_URL,
         &[
             ("grant_type", "authorization_code"),
@@ -294,10 +304,12 @@ async fn login_openai_codex_device(
 }
 
 /// Refresh an openai-codex access token.
-async fn refresh_openai_codex(refresh_token: &str) -> Result<OAuthCredential, OAuthError> {
-    let client = http_client()?;
+async fn refresh_openai_codex(
+    http: &dyn OAuthHttpClient,
+    refresh_token: &str,
+) -> Result<OAuthCredential, OAuthError> {
     let token_json = post_form(
-        &client,
+        http,
         TOKEN_URL,
         &[
             ("grant_type", "refresh_token"),
@@ -335,40 +347,6 @@ fn parse_interval(payload: &serde_json::Value) -> Option<u64> {
         .get("interval")
         .and_then(|v| v.as_str())
         .and_then(|s| s.trim().parse().ok())
-}
-
-async fn post_json(
-    client: &reqwest::Client,
-    url: &str,
-    body: &serde_json::Value,
-) -> Result<serde_json::Value, OAuthError> {
-    let resp = client
-        .post(url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-    let json: serde_json::Value = serde_json::from_str(&text)
-        .unwrap_or_else(|_| serde_json::json!({ "error": "non_json", "error_description": text }));
-    if status.is_success() {
-        return Ok(json);
-    }
-    let message = json
-        .pointer("/error/message")
-        .and_then(|v| v.as_str())
-        .or_else(|| json_str(&json, "error_description"))
-        .or_else(|| json_str(&json, "error"))
-        .unwrap_or(text.as_str());
-    Err(OAuthError::Protocol(format!(
-        "{url} returned {status}: {message}"
-    )))
 }
 
 fn credential_from_token_response(
@@ -541,5 +519,95 @@ mod tests {
             device_token_url(),
             format!("{DEVICE_API_BASE}/deviceauth/token")
         );
+    }
+
+    struct MockOAuthHttp {
+        calls: std::sync::atomic::AtomicUsize,
+        status: u16,
+        body: String,
+    }
+
+    #[async_trait]
+    impl OAuthHttpClient for MockOAuthHttp {
+        async fn post_form(
+            &self,
+            _url: &str,
+            _form: &[(String, String)],
+        ) -> Result<hya_provider::OAuthHttpResponse, OAuthError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(hya_provider::OAuthHttpResponse {
+                status: self.status,
+                body: self.body.clone(),
+            })
+        }
+
+        async fn post_json(
+            &self,
+            _url: &str,
+            _body: &serde_json::Value,
+        ) -> Result<hya_provider::OAuthHttpResponse, OAuthError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(hya_provider::OAuthHttpResponse {
+                status: self.status,
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_refuses_mismatched_oauth_type_without_network_call() {
+        let http = Arc::new(MockOAuthHttp {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            status: 200,
+            body: "{}".into(),
+        });
+        let grok_cred = OAuthCredential {
+            oauth_type: "grok-build".into(),
+            access_token: "grok-access".into(),
+            refresh_token: "grok-secret-refresh".into(),
+            expires_at: "2020-01-01T00:00:00Z".into(),
+            account_id: None,
+            id_token: None,
+        };
+        let err = CodexAuthFlow
+            .refresh(&grok_cred, Arc::clone(&http) as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OAuthError::TypeMismatch {
+                    ref expected,
+                    ref actual,
+                    ..
+                } if expected == "openai-codex" && actual == "grok-build"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(http.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_bounds_and_sanitizes_upstream_errors() {
+        let http = Arc::new(MockOAuthHttp {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            status: 500,
+            body: "<html>leaked-token=secret-body-echo</html>".into(),
+        });
+        let cred = OAuthCredential {
+            oauth_type: OAUTH_TYPE.into(),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: "2020-01-01T00:00:00Z".into(),
+            account_id: None,
+            id_token: None,
+        };
+        let err = CodexAuthFlow
+            .refresh(&cred, http as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("non_json_response"), "{msg}");
+        assert!(!msg.contains("secret-body-echo"), "{msg}");
     }
 }

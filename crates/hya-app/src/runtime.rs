@@ -49,7 +49,7 @@ pub use crate::bundle_runtime::sidecar;
 ///
 /// Honors the active `config.yaml` [`hya_bundle::BuiltinBundleSelection`].
 pub fn builtin_agent_catalog() -> anyhow::Result<Arc<AgentCatalog>> {
-    builtin_agent_catalog_for(&crate::config::configured_builtin_bundles())
+    builtin_agent_catalog_for(&crate::config::configured_builtin_bundles()?)
 }
 
 /// Agent catalog over the enabled first-party bundles of `selection`.
@@ -310,7 +310,8 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_flags(mut self, flags: RuntimeFlags) -> Self {
         if flags.bare {
-            self.settings.set_builtin_bundles(builtin_selection(true));
+            self.settings
+                .set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
             self.default_agent = None;
         }
         if flags.pure {
@@ -324,10 +325,13 @@ impl RuntimeConfig {
 
 /// The built-in bundle selection of a CLI invocation: the empty set under
 /// `--bare`, else `config.yaml` `bundles.builtin`.
-#[must_use]
-pub fn builtin_selection(bare: bool) -> hya_bundle::BuiltinBundleSelection {
+///
+/// # Errors
+/// Returns an error when `bare` is false and an existing `config.yaml` cannot
+/// be read or parsed.
+pub fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
     if bare {
-        hya_bundle::BuiltinBundleSelection::bare()
+        Ok(hya_bundle::BuiltinBundleSelection::bare())
     } else {
         config::configured_builtin_bundles()
     }

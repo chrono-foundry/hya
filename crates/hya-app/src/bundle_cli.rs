@@ -43,11 +43,10 @@ pub struct CliContribution {
 /// # Errors
 /// A first-party bundle or the installed registry fails to load.
 pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<CliContribution>> {
-    let selection = if bare {
-        BuiltinBundleSelection::bare()
-    } else {
-        crate::config::configured_builtin_bundles()
-    };
+    // CLI subcommand discovery (`hya --help`, read-only `hya workflow info`)
+    // must keep working even when `config.yaml` is malformed; runtime and
+    // provider/OAuth commands surface `configured_builtin_bundles()` errors.
+    let selection = crate::builtin_selection(bare).unwrap_or_default();
     let active = resolve_active_bundles(&selection, pure)
         .await
         .context("resolve active bundle CLI contributions")?;
@@ -90,11 +89,9 @@ pub async fn invoke_read_only_bundle_api(
     bare: bool,
     pure: bool,
 ) -> anyhow::Result<Option<NativeBundleApiReply>> {
-    let selection = if bare {
-        BuiltinBundleSelection::bare()
-    } else {
-        crate::config::configured_builtin_bundles()
-    };
+    // Read-only catalog inspection must remain usable even when runtime
+    // `config.yaml` is malformed.
+    let selection = crate::builtin_selection(bare).unwrap_or_default();
     let active = resolve_active_bundles(&selection, pure)
         .await
         .context("resolve active bundles for read-only CLI command")?;

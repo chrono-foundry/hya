@@ -61,6 +61,17 @@ impl Protocol for GrokBuildProtocol {
         headers
     }
 
+    fn gateway_auth_headers(
+        &self,
+        credential: Option<&RouteCredential>,
+        _purpose: RequestPurpose,
+        _model: Option<&str>,
+    ) -> Vec<RequestHeader> {
+        // Scope `x-xai-*` / `x-grok-*` session headers strictly to Grok
+        // partitions; foreign gateways receive only the standard bearer token.
+        bearer_header(credential).into_iter().collect()
+    }
+
     fn compaction(&self) -> Option<&dyn CompactWire> {
         Some(&ResponsesCompactWire)
     }

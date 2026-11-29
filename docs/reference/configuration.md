@@ -103,10 +103,10 @@ providers:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `kind` | `string` | Required protocol: `openai` (alias `openai-compatible`, `openai-completion`) from the core, or a kind of an enabled provider bundle: `anthropic` (`hya/provider-anthropic`), `google` (`hya/provider-google`), `openai-response` or `openai-codex` (`hya/provider-openai`), `grok-build` (`hya/provider-grok`). A kind no enabled bundle provides leaves the provider unsupported ([Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)). |
+| `kind` | `string` | Required protocol: `openai` (alias `openai-compatible`, `openai-completion`) from the core, or a kind of an enabled provider bundle: `anthropic` (`hya/provider-anthropic`), `google` (`hya/provider-google`), `openai-response` or `openai-codex` (`hya/provider-openai`), `grok-build` (`hya/provider-grok`). A provider whose top-level `kind` (or saved OAuth credential's `oauth_type`) is not provided by any enabled bundle is marked unsupported; a per-model `kind` override targeting an unavailable bundle skips only that model while keeping the provider's other servable partitions online ([Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)). Protocol-specific CLI/session headers (Grok `x-xai-*` / `x-grok-*` and Codex `chatgpt-account-id`) are scoped strictly to partitions matching the provider's own `kind` or saved OAuth credential type and are never leaked onto foreign mixed-protocol gateway partitions. |
 | `base_url` | `string` | Base HTTP(S) URL of the provider API. |
-| `api_key` | `string` | Optional inline key, `"{env:VAR_NAME}"`, or `"{file:/abs/path}"`. Overridden if a key is saved in `~/.config/hya/auth/<id>.yaml` via `hya login` or `/key`. |
-| `models` | `list` | List of model ID strings or override objects (`{id, name?, limit?: {context?, output?}, reasoning?, modalities?: {input?: [...]}}`). If empty/omitted, Hya fetches `<base_url>/models` into the local model cache. |
+| `api_key` | `string` | Optional inline key, `"{env:VAR_NAME}"`, or `"{file:/abs/path}"`. Overridden if a key is saved in `~/.config/hya/auth/<id>.yaml` via `hya login` or `/key`. Stored OAuth credentials verify their `oauth_type` on every refresh and refuse cross-issuer token transmission until routes reload. |
+| `models` | `list` | List of model ID strings or override objects (`{id, kind?, name?, limit?: {context?, output?}, reasoning?, modalities?: {input?: [...]}}`). If empty/omitted, Hya fetches `<base_url>/models` into the local model cache. |
 
 ---
 

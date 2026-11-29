@@ -22,7 +22,9 @@ use crate::bundle_runtime::source::{bundle_schema_claims, prepared_static_bundle
 /// Load every enabled, present first-party runtime bundle using the active
 /// `config.yaml` [`hya_bundle::BuiltinBundleSelection`].
 pub fn first_party_catalogs() -> Result<Vec<PreparedCatalog>, CoreError> {
-    first_party_catalogs_for(&crate::config::configured_builtin_bundles())
+    let selection = crate::config::configured_builtin_bundles()
+        .map_err(|error| CoreError::Invalid(error.to_string()))?;
+    first_party_catalogs_for(&selection)
 }
 
 /// Load every enabled, present first-party bundle the runtime catalog composes

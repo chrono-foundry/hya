@@ -3,13 +3,23 @@
 //! The host stores credentials and runs the single-flight refresh; a flow
 //! only talks to its OAuth endpoints.
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use thiserror::Error;
 
+/// Maximum OAuth HTTP response body accepted from an upstream authorization
+/// server (1 MiB). Prevents an abusive upstream from exhausting memory.
+const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// OAuth credential bundle stored under `auth/<provider>.yaml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a manual [`fmt::Debug`] that redacts secret token fields so
+/// credentials cannot leak into logs, panics, or error diagnostics.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthCredential {
     /// OAuth type of the flow that produced this bundle (`openai-codex`, …).
     pub oauth_type: String,
@@ -23,6 +33,19 @@ pub struct OAuthCredential {
     pub account_id: Option<String>,
     /// OpenID id_token (not used as the API bearer).
     pub id_token: Option<String>,
+}
+
+impl fmt::Debug for OAuthCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthCredential")
+            .field("oauth_type", &self.oauth_type)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Errors from OAuth login, refresh, or credential loading.
@@ -39,6 +62,19 @@ pub enum OAuthError {
         oauth_type: String,
         /// Short reason shown in the error message.
         reason: String,
+    },
+    /// Stored credential's `oauth_type` changed after this route was built;
+    /// refusing cross-issuer token transmission until routes reload.
+    #[error(
+        "OAuth credential type for provider '{provider}' changed from '{expected}' to '{actual}'; reload provider routes before refreshing"
+    )]
+    TypeMismatch {
+        /// Config/auth provider id.
+        provider: String,
+        /// OAuth type bound to the active route / flow.
+        expected: String,
+        /// OAuth type currently stored on disk.
+        actual: String,
     },
     /// Token is valid but the subscription cannot call the API.
     #[error(
@@ -82,6 +118,111 @@ impl OAuthError {
     }
 }
 
+/// Result of one host-executed OAuth HTTP request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthHttpResponse {
+    /// HTTP status code (e.g. `200`, `400`, `403`).
+    pub status: u16,
+    /// Bounded UTF-8 response body text.
+    pub body: String,
+}
+
+/// Host-provided HTTP transport for OAuth flows ([`ProviderAuthFlow`]).
+///
+/// The host owns the TLS stack and `reqwest::Client` so provider `cdylib`
+/// bundles do not each link a duplicate `reqwest` + `rustls` stack.
+#[async_trait]
+pub trait OAuthHttpClient: Send + Sync {
+    /// Send an `application/x-www-form-urlencoded` POST with `Accept: application/json`.
+    async fn post_form(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+    ) -> Result<OAuthHttpResponse, OAuthError>;
+
+    /// Send an `application/json` POST with `Accept: application/json`.
+    async fn post_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<OAuthHttpResponse, OAuthError>;
+}
+
+/// Host [`OAuthHttpClient`] backed by `reqwest` (30 s timeout, no redirects,
+/// bounded response body).
+pub struct ReqwestOAuthHttpClient {
+    client: reqwest::Client,
+}
+
+impl ReqwestOAuthHttpClient {
+    /// Build a new OAuth HTTP client (30 s timeout, redirects disabled).
+    ///
+    /// # Errors
+    /// [`OAuthError::Network`] when the underlying HTTP client cannot be built.
+    pub fn new() -> Result<Self, OAuthError> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| OAuthError::Network(e.to_string()))?;
+        Ok(Self { client })
+    }
+
+    async fn read_bounded(resp: reqwest::Response) -> Result<OAuthHttpResponse, OAuthError> {
+        let status = resp.status().as_u16();
+        let mut bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| OAuthError::Network(e.to_string()))?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_OAUTH_RESPONSE_BYTES {
+                return Err(OAuthError::Protocol(format!(
+                    "OAuth upstream response exceeded {MAX_OAUTH_RESPONSE_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(OAuthHttpResponse { status, body })
+    }
+}
+
+#[async_trait]
+impl OAuthHttpClient for ReqwestOAuthHttpClient {
+    async fn post_form(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+    ) -> Result<OAuthHttpResponse, OAuthError> {
+        let resp = self
+            .client
+            .post(url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .form(form)
+            .send()
+            .await
+            .map_err(|e| OAuthError::Network(e.to_string()))?;
+        Self::read_bounded(resp).await
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<OAuthHttpResponse, OAuthError> {
+        let resp = self
+            .client
+            .post(url)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| OAuthError::Network(e.to_string()))?;
+        Self::read_bounded(resp).await
+    }
+}
+
 /// Options of one interactive login.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OAuthLoginRequest {
@@ -107,8 +248,40 @@ pub trait ProviderAuthFlow: Send + Sync {
     fn supports_loopback(&self) -> bool {
         false
     }
-    /// Run the interactive login and return the new credential.
-    async fn login(&self, request: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError>;
-    /// Mint a fresh credential from `credential`'s refresh token.
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<OAuthCredential, OAuthError>;
+    /// Run the interactive login using `http` and return the new credential.
+    async fn login(
+        &self,
+        request: OAuthLoginRequest,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError>;
+    /// Mint a fresh credential from `credential`'s refresh token using `http`.
+    async fn refresh(
+        &self,
+        credential: &OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_credential_debug_redacts_all_secret_tokens() {
+        let cred = OAuthCredential {
+            oauth_type: "openai-codex".into(),
+            access_token: "secret-access-token-xyz".into(),
+            refresh_token: "secret-refresh-token-abc".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            account_id: Some("acct-123".into()),
+            id_token: Some("secret-id-token-jwt".into()),
+        };
+        let rendered = format!("{cred:?}");
+        assert!(rendered.contains("openai-codex"), "{rendered}");
+        assert!(rendered.contains("acct-123"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("secret-access-token-xyz"), "{rendered}");
+        assert!(!rendered.contains("secret-refresh-token-abc"), "{rendered}");
+        assert!(!rendered.contains("secret-id-token-jwt"), "{rendered}");
+    }
 }

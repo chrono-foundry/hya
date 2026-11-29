@@ -141,7 +141,7 @@ impl HeadlessRuntime {
         pure: bool,
     ) -> anyhow::Result<Self> {
         let explicit_model = model.is_some();
-        let selection = hya_app::builtin_selection(bare);
+        let selection = hya_app::builtin_selection(bare)?;
         let kinds = std::sync::Arc::new(hya_provider::ProviderKinds::core());
         let mut runtime = hya_app::offline_runtime(model, false, kinds)
             .with_flags(hya_app::RuntimeFlags { bare, pure });

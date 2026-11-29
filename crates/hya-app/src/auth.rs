@@ -3,14 +3,17 @@
 //! Supports plain API tokens (`token: ...`) and OAuth bundles
 //! (`type: oauth` with access/refresh/expiry fields).
 
-use std::path::{Path, PathBuf};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub use hya_provider::OAuthCredential;
 
 /// On-disk auth document for one provider id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Implements a manual [`fmt::Debug`] that redacts secret tokens.
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthCredential {
     /// Static API key / pasted bearer token.
     Api {
@@ -19,6 +22,47 @@ pub enum AuthCredential {
     },
     /// OAuth subscription credential with refresh support.
     OAuth(OAuthCredential),
+}
+
+impl fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api { .. } => f.debug_struct("Api").field("token", &"[REDACTED]").finish(),
+            Self::OAuth(oauth) => f.debug_tuple("OAuth").field(oauth).finish(),
+        }
+    }
+}
+
+/// Validate that `provider` is a safe single-segment auth filename stem
+/// (no path separators, traversal segments, leading dot, whitespace, or
+/// control characters).
+///
+/// # Errors
+/// Returns [`std::io::ErrorKind::InvalidInput`] when `provider` is unsafe.
+pub fn validate_provider_id(provider: &str) -> std::io::Result<()> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid provider id '{provider}'"),
+        )
+    };
+    if provider.is_empty()
+        || provider.starts_with('.')
+        || provider.contains("..")
+        || provider.contains('/')
+        || provider.contains('\\')
+        || provider.contains('\0')
+        || provider
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(invalid());
+    }
+    let mut components = Path::new(provider).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(invalid()),
+    }
 }
 
 impl AuthCredential {
@@ -142,6 +186,7 @@ pub fn save_credential_in(
     provider: &str,
     credential: &AuthCredential,
 ) -> std::io::Result<()> {
+    validate_provider_id(provider)?;
     std::fs::create_dir_all(dir)?;
     let file = AuthFile::from_credential(credential);
     let body = serde_norway::to_string(&file).map_err(std::io::Error::other)?;
@@ -179,6 +224,7 @@ pub fn list_tokens_in(dir: &Path) -> std::io::Result<Vec<String>> {
 
 /// Remove the credential file for `provider` under `dir`.
 pub fn remove_token_in(dir: &Path, provider: &str) -> std::io::Result<bool> {
+    validate_provider_id(provider)?;
     match std::fs::remove_file(dir.join(format!("{provider}.yaml"))) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -202,6 +248,7 @@ pub fn load_token_in(dir: &Path, provider: &str) -> std::io::Result<Option<Strin
 /// # Errors
 /// Returns I/O or YAML failures, or an incomplete credential document.
 pub fn load_credential_in(dir: &Path, provider: &str) -> std::io::Result<Option<AuthCredential>> {
+    validate_provider_id(provider)?;
     let path = dir.join(format!("{provider}.yaml"));
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
@@ -355,5 +402,58 @@ mod tests {
         ));
         std::fs::write(dir.join("malformed.yaml"), "token: [\n").unwrap();
         assert!(load_credential_in(&dir, "malformed").is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_provider_ids_for_save_load_and_remove() {
+        let dir = tempdir();
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "bad..id",
+            "has space",
+            "tab\tid",
+            "nul\0id",
+        ] {
+            let err = save_token_in(&dir, bad, "sk-test").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "save {bad:?}");
+            let err = load_credential_in(&dir, bad).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "load {bad:?}");
+            let err = remove_token_in(&dir, bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "remove {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_credential_debug_redacts_api_and_oauth_secrets() {
+        let api = AuthCredential::Api {
+            token: "sk-super-secret-api".into(),
+        };
+        let rendered = format!("{api:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("sk-super-secret-api"), "{rendered}");
+
+        let oauth = AuthCredential::OAuth(OAuthCredential {
+            oauth_type: "openai-codex".into(),
+            access_token: "at-secret".into(),
+            refresh_token: "rt-secret".into(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+            account_id: Some("acct-1".into()),
+            id_token: Some("id-secret".into()),
+        });
+        let rendered = format!("{oauth:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("at-secret"), "{rendered}");
+        assert!(!rendered.contains("rt-secret"), "{rendered}");
+        assert!(!rendered.contains("id-secret"), "{rendered}");
     }
 }
