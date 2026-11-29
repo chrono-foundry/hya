@@ -1378,7 +1378,6 @@ dependencies = [
  "hya-bundle",
  "hya-bundle-tooling",
  "hya-engine",
- "hya-plugin-claude",
  "hya-proto",
  "hya-provider",
  "hya-relay",
@@ -1423,13 +1422,24 @@ dependencies = [
 name = "hya-bundle-tooling"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "axum 0.7.9",
+ "clap",
+ "futures",
+ "hya-api",
  "hya-app",
  "hya-bundle",
  "hya-engine",
+ "hya-plugin-claude",
  "hya-proto",
  "hya-server",
+ "hya-version",
+ "reqwest",
+ "semver",
+ "serde_json",
  "sevenz-rust2",
  "sha2",
+ "tempfile",
  "tokio",
 ]
 

@@ -1,3 +1,6 @@
+//! The `hya bundle` command line: install, remove, enable, list, search,
+//! inspect, pack, and verify bundles. The `hya` entry dispatches to [`run`].
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -7,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
+use futures::future::BoxFuture;
 use hya_app::bundle_registry::{
     BundleInstallAction, BundleInstallPlan, BundleRegistry, BundleRegistryError,
     LoadedBundleRegistryRecord, NamespaceInstallPolicy,
@@ -16,17 +20,18 @@ use hya_bundle::{
     Bundle, BundleSource, PreparedCatalog, PreparedProcessKind, SourceFile, inspect_public_package,
     prepare_package,
 };
-use hya_bundle_tooling::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
-use hya_bundle_tooling::{PublicPackageInspection, write_public_package};
 use hya_server::BundleListing;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+use crate::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
+use crate::{PublicPackageInspection, write_public_package};
 
 /// Where a bundle command reads or writes: `--user` (the installed-bundle
 /// registry, the default for install/remove/verify) or `--project`
 /// (`.hya/bundles` under the current directory). `list` and `info` show every
 /// scope unless one is named.
 #[derive(Args, Clone, Copy, Debug, Default)]
-pub(crate) struct ScopeArgs {
+pub struct ScopeArgs {
     /// Project scope: bundle source directories under `./.hya/bundles`.
     #[arg(long, conflicts_with = "user")]
     project: bool,
@@ -73,8 +78,9 @@ impl ScopeArgs {
     }
 }
 
+/// `hya bundle` subcommands.
 #[derive(Subcommand)]
-pub(crate) enum BundleCommand {
+pub enum BundleCommand {
     /// Install a bundle package or a Claude Code plugin source. Asks for
     /// confirmation unless `-y` is given.
     Install {
@@ -89,6 +95,7 @@ pub(crate) enum BundleCommand {
         /// same-bundle downgrades instead of failing.
         #[arg(long)]
         overwrite: bool,
+        /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
         /// Install without asking for confirmation.
@@ -96,13 +103,20 @@ pub(crate) enum BundleCommand {
         yes: bool,
     },
     /// Enable a bundle globally.
-    Enable { name: String },
+    Enable {
+        /// Bundle id, for example `acme/tools`.
+        name: String,
+    },
     /// Disable a bundle globally; disabled bundles publish no components.
-    Disable { name: String },
+    Disable {
+        /// Bundle id, for example `acme/tools`.
+        name: String,
+    },
     /// Refresh edited bundles and config in the running backend.
     Refresh,
     /// List bundles with their scope (builtin, user, project).
     List {
+        /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
     },
@@ -113,6 +127,7 @@ pub(crate) enum BundleCommand {
         /// (case-insensitive).
         #[arg(value_name = "QUERY", value_parser = parse_search_query)]
         query: String,
+        /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
     },
@@ -121,6 +136,7 @@ pub(crate) enum BundleCommand {
     Remove {
         /// Bundle id, for example `acme/tools`.
         name: String,
+        /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
         /// Remove without asking for confirmation.
@@ -152,6 +168,7 @@ pub(crate) enum BundleCommand {
         /// `initialize` (matching declared tools/hooks/apis) and `shutdown`.
         #[arg(long)]
         protocol_smoke: bool,
+        /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
     },
@@ -169,6 +186,7 @@ pub(crate) enum BundleCommand {
             conflicts_with = "name"
         )]
         file: Option<PathBuf>,
+        /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
     },
@@ -176,6 +194,7 @@ pub(crate) enum BundleCommand {
     Schema {
         /// Bundle id, or a path to a `.hyabundle` package file.
         name: String,
+        /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
     },
@@ -191,9 +210,31 @@ fn parse_search_query(value: &str) -> Result<String, String> {
     }
 }
 
-/// `db`: the backend database whose running daemon `install` activates the
-/// bundle in.
-pub(crate) async fn run(command: BundleCommand, db: String) -> anyhow::Result<()> {
+/// The backend serving a database, as the `hya` entry discovers it.
+#[derive(Clone, Debug)]
+pub struct RunningBackend {
+    /// Base URL a local client connects to.
+    pub url: String,
+    /// Server process id.
+    pub pid: u32,
+}
+
+/// Find the running backend of a database (`db`), if one answers.
+pub type FindBackend = dyn for<'a> Fn(&'a str) -> BoxFuture<'a, Option<RunningBackend>> + Sync;
+
+/// Run one `hya bundle` subcommand.
+///
+/// `db`: the backend database whose running daemon (found by `find_backend`)
+/// `install` activates the bundle in and `enable`, `disable`, `remove`, and
+/// `refresh` refresh.
+///
+/// # Errors
+/// The subcommand fails; the message says why.
+pub async fn run(
+    command: BundleCommand,
+    db: String,
+    find_backend: &FindBackend,
+) -> anyhow::Result<()> {
     match command {
         BundleCommand::Install {
             package,
@@ -201,13 +242,26 @@ pub(crate) async fn run(command: BundleCommand, db: String) -> anyhow::Result<()
             overwrite,
             scope,
             yes,
-        } => install_dispatch(package, claude, policy(overwrite), scope.target(), yes, &db).await,
-        BundleCommand::Enable { name } => set_enabled(&name, true, &db).await,
-        BundleCommand::Disable { name } => set_enabled(&name, false, &db).await,
-        BundleCommand::Refresh => refresh_daemon(&db, None).await,
+        } => {
+            install_dispatch(
+                package,
+                claude,
+                policy(overwrite),
+                scope.target(),
+                yes,
+                &db,
+                find_backend,
+            )
+            .await
+        }
+        BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
+        BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
+        BundleCommand::Refresh => refresh_daemon(&db, None, find_backend).await,
         BundleCommand::List { scope } => list(scope.filter()).await,
         BundleCommand::Search { query, scope } => search(&query, scope.filter()).await,
-        BundleCommand::Remove { name, scope, yes } => remove(&name, scope.target(), yes, &db).await,
+        BundleCommand::Remove { name, scope, yes } => {
+            remove(&name, scope.target(), yes, &db, find_backend).await
+        }
         BundleCommand::Pack { source, output } => pack(&source, &output),
         BundleCommand::Verify {
             package,
@@ -246,18 +300,27 @@ pub(crate) async fn run(command: BundleCommand, db: String) -> anyhow::Result<()
     }
 }
 
-async fn set_enabled(bundle_id: &str, enabled: bool, db: &str) -> anyhow::Result<()> {
+async fn set_enabled(
+    bundle_id: &str,
+    enabled: bool,
+    db: &str,
+    find_backend: &FindBackend,
+) -> anyhow::Result<()> {
     bundle_admin::set_enabled(bundle_id, enabled).await?;
     println!(
         "{} {bundle_id}",
         if enabled { "enabled" } else { "disabled" }
     );
-    refresh_daemon(db, Some(bundle_id)).await
+    refresh_daemon(db, Some(bundle_id), find_backend).await
 }
 
 /// Ask the running backend to refresh the base and the current Project now.
-async fn refresh_daemon(db: &str, bundle_id: Option<&str>) -> anyhow::Result<()> {
-    if let Some(found) = crate::daemon::running(db).await {
+async fn refresh_daemon(
+    db: &str,
+    bundle_id: Option<&str>,
+    find_backend: &FindBackend,
+) -> anyhow::Result<()> {
+    if let Some(found) = find_backend(db).await {
         let refreshed = reqwest::Client::new()
             .post(format!("{}/v2/bundles:refresh", found.url))
             .json(&serde_json::json!({ "directory": std::env::current_dir()
@@ -317,12 +380,13 @@ async fn install_dispatch(
     scope: Scope,
     yes: bool,
     db: &str,
+    find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
     match (package, claude) {
-        (Some(package), None) => install(&package, policy, scope, yes, db).await,
+        (Some(package), None) => install(&package, policy, scope, yes, db, find_backend).await,
         (None, Some(source)) => {
             let staged = stage_claude_source(&source).await?;
-            let result = install(&staged, policy, scope, yes, db).await;
+            let result = install(&staged, policy, scope, yes, db, find_backend).await;
             if let Err(error) = fs::remove_file(&staged) {
                 eprintln!(
                     "hya: could not remove staged claude package {} ({error})",
@@ -450,12 +514,18 @@ async fn self_check(public: &PublicPackageInspection) -> anyhow::Result<()> {
 /// After an install: ask the running backend of `db` to refresh its bundle
 /// catalog now and require the installed bundle (`id` at `digest`) to be
 /// published. Without a running backend it loads at the next start.
-async fn prove_activation(db: &str, scope: Scope, id: &str, digest: &str) -> anyhow::Result<()> {
+async fn prove_activation(
+    db: &str,
+    scope: Scope,
+    id: &str,
+    digest: &str,
+    find_backend: &FindBackend,
+) -> anyhow::Result<()> {
     let disabled = match bundle_admin::existing_registry().await? {
         Some(registry) => registry.disabled_bundle_ids().await?.contains(id),
         None => false,
     };
-    let Some(found) = crate::daemon::running(db).await else {
+    let Some(found) = find_backend(db).await else {
         if disabled {
             println!("activation: installed, disabled");
         } else {
@@ -643,6 +713,7 @@ async fn install(
     scope: Scope,
     yes: bool,
     db: &str,
+    find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
     let public = bundle_admin::inspect_installable(package)?;
     self_check(&public).await?;
@@ -665,7 +736,7 @@ async fn install(
             identity.version,
             scope.as_str()
         );
-        return prove_activation(db, scope, &identity.id, &digest).await;
+        return prove_activation(db, scope, &identity.id, &digest, find_backend).await;
     }
     let mut summary = format!(
         "Install {} {} ({}) into {} scope\n  target: {}\n  action: {}\n",
@@ -717,7 +788,7 @@ async fn install(
         ),
         (None, None) => println!("{action} {} {}", identity.id, identity.version),
     }
-    prove_activation(db, scope, &identity.id, &digest).await
+    prove_activation(db, scope, &identity.id, &digest, find_backend).await
 }
 
 /// Deterministically pack a bundle source directory into a public `.hyabundle` archive.
@@ -1997,7 +2068,13 @@ fn info_first_party(bundle_id: &str) -> anyhow::Result<()> {
     .into())
 }
 
-async fn remove(bundle_id: &str, scope: Scope, yes: bool, db: &str) -> anyhow::Result<()> {
+async fn remove(
+    bundle_id: &str,
+    scope: Scope,
+    yes: bool,
+    db: &str,
+    find_backend: &FindBackend,
+) -> anyhow::Result<()> {
     let project = match scope {
         Scope::User => None,
         Scope::Project => Some(project_dir()?),
@@ -2037,7 +2114,7 @@ async fn remove(bundle_id: &str, scope: Scope, yes: bool, db: &str) -> anyhow::R
             println!("removed {bundle_id} scope=project path={}", path.display());
         }
     }
-    refresh_daemon(db, Some(bundle_id)).await
+    refresh_daemon(db, Some(bundle_id), find_backend).await
 }
 
 /// Print the URI-scheme extensions one bundle declares, one
@@ -2275,6 +2352,12 @@ fn hex_digest(digest: &[u8; 32]) -> String {
 mod refresh_tests {
     #![allow(clippy::unwrap_used)]
 
+    use futures::future::BoxFuture;
+
+    fn no_backend(_db: &str) -> BoxFuture<'_, Option<super::RunningBackend>> {
+        Box::pin(async { None })
+    }
+
     fn listing(
         id: &str,
         scope: &str,
@@ -2310,10 +2393,14 @@ mod refresh_tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("hya.db");
-        super::run(super::BundleCommand::Refresh, db.to_str().unwrap().into())
-            .await
-            .unwrap();
-        assert!(crate::daemon::running(db.to_str().unwrap()).await.is_none() && !db.exists());
+        super::run(
+            super::BundleCommand::Refresh,
+            db.to_str().unwrap().into(),
+            &no_backend,
+        )
+        .await
+        .unwrap();
+        assert!(!db.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2339,47 +2426,45 @@ mod refresh_tests {
             std::env::temp_dir().join(format!("hya-cli-refresh-{}", hya_proto::SessionId::new()));
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("hya.db");
-        let owner = hya_store::SessionStore::connect_runtime(db.to_str().unwrap())
-            .await
-            .unwrap();
-        let paths = crate::db_lock::paths(db.to_str().unwrap()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = axum::Router::new()
-            .route(
-                "/v2/health",
-                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok":true})) }),
-            )
-            .route(
-                "/v2/bundles:refresh",
-                axum::routing::post(
-                    |axum::Json(req): axum::Json<serde_json::Value>| async move {
-                        assert_eq!(
-                            req["directory"],
-                            std::env::current_dir().unwrap().to_string_lossy().as_ref()
-                        );
-                        axum::Json(hya_api::v2::RefreshBundlesResponse {
-                            scope: "global".into(),
-                            generation: 1,
-                            bundles: Vec::new(),
-                            errors: vec![hya_api::v2::BundleRefreshError {
-                                bundle_id: "alpha".into(),
-                                message: "alpha failed to initialize".into(),
-                            }],
-                        })
-                    },
-                ),
-            );
+        let app = axum::Router::new().route(
+            "/v2/bundles:refresh",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        req["directory"],
+                        std::env::current_dir().unwrap().to_string_lossy().as_ref()
+                    );
+                    axum::Json(hya_api::v2::RefreshBundlesResponse {
+                        scope: "global".into(),
+                        generation: 1,
+                        bundles: Vec::new(),
+                        errors: vec![hya_api::v2::BundleRefreshError {
+                            bundle_id: "alpha".into(),
+                            message: "alpha failed to initialize".into(),
+                        }],
+                    })
+                },
+            ),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        std::fs::write(
-            &paths.discovery,
-            serde_json::to_vec(&serde_json::json!({"url":url,"pid":std::process::id(),"version":"test","startedAt":0})).unwrap(),
+        let result = super::run(
+            super::BundleCommand::Refresh,
+            db.to_str().unwrap().into(),
+            &move |_| {
+                let url = url.clone();
+                Box::pin(async move {
+                    Some(super::RunningBackend {
+                        url,
+                        pid: std::process::id(),
+                    })
+                })
+            },
         )
-        .unwrap();
-        let result = super::run(super::BundleCommand::Refresh, db.to_str().unwrap().into()).await;
+        .await;
         server.abort();
         let _ = server.await;
-        drop(owner);
         std::fs::remove_dir_all(root).unwrap();
         assert!(
             result
@@ -2426,7 +2511,7 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
             ],
         );
         let pkg = dir.join("decl-demo.hyabundle");
-        let bytes = hya_bundle_tooling::write_public_package(&source).unwrap();
+        let bytes = crate::write_public_package(&source).unwrap();
         std::fs::write(&pkg, &bytes).unwrap();
 
         let info = super::format_info_file(&pkg).unwrap();
@@ -2601,14 +2686,16 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
             super::Scope::User,
             true,
             "",
+            &no_backend,
         )
         .await
         .unwrap_err()
         .to_string();
-        let neither = super::install_dispatch(None, None, p, super::Scope::User, true, "")
-            .await
-            .unwrap_err()
-            .to_string();
+        let neither =
+            super::install_dispatch(None, None, p, super::Scope::User, true, "", &no_backend)
+                .await
+                .unwrap_err()
+                .to_string();
         assert!(both.contains("not both") && neither.contains("requires a bundle package"));
     }
 

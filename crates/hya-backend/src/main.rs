@@ -15,7 +15,6 @@ mod agent_cmd;
 mod auth_cmd;
 mod bridge;
 mod bundle_cli;
-mod bundle_cmd;
 mod cli_args;
 mod daemon;
 mod db_lock;
@@ -886,7 +885,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Agent { command }) => agent_cmd::run(command, bare),
         Some(Command::Bundle { command }) => {
-            bundle_cmd::run(command, absolute_db(resolve_interactive_db(&db))).await
+            hya_bundle_tooling::cli::run(
+                command,
+                absolute_db(resolve_interactive_db(&db)),
+                &daemon::find_backend,
+            )
+            .await
         }
         Some(Command::Models {
             provider,

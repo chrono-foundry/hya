@@ -2,9 +2,9 @@ use clap::{Parser, Subcommand};
 
 use crate::agent_cmd::AgentCommand;
 use crate::auth_cmd::OauthCommand;
-use crate::bundle_cmd::BundleCommand;
 use crate::proxy_cmd::ProxyArgs;
 use crate::relay_doctor::RelayCommand;
+use hya_bundle_tooling::cli::BundleCommand;
 
 #[derive(Parser)]
 #[command(
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn parses_update_and_bundle_subcommands_and_rejects_invalid_combinations() {
-        use crate::bundle_cmd::BundleCommand;
+        use hya_bundle_tooling::cli::BundleCommand;
         use hya_updater::cli::UpdateCommand;
 
         assert!(matches!(
