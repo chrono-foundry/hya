@@ -444,13 +444,17 @@ impl HookChain {
         permits
     }
 
-    /// `turn.stop` observers, awaited in order.
-    pub async fn turn_stop(&self, input: NativeTurnStopInput) {
+    /// `turn.stop` observers, awaited in order; `true` when one held back
+    /// work of its own.
+    pub async fn turn_stop(&self, input: NativeTurnStopInput) -> bool {
+        let mut held = false;
         for hook in self.matching(HookPoint::TurnStop) {
-            if let Err(error) = hook.turn_stop(input.clone()).await {
-                warn(hook.as_ref(), "turn.stop", &error);
+            match hook.turn_stop(input.clone()).await {
+                Ok(stopped) => held |= stopped,
+                Err(error) => warn(hook.as_ref(), "turn.stop", &error),
             }
         }
+        held
     }
 
     /// `session.close.before`: latest entry first; the first error refuses.

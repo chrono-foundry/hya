@@ -404,13 +404,16 @@ async fn client_turns_on_members_are_refused_and_stops_follow_the_user() {
         host.running.lock().unwrap().contains(&member.session)
     })
     .await;
-    hooks
-        .turn_stop(NativeTurnStopInput {
-            session: root,
-            cause: FinishCause::UserCancel,
-        })
-        .await
-        .unwrap();
+    assert!(
+        hooks
+            .turn_stop(NativeTurnStopInput {
+                session: root,
+                cause: FinishCause::UserCancel,
+            })
+            .await
+            .unwrap(),
+        "stopping a live member takes effect"
+    );
     assert!(supervisor.member_stopped_by_user(member.session));
     assert_eq!(
         host.transient(

@@ -1673,3 +1673,36 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         assert_eq!((after_child, after_root), (before_child, before_root));
     }
 }
+
+/// Holds work of its own on every `turn.stop`, like a bundle with a member
+/// that owes a turn.
+struct HoldingStop;
+
+#[async_trait]
+impl hya_runtime_abi::NativeHook for HoldingStop {
+    fn id(&self) -> &str {
+        "holding-stop"
+    }
+    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+        &[hya_runtime_abi::HookPoint::TurnStop]
+    }
+    async fn turn_stop(
+        &self,
+        _input: hya_runtime_abi::NativeTurnStopInput,
+    ) -> Result<bool, hya_runtime_abi::HostError> {
+        Ok(true)
+    }
+}
+
+/// A stop that only held a hook's own work still took effect.
+#[tokio::test]
+async fn a_stop_that_held_only_hook_work_reports_it_took_effect() {
+    let (engine, _agent, _provider) = engine_with_script().await;
+    let session = make_session(&engine, None, "hya-task").await;
+    assert!(
+        !engine.stop_user_turn(session).await,
+        "nothing ran and nothing was held"
+    );
+    let engine = Arc::unwrap_or_clone(engine).with_hooks(Arc::new(HoldingStop));
+    assert!(engine.stop_user_turn(session).await);
+}

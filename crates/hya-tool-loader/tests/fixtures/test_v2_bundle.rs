@@ -168,10 +168,10 @@ impl NativeHook for TestV2Hook {
         Ok((input.depth > 0).then(|| NativeStreamPermit(Box::new(input.depth))))
     }
 
-    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<(), HostError> {
+    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
         tokio::task::yield_now().await;
         match input.cause {
-            hya_proto::FinishCause::UserCancel => Ok(()),
+            hya_proto::FinishCause::UserCancel => Ok(true),
             other => Err(HostError::InvalidInput(format!("{other:?}"))),
         }
     }

@@ -153,17 +153,20 @@ impl SessionEngine {
     /// The user stops `session`: the `turn.stop` hooks run first, so a hook
     /// sees the turns still live, then `session`'s turn and every active turn
     /// of a session below it are cancelled with `cause: user_cancel`. `false`
-    /// when no turn was active.
+    /// when no turn was active and no hook held back work of its own.
     pub async fn stop_user_turn(&self, session: SessionId) -> bool {
-        if let Some(hooks) = self.session_hook_dispatcher(session) {
-            hooks
-                .turn_stop(crate::hooks::NativeTurnStopInput {
-                    session,
-                    cause: FinishCause::UserCancel,
-                })
-                .await;
-        }
-        let mut cancelled = self.cancel_user_turn(session);
+        let mut cancelled = match self.session_hook_dispatcher(session) {
+            Some(hooks) => {
+                hooks
+                    .turn_stop(crate::hooks::NativeTurnStopInput {
+                        session,
+                        cause: FinishCause::UserCancel,
+                    })
+                    .await
+            }
+            None => false,
+        };
+        cancelled |= self.cancel_user_turn(session);
         for active in self.turn_gate.active_sessions() {
             if active != session && self.descends_from(active, session).await {
                 cancelled |= self.cancel_turn(active, FinishCause::UserCancel);

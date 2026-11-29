@@ -318,7 +318,7 @@ impl NativeHook for NativeHookAdapter {
         poll_host_result(self.inner.model_stream_permit(input), self.with_runtime).await
     }
 
-    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<(), HostError> {
+    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
         poll_host_result(self.inner.turn_stop(input), self.with_runtime).await
     }
 

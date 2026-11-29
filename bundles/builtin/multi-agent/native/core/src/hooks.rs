@@ -209,9 +209,8 @@ impl NativeHook for MultiAgentHooks {
         Ok(NativeTurnAdmitOutcome::Admit)
     }
 
-    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<(), HostError> {
-        self.supervisor.stop_for_user(input.session);
-        Ok(())
+    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
+        Ok(!self.supervisor.stop_for_user(input.session).is_empty())
     }
 
     async fn message_user_before(

@@ -626,11 +626,13 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         })
         .await?;
     assert!(permit.is_some());
-    hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
-        session,
-        cause: hya_proto::FinishCause::UserCancel,
-    })
-    .await?;
+    assert!(
+        hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
+            session,
+            cause: hya_proto::FinishCause::UserCancel,
+        })
+        .await?
+    );
     assert!(
         hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
             session,

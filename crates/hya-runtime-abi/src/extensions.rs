@@ -731,8 +731,10 @@ pub trait NativeHook: Send + Sync {
     }
 
     /// Notified before the host cancels a user-stopped turn (`turn.stop`).
-    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<(), HostError> {
-        Ok(())
+    /// `true` when the stop held back work of the bundle's own (a member's
+    /// owed turn), so it took effect even with no turn active.
+    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<bool, HostError> {
+        Ok(false)
     }
 
     /// Consulted before a session tree is deleted (`session.close.before`);
