@@ -25,8 +25,8 @@ use hya_proto::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 use hya_provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
 use hya_tool::{
-    Action, AliasVisibility, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel,
-    PermissionPlane, PermissionRules, QuestionRequest, Rule, ToolPermission, ToolRegistry,
+    Action, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel, PermissionPlane,
+    PermissionRules, QuestionRequest, Rule, ToolRegistry,
 };
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -67,37 +67,13 @@ pub fn builtin_agent_catalog_for(
     Ok(Arc::new(catalog))
 }
 
-/// Register the six registry-backed standard `hya-bare` primitives (`read`,
-/// `write`, `edit`, `bash`, `grep`, `skill`) whenever an overriding tool-family
-/// bundle has not already registered them. `todo` and `rewrite` remain
-/// permanently kernel-exclusive and are never registered in [`ToolRegistry`].
-fn register_missing_bare_tools(registry: &hya_tool::ToolRegistry) {
-    for tool in hya_core::kernel::tools::bare_tools() {
-        let name = tool.name();
-        if hya_core::kernel::tools::is_reserved(name) || registry.resolve(name).is_some() {
-            continue;
-        }
-        let (permission, aliases): (ToolPermission, &[(&str, AliasVisibility)]) = match name {
-            "read" | "grep" | "skill" => (ToolPermission::ReadOnly, &[]),
-            "bash" => (
-                ToolPermission::Command,
-                &[("shell", AliasVisibility::Hidden)],
-            ),
-            _ => (ToolPermission::Tool, &[]),
-        };
-        registry.register_builtin(tool, permission, aliases.iter().copied(), "hya/bare", None);
-    }
-}
-
 /// Standalone [`hya_tool::ToolRegistry`] containing the six registry-backed
 /// standard `hya-bare` tools (`read`, `write`, `edit`, `bash`, `grep`, `skill`).
 /// Combined with the two kernel-exclusive primitives (`todo`, `rewrite`), this
 /// forms the complete 8-tool `hya-bare` surface (ADR-0039).
 #[must_use]
 pub fn bare_tool_registry() -> hya_tool::ToolRegistry {
-    let registry = hya_tool::ToolRegistry::default();
-    register_missing_bare_tools(&registry);
-    registry
+    hya_core::kernel::tools::standard_registry()
 }
 
 /// Host identity sent to plugins during `initialize` (`name` + crate version).
@@ -844,7 +820,7 @@ pub fn compose_builtin_tool_registry(
         &enabled_native_bundles(selection),
         hya_tool_loader::noop_host_runtime(),
     )?;
-    register_missing_bare_tools(&registry);
+    hya_core::kernel::tools::register_missing_standard_tools(&registry);
     Ok(registry)
 }
 
@@ -894,7 +870,7 @@ async fn build_session_engine_with_mcp_defer(
                 return Err(anyhow::anyhow!("load native bundles: {error}"));
             }
         };
-    register_missing_bare_tools(&registry);
+    hya_core::kernel::tools::register_missing_standard_tools(&registry);
     let mut native = crate::native_bundles::NativeInstall::default();
     for (bundle_id, regs) in native_regs {
         native.add(&app_host_runtime, &bundle_id, regs);

@@ -27,7 +27,9 @@ use hya_proto::ToolSchema;
 use hya_tool::handle::HandleError;
 use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
 use hya_tool::tool::obj_schema;
-use hya_tool::{ProjectScope, Tool, ToolCtx, ToolError};
+use hya_tool::{
+    AliasVisibility, ProjectScope, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -81,6 +83,36 @@ pub fn bare_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools = builtin();
     tools.push(skill_tool());
     tools
+}
+
+/// A [`ToolRegistry`] holding the six registry-backed standard tools
+/// (`read`, `write`, `edit`, `bash`, `grep`, `skill`), origin `hya/bare`.
+#[must_use]
+pub fn standard_registry() -> ToolRegistry {
+    let registry = ToolRegistry::default();
+    register_missing_standard_tools(&registry);
+    registry
+}
+
+/// Register each registry-backed standard tool `registry` does not already
+/// resolve by name (an enabled bundle overriding it registered first).
+/// `todo` and `rewrite` stay kernel-exclusive and are never registered.
+pub fn register_missing_standard_tools(registry: &ToolRegistry) {
+    for tool in bare_tools() {
+        let name = tool.name();
+        if is_reserved(name) || registry.resolve(name).is_some() {
+            continue;
+        }
+        let (permission, aliases): (ToolPermission, &[(&str, AliasVisibility)]) = match name {
+            "read" | "grep" | SKILL => (ToolPermission::ReadOnly, &[]),
+            BASH => (
+                ToolPermission::Command,
+                &[("shell", AliasVisibility::Hidden)],
+            ),
+            _ => (ToolPermission::Tool, &[]),
+        };
+        registry.register_builtin(tool, permission, aliases.iter().copied(), "hya/bare", None);
+    }
 }
 
 /// Schema of the `rewrite` tool, for a tool set the kernel loop intercepts it in.
