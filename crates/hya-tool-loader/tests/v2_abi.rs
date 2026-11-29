@@ -24,7 +24,7 @@ use hya_runtime_abi::{
     TurnStatus, UriResolveCtx,
 };
 use hya_tool::{AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx};
-use hya_tool_loader::{load_v2, load_v2_from_path, try_from_tool_families};
+use hya_tool_loader::{load_native_bundles, load_v2, load_v2_from_path};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -789,16 +789,16 @@ fn cdylib_v2_digest_mismatch_is_rejected_without_calling_register()
 #[test]
 fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std::error::Error>> {
     let runtime: Arc<dyn HostRuntime> = Arc::new(MockHostRuntime::default());
-    let missing_err = load_v2("hya/missing-bundle", runtime)
+    let missing_err = load_v2("hya/missing-bundle", Arc::clone(&runtime))
         .err()
         .ok_or("expected DisabledOrMissing error for absent bundle")?;
     assert!(matches!(missing_err, AbiError::DisabledOrMissing { .. }));
 
     // An id that is no first-party native bundle fails to load, cleanly.
-    let v1_err = try_from_tool_families(&["hya/unknown-family"])
+    let unknown_err = load_native_bundles(&["hya/unknown-family"], runtime)
         .err()
         .ok_or("expected a load error for an unknown bundle")?;
-    assert!(v1_err.contains("load hya/unknown-family"), "{v1_err}");
+    assert!(unknown_err.contains("load hya/unknown-family"), "{unknown_err}");
     Ok(())
 }
 
