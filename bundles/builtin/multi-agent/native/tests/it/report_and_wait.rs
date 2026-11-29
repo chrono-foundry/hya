@@ -17,7 +17,7 @@ use hya_provider::FakeStep;
 use serde_json::{Value, json};
 
 use crate::support::lifecycle::{Gate, Harness, Round, output};
-use crate::support::{facts, members, team};
+use crate::support::{delivered, facts, members, team};
 
 fn report_call(result: &str) -> FakeStep {
     FakeStep::ToolCall {
@@ -90,16 +90,10 @@ async fn report_rejection(h: &Harness, child: SessionId, handle: &str) -> String
                     }
                     _ => None,
                 });
-            let noticed = team(&h.engine.read_projection(h.root).await.unwrap())
-                .inboxes
-                .get(handle)
-                .and_then(|inbox| {
-                    inbox
-                        .mail
-                        .iter()
-                        .find(|mail| mail.body.contains("report rejected"))
-                        .map(|mail| mail.body.clone())
-                });
+            let noticed = delivered(&h.engine.replay(h.root).await.unwrap(), handle)
+                .into_iter()
+                .find(|mail| mail.body.contains("report rejected"))
+                .map(|mail| mail.body);
             if let Some(text) = refused.or(noticed) {
                 found = Some(text);
                 break;
@@ -230,6 +224,7 @@ async fn accepted_report_ends_the_turn_refuses_a_duplicate_archives_and_revives(
 
     let projection = h.engine.read_projection(h.root).await.unwrap();
     let state = team(&projection);
+    let root_log = h.engine.replay(h.root).await.unwrap();
     assert_eq!(
         (
             state.archived[&handle].reason,
@@ -238,8 +233,7 @@ async fn accepted_report_ends_the_turn_refuses_a_duplicate_archives_and_revives(
         (ArchiveReason::Reported, child)
     );
     assert!(
-        state.inboxes["main"]
-            .mail
+        delivered(&root_log, "main")
             .iter()
             .any(|mail| mail.body.contains("first report"))
     );

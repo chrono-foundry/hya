@@ -9,7 +9,7 @@ use hya_multi_agent::model::ChannelKind;
 use serde_json::json;
 
 use crate::support::lifecycle::{Harness, Round, output};
-use crate::support::{send_body, team};
+use crate::support::{delivered, send_body, team};
 
 /// Eight siblings spawned in one batch share one unit group channel, and
 /// one announcement on it reaches every one of them.
@@ -47,12 +47,11 @@ async fn concurrent_siblings_share_one_group_and_all_receive_an_announcement() {
     )
     .await
     .unwrap();
-    let state = team(&h.engine.read_projection(h.root).await.unwrap());
+    let root_log = h.engine.replay(h.root).await.unwrap();
     h.shutdown().await;
     for handle in &siblings {
         assert!(
-            state.inboxes[handle]
-                .mail
+            delivered(&root_log, handle)
                 .iter()
                 .any(|mail| mail.body == "one announcement"),
             "{handle} missed the announcement"

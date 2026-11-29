@@ -18,7 +18,7 @@ use hya_provider::FakeStep;
 use serde_json::{Value, json};
 
 use crate::support::lifecycle::{Gate, Harness, Round, isolated_config_in, output};
-use crate::support::{send, team};
+use crate::support::{delivered, send, team};
 
 fn policy(h: &Harness, session: SessionId) -> Value {
     h.built
@@ -118,6 +118,7 @@ async fn a_narrow_bundle_member_reads_its_dm_and_reports() {
     h.archived(&handle).await;
 
     let root = team(&h.engine.read_projection(h.root).await.unwrap());
+    let root_log = h.engine.replay(h.root).await.unwrap();
     let member = h.engine.read_projection(child).await.unwrap();
     let requests: Vec<_> = h
         .provider
@@ -159,8 +160,7 @@ async fn a_narrow_bundle_member_reads_its_dm_and_reports() {
         "{results:?}"
     );
     assert!(
-        root.inboxes["main"]
-            .mail
+        delivered(&root_log, "main")
             .iter()
             .any(|mail| mail.body.contains("SCOUT_FINAL_REPORT")),
         "{root:?}"

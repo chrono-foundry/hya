@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 
 use hya_bundle::BuiltinBundleSelection;
 use hya_engine::{ApiMethod, BundleApiCall, SessionEngine};
-use hya_multi_agent::model::{Fact, MemberProjection, TeamState};
+use hya_multi_agent::fold::{fold_fact, fold_mail};
+use hya_multi_agent::model::{Fact, MailFact, MailMessage, MemberProjection, TeamState};
 use hya_proto::{Envelope, Projection, SessionId};
 use hya_store::SessionStore;
 use serde_json::{Value, json};
@@ -49,6 +50,26 @@ pub fn facts(events: &[Envelope]) -> Vec<Fact> {
         .iter()
         .filter_map(|envelope| Fact::from_event(&envelope.event).map(|(_, fact)| fact))
         .collect()
+}
+
+/// Mail a session's `events` delivered to `handle`, read or not. A
+/// projection's inbox drops mail once `handle` consumed it, which a woken
+/// reader may do before the test looks.
+pub fn delivered(events: &[Envelope], handle: &str) -> Vec<MailMessage> {
+    let mut team = TeamState::default();
+    for envelope in events {
+        if let Some((_, fact)) = Fact::from_event(&envelope.event) {
+            fold_fact(&mut team, fact);
+        } else if let Some((_, fact)) = MailFact::from_event(&envelope.event)
+            && !matches!(fact, MailFact::Consumed { .. })
+        {
+            fold_mail(&mut team, fact);
+        }
+    }
+    team.inboxes
+        .remove(handle)
+        .map(|inbox| inbox.mail)
+        .unwrap_or_default()
 }
 
 /// Sessions holding a live member claim.

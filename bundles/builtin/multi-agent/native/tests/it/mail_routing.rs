@@ -16,7 +16,7 @@ use hya_proto::SessionId;
 use serde_json::json;
 
 use crate::support::lifecycle::{Harness, Round, output};
-use crate::support::{members, send, send_body, team};
+use crate::support::{delivered, members, send, send_body, team};
 
 /// Mail sent on the root's log (heartbeats and activity of the settling
 /// members land there too, so whole-log lengths are not compared).
@@ -129,10 +129,9 @@ async fn org() -> Org {
 
 /// Mail with `body` delivered to `handle`.
 async fn received(h: &Harness, handle: &str, body: &str) -> bool {
-    team(&h.engine.read_projection(h.root).await.unwrap())
-        .inboxes
-        .get(handle)
-        .is_some_and(|inbox| inbox.mail.iter().any(|mail| mail.body == body))
+    delivered(&h.engine.replay(h.root).await.unwrap(), handle)
+        .iter()
+        .any(|mail| mail.body == body)
 }
 
 /// A member may not post on a DM it is not part of; the refusal names the
