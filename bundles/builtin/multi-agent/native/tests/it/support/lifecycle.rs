@@ -21,6 +21,7 @@ use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
     ProviderRouter,
 };
+use hya_runtime_abi::TurnStart;
 use hya_store::SessionStore;
 use hya_tool::PermissionModel;
 use serde_json::{Value, json};
@@ -416,22 +417,47 @@ impl Harness {
             .unwrap();
     }
 
+    /// Start the lead's turn on `rounds` the way a client prompt runs: the
+    /// prompt is admitted under the lead's turn claim, queued behind a turn
+    /// already running there (a synthesis wake), so no wake answers it first.
+    /// Returns once the prompt is admitted.
+    pub async fn lead_turn(
+        &self,
+        rounds: Vec<Round>,
+    ) -> tokio::task::JoinHandle<Result<FinishReason, hya_engine::CoreError>> {
+        let prompt = self.provider.script(rounds);
+        let cancel = CancellationToken::new();
+        let admitted = tokio::time::timeout(
+            BOUND,
+            self.engine
+                .admit_turn(self.root, TurnStart::Always, &cancel, async {
+                    self.engine
+                        .admit_user_prompt(self.root, prompt)
+                        .await
+                        .map(Some)
+                }),
+        )
+        .await
+        .expect("the lead's turn never came free")
+        .unwrap()
+        .unwrap();
+        let (engine, agent) = (self.engine.clone(), self.agent.clone());
+        tokio::spawn(async move {
+            engine
+                .run_admitted_turn(admitted, &agent, cancel, &[], None, None)
+                .await
+        })
+    }
+
     /// Execute the actual dynamically loaded tool inside a root model turn.
     /// Returns its durable result (including errors) rather than a supervisor reply.
     pub async fn tool(&self, name: &str, input: Value) -> ToolPartState {
-        let marker = self.provider.script(vec![Round::tool(name, input)]);
-        self.engine
-            .admit_user_prompt(self.root, marker)
+        let turn = self.lead_turn(vec![Round::tool(name, input)]).await;
+        tokio::time::timeout(BOUND, turn)
             .await
+            .expect("root tool round timed out")
+            .unwrap()
             .unwrap();
-        tokio::time::timeout(
-            BOUND,
-            self.engine
-                .run_turn(self.root, &self.agent, CancellationToken::new()),
-        )
-        .await
-        .expect("root tool round timed out")
-        .unwrap();
         let projection = self.engine.read_projection(self.root).await.unwrap();
         projection
             .session
@@ -453,19 +479,7 @@ impl Harness {
         name: &str,
         input: Value,
     ) -> tokio::task::JoinHandle<Result<FinishReason, hya_engine::CoreError>> {
-        let marker = self.provider.script(vec![Round::tool(name, input)]);
-        self.engine
-            .admit_user_prompt(self.root, marker)
-            .await
-            .unwrap();
-        let engine = self.engine.clone();
-        let agent = self.agent.clone();
-        let root = self.root;
-        tokio::spawn(async move {
-            engine
-                .run_turn(root, &agent, CancellationToken::new())
-                .await
-        })
+        self.lead_turn(vec![Round::tool(name, input)]).await
     }
 
     pub async fn spawn(&self, rounds: Vec<Round>) -> (SessionId, String) {
@@ -749,22 +763,15 @@ pub async fn crash_seed_if_requested(test: &str, queue_main: bool) {
         let gate = Arc::new(Gate::default());
         let first = h.provider.script(vec![Round::unfinished("A before crash")]);
         let second = h.provider.script(vec![Round::unfinished("B before crash")]);
-        let marker = h.provider.script(vec![
-            Round::tool("task", json!({"tasks": [
-                {"description":"A", "prompt":first, "subagent_type":"hya-task", "model":"fake"},
-                {"description":"B", "prompt":second, "subagent_type":"hya-task", "model":"fake"},
-            ]})),
-            Round::text("ROOT_BEFORE_CRASH").stream_gated(gate.clone()),
-        ]);
-        h.engine.admit_user_prompt(h.root, marker).await.unwrap();
-        let engine = h.engine.clone();
-        let agent = h.agent.clone();
-        let root = h.root;
-        let turn = tokio::spawn(async move {
-            engine
-                .run_turn(root, &agent, CancellationToken::new())
-                .await
-        });
+        let turn = h
+            .lead_turn(vec![
+                Round::tool("task", json!({"tasks": [
+                    {"description":"A", "prompt":first, "subagent_type":"hya-task", "model":"fake"},
+                    {"description":"B", "prompt":second, "subagent_type":"hya-task", "model":"fake"},
+                ]})),
+                Round::text("ROOT_BEFORE_CRASH").stream_gated(gate.clone()),
+            ])
+            .await;
         gate.arrived().await;
         let team = super::team(&h.engine.read_projection(h.root).await.unwrap());
         let members = team

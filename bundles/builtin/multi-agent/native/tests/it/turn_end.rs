@@ -91,18 +91,9 @@ async fn user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does() {
     let (scout, scout_h) = h.spawn(vec![Round::unfinished("scout idle")]).await;
     h.idle(scout, &scout_h).await;
     let gate = Arc::new(Gate::default());
-    let lead = h
-        .provider
-        .script(vec![Round::text("lead").stream_gated(gate.clone())]);
-    h.engine.admit_user_prompt(h.root, lead).await.unwrap();
-    let running = {
-        let (engine, agent, root) = (h.engine.clone(), h.agent.clone(), h.root);
-        tokio::spawn(async move {
-            engine
-                .run_turn(root, &agent, CancellationToken::new())
-                .await
-        })
-    };
+    let running = h
+        .lead_turn(vec![Round::text("lead").stream_gated(gate.clone())])
+        .await;
     gate.arrived().await;
     assert!(h.engine.stop_user_turn(h.root).await);
     assert_eq!(running.await.unwrap().unwrap(), FinishReason::Cancelled);
@@ -113,14 +104,8 @@ async fn user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does() {
     assert!(leader_failed_mail(&h, &scout_h).await.is_empty());
     assert!(!h.engine.cancel_turn(h.root, FinishCause::UserCancel));
 
-    let failing = h.provider.script(vec![Round::fail("lead provider down")]);
-    h.engine.admit_user_prompt(h.root, failing).await.unwrap();
-    assert!(
-        h.engine
-            .run_turn(h.root, &h.agent, CancellationToken::new())
-            .await
-            .is_err()
-    );
+    let failing = h.lead_turn(vec![Round::fail("lead provider down")]).await;
+    assert!(failing.await.unwrap().is_err());
     assert_eq!(
         finishes(&h, h.root).await.last().copied(),
         Some((FinishReason::Error, Some(FinishCause::ProviderError)))
@@ -138,12 +123,11 @@ async fn user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does() {
             .roster
             .contains_key("main")
     );
-    let resume = h.provider.script(vec![Round::text("resumed")]);
-    h.engine.admit_user_prompt(h.root, resume).await.unwrap();
     let resumed = h
-        .engine
-        .run_turn(h.root, &h.agent, CancellationToken::new())
+        .lead_turn(vec![Round::text("resumed")])
         .await
+        .await
+        .unwrap()
         .unwrap();
     h.shutdown().await;
     assert_eq!(resumed, FinishReason::Stop);
@@ -247,11 +231,10 @@ async fn user_stop_holds_members_until_the_user_acts() {
         .expect_err("mail to a user-stopped member must be refused");
     assert!(refused.contains("the user stopped"), "{refused}");
 
-    let prompt = h.provider.script(vec![Round::text("lead back")]);
-    h.engine.admit_user_prompt(h.root, prompt).await.unwrap();
-    h.engine
-        .run_turn(h.root, &h.agent, CancellationToken::new())
+    h.lead_turn(vec![Round::text("lead back")])
         .await
+        .await
+        .unwrap()
         .unwrap();
     rests_after(&h, first, &first_h, 2).await;
     rests_after(&h, second, &second_h, 2).await;
@@ -299,25 +282,18 @@ async fn shutdown_closes_every_turn_with_cause_shutdown_and_archives_members() {
     let b = h
         .provider
         .script(vec![Round::text("b").stream_gated(gates[1].clone())]);
-    let lead = h.provider.script(vec![
-        Round::tool(
-            "task",
-            json!({"tasks": [
-                {"description": "a", "prompt": a, "model": "fake"},
-                {"description": "b", "prompt": b, "model": "fake"},
-            ]}),
-        ),
-        Round::tool("wait", json!({"timeout_secs": 600})),
-    ]);
-    h.engine.admit_user_prompt(h.root, lead).await.unwrap();
-    let running = {
-        let (engine, agent, root) = (h.engine.clone(), h.agent.clone(), h.root);
-        tokio::spawn(async move {
-            engine
-                .run_turn(root, &agent, CancellationToken::new())
-                .await
-        })
-    };
+    let running = h
+        .lead_turn(vec![
+            Round::tool(
+                "task",
+                json!({"tasks": [
+                    {"description": "a", "prompt": a, "model": "fake"},
+                    {"description": "b", "prompt": b, "model": "fake"},
+                ]}),
+            ),
+            Round::tool("wait", json!({"timeout_secs": 600})),
+        ])
+        .await;
     for gate in &gates {
         gate.arrived().await;
     }
