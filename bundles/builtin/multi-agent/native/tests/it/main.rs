@@ -25,15 +25,15 @@
 //! - refused_report_is_dropped_until_member_reports_again -> report_with_unread_mail_is_refused_with_the_ways_to_read_it, report_with_a_live_child_is_refused
 //! - report_archives_end_to_end_mints_channels_and_revives_via_handle_and_dm -> accepted_report_ends_the_turn_refuses_a_duplicate_archives_and_revives, contract::send_to_an_archived_member_revives_it_through_the_supervisor
 //! - report_gate_rejects_unread_mail_live_children_and_accepts_current_wake_mail -> report_with_unread_mail_is_refused_with_the_ways_to_read_it, report_with_a_live_child_is_refused
-//! - resident_member_row_lifecycle_cancel_failed_turn_and_failed_shutdown_rollback -> turn_end::archiving_a_busy_member_cancels_its_turn_with_cause_archived, core::the_service_stop_ends_members_with_the_drain_cause; gap: a failed shutdown write rolling the row back
-//! - revive_rejects_non_parent_and_claim_conflict_leaves_child_unchanged -> members_api::concurrent_mail_revives_an_archived_member_once; gap: a non-parent revival refused without a write
+//! - resident_member_row_lifecycle_cancel_failed_turn_and_failed_shutdown_rollback -> turn_end::archiving_a_busy_member_cancels_its_turn_with_cause_archived, core::the_service_stop_ends_members_with_the_drain_cause, supervisor_gaps::a_refused_shutdown_archive_leaves_the_member_live, supervisor_gaps::a_failed_member_turn_reports_failure_to_its_parent
+//! - revive_rejects_non_parent_and_claim_conflict_leaves_child_unchanged -> members_api::concurrent_mail_revives_an_archived_member_once, supervisor_gaps::a_send_from_a_non_parent_is_refused_without_reviving_or_writing
 //! - root_teardown_and_delete_session_cancel_busy_and_archive_descendants -> server_members::deleting_a_member_is_refused_and_deleting_the_root_ends_the_team, core::root_deletion_is_refused_at_the_drain_deadline_when_a_turn_never_ends
 //! - steer_notice_multibyte_channel_id_and_harness_notice -> channels::steer_hook_stages_ack_and_notifies_after_commit, contract::user_stop_holds_the_member_and_publishes_it_as_user_stopped; channels::channel_gaps::steer_notices_cut_multibyte_mail_and_name_the_channel_but_not_for_harness_notices
 //! - steer_tool_result_injection_non_object_shapes_and_transactional_rollback -> engine::steer_notices_on_one_result_accumulate, engine::staged_extension_events_commit_with_the_tool_result_and_run_callbacks_after_commit
 //! - wait_distinguishes_stalled_user_stopped_nothing_to_wait_for_and_unknown_target -> wait_reports_a_member_that_stopped_without_a_result_as_stalled, wait_returns_the_report_then_already_finished_and_refuses_unknown_targets, core::wait_result_flags_already_finished_stalled_and_read_mail
 //! - wait_finishes_on_final_answer_and_defers_until_live_subagent_reports -> final_answer_is_the_report_and_unread_mail_defers_it, core::wait_returns_the_report_of_a_member_finishing_during_the_call
 //! - wait_mail_dedup_cursor_and_direct_mail_survives_twenty_reports -> core::crowded_direct_mail_requires_another_page, core::fifteen_reports_keep_every_member_row
-//! - wait_mail_wake_channels_off_harness_mail_and_snapshot_timeout_zero -> core::wait_schema_description_depends_on_the_mail_wake, core::wait_spec_defaults_clamps_and_names_bad_fields; gap: a zero-timeout wait returning the current mail snapshot
+//! - wait_mail_wake_channels_off_harness_mail_and_snapshot_timeout_zero -> core::wait_schema_description_depends_on_the_mail_wake, core::wait_spec_defaults_clamps_and_names_bad_fields, supervisor_gaps::a_zero_timeout_wait_returns_the_current_mail_snapshot
 //! - wait_returns_on_member_report_any_mode_and_budget_kill -> core::wait_returns_the_report_of_a_member_finishing_during_the_call, governor::the_message_budget_ends_the_team_and_archives_its_members
 //! - wait_times_out_and_aborts_promptly_on_cancellation -> core::wait_times_out_on_a_working_member_and_aborts_promptly_on_cancellation
 //! - wait_tracks_woken_after_report_and_already_finished_targets -> wait_returns_the_report_then_already_finished_and_refuses_unknown_targets
@@ -50,13 +50,13 @@
 //! - observability_isolation_and_verbatim_spawn_directive -> core::a_spawned_member_runs_its_directive_and_reports_its_final_answer
 //! - resident_initial_task_survives_claim_takeover_and_parent_dm_policy -> core::restart_recovery_fences_aborts_and_starts_episodes_after_restore
 //! - resident_message_budget_kill_cancels_team_and_archives_members -> governor::the_message_budget_ends_the_team_and_archives_its_members
-//! - resident_nested_spawn_completes_and_run_residents_rejects_failed_child -> nested_spawn_tree::nested_spawn_reaches_root_tree_and_registers_two_generations_in_roster; gap: a failed child rejected by its parent's run
+//! - resident_nested_spawn_completes_and_run_residents_rejects_failed_child -> nested_spawn_tree::nested_spawn_reaches_root_tree_and_registers_two_generations_in_roster, supervisor_gaps::a_failed_member_turn_reports_failure_to_its_parent
 //! - resident_prework_sidecar_loss_preserves_pending_mail_and_revives -> resident_lifecycle::sidecar_failed_episode_revives_with_new_mail_and_preserved_tools
 //! - resident_registration_failure_claim_fencing_and_pre_stop_mail_persistence -> spawn_admission::root_registration_failure_leaves_zero_side_effects, spawn_admission::mid_batch_mail_failure_rolls_back_every_member_and_the_main_registration
 //! - resident_replacement_declaration_drift_disables_once_and_revives -> gap: sidecar declaration drift on a replaced fenced sidecar is untested
 //! - resident_sidecar_hook_transport_loss_all_stages -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication, resident_lifecycle::idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh; gap: loss during each hook stage
 //! - resident_sidecar_ready_failure_and_idle_loss_reap -> resident_lifecycle::sidecar_start_failure_reports_failure_to_parent, resident_lifecycle::idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh
-//! - resident_wakes_for_one_turn_quiescence_synthesizes_and_report_notice_owes_wake -> core::a_team_formed_inside_the_leads_turn_waits_for_that_turn; gap: a report notice owing the lead a wake
+//! - resident_wakes_for_one_turn_quiescence_synthesizes_and_report_notice_owes_wake -> core::a_team_formed_inside_the_leads_turn_waits_for_that_turn, supervisor_gaps::a_report_during_the_leads_turn_wakes_the_lead_after_it
 //! - running_resident_sidecar_loss_aborts_and_handles_terminate_failure -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication, resident_lifecycle::sidecar_loss_flushes_stream_and_reports_failure_to_parent
 //! - running_resident_sidecar_loss_never_takes_over_claim_or_runs_recovery_tx -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication
 //! - sidecar_ack_precedes_running_state_for_initial_and_mailbox_wakes -> gone: the host's fenced turn acks its sidecar before the round (`engine` driven-turn tests)
@@ -67,16 +67,16 @@
 //! - archive_member_and_user_archive_cancel_busy_turn_with_cause_archived -> turn_end::archiving_a_busy_member_cancels_its_turn_with_cause_archived
 //! - drain_closes_every_session_turn_with_cause_and_archives_members -> turn_end::shutdown_closes_every_turn_with_cause_shutdown_and_archives_members
 //! - interrupting_lead_or_subagent_stops_until_user_acts_and_idle_stops_nothing -> turn_end::user_stop_holds_members_until_the_user_acts, engine::a_stop_that_held_only_hook_work_reports_it_took_effect
-//! - queued_resident_resumes_running_aborts_and_repeat_recovery_is_idempotent -> core::restart_recovery_fences_aborts_and_starts_episodes_after_restore; gap: repeating recovery is idempotent
+//! - queued_resident_resumes_running_aborts_and_repeat_recovery_is_idempotent -> core::restart_recovery_fences_aborts_and_starts_episodes_after_restore, core::repeating_recovery_takes_the_claim_over_and_writes_nothing
 //! - resident_recovery_rolls_back_actor_and_root_failure_atomically -> gone: recovery writes one `append_batch`, atomic by the host (`engine::append_batch_is_atomic_across_sessions_and_checks_expect_and_fence`)
 //! - root_mail_and_synthesis_wakes_stopped_during_binding_own_prompt -> gap: a root wake stopped while binding its prompt
 //! - sidecar_loss_flushes_resident_text_and_tool_changes -> resident_lifecycle::sidecar_loss_flushes_stream_and_reports_failure_to_parent
-//! - stop_cancels_root_child_tools_and_shell_skipping_after_hooks -> engine::stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks (generic part); gap: a member's running tool cancelled by the root stop
+//! - stop_cancels_root_child_tools_and_shell_skipping_after_hooks -> engine::stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks (generic part), supervisor_gaps::the_restart_stop_cancels_a_members_running_tool
 //! - user_cancel_does_not_broadcast_while_lead_failure_broadcasts_wrap_up -> turn_end::user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does
 //!
 //! `hya-engine/tests/it/turn_loop.rs`
-//! - concurrent_turns_serialize_queued_cancel_claim_error_and_sibling_concurrency -> engine::concurrent_turns_serialize_queued_cancel_and_claim_error; gap: sibling member turns running concurrently
-//! - consumed_results_suppress_redundant_synthesis_while_unseen_mail_wakes -> gap: synthesis skipped after consumed results
+//! - concurrent_turns_serialize_queued_cancel_claim_error_and_sibling_concurrency -> engine::concurrent_turns_serialize_queued_cancel_and_claim_error, spawn_admission::member_row_concurrent_batch_registers_residents_that_run_together (sibling turns)
+//! - consumed_results_suppress_redundant_synthesis_while_unseen_mail_wakes -> supervisor_gaps::mail_the_lead_read_in_turn_owes_no_synthesis_while_later_mail_does
 //! - quiescence_and_mail_queue_behind_leads_active_turn -> core::a_team_formed_inside_the_leads_turn_waits_for_that_turn
 //!
 //! `hya-engine/tests/it/{catalog_and_agents,permissions_and_tools}.rs`
@@ -108,7 +108,7 @@
 //! - revive_boundary_bypasses_user_hooks_keeps_latest_context_and_skips_spawn_hook -> spawn_point::revival_skips_the_spawn_point_and_starts_from_one_context_boundary, core::a_wake_through_the_message_hooks_does_not_resume_a_user_stop
 //! - revived_resident_ignores_stale_init_hooks -> spawn_point::revival_skips_the_spawn_point_and_starts_from_one_context_boundary
 //! - team_turn_and_message_budget_kills_before_first_wake_preserve_directive -> governor::the_message_budget_ends_the_team_and_archives_its_members
-//! - wait_after_revived_kill_and_spawn_after_empty_team_kill_reset_state -> gap: state reset after a killed team
+//! - wait_after_revived_kill_and_spawn_after_empty_team_kill_reset_state -> supervisor_gaps::a_killed_team_reports_the_kill_and_a_new_spawn_starts_fresh
 //!
 //! `hya-engine/src/actor/tests.rs`
 //! - activation_is_armed_before_bus_delivery_for_live_and_revive -> members_api::activation_settles_reports_revives_ends_and_records_dm_history
@@ -121,7 +121,7 @@
 //! - list_channels_and_steer_count_incoming_only_ignoring_outgoing_copy -> channels::send_routes_each_address_form_and_list_channel_renders_team_heartbeats
 //! - mail_revival_reserves_team_and_falls_back_from_missing_root_agent -> resident_lifecycle::promptless_catalog_agent_keeps_host_base_after_revive
 //! - mandatory_parent_delivery_requires_actual_parent_and_own_dm -> mail_routing::the_parent_sentinel_reaches_the_direct_parent
-//! - member_name_reservations_release_on_commit_cancel_and_store_failure -> core::handle_namer_mints_unique_leaves_and_releases_reservations; gap: release on a failed store write
+//! - member_name_reservations_release_on_commit_cancel_and_store_failure -> core::handle_namer_mints_unique_leaves_and_releases_reservations, core::handle_reservations_release_on_commit_and_on_a_refused_registration
 //! - recovered_episode_ignores_outgoing_dm_and_staged_claim_recovers_root_mail -> resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work
 //! - registration_frames_precede_siblings_and_activation_mail -> spawn_admission::member_row_concurrent_batch_registers_residents_that_run_together
 //! - resident_mail_live_and_catch_up_deliver_only_incoming_work -> core::channel_gap_tests::live_and_caught_up_mail_wake_a_member_only_for_incoming_work
@@ -130,13 +130,13 @@
 //! - slow_team_mail_does_not_block_another_root_and_queue_drops_payloads -> core::channel_gap_tests::a_team_slow_to_route_mail_does_not_hold_back_another_team
 //! - stage_activation_keeps_one_supervisor_subscription -> gone: the supervisor holds one bus subscription by construction (`Supervisor::start`)
 //! - supervisor_drop_drain_and_last_episode_retire_cleanly -> core::stop_returns_at_the_drain_deadline_when_a_turn_never_ends, resident_lifecycle::shutdown_reconciles_orphan_and_drop_releases_engine_ownership
-//! - wait_stalls_forget_ended_episodes_deleted_callers_and_reject_late_or_revived -> wait_reports_a_member_that_stopped_without_a_result_as_stalled; gap: stalls forgotten for deleted callers
+//! - wait_stalls_forget_ended_episodes_deleted_callers_and_reject_late_or_revived -> wait_reports_a_member_that_stopped_without_a_result_as_stalled, core::wait_stalls_forget_ended_callers_and_episodes_and_refuse_a_stale_claim
 //!
 //! `hya-engine/src/**` unit tests
 //! - archive_adapter_keeps_registered_handles_for_the_subtree (engine/host_runtime.rs) -> gone: `archive_session_tree` has no consumer and was removed
 //! - handoff_request_appends_one_prompt_after_the_verbatim_transcript (engine/terminal_handoff.rs) -> core::terminal_handoff_supports_model_and_deterministic_degraded_fallback
 //! - reasoning_variants_depth_cap_and_gpt_apply_patch_rules (engine/turn/messages.rs) -> engine::reasoning_variants_and_gpt_apply_patch_rules, visibility::report_is_hidden_at_the_root_and_orchestration_at_the_depth_cap
-//! - handoff_uses_provider_published_after_the_first_handoff (engine/turn/provider_snapshot_test.rs) -> gap: the handoff model call following a newly published provider
+//! - handoff_uses_provider_published_after_the_first_handoff (engine/turn/provider_snapshot_test.rs) -> supervisor_gaps::the_handoff_model_call_uses_the_last_published_provider
 //! - subagent_depth_is_hardcoded_to_two_layers (orchestrator.rs) -> core::governor_enforces_clamped_concurrency_and_fixed_depth
 //! - team_quick_reference_rules_tool_resolution_and_filtering (prompt.rs) -> gone: each line is now its tool's `prompt_hint` (plan Q5)
 //!
@@ -145,7 +145,7 @@
 //! - outgoing_directive_does_not_extend_headless_run_after_archive (lead_wrapup.rs) -> headless_run::a_live_member_and_unread_lead_mail_hold_the_headless_run_open
 //! - pending_holds_for_unread_mail_live_roster_and_active_workflow_only (lead_wrapup.rs) -> app::pending_holds_for_bundle_work_but_not_open_todos, channels::the_headless_line_counts_the_leads_unread_mail, core::headless_runs_hold_the_root_and_list_live_subagents
 //! - engine_build_fences_residents_but_defers_queued_work_until_start (runtime/tests.rs) -> core::restart_recovery_fences_aborts_and_starts_episodes_after_restore
-//! - recovered_resident_resolution_and_workdir_invariants (runtime/tests.rs) -> resident_lifecycle::start_recovered_preserves_actor_ended_during_restore; gap: the recovered member's workdir
+//! - recovered_resident_resolution_and_workdir_invariants (runtime/tests.rs) -> resident_lifecycle::start_recovered_preserves_actor_ended_during_restore, supervisor_gaps::member_turns_run_in_the_recorded_session_workdir
 //! - resident_bun_bundle_reuses_one_sidecar_across_two_mailbox_turns (runtime/tests.rs) -> app::fenced_bun_bundle_member_reuses_one_sidecar_across_two_turns
 //! - review_drain_joins_late_registration_before_killing_team (runtime/tests.rs) -> core::a_dropped_spawn_call_still_completes_its_admission (admissions run on the supervisor's task set, which `stop` joins)
 //! - startup_recovery_rebuilds_executable_resident_sidecar_before_queued_mail (runtime/tests.rs) -> resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work; gap: the recovered sidecar rebuilt before the queued mail
@@ -203,5 +203,6 @@ mod mail_routing;
 mod members_api;
 mod report_and_wait;
 mod server_members;
+mod supervisor_gaps;
 mod team_mail;
 mod turn_end;
