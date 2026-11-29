@@ -23,6 +23,7 @@ async fn started(host: &Arc<FakeHost>) -> Arc<Supervisor> {
         .start(
             Arc::clone(host) as Arc<dyn hya_runtime_abi::HostRuntime>,
             SubagentLimits::default(),
+            crate::DEFAULT_HANDOFF_MAX_TOKENS,
         )
         .await
         .unwrap();
@@ -343,7 +344,15 @@ async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() 
     let host = FakeHost::new();
     host.model_handoff.lock().unwrap().insert("writer".into());
     let root = host.root("build");
-    let supervisor = started(&host).await;
+    let supervisor = Supervisor::new();
+    supervisor
+        .start(
+            Arc::clone(&host) as Arc<dyn hya_runtime_abi::HostRuntime>,
+            SubagentLimits::default(),
+            1500,
+        )
+        .await
+        .unwrap();
     let writer = MemberSpec {
         agent: AgentName::new("writer"),
         subagent_type: "writer".into(),
@@ -363,8 +372,11 @@ async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() 
             .all(|member| state.archived.contains_key(&member.handle))
     })
     .await;
-    // Only the `model` agent's report asks the model for its handoff.
-    assert_eq!(host.completes.lock().unwrap().len(), 1);
+    // Only the `model` agent's report asks the model for its handoff, under
+    // the configured cap.
+    let completes = host.completes.lock().unwrap().clone();
+    assert_eq!(completes.len(), 1);
+    assert_eq!(completes[0].max_tokens, Some(1500));
     let handoff = |session| hya_tool::extension::handoff_projection(&host.fold(session)).unwrap();
     let (written, deterministic) = (handoff(members[0].session), handoff(members[1].session));
     assert_eq!((written.doc.as_str(), written.degraded), ("HANDOFF", false));
@@ -581,6 +593,7 @@ async fn restart_recovery_fences_aborts_and_starts_episodes_after_restore() {
         .start(
             Arc::clone(&host) as Arc<dyn hya_runtime_abi::HostRuntime>,
             SubagentLimits::default(),
+            crate::DEFAULT_HANDOFF_MAX_TOKENS,
         )
         .await
         .unwrap();

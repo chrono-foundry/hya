@@ -34,6 +34,29 @@ terse bullets over paragraphs.";
 /// Output token cap used when no explicit override is supplied.
 pub const DEFAULT_HANDOFF_MAX_TOKENS: u32 = 4_096;
 
+/// Bundle whose config holds the handoff cap (`summary_max_tokens`), where
+/// users set it before the handoff moved into this bundle.
+pub const HANDOFF_CAP_BUNDLE_ID: &str = "hya/compaction";
+
+/// The handoff output cap: `summary_max_tokens` from `compaction`, the
+/// [`HANDOFF_CAP_BUNDLE_ID`] config (under `compaction:` or at the top),
+/// then `HYA_COMPACTION_SUMMARY_MAX_TOKENS`; an unset or unparseable value
+/// keeps the one before it.
+pub fn handoff_max_tokens(
+    compaction: &serde_json::Value,
+    env: impl Fn(&str) -> Option<String>,
+) -> u32 {
+    let section = compaction.get("compaction").unwrap_or(compaction);
+    let configured = section
+        .get("summary_max_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|tokens| u32::try_from(tokens).ok())
+        .unwrap_or(DEFAULT_HANDOFF_MAX_TOKENS);
+    env("HYA_COMPACTION_SUMMARY_MAX_TOKENS")
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(configured)
+}
+
 /// Settings for generation of terminal handoff documents.
 #[derive(Clone, Debug)]
 pub struct TerminalHandoffOptions {
@@ -302,5 +325,30 @@ pub async fn degraded_terminal_handoff(
             doc: degraded_handoff_doc(None, &[]),
             degraded: true,
         },
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn the_handoff_cap_comes_from_the_compaction_config_and_the_env_wins() {
+        let none = |_: &str| None;
+        assert_eq!(
+            handoff_max_tokens(&serde_json::Value::Null, none),
+            DEFAULT_HANDOFF_MAX_TOKENS
+        );
+        let nested = serde_json::json!({ "compaction": { "summary_max_tokens": 1500 } });
+        assert_eq!(handoff_max_tokens(&nested, none), 1500);
+        let flat = serde_json::json!({ "summary_max_tokens": 900, "keep_recent": 4 });
+        assert_eq!(handoff_max_tokens(&flat, none), 900);
+        let env = |value: &'static str| {
+            move |name: &str| {
+                (name == "HYA_COMPACTION_SUMMARY_MAX_TOKENS").then(|| value.to_owned())
+            }
+        };
+        assert_eq!(handoff_max_tokens(&nested, env(" 2000 ")), 2000);
+        assert_eq!(handoff_max_tokens(&nested, env("lots")), 1500);
     }
 }

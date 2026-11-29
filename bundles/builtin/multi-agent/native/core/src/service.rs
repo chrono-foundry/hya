@@ -219,7 +219,23 @@ impl NativeService for SupervisorService {
             .bundle_config(MULTI_AGENT_BUNDLE_ID)
             .await?;
         let limits = crate::governor::limits_from(&config, |name| std::env::var(name).ok())?;
-        self.supervisor.start(runtime, limits).await
+        let compaction = if runtime
+            .extension_registry()
+            .has_bundle(crate::handoff::HANDOFF_CAP_BUNDLE_ID)
+            .await?
+        {
+            runtime
+                .catalog_reader()
+                .bundle_config(crate::handoff::HANDOFF_CAP_BUNDLE_ID)
+                .await?
+        } else {
+            serde_json::Value::Null
+        };
+        let handoff_max_tokens =
+            crate::handoff::handoff_max_tokens(&compaction, |name| std::env::var(name).ok());
+        self.supervisor
+            .start(runtime, limits, handoff_max_tokens)
+            .await
     }
 
     async fn stop(&self) -> Result<(), HostError> {

@@ -89,7 +89,12 @@ pub(crate) async fn commit_ending(
     claim: ActorClaim,
     ending: &Ending,
 ) -> Result<Finalized, HostError> {
-    let host = team.supervisor().ok_or(HostError::Cancelled)?.host()?;
+    let supervisor = team.supervisor().ok_or(HostError::Cancelled)?;
+    let host = supervisor.host()?;
+    let options = TerminalHandoffOptions {
+        max_output_tokens: supervisor.handoff_max_tokens(),
+        ..TerminalHandoffOptions::default()
+    };
     let child = claim.actor_id;
     let (handle, cancel, agent) = {
         let state = team.lock();
@@ -112,7 +117,7 @@ pub(crate) async fn commit_ending(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(HostError::Cancelled),
-                handoff = generate_terminal_handoff(host.as_ref(), child, TerminalHandoffOptions::default(), cancel.clone()) => handoff,
+                handoff = generate_terminal_handoff(host.as_ref(), child, options, cancel.clone()) => handoff,
             }
         }
         _ => degraded_terminal_handoff(host.as_ref(), child).await,

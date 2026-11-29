@@ -111,6 +111,8 @@ pub struct Supervisor {
     host: RwLock<Option<Arc<dyn HostRuntime>>>,
     owner: RwLock<Option<OwnerRunId>>,
     limits: RwLock<SubagentLimits>,
+    /// Output cap of a model-written terminal handoff.
+    handoff_max_tokens: std::sync::atomic::AtomicU32,
     governor: RwLock<crate::governor::SubagentGovernor>,
     /// Whether `hya/agent-channels` was loaded at start.
     channels: AtomicBool,
@@ -150,6 +152,9 @@ impl Supervisor {
             host: RwLock::new(None),
             owner: RwLock::new(None),
             limits: RwLock::new(SubagentLimits::default()),
+            handoff_max_tokens: std::sync::atomic::AtomicU32::new(
+                crate::handoff::DEFAULT_HANDOFF_MAX_TOKENS,
+            ),
             governor: RwLock::new(crate::governor::SubagentGovernor::new(
                 SubagentLimits::default(),
             )),
@@ -207,6 +212,11 @@ impl Supervisor {
             .clone()
     }
 
+    /// Output cap of a model-written terminal handoff.
+    pub(crate) fn handoff_max_tokens(&self) -> u32 {
+        self.handoff_max_tokens.load(Ordering::Acquire)
+    }
+
     /// Configured limits.
     #[must_use]
     pub fn limits(&self) -> SubagentLimits {
@@ -225,6 +235,7 @@ impl Supervisor {
         &self,
         host: Arc<dyn HostRuntime>,
         limits: SubagentLimits,
+        handoff_max_tokens: u32,
     ) -> Result<(), HostError> {
         let owner = host.session_store().runtime_owner_id().ok_or_else(|| {
             HostError::Unavailable("the host has no runtime owner id for claim fencing".into())
@@ -238,6 +249,8 @@ impl Supervisor {
             .limits
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
+        self.handoff_max_tokens
+            .store(handoff_max_tokens, Ordering::Release);
         *self
             .governor
             .write()
