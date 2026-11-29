@@ -1,7 +1,8 @@
-//! T2.7, T2.8, T2.19, T2.21, T2.22, T2.24, T2.29 — Hyabundle CLI lifecycle,
+//! T2.7, T2.8, T2.19, T2.21, T2.22, T2.24, T2.29, T2.61 — Hyabundle CLI lifecycle,
 //! installed package agents, agentless plugin skills, executable bundle schemas,
 //! Claude Code import, packaged native/JS processes + owner-scoped MCP/hooks +
-//! live config reload, and bundle-declared HTTP APIs with request-scoped capabilities.
+//! live config reload, bundle-declared HTTP APIs with request-scoped capabilities,
+//! and an installed example bundle replacing `hya/multi-agent`'s `task` under `--bare`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -9,8 +10,8 @@ use std::time::Duration;
 
 use hya_bundle::{BundleSource, SourceFile, write_public_package};
 use hya_e2e::{
-    E2eEnv, E2eEnvBuilder, fake_requests_from, materialize_public_bundle, mcp_echo_script,
-    text_step, tool_step, unique_temp_dir,
+    E2eEnv, E2eEnvBuilder, default_backend_bin, fake_requests_from, materialize_public_bundle,
+    mcp_echo_script, text_step, tool_step, unique_temp_dir,
 };
 use hya_proto::Event;
 use serde_json::{Value, json};
@@ -1057,5 +1058,161 @@ apis:
     assert_eq!(
         bad.json::<Value>().await.unwrap()["error"]["code"],
         "bundle_api_bad_request"
+    );
+}
+
+const MINI_AGENTS_LIB: &str = "libhya_mini_agents_example.so";
+
+/// The `hya-mini-agents-example` cdylibs Cargo built beside `hya` (`deps/`,
+/// the uplifted copy, then build units newest first). Only one built in
+/// `hya`'s own Cargo invocation carries `hya`'s ABI digest.
+fn mini_agents_libraries() -> Vec<PathBuf> {
+    let bin = default_backend_bin();
+    let debug = bin.parent().expect("hya binary has a parent");
+    let mut units = std::fs::read_dir(debug.join("build/hya-mini-agents-example"))
+        .into_iter()
+        .flatten()
+        .filter_map(|unit| {
+            let lib = unit.ok()?.path().join("out").join(MINI_AGENTS_LIB);
+            Some((lib.metadata().ok()?.modified().ok()?, lib))
+        })
+        .collect::<Vec<_>>();
+    units.sort_by(|left, right| right.cmp(left));
+    let libraries = [
+        debug.join("deps").join(MINI_AGENTS_LIB),
+        debug.join(MINI_AGENTS_LIB),
+    ]
+    .into_iter()
+    .filter(|lib| lib.is_file())
+    .chain(units.into_iter().map(|(_, lib)| lib))
+    .collect::<Vec<_>>();
+    assert!(
+        !libraries.is_empty(),
+        "hya-mini-agents-example cdylib not built; run `cargo build-hya -p hya-mini-agents-example`"
+    );
+    libraries
+}
+
+/// Package `bundles/examples/mini-agents` with `library` as `runtime.library`.
+fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundles/examples/mini-agents");
+    let src = dir.join("src");
+    for sub in ["native", "tools", "tui"] {
+        std::fs::create_dir_all(src.join(sub)).unwrap();
+    }
+    let manifest = std::fs::read_to_string(example.join("bundle.yaml"))
+        .unwrap()
+        .replace(
+            "crate_dir: native",
+            &format!("library: native/{MINI_AGENTS_LIB}"),
+        );
+    std::fs::write(src.join("bundle.yaml"), manifest).unwrap();
+    for file in ["tools/task.json", "tui/main.ts"] {
+        std::fs::copy(example.join(file), src.join(file)).unwrap();
+    }
+    std::fs::copy(library, src.join("native").join(MINI_AGENTS_LIB)).unwrap();
+    let package = dir.join("mini-agents.hyabundle");
+    let pack = std::process::Command::new(default_backend_bin())
+        .args(["bundle", "pack"])
+        .arg(&src)
+        .arg(&package)
+        .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .output()
+        .unwrap();
+    assert!(
+        pack.status.success(),
+        "bundle pack failed: {}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    package
+}
+
+fn offered_tools(request: &Value) -> Vec<String> {
+    let mut names: Vec<String> = request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// T2.61 — `example/mini-agents`, built only against `hya-runtime-abi` and
+/// `@hya/tui-sdk` and installed as a package, replaces `hya/multi-agent`'s
+/// `task` tool and child session under `--bare`, which disables every builtin.
+#[tokio::test]
+async fn example_mini_agents_replaces_builtin_task() {
+    let tmp = TempDir::new("mini-agents");
+    let mut env = None;
+    for (index, library) in mini_agents_libraries().into_iter().enumerate() {
+        let package = pack_mini_agents(&tmp.path().join(index.to_string()), &library);
+        let built = E2eEnvBuilder::new()
+            .bare(true)
+            .agent("hya-bare")
+            .preinstall_bundle(package)
+            .scripts(vec![
+                tool_step(
+                    "task",
+                    json!({"description": "say child ok", "prompt": "Reply CHILD_OK."}),
+                ),
+                text_step("CHILD_OK"),
+                text_step("PARENT_DONE"),
+            ])
+            .build()
+            .await;
+        match built {
+            Ok(built) => {
+                env = Some(built);
+                break;
+            }
+            // A cdylib from another Cargo invocation: try the next one.
+            Err(error) if error.to_string().contains("different hya-runtime-abi") => {}
+            Err(error) => panic!("bare backend with mini-agents: {error}"),
+        }
+    }
+    let env = env.expect(
+        "no hya-mini-agents-example cdylib matches this hya build; build both in one Cargo \
+         invocation (`cargo build-hya -p hya-mini-agents-example`)",
+    );
+
+    let session = env.create_session().await.unwrap();
+    let turn = env.prompt(session, "delegate to a child").await.unwrap();
+    assert!(
+        turn.error_message.is_empty(),
+        "turn error: {}",
+        turn.error_message
+    );
+    let requests = env.fake.requests().unwrap();
+    assert_eq!(requests.len(), 3, "{}", fake_requests_from(&requests, 0));
+    assert_eq!(
+        offered_tools(&requests[0]),
+        [
+            "bash", "edit", "grep", "read", "rewrite", "skill", "task", "todo", "write"
+        ],
+        "bare offers the standard tools plus the example's `task`"
+    );
+    // The child's turn answered; the parent's next request carries its result.
+    let child_result = requests[2].to_string();
+    assert!(
+        child_result.contains("CHILD_OK") && child_result.contains("child_session_id"),
+        "parent's task result: {child_result}"
+    );
+
+    let sessions = env.list_sessions().await.unwrap().sessions;
+    let child = sessions
+        .iter()
+        .find(|row| row.id != session.to_string())
+        .expect("the task call created a child session");
+    let info = env
+        .get_json(&format!("/v2/sessions/{}", child.id))
+        .await
+        .unwrap();
+    assert_eq!(info["parent"], session.to_string(), "{info}");
+    assert!(
+        child_result.contains(&child.id),
+        "the result names the child: {child_result}"
     );
 }

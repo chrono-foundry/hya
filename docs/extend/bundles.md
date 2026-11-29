@@ -249,3 +249,52 @@ Keep these exact runtime invariants in mind when authoring bundles with `agents`
 - **Exact-path JS entrypoints & views:** Each selected Tool or Hook source path must exact-path match a JavaScript Extension resource in the owning bundle; only selected Tool/Hook resources determine a deduplicated deterministic entrypoint list—staged does not mean activated. Initialize checks the declarations of the loaded modules, regardless of order, while tools outside `resource_view` and hooks outside `hook_refs` are neither advertised nor dispatched (and any process Skill list is checked against the complete packaged Skill set, independently of the agent's Skill selection).
 - **Self-contained activation JS:** The activation-scoped JS profile admits only self-contained selected Extension entrypoints; it does not load inert support files or discover transitive JS imports. Use external single-file bundling before packaging—activation never executes the authoring tree, and a missing relative helper import fails before ACK.
 - **Sidecar hooks & JSON-RPC wire:** On an agent's `hook_refs`, `hook_refs` select Bundle-local Hook resources only (all `harness:hook/*` spellings reject; Harness host hooks stay outside Bundle metadata); supported hook IDs are exactly `event`, `tool.execute.before`, and `tool.execute.after`, and aliases do not rename hooks. Sidecars speak newline-delimited JSON-RPC 2.0 on plugin protocol version 1: `initialize` retains existing `protocol_version` and `host` fields, and the only activation-specific metadata is `{ activation_id, lifecycle }`.
+
+---
+
+## 6. Replaceability example: `example/mini-agents`
+
+[`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) is a
+minimal multi-agent bundle. It replaces `hya/multi-agent`'s `task` tool and
+child session, and it shows that a first-party bundle has no private path into
+the core: the example is built only against `hya-runtime-abi` (plus
+`async-trait`, `serde`, and `serde_json`) and `@hya/tui-sdk`, it is installed
+as an ordinary package, and it runs under `hya --bare`, which disables every
+built-in bundle, `hya/multi-agent` included. The `T2.61` Track P scenario
+(`crates/hya-e2e/tests/it/p06_bundle_lifecycle_and_runtime.rs`) runs this end
+to end.
+
+### Usage
+
+Build the library in the same Cargo invocation as `hya` (the Native ABI digest
+is lockstep), point the manifest at the built library, then pack and install:
+
+```sh
+cargo build-hya -p hya-mini-agents-example
+mkdir -p /tmp/mini/native && cp -r bundles/examples/mini-agents/{tools,tui} /tmp/mini/
+cp target/debug/libhya_mini_agents_example.so /tmp/mini/native/
+sed 's#crate_dir: native#library: native/libhya_mini_agents_example.so#' \
+  bundles/examples/mini-agents/bundle.yaml > /tmp/mini/bundle.yaml
+target/debug/hya bundle pack /tmp/mini /tmp/mini-agents.hyabundle
+target/debug/hya bundle install -y /tmp/mini-agents.hyabundle
+target/debug/hya --bare
+```
+
+In the bare session the model is offered the standard tools plus `task`. A
+call such as `task({"description": "summarize README", "prompt": "Summarize README.md"})`
+creates a child session of the calling session, runs the prompt there as one
+turn of `hya-bare`, and returns when that turn ends. The TUI shows the call as
+a card with a header line and the child's live transcript.
+
+### Interface
+
+| Part | Contract |
+| --- | --- |
+| Manifest | `identity: {id: example/mini-agents, version: 0.0.0, publisher: example}`, `runtime: {kind: native, abi_version: 2, crate_dir: native, capabilities: [tools]}`, `resources.tools: [{id: task, path: tools/task.json}]`, `tui: {api_version: 2, entry: tui/main.ts, permissions: [tui.render, tui.transcript.read, tui.transcript.embed]}`. No service, hook, state, or `requires:`. |
+| Tool `task` input | `{description: string, prompt: string, agent?: string}`; `agent` defaults to `hya-bare`. Permission action `task`, resource the agent id. |
+| Tool `task` behaviour | `catalog_reader().authorize_agent_run(session, caller, agent)` (the caller is the calling session's agent), then `turn_runner().spawn_session_and_run(TurnSpawnRequest { parent: Some(session), agent, title: Some(description), prompt, .. }, cancel)`. |
+| Tool `task` output | `{child_session_id: string, output_text: string, error: string \| null}`: the child session, its final visible text, and the turn's error, if any. |
+| TUI | `registerToolRenderer({id: "mini-task", tools: ["task"]})` renders the header `<agent> · <description>` and `{type: "transcript", sessionId: output.child_session_id}`. |
+
+Unlike `hya/multi-agent`, the example has no supervisor, mail, batches,
+archive, or background members: the call blocks until the child's turn ends.
