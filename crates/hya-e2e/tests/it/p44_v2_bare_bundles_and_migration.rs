@@ -16,6 +16,9 @@
 //! - `T2.59`: `--bare serve` and `--bare exec` start no native service and
 //!   offer none of the multi-agent tools; the full set starts
 //!   `hya/multi-agent`'s service.
+//! - `T2.60`: `--bare serve` and `--bare exec` start exactly the kernel
+//!   service set (`service` startup marks) and no native service; the full
+//!   set starts a superset.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -463,13 +466,28 @@ const MULTI_AGENT_TOOLS: [&str; 6] = [
     "search_agent",
 ];
 
-/// Service ids of the `native_service` startup marks in a JSONL trace.
-fn native_service_marks(trace: &str) -> Vec<String> {
+/// Details of the `mark` startup marks in a JSONL trace.
+fn trace_marks(trace: &str, mark: &str) -> Vec<String> {
     trace
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|mark| mark["mark"] == "native_service")
-        .map(|mark| mark["detail"].as_str().unwrap().to_owned())
+        .filter(|value| value["mark"] == mark)
+        .map(|value| value["detail"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Service ids of the `native_service` startup marks in a JSONL trace.
+fn native_service_marks(trace: &str) -> Vec<String> {
+    trace_marks(trace, "native_service")
+}
+
+/// Details of the `mark` startup marks a served backend recorded.
+fn backend_marks(backend: &hya_e2e::BackendProcess, mark: &str) -> Vec<String> {
+    backend
+        .startup_marks(mark)
+        .unwrap()
+        .iter()
+        .map(|value| value["detail"].as_str().unwrap().to_owned())
         .collect()
 }
 
@@ -550,6 +568,101 @@ async fn bare_startup_starts_no_multi_agent_service() {
     assert!(
         services.iter().any(|service| service == "multi-agent"),
         "the full set did not start hya/multi-agent's service: {services:?}"
+    );
+}
+
+/// The services every runtime starts while it is built (`service` startup
+/// marks): the catalog-scope sweeper releases idle Project scopes and their
+/// processes. No MCP server is configured, so no deferred MCP reconcile runs.
+const KERNEL_SERVICES: &[&str] = &["catalog_scope_sweeper"];
+
+/// T2.60 — Bare startup spawns only kernel services: `--bare serve` records
+/// exactly [`KERNEL_SERVICES`] as `service` marks, `--bare exec` records those
+/// plus the headless permission `reject_responder` (no user answers an ask),
+/// and neither records a `native_service` mark. The full set records a
+/// superset of the bare serve services.
+#[tokio::test]
+async fn bare_startup_spawns_only_kernel_services() {
+    let kernel = KERNEL_SERVICES
+        .iter()
+        .map(|service| (*service).to_owned())
+        .collect::<BTreeSet<_>>();
+
+    // 1. `--bare serve`.
+    let serve = E2eEnvBuilder::new()
+        .bare(true)
+        .agent("hya-bare")
+        .startup_trace()
+        .scripts(vec![text_step("BARE_SERVE_KERNEL_SERVICES")])
+        .build()
+        .await
+        .expect("bare serve env");
+    let session = serve.create_session().await.unwrap();
+    let turn = serve.prompt(session, "bare serve turn").await.unwrap();
+    assert!(turn.error_message.is_empty(), "{}", turn.error_message);
+    let services = backend_marks(&serve.backend, "service");
+    assert_eq!(
+        services.iter().cloned().collect::<BTreeSet<_>>(),
+        kernel,
+        "bare serve services: {services:?}"
+    );
+    assert_eq!(services.len(), kernel.len(), "{services:?}");
+    let native = backend_marks(&serve.backend, "native_service");
+    assert!(native.is_empty(), "bare serve started {native:?}");
+
+    // 2. `--bare exec`.
+    let headless = E2eEnvBuilder::new()
+        .scripts(vec![text_step("BARE_EXEC_KERNEL_SERVICES")])
+        .build_headless()
+        .await
+        .expect("headless bare env");
+    let trace = headless.root.join("bare-exec-services.jsonl");
+    let mut exec = headless.command();
+    exec.env("HYA_STARTUP_TRACE_FILE", &trace)
+        .args(["--bare", "--model", "fake/model", "--yolo", "--db"])
+        .arg(headless.root.join("bare-exec-services.db"))
+        .args(["exec", "--json", "bare exec turn"]);
+    let out = tokio::time::timeout(Duration::from_secs(30), exec.output())
+        .await
+        .expect("bare exec timed out")
+        .expect("spawn bare exec");
+    assert!(
+        out.status.success(),
+        "bare exec failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    let services = trace_marks(&trace, "service");
+    let mut exec_kernel = kernel.clone();
+    exec_kernel.insert("reject_responder".to_owned());
+    assert_eq!(
+        services.iter().cloned().collect::<BTreeSet<_>>(),
+        exec_kernel,
+        "bare exec services: {services:?}"
+    );
+    assert_eq!(services.len(), exec_kernel.len(), "{services:?}");
+    let native = native_service_marks(&trace);
+    assert!(native.is_empty(), "bare exec started {native:?}");
+
+    // 3. The full set starts a superset.
+    let full = E2eEnvBuilder::new()
+        .startup_trace()
+        .scripts(vec![text_step("FULL_SERVICES")])
+        .build()
+        .await
+        .expect("full serve env");
+    let session = full.create_session().await.unwrap();
+    full.prompt(session, "full serve turn").await.unwrap();
+    let services = backend_marks(&full.backend, "service")
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    assert!(
+        services.is_superset(&kernel),
+        "full serve services {services:?} miss part of {kernel:?}"
+    );
+    assert!(
+        !backend_marks(&full.backend, "native_service").is_empty(),
+        "the full set started no native service"
     );
 }
 

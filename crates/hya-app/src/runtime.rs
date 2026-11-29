@@ -1086,7 +1086,7 @@ async fn build_session_engine_with_mcp_defer(
             .context("plan deferred MCP reconciliation")?;
         let reconciler_bg = reconciler.clone();
         let stop = lifecycle.stop.clone();
-        lifecycle.tasks.spawn(async move {
+        spawn_service(&lifecycle.tasks, "mcp_reconcile", async move {
             if let Err(error) = reconciler_bg.reconcile_plan(deferred_plan, stop).await {
                 eprintln!("hya: MCP runtime refresh rejected ({error})");
             }
@@ -1117,11 +1117,15 @@ async fn build_session_engine_with_mcp_defer(
     let native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]> = started_services.into();
     // Release idle Project scopes (and their plugin/bundle processes) even
     // when nothing binds.
-    lifecycle.tasks.spawn(run_catalog_scope_sweeper(
-        Arc::downgrade(&engine),
-        lifecycle.stop.clone(),
-        CATALOG_SCOPE_SWEEP_PERIOD,
-    ));
+    spawn_service(
+        &lifecycle.tasks,
+        "catalog_scope_sweeper",
+        run_catalog_scope_sweeper(
+            Arc::downgrade(&engine),
+            lifecycle.stop.clone(),
+            CATALOG_SCOPE_SWEEP_PERIOD,
+        ),
+    );
     Ok(BuiltSessionEngine {
         engine,
         asks: Some(asks),
@@ -1134,6 +1138,21 @@ async fn build_session_engine_with_mcp_defer(
         agent_model_control,
         runtime_owner: Some(owner_run_id),
     })
+}
+
+/// Spawn the long-lived runtime service `name` on `owner` and record it as a
+/// `service` startup mark, so the startup trace names every service a runtime
+/// starts. One-shot and per-request tasks are not services.
+pub(crate) fn spawn_service<F>(
+    owner: &tokio_util::task::TaskTracker,
+    name: &'static str,
+    task: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    crate::startup_trace::mark("service", Some(name));
+    owner.spawn(task)
 }
 
 /// How often idle catalog scopes are swept.
