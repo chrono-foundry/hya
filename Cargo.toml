@@ -48,6 +48,7 @@ hya-api = { path = "crates/hya-api" }
 hya-bundle = { path = "crates/hya-bundle" }
 hya-bundle-prepare = { path = "crates/hya-bundle-prepare" }
 hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
+hya-bundle-trust = { path = "crates/hya-bundle-trust" }
 hya-proto = { path = "crates/hya-proto", version = "=0.0.0" }
 hya-provider = { path = "crates/hya-provider", version = "=0.0.0", default-features = false }
 hya-provider-test-support = { path = "crates/hya-provider-test-support" }
