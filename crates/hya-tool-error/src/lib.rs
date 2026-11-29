@@ -37,8 +37,9 @@ pub enum Action {
     TodoWrite,
     /// Load a skill by name (`skill`).
     Skill,
-    /// Language-server query (`lsp`).
-    Lsp,
+    /// Language-server query; saved rules and config keep the key `lsp`.
+    #[serde(rename = "lsp")]
+    LanguageServer,
     /// Path outside the session workdir trust boundary (never covered by call grant).
     ExternalDirectory,
 }
@@ -156,4 +157,30 @@ pub enum ToolError {
     /// Catch-all message mapped to wire type `unknown`.
     #[error("{0}")]
     Other(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, PermissionError, Resource};
+
+    #[test]
+    fn language_server_keeps_its_saved_name_and_denied_text() {
+        assert_eq!(
+            serde_json::to_value(Action::LanguageServer).ok(),
+            Some(serde_json::json!("lsp"))
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(serde_json::json!("lsp")).ok(),
+            Some(Action::LanguageServer)
+        );
+        let denied = PermissionError::Denied {
+            action: Action::LanguageServer,
+            resource: Resource::Path("src/main.rs".to_string()),
+            feedback: Some("not now".to_string()),
+        };
+        assert_eq!(
+            denied.to_string(),
+            "permission denied: LanguageServer on Path(\"src/main.rs\") — user says: not now"
+        );
+    }
 }

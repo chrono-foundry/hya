@@ -78,7 +78,7 @@ impl Tool for LspTool {
             })
             .await?;
         ctx.permission
-            .assert(Action::Lsp, Resource::Path(display_path(&file)))
+            .assert(Action::LanguageServer, Resource::Path(display_path(&file)))
             .await?;
 
         if tokio::fs::metadata(&file).await.is_err() {
