@@ -158,7 +158,7 @@ The main runtime path is:
 hya / hya-server (/v2 HTTP+SSE+WS & V2Grpc + BundleApi)
   -> hya-app config v2 / auth / plugin / MCP / code-mode composition & HostRuntime
   -> hya-engine::SessionEngine (on the hya-core 3-primitive kernel)
-  <-> bundles/builtin/* (16 Native ABI v2 cdylibs via hya-runtime-abi, 3 static, 1 TUI v2)
+  <-> bundles/builtin/* (17 Native ABI v2 cdylibs via hya-runtime-abi, 3 static, 1 TUI v2)
   -> hya-provider streaming model route (provider kinds from bundles/builtin/provider-*)
   -> hya-tool slim ToolCtx + ExtensionPlanes (builtin, MCP, or plugin tools)
   -> hya-store SQLite v2 event log (event_log, bundle_state, bundle_claim)

@@ -52,7 +52,7 @@ permission:
 
 ---
 
-### `bundles.builtin` (Composing `hya-bare` + 20 Built-in Bundles)
+### `bundles.builtin` (Composing `hya-bare` + 21 Built-in Bundles)
 
 ```yaml
 schema_version: 2

@@ -45,7 +45,7 @@ bundles/
 └── examples/       # Developer starter & workflow examples
 ```
 
-### 2.1 `bundles/builtin/` (20 Built-in Bundles)
+### 2.1 `bundles/builtin/` (21 Built-in Bundles)
 
 All 21 bundles in `bundles/builtin/` (17 native ABI v2 bundles—4 of which are hybrid `native` + `tui` bundles and 4 of which are provider bundles—3 static preset bundles, and 1 standalone `@hya/tui-sdk` v2 bundle) ship in every release archive under `<prefix>/bundles/hya-<name>.hyabundle` and are verified by the independent `builtin-bundles` CI workflow. (`skill` and `code-mode` live inside `hya-bare` core — `crates/hya-core/src/kernel/tools/skill.rs` and `packages/hya-code-mode/` + `crates/hya-app/src/code_mode.rs` — per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md).)
 
@@ -530,7 +530,7 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 
 ### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
 
-All 15 first-party native bundles under `bundles/builtin/` target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` (`load_v2`, `NativeBundleLoader`) per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
+All 17 first-party native bundles under `bundles/builtin/` target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` (`load_v2`, `NativeBundleLoader`) per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
 
 | Exported C symbol | Required | Purpose |
 | --- | --- | --- |
