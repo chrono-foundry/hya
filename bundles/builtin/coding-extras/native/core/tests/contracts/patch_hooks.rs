@@ -99,6 +99,41 @@ async fn apply_patch_add_update_move_delete_permission_and_missing_context() {
 }
 
 #[tokio::test]
+async fn apply_patch_accepts_a_second_root_and_rejects_outside_traversal_and_symlink_escape() {
+    let (one, two, outside) = (tempdir("root1"), tempdir("root2"), tempdir("outside"));
+    let _guards = [&one, &two, &outside].map(|dir| TempDirGuard::new(dir));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, one.join("escape")).unwrap();
+    let tool = crate::coding_extras_registry().get("apply_patch").unwrap();
+    let mut ctx = ctx_with(vec![allow(Action::Edit, "*")], one.clone());
+    ctx.roots = vec![one.clone(), two.clone()];
+    let patch_for = |path: &str| json!({ "patchText": format!("*** Begin Patch\n*** Add File: {path}\n+added\n*** End Patch") });
+
+    let in_two = two.join("added.txt");
+    tool.execute(&ctx, patch_for(&in_two.to_string_lossy()))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&in_two).unwrap(), "added\n");
+
+    let mut escapes = vec![
+        outside.join("added.txt").to_string_lossy().into_owned(),
+        one.join("../escaped.txt").to_string_lossy().into_owned(),
+    ];
+    if cfg!(unix) {
+        escapes.push("escape/added.txt".to_string());
+    }
+    for bad in escapes {
+        let result = tool.execute(&ctx, patch_for(&bad)).await;
+        assert!(
+            matches!(result, Err(ToolError::Input(_))),
+            "{bad}: {result:?}"
+        );
+    }
+    assert!(!outside.join("added.txt").exists());
+    assert!(!one.parent().unwrap().join("escaped.txt").exists());
+}
+
+#[tokio::test]
 async fn apply_patch_formats_before_lsp_and_preserves_bom() {
     let dir = tempdir("patch-fmt-lsp");
     let _guard = TempDirGuard::new(&dir);
