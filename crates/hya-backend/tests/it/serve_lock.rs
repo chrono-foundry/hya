@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::common::{ForegroundServer, Scratch, TestResult};
+use crate::common::{ForegroundServer, Scratch, TestResult, create_db};
 
 fn discovery_path(db: &Path) -> PathBuf {
     PathBuf::from(format!("{}.server.json", db.display()))
@@ -32,6 +32,7 @@ fn serve_locks_the_database_publishes_discovery_and_a_second_serve_fails_fast() 
     let scratch = Scratch::new("hya-serve-lock")?;
     let db = scratch.db();
     std::fs::create_dir_all(db.parent().ok_or("no parent")?)?;
+    create_db(&db)?;
     let mut first = start_serve(&scratch, &db)?;
 
     assert!(PathBuf::from(format!("{}.runtime-owner.lock", db.display())).is_file());
@@ -73,6 +74,7 @@ fn serve_locks_the_database_publishes_discovery_and_a_second_serve_fails_fast() 
 fn a_stale_discovery_file_is_ignored_and_overwritten() -> TestResult {
     let scratch = Scratch::new("hya-serve-stale")?;
     let db = scratch.0.join("sessions.db");
+    create_db(&db)?;
     std::fs::write(
         discovery_path(&db),
         r#"{"url":"http://127.0.0.1:1","pid":999999,"version":"0.0.0","startedAt":1}"#,

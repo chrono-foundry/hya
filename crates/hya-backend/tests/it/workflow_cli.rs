@@ -11,7 +11,9 @@ use std::process::Output;
 use hya_bundle::{BundleSource, write_public_package};
 use serde_json::Value;
 
-use crate::common::{Scratch, TestResult, assert_success, combined_text};
+use crate::common::{
+    Scratch, TestResult, assert_no_memory_fallback, assert_success, combined_text, create_db,
+};
 
 const FAN_JOIN_WF: &str = "---\nkind: Workflow\nname: fan-join\ndescription: Two parallel branches joined.\ninputs:\n  topic: Subject.\nnodes:\n  branch-a: { agent: hya-scout, directive: 'alpha {{input.topic}}' }\n  branch-b: { agent: hya-task, directive: 'beta {{input.topic}}' }\n  merge: { agent: hya-task, directive: MERGED REPORT }\n---\nflowchart TD\n  branch-a & branch-b --> merge\n";
 const ECHO_WF: &str = "---\nkind: Workflow\nname: echo-input\ndescription: Echo.\ninputs:\n  v: Any value.\nnodes:\n  capture: { agent: hya-task, directive: 'captured={{input.v}}' }\n---\nflowchart TD\n  capture\n";
@@ -91,6 +93,7 @@ fn cli_use_run_and_state_share_durable_session_and_reject_bad_inputs() -> TestRe
     write_wf(&s, "echo-input.hya.md", ECHO_WF)?;
     write_wf(&s, "fan-join.hya.md", FAN_JOIN_WF)?;
     let db = s.0.join("sessions.db");
+    create_db(&db)?;
 
     let missing = wf(&s, Some(&db), &["run", "echo-input"])?;
     assert!(
@@ -129,6 +132,7 @@ fn cli_use_run_and_state_share_durable_session_and_reject_bad_inputs() -> TestRe
         &["run", "echo-input", "--input", "v=a=b=c&d=e", "--json"],
     )?;
     assert_success("initial run", &init);
+    assert_no_memory_fallback("initial run", &init);
     assert!(!String::from_utf8(init.stdout)?.contains("a=b=c&d=e"));
 
     let sessions = root_sessions()?;
@@ -238,11 +242,11 @@ fn list_reads_the_db_project_from_a_subdirectory_and_warns_about_broken_bundles(
     let s = Scratch::new("hya-wf-read")?;
     write_wf(&s, "echo-input.hya.md", ECHO_WF)?;
     let db = s.0.join("sessions.db");
+    create_db(&db)?;
     // The in-process run registers a Project for the scratch directory.
-    assert_success(
-        "run",
-        &wf(&s, Some(&db), &["run", "echo-input", "--input", "v=1"])?,
-    );
+    let run = wf(&s, Some(&db), &["run", "echo-input", "--input", "v=1"])?;
+    assert_success("run", &run);
+    assert_no_memory_fallback("run", &run);
     fs::create_dir_all(s.0.join(".hya/bundles/broken"))?;
     fs::write(s.0.join(".hya/bundles/broken/bundle.yaml"), "kind: [\n")?;
     // `list` loads no project plugins: neither a broken manifest's warning

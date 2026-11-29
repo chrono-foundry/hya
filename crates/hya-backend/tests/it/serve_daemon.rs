@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::common::{Daemons, Scratch, TestResult, assert_success, run_bounded, wait_until};
+use crate::common::{
+    Daemons, Scratch, TestResult, assert_success, create_db, run_bounded, wait_until,
+};
 
 fn serve(scratch: &Scratch, db: &Path, args: &[&str]) -> Command {
     let mut cmd = scratch.hya();
@@ -84,6 +86,7 @@ fn rest_of(mut s: TcpStream) -> String {
 fn start_runs_a_detached_daemon_that_status_reports_and_stop_ends() -> TestResult {
     let scratch = Scratch::new("hya-daemon")?;
     let db = scratch.0.join("s.db");
+    create_db(&db)?;
     let mut daemons = Daemons(Vec::new());
     // Unlocked stale lock file naming a live process must not block start.
     std::fs::write(
@@ -158,6 +161,7 @@ fn start_runs_a_detached_daemon_that_status_reports_and_stop_ends() -> TestResul
 fn restart_replaces_the_daemon() -> TestResult {
     let scratch = Scratch::new("hya-daemon-restart")?;
     let db = scratch.0.join("s.db");
+    create_db(&db)?;
     let mut daemons = Daemons(Vec::new());
     let first = json(&run(&scratch, &db, &["start", "--json"])?)?;
     let first_pid = pid_of(&first)?;
@@ -198,6 +202,7 @@ fn restart_replaces_the_daemon() -> TestResult {
 fn concurrent_starts_share_one_daemon() -> TestResult {
     let scratch = Scratch::new("hya-daemon-race")?;
     let db = scratch.0.join("s.db");
+    create_db(&db)?;
     let mut daemons = Daemons(Vec::new());
     let starters: Vec<_> = (0..3)
         .map(|_| {
@@ -226,6 +231,7 @@ fn concurrent_starts_share_one_daemon() -> TestResult {
 fn start_waits_out_a_server_that_is_shutting_down() -> TestResult {
     let scratch = Scratch::new("hya-daemon-handover")?;
     let db = scratch.0.join("s.db");
+    create_db(&db)?;
     let mut daemons = Daemons(Vec::new());
     let first = json(&run(&scratch, &db, &["start", "--json"])?)?;
     let first_pid = pid_of(&first)?;
@@ -299,6 +305,7 @@ fn strict_open_rejects_unopenable_database_across_serve_and_short_commands() -> 
 fn serve_relay_failure_cleans_discovery_and_locks() -> TestResult {
     let scratch = Scratch::new("hya-serve-relay-fail")?;
     let db = scratch.0.join("s.db");
+    create_db(&db)?;
     std::fs::write(
         format!("{}.relay-identity.json", db.display()),
         "invalid identity",

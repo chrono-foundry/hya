@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use hya_api::v2 as pb;
 
-use crate::common::Scratch;
+use crate::common::{Scratch, create_db};
 
 struct Foreground {
     child: Child,
@@ -72,6 +72,7 @@ async fn channel(url: &str) -> tonic::transport::Channel {
 async fn the_readiness_url_answers_http_and_grpc_and_the_extra_listener_shares_the_state() {
     let scratch = Scratch::new("hya-serve-grpc").unwrap();
     let db = scratch.0.join("s.db");
+    create_db(&db).unwrap();
     let mut server = Foreground::start(&scratch, &db, "127.0.0.1:0");
     let url = server.wait_line("hya server listening on ");
     let extra = server.wait_line("hya grpc listening on ");

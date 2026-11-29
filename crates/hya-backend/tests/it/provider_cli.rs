@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::json;
 
-use crate::common::{Scratch, TestResult, assert_success, combined_text};
+use crate::common::{Scratch, TestResult, assert_success, combined_text, create_db};
 
 struct FakeModels {
     base: String,
@@ -196,6 +196,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         )?,
     );
     let db = s.0.join("s.db");
+    create_db(&db)?;
     let db_s = db.to_str().ok_or("db")?;
     let started = s
         .hya()
