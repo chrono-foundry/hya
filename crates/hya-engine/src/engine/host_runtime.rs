@@ -866,7 +866,7 @@ mod tests {
         let engine = crate::SessionEngine::new(
             store,
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool_loader::builtins()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
             permission,
             EventBus::default(),
         );
@@ -934,7 +934,7 @@ mod tests {
         crate::SessionEngine::new(
             store,
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool_loader::builtins()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
             permission,
             EventBus::default(),
         )

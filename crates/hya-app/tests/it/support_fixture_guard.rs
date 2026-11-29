@@ -11,7 +11,7 @@ use crate::support;
 #[test]
 fn test_runtime_rejects_yaml_hazards_and_accepts_bareword_ids() {
     type AgentRow<'a> = (&'a str, AgentRole, &'a [&'a str]);
-    let tools = Arc::new(hya_tool_loader::builtins());
+    let tools = Arc::new(hya_app::bare_tool_registry());
     let cases: &[(&[AgentRow<'_>], &str)] = &[
         (
             &[("caller", AgentRole::Main, &["alpha,beta"])],

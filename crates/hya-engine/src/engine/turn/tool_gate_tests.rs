@@ -108,7 +108,7 @@ impl NativeHook for NoticesProbe {
 }
 
 async fn engine(provider: FakeProvider, rules: PermissionRules) -> SessionEngine {
-    let tools = hya_tool_loader::builtins();
+    let tools = hya_tool::ToolRegistry::default();
     tools.register(Arc::new(ProbeTool)).unwrap();
     SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
@@ -225,7 +225,7 @@ async fn tool_calls_carry_the_turns_guidance() {
         vec![FakeStep::Text("done".into())],
     ]);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let tools = hya_tool_loader::builtins();
+    let tools = hya_tool::ToolRegistry::default();
     tools
         .register(Arc::new(GuidanceProbe(Arc::clone(&seen))))
         .unwrap();
@@ -390,7 +390,7 @@ fn calls(names: &[(&str, Value)]) -> Vec<FakeStep> {
 }
 
 async fn paging_engine(provider: FakeProvider) -> SessionEngine {
-    let tools = hya_tool_loader::builtins();
+    let tools = hya_tool::ToolRegistry::default();
     tools.register(Arc::new(ProbeTool)).unwrap();
     tools.register(Arc::new(PagerTool)).unwrap();
     tools.register(Arc::new(EnderTool)).unwrap();
