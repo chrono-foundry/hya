@@ -270,7 +270,7 @@ pub(crate) async fn finish_episode(
     };
     if let Some(slot) = team.take_slot(claim.actor_id, Some(claim)) {
         if let Some(activation) = slot.activation {
-            let _ = activation.done.send(
+            activation.finish(
                 result
                     .as_ref()
                     .map(|finalized| activation_result(&ending, finalized))

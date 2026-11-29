@@ -441,6 +441,7 @@ impl HostTurnRunner for MockHost {
             finish_reason: Some(FinishReason::Stop),
             output_text: String::new(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -455,6 +456,7 @@ impl HostTurnRunner for MockHost {
             finish_reason: Some(FinishReason::Stop),
             output_text: String::new(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 

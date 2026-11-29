@@ -59,7 +59,7 @@ pub struct SpawnedMember {
 type Armed = (
     Option<String>,
     Option<ResolvedModelRoute>,
-    oneshot::Sender<Result<super::ActivationResult, HostError>>,
+    oneshot::Sender<super::episode::ActivationDone>,
     Option<super::episode::Directive>,
 );
 
@@ -343,7 +343,7 @@ impl Supervisor {
             slot.guidance = guidance;
             slot.route = route;
             let boundary = cursor + u64::from(initial.is_none());
-            slot.activation = Some(Activation { boundary, done });
+            slot.activation = Some(Activation::new(boundary, done));
             slot.initial = initial;
         }
         registration.install_episode(child, slot);
@@ -426,7 +426,7 @@ impl Supervisor {
             let boundary = team.inbox_len(&target) + u64::from(channels);
             slot.guidance = guidance;
             slot.route = route;
-            slot.activation = Some(Activation { boundary, done });
+            slot.activation = Some(Activation::new(boundary, done));
             if let Some(initial) = initial {
                 slot.initial = Some(initial);
                 slot.notify.notify_one();

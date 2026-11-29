@@ -448,6 +448,7 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
                 finish_reason: message.finish,
                 output_text,
                 error: None,
+                route_outcomes: Vec::new(),
             }
         }
         None => TurnOutcome {
@@ -456,6 +457,7 @@ fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutc
             finish_reason: None,
             output_text: String::new(),
             error: None,
+            route_outcomes: Vec::new(),
         },
     }
 }
@@ -1175,6 +1177,7 @@ impl HostTurnRunner for AppHostRuntime {
                 None => None,
             };
             let fenced = request.actor_claim.is_some();
+            let route = request.route.as_ref().map(explicit_route_from_resolved);
             let end = engine
                 .run_driven_turn(
                     session,
@@ -1184,7 +1187,7 @@ impl HostTurnRunner for AppHostRuntime {
                         resolved,
                         claim: request.actor_claim,
                         guidance: request.guidance.map(Arc::from),
-                        route: request.route.as_ref().map(explicit_route_from_resolved),
+                        route: route.clone(),
                         lease,
                         // A fenced turn answers its prompt however it ends.
                         admitted_prompt: admitted_prompt.filter(|_| fenced),
@@ -1201,7 +1204,11 @@ impl HostTurnRunner for AppHostRuntime {
                 .read_projection_shared(session)
                 .await
                 .map_err(map_core_error)?;
-            Ok(extract_turn_outcome(session, &projection))
+            let mut outcome = extract_turn_outcome(session, &projection);
+            outcome.route_outcomes = route
+                .as_ref()
+                .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
+            Ok(outcome)
         })
         .await
     }

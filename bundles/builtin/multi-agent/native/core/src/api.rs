@@ -439,7 +439,8 @@ impl SupervisorApiHandler {
                         supervisor.member_claim(session),
                     )
                     .await?;
-                let (status, output_text) = match waiter.wait().await? {
+                let (result, route_outcomes) = waiter.wait().await?;
+                let (status, output_text) = match result {
                     crate::supervisor::ActivationResult::Settled { final_text } => {
                         ("done", final_text)
                     }
@@ -459,7 +460,11 @@ impl SupervisorApiHandler {
                         note,
                     ),
                 };
-                Ok(json!({ "status": status, "output_text": output_text, "route_outcomes": [] }))
+                Ok(json!({
+                    "status": status,
+                    "output_text": output_text,
+                    "route_outcomes": route_outcomes,
+                }))
             }
             "members_end" => {
                 let (root, handle, _) = self.member(session, &param("member")?).await?;

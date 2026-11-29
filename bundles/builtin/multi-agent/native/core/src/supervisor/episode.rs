@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use hya_proto::{ActorClaim, FinishCause, FinishReason, MessageId, Role, SessionId};
-use hya_runtime_abi::{HostError, ResolvedModelRoute, TurnStart, TurnStartRequest, TurnStatus};
+use hya_runtime_abi::{
+    HostError, ResolvedModelRoute, TurnRouteOutcome, TurnStart, TurnStartRequest, TurnStatus,
+};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -49,9 +51,12 @@ pub enum ActivationResult {
     },
 }
 
+/// An activation's result and the route attempts its turns finalized, in order.
+pub type ActivationDone = Result<(ActivationResult, Vec<TurnRouteOutcome>), HostError>;
+
 /// Await one activation; dropping it leaves the episode running.
 pub struct ActivationWaiter {
-    pub(crate) done: oneshot::Receiver<Result<ActivationResult, HostError>>,
+    pub(crate) done: oneshot::Receiver<ActivationDone>,
 }
 
 impl ActivationWaiter {
@@ -59,7 +64,7 @@ impl ActivationWaiter {
     ///
     /// # Errors
     /// The episode's ending error, or `Unavailable` when it exited without one.
-    pub async fn wait(self) -> Result<ActivationResult, HostError> {
+    pub async fn wait(self) -> ActivationDone {
         self.done.await.map_err(|_| {
             HostError::Unavailable("episode exited without its activation result".into())
         })?
@@ -69,7 +74,25 @@ impl ActivationWaiter {
 pub(crate) struct Activation {
     /// Inbox length after the activation's directive mail.
     pub(crate) boundary: u64,
-    pub(crate) done: oneshot::Sender<Result<ActivationResult, HostError>>,
+    pub(crate) done: oneshot::Sender<ActivationDone>,
+    /// Route attempts of the activation's turns, steps numbered across them.
+    pub(crate) route_outcomes: Vec<TurnRouteOutcome>,
+}
+
+impl Activation {
+    pub(crate) fn new(boundary: u64, done: oneshot::Sender<ActivationDone>) -> Self {
+        Self {
+            boundary,
+            done,
+            route_outcomes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn finish(self, result: Result<ActivationResult, HostError>) {
+        let _ = self
+            .done
+            .send(result.map(|result| (result, self.route_outcomes)));
+    }
 }
 
 /// A first directive or a harness notice delivered as the prompt when no
@@ -623,12 +646,15 @@ impl Team {
             start: TurnStart::IfIdle,
         };
         let finish = match host.turn_runner().run_turn(request, cancel).await {
-            Ok(outcome) => match outcome.error {
-                Some(error) if outcome.finish_reason != Some(FinishReason::Cancelled) => {
-                    return Err(HostError::Internal(error));
+            Ok(outcome) => {
+                self.record_route_outcomes(session, claim, outcome.route_outcomes);
+                match outcome.error {
+                    Some(error) if outcome.finish_reason != Some(FinishReason::Cancelled) => {
+                        return Err(HostError::Internal(error));
+                    }
+                    _ => outcome.finish_reason.unwrap_or(FinishReason::Cancelled),
                 }
-                _ => outcome.finish_reason.unwrap_or(FinishReason::Cancelled),
-            },
+            }
             Err(HostError::Conflict(_)) => {
                 tracing::warn!(%session, "a foreign turn started after the wake was admitted");
                 return Ok(Outcome::Busy);
@@ -702,12 +728,32 @@ impl Team {
         {
             slot.route = None;
             if let Some(activation) = slot.activation.take() {
-                let _ = activation
-                    .done
-                    .send(Ok(ActivationResult::Settled { final_text }));
+                activation.finish(Ok(ActivationResult::Settled { final_text }));
             }
         }
         Ok(())
+    }
+
+    /// Add a turn's route attempts to the slot's armed activation; each
+    /// turn numbers its steps from zero.
+    fn record_route_outcomes(
+        &self,
+        session: SessionId,
+        claim: Option<ActorClaim>,
+        attempts: Vec<TurnRouteOutcome>,
+    ) {
+        let mut state = self.lock();
+        if let Some(activation) = state
+            .slots
+            .get_mut(&session)
+            .filter(|slot| slot.claim() == claim)
+            .and_then(|slot| slot.activation.as_mut())
+        {
+            for mut attempt in attempts {
+                attempt.step = u32::try_from(activation.route_outcomes.len()).unwrap_or(u32::MAX);
+                activation.route_outcomes.push(attempt);
+            }
+        }
     }
 }
 

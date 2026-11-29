@@ -648,6 +648,7 @@ impl HostTurnRunner for FakeHost {
             finish_reason: Some(script.finish),
             output_text: script.text,
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 

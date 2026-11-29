@@ -367,6 +367,7 @@ impl HostTurnRunner for MockHostRuntime {
             finish_reason: None,
             output_text: "ok".into(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
     async fn spawn_session_and_run(
@@ -380,6 +381,7 @@ impl HostTurnRunner for MockHostRuntime {
             finish_reason: None,
             output_text: "ok".into(),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
     async fn steer_turn(&self, _: SessionId, _: String) -> Result<(), HostError> {

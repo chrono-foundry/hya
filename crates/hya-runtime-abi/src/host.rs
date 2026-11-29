@@ -410,6 +410,9 @@ pub struct TurnOutcome {
     pub output_text: String,
     /// Error message when the turn failed.
     pub error: Option<String>,
+    /// Attempts of the request's explicit route finalized during the turn,
+    /// in order; empty without a route.
+    pub route_outcomes: Vec<TurnRouteOutcome>,
 }
 
 /// Live execution status of a session's turn loop.
