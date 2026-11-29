@@ -15,12 +15,11 @@ use std::time::Duration;
 
 use hya_proto::{
     ActorClaim, Event, FinishCause, FinishReason, MemberRunStatus, MessageId, PartProjection, Role,
-    RosterStatus, SessionId, SubagentMode, ToolPartState,
+    SessionId, ToolPartState,
 };
 
 use super::SessionEngine;
 use crate::error::CoreError;
-use crate::store_bridge::SessionStoreExt as _;
 
 /// How long a graceful stop waits for cancelled turns to end on their own
 /// before closing whatever is still open itself.
@@ -34,26 +33,6 @@ pub struct TurnDrainReport {
     /// Sessions whose turn had not ended by the deadline; their open messages
     /// were closed by the drain itself.
     pub stragglers: Vec<SessionId>,
-}
-
-/// Body of the harness mail every live member receives when its lead's turn
-/// fails. `{error}` is the lead's (truncated) failure.
-pub(crate) fn leader_failed_notice(error: &str) -> String {
-    const MAX: usize = 400;
-    let error = if error.len() > MAX {
-        let mut end = MAX;
-        while !error.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}…", &error[..end])
-    } else {
-        error.to_string()
-    };
-    format!(
-        "LEADER FAILED: your team lead's turn ended with an error and the lead will not \
-         respond ({error}). Wrap up now: finish or commit the unit you are on, send your \
-         report, then stop. Do not start new work."
-    )
 }
 
 /// The `cause` a failed turn records next to `finish: error`.
@@ -497,43 +476,5 @@ impl SessionEngine {
             },
         )
         .await
-    }
-
-    /// Leader-failed broadcast: when a team root's (lead's) turn fails, mail
-    /// every live resident member of its team — author `harness` — telling
-    /// it to wrap up. Sessions that are not a team root, or teams without
-    /// live members, send nothing. Best effort: a member that went terminal
-    /// meanwhile is skipped.
-    pub(crate) async fn broadcast_leader_failed(&self, session: SessionId, error: &CoreError) {
-        let Ok(projection) = self.store.read_projection_shared(session).await else {
-            return;
-        };
-        if projection.session.parent.is_some() {
-            return;
-        }
-        let members: Vec<String> = hya_tool::extension::team_projection(&projection)
-            .roster
-            .values()
-            .filter(|entry| {
-                entry.session != session
-                    && entry.mode == SubagentMode::Resident
-                    && !matches!(entry.status, RosterStatus::Done | RosterStatus::Failed)
-            })
-            .map(|entry| entry.handle.clone())
-            .collect();
-        drop(projection);
-        if members.is_empty() {
-            return;
-        }
-        let body = leader_failed_notice(&error.to_string());
-        for handle in members {
-            if let Ok(envelope) = self
-                .store
-                .append_harness_mail(session, &handle, body.clone())
-                .await
-            {
-                self.publish_envelope(envelope);
-            }
-        }
     }
 }

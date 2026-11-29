@@ -777,13 +777,12 @@ impl SessionEngine {
             && !matches!(error, CoreError::Cancelled)
         {
             // A lead that failed (provider/runtime error, never a cancel)
-            // stays live and resumable; its team is told to wrap up. The
-            // observer hears it before the lease release can deliver any
-            // deferred wake (quiescence synthesis) to the failed lead.
+            // stays live and resumable. The observer hears it before the
+            // lease release can deliver any deferred wake (quiescence
+            // synthesis) to the failed lead.
             if let Some(observer) = observer.as_ref() {
                 observer.turn_failed(session);
             }
-            self.broadcast_leader_failed(session, error).await;
         }
         drop(lease);
         outcome
