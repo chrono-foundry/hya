@@ -2,9 +2,11 @@
 //! `agent`, `models`, and `update`. Flag parsing (`--time-budget`, `--db`
 //! precedence) and catalog rendering live in `src/` unit tests.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
-use crate::common::{Scratch, TestResult, assert_success};
+use crate::common::{Scratch, TestResult, assert_success, wait_until};
 
 fn session_created_field(
     output: &str,
@@ -63,6 +65,27 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
     let scratch = Scratch::new("hya-exec-db")?;
     let db_a = scratch.0.join("a.db");
     let db_b = scratch.0.join("b.db");
+    // Create both databases outside exec's 5s open bound (ADR-0036): a fresh
+    // file's switch to WAL fsyncs, which can outlast the bound on a busy disk,
+    // and exec then runs in memory by design and persists nothing.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    for db in [&db_a, &db_b] {
+        drop(runtime.block_on(hya_store::SessionStore::connect(&db.to_string_lossy()))?);
+    }
+    // The stores' writer tasks hold the last pool handles, so dropping the
+    // runtime closes the connections. The last close checkpoints under a
+    // database lock and then removes the WAL; exec's open must not wait on it.
+    drop(runtime);
+    for db in [&db_a, &db_b] {
+        let wal = db.with_extension("db-wal");
+        wait_until(
+            "the created database to close",
+            Duration::from_secs(60),
+            || !wal.exists(),
+        )?;
+    }
 
     let first = scratch
         .hya()
