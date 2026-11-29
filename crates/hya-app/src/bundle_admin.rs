@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::bundle_registry::{
     BundleInstallAction, BundleInstallCandidate, BundleInstallOutcome, BundleRegistry,
-    BundleRegistryError, BundleRegistryRecord, BundleUninstallOutcome, NamespaceInstallPolicy,
+    BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
 };
 use hya_bundle::{
     Bundle, BundleCatalog, PreparedCatalog, PreparedCheck, PublicPackageInspection,
@@ -518,30 +518,6 @@ pub async fn set_enabled(bundle_id: &str, enabled: bool) -> Result<(), BundleCon
         .await
         .map_err(store_error)?;
     Ok(())
-}
-
-/// Decode one registry row's prepared catalog, checking it matches the row.
-///
-/// # Errors
-/// The row is corrupt or was written by an incompatible version.
-pub fn decode_installed_catalog(
-    record: &BundleRegistryRecord,
-) -> Result<PreparedCatalog, BundleRegistryError> {
-    let corrupt = || BundleRegistryError::BundleRegistryCorrupt {
-        bundle_id: record.bundle_id.clone(),
-    };
-    let prepared = PreparedCatalog::decode(&record.prepared_bytes, &record.prepared_digest)?;
-    let [bundle] = prepared.bundles() else {
-        return Err(corrupt());
-    };
-    let identity = bundle.identity();
-    if identity.id != record.bundle_id
-        || identity.version != record.version
-        || identity.publisher != record.publisher
-    {
-        return Err(corrupt());
-    }
-    Ok(prepared)
 }
 
 /// What one prepared bundle contributes.
