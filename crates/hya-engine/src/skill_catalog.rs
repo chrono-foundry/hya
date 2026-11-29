@@ -60,11 +60,13 @@ pub fn user_skill_dirs() -> Vec<PathBuf> {
 }
 
 fn skill_dirs(workdir: Option<&Path>) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
     let mut dirs = Vec::new();
     dirs.extend(workdir.map(|workdir| workdir.join(".hya/skills")));
+    dirs.extend(hya_paths::config_dir().map(|dir| dir.join("skills")));
     if let Some(home) = &home {
-        dirs.push(home.join(".config/hya/skills"));
         dirs.push(home.join(".claude/skills"));
     }
     dirs.extend(workdir.map(|workdir| workdir.join(".agents/skills")));
@@ -92,13 +94,15 @@ fn dedupe_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// deduped (e.g. when a root equals `workdir`).
 #[must_use]
 pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
     let mut dirs = Vec::new();
 
     let project_dirs = crate::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
     dirs.extend(project_dirs.iter().map(|dir| dir.join(".hya/skills")));
+    dirs.extend(hya_paths::config_dir().map(|dir| dir.join("skills")));
     if let Some(home) = &home {
-        dirs.push(home.join(".config/hya/skills"));
         dirs.push(home.join(".claude/skills"));
     }
     dirs.extend(project_dirs.iter().map(|dir| dir.join(".agents/skills")));
@@ -577,8 +581,8 @@ mod tests {
             ]
         );
         let idx = |needle: &PathBuf| dirs.iter().position(|d| d == needle).unwrap();
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let user_idx = idx(&home.join(".config/hya/skills"));
+        if let Some(config) = hya_paths::config_dir() {
+            let user_idx = idx(&config.join("skills"));
             assert!(user_idx > idx(&PathBuf::from("/root-b/.hya/skills")));
             assert!(user_idx < idx(&PathBuf::from("/work/.agents/skills")));
         }

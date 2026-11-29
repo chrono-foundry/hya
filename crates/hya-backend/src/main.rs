@@ -84,20 +84,11 @@ fn absolute_db(db: String) -> String {
     std::path::absolute(&db).map_or(db, |path| path.to_string_lossy().into_owned())
 }
 
-/// `$XDG_STATE_HOME/hya`, else `$HOME/.local/state/hya` (else
-/// `./.local/state/hya`), created if missing: the default database and the
-/// bare-`hya` log file live here.
+/// The Hya state root, created if missing. The default database and launcher
+/// log live here. Use a cwd-relative directory when no root can be resolved.
 fn state_dir() -> std::path::PathBuf {
-    let dir = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".local/state"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from(".local/state"))
-        .join("hya");
+    let dir =
+        hya_paths::state_dir().unwrap_or_else(|| std::path::PathBuf::from(".local/state/hya"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

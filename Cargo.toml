@@ -42,6 +42,7 @@ rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+hya-paths = { path = "crates/hya-paths" }
 hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }

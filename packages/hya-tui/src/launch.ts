@@ -22,6 +22,7 @@
  */
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
+import { hyaStateDir } from "./paths"
 import { bridgeTokenHeaders, type SessionInfo } from "./client"
 import { newestTopLevelSession } from "./state/projects"
 
@@ -61,10 +62,9 @@ export function resolveHyaBinary({ flag, env, which = (name) => Bun.which(name),
   throw new BackendError("hya binary not found: pass --hya <path>, set HYA_BIN, or put hya on PATH (or connect to a running backend with --server <url>)")
 }
 
-/** `$XDG_STATE_HOME/hya/sessions.db`, else `$HOME/.local/state/hya/sessions.db` — the store `hya sessions` reads. */
+/** The default session database under the Hya state root. */
 export function defaultDatabase(env: Record<string, string | undefined>): string {
-  const base = env.XDG_STATE_HOME || (env.HOME ? join(env.HOME, ".local/state") : ".local/state")
-  return join(base, "hya", "sessions.db")
+  return join(hyaStateDir(env) ?? ".local/state/hya", "sessions.db")
 }
 
 /**

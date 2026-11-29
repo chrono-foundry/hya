@@ -327,7 +327,7 @@ fn workflow_is_an_unknown_command_in_bare_or_when_bundle_disabled() -> TestResul
 
 /// `hya workflow list` / `info` run directly without spawning `bun` or
 /// starting any `NativeService`, honor `config.yaml` `bundles.builtin`,
-/// discover user workflows from `HYA_CONFIG_HOME` / `XDG_CONFIG_HOME`, accept
+/// discover user workflows from `HYA_HOME`, accept
 /// bundle workflows whose stage agents declare `can_spawn: ["*"]`, and report
 /// an explicit ambiguity error when two bundles ship the same bare name.
 #[test]
@@ -354,19 +354,19 @@ fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -
     );
 
     // Configure `bundles.builtin: { profile: bare, enable: [hya/workflow] }`.
-    let cfg_dir = s.0.join("config/hya");
+    let hya_home = s.0.join("isolated-hya");
+    let cfg_dir = hya_home.join("config");
     fs::create_dir_all(&cfg_dir)?;
     fs::write(
         cfg_dir.join("config.yaml"),
         "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n    enable:\n      - hya/workflow\n",
     )?;
 
-    // User workflow under `HYA_CONFIG_HOME/workflows`.
-    let custom_cfg = s.0.join("custom-hya-cfg");
-    fs::create_dir_all(custom_cfg.join("workflows"))?;
+    // User workflow under the same HYA_HOME config root.
+    fs::create_dir_all(cfg_dir.join("workflows"))?;
     fs::write(
-        custom_cfg.join("workflows/user-xdg.hya.md"),
-        "---\nkind: Workflow\nname: user-xdg\ndescription: From HYA_CONFIG_HOME.\nnodes:\n  step: { agent: hya-task, directive: go }\n---\nflowchart TD\n  step\n",
+        cfg_dir.join("workflows/user-xdg.hya.md"),
+        "---\nkind: Workflow\nname: user-xdg\ndescription: From HYA_HOME.\nnodes:\n  step: { agent: hya-task, directive: go }\n---\nflowchart TD\n  step\n",
     )?;
 
     // Project bundle with `can_spawn: ["*"]` on its stage agent.
@@ -419,7 +419,7 @@ fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -
     let list = s
         .hya()
         .env("PATH", &path_env)
-        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .env("HYA_HOME", &hya_home)
         .env("HYA_STARTUP_TRACE", &trace)
         .args(["workflow", "list"])
         .output()?;
@@ -452,7 +452,7 @@ fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -
     let wild_info = s
         .hya()
         .env("PATH", &path_env)
-        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .env("HYA_HOME", &hya_home)
         .args(["workflow", "info", "wild-flow"])
         .output()?;
     assert_success("workflow info wild-flow", &wild_info);
@@ -461,7 +461,7 @@ fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -
     let ambig = s
         .hya()
         .env("PATH", &path_env)
-        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .env("HYA_HOME", &hya_home)
         .args(["workflow", "info", "shared-wf"])
         .output()?;
     assert!(!ambig.status.success());
@@ -476,7 +476,7 @@ fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -
     let qualified = s
         .hya()
         .env("PATH", &path_env)
-        .env("HYA_CONFIG_HOME", &custom_cfg)
+        .env("HYA_HOME", &hya_home)
         .args(["workflow", "info", "bundle:acme/one/workflow/shared-wf"])
         .output()?;
     assert_success("workflow info qualified", &qualified);

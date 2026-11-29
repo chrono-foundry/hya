@@ -1,7 +1,7 @@
 /**
  * TUI preferences (docs/tui.md "Preferences file"): a small JSON object in
- * `$HYA_TUI_CONFIG`, else `$XDG_CONFIG_HOME/hya/tui.json`, else
- * `~/.config/hya/tui.json`. The TUI reads it at start and `/layout reload`, and writes it
+ * `$HYA_TUI_CONFIG` or `tui.json` under the Hya config root. The TUI
+ * reads it at start and `/layout reload`, and writes it
  * when a preference changes (`/theme`, `/vim`, `/permissions`, `/keybind`).
  * It holds state that commands write; the structure the user writes lives in
  * `tui.toml` (config/tuiConfig.ts, ADR-0036), and the two share no keys.
@@ -19,6 +19,7 @@
  */
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { hyaConfigDir } from "./paths"
 import { parsePaneLayout, type PaneLayout } from "./state/panes"
 import { sandboxPolicies, type SandboxPolicy } from "./extensions/sandbox"
 import { validateCustomKeybindings, type CustomKeybindings } from "./keys/custom"
@@ -67,12 +68,11 @@ const validators: Validators = {
 /** The environment variable that points the TUI at another preferences file (tests, several profiles). */
 export const preferencesEnv = "HYA_TUI_CONFIG"
 
-/** `$HYA_TUI_CONFIG`, else `$XDG_CONFIG_HOME/hya/tui.json`, else `$HOME/.config/hya/tui.json`. */
+/** The explicit preferences override or `tui.json` under the Hya config root. */
 export function preferencesPath(env: Record<string, string | undefined>): string {
   const override = env[preferencesEnv]
   if (override) return override
-  const base = env.XDG_CONFIG_HOME || join(env.HOME ?? ".", ".config")
-  return join(base, "hya", "tui.json")
+  return join(hyaConfigDir(env) ?? ".config/hya", "tui.json")
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

@@ -232,31 +232,13 @@ fn default_backup_dir(config_path: &Path) -> PathBuf {
 }
 
 fn default_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("hya");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".config").join("hya");
-    }
-    PathBuf::from(".config").join("hya")
+    hya_paths::config_dir().unwrap_or_else(|| PathBuf::from(".config/hya"))
 }
 
 fn default_state_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("hya");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".local").join("state").join("hya");
-    }
-    PathBuf::from(".local").join("state").join("hya")
+    hya_paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"))
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("hya");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".local").join("share").join("hya");
-    }
-    PathBuf::from(".local").join("share").join("hya")
+    hya_paths::data_dir().unwrap_or_else(|| PathBuf::from(".local/share/hya"))
 }

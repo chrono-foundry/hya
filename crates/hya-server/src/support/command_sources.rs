@@ -35,17 +35,10 @@ pub(crate) struct CommandDiagnostic {
 /// The longest description taken from a command's first line.
 const FIRST_LINE_DESCRIPTION_CHARS: usize = 100;
 
-/// The user command roots, `~/.config/hya/command` and
-/// `~/.config/hya/commands`; none without `HOME`.
+/// The singular and plural command directories under the Hya config root.
 pub(super) fn user_command_roots() -> Vec<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| {
-            vec![
-                home.join(".config/hya/command"),
-                home.join(".config/hya/commands"),
-            ]
-        })
+    hya_paths::config_dir()
+        .map(|dir| vec![dir.join("command"), dir.join("commands")])
         .unwrap_or_default()
 }
 

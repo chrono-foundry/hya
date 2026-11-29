@@ -100,11 +100,10 @@ pub fn now_ms() -> i64 {
         })
 }
 
-/// `$XDG_CACHE_HOME/hya/model_cache.db`, else `$HOME/.cache/hya/model_cache.db`;
-/// `None` when neither variable is set.
+/// Model cache database under the Hya cache root.
 #[must_use]
 pub fn model_cache_path() -> Option<PathBuf> {
-    hya_store::user_cache_dir().map(|dir| dir.join("model_cache.db"))
+    hya_paths::cache_dir().map(|dir| dir.join("model_cache.db"))
 }
 
 /// An open model cache database.
@@ -119,8 +118,8 @@ impl ModelCache {
     /// Returns when no cache location is known or the database cannot be
     /// opened.
     pub async fn open_default() -> anyhow::Result<Self> {
-        let path =
-            model_cache_path().context("no model cache location (set XDG_CACHE_HOME or HOME)")?;
+        let path = model_cache_path()
+            .context("no model cache location (set HYA_HOME, XDG_CACHE_HOME, or HOME)")?;
         Self::open(&path).await
     }
 

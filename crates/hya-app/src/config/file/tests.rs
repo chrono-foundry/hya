@@ -232,6 +232,7 @@ async fn mcp_validation_disabled_secret_skip_and_remote_retention() {
         "schema_version: 2\nmcp:\n  disabled:\n    command: [missing]\n    enabled: false\n    env:\n      TOKEN: '{env:HYA_DEFINITELY_UNSET_TEST}'\n",
     )
     .unwrap();
+    env.set("HYA_HOME", "");
     env.set("XDG_CONFIG_HOME", root.to_str().unwrap());
     let kinds = std::sync::Arc::new(hya_provider::ProviderKinds::core());
     let loaded = resolve(parse().unwrap().unwrap(), &kinds).await.unwrap();
@@ -249,4 +250,39 @@ fn ensure_config_file_at_creates_parent_dir_and_is_idempotent() {
     assert!(parse_config(&std::fs::read_to_string(&path).unwrap()).is_ok());
     assert!(!ensure_config_file_at(&path).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_read_and_creation_use_the_same_root() -> anyhow::Result<()> {
+    let mut env = EnvGuard::new();
+    let root =
+        std::env::temp_dir().join(format!("hya-config-root-{}", hya_proto::SessionId::new()));
+    let home = root.join("home");
+    let home_config = home.join(".config/hya/config.yaml");
+    ensure_config_file_at(&home_config)?;
+    env.set("HOME", &home);
+    env.set("HYA_HOME", "");
+    env.set("XDG_CONFIG_HOME", "");
+    assert_eq!(config_path().as_deref(), Some(home_config.as_path()));
+
+    let xdg = root.join("xdg");
+    let xdg_config = xdg.join("hya/config.yaml");
+    env.set("XDG_CONFIG_HOME", &xdg);
+    assert_eq!(config_path(), None);
+    assert_eq!(active_config_path(), xdg_config);
+    ensure_config_file_at(&xdg_config)?;
+    assert_eq!(config_path().as_deref(), Some(xdg_config.as_path()));
+
+    let isolated = root.join("isolated");
+    let isolated_config = isolated.join("config/config.yaml");
+    env.set("HYA_HOME", &isolated);
+    assert_eq!(config_path(), None);
+    assert_eq!(expected_config_path(), isolated_config);
+    assert_eq!(
+        ensure_config_file()?.map(|created| created.path),
+        Some(isolated_config.clone())
+    );
+    assert_eq!(config_path(), Some(isolated_config));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }

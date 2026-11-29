@@ -362,8 +362,7 @@ mod tests {
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", &root)
-                .env("XDG_CONFIG_HOME", root.join("config"))
-                .env("HYA_CONFIG_HOME", root.join("hya"))
+                .env("HYA_HOME", root.join("hya"))
                 .env("HYA_TEST_SHUTDOWN_CHILD", "1")
                 .current_dir(&root)
                 .output()?;
@@ -421,8 +420,7 @@ mod tests {
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", &dir)
-                .env("XDG_CONFIG_HOME", dir.join("config"))
-                .env("HYA_CONFIG_HOME", dir.join("hya"))
+                .env("HYA_HOME", dir.join("hya"))
                 .env("HYA_TEST_RECOVERY_CHILD", "run")
                 .current_dir(&dir)
                 .output()?;

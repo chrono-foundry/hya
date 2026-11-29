@@ -321,19 +321,13 @@ fn retain_satisfied_with<'a>(
     }
 }
 
-/// Default path of the installed Bundle registry SQLite file.
-///
-/// Uses `$XDG_DATA_HOME/hya/bundles/registry.sqlite3`, else
-/// `$HOME/.local/share/hya/bundles/registry.sqlite3`, else a cwd-relative fallback.
+/// Installed bundle registry under the Hya data root, with a cwd-relative
+/// fallback when the root cannot be resolved.
 #[must_use]
 pub fn bundle_registry_path() -> PathBuf {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(data_home).join("hya/bundles/registry.sqlite3");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home).join(".local/share/hya/bundles/registry.sqlite3");
-    }
-    PathBuf::from(".local/share/hya/bundles/registry.sqlite3")
+    hya_paths::data_dir()
+        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+        .join("bundles/registry.sqlite3")
 }
 
 /// One runtime source cache key: the bundle id and its runtime fingerprint

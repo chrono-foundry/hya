@@ -5,7 +5,7 @@
  *
  * Location, first that applies: `$HYA_TUI_TOML`; `tui.toml` next to
  * `$HYA_TUI_CONFIG` (tests and profiles that move `tui.json` move this file
- * with it); `$XDG_CONFIG_HOME/hya/tui.toml`; `~/.config/hya/tui.toml`.
+ * with it); `tui.toml` under the Hya config root.
  *
  * Precedence, later wins: built-in preset, the named preset chain
  * (`[presets.<name>]`, `extends`), the top-level component tables, then the
@@ -20,6 +20,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { hyaConfigDir } from "../paths"
 import {
   availablePresets, builtinPreset, builtinPresetNames, defaultPreset, isBuiltinPreset, presetDescriptions,
   startupSections, statusSegments, switchableComponents, type BuiltinPreset, type ComponentName, type TuiStructure,
@@ -32,12 +33,11 @@ export const tuiConfigVersion = 1
 /** At most this many named presets in one `extends` chain. */
 export const maxPresetDepth = 8
 
-/** `$HYA_TUI_TOML`, else next to `$HYA_TUI_CONFIG`, else `$XDG_CONFIG_HOME/hya/tui.toml`, else `~/.config/hya/tui.toml`. */
+/** The explicit TOML override, a sibling of the preferences override, or `tui.toml` under the Hya config root. */
 export function tuiConfigPath(env: Record<string, string | undefined>): string {
   if (env[tuiTomlEnv]) return env[tuiTomlEnv]!
   if (env.HYA_TUI_CONFIG) return join(dirname(env.HYA_TUI_CONFIG), "tui.toml")
-  const base = env.XDG_CONFIG_HOME || join(env.HOME ?? ".", ".config")
-  return join(base, "hya", "tui.toml")
+  return join(hyaConfigDir(env) ?? ".config/hya", "tui.toml")
 }
 
 export interface LoadedTuiConfig {

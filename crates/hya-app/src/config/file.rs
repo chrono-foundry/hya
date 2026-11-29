@@ -309,44 +309,26 @@ pub struct CreatedConfig {
 }
 
 pub(super) fn config_path() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        let path = PathBuf::from(dir).join("hya/config.yaml");
-        if path.exists() {
-            return Some(path);
-        }
-    }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".config/hya/config.yaml");
+    let path = hya_paths::config_dir()?.join("config.yaml");
     path.exists().then_some(path)
 }
 
 /// Configuration file currently used by Hya, or its creation path when absent.
-/// Unlike the creation-only path, this preserves the existing HOME fallback
-/// when an XDG configuration directory has no Hya configuration file yet.
 #[must_use]
 pub fn active_config_path() -> PathBuf {
-    config_path().unwrap_or_else(expected_config_path)
+    expected_config_path()
 }
 
-/// Where hya expects its config file, whether or not it currently exists.
-///
-/// Unlike `config_path` (which only returns a path that exists), this always
-/// yields the location a user should create — preferring
-/// `$XDG_CONFIG_HOME/hya/config.yaml`, then `$HOME/.config/hya/config.yaml`,
-/// and finally the conventional `~/.config/...` spelling when neither env var
-/// is set. Used to tell users where to put their config on the offline path.
+/// The config file under the resolved Hya config root, with the conventional
+/// `~/.config/hya/config.yaml` spelling when no root can be resolved.
 #[must_use]
 pub fn expected_config_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join("hya/config.yaml");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".config/hya/config.yaml");
-    }
-    PathBuf::from("~/.config/hya/config.yaml")
+    hya_paths::config_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.config/hya"))
+        .join("config.yaml")
 }
 
-/// Create the default hya config file if neither supported config path exists.
+/// Create the default Hya config file at the resolved location if missing.
 ///
 /// Returns `Ok(Some(...))` only for the first creation. Existing configs are
 /// left untouched, including empty files or files without providers.
