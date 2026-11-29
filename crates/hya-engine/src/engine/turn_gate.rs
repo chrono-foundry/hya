@@ -8,8 +8,11 @@
 //! (non-blocking claims) or waits for the active turn to end (queued
 //! `run_turn*` calls). Separate sessions hold separate leases and stream
 //! concurrently.
-//! A prompt is admitted under the claim of the turn that answers it
-//! ([`SessionEngine::admit_turn`]), so no other turn can answer it first.
+//! A client or `run_turn` prompt is admitted under the claim of the turn
+//! that answers it ([`SessionEngine::admit_turn`]), so no other turn can
+//! answer it first. A lead's resident wake appends its own prompt before it
+//! claims the turn: a prompt that claims in between is answered together
+//! with the wake's, and the wake then finds the session busy.
 //! A turn that admitted its prompt owns it: a refused turn closes that prompt
 //! with an empty assistant start/finish pair without executing or acquiring a
 //! lease, and a lease records the ownership so a closer acting for the turn
