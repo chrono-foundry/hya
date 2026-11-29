@@ -141,7 +141,7 @@ browser as the WebUI. Bare `hya` on a terminal starts both against the database'
 backend daemon (found or auto-started; it outlives its clients, ADR-0023).
 `hya-sdk` and gRPC are the other supported ways to drive a backend.
 
-The server exposes exactly one contract — `hya.v2` (17 services / 104 rpcs in
+The server exposes exactly one contract — `hya.v2` (15 services / 95 rpcs in
 `proto/hya/v2`) — over HTTP/JSON+SSE+WebSocket under `/v2` and over gRPC
 through `hya_server::V2Grpc`, which dispatches through the same router. Both
 are served on the same port from one server state (`hya_server::build`,
