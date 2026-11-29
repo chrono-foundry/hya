@@ -48,7 +48,10 @@ pub(crate) async fn run(
         Ok(None) => DoctorCheck {
             name: "config",
             ok: true,
-            detail: format!("{} (not created yet; defaults active)", config_path.display()),
+            detail: format!(
+                "{} (not created yet; defaults active)",
+                config_path.display()
+            ),
             hint: Some("run `hya provider add` to configure a model provider".into()),
         },
         Err(error) => DoctorCheck {
@@ -73,7 +76,11 @@ pub(crate) async fn run(
                     DoctorCheck {
                         name: "auth",
                         ok: true,
-                        detail: format!("{} saved credential(s) in {}", statuses.len(), dir.display()),
+                        detail: format!(
+                            "{} saved credential(s) in {}",
+                            statuses.len(),
+                            dir.display()
+                        ),
                         hint: None,
                     }
                 } else {
@@ -81,7 +88,10 @@ pub(crate) async fn run(
                         name: "auth",
                         ok: false,
                         detail: format!("expired OAuth credential(s): {}", expired.join(", ")),
-                        hint: Some("re-authenticate with `hya auth login <provider> --oauth <type>`".into()),
+                        hint: Some(
+                            "re-authenticate with `hya auth login <provider> --oauth <type>`"
+                                .into(),
+                        ),
                     }
                 }
             }
@@ -141,7 +151,10 @@ pub(crate) async fn run(
         Some(found) => DoctorCheck {
             name: "daemon",
             ok: true,
-            detail: format!("running pid {} at {} (v{}, db {})", found.pid, found.url, found.version, db),
+            detail: format!(
+                "running pid {} at {} (v{}, db {})",
+                found.pid, found.url, found.version, db
+            ),
             hint: None,
         },
         None => DoctorCheck {
@@ -165,7 +178,10 @@ pub(crate) async fn run(
             name: "frontend",
             ok: true,
             detail: format!("Bun unavailable ({reason})"),
-            hint: Some("interactive `hya` needs Bun; headless `hya exec` and `hya server` work without it".into()),
+            hint: Some(
+                "interactive `hya` needs Bun; headless `hya exec` and `hya server` work without it"
+                    .into(),
+            ),
         },
     };
     checks.push(bun_check);

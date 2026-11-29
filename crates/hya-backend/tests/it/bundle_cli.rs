@@ -200,9 +200,7 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
         ok("schema", root, &["schema", "hya/schema-cli"])?,
         "SCHEME TOOL WRITABLE\ndb query false\n"
     );
-    assert!(
-        ok("remove user", root, &["remove", "-y", "hya/schema-cli"])?.contains("generation=2")
-    );
+    assert!(ok("remove user", root, &["remove", "-y", "hya/schema-cli"])?.contains("generation=2"));
     let gone = run(root, &["schema", "hya/schema-cli"])?;
     assert!(
         !gone.status.success()
@@ -226,8 +224,11 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
             && p_list.contains("hya/schema-cli")
             && p_list.contains(" project")
     );
-    let p_list_json: serde_json::Value =
-        serde_json::from_str(&ok("list json", root, &["list", "--scope", "project", "--json"])?)?;
+    let p_list_json: serde_json::Value = serde_json::from_str(&ok(
+        "list json",
+        root,
+        &["list", "--scope", "project", "--json"],
+    )?)?;
     assert_eq!(p_list_json[0]["name"], "hya/schema-cli");
     assert!(ok("info project", root, &["info", "hya/schema-cli"])?.contains("scope=project"));
     assert!(

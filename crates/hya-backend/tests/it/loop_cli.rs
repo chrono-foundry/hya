@@ -97,7 +97,9 @@ fn print_runs_one_turn_and_goal_runs_goal_mode() -> TestResult {
         if bare {
             cmd.arg("--bare");
         }
-        let out = cmd.args(["--model", "hya/offline", "-p", "say hi"]).output()?;
+        let out = cmd
+            .args(["--model", "hya/offline", "-p", "say hi"])
+            .output()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success(),

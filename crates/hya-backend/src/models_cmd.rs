@@ -41,9 +41,7 @@ pub(crate) fn cmd_models(
         .iter()
         .filter(|model| provider.as_deref().is_none_or(|p| model.provider_id == p))
         .collect();
-    rows.sort_by(|a, b| {
-        (&a.provider_id, &a.model_id).cmp(&(&b.provider_id, &b.model_id))
-    });
+    rows.sort_by(|a, b| (&a.provider_id, &a.model_id).cmp(&(&b.provider_id, &b.model_id)));
     if rows.is_empty() {
         anyhow::bail!("Provider not found: {}", provider.unwrap_or_default());
     }
@@ -62,8 +60,8 @@ pub(crate) fn cmd_default(model: Option<String>, json: bool) -> anyhow::Result<(
     let config_path = config::active_config_path();
     match model {
         None => {
-            let current = config::parse()?
-                .and_then(|parsed| parsed.default_model().map(str::to_string));
+            let current =
+                config::parse()?.and_then(|parsed| parsed.default_model().map(str::to_string));
             if json {
                 println!(
                     "{}",
@@ -94,7 +92,10 @@ pub(crate) fn cmd_default(model: Option<String>, json: bool) -> anyhow::Result<(
                     }))?
                 );
             } else {
-                println!("Set default_model to `{trimmed}` in {}", config_path.display());
+                println!(
+                    "Set default_model to `{trimmed}` in {}",
+                    config_path.display()
+                );
             }
             Ok(())
         }
@@ -107,7 +108,9 @@ fn validate_model_ref(value: &str) -> anyhow::Result<()> {
         None => (value, None),
     };
     let Some((provider, model)) = base.split_once('/') else {
-        anyhow::bail!("default model must be `<provider>/<model>` (optionally `#<effort>`), got `{value}`");
+        anyhow::bail!(
+            "default model must be `<provider>/<model>` (optionally `#<effort>`), got `{value}`"
+        );
     };
     anyhow::ensure!(
         !provider.is_empty() && !model.is_empty() && !value.chars().any(char::is_whitespace),

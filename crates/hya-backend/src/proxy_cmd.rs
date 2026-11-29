@@ -202,7 +202,12 @@ mod tests {
             );
         }
 
-        for retired in ["--host 0.0.0.0", "--port 8766", "--idle-timeout-secs 6", "--drain-timeout-secs 5"] {
+        for retired in [
+            "--host 0.0.0.0",
+            "--port 8766",
+            "--idle-timeout-secs 6",
+            "--drain-timeout-secs 5",
+        ] {
             assert!(parse(retired).is_err(), "{retired}");
         }
     }

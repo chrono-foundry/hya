@@ -8,7 +8,9 @@ use hya_app::bundle_registry::BundleRegistryError;
 use hya_bundle::Bundle;
 use hya_server::BundleListing;
 
-use super::{Scope, ScopeFilter, hex_digest, installed_record_if_exists, project_bundles_dir, project_dir};
+use super::{
+    Scope, ScopeFilter, hex_digest, installed_record_if_exists, project_bundles_dir, project_dir,
+};
 use crate::admin as bundle_admin;
 
 pub(super) fn info_file(package: &Path, json: bool) -> anyhow::Result<()> {
@@ -117,10 +119,8 @@ pub(super) async fn list(
 ) -> anyhow::Result<()> {
     let entries = scoped_entries(filter, selection, pure).await?;
     if json {
-        let rows: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|entry| entry.row.to_json())
-            .collect();
+        let rows: Vec<serde_json::Value> =
+            entries.iter().map(|entry| entry.row.to_json()).collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);
     } else {
         print_list_rows(entries.iter().map(|entry| &entry.row));

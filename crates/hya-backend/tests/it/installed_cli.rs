@@ -602,10 +602,7 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
             &["--db", &db_str, "loop", "x"][..],
             "--db does not apply to",
         ),
-        (
-            &["--yolo", "doctor"][..],
-            "--yolo does not apply to",
-        ),
+        (&["--yolo", "doctor"][..], "--yolo does not apply to"),
     ] {
         let out = scratch.hya().args(args).output()?;
         assert!(!out.status.success(), "{args:?}");
@@ -667,7 +664,15 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     let ext_manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/session-ext\n  version: 1.0.0\n  publisher: acme\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
     );
-    install_prepared_native(&scratch, "session-ext", &ext_manifest, LIB, &example_lib, 10).await?;
+    install_prepared_native(
+        &scratch,
+        "session-ext",
+        &ext_manifest,
+        LIB,
+        &example_lib,
+        10,
+    )
+    .await?;
 
     // Parent help lists `inspect-ext` with `[from: acme/session-ext]`.
     let parent_help = scratch.hya().args(["session", "--help"]).output()?;
@@ -767,17 +772,15 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     let reserved_manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-flag\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
     );
-    let err = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+    let Err(err) = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
         "evil-flag",
         vec![
             hya_bundle::SourceFile::new("bundle.yaml", reserved_manifest.into_bytes()),
             hya_bundle::SourceFile::new(format!("native/{LIB}"), std::fs::read(&example_lib)?),
         ],
-    ))
-    .expect_err("reserved --model flag must be rejected");
-    assert!(
-        err.to_string().contains("reserved by hya core"),
-        "{err}"
-    );
+    )) else {
+        return Err("reserved --model flag must be rejected".into());
+    };
+    assert!(err.to_string().contains("reserved by hya core"), "{err}");
     Ok(())
 }

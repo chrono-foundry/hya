@@ -128,7 +128,10 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
 
     let tail = s.run(&["session", "events", &first[0]])?;
     assert!(tail.status.success() && String::from_utf8(tail.stdout)?.contains("hello routed exec"));
-    let mem = s.hya().args(["exec", "--ephemeral", "in memory"]).output()?;
+    let mem = s
+        .hya()
+        .args(["exec", "--ephemeral", "in memory"])
+        .output()?;
     assert!(mem.status.success() && String::from_utf8(mem.stdout)?.contains("in memory"));
     assert!(s.run(&["workflow", "list"])?.status.success());
     assert_eq!(server_sessions(&server.url).await?.len(), 2);
@@ -247,11 +250,7 @@ fn goal_and_loop_leave_no_temporary_databases_on_success_or_error() -> TestResul
         (&["loop", "done", "--until", "true"][..], true),
         (&["loop", "broken", "--until", "exit 2"][..], false),
     ] {
-        let out = s
-            .hya()
-            .env("TMPDIR", &tmp)
-            .args(args)
-            .output()?;
+        let out = s.hya().env("TMPDIR", &tmp).args(args).output()?;
         assert_eq!(
             out.status.success(),
             ok,

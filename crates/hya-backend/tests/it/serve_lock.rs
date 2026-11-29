@@ -23,7 +23,8 @@ fn start_serve(
     db: &Path,
 ) -> Result<ForegroundServer, Box<dyn std::error::Error>> {
     let mut cmd = scratch.hya();
-    cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"]).arg(db);
+    cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+        .arg(db);
     ForegroundServer::start(cmd, "hya server listening on ", Some(&discovery_path(db)))
 }
 

@@ -124,7 +124,7 @@ async fn resolve_continue_session(store: &SessionStore) -> anyhow::Result<Sessio
         .to_string_lossy()
         .into_owned();
     let mut sessions = store.list_sessions().await.context("list sessions")?;
-    sessions.sort_by(|a, b| b.started_millis.cmp(&a.started_millis));
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
     let mut fallback: Option<SessionId> = None;
     for row in sessions {
         let proj = store.read_projection_shared(row.session).await?;

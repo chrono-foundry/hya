@@ -98,6 +98,7 @@ impl Route {
 }
 
 /// A parsed command line.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Parsed {
     /// A core command (or bare `hya` / `hya -p`).
     Core(Cli),
@@ -246,8 +247,7 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                     }
                 } else {
                     scan.ambiguous = true;
-                    if chars.peek().is_none() && argv.get(i + 1).is_some_and(is_global_flag_token)
-                    {
+                    if chars.peek().is_none() && argv.get(i + 1).is_some_and(is_global_flag_token) {
                         advance = 2;
                     }
                     break;
@@ -489,8 +489,8 @@ fn parse_with(argv: Vec<OsString>, contributions: &[CliContribution]) -> anyhow:
     // Walk matched subcommands to see if any prefix hits a mounted bundle contribution.
     let matched_bundle = find_matched_bundle(&matches, &mounted);
     if let Some((mount_path, contribution)) = matched_bundle {
-        let (_, leaf_matches) = walk_to_path(&matches, &mount_path)
-            .context("resolve matched bundle subcommand")?;
+        let (_, leaf_matches) =
+            walk_to_path(&matches, &mount_path).context("resolve matched bundle subcommand")?;
         let label_prefix = mount_path.join(" ");
         let (route, args, leaf_suffix) = resolve(
             &contribution.bundle,
@@ -536,10 +536,7 @@ fn find_matched_bundle<'a>(
     deepest
 }
 
-fn walk_to_path<'a>(
-    root: &'a ArgMatches,
-    path: &[String],
-) -> Option<(&'a str, &'a ArgMatches)> {
+fn walk_to_path<'a>(root: &'a ArgMatches, path: &[String]) -> Option<(&'a str, &'a ArgMatches)> {
     let mut current = root;
     let mut last_name = "";
     for segment in path {
@@ -561,10 +558,7 @@ fn resolve(
     matches: &ArgMatches,
 ) -> anyhow::Result<(Route, Value, String)> {
     if let Some((name, sub)) = matches.subcommand()
-        && let Some(child) = command
-            .subcommands
-            .iter()
-            .find(|child| child.name == name)
+        && let Some(child) = command.subcommands.iter().find(|child| child.name == name)
     {
         let (route, args, tail) = resolve(bundle, top, child, sub)?;
         let suffix = if tail.is_empty() {
@@ -603,8 +597,8 @@ fn route_of(bundle: &str, top: &str, command: &CliCommand) -> anyhow::Result<Rou
 }
 
 fn clap_command(bundle: &str, command: &CliCommand) -> ClapCommand {
-    let mut clap = ClapCommand::new(command.name.clone())
-        .about(format_bundle_about(bundle, &command.about));
+    let mut clap =
+        ClapCommand::new(command.name.clone()).about(format_bundle_about(bundle, &command.about));
     for arg in &command.args {
         clap = clap.arg(clap_arg(arg));
     }
@@ -718,8 +712,14 @@ mod tests {
         let contribs = contributions(DEMO);
         let (mut cmd, _) = build_command(&contribs).unwrap();
         let root_help = cmd.render_long_help().to_string();
-        assert!(root_help.contains("[from: acme/demo] Repeat a line"), "{root_help}");
-        assert!(root_help.contains("[from: acme/demo] Custom group"), "{root_help}");
+        assert!(
+            root_help.contains("[from: acme/demo] Repeat a line"),
+            "{root_help}"
+        );
+        assert!(
+            root_help.contains("[from: acme/demo] Custom group"),
+            "{root_help}"
+        );
 
         let echo_help = cmd
             .find_subcommand_mut("echo")
@@ -731,8 +731,9 @@ mod tests {
             "{echo_help}"
         );
 
-        let Parsed::Bundle { route, args, label, .. } =
-            parse_with(argv("hya echo --text hi --tag a --tag b --loud"), &contribs).unwrap()
+        let Parsed::Bundle {
+            route, args, label, ..
+        } = parse_with(argv("hya echo --text hi --tag a --tag b --loud"), &contribs).unwrap()
         else {
             panic!("expected a bundle command");
         };
@@ -743,8 +744,9 @@ mod tests {
             serde_json::json!({ "text": "hi", "times": 1, "loud": true, "tag": ["a", "b"] })
         );
 
-        let Parsed::Bundle { route, args, label, .. } =
-            parse_with(argv("hya group list docs"), &contribs).unwrap()
+        let Parsed::Bundle {
+            route, args, label, ..
+        } = parse_with(argv("hya group list docs"), &contribs).unwrap()
         else {
             panic!("expected a nested bundle command");
         };
@@ -820,8 +822,9 @@ mod tests {
         ));
 
         // Extending another bundle's namespace works regardless of registration order!
-        let Parsed::Bundle { route, args, label, .. } =
-            parse_with(argv("hya group extra docs"), &contribs).unwrap()
+        let Parsed::Bundle {
+            route, args, label, ..
+        } = parse_with(argv("hya group extra docs"), &contribs).unwrap()
         else {
             panic!("expected bundle-under-bundle command");
         };
@@ -859,14 +862,16 @@ mod tests {
         assert!(build_command(&missing_parent).is_err());
 
         // Cannot declare reserved flag even on pre-prepared CliCommand
-        let shadow_flag = contributions(
-            "- { name: ok, driver: x, args: [{ id: model, long: model }] }",
-        );
+        let shadow_flag =
+            contributions("- { name: ok, driver: x, args: [{ id: model, long: model }] }");
         assert!(build_command(&shadow_flag).is_err());
 
         // Two bundles cannot collide at the same mounted path
         let mut dup = contributions_for("acme/a", "- { name: ping, parent: [session], driver: a }");
-        dup.extend(contributions_for("acme/b", "- { name: ping, parent: [session], driver: b }"));
+        dup.extend(contributions_for(
+            "acme/b",
+            "- { name: ping, parent: [session], driver: b }",
+        ));
         assert!(build_command(&dup).is_err());
     }
 
@@ -890,7 +895,9 @@ mod tests {
     #[test]
     fn goal_and_loop_are_explicit_bundle_commands_with_positional_targets() {
         let contributions = first_party(&["hya/goal", "hya/loop"]);
-        let Parsed::Bundle { route, args, label, .. } = parse_with(
+        let Parsed::Bundle {
+            route, args, label, ..
+        } = parse_with(
             argv("hya goal ship --max-iterations 3 --evaluator-model deep/o3-mini"),
             &contributions,
         )
@@ -905,7 +912,9 @@ mod tests {
             serde_json::json!({ "prompt": "ship", "max_iterations": 3, "evaluator_model": "deep/o3-mini" })
         );
 
-        let Parsed::Bundle { route, args, label, .. } = parse_with(
+        let Parsed::Bundle {
+            route, args, label, ..
+        } = parse_with(
             argv("hya loop green --max-iterations 5 --while true --evaluator-model deep/o3-mini"),
             &contributions,
         )

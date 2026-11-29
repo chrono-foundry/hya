@@ -30,7 +30,11 @@ pub(crate) enum AuthCommand {
         #[arg(long, requires = "oauth_type", conflicts_with = "no_browser")]
         browser: bool,
         /// Model id to register on the provider during OAuth setup (default depends on type).
-        #[arg(long = "register-model", value_name = "MODEL_ID", requires = "oauth_type")]
+        #[arg(
+            long = "register-model",
+            value_name = "MODEL_ID",
+            requires = "oauth_type"
+        )]
         register_model: Option<String>,
         /// Override the inference base URL during OAuth setup (defaults depend on type).
         #[arg(long, value_name = "URL", requires = "oauth_type")]
@@ -124,9 +128,7 @@ pub(crate) async fn run(
             ..
         } => {
             if !hya_provider::valid_provider_id(&provider) {
-                anyhow::bail!(
-                    "invalid provider id `{provider}`: use letters, digits, `-`, or `_`"
-                );
+                anyhow::bail!("invalid provider id `{provider}`: use letters, digits, `-`, or `_`");
             }
             let token = if api_key_stdin {
                 let mut buf = String::new();
@@ -137,10 +139,13 @@ pub(crate) async fn run(
                 anyhow::ensure!(!trimmed.is_empty(), "empty API key on stdin");
                 trimmed
             } else {
-                let entered = prompt::ask(&format!("API key for `{provider}` (input hidden): "), true)?
-                    .with_context(|| {
-                        "no API key on stdin; pass `--api-key-stdin` when running non-interactively"
-                    })?;
+                let entered = prompt::ask(
+                    &format!("API key for `{provider}` (input hidden): "),
+                    true,
+                )?
+                .with_context(
+                    || "no API key on stdin; pass `--api-key-stdin` when running non-interactively",
+                )?;
                 let trimmed = entered.trim().to_string();
                 anyhow::ensure!(!trimmed.is_empty(), "API key must not be empty");
                 trimmed

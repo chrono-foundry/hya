@@ -1148,7 +1148,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains(&bad_url) && err.contains("hya server start"), "{err}");
+        assert!(
+            err.contains(&bad_url) && err.contains("hya server start"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

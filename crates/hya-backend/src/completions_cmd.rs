@@ -170,10 +170,7 @@ fn render_fish(root: &Command) -> String {
             parts.join("; and ")
         };
         for sub in visible_subcommands(cmd) {
-            let about = sub
-                .get_about()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
+            let about = sub.get_about().map(|s| s.to_string()).unwrap_or_default();
             let _ = writeln!(
                 out,
                 "complete -c {bin} -f -n '{cond}' -a '{}' -d '{}'",
@@ -185,10 +182,7 @@ fn render_fish(root: &Command) -> String {
             if arg.is_hide_set() {
                 continue;
             }
-            let help = arg
-                .get_help()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
+            let help = arg.get_help().map(|s| s.to_string()).unwrap_or_default();
             let mut line = format!("complete -c {bin} -n '{cond}'");
             if let Some(long) = arg.get_long() {
                 let _ = write!(line, " -l {long}");
@@ -216,7 +210,10 @@ fn render_powershell(root: &Command) -> String {
         out,
         "Register-ArgumentCompleter -Native -CommandName '{bin}' -ScriptBlock {{"
     );
-    let _ = writeln!(out, "    param($wordToComplete, $commandAst, $cursorPosition)");
+    let _ = writeln!(
+        out,
+        "    param($wordToComplete, $commandAst, $cursorPosition)"
+    );
     let _ = writeln!(
         out,
         "    $tokens = $commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object {{ $_.Extent.Text }}"

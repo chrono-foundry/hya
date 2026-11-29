@@ -106,6 +106,9 @@ mod tests {
         };
         let message = unroutable_message("exec", "/d/s.db", &server, "--pure cannot apply to it");
         assert!(message.contains("pid 7 at http://127.0.0.1:5"), "{message}");
-        assert!(message.contains("hya server stop --db /d/s.db"), "{message}");
+        assert!(
+            message.contains("hya server stop --db /d/s.db"),
+            "{message}"
+        );
     }
 }

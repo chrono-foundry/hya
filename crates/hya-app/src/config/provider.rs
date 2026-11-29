@@ -536,9 +536,7 @@ fn map_oauth_error(err: crate::oauth::OAuthError) -> hya_provider::ProviderError
             reason,
         } => ProviderError::AuthExpired {
             provider: provider.clone(),
-            hint: format!(
-                "{reason}. Re-login: hya auth login {provider} --oauth {oauth_type}"
-            ),
+            hint: format!("{reason}. Re-login: hya auth login {provider} --oauth {oauth_type}"),
         },
         crate::oauth::OAuthError::TypeMismatch {
             provider,

@@ -213,7 +213,12 @@ pub(crate) struct ExecArgs {
     #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])]
     pub(crate) continue_session: bool,
     /// Continue an existing session by id.
-    #[arg(short = 's', long, value_name = "SESSION_ID", conflicts_with = "ephemeral")]
+    #[arg(
+        short = 's',
+        long,
+        value_name = "SESSION_ID",
+        conflicts_with = "ephemeral"
+    )]
     pub(crate) session: Option<String>,
     /// Run against an ephemeral in-memory store (do not persist or route through the daemon).
     #[arg(long)]
@@ -462,9 +467,7 @@ pub(crate) fn reject_bare_only_flags(cli: &Cli) -> anyhow::Result<()> {
         );
     }
     if cli.resume.is_some() {
-        anyhow::bail!(
-            "--resume at the root only applies to bare `hya`; pass it after `attach`"
-        );
+        anyhow::bail!("--resume at the root only applies to bare `hya`; pass it after `attach`");
     }
     if !cli.allow_host.is_empty() {
         anyhow::bail!(
@@ -625,7 +628,19 @@ mod tests {
     fn cli_metadata_and_rejected_legacy_commands() {
         assert_eq!(Cli::command().get_name(), "hya");
         let help = Cli::command().render_long_help().to_string();
-        for needle in ["--web-port <PORT>", "--continue", "--resume", "attach", "server", "relay", "auth", "model", "session", "doctor", "completions"] {
+        for needle in [
+            "--web-port <PORT>",
+            "--continue",
+            "--resume",
+            "attach",
+            "server",
+            "relay",
+            "auth",
+            "model",
+            "session",
+            "doctor",
+            "completions",
+        ] {
             assert!(help.contains(needle), "{help}");
         }
         reject(&[
@@ -655,7 +670,10 @@ mod tests {
     #[test]
     fn parses_redesigned_commands_and_caps() {
         // Attach HTTP vs relay
-        let Command::Attach(args) = p("hya attach http://127.0.0.1:4096/ --web-port 0 -c").command.unwrap() else {
+        let Command::Attach(args) = p("hya attach http://127.0.0.1:4096/ --web-port 0 -c")
+            .command
+            .unwrap()
+        else {
             panic!("expected attach");
         };
         assert_eq!(
@@ -664,12 +682,18 @@ mod tests {
         );
         assert!(args.continue_session && args.web_port == Some(0));
 
-        let Command::Attach(bad_http) = p("hya attach http://127.0.0.1:4096 --transport ws").command.unwrap() else {
+        let Command::Attach(bad_http) = p("hya attach http://127.0.0.1:4096 --transport ws")
+            .command
+            .unwrap()
+        else {
             panic!("expected attach");
         };
         assert!(super::resolve_attach_target(&bad_http).is_err());
 
-        let Command::Attach(relay_args) = p("hya attach - --ca /etc/ca.pem --transport ws").command.unwrap() else {
+        let Command::Attach(relay_args) = p("hya attach - --ca /etc/ca.pem --transport ws")
+            .command
+            .unwrap()
+        else {
             panic!("expected attach");
         };
         assert!(matches!(
@@ -680,15 +704,27 @@ mod tests {
         // Server pure subcommands
         assert!(matches!(
             p("hya server run --bind 127.0.0.1:0 --ephemeral").command,
-            Some(Command::Server { action: ServerCommand::Run { ephemeral: true, .. } })
+            Some(Command::Server {
+                action: ServerCommand::Run {
+                    ephemeral: true,
+                    ..
+                }
+            })
         ));
         assert!(matches!(
             p("hya server start --json --db /s.db").command,
-            Some(Command::Server { action: ServerCommand::Start { json: true, .. } })
+            Some(Command::Server {
+                action: ServerCommand::Start { json: true, .. }
+            })
         ));
         assert!(matches!(
             p("hya server logs -f -n 50").command,
-            Some(Command::Server { action: ServerCommand::Logs { follow: true, lines: 50 } })
+            Some(Command::Server {
+                action: ServerCommand::Logs {
+                    follow: true,
+                    lines: 50
+                }
+            })
         ));
         reject(&[
             "hya server --bind 127.0.0.1:0 start",
@@ -698,19 +734,27 @@ mod tests {
         // Relay consolidated namespace
         assert!(matches!(
             p("hya relay proxy --bind 127.0.0.1:9000 --idle-timeout 30 --drain-timeout 5").command,
-            Some(Command::Relay { command: RelayCommand::Proxy(_) })
+            Some(Command::Relay {
+                command: RelayCommand::Proxy(_)
+            })
         ));
         assert!(matches!(
             p("hya relay bridge - --bind 127.0.0.1:0 --ca /c.pem --json").command,
-            Some(Command::Relay { command: RelayCommand::Bridge(_) })
+            Some(Command::Relay {
+                command: RelayCommand::Bridge(_)
+            })
         ));
         assert!(matches!(
             p("hya relay doctor https://r.example --ca /c.pem --json").command,
-            Some(Command::Relay { command: RelayCommand::Doctor(_) })
+            Some(Command::Relay {
+                command: RelayCommand::Doctor(_)
+            })
         ));
         assert!(matches!(
             p("hya relay link --json").command,
-            Some(Command::Relay { command: RelayCommand::Link { json: true } })
+            Some(Command::Relay {
+                command: RelayCommand::Link { json: true }
+            })
         ));
 
         // Exec + -p shortcut
@@ -761,7 +805,9 @@ mod tests {
         ));
         assert!(matches!(
             p("hya completions zsh").command,
-            Some(Command::Completions { shell: CompletionShell::Zsh })
+            Some(Command::Completions {
+                shell: CompletionShell::Zsh
+            })
         ));
         assert!(matches!(
             p("hya update --version v1.2.3 --force").command,
