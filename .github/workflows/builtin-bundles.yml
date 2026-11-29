@@ -220,7 +220,7 @@ jobs:
           sha2="$(sha256sum "$pkg2" | awk '{print $1}')"
           test "$sha1" = "$sha2"
           echo "Deterministic package SHA-256: $sha1"
-          "${RUNNER_TEMP}/builtin-ci-bins/hya" bundle info -f "$pkg1"
+          "${RUNNER_TEMP}/builtin-ci-bins/hya" bundle info "$pkg1"
           "${RUNNER_TEMP}/builtin-ci-bins/hya" bundle verify --strict "$BUNDLE_PATH"
       - name: Upload staged native bundle package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -257,7 +257,7 @@ jobs:
           set -euo pipefail
           bun scripts/bundle-ci/verify.mjs \
             --pack-cmd "${RUNNER_TEMP}/builtin-ci-bins/hya bundle pack {source} {output}" \
-            --verify-cmd "${RUNNER_TEMP}/builtin-ci-bins/hya bundle info -f {output}" \
+            --verify-cmd "${RUNNER_TEMP}/builtin-ci-bins/hya bundle info {output}" \
             "$BUNDLE_PATH"
           "${RUNNER_TEMP}/builtin-ci-bins/hya" bundle verify --strict --protocol-smoke "$BUNDLE_PATH"
           out_dir="${RUNNER_TEMP}/staged-bundles"
@@ -325,7 +325,7 @@ jobs:
           test "$pkg_count" -eq 21
 
           for pkg in "$full_prefix/bundles/"hya-*.hyabundle; do
-            "$full_prefix/bin/hya" bundle info -f "$pkg" >/dev/null
+            "$full_prefix/bin/hya" bundle info "$pkg" >/dev/null
           done
 
           list_out="$(
