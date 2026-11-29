@@ -38,7 +38,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::library::{
-    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, library_source, stage_library, symbol,
+    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, library_source, remove_staged_temp,
+    stage_library, symbol,
 };
 
 struct GenericPollState<R> {
@@ -790,7 +791,7 @@ fn open_discovered_v2(
         Some(LibrarySource::Package(package)) => {
             let extracted = extract_packaged_library_v2(parent, &package, identity, filename)?;
             let checked = load_checked_v2(identity, &extracted);
-            cleanup_extracted_temp(&extracted);
+            remove_staged_temp(&extracted);
             let checked = checked?;
             ensure_deadline_shared_v2(checked.handle, checked.share_deadline);
             LIBRARIES_V2
@@ -817,19 +818,6 @@ fn open_discovered_v2(
         bundle: identity.to_string(),
         detail: "native bundle dynamic loading requires a Unix dynamic loader".to_string(),
     })
-}
-
-#[cfg(unix)]
-fn cleanup_extracted_temp(extracted: &Path) {
-    if let Some(directory) = extracted.parent().filter(|directory| {
-        directory
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.starts_with("hya-native-tool-"))
-    }) {
-        let _ = std::fs::remove_file(extracted);
-        let _ = std::fs::remove_dir(directory);
-    }
 }
 
 #[cfg(unix)]

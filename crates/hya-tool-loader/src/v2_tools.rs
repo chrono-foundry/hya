@@ -319,7 +319,12 @@ pub fn load_native_bundle(
         .runtime()
         .and_then(|runtime| runtime.library.as_deref())
     {
-        Some(library) => load_v2_from_path(identity, &packaged_library(bundle, library)?, runtime),
+        Some(library) => {
+            let staged = packaged_library(bundle, library)?;
+            let loaded = load_v2_from_path(identity, &staged, runtime);
+            crate::library::remove_staged_temp(&staged);
+            loaded
+        }
         None => load_v2(identity, runtime),
     };
     let mut regs = loaded.map_err(|error| format!("load {identity}: {error}"))?;

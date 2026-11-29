@@ -287,6 +287,8 @@ pub(crate) fn library_source(
     package.is_file().then_some(LibrarySource::Package(package))
 }
 
+const STAGED_TEMP_PREFIX: &str = "hya-native-tool-";
+
 /// Write verified library bytes where `dlopen` can load them: the private
 /// native cache, else a private per-process directory.
 #[cfg(unix)]
@@ -305,8 +307,10 @@ pub(crate) fn stage_library(payload: &[u8], filename: &str) -> Result<std::path:
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let directory =
-        std::env::temp_dir().join(format!("hya-native-tool-{}-{prefix}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "{STAGED_TEMP_PREFIX}{}-{prefix}",
+        std::process::id()
+    ));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&directory)
@@ -333,6 +337,20 @@ pub(crate) fn stage_library(payload: &[u8], filename: &str) -> Result<std::path:
         Err(error) => return Err(error.to_string()),
     }
     Ok(path)
+}
+
+/// Remove a library [`stage_library`] wrote to a private temporary directory,
+/// once it is loaded; a library in the native cache stays.
+pub(crate) fn remove_staged_temp(staged: &std::path::Path) {
+    if let Some(directory) = staged.parent().filter(|directory| {
+        directory
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with(STAGED_TEMP_PREFIX))
+    }) {
+        let _ = std::fs::remove_file(staged);
+        let _ = std::fs::remove_dir(directory);
+    }
 }
 
 #[cfg(not(unix))]
