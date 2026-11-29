@@ -1,20 +1,23 @@
 //! `POST /send`: the one send path for other bundles. Mail goes out as the
 //! scoped session (or as the harness, to a live member), with the
-//! parent/child channels ensured on first use and an archived direct child
-//! revived through `hya/multi-agent` before its mail is appended.
+//! parent/child channels ensured on first use; an archived direct child is
+//! revived through `hya/multi-agent`, which commits the mail with the
+//! revival.
 
 use std::sync::Arc;
 
 use crate::mail::{ChannelKind, MailEndpoint, MailKind, mint_channel_id};
 use crate::model::{
-    ExtensionEvent, RosterEntry, SubagentMode, TeamProjection, scope, team_projection,
+    BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, TeamProjection, scope, team_projection,
 };
+use crate::team_reducer::ChannelsTeamReducer;
 use async_trait::async_trait;
 use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::{EventSeq, SessionId};
+use hya_proto::{AgentName, EventSeq, SessionId};
 use hya_runtime_abi::{
-    AppendBatch, HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler,
-    NativeBundleApiReply, NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
+    AppendBatch, ExtensionEventContext, HostError, HostRuntime, NativeApiEndpoint,
+    NativeBundleApiHandler, NativeBundleApiReply, NativeBundleApiRequest, ProjectionReducer as _,
+    SESSION_FENCE_CLAIMS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -315,15 +318,45 @@ async fn decide(
 }
 
 /// One `/send/prepare` request: `mails` decided in order as the scoped
-/// session, with the `pending` roster entries the caller registers (and
-/// fences) in the same batch counted live and fenced.
+/// session, on the state the `pending` members the caller registers (and
+/// fences) in the same batch fold to, with them counted fenced.
 #[derive(Clone, Debug, Deserialize)]
 pub struct PrepareRequest {
     /// Members the caller's batch registers.
     #[serde(default)]
-    pub pending: Vec<RosterEntry>,
+    pub pending: Vec<PendingMember>,
     /// The mails, decided in order on one state.
     pub mails: Vec<SendRequest>,
+}
+
+/// A member the caller's batch registers (or revives).
+#[derive(Clone, Debug, Deserialize)]
+pub struct PendingMember {
+    /// Canonical handle path.
+    pub handle: String,
+    /// Member session.
+    pub session: SessionId,
+    /// Agent it runs.
+    #[serde(default)]
+    pub agent_type: AgentName,
+    /// How it is scheduled.
+    #[serde(default)]
+    pub mode: SubagentMode,
+}
+
+impl PendingMember {
+    /// The `agent_registered` its batch commits on `root`'s log.
+    fn registration(&self, root: SessionId) -> hya_proto::Event {
+        ExtensionEvent::AgentRegistered {
+            session: root,
+            agent_session: self.session,
+            handle: scope::leaf(&self.handle).to_owned(),
+            parent: scope::parent_path(&self.handle).map(str::to_owned),
+            agent_type: self.agent_type.clone(),
+            mode: self.mode,
+        }
+        .into_event()
+    }
 }
 
 /// Decide `request` as `from_session` without committing: the reply is
@@ -341,11 +374,38 @@ pub async fn prepare(
 ) -> Result<Value, HostError> {
     let root = AgentChannelsService::team_root(host, from_session).await?;
     let projection = host.session_store().read_projection(root).await?;
-    let mut team = team_projection(&projection)?;
+    // Decide on the state the caller's registrations fold to: a revived
+    // member is back on the roster and in its unit group.
+    let mut team = if request.pending.is_empty() {
+        team_projection(&projection)?
+    } else {
+        let mut state = projection.extensions.get(BUNDLE_CHANNELS).cloned();
+        let state = state.get_or_insert_with(|| ChannelsTeamReducer.initial_state());
+        for member in &request.pending {
+            let hya_proto::Event::Extension {
+                session,
+                bundle,
+                kind,
+                payload,
+            } = member.registration(root)
+            else {
+                unreachable!("a registration is an extension event")
+            };
+            ChannelsTeamReducer.apply(
+                state,
+                &ExtensionEventContext {
+                    session,
+                    seq: EventSeq(projection.last_seq),
+                    ts_millis: 0,
+                    bundle,
+                    kind,
+                    payload,
+                },
+            )?;
+        }
+        TeamProjection::from_state(Some(state))?
+    };
     let fenced: Vec<SessionId> = request.pending.iter().map(|entry| entry.session).collect();
-    for entry in request.pending {
-        team.roster.insert(entry.handle.clone(), entry);
-    }
     // The lead's own registration may be in the caller's batch: nothing is
     // written here.
     let from = match team

@@ -191,7 +191,15 @@ impl TeamProjection {
     /// # Errors
     /// [`HostError::Internal`] when the folded state does not decode.
     pub fn of(projection: &Projection) -> Result<Self, HostError> {
-        let mut team: Self = match projection.extensions.get(BUNDLE_CHANNELS) {
+        Self::from_state(projection.extensions.get(BUNDLE_CHANNELS))
+    }
+
+    /// As [`Self::of`], from this bundle's folded `state` (`None`: no event yet).
+    ///
+    /// # Errors
+    /// [`HostError::Internal`] when `state` does not decode.
+    pub fn from_state(state: Option<&Value>) -> Result<Self, HostError> {
+        let mut team: Self = match state {
             Some(value) => Self::deserialize(value).map_err(|error| {
                 HostError::Internal(format!("undecodable {BUNDLE_CHANNELS} state: {error}"))
             })?,
