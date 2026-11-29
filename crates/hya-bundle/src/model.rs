@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 pub enum AgentRole {
     /// Shown as a primary/main agent in selectors (`selector_mode` → `"primary"`).
     Main,
-    /// Shown as a subagent-only entry (`selector_mode` → `"subagent"`).
-    Subagent,
+    /// A child-only entry: spawned by another agent, not offered as a
+    /// primary (manifest value and `selector_mode` `"subagent"`).
+    #[serde(rename = "subagent")]
+    Child,
 }
 
 impl AgentRole {
@@ -27,7 +29,7 @@ impl AgentRole {
     pub const fn selector_mode(self) -> &'static str {
         match self {
             Self::Main => "primary",
-            Self::Subagent => "subagent",
+            Self::Child => "subagent",
         }
     }
 }

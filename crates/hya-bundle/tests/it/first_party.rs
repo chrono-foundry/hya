@@ -345,7 +345,7 @@ fn extra_bundles_expose_expected_plugins_agents_hooks_and_apis() {
     let sb = &scout.bundles()[0];
     assert_eq!(sb.agents().len(), 1);
     assert_eq!(sb.agents()[0].id.as_str(), "scout");
-    assert_eq!(sb.agents()[0].role, AgentRole::Subagent);
+    assert_eq!(sb.agents()[0].role, AgentRole::Child);
     assert_eq!(sb.mcp().len(), 1);
     let allow: Vec<&str> = sb.agents()[0]
         .resource_view

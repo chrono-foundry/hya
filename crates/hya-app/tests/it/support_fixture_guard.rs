@@ -45,10 +45,10 @@ fn test_runtime_rejects_yaml_hazards_and_accepts_bareword_ids() {
         tools,
         &[
             ("no", AgentRole::Main, &["on", "y"]),
-            ("on", AgentRole::Subagent, &[]),
-            ("y", AgentRole::Subagent, &[]),
-            ("null", AgentRole::Subagent, &[]),
-            ("123", AgentRole::Subagent, &[]),
+            ("on", AgentRole::Child, &[]),
+            ("y", AgentRole::Child, &[]),
+            ("null", AgentRole::Child, &[]),
+            ("123", AgentRole::Child, &[]),
         ],
     );
 }
