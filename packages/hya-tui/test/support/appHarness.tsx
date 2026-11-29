@@ -959,10 +959,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
   if (options.tuiToml !== undefined) writeFileSync(tomlPath, options.tuiToml)
   else if (options.preset) writeFileSync(tomlPath, `preset = ${JSON.stringify(options.preset)}\n`)
 
-  const loadedPrefs = loadPreferences(preferencesPath)
-  setCustomKeybindings(loadedPrefs.preferences.keybindings ?? {})
   setTerminalThemeMode("dark")
-  setThemeSetting(loadedPrefs.preferences.theme ?? autoThemeSetting)
 
   const store = createAppStore()
   const client = new HyaClient("http://127.0.0.1:9999", options.remote ? "" : backend.directory, backend.fetcher)
@@ -970,9 +967,12 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
   if (options.serverLabel) store.setServerLabel(options.serverLabel)
   if (options.web) store.setWeb(options.web)
   if (options.webTab) store.setWebTab(true)
-  if (loadedPrefs.preferences.vim) store.setVim(true)
 
-  const structure = createStructureController({ store, path: tomlPath, preferencesPath })
+  let updatePreferredMode: ((mode: string | undefined) => void) | undefined
+  const structure = createStructureController({
+    store, path: tomlPath, preferencesPath,
+    onPermissionMode: (mode) => updatePreferredMode?.(mode),
+  })
   const terminal = createFakeTerminal(options.copyAccepts ?? true)
   const quitCalls: Array<"archive" | "background"> = []
 
@@ -1014,7 +1014,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     quit: (mode) => quitCalls.push(mode),
     startup: options.startup ?? { continue: false },
     preferencesPath,
-    preferredPermissionMode: loadedPrefs.preferences.permissionMode,
+    preferredPermissionMode: structure.preferredPermissionMode(),
     terminal,
     env: options.env ?? process.env,
     ...(options.bridge ? { bridge: options.bridge } : {}),
@@ -1022,6 +1022,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     ...(refreshExtensions ? { refreshExtensions, onScopeChanged: refreshExtensions } : {}),
     structure,
   })
+  updatePreferredMode = controller.modes.setPreferredMode
 
   const setup = await testRender(() => (
     <AppContext.Provider value={{ store, controller, server: client.baseUrl, ui: controller.ui }}>

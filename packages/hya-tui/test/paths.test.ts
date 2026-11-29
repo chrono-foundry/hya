@@ -29,7 +29,7 @@ test("all Hya roots resolve HYA_HOME, then their XDG override, then HOME", () =>
 
 test("TUI defaults share HYA_HOME, with explicit TUI overrides taking precedence", () => {
   const env = { HYA_HOME: "/isolated", ...xdg }
-  expect(preferencesPath(env)).toBe("/isolated/config/tui.json")
+  expect(preferencesPath(env)).toBe("/isolated/state/tui-state.json")
   expect(tuiConfigPath(env)).toBe("/isolated/config/tui.toml")
   expect(defaultDatabase(env)).toBe("/isolated/state/sessions.db")
   expect(extensionCacheRoot(env)).toBe("/isolated/cache/tui-extensions")

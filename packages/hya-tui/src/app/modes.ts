@@ -143,6 +143,10 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: M
   }
 
   return {
+    setPreferredMode(mode: string | undefined) {
+      rememberedMode = mode
+      if (!store.state.selected) store.setPendingMode(mode)
+    },
     current,
     cycle,
     request,

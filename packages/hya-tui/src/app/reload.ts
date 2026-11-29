@@ -3,7 +3,7 @@
  * again without restarting. Three kinds of target:
  *
  * - this TUI's own files: `config` (`tui.toml`), `keybindings` and `theme`
- *   (`tui.json`), `extensions` (the bundle TUI extensions), and `tui` (its
+ *   (`tui.toml` and `tui-state.json`), `extensions` (the bundle TUI extensions), and `tui` (its
  *   code, through the launcher's supervisor, src/reload.ts);
  * - the backend's hot reload (ADR-0031 rule 1): `bundles` (bundles,
  *   plugins, MCP declarations, the Project tier: `RefreshBundles`), `mcp`
@@ -32,7 +32,7 @@ export interface ReloaderOptions {
   store: AppStore
   client: HyaClient
   structure?: StructureControl
-  /** `tui.json`; without one keybindings and theme have nothing to read. */
+  /** `tui-state.json` for clients without a structure controller. */
   preferencesPath?: string
   /** Re-read the scope's TUI extension catalog and load it (app/run.tsx). */
   refreshExtensions?: () => Promise<void>
@@ -58,19 +58,30 @@ export function createReloader({ store, client, structure, preferencesPath, refr
         return ok(target, `tui.toml (preset ${resolved.preset}${resolved.warnings.length ? `, ${plural(resolved.warnings.length, "warning")}` : ""})`)
       }
       case "keybindings": {
-        if (!preferencesPath) return failed(target, "keybindings: no tui.json")
-        const loaded = loadPreferences(preferencesPath)
-        setCustomKeybindings(loaded.preferences.keybindings ?? {})
+        let warning: string | undefined
+        if (structure) warning = structure.reloadPreference(target)
+        else {
+          if (!preferencesPath) return failed(target, "keybindings: no tui-state.json")
+          const loaded = loadPreferences(preferencesPath)
+          setCustomKeybindings(loaded.preferences.keybindings ?? {})
+          warning = loaded.warning
+        }
         const count = Object.keys(customKeybindings()).length
-        return loaded.warning ? failed(target, `keybindings: ${loaded.warning}`) : ok(target, `keybindings (${count} custom)`)
+        return warning ? failed(target, `keybindings: ${warning}`) : ok(target, `keybindings (${count} custom)`)
       }
       case "theme": {
-        if (!preferencesPath) return failed(target, "theme: no tui.json")
-        const loaded = loadPreferences(preferencesPath)
-        const wanted = loaded.preferences.theme ?? autoThemeSetting
-        if (!setThemeSetting(wanted)) {
-          setThemeSetting(autoThemeSetting)
-          return failed(target, `theme: unknown theme ${wanted} in ${preferencesPath}; using auto`)
+        if (structure) {
+          const warning = structure.reloadPreference(target)
+          if (warning) return failed(target, `theme: ${warning}`)
+        } else {
+          if (!preferencesPath) return failed(target, "theme: no tui-state.json")
+          const loaded = loadPreferences(preferencesPath)
+          const wanted = loaded.preferences.theme ?? autoThemeSetting
+          if (!setThemeSetting(wanted)) {
+            setThemeSetting(autoThemeSetting)
+            return failed(target, `theme: unknown theme ${wanted} in ${preferencesPath}; using auto`)
+          }
+          if (loaded.warning) return failed(target, `theme: ${loaded.warning}`)
         }
         const setting = themeSetting()
         return ok(target, `theme ${setting}${setting === autoThemeSetting ? ` (${resolveThemeSetting(setting)})` : ""}`)
