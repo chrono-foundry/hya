@@ -897,7 +897,12 @@ impl HostExtensionRegistry for FakeHost {
             while let Some(parent) = self.fold(root).session.parent {
                 root = parent;
             }
-            json!({ "events": [], "expect": [[root, self.fold(root).last_seq]] })
+            let replies = vec![json!({}); call.body["mails"].as_array().map_or(0, Vec::len)];
+            json!({
+                "events": [],
+                "expect": [[root, self.fold(root).last_seq]],
+                "replies": replies,
+            })
         } else {
             json!({})
         };

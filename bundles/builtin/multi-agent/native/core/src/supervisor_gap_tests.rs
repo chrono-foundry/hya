@@ -215,7 +215,11 @@ async fn wait_stalls_forget_ended_callers_and_episodes_and_refuse_a_stale_claim(
         "an ended episode's stall is not recorded"
     );
 
-    assert!(supervisor.revive(root, &member.handle, None).await.unwrap());
+    let (live, sent) = supervisor
+        .revive(root, &member.handle, None, None)
+        .await
+        .unwrap();
+    assert!(live && sent.is_none());
     let revived = supervisor.member_claim(member.session).unwrap();
     assert_ne!(revived, claim);
     supervisor.record_wait_stall(root, claim, None);

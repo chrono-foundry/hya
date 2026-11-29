@@ -114,21 +114,25 @@ pub struct Prepared {
     pub events: Vec<Event>,
     /// The root sequence the mail was decided on.
     pub expect: (SessionId, EventSeq),
+    /// Each mail's `/send` reply, in order.
+    pub replies: Vec<Value>,
 }
 
-/// Decide `mails` (`(to, body)`) from `from` without sending them; members
-/// in `pending` (roster entries `{handle, session, mode}` the caller's batch
-/// registers with their fences) count as live and fenced.
+/// The `/send` body of a message `body` to `to`.
+#[must_use]
+pub fn message(to: &str, body: &str) -> Value {
+    json!({ "to": to, "kind": "message", "body": body })
+}
+
+/// Decide `mails` (`/send` bodies) from `from` without sending them;
+/// members in `pending` (roster entries `{handle, session, mode}` the
+/// caller's batch registers with their fences) count as live and fenced.
 pub async fn prepare(
     host: &dyn HostRuntime,
     from: SessionId,
     pending: Vec<Value>,
-    mails: &[(String, String)],
+    mails: Vec<Value>,
 ) -> Result<Prepared, HostError> {
-    let mails: Vec<Value> = mails
-        .iter()
-        .map(|(to, body)| json!({ "to": to, "kind": "message", "body": body }))
-        .collect();
     let reply = post(
         host,
         from,
@@ -142,8 +146,10 @@ pub async fn prepare(
     let events = serde_json::from_value(reply["events"].clone()).map_err(decode)?;
     let (root, seq): (SessionId, u64) =
         serde_json::from_value(reply["expect"][0].clone()).map_err(decode)?;
+    let replies = serde_json::from_value(reply["replies"].clone()).map_err(decode)?;
     Ok(Prepared {
         events,
         expect: (root, EventSeq(seq)),
+        replies,
     })
 }

@@ -452,9 +452,13 @@ async fn register_once(
     // the root's current state, needs it unchanged.
     let mut expect = Vec::new();
     if let Some(directives) = directives.filter(|directives| !directives.mails.is_empty()) {
+        let mails = directives
+            .mails
+            .iter()
+            .map(|(to, body)| crate::supervisor::mail::message(to, body))
+            .collect();
         let prepared =
-            crate::supervisor::mail::prepare(host, directives.from, pending, &directives.mails)
-                .await?;
+            crate::supervisor::mail::prepare(host, directives.from, pending, mails).await?;
         let seq = last_seq(&root_projection);
         if prepared.expect != (root, seq) {
             return Err(HostError::Conflict(format!(
@@ -478,24 +482,48 @@ async fn register_once(
         .map(|batch| batch.acquired)
 }
 
+/// The mail that wakes a revived member: the `/send` body `from` sends.
+pub struct WakeMail {
+    /// The sending session.
+    pub from: SessionId,
+    /// Its `/send` body.
+    pub body: serde_json::Value,
+}
+
 /// Revive an archived member under a fresh claim: roster row, restart
-/// marker, and the prior handoff as a context boundary on its log.
+/// marker, the prior handoff as a context boundary on its log, and the
+/// `mail` that wakes it, in one batch. Returns the member's inbox cursor and
+/// the mail's `/send` reply.
 pub async fn revive(
     host: &dyn HostRuntime,
     parent_claim: Option<ActorClaim>,
     root: SessionId,
     handle: &str,
     claim: ActorClaim,
-) -> Result<u64, HostError> {
+    mail: Option<&WakeMail>,
+) -> Result<(u64, Option<serde_json::Value>), HostError> {
+    retry_conflicts(|| revive_once(host, parent_claim, root, handle, claim, mail)).await
+}
+
+async fn revive_once(
+    host: &dyn HostRuntime,
+    parent_claim: Option<ActorClaim>,
+    root: SessionId,
+    handle: &str,
+    claim: ActorClaim,
+    mail: Option<&WakeMail>,
+) -> Result<(u64, Option<serde_json::Value>), HostError> {
     let root_projection = projection(host, root).await?;
+    let root_seq = last_seq(&root_projection);
     let team = TeamState::of(&root_projection)?;
+    // The commit would copy a projection still held here.
+    drop(root_projection);
     let archived = team
         .archived
         .get(handle)
         .filter(|entry| entry.session == claim.actor_id)
         .ok_or_else(|| HostError::InvalidInput(format!("`{handle}` is not archived")))?;
-    let actor = projection(host, claim.actor_id).await?;
-    let handoff = TeamState::of(&actor)?
+    let handoff = TeamState::of(&*projection(host, claim.actor_id).await?)?
         .handoff
         .ok_or_else(|| HostError::Internal("archived resident has no handoff".into()))?;
     let boundary = format!(
@@ -530,10 +558,35 @@ pub async fn revive(
     let (_, message) = text_message(claim.actor_id, Role::System, boundary);
     events.extend(message.into_iter().map(|event| (claim.actor_id, event)));
     let cursor = team.inbox_len(handle);
-    // The commit would copy projections still held here.
-    drop((root_projection, actor));
-    commit(host, parent_claim, Vec::new(), events).await?;
-    Ok(cursor)
+    let mut expect = Vec::new();
+    let mut sent = None;
+    // The wake mail is decided with the member back on the roster, on the
+    // root state read above.
+    if let Some(mail) = mail {
+        let pending = json!({
+            "handle": handle,
+            "session": claim.actor_id,
+            "agent_type": archived.agent_type,
+            "mode": SubagentMode::Resident,
+        });
+        let prepared = crate::supervisor::mail::prepare(
+            host,
+            mail.from,
+            vec![pending],
+            vec![mail.body.clone()],
+        )
+        .await?;
+        if prepared.expect != (root, root_seq) {
+            return Err(HostError::Conflict(format!(
+                "the root log of `{root}` moved while `{handle}`'s wake mail was decided"
+            )));
+        }
+        events.extend(prepared.events.into_iter().map(|event| (root, event)));
+        expect.push((root, root_seq));
+        sent = prepared.replies.into_iter().next();
+    }
+    commit(host, parent_claim, expect, events).await?;
+    Ok((cursor, sent))
 }
 
 /// Close every open assistant turn and running tool on `session`'s log.
@@ -761,7 +814,7 @@ pub async fn finalize(
                         host,
                         claim.actor_id,
                         Vec::new(),
-                        &[(parent_handle.to_owned(), text.clone())],
+                        vec![crate::supervisor::mail::message(parent_handle, text)],
                     )
                     .await?;
                     if prepared.expect != (root, root_seq) {

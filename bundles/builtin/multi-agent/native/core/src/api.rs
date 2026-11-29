@@ -182,7 +182,7 @@ impl SupervisorApiHandler {
                 "members_revive",
                 ApiMethod::Post,
                 "/members/revive",
-                "Revive an archived member of the session's team; replies `{revived}`.",
+                "Revive an archived member of the session's team, committing `mail` (the `/send` body that wakes it) with the revival; replies `{revived, sent}` (`sent`: the mail's `/send` reply).",
             ),
             endpoint(
                 "members_release",
@@ -391,10 +391,21 @@ impl SupervisorApiHandler {
                     .ok_or_else(|| HostError::InvalidInput("`handle` is required".into()))?;
                 let host = supervisor.host()?;
                 let (root, _) = crate::supervisor::lineage(host.as_ref(), session).await?;
-                let revived = supervisor
-                    .revive(root, handle, supervisor.member_claim(session))
+                let mail = request
+                    .body
+                    .get("mail")
+                    .filter(|mail| !mail.is_null())
+                    .map(|mail| crate::store::WakeMail {
+                        from: session,
+                        body: mail.clone(),
+                    });
+                let (revived, sent) = supervisor
+                    .revive(root, handle, supervisor.member_claim(session), mail)
                     .await?;
-                Ok(json!({ "revived": revived }))
+                Ok(match sent {
+                    Some(sent) => json!({ "revived": revived, "sent": sent }),
+                    None => json!({ "revived": revived }),
+                })
             }
             "members_release" => {
                 let (root, handle, _) = self.member(session, &param("member")?).await?;

@@ -16,7 +16,7 @@ use hya_runtime_abi::{
     AppendBatch, HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler,
     NativeBundleApiReply, NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::service::{
@@ -25,7 +25,7 @@ use crate::service::{
 use crate::team_contract;
 
 /// One `/send` request.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendRequest {
     /// Target handle (or `#channel`).
     pub to: String,
@@ -160,7 +160,7 @@ pub async fn send(
 
 enum Attempt {
     Sent(Value),
-    /// An archived direct child was revived; decide again on the new log.
+    /// The peer was live again before its revival; decide again on the new log.
     Revived,
     /// `hya/multi-agent` refused the revival; not a moved log to retry.
     Refused(HostError),
@@ -189,23 +189,26 @@ async fn attempt(
         AgentChannelsService::resolve_handle(host, root, from_session).await?;
         return Err(HostError::Conflict("the team lead was registered".into()));
     };
-    let (events, reply) =
-        match decide(host, root, from_session, &from, &mut team, request, &[]).await? {
-            Decision::Mail { events, reply } => (events, reply),
-            Decision::Revive { target, channel } if !revived => {
-                return Ok(
-                    match team_contract::revive(host, from_session, &target, &channel).await {
-                        Ok(_) => Attempt::Revived,
-                        Err(error) => Attempt::Refused(error),
-                    },
-                );
-            }
-            Decision::Revive { target, .. } => {
-                return Err(HostError::Internal(format!(
-                    "`{target}` is still archived after its revival"
-                )));
-            }
-        };
+    let (events, reply) = match decide(host, root, from_session, &from, &mut team, request, &[])
+        .await?
+    {
+        Decision::Mail { events, reply } => (events, reply),
+        // The revival commits this mail in its own batch.
+        Decision::Revive { target, channel } if !revived => {
+            return Ok(
+                match team_contract::revive(host, from_session, &target, &channel, request).await {
+                    Ok(Some(sent)) => Attempt::Sent(sent),
+                    Ok(None) => Attempt::Revived,
+                    Err(error) => Attempt::Refused(error),
+                },
+            );
+        }
+        Decision::Revive { target, .. } => {
+            return Err(HostError::Internal(format!(
+                "`{target}` is still archived after its revival"
+            )));
+        }
+    };
     host.session_store()
         .append_batch(AppendBatch {
             expect: vec![(root, seq)],
@@ -324,10 +327,10 @@ pub struct PrepareRequest {
 }
 
 /// Decide `request` as `from_session` without committing: the reply is
-/// `{events, expect}`, the root-log events that send every mail and the
-/// root sequence they were decided on. The caller commits them in its own
-/// `append_batch` with that expectation, so its facts and the mail land
-/// together or not at all.
+/// `{events, expect, replies}`, the root-log events that send every mail,
+/// the root sequence they were decided on, and each mail's `/send` reply.
+/// The caller commits them in its own `append_batch` with that
+/// expectation, so its facts and the mail land together or not at all.
 ///
 /// # Errors
 /// As [`send`]; a mail to an archived member is refused (no revival).
@@ -359,6 +362,7 @@ pub async fn prepare(
         }
     };
     let mut events = Vec::new();
+    let mut replies = Vec::with_capacity(request.mails.len());
     for mail in &request.mails {
         if mail.harness {
             return Err(HostError::InvalidInput(
@@ -367,8 +371,12 @@ pub async fn prepare(
         }
         match decide(host, root, from_session, &from, &mut team, mail, &fenced).await? {
             Decision::Mail {
-                events: decided, ..
-            } => events.extend(decided),
+                events: decided,
+                reply,
+            } => {
+                events.extend(decided);
+                replies.push(reply);
+            }
             Decision::Revive { target, .. } => {
                 return Err(mail_rejected(
                     &from,
@@ -383,7 +391,11 @@ pub async fn prepare(
         .map(|event| serde_json::to_value(event.into_event()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| HostError::Internal(error.to_string()))?;
-    Ok(json!({ "events": events, "expect": [[root, projection.last_seq]] }))
+    Ok(json!({
+        "events": events,
+        "expect": [[root, projection.last_seq]],
+        "replies": replies,
+    }))
 }
 
 /// A harness notice to the live resident member `handle` of `root`'s team.
