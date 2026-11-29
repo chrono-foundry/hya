@@ -7,7 +7,7 @@
 //! registered traits are wrapped so every future poll enters the bundle's
 //! Tokio runtime via `hya_native_with_runtime_v2`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -502,7 +502,7 @@ fn wrap_registrations_with_runtime(
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic library open, ABI v2 digest check, and selective loader
+// Dynamic library open and ABI v2 digest check
 // ---------------------------------------------------------------------------
 
 static LIBRARIES_V2: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -516,116 +516,6 @@ struct CheckedLibraryV2 {
     register: RegisterV2Fn,
 }
 
-/// Outcome of loading a selective list of native ABI v2 bundles.
-#[derive(Default)]
-pub struct LoadedNativeBundles {
-    /// Combined registrations across every loaded bundle in order.
-    pub registrations: NativeRegistrations,
-    /// Identities of bundles that were successfully loaded.
-    pub loaded_identities: Vec<String>,
-    /// Identities of requested bundles skipped because they were disabled.
-    pub skipped_disabled: Vec<String>,
-}
-
-/// Non-panicking selective loader for ABI v2 native bundles.
-#[derive(Clone)]
-pub struct NativeBundleLoader {
-    runtime: Arc<dyn HostRuntime>,
-    disabled: BTreeSet<String>,
-    search_dirs: Vec<PathBuf>,
-}
-
-impl NativeBundleLoader {
-    /// Create a loader wired to `runtime`.
-    #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>) -> Self {
-        Self {
-            runtime,
-            disabled: BTreeSet::new(),
-            search_dirs: Vec::new(),
-        }
-    }
-
-    /// Mark the specified bundle identities as disabled (e.g. `hya/hashline`).
-    #[must_use]
-    pub fn with_disabled<I, S>(mut self, disabled: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.disabled = disabled.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Add explicit directories searched before default Cargo/installed paths.
-    #[must_use]
-    pub fn with_search_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
-        self.search_dirs = dirs;
-        self
-    }
-
-    /// Return `true` when `identity` is marked disabled on this loader.
-    #[must_use]
-    pub fn is_disabled(&self, identity: &str) -> bool {
-        self.disabled.contains(identity)
-    }
-
-    /// Load a single native ABI v2 bundle by identity (e.g. `hya/goal`).
-    ///
-    /// # Errors
-    /// Returns [`AbiError::DisabledOrMissing`] if disabled or not found,
-    /// [`AbiError::DigestMismatch`] on ABI incompatibility, or symbol/load
-    /// diagnostics without panicking.
-    pub fn load_bundle(&self, identity: &str) -> Result<NativeRegistrations, AbiError> {
-        if self.is_disabled(identity) {
-            return Err(AbiError::DisabledOrMissing {
-                bundle: identity.to_string(),
-                detail: "bundle is disabled by configuration".to_string(),
-            });
-        }
-        load_v2_inner(identity, &self.search_dirs, Arc::clone(&self.runtime))
-    }
-
-    /// Load a native ABI v2 bundle directly from an explicit shared library path.
-    ///
-    /// # Errors
-    /// Returns [`AbiError`] if disabled, missing, ABI-incompatible, or if
-    /// registration fails.
-    pub fn load_from_path(
-        &self,
-        identity: &str,
-        library_path: &Path,
-    ) -> Result<NativeRegistrations, AbiError> {
-        if self.is_disabled(identity) {
-            return Err(AbiError::DisabledOrMissing {
-                bundle: identity.to_string(),
-                detail: "bundle is disabled by configuration".to_string(),
-            });
-        }
-        load_v2_from_path(identity, library_path, Arc::clone(&self.runtime))
-    }
-
-    /// Selectively load `identities`, skipping disabled bundles cleanly and
-    /// returning a typed [`AbiError`] if any enabled bundle cannot be loaded.
-    ///
-    /// # Errors
-    /// Returns [`AbiError`] for the first enabled bundle that is missing,
-    /// fails ABI verification, or fails registration.
-    pub fn load_selected(&self, identities: &[&str]) -> Result<LoadedNativeBundles, AbiError> {
-        let mut loaded = LoadedNativeBundles::default();
-        for &identity in identities {
-            if self.is_disabled(identity) {
-                loaded.skipped_disabled.push(identity.to_string());
-                continue;
-            }
-            let regs = self.load_bundle(identity)?;
-            loaded.registrations.extend(regs);
-            loaded.loaded_identities.push(identity.to_string());
-        }
-        Ok(loaded)
-    }
-}
-
 /// Load one native ABI v2 bundle by identity using `runtime`.
 ///
 /// # Errors
@@ -635,7 +525,26 @@ pub fn load_v2(
     identity: &str,
     runtime: Arc<dyn HostRuntime>,
 ) -> Result<NativeRegistrations, AbiError> {
-    load_v2_inner(identity, &[], runtime)
+    let stem = bundle_stem(identity)?;
+    let filename = format!(
+        "{}{}{}",
+        std::env::consts::DLL_PREFIX,
+        stem,
+        std::env::consts::DLL_SUFFIX
+    );
+
+    if let Some(&cached_handle) = LIBRARIES_V2
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&stem)
+    {
+        let checked = resolve_v2_symbols(identity, cached_handle)?;
+        return invoke_register_v2(identity, checked, runtime);
+    }
+
+    let checked = open_discovered_v2(identity, &stem, &filename)?;
+    invoke_register_v2(identity, checked, runtime)
 }
 
 /// Load one native ABI v2 bundle from an explicit shared library `path`.
@@ -672,41 +581,6 @@ fn bundle_stem(identity: &str) -> Result<String, AbiError> {
         .filter(|rest| !rest.is_empty())
         .ok_or_else(|| AbiError::InvalidBundleIdentity(identity.to_string()))?;
     Ok(format!("hya_{}", name.replace('-', "_")))
-}
-
-fn load_v2_inner(
-    identity: &str,
-    search_dirs: &[PathBuf],
-    runtime: Arc<dyn HostRuntime>,
-) -> Result<NativeRegistrations, AbiError> {
-    let stem = bundle_stem(identity)?;
-    let filename = format!(
-        "{}{}{}",
-        std::env::consts::DLL_PREFIX,
-        stem,
-        std::env::consts::DLL_SUFFIX
-    );
-
-    for dir in search_dirs {
-        let candidate = dir.join(&filename);
-        if candidate.is_file() {
-            let checked = open_or_cached_v2(identity, &stem, &candidate)?;
-            return invoke_register_v2(identity, checked, runtime);
-        }
-    }
-
-    if let Some(&cached_handle) = LIBRARIES_V2
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&stem)
-    {
-        let checked = resolve_v2_symbols(identity, cached_handle)?;
-        return invoke_register_v2(identity, checked, runtime);
-    }
-
-    let checked = open_discovered_v2(identity, &stem, &filename)?;
-    invoke_register_v2(identity, checked, runtime)
 }
 
 fn open_or_cached_v2(

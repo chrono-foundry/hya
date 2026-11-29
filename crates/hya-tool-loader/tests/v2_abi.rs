@@ -24,7 +24,7 @@ use hya_runtime_abi::{
     TurnStatus, UriResolveCtx,
 };
 use hya_tool::{AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx};
-use hya_tool_loader::{NativeBundleLoader, load_v2_from_path, try_from_tool_families};
+use hya_tool_loader::{load_v2, load_v2_from_path, try_from_tool_families};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -484,14 +484,6 @@ impl CompactionHooks for DummyCompactionHooks {
     async fn after(&self, _session: SessionId, _summary_tokens: usize) {}
 }
 
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn find_example_cdylib(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let examples = exe
@@ -794,37 +786,10 @@ fn cdylib_v2_digest_mismatch_is_rejected_without_calling_register()
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
-fn selective_loader_skips_disabled_and_errors_cleanly_on_missing()
--> Result<(), Box<dyn std::error::Error>> {
-    let lib_path = find_example_cdylib("test_v2_bundle")?;
-    let temp_dir = std::env::temp_dir().join(format!(
-        "hya-tool-loader-selective-v2-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&temp_dir)?;
-    let _guard = TempDirGuard(temp_dir.clone());
-
-    let mapped_name = format!(
-        "{}hya_probe_v2{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    std::fs::copy(&lib_path, temp_dir.join(mapped_name))?;
-
+fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std::error::Error>> {
     let runtime: Arc<dyn HostRuntime> = Arc::new(MockHostRuntime::default());
-    let loader = NativeBundleLoader::new(runtime)
-        .with_disabled(["hya/disabled-bundle"])
-        .with_search_dirs(vec![temp_dir]);
-
-    let loaded = loader.load_selected(&["hya/disabled-bundle", "hya/probe-v2"])?;
-    assert_eq!(loaded.skipped_disabled, vec!["hya/disabled-bundle"]);
-    assert_eq!(loaded.loaded_identities, vec!["hya/probe-v2"]);
-    assert_eq!(loaded.registrations.tools.len(), 1);
-
-    let missing_err = loader
-        .load_selected(&["hya/missing-bundle"])
+    let missing_err = load_v2("hya/missing-bundle", runtime)
         .err()
         .ok_or("expected DisabledOrMissing error for absent bundle")?;
     assert!(matches!(missing_err, AbiError::DisabledOrMissing { .. }));
