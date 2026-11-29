@@ -156,6 +156,8 @@ pub fn limits_from(
 
 #[cfg(test)]
 mod limit_tests {
+    #![allow(clippy::unwrap_used)]
+
     #[test]
     fn config_sets_limits_and_env_overrides_win() {
         let config =
