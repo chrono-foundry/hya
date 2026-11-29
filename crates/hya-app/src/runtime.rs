@@ -1091,11 +1091,14 @@ async fn build_session_engine_with_mcp_defer(
             .context("plan deferred MCP reconciliation")?;
         let reconciler_bg = reconciler.clone();
         let stop = lifecycle.stop.clone();
-        spawn_service(&lifecycle.tasks, "mcp_reconcile", async move {
-            if let Err(error) = reconciler_bg.reconcile_plan(deferred_plan, stop).await {
-                eprintln!("hya: MCP runtime refresh rejected ({error})");
-            }
-        });
+        spawn_service(
+            "mcp_reconcile",
+            lifecycle.tasks.track_future(async move {
+                if let Err(error) = reconciler_bg.reconcile_plan(deferred_plan, stop).await {
+                    eprintln!("hya: MCP runtime refresh rejected ({error})");
+                }
+            }),
+        );
     } else {
         let mut desired = plugin_desired;
         desired.extend(mcp_desired);
@@ -1123,13 +1126,12 @@ async fn build_session_engine_with_mcp_defer(
     // Release idle Project scopes (and their plugin/bundle processes) even
     // when nothing binds.
     spawn_service(
-        &lifecycle.tasks,
         "catalog_scope_sweeper",
-        run_catalog_scope_sweeper(
+        lifecycle.tasks.track_future(run_catalog_scope_sweeper(
             Arc::downgrade(&engine),
             lifecycle.stop.clone(),
             CATALOG_SCOPE_SWEEP_PERIOD,
-        ),
+        )),
     );
     Ok(BuiltSessionEngine {
         engine,
@@ -1145,19 +1147,16 @@ async fn build_session_engine_with_mcp_defer(
     })
 }
 
-/// Spawn the long-lived runtime service `name` on `owner` and record it as a
-/// `service` startup mark, so the startup trace names every service a runtime
-/// starts. One-shot and per-request tasks are not services.
-pub(crate) fn spawn_service<F>(
-    owner: &tokio_util::task::TaskTracker,
-    name: &'static str,
-    task: F,
-) -> tokio::task::JoinHandle<()>
+/// Spawn the long-lived runtime service `name` and record it as a `service`
+/// startup mark, so the startup trace names every service a runtime starts.
+/// A runtime-owned service passes its task through the owner's
+/// `TaskTracker::track_future`. One-shot and per-request tasks are not services.
+pub(crate) fn spawn_service<F>(name: &'static str, task: F) -> tokio::task::JoinHandle<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     crate::startup_trace::mark("service", Some(name));
-    owner.spawn(task)
+    tokio::spawn(task)
 }
 
 /// How often idle catalog scopes are swept.
