@@ -1688,6 +1688,7 @@ dependencies = [
  "hya-bundle",
  "hya-coding-extras",
  "hya-engine",
+ "hya-hashline",
  "hya-multi-agent-core",
  "hya-plugin",
  "hya-proto",

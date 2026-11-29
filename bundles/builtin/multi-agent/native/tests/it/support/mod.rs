@@ -17,17 +17,23 @@ use serde_json::{Value, json};
 use tokio::sync::{RwLock, RwLockReadGuard};
 
 /// Engine settings that compose, on the bare kernel, this bundle, the
-/// `hya/agent-channels` its mail goes through, the `hya/core-agents` lead
-/// (`hya-main`), and `extra`. Each native one is a dev-dependency, so its
+/// `hya/agent-channels` its mail goes through, the `hya/hashline` `read` and
+/// `grep` members read `channel://` with in production, the `hya/core-agents`
+/// lead (`hya-main`), and `extra`. Each native one is a dev-dependency, so its
 /// cdylib comes from the same Cargo invocation.
 pub fn settings(extra: &[&str]) -> hya_app::config::EngineSettings {
     let mut settings = hya_app::config::EngineSettings::default();
     settings.set_builtin_bundles(BuiltinBundleSelection {
-        enable: ["hya/multi-agent", "hya/agent-channels", "hya/core-agents"]
-            .iter()
-            .chain(extra)
-            .map(|id| (*id).to_owned())
-            .collect(),
+        enable: [
+            "hya/multi-agent",
+            "hya/agent-channels",
+            "hya/hashline",
+            "hya/core-agents",
+        ]
+        .iter()
+        .chain(extra)
+        .map(|id| (*id).to_owned())
+        .collect(),
         ..BuiltinBundleSelection::bare()
     });
     settings

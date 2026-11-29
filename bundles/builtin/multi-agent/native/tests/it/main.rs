@@ -1,8 +1,9 @@
 //! Integration tests of `hya/multi-agent` in the real app composition, built
 //! as one binary. Each test composes the bare kernel plus this bundle,
-//! `hya/agent-channels`, `hya/core-agents`, and any bundle it exercises
-//! (`support::settings`); the native ones are dev-dependencies, so `cargo
-//! test -p hya-multi-agent` builds their cdylibs in the same invocation.
+//! `hya/agent-channels`, `hya/hashline`, `hya/core-agents`, and any bundle it
+//! exercises (`support::settings`); the native ones are dev-dependencies, so
+//! `cargo test -p hya-multi-agent` builds their cdylibs in the same
+//! invocation.
 //!
 //! # Core tests CHR-43 deleted, and where each one went
 //!

@@ -19,9 +19,9 @@ hya-multi-agent-core = { workspace = true }
 hya-runtime-abi = { workspace = true }
 
 # Integration tests in `tests/` compose the real app with this bundle and the
-# native bundles they exercise (`hya/agent-channels`, `hya/coding-extras`,
-# `hya/workflow`), loaded from the cdylibs Cargo builds for these
-# dev-dependencies in the same invocation.
+# native bundles they exercise (`hya/agent-channels`, `hya/hashline`,
+# `hya/coding-extras`, `hya/workflow`), loaded from the cdylibs Cargo builds
+# for these dev-dependencies in the same invocation.
 [dev-dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -33,6 +33,7 @@ hya-api = { workspace = true }
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
 hya-engine = { workspace = true }
+hya-hashline = { workspace = true }
 hya-plugin = { workspace = true }
 hya-proto = { workspace = true }
 hya-provider = { workspace = true, features = ["test-support"] }
