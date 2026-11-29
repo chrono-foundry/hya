@@ -270,7 +270,11 @@ async fn mail_after_a_budget_kill_revives_the_member_and_reaches_the_lead() {
     let mut h = Harness::new().await;
     let (child, handle) = h.spawn(vec![Round::unfinished("idle")]).await;
     h.idle(child, &handle).await;
-    for i in 0..4 {
+    // The directive and three sends make four mails against a budget of
+    // three: the last send kills the team. A send after the kill would revive
+    // the member into a new team charged for it and its reply, which the
+    // fresh task and `wake main` then push over budget.
+    for i in 0..3 {
         let _ = send(&h.engine, h.root, &handle, &format!("budget {i}")).await;
     }
     h.archived(&handle).await;
