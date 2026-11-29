@@ -1315,6 +1315,16 @@ impl HostTurnRunner for AppHostRuntime {
         .await
     }
 
+    async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {
+        self.on_host(async move {
+            self.engine()?
+                .user_text_for(session, text)
+                .await
+                .map_err(map_core_error)
+        })
+        .await
+    }
+
     fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
         self.engine().ok()?.drain_cause()
     }

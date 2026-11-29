@@ -108,6 +108,9 @@ pub struct FakeHost {
     pub denied: Mutex<HashSet<String>>,
     /// The host's drain cause ([`HostTurnRunner::drain_cause`]).
     pub drain: Mutex<Option<hya_proto::FinishCause>>,
+    /// Sessions whose wake text passed [`HostTurnRunner::user_text`], which
+    /// appends ` [hooked]`.
+    pub hooked: Mutex<Vec<SessionId>>,
 }
 
 impl FakeHost {
@@ -133,6 +136,7 @@ impl FakeHost {
             channels: AtomicBool::new(false),
             denied: Mutex::new(HashSet::new()),
             drain: Mutex::new(None),
+            hooked: Mutex::new(Vec::new()),
         })
     }
 
@@ -620,6 +624,11 @@ impl HostBundleStorage for FakeHost {
 impl HostTurnRunner for FakeHost {
     fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
         *self.drain.lock().unwrap()
+    }
+
+    async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {
+        self.hooked.lock().unwrap().push(session);
+        Ok(format!("{text} [hooked]"))
     }
 
     async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {

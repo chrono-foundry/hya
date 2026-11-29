@@ -662,6 +662,13 @@ pub trait HostTurnRunner: Send + Sync {
     /// Query the current turn status of `session`.
     async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError>;
 
+    /// `text` after `session`'s `message.user.before` hooks (plugins, then
+    /// its agent's bundle hooks), as a prompt admitted on `session` would
+    /// read; nothing is appended. A host without such hooks returns `text`.
+    async fn user_text(&self, _session: SessionId, text: String) -> Result<String, HostError> {
+        Ok(text)
+    }
+
     /// The cause the host drains with once it began stopping (a failed
     /// headless lead, a user interrupt, a shutdown); `None` while it runs.
     /// Services read it in [`crate::NativeService::stop`].

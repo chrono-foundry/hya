@@ -590,7 +590,18 @@ impl Team {
         if sections.is_empty() && prompt_answered {
             sections.push("Continue the unfinished work.".into());
         }
-        let text = sections.join("\n\n");
+        let mut text = sections.join("\n\n");
+        if !text.is_empty() {
+            // Hooks see the whole wake before any delivery commits.
+            let _wake = supervisor.hook_wake(session);
+            text = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(Outcome::Cancelled { cause: None, mail_owed });
+                }
+                text = host.turn_runner().user_text(session, text) => text?,
+            };
+        }
         let prompt = match resumed {
             Some(message) => WakePrompt::Resume {
                 message,

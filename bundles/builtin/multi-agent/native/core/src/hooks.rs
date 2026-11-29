@@ -218,7 +218,10 @@ impl NativeHook for MultiAgentHooks {
         &self,
         input: NativeMessageUserBeforeInput,
     ) -> Result<String, HostError> {
-        self.supervisor.resume_for_user(input.session);
+        // A wake's own text passes these hooks too; only the user resumes.
+        if !self.supervisor.is_hook_wake(input.session) {
+            self.supervisor.resume_for_user(input.session);
+        }
         Ok(input.text)
     }
 

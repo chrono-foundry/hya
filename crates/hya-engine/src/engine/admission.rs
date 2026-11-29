@@ -388,6 +388,39 @@ impl SessionEngine {
         .await
     }
 
+    /// `text` after `session`'s `message.user.before` hooks, bound as a turn
+    /// on `session` binds (a member through its parent); nothing is appended.
+    ///
+    /// # Errors
+    /// An unknown session or a binding failure.
+    pub async fn user_text_for(
+        &self,
+        session: SessionId,
+        text: String,
+    ) -> Result<String, CoreError> {
+        let projection = self.read_projection_shared(session).await?;
+        let workdir = projection
+            .session
+            .workdir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
+        let bound = projection.session.parent.unwrap_or(session);
+        let agent = projection.session.agent.clone();
+        drop(projection);
+        let binding = self.bind_session_runtime(bound, &workdir).await?;
+        let stable_id = agent
+            .as_ref()
+            .map_or(
+                binding.agent_catalog().default_agent_id(),
+                hya_proto::AgentName::as_str,
+            )
+            .to_string();
+        Ok(self
+            .user_text_after_hooks(&binding, &stable_id, session, text)
+            .await)
+    }
+
     /// The user text after the `message.user.before` hooks (global, then
     /// the agent's bundle hooks).
     pub(crate) async fn user_text_after_hooks(

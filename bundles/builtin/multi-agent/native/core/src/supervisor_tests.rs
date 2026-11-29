@@ -93,10 +93,12 @@ async fn a_spawned_member_runs_its_directive_and_reports_its_final_answer() {
     assert_eq!(turn.session, member.session);
     assert!(turn.actor_claim.is_some(), "member turns are fenced");
     assert_eq!(turn.prompt, None, "the wake prompt is on the log tail");
+    // The wake passed the host's `message.user.before` hooks.
     assert_eq!(
         user_texts(&host, member.session),
-        vec!["[mail from main] look around".to_owned()]
+        vec!["[mail from main] look around [hooked]".to_owned()]
     );
+    assert_eq!(host.hooked.lock().unwrap()[0], member.session);
     let state = team(&host, root);
     assert_eq!(
         state.archived[&member.handle].reason,
@@ -804,4 +806,38 @@ async fn the_service_stop_ends_members_with_the_drain_cause() {
         ArchiveReason::Shutdown
     );
     assert_eq!(team.members[0].summary, "stopped: the team lead failed");
+}
+
+/// A wake's own text passing `message.user.before` is not the user acting:
+/// a member the user stopped stays stopped.
+#[tokio::test]
+async fn a_wake_through_the_message_hooks_does_not_resume_a_user_stop() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let hooks = MultiAgentHooks::new(Arc::clone(&supervisor));
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("work")])
+        .await
+        .unwrap()[0]
+        .clone();
+    host.until("the member's turn runs", || {
+        host.running.lock().unwrap().contains(&member.session)
+    })
+    .await;
+    assert!(!supervisor.stop_for_user(root).is_empty());
+    let input = || hya_runtime_abi::NativeMessageUserBeforeInput {
+        session: root,
+        text: "wake".into(),
+    };
+    {
+        let _wake = supervisor.hook_wake(root);
+        hooks.message_user_before(input()).await.unwrap();
+    }
+    assert!(supervisor.member_stopped_by_user(member.session));
+    hooks.message_user_before(input()).await.unwrap();
+    assert!(!supervisor.member_stopped_by_user(member.session));
+    host.script(member.session, Script::answer("done"));
+    supervisor.stop(FinishCause::Shutdown).await;
 }

@@ -55,6 +55,18 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// [`Supervisor::hook_wake`]'s guard.
+pub(crate) struct HookWake<'a> {
+    supervisor: &'a Supervisor,
+    session: SessionId,
+}
+
+impl Drop for HookWake<'_> {
+    fn drop(&mut self) {
+        lock(&self.supervisor.hook_wakes).remove(&self.session);
+    }
+}
+
 /// Shared root-driver suppression across team generations.
 pub(crate) struct RootDriver {
     pub(crate) runs: AtomicUsize,
@@ -113,6 +125,9 @@ pub struct Supervisor {
     writes: tokio::sync::Mutex<()>,
     /// Sessions running a turn this supervisor started.
     own_turns: Mutex<HashSet<SessionId>>,
+    /// Sessions whose wake text the host's `message.user.before` hooks are
+    /// rewriting: not a user acting on them.
+    hook_wakes: Mutex<HashSet<SessionId>>,
     /// Sessions running a turn started elsewhere, polled until it ends.
     foreign_turns: Mutex<HashSet<SessionId>>,
     recovered: Mutex<Vec<recovery::Staged>>,
@@ -144,6 +159,7 @@ impl Supervisor {
             leases: Mutex::new(HashMap::new()),
             writes: tokio::sync::Mutex::new(()),
             own_turns: Mutex::new(HashSet::new()),
+            hook_wakes: Mutex::new(HashSet::new()),
             foreign_turns: Mutex::new(HashSet::new()),
             recovered: Mutex::new(Vec::new()),
             wait_stalls: Mutex::new(HashMap::new()),
@@ -366,6 +382,21 @@ impl Supervisor {
     /// observed foreign turn that has not ended yet.
     pub(crate) fn turn_active(&self, session: SessionId) -> bool {
         lock(&self.own_turns).contains(&session) || lock(&self.foreign_turns).contains(&session)
+    }
+
+    /// Mark `session`'s wake text as passing the `message.user.before` hooks
+    /// until the guard drops.
+    pub(crate) fn hook_wake(&self, session: SessionId) -> HookWake<'_> {
+        lock(&self.hook_wakes).insert(session);
+        HookWake {
+            supervisor: self,
+            session,
+        }
+    }
+
+    /// Whether `message.user.before` on `session` sees a wake, not the user.
+    pub fn is_hook_wake(&self, session: SessionId) -> bool {
+        lock(&self.hook_wakes).contains(&session)
     }
 
     /// A turn on `session` was admitted (`turn.admit`). Turns this supervisor
