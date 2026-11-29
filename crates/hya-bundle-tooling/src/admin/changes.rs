@@ -2,12 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::project_install::{find_project_bundle, install_project_bundle, remove_project_bundle};
 use hya_app::bundle_registry::{
     BundleInstallAction, BundleInstallOutcome, BundleRegistry, BundleRegistryError,
     BundleUninstallOutcome, NamespaceInstallPolicy,
-};
-use hya_app::project_bundles::{
-    find_project_bundle, install_project_bundle, remove_project_bundle,
 };
 use hya_server::{BUNDLE_IMMUTABLE, BundleControlError};
 
@@ -170,7 +168,7 @@ pub async fn remove(
 pub fn project_bundle(
     dir: &Path,
     bundle_id: &str,
-) -> Result<hya_app::project_bundles::ProjectBundle, BundleControlError> {
+) -> Result<crate::project_install::ProjectBundle, BundleControlError> {
     find_project_bundle(dir, bundle_id).map_err(project_error)
 }
 

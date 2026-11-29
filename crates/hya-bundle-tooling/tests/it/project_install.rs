@@ -1,5 +1,5 @@
-//! Integration tests for `hya-app`: installing and removing project-scope
-//! bundles under `.hya/bundles`.
+//! Installing and removing project-scope bundles under `.hya/bundles`, and the
+//! runtime loading what an install wrote.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hya_app::bundle_registry::{BundleInstallAction, BundleRegistryError, NamespaceInstallPolicy};
-use hya_app::project_bundles::{
-    ProjectBundleError, install_project_bundle, load_project_bundles, plan_project_install,
-    project_bundles, remove_project_bundle,
-};
+use hya_app::project_bundles::{ProjectBundleError, load_project_bundles};
 use hya_bundle::SourceFile;
+use hya_bundle_tooling::project_install::{
+    install_project_bundle, plan_project_install, project_bundles, remove_project_bundle,
+};
 use hya_engine::RuntimeCatalogRefresh as _;
 
 const DENY: NamespaceInstallPolicy = NamespaceInstallPolicy::DenyConflicts;

@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::project_install::project_bundles;
 use hya_app::bundle_registry::NamespaceInstallPolicy;
-use hya_app::project_bundles::project_bundles;
 use hya_bundle::{Bundle, PreparedCatalog};
 use hya_server::{
     BundleControl, BundleControlError, BundleControlFuture, BundleListing, BundleListingComponents,

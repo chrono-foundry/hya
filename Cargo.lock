@@ -1433,6 +1433,7 @@ dependencies = [
  "hya-plugin-claude",
  "hya-proto",
  "hya-server",
+ "hya-tool",
  "hya-version",
  "reqwest",
  "semver",

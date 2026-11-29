@@ -32,3 +32,4 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+hya-tool = { workspace = true }

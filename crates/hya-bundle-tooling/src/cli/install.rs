@@ -4,12 +4,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::project_install::plan_project_install;
 use anyhow::Context as _;
 use hya_app::bundle_registry::{
     BundleInstallAction, BundleInstallPlan, BundleRegistry, BundleRegistryError,
     NamespaceInstallPolicy,
 };
-use hya_app::project_bundles::plan_project_install;
 
 use super::claude::stage_claude_source;
 use super::{FindBackend, Scope, project_dir, refresh_daemon, report_refresh_errors};

@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
+use crate::project_install::{ProjectBundle, find_project_bundle};
 use anyhow::Context as _;
 use hya_app::bundle_registry::BundleRegistryError;
-use hya_app::project_bundles::{ProjectBundle, find_project_bundle};
 use hya_bundle::Bundle;
 use hya_server::BundleListing;
 
