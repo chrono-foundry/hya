@@ -1293,6 +1293,7 @@ dependencies = [
  "async-trait",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-bundle-team-contract",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1451,6 +1452,13 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2",
+]
+
+[[package]]
+name = "hya-bundle-team-contract"
+version = "0.0.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -1810,6 +1818,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-team-contract",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",

@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 async-trait = { workspace = true }
 hya-bundle = { workspace = true }
+hya-bundle-team-contract = { workspace = true }
 hya-proto = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-tool = { workspace = true }

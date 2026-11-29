@@ -46,7 +46,7 @@ export interface TurnRunnerOptions {
 export const defaultBackoffMs = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000]
 
 function isSessionBusy(error: unknown): boolean {
-  return error instanceof HttpError && error.status === 409 && /session_busy/.test(error.message)
+  return error instanceof HttpError && error.status === 409 && /^session_busy(?::|$)/.test(error.detail)
 }
 
 /** Status text for a finished turn. */

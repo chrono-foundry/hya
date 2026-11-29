@@ -313,3 +313,101 @@ async fn mail_after_a_budget_kill_revives_the_member_and_reaches_the_lead() {
     h.shutdown().await;
     assert!(state.roster.contains_key(&handle), "{state:?}");
 }
+
+/// Tightening channel report policy on turn 1 blocks BOTH explicit `report`
+/// tool calls AND automatic final-answer reporting (no stale pre-admission
+/// policy allowed).
+#[tokio::test]
+async fn post_turn_tightened_policy_blocks_both_explicit_report_and_automatic_final_answer() {
+    let mut h = Harness::new().await;
+    // Publish a policy restriction BEFORE turn 1 starts so turn 1's TurnAdmit
+    // publishes `dm_child: 0` (report denied) even though no policy existed
+    // before admission!
+    h.publish_packages(&[package(
+        "deny-report",
+        "schema_version: 2\nkind: Bundle\nidentity: { id: acme/deny-report, version: 1.0.0, publisher: acme }\nagents: [{id: reviewer, role: subagent}]\nassets: [{ id: dm, path: channels/dm.yaml }]\n",
+        &[(
+            "channels/dm.yaml",
+            "id: dm\nkind: parent_dm\nparticipants: [{kind: role, role: child}]\ncapabilities: []\nscope: vertical\nretention: team_session\n",
+        )],
+    )]);
+
+    // 1. Automatic final answer (`FinishReason::Stop`) must NOT report or archive.
+    let (child_auto, handle_auto) = h
+        .spawn(vec![Round::text("AUTOMATIC_ANSWER_MUST_NOT_REPORT")])
+        .await;
+    answered(&h, child_auto, "AUTOMATIC_ANSWER_MUST_NOT_REPORT").await;
+    h.idle(child_auto, &handle_auto).await;
+    let state = team(&h.engine.read_projection(h.root).await.unwrap());
+    assert!(
+        state.roster.contains_key(&handle_auto) && !state.archived.contains_key(&handle_auto),
+        "tightened policy on turn 1 must prevent automatic final-answer reporting: {state:?}"
+    );
+
+    // 2. Explicit `report` tool call on turn 1 must also be denied and leave member live.
+    let (child_explicit, handle_explicit) = h
+        .spawn(vec![
+            report_call("EXPLICIT_REPORT_MUST_FAIL"),
+            Round::text("AFTER_DENIED_REPORT"),
+        ])
+        .await;
+    answered(&h, child_explicit, "AFTER_DENIED_REPORT").await;
+    h.idle(child_explicit, &handle_explicit).await;
+    let child_proj = h.engine.read_projection(child_explicit).await.unwrap();
+    let state = team(&h.engine.read_projection(h.root).await.unwrap());
+    h.shutdown().await;
+    assert!(
+        state.roster.contains_key(&handle_explicit)
+            && !state.archived.contains_key(&handle_explicit),
+        "tightened policy on turn 1 must prevent explicit report: {state:?}"
+    );
+    assert!(
+        child_proj
+            .session
+            .messages
+            .iter()
+            .any(|m| m.parts.iter().any(|p| matches!(
+                p,
+                PartProjection::Tool {
+                    name,
+                    state: ToolPartState::Error { message, .. },
+                    ..
+                } if name.as_str() == "report" && message.contains("denies report")
+            ))),
+        "expected denied report tool call: {:?}",
+        child_proj.session.messages
+    );
+}
+
+/// When `hya/agent-channels` is disabled, `hya/multi-agent` writes ZERO events
+/// under the `"hya/agent-channels"` namespace across spawn, report, and lead wake.
+#[tokio::test]
+async fn disabling_agent_channels_writes_zero_agent_channels_namespace_events() {
+    let mut h = Harness::without_channels().await;
+    let (child, handle) = h.spawn(vec![Round::text("DONE_WITHOUT_CHANNELS")]).await;
+    h.archived(&handle).await;
+    h.until(h.root, |p| {
+        p.session.messages.iter().any(|m| {
+            m.role == hya_proto::Role::User
+                && m.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        PartProjection::Text { text, .. } if text.contains("DONE_WITHOUT_CHANNELS")
+                    )
+                })
+        })
+    })
+    .await;
+    let root_events = h.engine.replay(h.root).await.unwrap();
+    let child_events = h.engine.replay(child).await.unwrap();
+    h.shutdown().await;
+    for (label, events) in [("root", root_events), ("child", child_events)] {
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.event,
+                hya_proto::Event::Extension { bundle, .. } if bundle == "hya/agent-channels"
+            )),
+            "found forbidden hya/agent-channels event on {label} with channels disabled: {events:?}"
+        );
+    }
+}

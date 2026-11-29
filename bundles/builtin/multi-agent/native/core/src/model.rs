@@ -648,8 +648,9 @@ impl TeamState {
     ///
     /// # Errors
     /// [`HostError::Internal`] when the folded state does not decode.
-    pub fn of(projection: &Projection) -> Result<Self, HostError> {
-        projection.extensions.get(BUNDLE_ID).map_or_else(
+    /// Decode `TeamState` from the raw `hya/multi-agent` extension value.
+    pub fn from_extension(value: Option<&serde_json::Value>) -> Result<Self, HostError> {
+        value.map_or_else(
             || Ok(Self::default()),
             |value| {
                 Self::deserialize(value).map_err(|error| {
@@ -657,6 +658,11 @@ impl TeamState {
                 })
             },
         )
+    }
+
+    /// Decode `TeamState` from `projection`'s `hya/multi-agent` extension slot.
+    pub fn of(projection: &Projection) -> Result<Self, HostError> {
+        Self::from_extension(projection.extensions.get(BUNDLE_ID))
     }
 
     /// Inbox length of `handle`.

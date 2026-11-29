@@ -37,14 +37,33 @@ fn error_response_status_and_fallback_are_stable() {
     V2Grpc::assert_error_body(
         br#"{"error":{"code":"bundle_api_not_found","message":"missing"}}"#,
         Code::NotFound,
+        "bundle_api_not_found",
         "missing",
+    );
+    V2Grpc::assert_error_body(
+        br#"{"error":{"code":"session_busy","message":"session busy"}}"#,
+        Code::FailedPrecondition,
+        "session_busy",
+        "session busy",
+    );
+    V2Grpc::assert_error_body(
+        br#"{"error":{"code":"failed_precondition","message":"project still has sessions"}}"#,
+        Code::FailedPrecondition,
+        "failed_precondition",
+        "project still has sessions",
     );
     V2Grpc::assert_error_body(
         br#"{"error":{"code":"unknown","message":"legacy error"}}"#,
         Code::Internal,
+        "internal",
         "legacy error",
     );
-    V2Grpc::assert_error_body(b"plain response", Code::Internal, "plain response");
+    V2Grpc::assert_error_body(
+        b"plain response",
+        Code::Internal,
+        "internal",
+        "plain response",
+    );
 }
 
 impl V2Grpc {
@@ -108,14 +127,21 @@ impl V2Grpc {
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
-        Status::new(code.grpc_code(), message)
+        super::V2Error::grpc_status_from_code(code, message)
     }
 
     #[cfg(test)]
-    fn assert_error_body(body: &[u8], code: tonic::Code, message: &str) {
+    fn assert_error_body(body: &[u8], code: tonic::Code, wire_code: &str, message: &str) {
         let status = Self::status_from_error_body(body);
         assert_eq!(status.code(), code);
         assert_eq!(status.message(), message);
+        assert_eq!(
+            status
+                .metadata()
+                .get(super::V2Error::GRPC_ERROR_CODE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(wire_code)
+        );
         assert!(status.details().is_empty());
     }
 

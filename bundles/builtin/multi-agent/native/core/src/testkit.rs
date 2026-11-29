@@ -87,7 +87,7 @@ pub struct FakeHost {
     owner: Mutex<OwnerRunId>,
     bus: broadcast::Sender<Envelope>,
     seq: AtomicU64,
-    logs: Mutex<HashMap<SessionId, Vec<Envelope>>>,
+    pub(crate) logs: Mutex<HashMap<SessionId, Vec<Envelope>>>,
     claims: Mutex<HashMap<(String, String), BundleClaimLease>>,
     /// Last epoch of each released claim: like the store, a re-acquire
     /// continues from it.
@@ -134,9 +134,13 @@ impl FakeHost {
     }
 
     pub fn new() -> Arc<Self> {
+        Self::with_bus_capacity(1024)
+    }
+
+    pub fn with_bus_capacity(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             owner: Mutex::new(OwnerRunId::new()),
-            bus: broadcast::channel(1024).0,
+            bus: broadcast::channel(capacity).0,
             seq: AtomicU64::new(0),
             logs: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),

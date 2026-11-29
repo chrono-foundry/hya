@@ -10,9 +10,10 @@ use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_engine::{
     AgentSpec, BundleApiCall, BundleApiError, CatalogScope, CategoryRegistry, CoreError,
-    CreateSession, DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
-    ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
-    StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
+    CreateSession, DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
+    ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine,
+    SidecarEnvironment as _, StoreHostAdapter, TurnBinding, apply_agent_model_preference,
+    resolve_configured_agent_model,
 };
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
@@ -28,7 +29,7 @@ use hya_runtime_abi::{
     ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry,
     ModelStreamChunk, ModelToolCall, ModelWindowInfo, NativeDriver, ResolvedModelRoute,
     ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
-    TurnOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    TurnAdmission, TurnOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
 };
 use hya_store::SessionStore;
 use hya_tool::{AgentDef, SkillCatalogEntry};
@@ -169,6 +170,234 @@ impl AppHostRuntime {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| HostError::Unavailable("session engine is not attached".into()))
+    }
+
+    async fn bind_or_active(
+        &self,
+        engine: &SessionEngine,
+        session: SessionId,
+        workdir: &Path,
+    ) -> Result<TurnBinding, HostError> {
+        if let Some(pinned) = engine.active_turn_binding(session) {
+            return Ok(pinned);
+        }
+        engine
+            .bind_session_runtime(session, workdir)
+            .await
+            .map_err(map_core_error)
+    }
+
+    async fn run_turn_inner(
+        &self,
+        request: TurnStartRequest,
+        admission: Option<Arc<dyn TurnAdmission>>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        // Bundles call from their own runtime; the turn runs on the host's.
+        self.on_host(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled);
+            }
+            let engine = self.engine()?;
+            let session = request.session;
+            let meta = self.session_metadata(session).await?;
+            let workdir = meta
+                .as_ref()
+                .and_then(|m| m.workdir.as_deref())
+                .filter(|w| !w.is_empty())
+                .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
+            let agent_name = request
+                .agent
+                .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
+                .unwrap_or_else(|| self.default_agent.name.clone());
+            let (binding, spec, resolved) = match request.actor_claim {
+                // A fenced turn runs as a child of its parent's binding.
+                Some(_) => {
+                    let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
+                        HostError::InvalidInput(format!(
+                            "fenced turn on `{session}`, which has no parent session"
+                        ))
+                    })?;
+                    let parent_binding = self.bind_or_active(&engine, parent, &workdir).await?;
+                    let (mut spec, roster, resources) = self.resolve_managed_member_runtime(
+                        &engine,
+                        &parent_binding,
+                        &workdir,
+                        None,
+                        &agent_name,
+                        request.route.as_ref(),
+                    )?;
+                    if let Some(system) = request.system_override {
+                        spec.system_prompt = system;
+                    }
+                    if let Some(model) = request.model {
+                        spec.model = model;
+                    }
+                    (parent_binding, spec, Some((roster, resources)))
+                }
+                None => {
+                    let binding = engine
+                        .bind_session_runtime(session, &workdir)
+                        .await
+                        .map_err(map_core_error)?;
+                    let model = request
+                        .model
+                        .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
+                        .unwrap_or_else(|| self.default_agent.model.clone());
+                    let spec = AgentSpec {
+                        name: agent_name.clone(),
+                        model,
+                        system_prompt: request
+                            .system_override
+                            .unwrap_or_else(|| self.default_agent.system_prompt.clone()),
+                        workdir,
+                        reasoning: self.default_agent.reasoning,
+                    };
+                    (binding, spec, None)
+                }
+            };
+            let fenced = request.actor_claim.is_some();
+            let active = || HostError::Conflict(format!("session `{session}` has an active turn"));
+            let has_admission = admission.is_some();
+            // A fenced turn answers the prompt admitted here however it ends;
+            // an unfenced one (a lead wake) answers the prompt admitted under
+            // its turn lease (or appended by its caller when `admission` is `None`).
+            let (lease, admitted_prompt) = match request.prompt {
+                Some(prompt) => {
+                    let admitted = engine
+                        .admit_turn(session, request.start, &cancel, async {
+                            engine
+                                .admit_user_prompt_with_binding(
+                                    request.actor_claim.as_ref(),
+                                    session,
+                                    prompt,
+                                    &binding,
+                                    agent_name.as_str(),
+                                )
+                                .await
+                                .map(Some)
+                        })
+                        .await
+                        .map_err(|error| match error {
+                            CoreError::TurnAlreadyActive { .. } => active(),
+                            other => map_turn_error(other),
+                        })?;
+                    let (lease, prompt) = admitted.ok_or(HostError::Cancelled)?.into_parts();
+                    (Some(lease), fenced.then_some(prompt))
+                }
+                None => {
+                    let lease = match request.start {
+                        TurnStart::Always => None,
+                        TurnStart::IfIdle => match engine.try_begin_turn(session) {
+                            Ok(lease) => Some(lease),
+                            // Draining: queue the turn so the drain ends it and
+                            // answers the wake prompt.
+                            Err(CoreError::Cancelled) if !fenced => None,
+                            Err(CoreError::Cancelled) => return Err(HostError::Cancelled),
+                            Err(_) => return Err(active()),
+                        },
+                    };
+                    let admitted_prompt = if fenced || has_admission {
+                        None
+                    } else {
+                        engine
+                            .read_projection_shared(session)
+                            .await
+                            .map_err(map_core_error)?
+                            .session
+                            .messages
+                            .last()
+                            .filter(|message| message.role == hya_proto::Role::User)
+                            .map(|message| message.id)
+                    };
+                    (lease, admitted_prompt)
+                }
+            };
+            let admission_error: Arc<std::sync::Mutex<Option<HostError>>> = Arc::default();
+            let driven_admission = admission.map(|admission| {
+                let slot = Arc::clone(&admission_error);
+                let callback: DrivenTurnAdmission = Box::new(move || {
+                    Box::pin(async move {
+                        match admission.admit().await {
+                            Ok(prompt) => Ok(prompt),
+                            Err(error) => {
+                                let message = error.to_string();
+                                *slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(error);
+                                Err(CoreError::Invalid(message))
+                            }
+                        }
+                    })
+                });
+                callback
+            });
+            let route = request.route.as_ref().map(explicit_route_from_resolved);
+            let end = match engine
+                .run_driven_turn_with_admission(
+                    session,
+                    DrivenTurn {
+                        agent: spec,
+                        binding,
+                        resolved,
+                        claim: request.actor_claim,
+                        guidance: request.guidance.map(Arc::from),
+                        route: route.clone(),
+                        lease,
+                        admitted_prompt,
+                    },
+                    &self.fenced_sidecars,
+                    driven_admission,
+                    cancel,
+                )
+                .await
+            {
+                Ok(end) => end,
+                Err(error) => {
+                    if let Some(host_error) = admission_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        return Err(host_error);
+                    }
+                    return Err(map_turn_error(error));
+                }
+            };
+            match end {
+                DrivenTurnEnd::Skipped => {
+                    return Ok(TurnOutcome {
+                        session,
+                        message_id: None,
+                        finish_reason: None,
+                        output_text: String::new(),
+                        error: None,
+                        route_outcomes: Vec::new(),
+                    });
+                }
+                DrivenTurnEnd::SidecarLost => {
+                    return Err(HostError::Unavailable(hya_runtime_abi::SIDECAR_LOST.into()));
+                }
+                DrivenTurnEnd::SidecarLostStopFailed(stop_error) => {
+                    return Err(HostError::Unavailable(format!(
+                        "{}; sidecar did not stop: {stop_error}",
+                        hya_runtime_abi::SIDECAR_LOST
+                    )));
+                }
+                DrivenTurnEnd::Finished(_) => {}
+            }
+            let projection = engine
+                .read_projection_shared(session)
+                .await
+                .map_err(map_core_error)?;
+            let mut outcome = extract_turn_outcome(session, &projection);
+            outcome.route_outcomes = route
+                .as_ref()
+                .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
+            Ok(outcome)
+        })
+        .await
     }
 
     async fn session_workdir_strict(&self, session: SessionId) -> Result<PathBuf, HostError> {
@@ -960,158 +1189,24 @@ impl HostTurnRunner for AppHostRuntime {
         request: TurnStartRequest,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
-        // Bundles call from their own runtime; the turn runs on the host's.
+        self.run_turn_inner(request, None, cancel).await
+    }
+
+    async fn run_turn_with_admission(
+        &self,
+        request: TurnStartRequest,
+        admission: Arc<dyn TurnAdmission>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        self.run_turn_inner(request, Some(admission), cancel).await
+    }
+
+    async fn stop_fenced_sidecar(&self, claim: ActorClaim) -> Result<(), HostError> {
         self.on_host(async move {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled);
-            }
-            let engine = self.engine()?;
-            let session = request.session;
-            let meta = self.session_metadata(session).await?;
-            let workdir = meta
-                .as_ref()
-                .and_then(|m| m.workdir.as_deref())
-                .filter(|w| !w.is_empty())
-                .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
-            let agent_name = request
-                .agent
-                .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
-                .unwrap_or_else(|| self.default_agent.name.clone());
-            let (binding, spec, resolved) = match request.actor_claim {
-                // A fenced turn runs as a child of its parent's binding.
-                Some(_) => {
-                    let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
-                        HostError::InvalidInput(format!(
-                            "fenced turn on `{session}`, which has no parent session"
-                        ))
-                    })?;
-                    let parent_binding = engine
-                        .bind_session_runtime(parent, &workdir)
-                        .await
-                        .map_err(map_core_error)?;
-                    let (mut spec, roster, resources) = self.resolve_managed_member_runtime(
-                        &engine,
-                        &parent_binding,
-                        &workdir,
-                        None,
-                        &agent_name,
-                        request.route.as_ref(),
-                    )?;
-                    if let Some(system) = request.system_override {
-                        spec.system_prompt = system;
-                    }
-                    if let Some(model) = request.model {
-                        spec.model = model;
-                    }
-                    (parent_binding, spec, Some((roster, resources)))
-                }
-                None => {
-                    let binding = engine
-                        .bind_session_runtime(session, &workdir)
-                        .await
-                        .map_err(map_core_error)?;
-                    let model = request
-                        .model
-                        .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
-                        .unwrap_or_else(|| self.default_agent.model.clone());
-                    let spec = AgentSpec {
-                        name: agent_name.clone(),
-                        model,
-                        system_prompt: request
-                            .system_override
-                            .unwrap_or_else(|| self.default_agent.system_prompt.clone()),
-                        workdir,
-                        reasoning: self.default_agent.reasoning,
-                    };
-                    (binding, spec, None)
-                }
-            };
-            let fenced = request.actor_claim.is_some();
-            let active = || HostError::Conflict(format!("session `{session}` has an active turn"));
-            // A fenced turn answers the prompt admitted here however it ends;
-            // an unfenced one (a lead wake) the prompt its caller appended,
-            // which no member recovery answers.
-            let (lease, admitted_prompt) = match request.prompt {
-                Some(prompt) => {
-                    let admitted = engine
-                        .admit_turn(session, request.start, &cancel, async {
-                            engine
-                                .admit_user_prompt_with_binding(
-                                    request.actor_claim.as_ref(),
-                                    session,
-                                    prompt,
-                                    &binding,
-                                    agent_name.as_str(),
-                                )
-                                .await
-                                .map(Some)
-                        })
-                        .await
-                        .map_err(|error| match error {
-                            CoreError::TurnAlreadyActive { .. } => active(),
-                            other => map_turn_error(other),
-                        })?;
-                    let (lease, prompt) = admitted.ok_or(HostError::Cancelled)?.into_parts();
-                    (Some(lease), fenced.then_some(prompt))
-                }
-                None => {
-                    let lease = match request.start {
-                        TurnStart::Always => None,
-                        TurnStart::IfIdle => match engine.try_begin_turn(session) {
-                            Ok(lease) => Some(lease),
-                            // Draining: queue the turn so the drain ends it and
-                            // answers the prompt its caller appended.
-                            Err(CoreError::Cancelled) if !fenced => None,
-                            Err(_) => return Err(active()),
-                        },
-                    };
-                    let admitted_prompt = if fenced {
-                        None
-                    } else {
-                        engine
-                            .read_projection_shared(session)
-                            .await
-                            .map_err(map_core_error)?
-                            .session
-                            .messages
-                            .last()
-                            .filter(|message| message.role == hya_proto::Role::User)
-                            .map(|message| message.id)
-                    };
-                    (lease, admitted_prompt)
-                }
-            };
-            let route = request.route.as_ref().map(explicit_route_from_resolved);
-            let end = engine
-                .run_driven_turn(
-                    session,
-                    DrivenTurn {
-                        agent: spec,
-                        binding,
-                        resolved,
-                        claim: request.actor_claim,
-                        guidance: request.guidance.map(Arc::from),
-                        route: route.clone(),
-                        lease,
-                        admitted_prompt,
-                    },
-                    &self.fenced_sidecars,
-                    cancel,
-                )
+            self.fenced_sidecars
+                .release_checked(&claim)
                 .await
-                .map_err(map_turn_error)?;
-            if end == DrivenTurnEnd::SidecarLost {
-                return Err(HostError::Unavailable(hya_runtime_abi::SIDECAR_LOST.into()));
-            }
-            let projection = engine
-                .read_projection_shared(session)
-                .await
-                .map_err(map_core_error)?;
-            let mut outcome = extract_turn_outcome(session, &projection);
-            outcome.route_outcomes = route
-                .as_ref()
-                .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
-            Ok(outcome)
+                .map_err(map_core_error)
         })
         .await
     }
@@ -1635,11 +1730,16 @@ impl HostCatalogReader for AppHostRuntime {
         let agent = agent.clone();
         self.on_host(async move {
             let engine = self.engine()?;
+            if let Some(meta) = self.session_metadata(session).await?
+                && let Some(bound) = meta.agent
+                && bound != caller
+            {
+                return Err(HostError::PermissionDenied(format!(
+                    "caller `{caller}` does not match session `{session}` agent `{bound}`"
+                )));
+            }
             let workdir = self.session_workdir_strict(session).await?;
-            let binding = engine
-                .bind_session_runtime(session, &workdir)
-                .await
-                .map_err(map_core_error)?;
+            let binding = self.bind_or_active(&engine, session, &workdir).await?;
             let _ = self.resolve_managed_member_runtime(
                 &engine,
                 &binding,

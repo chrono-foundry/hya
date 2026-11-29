@@ -51,7 +51,7 @@ pub use host::{
     HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
     ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry, ModelStreamChunk,
     ModelToolCall, ModelWindowInfo, ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST,
-    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome,
+    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnAdmission, TurnOutcome,
     TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest,
     TurnStatus,
 };

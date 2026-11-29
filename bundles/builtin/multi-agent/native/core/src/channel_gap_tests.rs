@@ -227,7 +227,12 @@ impl HostSessionStore for HeldReads {
         session: SessionId,
         bundle: &str,
     ) -> Result<Option<Value>, HostError> {
-        self.inner.read_extension_state(session, bundle).await
+        Ok(self
+            .read_projection(session)
+            .await?
+            .extensions
+            .get(bundle)
+            .cloned())
     }
 
     async fn session_metadata(
@@ -353,5 +358,112 @@ async fn a_team_slow_to_route_mail_does_not_hold_back_another_team() {
     })
     .await;
     assert_eq!(slow_team.lock().messages_used, 2);
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+/// Gap 14 (row 32, `steer_notice_multibyte_channel_id_harness_notice_and_bus_lag_resync`):
+/// On a capacity-4 event bus flooded with 32 heartbeats, the supervisor's
+/// `RecvError::Lagged` handler resynchronizes from durable storage, wakes the
+/// target with `"LAGGED_MAIL_BODY"`, and advances its inbox cursor cleanly.
+#[tokio::test]
+async fn bus_lag_resync_on_capacity_four_bus_with_32_heartbeats_recovers_body_and_cursor() {
+    use hya_proto::FinishReason;
+    let host = FakeHost::with_bus_capacity(4);
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(Arc::clone(&host) as Arc<dyn HostRuntime>).await;
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("initial")])
+        .await
+        .unwrap()[0]
+        .clone();
+    // Settle the initial turn so the member is idle and waiting for mail.
+    host.script(
+        member.session,
+        Script {
+            text: "initial idle".into(),
+            finish: FinishReason::Length,
+        },
+    );
+    host.until("member idle after initial turn", || {
+        TeamState::of(&host.fold(root))
+            .unwrap()
+            .roster
+            .get(&member.handle)
+            .is_some_and(|e| e.status == crate::model::RosterStatus::Idle)
+    })
+    .await;
+
+    // Create the DM channel and deliver real mail from member -> main, then
+    // immediately publish 32 heartbeat envelopes on the capacity-4 bus so the
+    // supervisor receiver lags past the mail envelope and MUST resync from
+    // durable storage.
+    let dm = "DM-lag12345";
+    host.push(
+        root,
+        Event::Extension {
+            session: root,
+            bundle: CHANNELS_BUNDLE_ID.to_owned(),
+            kind: "channel_created".to_owned(),
+            payload: json!({
+                "channel": dm,
+                "kind": "dm",
+                "unit": null,
+                "members": ["main", member.handle],
+            }),
+        },
+    );
+    host.push(
+        root,
+        mail(
+            root,
+            &member.handle,
+            json!({ "kind": "channel", "id": dm }),
+            "LAGGED_MAIL_BODY",
+        ),
+    );
+    for tick in 1..=32_u64 {
+        let _ = host.event_bus().publish(hya_proto::Envelope {
+            seq: hya_proto::EventSeq(0),
+            ts_millis: 0,
+            event: crate::model::Fact::AgentHeartbeat(crate::model::AgentHeartbeat {
+                handle: "main".to_owned(),
+                heartbeat_ms: tick,
+            })
+            .into_event(root),
+        });
+    }
+
+    // Allow the lead's wake turn to finish once bus-lag resync triggers it.
+    host.script(root, Script::answer("handled lagged mail"));
+    host.until("lead receives LAGGED_MAIL_BODY and advances cursor", || {
+        let proj = host.fold(root);
+        let has_body = proj.session.messages.iter().any(|m| {
+            m.role == hya_proto::Role::User
+                && m.parts.iter().any(|p| matches!(
+                    p,
+                    hya_proto::PartProjection::Text { text, .. } if text.contains("LAGGED_MAIL_BODY")
+                ))
+        });
+        let cursor = TeamState::of(&proj).unwrap().cursor("main");
+        has_body && cursor >= 1
+    })
+    .await;
+    let final_proj = host.fold(root);
+    assert!(
+        final_proj.session.messages.iter().any(|m| {
+            m.role == hya_proto::Role::User
+                && m.parts.iter().any(|p| matches!(
+                    p,
+                    hya_proto::PartProjection::Text { text, .. } if text.contains("LAGGED_MAIL_BODY")
+                ))
+        }),
+        "recovered lead prompt must carry LAGGED_MAIL_BODY"
+    );
+    assert_eq!(
+        TeamState::of(&final_proj).unwrap().cursor("main"),
+        1,
+        "lead inbox cursor must advance to 1 after bus-lag resync"
+    );
     supervisor.stop(FinishCause::Shutdown).await;
 }

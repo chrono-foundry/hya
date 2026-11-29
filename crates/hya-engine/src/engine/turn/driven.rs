@@ -5,10 +5,13 @@
 //! replaced. An unfenced turn runs on the session's own binding.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use hya_proto::{ActorClaim, FinishReason, MessageId, SessionId};
 use hya_tool::{AgentDef, ResolvedTool};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -19,6 +22,13 @@ use crate::error::CoreError;
 use crate::hooks::HookChain;
 use crate::sidecar::{SidecarHandle, SidecarStart};
 use crate::{AgentResourcePolicy, AgentSpec, TurnBinding};
+
+/// Async admission callback executed under the session's turn lease and after
+/// any fenced sidecar reaches readiness, right before the turn loop runs.
+pub type DrivenTurnAdmission = Box<
+    dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Option<MessageId>, CoreError>> + Send>>
+        + Send,
+>;
 
 /// One bundle-driven turn, resolved by the host.
 pub struct DrivenTurn {
@@ -43,12 +53,16 @@ pub struct DrivenTurn {
 }
 
 /// How a driven turn ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrivenTurnEnd {
     /// The turn finished with this reason.
     Finished(FinishReason),
+    /// The pre-turn admission callback returned `Ok(None)`, so no round ran.
+    Skipped,
     /// The session's sidecar was lost; the turn was cancelled.
     SidecarLost,
+    /// The session's sidecar was lost AND failed to terminate cleanly.
+    SidecarLostStopFailed(String),
 }
 
 struct FencedSidecar {
@@ -75,14 +89,49 @@ type SharedSidecar = (
     Option<CancellationToken>,
 );
 
+enum SidecarSlot {
+    Starting {
+        claim: ActorClaim,
+        cancel: CancellationToken,
+        done: Arc<Notify>,
+    },
+    Ready(FencedSidecar),
+}
+
+struct StartGuard<'a> {
+    sidecars: &'a FencedSidecars,
+    session: SessionId,
+    claim: ActorClaim,
+    cancel: CancellationToken,
+    done: Arc<Notify>,
+    armed: bool,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut slots = self.sidecars.lock();
+        if matches!(
+            slots.get(&self.session),
+            Some(SidecarSlot::Starting { claim, .. }) if *claim == self.claim
+        ) {
+            slots.remove(&self.session);
+        }
+        drop(slots);
+        self.done.notify_waiters();
+    }
+}
+
 /// Sidecars of fenced sessions, kept across their driven turns.
 #[derive(Default)]
 pub struct FencedSidecars {
-    slots: Mutex<HashMap<SessionId, FencedSidecar>>,
+    slots: Mutex<HashMap<SessionId, SidecarSlot>>,
 }
 
 impl FencedSidecars {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, FencedSidecar>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SidecarSlot>> {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -93,8 +142,11 @@ impl FencedSidecars {
     fn take_stale(&self, session: SessionId, claim: &ActorClaim) -> Option<FencedSidecar> {
         let mut slots = self.lock();
         match slots.get(&session) {
-            Some(kept) if kept.claim != *claim || !kept.handle.is_healthy() => {
-                slots.remove(&session)
+            Some(SidecarSlot::Ready(kept)) if kept.claim != *claim || !kept.handle.is_healthy() => {
+                match slots.remove(&session) {
+                    Some(SidecarSlot::Ready(sidecar)) => Some(sidecar),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -104,18 +156,134 @@ impl FencedSidecars {
     fn take(&self, claim: &ActorClaim) -> Option<FencedSidecar> {
         let mut slots = self.lock();
         match slots.get(&claim.actor_id) {
-            Some(kept) if kept.claim == *claim => slots.remove(&claim.actor_id),
+            Some(SidecarSlot::Ready(kept)) if kept.claim == *claim => {
+                match slots.remove(&claim.actor_id) {
+                    Some(SidecarSlot::Ready(sidecar)) => Some(sidecar),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
-    /// Stop the sidecar `claim` started, if it is still kept.
-    pub async fn release(&self, claim: &ActorClaim) {
-        if let Some(mut sidecar) = self.take(claim)
-            && let Err(error) = sidecar.handle.shutdown().await
-        {
-            tracing::warn!(session = %claim.actor_id, %error, "fenced sidecar did not stop");
+    /// Register that `claim` is starting a persistent sidecar for `session`,
+    /// serializing concurrent [`Self::release`] calls against startup (C9).
+    fn begin_start(
+        &self,
+        session: SessionId,
+        claim: ActorClaim,
+        parent_cancel: &CancellationToken,
+    ) -> StartGuard<'_> {
+        let cancel = parent_cancel.child_token();
+        let done = Arc::new(Notify::new());
+        self.lock().insert(
+            session,
+            SidecarSlot::Starting {
+                claim,
+                cancel: cancel.clone(),
+                done: Arc::clone(&done),
+            },
+        );
+        StartGuard {
+            sidecars: self,
+            session,
+            claim,
+            cancel,
+            done,
+            armed: true,
         }
+    }
+
+    /// Publish a freshly started sidecar unless its start was cancelled or
+    /// superseded while awaiting readiness (C9).
+    fn finish_start(
+        &self,
+        mut guard: StartGuard<'_>,
+        sidecar: FencedSidecar,
+    ) -> Result<SharedSidecar, FencedSidecar> {
+        guard.armed = false;
+        let mut slots = self.lock();
+        let still_starting = matches!(
+            slots.get(&guard.session),
+            Some(SidecarSlot::Starting { claim, .. }) if *claim == guard.claim
+        );
+        if guard.cancel.is_cancelled() || !still_starting {
+            if still_starting {
+                slots.remove(&guard.session);
+            }
+            drop(slots);
+            guard.done.notify_waiters();
+            return Err(sidecar);
+        }
+        let shared = sidecar.share();
+        slots.insert(guard.session, SidecarSlot::Ready(sidecar));
+        drop(slots);
+        guard.done.notify_waiters();
+        Ok(shared)
+    }
+
+    /// Stop the sidecar `claim` started (or cancel and await an in-flight
+    /// startup for `claim`), returning any shutdown error so callers can
+    /// record a durable diagnostic.
+    ///
+    /// # Errors
+    /// Propagates the sidecar handle's shutdown failure after logging it.
+    pub async fn release_checked(&self, claim: &ActorClaim) -> Result<(), CoreError> {
+        enum Action {
+            Wait(tokio::sync::futures::OwnedNotified),
+            Shutdown(FencedSidecar),
+            Done,
+        }
+        loop {
+            let action = {
+                let mut slots = self.lock();
+                match slots.get(&claim.actor_id) {
+                    Some(SidecarSlot::Starting {
+                        claim: starting_claim,
+                        cancel,
+                        done,
+                    }) if starting_claim == claim => {
+                        let cancel = cancel.clone();
+                        let notified = Arc::clone(done).notified_owned();
+                        drop(slots);
+                        cancel.cancel();
+                        Action::Wait(notified)
+                    }
+                    Some(SidecarSlot::Ready(kept)) if kept.claim == *claim => {
+                        match slots.remove(&claim.actor_id) {
+                            Some(SidecarSlot::Ready(sidecar)) => Action::Shutdown(sidecar),
+                            _ => Action::Done,
+                        }
+                    }
+                    _ => Action::Done,
+                }
+            };
+            match action {
+                Action::Wait(notified) => notified.await,
+                Action::Shutdown(mut sidecar) => {
+                    if let Err(error) = sidecar.handle.shutdown().await {
+                        tracing::warn!(
+                            session = %claim.actor_id,
+                            %error,
+                            "fenced sidecar did not stop"
+                        );
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+                Action::Done => return Ok(()),
+            }
+        }
+    }
+
+    /// Stop the sidecar `claim` started, if it is still kept (logging any error).
+    pub async fn release(&self, claim: &ActorClaim) {
+        let _ = self.release_checked(claim).await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
     }
 }
 
@@ -131,6 +299,24 @@ impl SessionEngine {
         sidecars: &FencedSidecars,
         cancel: CancellationToken,
     ) -> Result<DrivenTurnEnd, CoreError> {
+        self.run_driven_turn_with_admission(session, turn, sidecars, None, cancel)
+            .await
+    }
+
+    /// Run one bundle-driven turn on `session`, executing `admission` (if
+    /// provided) under the session's turn lease and after any fenced sidecar
+    /// reaches readiness, right before the turn loop runs.
+    ///
+    /// # Errors
+    /// Fence, store, sidecar start, admission, and turn failures.
+    pub async fn run_driven_turn_with_admission(
+        &self,
+        session: SessionId,
+        turn: DrivenTurn,
+        sidecars: &FencedSidecars,
+        admission: Option<DrivenTurnAdmission>,
+        cancel: CancellationToken,
+    ) -> Result<DrivenTurnEnd, CoreError> {
         let DrivenTurn {
             agent,
             binding,
@@ -138,10 +324,25 @@ impl SessionEngine {
             claim,
             guidance,
             route,
-            lease,
-            admitted_prompt,
+            mut lease,
+            mut admitted_prompt,
         } = turn;
         let (Some(claim), Some((agents, resources))) = (claim, resolved) else {
+            if let Some(admit) = admission {
+                // Hold the turn lease across admission unless the engine is
+                // already draining (where `end_queued_turn` closes the
+                // admitted wake prompt with `Shutdown` and records a resume).
+                if lease.is_none() && self.turn_gate.draining().is_none() {
+                    lease = self.begin_turn(session, &cancel).await?;
+                    if lease.is_none() && self.turn_gate.draining().is_none() {
+                        return Ok(DrivenTurnEnd::Finished(FinishReason::Cancelled));
+                    }
+                }
+                match admit().await? {
+                    Some(prompt) => admitted_prompt = Some(prompt),
+                    None => return Ok(DrivenTurnEnd::Skipped),
+                }
+            }
             return self
                 .run_turn_with_external_dirs_and_claim(
                     session,
@@ -177,19 +378,64 @@ impl SessionEngine {
         }
         // The sidecar stays kept while turns use it, so `release` reaches it
         // mid-turn; only the lease holder inserts it.
-        let kept = sidecars.lock().get(&session).map(FencedSidecar::share);
+        let kept = sidecars.lock().get(&session).and_then(|slot| match slot {
+            SidecarSlot::Ready(sidecar) => Some(sidecar.share()),
+            SidecarSlot::Starting { .. } => None,
+        });
         let kept = match kept {
             Some(kept) => Some(kept),
-            None => self
-                .start_fenced_sidecar(&binding, &agent, *claim, &cancel)
-                .await?
-                .map(|sidecar| {
-                    let shared = sidecar.share();
-                    sidecars.lock().insert(session, sidecar);
-                    shared
-                }),
+            None => {
+                let guard = sidecars.begin_start(session, *claim, &cancel);
+                let start_cancel = guard.cancel.clone();
+                let started = self
+                    .start_fenced_sidecar(&binding, &agent, *claim, &start_cancel)
+                    .await?;
+                match started {
+                    Some(sidecar) => match sidecars.finish_start(guard, sidecar) {
+                        Ok(shared) => {
+                            // C9: Re-verify claim validity after publication so a
+                            // release that completed before insertion never leaves an
+                            // orphaned live sidecar.
+                            if let Err(error) = self.validate_actor_claim(Some(claim)).await {
+                                if let Some(mut orphaned) = sidecars.take(claim) {
+                                    let _ = orphaned.handle.terminate().await;
+                                }
+                                return Err(error);
+                            }
+                            Some(shared)
+                        }
+                        Err(mut orphaned) => {
+                            let _ = orphaned.handle.terminate().await;
+                            return Err(CoreError::Cancelled);
+                        }
+                    },
+                    None => {
+                        drop(guard);
+                        None
+                    }
+                }
+            }
         };
         let (tools, hooks, loss) = kept.unwrap_or_else(|| (Arc::from([]), None, None));
+        if loss.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            let stop_err = if let Some(mut lost) = sidecars.take(claim) {
+                lost.handle.terminate().await.err().map(|e| e.to_string())
+            } else {
+                None
+            };
+            return Ok(match stop_err {
+                Some(err) => DrivenTurnEnd::SidecarLostStopFailed(err),
+                None => DrivenTurnEnd::SidecarLost,
+            });
+        }
+        // C4 / row 63: Admit durable work ONLY after the turn lease is held AND
+        // the fenced sidecar has reached readiness.
+        if let Some(admit) = admission {
+            match admit().await? {
+                Some(prompt) => admitted_prompt = Some(prompt),
+                None => return Ok(DrivenTurnEnd::Skipped),
+            }
+        }
         let turn_cancel = cancel.child_token();
         let run = self.run_turn_with_external_dirs_and_claim(
             session,
@@ -229,8 +475,14 @@ impl SessionEngine {
         };
         if matches!(end, Ok(DrivenTurnEnd::SidecarLost))
             && let Some(mut lost) = sidecars.take(claim)
+            && let Err(error) = lost.handle.terminate().await
         {
-            let _ = lost.handle.terminate().await;
+            tracing::warn!(
+                session = %claim.actor_id,
+                %error,
+                "lost fenced sidecar did not terminate cleanly"
+            );
+            return Ok(DrivenTurnEnd::SidecarLostStopFailed(error.to_string()));
         }
         end
     }

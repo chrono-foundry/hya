@@ -404,3 +404,218 @@ async fn a_caller_without_a_catalog_definition_cannot_spawn() {
     assert!(active_members(h.engine.store()).await.is_empty());
     h.shutdown().await;
 }
+
+/// Deliverable 3: `POST /members/spawn` derives the caller principal from the
+/// session's bound agent metadata and rejects spoofed `caller` strings in the
+/// request body.
+#[tokio::test]
+async fn members_spawn_rejects_spoofed_caller_principal() {
+    let mut h = Harness::new().await;
+    let scout = h
+        .engine
+        .create(hya_engine::CreateSession {
+            parent: Some(h.root),
+            agent: hya_proto::AgentName::new("hya-scout"),
+            model: hya_proto::ModelRef::new("fake"),
+            workdir: h.dir.to_string_lossy().into_owned(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let (status, body) = api(
+        &h.engine,
+        BUNDLE,
+        ApiMethod::Post,
+        scout,
+        "/members/spawn",
+        json!({"caller": "hya-main", "agent": "hya-task", "label": "spoofed"}),
+    )
+    .await;
+    assert_eq!(status, 403, "spoofed caller must be denied: {body}");
+    assert_eq!(body["error"]["code"], "permission_denied", "{body}");
+    assert!(active_members(h.engine.store()).await.is_empty());
+    h.shutdown().await;
+}
+
+/// Gap 1 (row 116, `activation_rejects_blank_revives_across_lock_race_and_rejects_roster_orphan`):
+/// Archive racing activation revives cleanly and completes activation; a
+/// concurrent roster orphan (external claim with no live slot) rejects
+/// activation without committing extra mail.
+#[tokio::test]
+async fn activation_revives_across_archive_race_and_rejects_roster_orphan() {
+    let mut h = Harness::new().await;
+    let (child, handle) = park(&h.engine, h.root, "hya-main").await;
+
+    // 1. Archive racing activation: end_member archives while activate revives and settles.
+    let marker = h.provider.script(vec![Round::unfinished("RACE_SETTLED")]);
+    let ((), activated) = tokio::join!(
+        end(&h.engine, h.root, child),
+        activate(h.engine.clone(), h.root, child, format!("RACE {marker}"))
+    );
+    // Whether activation ran before or after archive, issuing a follow-up activation
+    // after archive revives cleanly and settles with no lost work.
+    if activated.0 != 200 {
+        let retry_marker = h.provider.script(vec![Round::unfinished("RACE_REVIVED")]);
+        let (status, body) = activate(
+            h.engine.clone(),
+            h.root,
+            child,
+            format!("RACE2 {retry_marker}"),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "activation after archive race must revive cleanly: {body}"
+        );
+    }
+    end(&h.engine, h.root, child).await;
+
+    // 2. External roster orphan (member back on roster with foreign claim and no live episode):
+    // activation must reject without appending new mail.
+    let foreign_owner = hya_proto::OwnerRunId::new();
+    let meta = json!({
+        "root_session_id": h.root.to_string(),
+        "holder": BUNDLE,
+    });
+    let foreign_lease = h
+        .engine
+        .store()
+        .acquire_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &child.to_string(),
+            &foreign_owner.as_uuid().to_string(),
+            None,
+            Some(&meta),
+        )
+        .await
+        .unwrap();
+    h.engine
+        .store()
+        .append_event(
+            h.root,
+            &Fact::AgentRestarted(hya_multi_agent::model::AgentRestarted {
+                handle: handle.clone(),
+                child,
+                epoch: hya_proto::ActorEpoch::from_storage(foreign_lease.epoch),
+            })
+            .into_event(h.root),
+        )
+        .await
+        .unwrap();
+    let before_orphan = h.engine.replay(h.root).await.unwrap();
+    let (status, body) = activate(h.engine.clone(), h.root, child, "must not commit".into()).await;
+    assert_ne!(status, 200, "roster orphan must reject activation: {body}");
+    assert_eq!(
+        h.engine.replay(h.root).await.unwrap(),
+        before_orphan,
+        "rejected orphan activation must not write mail"
+    );
+    h.engine
+        .store()
+        .release_bundle_claim(&foreign_lease)
+        .await
+        .unwrap();
+    h.shutdown().await;
+}
+
+/// Gap 4 (row 120, `ending_fences_parent_sweeps_descendants_racing_spawn_and_roster_orphans`):
+/// Child creation racing parent subtree teardown either fails against the ended
+/// parent or is swept and archived before teardown returns, leaving zero active
+/// claims in the ended subtree.
+#[tokio::test]
+async fn child_spawn_racing_parent_subtree_teardown_leaves_zero_live_descendants() {
+    let mut h = Harness::new().await;
+    let (parent, parent_handle) = park(&h.engine, h.root, "hya-main").await;
+    let (sibling, _sibling_handle) = park(&h.engine, h.root, "hya-main").await;
+
+    // Start an activation on `parent` gated mid-turn so we can race a nested
+    // child spawn against `end_member(parent)`.
+    let gate = Arc::new(crate::support::lifecycle::Gate::default());
+    let marker = h
+        .provider
+        .script(vec![Round::unfinished("parent busy").gated(gate.clone())]);
+    let parent_act = tokio::spawn(activate(
+        h.engine.clone(),
+        h.root,
+        parent,
+        format!("RUN_PARENT {marker}"),
+    ));
+    gate.arrived().await;
+
+    // Race `end_member(parent)` with a child spawn under `parent`.
+    let spawn_race = tokio::spawn({
+        let engine = h.engine.clone();
+        async move {
+            api(
+                &engine,
+                BUNDLE,
+                ApiMethod::Post,
+                parent,
+                "/members/spawn",
+                json!({"agent": "hya-task", "label": "racing-child"}),
+            )
+            .await
+        }
+    });
+    let teardown = tokio::spawn({
+        let engine = h.engine.clone();
+        async move {
+            end(&engine, h.root, parent).await;
+        }
+    });
+    gate.release();
+    teardown.await.unwrap();
+    let _ = spawn_race.await.unwrap();
+    let _ = parent_act.await.unwrap();
+
+    // Teardown and spawn serialize on the per-root write lock: either the spawn
+    // committed first and teardown swept it, or teardown ended the parent first
+    // and the spawn was refused. Either way zero descendants may remain live.
+    let final_state = crate::support::team(&h.engine.read_projection(h.root).await.unwrap());
+    let active = active_members(h.engine.store()).await;
+    h.shutdown().await;
+    assert!(
+        !final_state.roster.contains_key(&parent_handle),
+        "parent must be archived: {final_state:?}"
+    );
+    assert!(
+        !final_state
+            .roster
+            .keys()
+            .any(|path| path.starts_with(&format!("{parent_handle}/"))),
+        "no descendants of ended parent may remain live: {final_state:?}"
+    );
+    assert_eq!(active, [sibling], "only unrelated sibling stays active");
+}
+
+/// Gap 8 (row 132, `stage_activation_keeps_one_supervisor_subscription`):
+/// Activating a parked member opens zero additional event-bus subscriptions;
+/// only the supervisor's single startup subscription exists while the turn runs.
+#[tokio::test]
+async fn stage_activation_keeps_one_supervisor_subscription() {
+    let mut h = Harness::new().await;
+    let subs_before = h.engine.bus().receiver_count();
+    let (child, _handle) = park(&h.engine, h.root, "hya-main").await;
+    let gate = Arc::new(crate::support::lifecycle::Gate::default());
+    let marker = h
+        .provider
+        .script(vec![Round::unfinished("hello").gated(gate.clone())]);
+    let task = tokio::spawn(activate(
+        h.engine.clone(),
+        h.root,
+        child,
+        format!("Answer with hello. {marker}"),
+    ));
+    gate.arrived().await;
+    let subs_during = h.engine.bus().receiver_count();
+    gate.release();
+    let (status, body) = task.await.unwrap();
+    h.shutdown().await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "done", "{body}");
+    assert_eq!(
+        subs_during, subs_before,
+        "activation must not open per-turn bus subscriptions"
+    );
+}

@@ -24,7 +24,7 @@ use crate::model::{MailFact, TeamState, scope};
 
 mod ending;
 mod episode;
-mod inbox;
+pub(crate) mod inbox;
 pub(crate) mod mail;
 mod recovery;
 mod register;
@@ -35,7 +35,7 @@ mod waiting;
 
 pub use ending::resolve_member;
 pub use episode::{ActivationResult, ActivationWaiter};
-pub use inbox::PolicySnapshot;
+pub use inbox::{PolicySnapshot, PolicyState};
 pub use register::{MemberSpec, SpawnedMember};
 pub use user::USER_STEER_PREFIX;
 pub use waiting::WaitAck;
@@ -123,8 +123,9 @@ pub struct Supervisor {
     root_drivers: Mutex<HashMap<SessionId, Weak<RootDriver>>>,
     /// Root-driver leases handed out by the bundle API, by id.
     leases: Mutex<HashMap<String, RootDriverActivity>>,
-    /// Claim commits, installs, revivals and orphan takeovers serialize here.
-    writes: tokio::sync::Mutex<()>,
+    /// Per-root serialization for claim commits, installs, revivals, and
+    /// orphan takeovers so slow work on one root never blocks independent teams.
+    root_writes: Mutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>,
     /// Sessions running a turn this supervisor started, and whether the
     /// host admitted that turn yet.
     own_turns: Mutex<HashMap<SessionId, bool>>,
@@ -165,7 +166,7 @@ impl Supervisor {
             episodes: Mutex::new(HashMap::new()),
             root_drivers: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
-            writes: tokio::sync::Mutex::new(()),
+            root_writes: Mutex::new(HashMap::new()),
             own_turns: Mutex::new(HashMap::new()),
             hook_wakes: Mutex::new(HashSet::new()),
             foreign_turns: Mutex::new(HashSet::new()),
@@ -189,6 +190,29 @@ impl Supervisor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(|| HostError::Unavailable("hya/multi-agent is not started".into()))
+    }
+
+    /// Acquire the per-root write lock for `root`, serializing claim commits,
+    /// episode installs, revivals, and orphan takeovers within that team
+    /// without blocking independent roots.
+    pub(crate) async fn lock_root_write(
+        &self,
+        root: SessionId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut writes = lock(&self.root_writes);
+            if writes.len() > 64 {
+                writes.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = writes.get(&root).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                writes.insert(root, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        mutex.lock_owned().await
     }
 
     pub(crate) fn owner(&self) -> Result<OwnerRunId, HostError> {

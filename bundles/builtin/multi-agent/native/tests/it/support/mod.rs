@@ -41,6 +41,21 @@ pub fn settings(extra: &[&str]) -> hya_app::config::EngineSettings {
     settings
 }
 
+/// Same as [`settings`] but with `hya/agent-channels` omitted, for testing
+/// standalone `hya/multi-agent` without the channels bundle.
+pub fn settings_without_channels() -> hya_app::config::EngineSettings {
+    hya_bundle_prepare::install_source_preparer();
+    let mut settings = hya_app::config::EngineSettings::default();
+    settings.set_builtin_bundles(BuiltinBundleSelection {
+        enable: ["hya/multi-agent", "hya/hashline", "hya/core-agents"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        ..BuiltinBundleSelection::bare()
+    });
+    settings
+}
+
 /// The `hya/multi-agent` state of `projection` (roster, archive, members,
 /// handoff; channels and inboxes once the bundle reducer observes mail).
 pub fn team(projection: &Projection) -> TeamState {

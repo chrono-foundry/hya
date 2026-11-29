@@ -360,3 +360,72 @@ async fn read_only_agents_spawn_when_a_denied_tool_is_not_composed() {
         }
     }
 }
+
+/// Gap 11 (row 164, `queued_spawn_uses_parent_turn_binding_after_catalog_publication`):
+/// When a newer catalog is published while a parent turn is already in flight
+/// (before its `task` call runs), the spawned child resolves under the parent
+/// turn's pinned catalog binding rather than silently switching to the newer
+/// catalog's prompt/definition.
+#[tokio::test]
+async fn pending_spawn_uses_parent_turn_binding_after_catalog_publication() {
+    let mut h = Harness::new().await;
+    let make_pkg = |prompt: &str| {
+        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+            "hya/multi-agent-tests-quick",
+            vec![
+                hya_bundle::SourceFile::new("prompts/quick.md", prompt.as_bytes().to_vec()),
+                hya_bundle::SourceFile::new(
+                    "bundle.yaml",
+                    b"kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/multi-agent-tests-quick\n  version: 0.0.0\n  publisher: hya-tests\nagents:\n  - id: quick\n    role: subagent\n    prompt: prompts/quick.md\n"
+                        .to_vec(),
+                ),
+            ],
+        ))
+        .unwrap()
+    };
+    h.publish_packages(&[make_pkg("OLD_CATALOG_CHILD_PROMPT")]);
+
+    let gate = Arc::new(Gate::default());
+    let hold_lead = Arc::new(Gate::default());
+    let child_marker = h.provider.script(vec![Round::unfinished("child idle")]);
+    let lead = h
+        .lead_turn(vec![
+            Round::tool(
+                "task",
+                json!({
+                    "description": "pinned binding check",
+                    "prompt": child_marker,
+                    "subagent_type": "quick",
+                    "model": "fake",
+                }),
+            )
+            .gated(gate.clone()),
+            Round::text("lead done").gated(hold_lead.clone()),
+        ])
+        .await;
+    gate.arrived().await;
+    // Publish a new catalog while the parent turn is in flight (bound to v1).
+    h.publish_packages(&[make_pkg("NEW_CATALOG_CHILD_PROMPT")]);
+    let mut rx = h.provider.requests.subscribe();
+    gate.release();
+    hold_lead.arrived().await;
+
+    let child = members(&h.engine.read_projection(h.root).await.unwrap())
+        .pop()
+        .unwrap()
+        .child
+        .unwrap();
+    let req = request_for(&mut rx, child).await;
+    hold_lead.release();
+    assert_eq!(lead.await.unwrap().unwrap(), hya_proto::FinishReason::Stop);
+    h.shutdown().await;
+    let system = req.system.as_deref().unwrap_or("");
+    assert!(
+        system.contains("OLD_CATALOG_CHILD_PROMPT"),
+        "child spawned during parent turn must use parent's pinned catalog binding, got: {system}"
+    );
+    assert!(
+        !system.contains("NEW_CATALOG_CHILD_PROMPT"),
+        "child must NOT switch to catalog published mid-parent-turn: {system}"
+    );
+}

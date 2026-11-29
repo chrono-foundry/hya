@@ -154,17 +154,7 @@ fn fill_os_random(dest: &mut [u8]) {
 }
 
 /// Actor-specific channel capability snapshot captured from an admitted turn binding.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ChannelPolicySnapshot {
-    /// Unit leader capability bits.
-    pub unit_leader: u8,
-    /// Unit direct-report capability bits.
-    pub unit_member: u8,
-    /// Parent endpoint capability bits.
-    pub dm_parent: u8,
-    /// Child endpoint capability bits.
-    pub dm_child: u8,
-}
+pub use hya_bundle_team_contract::ChannelPolicySnapshot;
 
 /// Maximum preview character length for mail bodies in steer notices and `wait`.
 pub const MAIL_PREVIEW_CHARS: usize = 600;

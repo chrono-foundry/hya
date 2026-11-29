@@ -202,7 +202,10 @@ impl SupervisorApiHandler {
 
 #[derive(serde::Deserialize)]
 struct SpawnBody {
-    caller: hya_proto::AgentName,
+    /// Optional legacy caller field; authorization always derives the
+    /// principal from `session`'s metadata and rejects mismatches.
+    #[serde(default)]
+    caller: Option<hya_proto::AgentName>,
     agent: hya_proto::AgentName,
     #[serde(default)]
     label: String,
@@ -295,8 +298,23 @@ impl SupervisorApiHandler {
             "members_spawn" => {
                 let body: SpawnBody = decode(&request.body)?;
                 let host = supervisor.host()?;
+                let meta = host
+                    .session_store()
+                    .session_metadata(session)
+                    .await?
+                    .ok_or_else(|| HostError::NotFound(format!("session not found: {session}")))?;
+                let principal = meta.agent.ok_or_else(|| {
+                    HostError::InvalidInput(format!("session `{session}` has no bound agent"))
+                })?;
+                if let Some(supplied) = &body.caller
+                    && supplied != &principal
+                {
+                    return Err(HostError::PermissionDenied(format!(
+                        "spawn caller `{supplied}` does not match session `{session}` agent `{principal}`"
+                    )));
+                }
                 host.catalog_reader()
-                    .authorize_agent_run(session, &body.caller, &body.agent)
+                    .authorize_agent_run(session, &principal, &body.agent)
                     .await?;
                 let model = match body.route.as_ref().and_then(|route| route.selected()) {
                     Some(candidate) => candidate.model.clone(),

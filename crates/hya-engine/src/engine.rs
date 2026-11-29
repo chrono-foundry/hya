@@ -58,8 +58,8 @@ use session_state::session_workdir;
 pub use shell::{ClaimedUserTool, ShellTurnOutcome};
 pub use side_call::SideCallOptions;
 pub use turn::{
-    DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
-    FencedSidecars,
+    DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
+    ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars,
 };
 
 async fn authorize_tool_call(

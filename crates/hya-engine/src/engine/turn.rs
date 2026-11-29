@@ -35,7 +35,7 @@ pub mod route;
 mod route_retry_test;
 mod tool_gate;
 
-pub use driven::{DrivenTurn, DrivenTurnEnd, FencedSidecars};
+pub use driven::{DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, FencedSidecars};
 pub(super) use hooks::UserCall;
 pub use messages::advertise_tool;
 use messages::{AttachmentData, attachment_blobs, filtered_tool_schemas};
@@ -654,7 +654,7 @@ impl SessionEngine {
         let explicit_route = request.explicit_route.clone();
         let mut outcome = scope_held_turn(
             session,
-            self.run_claimed_turn(session, message, agent, activation, request),
+            self.run_claimed_turn(session, message, agent, activation, &lease, request),
         )
         .await;
         let cause = self.turn_gate.cancel_cause(session).or_else(|| {
@@ -748,6 +748,7 @@ impl SessionEngine {
         message: MessageId,
         agent: &AgentSpec,
         activation: TurnActivation,
+        lease: &crate::engine::turn_gate::TurnLease,
         request: TurnRequestContext<'_>,
     ) -> Result<FinishReason, CoreError> {
         let TurnRequestContext {
@@ -824,6 +825,9 @@ impl SessionEngine {
                     false,
                 ),
             };
+        // Pin the turn's binding on the active lease so child spawns initiated
+        // during this turn inherit the caller's catalog binding across refreshes.
+        lease.set_binding(binding.clone());
         // Read fresh per turn so a Project edit applies to the next turn.
         let workspace = Arc::new(
             self.session_workspace(session, &projection, binding.workdir())

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hya_proto::{
-    ActorClaim, Envelope, Event, EventSeq, OwnerRunId, ProjectChanges, ProjectId, Projection,
-    SESSION_FENCE_CLAIMS, SessionId,
+    ActorClaim, Envelope, Event, EventSeq, FinishCause, OwnerRunId, ProjectChanges, ProjectId,
+    Projection, SESSION_FENCE_CLAIMS, SessionId,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -24,7 +24,8 @@ use crate::host::{
     AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleClaimLease,
     BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind, HostBundleStorage,
     HostCatalogReader, HostEventBus, HostExtensionRegistry, HostModelCaller, HostRuntime,
-    HostSessionStore, HostTurnRunner, SessionListFilter, SessionSummaryMeta,
+    HostSessionStore, HostTurnRunner, SessionListFilter, SessionSummaryMeta, TurnAdmission,
+    TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
 };
 
 /// Metadata key naming the owning bundle of a shared [`SESSION_FENCE_CLAIMS`] lease.
@@ -144,22 +145,19 @@ impl ScopedHostRuntime {
         )))
     }
 
-    /// Validate both the caller-supplied lease metadata and, for shared
-    /// [`SESSION_FENCE_CLAIMS`] leases, the stored active lease's `holder` so a
-    /// foreign bundle cannot forge `lease.metadata["holder"]` to renew or
-    /// release another bundle's active fence.
-    async fn require_claim_lease_owner(
+    /// For shared [`SESSION_FENCE_CLAIMS`] operations targeting `resource_key`,
+    /// verify that any stored active lease's `metadata.holder` matches
+    /// `self.bundle_id`.
+    async fn require_session_fence_owner(
         &self,
-        lease: &BundleClaimLease,
+        resource_key: &str,
         op: &str,
     ) -> Result<(), HostError> {
-        self.require_claim_write(&lease.bundle, &lease.metadata, op)?;
-        if lease.bundle == SESSION_FENCE_CLAIMS
-            && let Some(existing) = self
-                .inner
-                .bundle_storage()
-                .read_claim(SESSION_FENCE_CLAIMS, &lease.resource_key)
-                .await?
+        if let Some(existing) = self
+            .inner
+            .bundle_storage()
+            .read_claim(SESSION_FENCE_CLAIMS, resource_key)
+            .await?
         {
             let stored_holder = existing
                 .metadata
@@ -172,6 +170,23 @@ impl ScopedHostRuntime {
                     stored_holder.unwrap_or("<missing>")
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Validate both the caller-supplied lease metadata and, for shared
+    /// [`SESSION_FENCE_CLAIMS`] leases, the stored active lease's `holder` so a
+    /// foreign bundle cannot forge `lease.metadata["holder"]` to renew or
+    /// release another bundle's active fence.
+    async fn require_claim_lease_owner(
+        &self,
+        lease: &BundleClaimLease,
+        op: &str,
+    ) -> Result<(), HostError> {
+        self.require_claim_write(&lease.bundle, &lease.metadata, op)?;
+        if lease.bundle == SESSION_FENCE_CLAIMS {
+            self.require_session_fence_owner(&lease.resource_key, op)
+                .await?;
         }
         Ok(())
     }
@@ -573,6 +588,78 @@ impl HostExtensionRegistry for ScopedHostRuntime {
     }
 }
 
+#[async_trait]
+impl HostTurnRunner for ScopedHostRuntime {
+    async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError> {
+        self.inner.turn_runner().spawn_session(request).await
+    }
+
+    async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
+        self.inner.turn_runner().list_child_sessions(parent).await
+    }
+
+    async fn run_turn(
+        &self,
+        request: TurnStartRequest,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        self.inner.turn_runner().run_turn(request, cancel).await
+    }
+
+    async fn run_turn_with_admission(
+        &self,
+        request: TurnStartRequest,
+        admission: Arc<dyn TurnAdmission>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        self.inner
+            .turn_runner()
+            .run_turn_with_admission(request, admission, cancel)
+            .await
+    }
+
+    async fn stop_fenced_sidecar(&self, claim: ActorClaim) -> Result<(), HostError> {
+        self.require_session_fence_owner(&claim.actor_id.to_string(), "stop_fenced_sidecar")
+            .await?;
+        self.inner.turn_runner().stop_fenced_sidecar(claim).await
+    }
+
+    async fn spawn_session_and_run(
+        &self,
+        request: TurnSpawnRequest,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        self.inner
+            .turn_runner()
+            .spawn_session_and_run(request, cancel)
+            .await
+    }
+
+    async fn steer_turn(&self, session: SessionId, message: String) -> Result<(), HostError> {
+        self.inner.turn_runner().steer_turn(session, message).await
+    }
+
+    async fn cancel_turn(
+        &self,
+        session: SessionId,
+        reason: Option<String>,
+    ) -> Result<bool, HostError> {
+        self.inner.turn_runner().cancel_turn(session, reason).await
+    }
+
+    async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
+        self.inner.turn_runner().turn_status(session).await
+    }
+
+    async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {
+        self.inner.turn_runner().user_text(session, text).await
+    }
+
+    fn drain_cause(&self) -> Option<FinishCause> {
+        self.inner.turn_runner().drain_cause()
+    }
+}
+
 impl HostRuntime for ScopedHostRuntime {
     fn session_store(&self) -> &dyn HostSessionStore {
         self
@@ -583,7 +670,7 @@ impl HostRuntime for ScopedHostRuntime {
     }
 
     fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self.inner.turn_runner()
+        self
     }
 
     fn model_caller(&self) -> &dyn HostModelCaller {
@@ -1417,6 +1504,28 @@ mod tests {
                 .await,
             Err(HostError::PermissionDenied(_))
         ));
+        // Foreign bundle B cannot stop A's fenced sidecar via `stop_fenced_sidecar`
+        // while A owns the active `SESSION_FENCE_CLAIMS` lease; owning bundle A can,
+        // and once released a stale stop call delegates as a harmless no-op.
+        let alpha_claim = ActorClaim {
+            actor_id: session,
+            owner_run_id: OwnerRunId::new(),
+            epoch: hya_proto::ActorEpoch::from_storage(active_alpha.epoch),
+        };
+        assert!(matches!(
+            scoped_beta
+                .turn_runner()
+                .stop_fenced_sidecar(alpha_claim)
+                .await,
+            Err(HostError::PermissionDenied(_))
+        ));
+        assert!(
+            scoped
+                .turn_runner()
+                .stop_fenced_sidecar(alpha_claim)
+                .await
+                .is_ok()
+        );
         // Owning bundle A can still renew and release its own active fence.
         assert!(
             scoped
@@ -1429,6 +1538,14 @@ mod tests {
             scoped
                 .bundle_storage()
                 .release_claim(&active_alpha)
+                .await
+                .is_ok()
+        );
+        // After release (`read_claim` returns `Ok(None)`), stop_fenced_sidecar is a no-op.
+        assert!(
+            scoped
+                .turn_runner()
+                .stop_fenced_sidecar(alpha_claim)
                 .await
                 .is_ok()
         );

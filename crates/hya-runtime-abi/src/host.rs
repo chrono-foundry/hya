@@ -565,6 +565,18 @@ pub struct TurnRouteOutcome {
     pub failure_class: TurnRouteFailureClass,
 }
 
+/// Bundle-owned admission step executed by
+/// [`HostTurnRunner::run_turn_with_admission`] under the session's turn lease
+/// and after any fenced sidecar reaches readiness, right before the turn loop
+/// starts.
+#[async_trait]
+pub trait TurnAdmission: Send + Sync {
+    /// Persist the turn's prompt and state transitions under the active lease
+    /// and ready sidecar. Returning `Ok(None)` skips the turn cleanly without
+    /// running a model round.
+    async fn admit(&self) -> Result<Option<MessageId>, HostError>;
+}
+
 /// Session creation and turn-driving capability without linking `hya-engine`.
 #[async_trait]
 pub trait HostTurnRunner: Send + Sync {
@@ -582,6 +594,50 @@ pub trait HostTurnRunner: Send + Sync {
         request: TurnStartRequest,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError>;
+
+    /// Run a turn whose durable admission step executes *under* the session's
+    /// turn lease and *after* any fenced sidecar reaches readiness.
+    ///
+    /// For [`TurnStart::IfIdle`], an already-active session returns
+    /// [`HostError::Conflict`] without invoking `admission`. If `admission`
+    /// returns `Ok(None)`, the turn ends immediately without running a model
+    /// round (`TurnOutcome` with `finish_reason: None`).
+    async fn run_turn_with_admission(
+        &self,
+        request: TurnStartRequest,
+        admission: Arc<dyn TurnAdmission>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        if request.start == TurnStart::IfIdle
+            && matches!(
+                self.turn_status(request.session).await?,
+                TurnStatus::Running
+            )
+        {
+            return Err(HostError::Conflict(format!(
+                "session `{}` has an active turn",
+                request.session
+            )));
+        }
+        let Some(_prompt) = admission.admit().await? else {
+            return Ok(TurnOutcome {
+                session: request.session,
+                message_id: None,
+                finish_reason: None,
+                output_text: String::new(),
+                error: None,
+                route_outcomes: Vec::new(),
+            });
+        };
+        self.run_turn(request, cancel).await
+    }
+
+    /// Stop any persistent fenced sidecar retained for `claim`, returning its
+    /// shutdown error diagnostic when termination fails so callers can record
+    /// the failure durably before releasing the claim.
+    async fn stop_fenced_sidecar(&self, _claim: ActorClaim) -> Result<(), HostError> {
+        Ok(())
+    }
 
     /// Spawn a new session and execute its initial turn.
     async fn spawn_session_and_run(

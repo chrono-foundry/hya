@@ -1010,3 +1010,158 @@ async fn recovery_and_capacity_ignore_fences_another_bundle_holds() {
     assert_eq!(still.owner_id, foreign.owner_id);
     assert_eq!(still.epoch, foreign.epoch);
 }
+
+/// Gap 13 (rows 177-178): spawn and lifecycle tools require a session, fail
+/// fast when disconnected/unstarted, classify gate rejections as
+/// `ToolError::Input`, and reject overload before creating any sessions or
+/// durable events.
+#[tokio::test]
+async fn spawn_and_lifecycle_tools_session_requirement_overload_and_input_classification() {
+    use crate::governor::SubagentLimits;
+    use crate::lifecycle::{ArchiveTool, ReportTool, WaitTool};
+    use crate::spawn::TaskTool;
+    use crate::supervisor::Supervisor;
+    use crate::testkit::FakeHost;
+    use hya_tool::{PermissionPlane, PermissionRules, Tool as _, ToolCtx, ToolError};
+    use std::path::PathBuf;
+
+    let make_ctx = |session: Option<SessionId>| {
+        let perm = PermissionPlane::new(PermissionRules::new(Vec::new()))
+            .0
+            .with_invocation_model(PermissionModel::Danger);
+        let mut ctx = ToolCtx::new(PathBuf::from("/tmp"), perm, CancellationToken::new())
+            .with_extension(Arc::<[AgentDef]>::from([AgentDef {
+                name: "hya-task".into(),
+                description: Some("Task worker".into()),
+                category: None,
+                mode: "subagent".into(),
+                effort: None,
+                effort_source: None,
+            }]));
+        ctx.session = session;
+        ctx
+    };
+
+    // 1. Unstarted (disconnected) supervisor fails fast on all lifecycle and spawn tools.
+    let unstarted = Supervisor::new();
+    let session = SessionId::new();
+    let ctx_with_session = make_ctx(Some(session));
+    let ctx_no_session = make_ctx(None);
+
+    for err in [
+        ReportTool::new(Arc::clone(&unstarted))
+            .execute(&ctx_no_session, json!({"result": "x"}))
+            .await
+            .unwrap_err(),
+        ArchiveTool::new(Arc::clone(&unstarted))
+            .execute(&ctx_no_session, json!({"target": "main/a-1"}))
+            .await
+            .unwrap_err(),
+        WaitTool::new(Arc::clone(&unstarted))
+            .execute(&ctx_no_session, json!({}))
+            .await
+            .unwrap_err(),
+        TaskTool::new(Arc::clone(&unstarted))
+            .execute(
+                &ctx_no_session,
+                json!({"description": "d", "prompt": "p", "subagent_type": "hya-task"}),
+            )
+            .await
+            .unwrap_err(),
+        ReportTool::new(Arc::clone(&unstarted))
+            .execute(&ctx_with_session, json!({"result": "x"}))
+            .await
+            .unwrap_err(),
+        TaskTool::new(Arc::clone(&unstarted))
+            .execute(
+                &ctx_with_session,
+                json!({"description": "d", "prompt": "p", "subagent_type": "hya-task"}),
+            )
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, ToolError::Other(_)),
+            "missing session / unstarted supervisor must fail fast as unavailable (ToolError::Other), got {err:?}"
+        );
+    }
+
+    // 2. Started supervisor with capacity 1: overload refuses BEFORE side effects,
+    // and report gate rejections surface as `ToolError::Input`.
+    let host = FakeHost::new();
+    let root = host.root("build");
+    let supervisor = Supervisor::new();
+    supervisor
+        .start(
+            Arc::clone(&host) as Arc<dyn HostRuntime>,
+            SubagentLimits {
+                per_run_budget: 1,
+                ..SubagentLimits::default()
+            },
+            1024,
+        )
+        .await
+        .unwrap();
+
+    // Overload: requesting 2 tasks when per_run_budget == 1 writes zero events and creates zero sessions.
+    let root_events_before = host
+        .session_store()
+        .read_events(root, None, None)
+        .await
+        .unwrap()
+        .len();
+    let sessions_before = host.logs.lock().unwrap().len();
+    let overload = TaskTool::new(Arc::clone(&supervisor))
+        .execute(
+            &make_ctx(Some(root)),
+            json!({
+                "tasks": [
+                    {"description": "a", "prompt": "work a", "subagent_type": "hya-task"},
+                    {"description": "b", "prompt": "work b", "subagent_type": "hya-task"},
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        overload.to_string().contains("capacity") || overload.to_string().contains("budget"),
+        "expected capacity/overload error, got {overload:?}"
+    );
+    assert_eq!(
+        host.session_store()
+            .read_events(root, None, None)
+            .await
+            .unwrap()
+            .len(),
+        root_events_before
+    );
+    assert_eq!(host.logs.lock().unwrap().len(), sessions_before);
+
+    // Report gate rejection on lead classifies as `ToolError::Input` (not internal error).
+    let lead_report = ReportTool::new(Arc::clone(&supervisor))
+        .execute(
+            &make_ctx(Some(root)),
+            json!({"result": "main cannot report"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(lead_report, ToolError::Input(_)),
+        "gate rejection must classify as ToolError::Input, got {lead_report:?}"
+    );
+
+    // Archive of unknown target also classifies as `ToolError::Input`.
+    let bad_archive = ArchiveTool::new(Arc::clone(&supervisor))
+        .execute(
+            &make_ctx(Some(root)),
+            json!({"target": "main/does-not-exist"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bad_archive, ToolError::Input(_)),
+        "unknown archive target must classify as ToolError::Input, got {bad_archive:?}"
+    );
+
+    supervisor.stop(hya_proto::FinishCause::Shutdown).await;
+}

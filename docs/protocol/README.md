@@ -194,15 +194,15 @@ Folded per-bundle state produced by each bundle's `ProjectionReducer` is returne
 
 Paginated endpoints accept `?page.limit=50&page.cursor=<opaque>` and return `page: { nextCursor, hasMore }`.
 
-Errors always return a consistent JSON envelope (`{ "error": { "code": "...", "message": "..." } }`) mapped 1:1 to HTTP and gRPC status codes:
+Errors always return a consistent JSON envelope (`{ "error": { "code": "...", "message": "..." } }`) mapped 1:1 to HTTP and gRPC status codes. Because multiple wire error codes can map to the same gRPC status code (for example, both `session_busy` and `failed_precondition` map to gRPC `FailedPrecondition`), every `hya.v2` gRPC error response—including forwarded `BundleApi` errors—also attaches the stable wire code in the `x-hya-error-code` ASCII trailing metadata header. Clients (such as `packages/hya-tui`'s `--grpc` transport) MUST inspect `x-hya-error-code` rather than matching message text or conflating all `FailedPrecondition` responses with `session_busy`.
 
-| Error `code` | HTTP | gRPC | When it happens |
+| Error `code` (`x-hya-error-code`) | HTTP | gRPC | When it happens |
 | --- | --- | --- | --- |
 | `invalid_argument` | `400` | `InvalidArgument` | Bad JSON, missing `directory` scope, relative path, or invalid cursor. |
 | `permission_denied` | `403` | `PermissionDenied` | Disallowed `Host` header, browser request over relay, or loopback-only `RelayControl` RPC called remotely. |
 | `not_found` / `session_not_found` | `404` | `NotFound` | Unknown resource or deleted session ID. |
-| `session_busy` | `409` | `FailedPrecondition` | Turn or Workflow already running on that session. |
-| `failed_precondition` / `conflict` | `409` | `FailedPrecondition` | Resource busy (e.g. deleting a Project with active sessions) or stale revision. |
+| `session_busy` | `409` | `FailedPrecondition` | Turn or Workflow already running on that session (gRPC clients check `x-hya-error-code: session_busy` to retry/retain queued prompts). |
+| `failed_precondition` / `conflict` | `409` | `FailedPrecondition` | Resource busy (e.g. deleting a Project with active sessions) or stale revision (distinct from `session_busy` via `x-hya-error-code`). |
 | `bundle_api_bad_request` / `not_found` / `method_not_allowed` / `failed` | `400`/`404`/`405`/`502` | `InvalidArgument`/`NotFound`/`Unimplemented`/`Unavailable` | Custom Bundle HTTP API (`BundleApi`) routing or handler errors. |
 | `unavailable` | `503` | `Unavailable` | Server shutting down, remote relay offline, or unconfigured capability. |
 | `internal` | `500` | `Internal` | Unexpected server failure. |

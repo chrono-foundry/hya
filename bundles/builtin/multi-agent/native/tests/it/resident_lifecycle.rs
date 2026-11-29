@@ -108,10 +108,23 @@ async fn sidecar_start_failure_reports_failure_to_parent() {
     h.archived(&handle).await;
     let root = h.engine.read_projection(h.root).await.unwrap();
     let events = h.engine.replay(h.root).await.unwrap();
+    let child_proj = h.engine.read_projection(child).await.unwrap();
     h.shutdown().await;
     assert_eq!(
         team(&root).archived[&handle].reason,
         ArchiveReason::Reported
+    );
+    assert!(
+        child_proj.session.messages.is_empty(),
+        "failing sidecar start must leave child history empty: {:?}",
+        child_proj.session.messages
+    );
+    assert!(
+        !facts(&events).iter().any(|fact| matches!(
+            fact,
+            Fact::MemberStatusChanged(changed) if changed.status == MemberRunStatus::Running
+        )),
+        "failing sidecar start must never commit Running status"
     );
     assert!(
         facts(&events).iter().any(|fact| matches!(
@@ -711,4 +724,644 @@ async fn workflow_stage_loop_worker_and_verifier_are_residents() {
         registrations.iter().all(|(_, mode)| mode.is_resident()),
         "Workflow still uses transient execution: {registrations:?}"
     );
+}
+
+/// Gap 3 (row 154, `completed_turn_loss_preserves_done_report_and_live_episode`):
+/// Sidecar loss *after* a member's turn completed cleanly preserves
+/// `MemberRunStatus::Done` when the member reported, and preserves the live
+/// roster row when the member finished without reporting.
+#[tokio::test]
+async fn completed_turn_loss_preserves_done_report_and_live_episode() {
+    let test = "completed_turn_loss_preserves_done_report_and_live_episode";
+    if support::lifecycle::isolated_sidecar_config(test) {
+        return;
+    }
+    support::lifecycle::install_sidecar_bundle().await;
+    for report in [true, false] {
+        let mut control = support::lifecycle::SidecarControl::new().await;
+        let mut h = Harness::new().await;
+        let round = if report {
+            Round::tool("report", json!({"result": "F1_ACCEPTED_DONE"}))
+        } else {
+            Round::text("")
+        };
+        let (child, handle) = h.spawn_agent("m4-sidecar-worker", vec![round]).await;
+        control.started().await;
+        if report {
+            h.archived(&handle).await;
+            control.stopped().await;
+        } else {
+            h.until(child, |p| {
+                p.session
+                    .messages
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.finish == Some(FinishReason::Stop))
+            })
+            .await;
+            h.idle(child, &handle).await;
+            // Sidecar dies *after* the completed turn went idle: member stays live!
+            control.die().await;
+        }
+        let projection = h.engine.read_projection(h.root).await.unwrap();
+        let replay = h.engine.replay(child).await.unwrap();
+        h.shutdown().await;
+        assert!(
+            replay.iter().any(|e| matches!(
+                e.event,
+                Event::MessageFinished {
+                    role: Role::Assistant,
+                    finish: FinishReason::Stop,
+                    ..
+                }
+            )),
+            "report={report}: child must have completed with Stop"
+        );
+        if report {
+            assert!(
+                members(&projection)
+                    .iter()
+                    .any(|m| m.child == Some(child) && m.status == MemberRunStatus::Done),
+                "completed report must keep Done status: {:?}",
+                members(&projection)
+            );
+        } else {
+            assert!(
+                team(&projection).roster.contains_key(&handle)
+                    && !team(&projection).archived.contains_key(&handle),
+                "post-completion sidecar loss must preserve live roster row: {:?}",
+                team(&projection)
+            );
+        }
+    }
+}
+
+/// Gap 5 (row 44, `actor_stream_deltas_execute_no_sql`):
+/// Streaming 96 individual text deltas inside a real resident member turn
+/// executes ZERO SQL statements per delta and finishes with `FinishReason::Stop`.
+#[tokio::test]
+async fn actor_stream_deltas_execute_no_sql() {
+    let test = "actor_stream_deltas_execute_no_sql";
+    if support::lifecycle::isolated_config_in("resident_lifecycle", test, &[]) {
+        return;
+    }
+    use hya_app::{InvocationPolicy, build_session_engine_pure};
+    use hya_engine::{AgentSpec, CreateSession};
+    use hya_proto::{AgentName, MessageId, ModelRef, SessionId, SessionKind};
+    use hya_provider::{
+        Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider,
+        ProviderError, ProviderRouter,
+    };
+    use hya_store::{SessionStore, bench};
+    use hya_tool::PermissionModel;
+    use std::collections::BTreeMap;
+    use tokio::sync::mpsc;
+
+    struct DeltaSqlProvider {
+        root: std::sync::OnceLock<SessionId>,
+        counts: mpsc::UnboundedSender<u64>,
+        lead_release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for DeltaSqlProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
+            (model.as_str() == "fake").then_some(Capabilities {
+                streaming_tool_calls: true,
+                max_context: 200_000,
+                ..Capabilities::default()
+            })
+        }
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+            session: SessionId,
+            message: MessageId,
+        ) -> Result<EventStream, ProviderError> {
+            if request.tools.is_empty() {
+                return Ok(Box::pin(futures::stream::iter(
+                    FakeProvider::materialize(
+                        &[
+                            FakeStep::Text(support::lifecycle::HANDOFF.into()),
+                            FakeStep::Finish(FinishReason::Stop),
+                        ],
+                        session,
+                        message,
+                    )
+                    .into_iter()
+                    .map(Ok),
+                )));
+            }
+            if self.root.get() == Some(&session) {
+                let first = !request.messages.iter().any(|m| {
+                    matches!(
+                        m,
+                        hya_proto::Message::Assistant { parts, .. }
+                            if parts.iter().any(|p| matches!(p, hya_proto::Part::Tool { .. }))
+                    )
+                });
+                let steps = if first {
+                    vec![
+                        FakeStep::ToolCall {
+                            name: "task".into(),
+                            input: json!({
+                                "description": "delta-sql-worker",
+                                "prompt": "stream 96 deltas",
+                                "subagent_type": "hya-task",
+                                "model": "fake",
+                            }),
+                        },
+                        FakeStep::Finish(FinishReason::ToolCalls),
+                    ]
+                } else {
+                    // Hold the lead's post-spawn round until the child finishes
+                    // streaming all 96 deltas so no lead TurnEnded SQL can race
+                    // against the global SQL statement counter.
+                    self.lead_release.notified().await;
+                    vec![
+                        FakeStep::Text("lead done".into()),
+                        FakeStep::Finish(FinishReason::Stop),
+                    ]
+                };
+                return Ok(Box::pin(futures::stream::iter(
+                    FakeProvider::materialize(&steps, session, message)
+                        .into_iter()
+                        .map(Ok),
+                )));
+            }
+            // Member turn: emit 96 text deltas and measure SQL delta on every single chunk.
+            let counts = self.counts.clone();
+            let part = hya_proto::PartId::new();
+            let stream = futures::stream::unfold(
+                (0_u32, Option::<u64>::None, 0_u8),
+                move |(i, prev, stage)| {
+                    let counts = counts.clone();
+                    async move {
+                        match stage {
+                            0 => Some((
+                                Ok(Event::TextStart {
+                                    session,
+                                    message,
+                                    part,
+                                }),
+                                (0, None, 1),
+                            )),
+                            1 => {
+                                if i > 0 {
+                                    tokio::task::yield_now().await;
+                                }
+                                let now = bench::snapshot().statements;
+                                if let Some(before) = prev {
+                                    let _ = counts.send(now.saturating_sub(before));
+                                }
+                                if i < 96 {
+                                    let event = Ok(Event::TextDelta {
+                                        session,
+                                        message,
+                                        part,
+                                        delta: format!("c{i} "),
+                                    });
+                                    Some((event, (i + 1, Some(now), 1)))
+                                } else {
+                                    let event = Ok(Event::TextEnd {
+                                        session,
+                                        message,
+                                        part,
+                                    });
+                                    Some((event, (i, Some(now), 2)))
+                                }
+                            }
+                            2 => Some((
+                                Ok(Event::MessageFinished {
+                                    session,
+                                    message,
+                                    role: Role::Assistant,
+                                    finish: FinishReason::Stop,
+                                    tokens: None,
+                                    cause: None,
+                                }),
+                                (i, prev, 3),
+                            )),
+                            _ => None,
+                        }
+                    }
+                },
+            );
+            Ok(Box::pin(stream))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("hya-m4-sql-{}", SessionId::new()));
+    std::fs::create_dir(&dir).unwrap();
+    let store = SessionStore::connect(dir.join("events.db").to_str().unwrap())
+        .await
+        .unwrap();
+    bench::warm(&store).await.unwrap();
+    let (tx, mut measured) = mpsc::unbounded_channel();
+    let lead_release = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(DeltaSqlProvider {
+        root: std::sync::OnceLock::new(),
+        counts: tx,
+        lead_release: lead_release.clone(),
+    });
+    let agent = AgentSpec {
+        name: AgentName::new("hya-main"),
+        model: ModelRef::new("fake"),
+        system_prompt: "sql delta test".into(),
+        workdir: dir.clone(),
+        reasoning: None,
+    };
+    let mut built = build_session_engine_pure(
+        store,
+        ProviderRouter::new().with(provider.clone()),
+        &agent,
+        BTreeMap::new(),
+        Vec::new(),
+        (
+            InvocationPolicy::default().with_model(PermissionModel::Danger),
+            support::settings(&[]),
+        ),
+    )
+    .await
+    .unwrap();
+    let engine = built.engine();
+    let root = engine
+        .create(CreateSession {
+            parent: None,
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: dir.to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    provider.root.set(root).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let lead_prompt = engine
+        .admit_turn(root, hya_runtime_abi::TurnStart::Always, &cancel, async {
+            engine
+                .admit_user_prompt(root, "spawn worker".into())
+                .await
+                .map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let lead_engine = engine.clone();
+    let lead_agent = agent.clone();
+    let lead_task = tokio::spawn(async move {
+        lead_engine
+            .run_admitted_turn(lead_prompt, &lead_agent, cancel, &[], None, None)
+            .await
+    });
+    let mut sql = Vec::with_capacity(96);
+    tokio::time::timeout(BOUND, async {
+        for _ in 0..96 {
+            sql.push(measured.recv().await.unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    lead_release.notify_one();
+    lead_task.await.unwrap().unwrap();
+    let child = members(&engine.read_projection(root).await.unwrap())[0]
+        .child
+        .unwrap();
+    tokio::time::timeout(BOUND, async {
+        while !engine
+            .read_projection(child)
+            .await
+            .unwrap()
+            .session
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.finish == Some(FinishReason::Stop))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let child_proj = engine.read_projection(child).await.unwrap();
+    built.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(sql, vec![0; 96], "stream deltas must execute zero SQL");
+    assert!(
+        child_proj
+            .session
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.finish == Some(FinishReason::Stop)),
+        "member turn must finish with Stop"
+    );
+}
+
+/// Gap 6 (row 63, `sidecar_ack_precedes_running_state_for_initial_and_mailbox_wakes`):
+/// While a fenced sidecar is still awaiting readiness ACK, the member stays
+/// `Spawning` (initial wake) or `Idle` (mailbox wake) with empty child message
+/// history and zero provider calls; only AFTER readiness ACK do `Running`,
+/// user prompt admission, and model execution occur.
+#[tokio::test]
+async fn sidecar_ack_precedes_running_state_for_initial_and_mailbox_wakes() {
+    let test = "sidecar_ack_precedes_running_state_for_initial_and_mailbox_wakes";
+    if support::lifecycle::isolated_sidecar_config(test) {
+        return;
+    }
+    support::lifecycle::install_sidecar_bundle().await;
+    let mut control = support::lifecycle::SidecarControl::new_holding_ready().await;
+    let mut h = Harness::new().await;
+
+    // 1. Initial wake: sidecar blocks in `ready()` before ACK.
+    let (child, handle) = h
+        .spawn_agent("m4-sidecar-worker", vec![Round::text("ACKTEXT")])
+        .await;
+    control.started().await;
+    let root_before = h.engine.read_projection(h.root).await.unwrap();
+    let row = members(&root_before)
+        .into_iter()
+        .find(|row| row.child == Some(child))
+        .expect("spawned member row");
+    assert_eq!(
+        row.status,
+        MemberRunStatus::Spawning,
+        "member must stay Spawning before sidecar ready ACK"
+    );
+    assert!(
+        h.engine
+            .read_projection(child)
+            .await
+            .unwrap()
+            .session
+            .messages
+            .is_empty(),
+        "child history must stay empty before sidecar ready ACK"
+    );
+    assert_eq!(
+        h.provider
+            .captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.session == child)
+            .count(),
+        0,
+        "provider must not be called before sidecar ready ACK"
+    );
+
+    control.release_ready().await;
+    h.archived(&handle).await;
+    control.stopped().await;
+    let child_after = h.engine.read_projection(child).await.unwrap();
+    assert!(
+        child_after.session.messages.iter().any(|m| {
+            m.role == Role::Assistant
+                && m.parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        hya_proto::PartProjection::Text { text, .. } if text == "ACKTEXT"
+                    )
+                })
+        }),
+        "child must complete with ACKTEXT after sidecar ready ACK"
+    );
+
+    // 2. Parked resident mailbox wake: sidecar starts on mail and blocks in `ready()`.
+    let parked_reply = h
+        .engine
+        .invoke_bundle_api(hya_engine::BundleApiCall {
+            bundle: "hya/multi-agent".into(),
+            method: hya_engine::ApiMethod::Post,
+            session: Some(h.root),
+            path: "/members/spawn".into(),
+            query: std::collections::BTreeMap::new(),
+            body: json!({"caller": "hya-main", "agent": "m4-sidecar-worker", "label": "parked-ack"}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(parked_reply.status, 200, "{}", parked_reply.body);
+    let parked: hya_proto::SessionId =
+        serde_json::from_value(parked_reply.body["session"].clone()).unwrap();
+    let parked_handle = parked_reply.body["handle"].as_str().unwrap().to_owned();
+    assert!(
+        h.engine
+            .read_projection(parked)
+            .await
+            .unwrap()
+            .session
+            .messages
+            .is_empty()
+    );
+
+    let marker = h.provider.script(vec![Round::unfinished("MAILBOX_ACK")]);
+    h.mail(&parked_handle, format!("resident task {marker}"))
+        .await
+        .unwrap();
+    control.started().await;
+
+    assert!(
+        h.engine
+            .read_projection(parked)
+            .await
+            .unwrap()
+            .session
+            .messages
+            .is_empty(),
+        "parked child history must stay empty before sidecar ready ACK"
+    );
+    assert_eq!(
+        team(&h.engine.read_projection(h.root).await.unwrap()).roster[&parked_handle].status,
+        hya_multi_agent::model::RosterStatus::Idle,
+        "parked member roster status must stay Idle before sidecar ready ACK"
+    );
+    assert_eq!(
+        h.provider
+            .captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.session == parked)
+            .count(),
+        0,
+        "provider must not be called for parked mailbox wake before sidecar ready ACK"
+    );
+
+    control.release_ready().await;
+    h.until(parked, |p| {
+        p.session.messages.iter().any(|m| {
+            m.role == Role::Assistant
+                && m.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        hya_proto::PartProjection::Text { text, .. } if text == "MAILBOX_ACK"
+                    )
+                })
+        })
+    })
+    .await;
+    let parked_after = h.engine.read_projection(parked).await.unwrap();
+    control.shutdown().await;
+    h.shutdown().await;
+    assert!(
+        parked_after.session.messages.iter().any(|m| {
+            m.role == Role::User && m.parts.iter().any(|p| {
+                matches!(
+                    p,
+                    hya_proto::PartProjection::Text { text, .. } if text.contains("resident task")
+                )
+            })
+        }),
+        "mailbox wake prompt must be admitted after sidecar ready ACK"
+    );
+}
+
+/// Gap 7 (row 72, `resident_recovery_rolls_back_actor_and_root_failure_atomically`):
+/// Injecting a SQLite failure on the root `agent_activity_changed` event of
+/// `hya_multi_agent::store::recover_member` rolls back BOTH the actor's
+/// `MessageFinished` AND all root recovery events atomically while preserving
+/// the recovered claim.
+#[tokio::test]
+async fn resident_recovery_rolls_back_actor_and_root_failure_atomically() {
+    use hya_multi_agent::claims::{acquire_actor_claim, read_actor_claim, take_over_actor_claim};
+    use hya_multi_agent::model::{
+        AgentActivityChanged, ResidentWorkStarted, RosterStatus, SubagentMode,
+    };
+    use hya_proto::{AgentName, MessageId, OwnerRunId};
+    use sqlx::{Connection as _, SqliteConnection};
+
+    let mut h = Harness::new().await;
+    let host = h.built.host_runtime();
+    let root = h.root;
+    let actor = h
+        .engine
+        .create(hya_engine::CreateSession {
+            parent: Some(root),
+            agent: AgentName::new("hya-task"),
+            model: h.agent.model.clone(),
+            workdir: h.dir.to_string_lossy().into_owned(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let handle = "main/recovery-atomic-1";
+    let old_owner = OwnerRunId::new();
+    let old_lease = acquire_actor_claim(host.as_ref(), root, actor, old_owner, 0)
+        .await
+        .unwrap();
+    for event in [
+        Fact::AgentRegistered(AgentRegistered {
+            agent_session: actor,
+            handle: "recovery-atomic-1".into(),
+            parent: Some("main".into()),
+            agent_type: AgentName::new("hya-task"),
+            mode: SubagentMode::Resident,
+        })
+        .into_event(root),
+        Event::Extension {
+            session: root,
+            bundle: "hya/agent-channels".into(),
+            kind: "channel_created".into(),
+            payload: json!({
+                "channel": "DM-1",
+                "kind": "dm",
+                "unit": null,
+                "members": ["main", handle],
+            }),
+        },
+        Event::Extension {
+            session: root,
+            bundle: "hya/agent-channels".into(),
+            kind: "mail_sent".into(),
+            payload: json!({
+                "from": "main",
+                "to": {"kind": "channel", "id": "DM-1"},
+                "kind": "message",
+                "body": "recovery",
+            }),
+        },
+        Fact::ResidentWorkStarted(ResidentWorkStarted {
+            actor_session: actor,
+            handle: handle.into(),
+            epoch: old_lease.claim.epoch,
+            inbox_through: 1,
+        })
+        .into_event(root),
+        Fact::AgentActivityChanged(AgentActivityChanged {
+            handle: handle.into(),
+            status: RosterStatus::Busy,
+            current_task: Some("mail".into()),
+        })
+        .into_event(root),
+    ] {
+        h.engine.store().append_event(root, &event).await.unwrap();
+    }
+    h.engine
+        .store()
+        .append_event(
+            actor,
+            &Event::MessageStarted {
+                session: actor,
+                message: MessageId::new(),
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let new_owner = OwnerRunId::new();
+    let recovered = take_over_actor_claim(host.as_ref(), &old_lease, root, new_owner)
+        .await
+        .unwrap();
+    let root_before = h.engine.replay(root).await.unwrap();
+    let actor_before = h.engine.replay(actor).await.unwrap();
+
+    let db = h.dir.join("events.db");
+    let mut conn = SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER test_recovery_fail BEFORE INSERT ON event_log \
+         WHEN instr(NEW.payload, '\"kind\":\"agent_activity_changed\"') > 0 \
+         AND instr(NEW.payload, '\"session\":\"{root}\"') > 0 \
+         AND instr(NEW.payload, '\"current_task\":\"aborted by resident recovery\"') > 0 \
+         BEGIN SELECT RAISE(ABORT, 'test recovery root failure'); END;"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let result = hya_multi_agent::store::recover_member(
+        host.as_ref(),
+        recovered.claim,
+        old_lease.claim.epoch,
+        root,
+        handle,
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "trigger must fail recover_member: {result:?}"
+    );
+    assert_eq!(
+        h.engine.replay(root).await.unwrap(),
+        root_before,
+        "root log must roll back completely on recovery failure"
+    );
+    assert_eq!(
+        h.engine.replay(actor).await.unwrap(),
+        actor_before,
+        "actor log must roll back completely on recovery failure"
+    );
+    let current = read_actor_claim(host.as_ref(), actor)
+        .await
+        .unwrap()
+        .expect("recovered claim must remain active");
+    assert_eq!(current.claim, recovered.claim);
+    h.shutdown().await;
 }

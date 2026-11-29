@@ -33,6 +33,7 @@ use crate::testkit::{FakeHost, Script};
 struct LossHost {
     inner: Arc<FakeHost>,
     lose: AtomicBool,
+    fail_stop: AtomicBool,
 }
 
 #[async_trait]
@@ -53,6 +54,13 @@ impl HostTurnRunner for LossHost {
             return Err(HostError::Unavailable(SIDECAR_LOST.into()));
         }
         Ok(outcome)
+    }
+
+    async fn stop_fenced_sidecar(&self, _claim: hya_proto::ActorClaim) -> Result<(), HostError> {
+        if self.fail_stop.load(Ordering::SeqCst) {
+            return Err(HostError::Internal("late loss stop failed".into()));
+        }
+        Ok(())
     }
 
     async fn spawn_session_and_run(
@@ -126,6 +134,7 @@ async fn running_member() -> (
     let host = Arc::new(LossHost {
         inner: Arc::clone(&fake),
         lose: AtomicBool::new(false),
+        fail_stop: AtomicBool::new(false),
     });
     let supervisor = Supervisor::new();
     supervisor
@@ -255,5 +264,34 @@ async fn a_sidecar_loss_during_a_user_stop_keeps_the_member_held_without_a_repor
     );
     assert!(supervisor.member_stopped_by_user(member.session));
     assert_eq!(reports(&fake, root).await, 0);
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+/// Gap 10 (row 156): A forced archive whose sidecar fails to shut down records
+/// the shutdown diagnostic durably on `MemberFinished.summary` (not only in
+/// operator logs).
+#[tokio::test]
+async fn forced_archive_records_sidecar_stop_failure_durably_on_member_finished() {
+    let (fake, host, supervisor, root, member) = running_member().await;
+    host.fail_stop.store(true, Ordering::SeqCst);
+    supervisor
+        .archive_member(root, &member.handle, "forced stop")
+        .await
+        .unwrap();
+    let events = fake
+        .session_store()
+        .read_events(root, None, None)
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|envelope| matches!(
+            Fact::from_event(&envelope.event),
+            Some((_, Fact::MemberFinished(finished)))
+                if finished.child == Some(member.session)
+                    && finished.summary.contains("sidecar did not stop")
+                    && finished.summary.contains("late loss stop failed")
+        )),
+        "expected durable MemberFinished diagnostic containing sidecar stop failure; events: {events:?}"
+    );
     supervisor.stop(FinishCause::Shutdown).await;
 }

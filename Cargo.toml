@@ -6,6 +6,7 @@ members = [
     "crates/*",
     "bundles/shared/file-diff",
     "bundles/shared/iteration-driver",
+    "bundles/shared/team-contract",
     "bundles/builtin/hashline/native",
     "bundles/builtin/coding-extras/native/core",
     "bundles/builtin/coding-extras/native",
@@ -55,6 +56,7 @@ hya-context = { path = "crates/hya-context" }
 hya-tool-error = { path = "crates/hya-tool-error" }
 hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
 hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
+hya-bundle-team-contract = { path = "bundles/shared/team-contract" }
 hya-hashline = { path = "bundles/builtin/hashline/native" }
 hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
 hya-coding-extras = { path = "bundles/builtin/coding-extras/native" }
