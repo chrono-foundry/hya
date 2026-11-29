@@ -86,7 +86,7 @@ function servePids(workspace: Workspace): number[] {
   let out = ""
   try {
     const db = workspaceDb(workspace).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    out = execFileSync("pgrep", ["-f", `serve .*--db ${db}`]).toString()
+    out = execFileSync("pgrep", ["-f", `server run .*--db ${db}`]).toString()
   } catch {
     // pgrep exits 1 when nothing matches.
   }
@@ -319,7 +319,7 @@ test.describe("launch errors and cold startup trace", () => {
     await writeFile(broken, "#!/bin/sh\necho 'error: config is broken at line 3' >&2\nexit 2\n")
     await chmod(broken, 0o755)
     const failed = await tui(...selfLaunch(workspace, [], { env: { HYA_BIN: broken } }))
-    await failed.waitForText("hya serve start exited with code 2")
+    await failed.waitForText("hya server start exited with code 2")
     await failed.waitForText("error: config is broken at line 3")
     expect(await failed.waitForExit()).toBe(1)
 
