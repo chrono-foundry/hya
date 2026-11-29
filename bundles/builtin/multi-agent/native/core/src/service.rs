@@ -1093,7 +1093,7 @@ impl NativeService for SupervisorService {
             .catalog_reader()
             .bundle_config(MULTI_AGENT_BUNDLE_ID)
             .await?;
-        let limits = crate::governor::limits_from(&config, |name| std::env::var(name).ok());
+        let limits = crate::governor::limits_from(&config, |name| std::env::var(name).ok())?;
         self.supervisor.start(runtime, limits).await
     }
 
