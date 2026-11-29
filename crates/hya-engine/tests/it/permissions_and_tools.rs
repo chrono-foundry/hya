@@ -487,12 +487,12 @@ impl Provider for RequestCaptureProvider {
 
 /// Hides the human-answer tools (`ask_user`, `plan_exit`) from a turn no
 /// human can answer, as a bundle's `tool.visibility` hook would.
-struct HideAskUserWhenAlone;
+struct HideHumanAnswerToolsWhenAlone;
 
 #[async_trait]
-impl NativeHook for HideAskUserWhenAlone {
+impl NativeHook for HideHumanAnswerToolsWhenAlone {
     fn id(&self) -> &str {
-        "test.hide-ask-user"
+        "test.hide-human-answer-tools"
     }
 
     fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
@@ -525,7 +525,7 @@ async fn capture_request(
     if !interactive {
         drop(questions);
     }
-    let hooks: Vec<Arc<dyn NativeHook>> = vec![Arc::new(HideAskUserWhenAlone)];
+    let hooks: Vec<Arc<dyn NativeHook>> = vec![Arc::new(HideHumanAnswerToolsWhenAlone)];
     let engine = support::engine_with_provider(
         Arc::new(RequestCaptureProvider {
             id: provider_id,
@@ -809,7 +809,7 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
         ]),
     )
     .await
-    .with_hook_list(vec![Arc::new(HideAskUserWhenAlone)]);
+    .with_hook_list(vec![Arc::new(HideHumanAnswerToolsWhenAlone)]);
     let session =
         support::create_root_session(&engine, "nesting-agent", "fake", workdir.path()).await;
     engine
