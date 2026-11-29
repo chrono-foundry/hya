@@ -800,9 +800,8 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
 
 /// Compose the built-in [`ToolRegistry`] for `selection` (`config.yaml` -> `bundles.builtin`).
 ///
-/// Enabled native bundles load first (`hya/hashline` and `hya/coding-extras`
-/// via ABI v2 overriding `hya/bare`'s standard `read`/`write`/`edit`/`grep`,
-/// plus any enabled transitional tool families). Any non-kernel-exclusive
+/// Enabled native bundles load first (`hya/hashline` via ABI v2 overriding
+/// `hya/bare`'s standard `read`/`write`/`edit`/`grep`). Any non-kernel-exclusive
 /// `hya/bare` standard primitive (`read`, `write`, `edit`, `bash`, `grep`,
 /// `skill`) not overridden by an enabled bundle is registered from `hya-core`
 /// with origin `"hya/bare"`.
