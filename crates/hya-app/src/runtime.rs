@@ -1320,6 +1320,8 @@ impl ServerEngine {
 }
 
 /// Full application runtime shared by the daemon and in-process servers.
+/// Assembled without bundle control; the host attaches one with
+/// [`ServerRuntime::with_bundle_control`].
 #[must_use]
 pub struct ServerRuntime {
     built: BuiltSessionEngine,
@@ -1414,6 +1416,8 @@ pub struct HyaRuntime {
 
 impl HyaRuntime {
     /// Open the store, resolve providers, build the engine, and install the HTTP router.
+    /// The router has no bundle control, so the four bundle routes answer
+    /// `BUNDLE_CONTROL_UNAVAILABLE`.
     ///
     /// When `force_offline` is set, uses only [`offline_router`]. Otherwise loads
     /// config via [`resolve_runtime`]. `yolo` forces Danger permissions and logs
