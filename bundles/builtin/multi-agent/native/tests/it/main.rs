@@ -53,15 +53,15 @@
 //! - resident_nested_spawn_completes_and_run_residents_rejects_failed_child -> nested_spawn_tree::nested_spawn_reaches_root_tree_and_registers_two_generations_in_roster, supervisor_gaps::a_failed_member_turn_reports_failure_to_its_parent
 //! - resident_prework_sidecar_loss_preserves_pending_mail_and_revives -> resident_lifecycle::sidecar_failed_episode_revives_with_new_mail_and_preserved_tools
 //! - resident_registration_failure_claim_fencing_and_pre_stop_mail_persistence -> spawn_admission::root_registration_failure_leaves_zero_side_effects, spawn_admission::mid_batch_mail_failure_rolls_back_every_member_and_the_main_registration
-//! - resident_replacement_declaration_drift_disables_once_and_revives -> gap: sidecar declaration drift on a replaced fenced sidecar is untested
-//! - resident_sidecar_hook_transport_loss_all_stages -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication, resident_lifecycle::idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh; gap: loss during each hook stage
+//! - resident_replacement_declaration_drift_disables_once_and_revives -> sidecar::a_replacement_sidecar_that_drifts_fails_the_member_once_and_mail_revives_it
+//! - resident_sidecar_hook_transport_loss_all_stages -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication, resident_lifecycle::idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh; sidecar::sidecar_loss_inside_each_hook_fails_the_member_and_mail_revives_it
 //! - resident_sidecar_ready_failure_and_idle_loss_reap -> resident_lifecycle::sidecar_start_failure_reports_failure_to_parent, resident_lifecycle::idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh
 //! - resident_wakes_for_one_turn_quiescence_synthesizes_and_report_notice_owes_wake -> core::a_team_formed_inside_the_leads_turn_waits_for_that_turn, supervisor_gaps::a_report_during_the_leads_turn_wakes_the_lead_after_it
 //! - running_resident_sidecar_loss_aborts_and_handles_terminate_failure -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication, resident_lifecycle::sidecar_loss_flushes_stream_and_reports_failure_to_parent
 //! - running_resident_sidecar_loss_never_takes_over_claim_or_runs_recovery_tx -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication
 //! - sidecar_ack_precedes_running_state_for_initial_and_mailbox_wakes -> gone: the host's fenced turn acks its sidecar before the round (`engine` driven-turn tests)
-//! - sidecar_hooks_mutate_tool_isolate_child_events_and_compose_with_plugin_hooks -> gap: fenced-sidecar hooks composing with plugin hooks are untested
-//! - sidecar_tool_binding_respects_permission_deny_and_allow_dispatch -> gap: fenced-sidecar tool permissions are untested
+//! - sidecar_hooks_mutate_tool_isolate_child_events_and_compose_with_plugin_hooks -> sidecar::sidecar_hooks_rewrite_the_tool_see_only_their_session_and_compose_with_plugin_hooks
+//! - sidecar_tool_binding_respects_permission_deny_and_allow_dispatch -> sidecar::the_sidecar_tool_runs_only_when_the_permission_plane_allows_it
 //!
 //! `hya-engine/tests/it/turn_end_and_recovery.rs`
 //! - archive_member_and_user_archive_cancel_busy_turn_with_cause_archived -> turn_end::archiving_a_busy_member_cancels_its_turn_with_cause_archived
@@ -148,10 +148,10 @@
 //! - recovered_resident_resolution_and_workdir_invariants (runtime/tests.rs) -> resident_lifecycle::start_recovered_preserves_actor_ended_during_restore, supervisor_gaps::member_turns_run_in_the_recorded_session_workdir
 //! - resident_bun_bundle_reuses_one_sidecar_across_two_mailbox_turns (runtime/tests.rs) -> app::fenced_bun_bundle_member_reuses_one_sidecar_across_two_turns
 //! - review_drain_joins_late_registration_before_killing_team (runtime/tests.rs) -> core::a_dropped_spawn_call_still_completes_its_admission (admissions run on the supervisor's task set, which `stop` joins)
-//! - startup_recovery_rebuilds_executable_resident_sidecar_before_queued_mail (runtime/tests.rs) -> resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work; gap: the recovered sidecar rebuilt before the queued mail
+//! - startup_recovery_rebuilds_executable_resident_sidecar_before_queued_mail (runtime/tests.rs) -> resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work; sidecar::recovery_rebuilds_the_members_sidecar_before_its_queued_mail
 //! - global_events_survive_eviction_and_include_resident_sidecar_preturn (runtime_extensions_refresh/tests.rs) -> app::global_events_survive_eviction_and_include_fenced_sidecar_preturn
 //! - completed_turn_loss_preserves_done_report_and_live_episode (tests/it/resident_lifecycle.rs) -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication
-//! - root_teardown_during_loss_sidecar_stop_wins_without_report_mail (tests/it/resident_lifecycle.rs) -> gap: a root teardown racing a sidecar loss
+//! - root_teardown_during_loss_sidecar_stop_wins_without_report_mail (tests/it/resident_lifecycle.rs) -> core::sidecar_tests::a_root_teardown_during_a_sidecar_loss_archives_for_the_teardown_without_a_report
 //! - sidecar_death_after_user_cancel_keeps_episode_held_and_forced_end_keeps_diagnostic (tests/it/resident_lifecycle.rs) -> gap: a sidecar death after a user stop
 //! - sidecar_default_health_and_cached_loss_replacement (tests/it/resident_lifecycle.rs) -> resident_lifecycle::idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh
 //! - with_built_engine_starts_recovery_before_body (tests/it/resident_lifecycle.rs) -> resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work
@@ -206,3 +206,5 @@ mod server_members;
 mod supervisor_gaps;
 mod team_mail;
 mod turn_end;
+
+mod sidecar;
