@@ -52,24 +52,25 @@ pub fn facts(events: &[Envelope]) -> Vec<Fact> {
         .collect()
 }
 
-/// Mail a session's `events` delivered to `handle`, read or not. A
-/// projection's inbox drops mail once `handle` consumed it, which a woken
-/// reader may do before the test looks.
+/// Mail a session's `events` delivered to `handle`, read or not: each message
+/// is taken as its send lands in the inbox, since the folded inbox drops mail
+/// once `handle` takes it in (a consumed cursor, a registration, or the end of
+/// a resident turn), which a woken reader may do before the test looks.
 pub fn delivered(events: &[Envelope], handle: &str) -> Vec<MailMessage> {
     let mut team = TeamState::default();
+    let mut delivered = Vec::new();
     for envelope in events {
         if let Some((_, fact)) = Fact::from_event(&envelope.event) {
             fold_fact(&mut team, fact);
-        } else if let Some((_, fact)) = MailFact::from_event(&envelope.event)
-            && !matches!(fact, MailFact::Consumed { .. })
-        {
+        } else if let Some((_, fact)) = MailFact::from_event(&envelope.event) {
+            let before = team.inbox_len(handle);
             fold_mail(&mut team, fact);
+            if team.inbox_len(handle) > before {
+                delivered.push(team.inboxes[handle].mail.last().unwrap().clone());
+            }
         }
     }
-    team.inboxes
-        .remove(handle)
-        .map(|inbox| inbox.mail)
-        .unwrap_or_default()
+    delivered
 }
 
 /// Sessions holding a live member claim.
