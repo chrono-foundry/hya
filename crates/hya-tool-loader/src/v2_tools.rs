@@ -188,21 +188,6 @@ fn register_declared(
             tools.iter().map(|tool| tool.name()).collect::<Vec<_>>()
         ));
     }
-    // One rule per text, naming every tool that declares it, in declaration order.
-    let mut file_operations_rules: Vec<(String, Vec<String>)> = Vec::new();
-    for tool in &declared {
-        let Some(text) = &tool.file_operations_rule else {
-            continue;
-        };
-        match file_operations_rules
-            .iter_mut()
-            .find(|(known, _)| known == text)
-        {
-            Some((_, tools)) => tools.push(tool.name.clone()),
-            None => file_operations_rules.push((text.clone(), vec![tool.name.clone()])),
-        }
-    }
-
     // Decide every entry before changing the registry.
     let mut replaced = BTreeSet::new();
     let mut kept = Vec::with_capacity(declared.len());
@@ -236,6 +221,20 @@ fn register_declared(
                     tool.name
                 ));
             }
+        }
+    }
+    // One rule per text, naming every kept tool that declares it, in declaration order.
+    let mut file_operations_rules: Vec<(String, Vec<String>)> = Vec::new();
+    for tool in &kept {
+        let Some(text) = &tool.file_operations_rule else {
+            continue;
+        };
+        match file_operations_rules
+            .iter_mut()
+            .find(|(known, _)| known == text)
+        {
+            Some((_, tools)) => tools.push(tool.name.clone()),
+            None => file_operations_rules.push((text.clone(), vec![tool.name.clone()])),
         }
     }
     let mut claimed = kept
@@ -443,6 +442,38 @@ mod tests {
         let error = load(&both, "acme/better", Some("acme/base")).unwrap_err();
         assert!(error.contains("exactly one must declare"), "{error}");
         assert_eq!(both.builtin_bundle_origin("wait"), Some("acme/base"));
+    }
+
+    #[test]
+    fn a_file_operations_rule_applies_only_while_its_tool_is_registered() {
+        let base = || {
+            (
+                vec![declared(
+                    r#"{ "name": "wait", "file_operations_rule": "Use wait" }"#,
+                    None,
+                )],
+                vec![Arc::new(Named("wait")) as Arc<dyn Tool>],
+            )
+        };
+        // The replaced tool's rule goes with it.
+        let replaced = ToolRegistry::default();
+        let (declared, tools) = base();
+        register_declared(&replaced, "acme/base", declared, tools).unwrap();
+        load(&replaced, "acme/better", Some("acme/base")).unwrap();
+        // A tool that is not kept adds no rule.
+        let skipped = ToolRegistry::default();
+        load(&skipped, "acme/better", Some("acme/base")).unwrap();
+        let (declared, tools) = base();
+        register_declared(&skipped, "acme/base", declared, tools).unwrap();
+        for registry in [replaced, skipped] {
+            assert_eq!(registry.builtin_bundle_origin("wait"), Some("acme/better"));
+            assert_eq!(
+                registry
+                    .snapshot()
+                    .file_operations_rule(|tool| tool == "wait"),
+                None
+            );
+        }
     }
 
     #[test]

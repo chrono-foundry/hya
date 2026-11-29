@@ -859,7 +859,8 @@ impl ToolRegistry {
             .cloned()
     }
 
-    /// Remove a canonical tool and every alias that pointed at it.
+    /// Remove a canonical tool, every alias that pointed at it, and its name
+    /// from the file-operations rules (a rule left naming no tool goes too).
     pub fn remove(&self, name: &str) {
         let mut inner = self.write();
         if inner.tools.remove(name).is_some() {
@@ -869,6 +870,12 @@ impl ToolRegistry {
             inner.view_flags.remove(name);
             inner.protected.remove(name);
             inner.overrides.remove(name);
+            for (tools, _) in &mut inner.file_operations_rules {
+                tools.retain(|tool| tool != name);
+            }
+            inner
+                .file_operations_rules
+                .retain(|(tools, _)| !tools.is_empty());
         }
         inner
             .aliases
