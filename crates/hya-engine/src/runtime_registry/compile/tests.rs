@@ -2371,13 +2371,22 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
         matches!(&allow_err, BundleError::UnknownResourceReference { reference, .. } if reference == "harness:tool/apply_patch"),
         "{allow_err:?}"
     );
-    for denied in ["harness:tool/patch", "harness:hook/apply_patch"] {
-        let err = compile_bundle_agent(
-            hya_tool_loader::builtins(),
-            agent("misspelt-deny", view(&[], &[denied])),
-        )
-        .err()
-        .unwrap();
+    for denied in [
+        "harness:tool/patch",
+        "harness:skill/read",
+        "harness:hook/apply_patch",
+    ] {
+        // The full plane admits Harness skills, so `harness:skill/read` reaches
+        // the reference lookup instead of `ResourceNotInPlane`.
+        let reg = reg_for(&[one(
+            "hya/misspelt-deny",
+            "misspelt-deny",
+            view(&[], &[denied]),
+            Vec::new(),
+        )]);
+        let err = compile_on(&bind(&reg), "misspelt-deny", Some(AgentToolPlane::Full))
+            .err()
+            .unwrap();
         assert!(
             matches!(&err, BundleError::UnknownResourceReference { reference, .. } if reference == denied),
             "{denied}: {err:?}"
