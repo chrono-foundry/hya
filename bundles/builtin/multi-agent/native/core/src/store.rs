@@ -179,7 +179,9 @@ pub enum WakePrompt {
 /// Admit one wake: the prompt on the member's log plus the work marker
 /// (members) or the inbox acknowledgement (the lead) and the busy activity
 /// on the root log, in one batch. `None` when the lead's own log holds a
-/// turn (a user's): nothing is written, the wake waits for that turn.
+/// turn (a user's), or a turn read the lead's mail past `cursor` (the
+/// cursor the wake was planned on) since: nothing is written, the wake
+/// waits for that turn or is planned again.
 #[allow(clippy::too_many_arguments)]
 pub async fn begin_work(
     host: &dyn HostRuntime,
@@ -187,7 +189,7 @@ pub async fn begin_work(
     root: SessionId,
     session: SessionId,
     handle: &str,
-    inbox_through: u64,
+    (cursor, inbox_through): (u64, u64),
     prompt: &WakePrompt,
     current_task: &str,
 ) -> Result<Option<MessageId>, HostError> {
@@ -200,10 +202,10 @@ pub async fn begin_work(
         // write and the retry sees the turn.
         let expect = vec![(session, last_seq(&actor))];
         if claim.is_none()
-            && matches!(
+            && (matches!(
                 host.turn_runner().turn_status(session).await?,
                 hya_runtime_abi::TurnStatus::Running
-            )
+            ) || TeamState::of(&actor)?.cursor(handle) > cursor)
         {
             return Ok(None);
         }

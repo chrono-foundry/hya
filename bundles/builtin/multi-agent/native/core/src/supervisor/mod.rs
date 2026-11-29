@@ -125,8 +125,9 @@ pub struct Supervisor {
     leases: Mutex<HashMap<String, RootDriverActivity>>,
     /// Claim commits, installs, revivals and orphan takeovers serialize here.
     writes: tokio::sync::Mutex<()>,
-    /// Sessions running a turn this supervisor started.
-    own_turns: Mutex<HashSet<SessionId>>,
+    /// Sessions running a turn this supervisor started, and whether the
+    /// host admitted that turn yet.
+    own_turns: Mutex<HashMap<SessionId, bool>>,
     /// Sessions whose wake text the host's `message.user.before` hooks are
     /// rewriting: not a user acting on them.
     hook_wakes: Mutex<HashSet<SessionId>>,
@@ -165,7 +166,7 @@ impl Supervisor {
             root_drivers: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
             writes: tokio::sync::Mutex::new(()),
-            own_turns: Mutex::new(HashSet::new()),
+            own_turns: Mutex::new(HashMap::new()),
             hook_wakes: Mutex::new(HashSet::new()),
             foreign_turns: Mutex::new(HashSet::new()),
             recovered: Mutex::new(Vec::new()),
@@ -396,7 +397,7 @@ impl Supervisor {
     /// Whether `session` runs a turn: one this supervisor started, or an
     /// observed foreign turn that has not ended yet.
     pub(crate) fn turn_active(&self, session: SessionId) -> bool {
-        lock(&self.own_turns).contains(&session) || lock(&self.foreign_turns).contains(&session)
+        lock(&self.own_turns).contains_key(&session) || lock(&self.foreign_turns).contains(&session)
     }
 
     /// Mark `session`'s wake text as passing the `message.user.before` hooks
@@ -418,7 +419,15 @@ impl Supervisor {
     /// started are already tracked; any other turn on a team session is
     /// polled until it ends, so the work it held back is delivered then.
     pub fn on_turn_admitted(&self, session: SessionId, claim: Option<ActorClaim>) {
-        if claim.is_some() || lock(&self.own_turns).contains(&session) {
+        if claim.is_some() {
+            return;
+        }
+        // An own turn is admitted once; another admission while the
+        // supervisor holds the session (before its wake runs, or after it
+        // ended) is a turn started elsewhere.
+        if let Some(admitted) = lock(&self.own_turns).get_mut(&session)
+            && !std::mem::replace(admitted, true)
+        {
             return;
         }
         let Some(team) = self.team_with_member(session) else {
@@ -437,7 +446,7 @@ impl Supervisor {
         host: &dyn HostRuntime,
         root: SessionId,
     ) -> Result<(), HostError> {
-        if !lock(&self.own_turns).contains(&root)
+        if !lock(&self.own_turns).contains_key(&root)
             && matches!(
                 host.turn_runner().turn_status(root).await?,
                 TurnStatus::Running

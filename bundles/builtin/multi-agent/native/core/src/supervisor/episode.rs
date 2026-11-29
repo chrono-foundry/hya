@@ -379,7 +379,14 @@ impl Team {
         // the work owed; its end re-wakes this slot.
         let reserved = runnable
             && supervisor.upgrade().is_some_and(|supervisor| {
-                !supervisor.turn_active(session) && lock(&supervisor.own_turns).insert(session)
+                !supervisor.turn_active(session)
+                    && match lock(&supervisor.own_turns).entry(session) {
+                        std::collections::hash_map::Entry::Vacant(own) => {
+                            own.insert(false);
+                            true
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => false,
+                    }
             });
         if !reserved {
             let handle = slot.handle.clone();
@@ -615,7 +622,7 @@ impl Team {
             self.root,
             session,
             &handle,
-            inbox_len,
+            (cursor, inbox_len),
             &prompt,
             &task_label,
         )
