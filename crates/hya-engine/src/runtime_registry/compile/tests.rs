@@ -422,8 +422,12 @@ fn is_coord(name: &str) -> bool {
 }
 
 fn has_uri_only_read(c: &CompiledResourceView) -> bool {
-    c.resolve_tool("read")
-        .is_some_and(|r| r.tool.schema().description.starts_with("Read a URI resource"))
+    c.resolve_tool("read").is_some_and(|r| {
+        r.tool
+            .schema()
+            .description
+            .starts_with("Read a URI resource")
+    })
 }
 
 fn schema_names(c: &CompiledResourceView) -> BTreeSet<String> {

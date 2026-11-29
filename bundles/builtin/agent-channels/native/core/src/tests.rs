@@ -12,7 +12,6 @@ use hya_bundle::{
 use hya_proto::{
     ActorClaim, AgentName, ChannelKind, ChannelPolicySnapshot, Envelope, Event, EventSeq,
     MailEndpoint, MailKind, MessageId, ModelRef, Projection, SessionId, SubagentMode, ToolCallId,
-    ToolName, ToolSchema,
 };
 use hya_runtime_abi::{
     BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
