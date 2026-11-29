@@ -25,48 +25,54 @@ fn builtin_skill_catalog_comes_from_prepared_core_skills_bundle() {
 }
 
 #[test]
-fn inventory_exposes_immutable_noninstallable_presets_and_internal_bundles() {
+fn inventory_lists_every_enabled_first_party_bundle_generically() {
     let inventory = hya_app::trusted_preset_inventory().expect("trusted preset inventory");
     assert_eq!(
         inventory
             .iter()
             .map(|item| item.id.as_str())
             .collect::<Vec<_>>(),
-        [
-            "hya/agent-channels",
-            "hya/coding-extras",
-            "hya/compaction",
-            "hya/core-agents",
-            "hya/core-commands",
-            "hya/core-skills",
-            "hya/hashline",
-            "hya/multi-agent",
-            "hya/network",
-        ]
+        hya_bundle::FIRST_PARTY_BUNDLES
     );
-    assert_eq!(inventory[0].id, "hya/agent-channels");
-    assert_eq!(inventory[0].kind, "Bundle");
+    let preset = |id: &str| {
+        inventory
+            .iter()
+            .find(|item| item.id == id)
+            .expect("listed preset")
+    };
+    // Resource ids are every declared resource and asset local id, sorted.
     assert_eq!(
-        inventory[0].resource_ids,
-        ["parent-dm-default", "unit-default"]
+        preset("hya/agent-channels").resource_ids,
+        ["list_channel", "send", "tui-main", "tui-renderers", "tui-status"]
     );
-    assert_eq!(inventory[1].id, "hya/coding-extras");
-    assert_eq!(inventory[1].kind, "Bundle");
-    assert_eq!(inventory[2].kind, "Bundle");
-    assert_eq!(inventory[3].kind, "Bundle");
-    assert_eq!(inventory[4].resource_ids, ["init", "review"]);
-    assert_eq!(inventory[4].kind, "Bundle");
-    assert_eq!(inventory[5].kind, "Bundle");
     assert_eq!(
-        inventory[5].resource_ids,
+        preset("hya/core-commands").resource_ids,
+        ["commands", "init", "review"]
+    );
+    assert_eq!(
+        preset("hya/core-skills").resource_ids,
         ["agent-bundle-authoring", "secure-self-update"]
     );
-    assert!(inventory[6..].iter().all(|item| item.kind == "Bundle"));
+    assert!(
+        preset("hya/core-agents")
+            .agent_ids
+            .contains(&"hya-main".to_string())
+    );
     for preset in inventory {
+        assert_eq!(preset.kind, "Bundle");
         assert!(preset.immutable);
         assert!(!preset.installable);
         assert_eq!(preset.digest.len(), 64);
         assert_eq!(preset.version, hya_version::BACKEND_VERSION);
+        assert!(preset.resource_ids.is_sorted(), "{}", preset.id);
+        assert!(
+            preset
+                .resource_ids
+                .windows(2)
+                .all(|pair| pair[0] != pair[1]),
+            "{}",
+            preset.id
+        );
     }
 
     // `hya/core-agents` reaches the roster through the bundle catalog like any
