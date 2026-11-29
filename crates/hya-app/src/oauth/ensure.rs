@@ -39,7 +39,7 @@ pub struct OAuthStatus {
     pub account_id: Option<String>,
 }
 
-/// Ensure a valid access token for `provider` in the user auth dir,
+/// Ensure a valid access token for `provider` in the user data directory,
 /// refreshing through `flow` if needed.
 ///
 /// Runs asynchronously so dropping/cancelling the calling stream future
@@ -48,12 +48,12 @@ pub async fn ensure_access_token(
     provider: &str,
     flow: &dyn ProviderAuthFlow,
 ) -> Result<SecretString, OAuthError> {
-    let dir =
-        crate::auth::auth_dir().ok_or_else(|| OAuthError::Config("no config directory".into()))?;
+    let dir = crate::auth::auth_dir()
+        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
     ensure_access_token_in(&dir, provider, flow).await
 }
 
-/// Ensure a valid access token under an explicit auth directory.
+/// Ensure a valid access token under an explicit data directory.
 pub async fn ensure_access_token_in(
     dir: &Path,
     provider: &str,
@@ -97,12 +97,12 @@ pub async fn force_refresh_access_token(
     stale_access_token: &str,
     flow: &dyn ProviderAuthFlow,
 ) -> Result<SecretString, OAuthError> {
-    let dir =
-        crate::auth::auth_dir().ok_or_else(|| OAuthError::Config("no config directory".into()))?;
+    let dir = crate::auth::auth_dir()
+        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
     force_refresh_access_token_in(&dir, provider, stale_access_token, flow).await
 }
 
-/// [`force_refresh_access_token`] under an explicit auth directory.
+/// [`force_refresh_access_token`] under an explicit data directory.
 pub async fn force_refresh_access_token_in(
     dir: &Path,
     provider: &str,
@@ -485,7 +485,7 @@ mod tests {
         // Live route was constructed for `openai-codex`.
         let codex_flow = FakeFlow::new("openai-codex");
 
-        // Case 1: Stored auth/<id>.yaml is switched to an expired `grok-build` credential.
+        // Case 1: The stored credential is switched to an expired `grok-build` credential.
         save_credential_in(
             &dir,
             "shared",
@@ -571,7 +571,7 @@ mod tests {
         });
         // Give the waiter task time to read the pre-lock Codex credential and park on refresh_lock.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        // Overwrite auth/shared.yaml with a Grok credential before releasing the lock.
+        // Replace the shared provider credential with a Grok credential before releasing the lock.
         save_credential_in(
             &dir,
             "shared",
@@ -643,6 +643,12 @@ mod tests {
         // Eight streams all rejected with 401 against "stale-t0" force a
         // refresh simultaneously: exactly one network refresh may happen and
         // every caller must leave with the same rotated access token.
+        let writer_dir = dir.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            for index in 0..24 {
+                save_token_in(&writer_dir, &format!("api-{index}"), "sk-test").unwrap();
+            }
+        });
         let network_calls = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -689,6 +695,8 @@ mod tests {
                 .iter()
                 .all(|token| token.expose_secret() == "rotated-stale-t0")
         );
+        writer.await.unwrap();
+        assert_eq!(crate::auth::list_tokens_in(&dir).unwrap().len(), 25);
         assert_eq!(network_calls.load(Ordering::SeqCst), 1);
         match load_credential_in(&dir, "codex").unwrap() {
             Some(AuthCredential::OAuth(stored)) => {
@@ -698,25 +706,21 @@ mod tests {
         }
     }
 
-    /// Auth files exactly as 0.51 writes them (`serde_norway` of its
-    /// `AuthFile`, OAuth type as a kebab-case scalar).
-    const API_051: &str = "type: api\ntoken: sk-051\noauth_type: null\naccess_token: null\nrefresh_token: null\nexpires_at: null\naccount_id: null\nid_token: null\n";
-    const CODEX_051: &str = "type: oauth\ntoken: null\noauth_type: openai-codex\naccess_token: codex-access\nrefresh_token: codex-refresh\nexpires_at: 2020-01-01T00:00:00Z\naccount_id: acct-051\nid_token: id.jwt\n";
-    const GROK_051: &str = "type: oauth\ntoken: null\noauth_type: grok-build\naccess_token: grok-access\nrefresh_token: grok-refresh\nexpires_at: 2020-01-01T00:00:00Z\naccount_id: null\nid_token: null\n";
-
     #[tokio::test]
-    async fn stored_051_credentials_load_and_refresh_through_registered_flow() {
+    async fn stored_json_credentials_load_and_refresh_through_registered_flow() {
         let dir = tempdir();
-        for (id, body) in [("api", API_051), ("codex", CODEX_051), ("grok", GROK_051)] {
-            std::fs::write(dir.join(format!("{id}.yaml")), body).unwrap();
-            // The layout is unchanged: rewriting the loaded credential gives the same bytes.
-            let loaded = load_credential_in(&dir, id).unwrap().unwrap();
-            save_credential_in(&dir, id, &loaded).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(dir.join(format!("{id}.yaml"))).unwrap(),
-                body
-            );
-        }
+        std::fs::write(
+            crate::auth::auth_file_in(&dir),
+            br#"{
+                "api": {"type":"api","token":"sk-051"},
+                "codex": {"type":"oauth","oauth_type":"openai-codex","access_token":"codex-access",
+                          "refresh_token":"codex-refresh","expires_at":"2020-01-01T00:00:00Z",
+                          "account_id":"acct-051","id_token":"id.jwt"},
+                "grok": {"type":"oauth","oauth_type":"grok-build","access_token":"grok-access",
+                         "refresh_token":"grok-refresh","expires_at":"2020-01-01T00:00:00Z"}
+            }"#,
+        )
+        .unwrap();
         assert_eq!(
             ensure_access_token_in(&dir, "api", &FakeFlow::new("openai-codex"))
                 .await

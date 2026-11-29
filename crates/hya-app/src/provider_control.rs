@@ -1,5 +1,5 @@
 //! Live provider management behind the v1 provider routes: saved keys
-//! (`auth/<id>.yaml`), provider declarations and model overrides
+//! (`auth.json` in the Hya data directory), provider declarations and model overrides
 //! (`config.yaml`), and remote model refresh (the model cache).
 //!
 //! Every mutation re-reads `config.yaml` and the provider's credential,

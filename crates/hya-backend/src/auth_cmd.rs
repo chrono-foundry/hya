@@ -8,7 +8,7 @@ use hya_app::oauth::{self, OAuthLoginOptions};
 pub(crate) enum OauthCommand {
     /// Run an interactive OAuth login for openai-codex or grok-build.
     Login {
-        /// Provider id to write under `providers.<id>` and `auth/<id>.yaml`.
+        /// Provider id to write under `providers.<id>` and as a key in `auth.json`.
         #[arg(long)]
         provider: String,
         /// OAuth provider type: `openai-codex` or `grok-build`.
@@ -111,7 +111,7 @@ pub(crate) async fn run_oauth(
         }
         OauthCommand::Status { provider } => {
             let dir = auth::auth_dir().ok_or_else(|| {
-                anyhow::anyhow!("no config directory (set HOME or XDG_CONFIG_HOME)")
+                anyhow::anyhow!("no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)")
             })?;
             let statuses = oauth::oauth_status_in(&dir, provider.as_deref())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;

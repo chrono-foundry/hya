@@ -124,7 +124,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         "{}",
         combined_text(&unknown)
     );
-    assert!(!config(root).contains("bad:") && !root.join("config/hya/auth/bad.yaml").exists());
+    assert!(!config(root).contains("bad:") && !root.join("data/hya/auth.json").exists());
 
     let add = provider(
         &s,
@@ -135,7 +135,10 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     let out = combined_text(&add);
     assert!(out.contains("alpha") && out.contains("Saved provider `fake`"));
     let yaml = config(root);
-    let key_file = root.join("config/hya/auth/fake.yaml");
+    let key_file = root.join("data/hya/auth.json");
+    assert!(out.contains(&key_file.display().to_string()));
+    assert!(!root.join("config/hya/auth").exists());
+    assert!(!root.join("config/hya/auth.json").exists());
     assert!(
         yaml.contains("fake:")
             && yaml.contains("kind: openai")
@@ -172,8 +175,10 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     );
 
     assert_success("logout", &provider(&s, &["logout", "fake"], "")?);
+    let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert!(
-        !key_file.exists()
+        auth.get("fake").is_none()
+            && auth["orphan"]["token"] == "sk-orphan"
             && config(root).contains("fake:")
             && combined_text(&provider(&s, &["list"], "")?).contains("no key")
     );
@@ -182,6 +187,35 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     assert!(!config(root).contains("fake:"));
     let missing = provider(&s, &["remove", "fake", "--yes"], "")?;
     assert!(!missing.status.success() && combined_text(&missing).contains("not configured"));
+    Ok(())
+}
+
+#[test]
+fn login_saves_credentials_under_hya_home_data() -> TestResult {
+    let s = Scratch::new("hya-login-home")?;
+    let hya_home = s.0.join("hya-home");
+    assert_success(
+        "login",
+        &s.hya()
+            .env("HYA_HOME", &hya_home)
+            .args(["login", "example", "sk-test"])
+            .output()?,
+    );
+    let path = hya_home.join("data/auth.json");
+    let auth: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(auth["example"], json!({"type": "api", "token": "sk-test"}));
+    assert!(!hya_home.join("config").exists());
+    assert!(!s.0.join("config/hya").exists());
+    assert!(!s.0.join("data/hya/auth.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(hya_home.join("data"))?.permissions().mode() & 0o777,
+            0o700
+        );
+    }
     Ok(())
 }
 

@@ -114,6 +114,7 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     ));
     let config_home = root.join("config");
     let cache_home = root.join("cache");
+    let data_home = root.join("data");
     let home = root.join("home");
     std::fs::create_dir_all(config_home.join("hya")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
@@ -124,9 +125,11 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     let mut guard = EnvVarGuard::new();
     guard.set("XDG_CONFIG_HOME", &config_home);
     guard.set("XDG_CACHE_HOME", &cache_home);
+    guard.set("XDG_DATA_HOME", &data_home);
+    guard.set("HYA_HOME", "");
     guard.set("HOME", &home);
     Env {
-        auth: config_home.join("hya/auth"),
+        auth: data_home.join("hya"),
         root,
         config,
         cache_home,
@@ -314,7 +317,9 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         config.contains("gw:") && !config.contains("sk-first"),
         "{config}"
     );
-    let key_file = env.auth.join("gw.yaml");
+    let key_file = env.auth.join("auth.json");
+    assert!(!env.root.join("config/hya/auth").exists());
+    assert!(!env.root.join("config/hya/auth.json").exists());
     assert!(
         std::fs::read_to_string(&key_file)
             .unwrap()
@@ -411,7 +416,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         body["provider"]["summary"]["auth"],
         "AUTH_STATUS_UNAUTHENTICATED"
     );
-    assert!(!key_file.exists());
+    assert_eq!(hya_app::auth::load_token_in(&env.auth, "gw").unwrap(), None);
     assert_eq!(
         send(
             &app,

@@ -366,12 +366,9 @@ async fn add(
         config_path.display()
     );
     if api_key.is_some()
-        && let Some(dir) = auth::auth_dir()
+        && let Some(path) = auth::auth_file_path()
     {
-        println!(
-            "Saved its key to {}",
-            dir.join(format!("{id}.yaml")).display()
-        );
+        println!("Saved its key to {}", path.display());
     }
     if let Some(first) = ids.first() {
         println!(
