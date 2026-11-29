@@ -554,6 +554,7 @@ impl SessionEngine {
                                 schemas: self.schemas.clone(),
                                 nested: hya_tool::NestedToolPlane::disconnected(),
                                 extensions,
+                                guidance: None,
                             };
                             file_capture = Box::pin(super::file_snapshot::FileCapture::full(
                                 resolved.tool.name(),

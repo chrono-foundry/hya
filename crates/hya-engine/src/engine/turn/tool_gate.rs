@@ -194,6 +194,7 @@ impl TurnToolGate<'_> {
                                 schemas: engine.schemas.clone(),
                                 nested: hya_tool::NestedToolPlane::disconnected(),
                                 extensions,
+                                guidance: guidance.clone(),
                             };
                             let visibility = engine
                                 .tool_visibility_outcome(

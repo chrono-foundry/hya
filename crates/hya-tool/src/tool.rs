@@ -205,6 +205,9 @@ pub struct ToolCtx {
     pub nested: crate::NestedToolPlane,
     /// Optional domain planes attached by extension bundles and host adapters.
     pub extensions: ExtensionPlanes,
+    /// Guidance layer of the calling turn's system prompt (for example the
+    /// project's `AGENTS.md`), for turns the call starts on its behalf.
+    pub guidance: Option<Arc<str>>,
 }
 
 impl ToolCtx {
@@ -226,6 +229,7 @@ impl ToolCtx {
             schemas: UriSchemaPlane::default(),
             nested: crate::NestedToolPlane::disconnected(),
             extensions: ExtensionPlanes::default(),
+            guidance: None,
         }
     }
 

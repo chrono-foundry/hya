@@ -196,6 +196,75 @@ async fn staged_extension_events_commit_with_the_tool_result_and_run_callbacks_a
     assert_eq!(*callbacks.lock().unwrap(), vec![true]);
 }
 
+/// Records the guidance each call's context carries.
+struct GuidanceProbe(Arc<Mutex<Vec<Option<String>>>>);
+
+#[async_trait]
+impl Tool for GuidanceProbe {
+    fn name(&self) -> &str {
+        "guidance_probe"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new("guidance_probe"),
+            description: "test probe".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+    async fn execute(&self, ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(ctx.guidance.as_deref().map(str::to_owned));
+        Ok(json!({"output": "probed"}))
+    }
+}
+
+#[tokio::test]
+async fn tool_calls_carry_the_turns_guidance() {
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![FakeStep::ToolCall {
+            name: "guidance_probe".into(),
+            input: json!({}),
+        }],
+        vec![FakeStep::Text("done".into())],
+    ]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tools = hya_tool_loader::builtins();
+    tools
+        .register(Arc::new(GuidanceProbe(Arc::clone(&seen))))
+        .unwrap();
+    let engine = SessionEngine::new(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::test_support::runtime(tools),
+        PermissionPlane::new(PermissionRules::default()).0,
+        EventBus::default(),
+    );
+    let (session, agent) = root_session(&engine, "build").await;
+    let prompt = engine
+        .admit_user_prompt(session, "go".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn_with_external_dirs_and_guidance(
+            session,
+            &agent,
+            CancellationToken::new(),
+            &[],
+            Some(Arc::from("follow AGENTS.md")),
+            None,
+            Some(prompt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some("follow AGENTS.md".to_owned())]
+    );
+}
+
 #[tokio::test]
 async fn shell_tool_after_hooks_see_steer_suppressed() {
     let rules = PermissionRules::new(vec![hya_tool::Rule::new(

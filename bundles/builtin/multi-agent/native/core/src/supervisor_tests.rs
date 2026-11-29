@@ -670,7 +670,7 @@ async fn a_team_formed_inside_the_leads_turn_waits_for_that_turn() {
 }
 
 #[tokio::test]
-async fn members_spawned_by_a_member_inherit_its_guidance() {
+async fn task_gives_its_members_the_calling_turns_guidance() {
     use hya_tool::{PermissionModel, PermissionPlane, PermissionRules, Tool as _, ToolCtx};
 
     let host = FakeHost::new();
@@ -698,6 +698,8 @@ async fn members_spawned_by_a_member_inherit_its_guidance() {
         tokio_util::sync::CancellationToken::new(),
     );
     ctx.session = Some(child.session);
+    // The host passes the calling turn's guidance on the tool context.
+    ctx.guidance = Some(Arc::from("stay in src/"));
     crate::spawn::TaskTool::new(Arc::clone(&supervisor))
         .execute(
             &ctx,

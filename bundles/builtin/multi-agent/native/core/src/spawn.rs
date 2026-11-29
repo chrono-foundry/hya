@@ -442,8 +442,7 @@ impl Tool for TaskTool {
                 subagent_type: member.subagent_type.clone(),
                 description: member.description.clone(),
                 tool_call: Some(ctx.operation.source_tool_call_id()),
-                // Root turns' guidance needs `ToolCtx.guidance` (plan 3.3), not added yet.
-                guidance: self.supervisor.member_guidance(parent),
+                guidance: ctx.guidance.as_deref().map(str::to_owned),
                 route: None,
                 system: inline
                     .map(|inline| inline.prompt.trim().to_owned())

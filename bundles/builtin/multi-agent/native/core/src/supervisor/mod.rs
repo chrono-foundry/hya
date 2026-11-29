@@ -613,17 +613,6 @@ impl Supervisor {
             .claim()
     }
 
-    /// The guidance `member`'s turns run with; members it spawns inherit it.
-    #[must_use]
-    pub fn member_guidance(&self, member: SessionId) -> Option<String> {
-        self.team_with_member(member)?
-            .lock()
-            .slots
-            .get(&member)?
-            .guidance
-            .clone()
-    }
-
     /// The team `session` leads or belongs to.
     fn team_of(&self, session: SessionId) -> Option<Arc<Team>> {
         self.team(session)
