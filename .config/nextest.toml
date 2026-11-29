@@ -5,11 +5,12 @@ fail-fast = false
 slow-timeout = { period = "5s", terminate-after = 4 }
 status-level = "pass"
 final-status-level = "flaky"
-# Include the five lockstep first-party native bundle cdylibs in a fixed
+# Include the ten lockstep first-party native bundle cdylibs in a fixed
 # Cargo 1.100 build-unit layout (`debug/build/<pkg>/ci-archive/out/`) plus
-# the installable `cli-driver-example` bundle and the `hya-tool` cdylib example fixtures so both `NEXTEST_BIN_EXE_hya` and
-# archived test binaries can dlopen them on zero-compile runners without
-# packing intermediate rlib/rmeta files.
+# the installable `cli-driver-example` bundle and the `hya-tool-loader` cdylib
+# example fixtures so both `NEXTEST_BIN_EXE_hya` and archived test binaries can
+# dlopen them on zero-compile runners without packing intermediate rlib/rmeta
+# files.
 archive.include = [
   { path = "debug/build/hya-hashline/ci-archive/out/libhya_hashline.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-coding-extras/ci-archive/out/libhya_coding_extras.so", relative-to = "target", on-missing = "error" },
@@ -22,8 +23,6 @@ archive.include = [
   { path = "debug/build/hya-loop/ci-archive/out/libhya_loop.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-workflow/ci-archive/out/libhya_workflow.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-cli-driver-example/ci-archive/out/libhya_cli_driver_example.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/examples/libreplacement_tools.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/examples/libwrong_abi_tools.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libtest_v2_bundle.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libwrong_abi_v2_bundle.so", relative-to = "target", on-missing = "error" },
 ]

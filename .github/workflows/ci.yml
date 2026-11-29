@@ -167,6 +167,7 @@ jobs:
         run: target/debug/xtask matrix-check
       # `hya` loads its ten lockstep first-party native bundles from
       # `<exe-dir>/deps/libhya_*.so`, so ship them alongside `hya`, `hya-migration`, and `xtask`.
+      # T2.61 packs the `mini-agents` example's cdylib from the same `deps/`.
       - name: stage prebuilt binaries
         shell: bash
         run: |
@@ -175,7 +176,7 @@ jobs:
           rm -rf "$stage"
           mkdir -p "$stage/deps"
           cp target/debug/hya target/debug/hya-migration target/debug/xtask "$stage/"
-          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow; do
+          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow hya_mini_agents_example; do
             pkg="${stem//_/-}"
             if [[ -f "target/debug/deps/lib${stem}.so" ]]; then
               cp "target/debug/deps/lib${stem}.so" "$stage/deps/"
@@ -306,6 +307,10 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: packages/hya-code-mode
         run: bun test
+      # Bundle TUI extensions run in the `@hya/tui-sdk` host installed above.
+      - name: bundle TUI extension tests
+        if: ${{ !cancelled() }}
+        run: bun test bundles/builtin/ bundles/examples/mini-agents/tui/
 
   tui:
     needs: [changes, build-bin]
