@@ -506,7 +506,7 @@ impl RelayClient {
         if let Some(service) = slot.as_ref() {
             return Ok(service.clone());
         }
-        let service = grpc::channel(
+        let service = grpc::connect(
             &self.inner.address,
             self.inner.tls.clone(),
             &self.inner.config,

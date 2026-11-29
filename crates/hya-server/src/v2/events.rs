@@ -382,8 +382,8 @@ pub(crate) fn spawn_frame_hub(st: &ServerState) {
                     Err(RecvError::Closed) => break,
                 },
             };
-            let channel = if source == 0 { &st.frames.frames } else { &st.frames.notices };
-            let _ = channel.send(Arc::new(PublishedFrame {
+            let sender = if source == 0 { &st.frames.frames } else { &st.frames.notices };
+            let _ = sender.send(Arc::new(PublishedFrame {
                 source, index, audience, encoded: SharedFrame::new(frame),
             }));
         }

@@ -56,10 +56,10 @@ impl Peers {
                 }
             });
         }
-        let channel = tonic::transport::Endpoint::from_shared(url.to_owned())?
+        let transport = tonic::transport::Endpoint::from_shared(url.to_owned())?
             .connect()
             .await?;
-        let mut lease = pb::mcp_client::McpClient::new(channel)
+        let mut lease = pb::mcp_client::McpClient::new(transport)
             .open_mcp_session(pb::OpenMcpSessionRequest {
                 workdir: cwd.to_string_lossy().into_owned(),
                 model,

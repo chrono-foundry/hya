@@ -63,13 +63,13 @@ export type ClaudeHooks = {
 }
 
 const CC_EVENT_TO_HYA: Readonly<Record<string, HookName>> = {
-  PreToolUse: "tool.execute.before",
-  PostToolUse: "tool.execute.after",
-  UserPromptSubmit: "message.user.before",
-  PreCompact: "compaction.before",
-  SessionStart: "session.start",
-  SessionEnd: "session.end",
-  SubagentStart: SPAWN_POINT,
+  "PreToolUse": "tool.execute.before",
+  "PostToolUse": "tool.execute.after",
+  "UserPromptSubmit": "message.user.before",
+  "PreCompact": "compaction.before",
+  "SessionStart": "session.start",
+  "SessionEnd": "session.end",
+  "SubagentStart": SPAWN_POINT,
 }
 
 /**
