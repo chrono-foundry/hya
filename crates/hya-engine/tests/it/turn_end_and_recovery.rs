@@ -977,6 +977,51 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     );
 }
 
+/// A caller cancel before the prompt's claim (a server run cancelled before
+/// its task claims) keeps `user_cancel` when a drain starts during the
+/// admission: the prompt closes as the user's stop and is not restored.
+#[tokio::test]
+async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_admission() {
+    let (engine, agent, _) = engine_with_script().await;
+    let session = make_session(&engine, None, "hya-main").await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let turn = engine
+        .admit_turn(session, TurnStart::IfIdle, &cancel, async {
+            engine.begin_drain(FinishCause::Shutdown);
+            engine
+                .admit_user_prompt(session, "work".into())
+                .await
+                .map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let finish = engine
+        .run_admitted_turn(turn, &agent, cancel, &[], None, None)
+        .await
+        .unwrap();
+    assert_eq!(finish, FinishReason::Cancelled);
+    let projection = engine.read_projection(session).await.unwrap();
+    let last = projection.session.messages.last().unwrap();
+    assert_eq!(
+        (last.role, last.finish, last.cause),
+        (
+            Role::Assistant,
+            Some(FinishReason::Cancelled),
+            Some(FinishCause::UserCancel)
+        )
+    );
+    assert!(
+        engine
+            .store()
+            .list_pending_resumes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     // 1. Stop interrupts a running tool without recording ToolResult.

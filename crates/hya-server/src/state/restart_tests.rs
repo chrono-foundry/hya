@@ -162,7 +162,7 @@ async fn stop_before_a_restore_injects_keeps_the_original_interruption() {
 }
 
 #[tokio::test]
-async fn cancel_before_spawn_keeps_user_cause_even_if_shutdown_follows() {
+async fn cancel_before_spawn_keeps_user_cause_and_a_drain_before_the_claim_admits_nothing() {
     for shutdown in [false, true] {
         let (store, _, engine, agent, session) = fixture().await;
         let barrier = Arc::new(Barrier::new(2));
@@ -184,7 +184,9 @@ async fn cancel_before_spawn_keeps_user_cause_even_if_shutdown_follows() {
         if shutdown {
             // The engine drain alone refuses the prompt's turn claim, so
             // nothing is admitted, as under the server's own stop
-            // (`stop_while_a_run_is_reserved_...`).
+            // (`stop_while_a_run_is_reserved_...`). A drain during the
+            // admission keeps the user's cause: hya-engine's
+            // `a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_admission`.
             engine
                 .stop_for_restart(Duration::from_secs(1))
                 .await

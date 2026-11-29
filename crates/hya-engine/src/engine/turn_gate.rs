@@ -426,7 +426,8 @@ impl SessionEngine {
     /// `start` queues the claim behind an active turn ([`TurnStart::Always`])
     /// or refuses a busy session ([`TurnStart::IfIdle`]). `admit` returns the
     /// prompt it admitted. `Ok(None)`: `cancel` fired or a drain began while
-    /// the claim queued, or `admit` admitted nothing; nothing is held.
+    /// the claim queued, or `admit` admitted nothing; nothing is held. A
+    /// claim taken after `cancel` fired is cancelled with `user_cancel`.
     ///
     /// # Errors
     /// [`CoreError::TurnAlreadyActive`] for `IfIdle` on a busy session,
@@ -445,6 +446,11 @@ impl SessionEngine {
             },
             TurnStart::IfIdle => self.try_begin_turn(session)?,
         };
+        // A cancel before the claim found no turn to record its cause on;
+        // record it now so a drain during admission cannot make it `Shutdown`.
+        if cancel.is_cancelled() {
+            self.turn_gate.cancel(session, FinishCause::UserCancel);
+        }
         Ok(admit.await?.map(|prompt| AdmittedTurn { lease, prompt }))
     }
 }
