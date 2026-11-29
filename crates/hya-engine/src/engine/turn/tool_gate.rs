@@ -52,6 +52,8 @@ pub(super) struct TurnToolGate<'a> {
 #[derive(Default)]
 pub(super) struct ToolState {
     pub(super) done: bool,
+    /// No `tool.execute.after` notices until the round ends.
+    pub(super) defer_notices: bool,
 }
 
 impl TurnToolGate<'_> {
@@ -121,7 +123,7 @@ impl TurnToolGate<'_> {
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
         let behind = hidden_behind(offered, engine.exclusive_tool.as_deref(), tc.name.as_str());
         let mut ends_turn = false;
-        let mut suppresses_notices = false;
+        let mut notices = hya_tool::Notices::Allowed;
         let collect_tool = async {
             Ok::<_, CoreError>(match (behind, resources.resolve_tool(&tc.name)) {
                 (Some(exclusive), Some(_)) => (
@@ -214,7 +216,9 @@ impl TurnToolGate<'_> {
                                 .execute(&ctx, std::mem::take(&mut tc.input))
                                 .await;
                             ends_turn = result.is_ok() && resolved.tool.ends_turn();
-                            suppresses_notices = resolved.tool.suppresses_notices();
+                            if let Ok(output) = &result {
+                                notices = resolved.tool.notices(output);
+                            }
                             result
                         }
                         Err(error) => Err(error),
@@ -253,7 +257,13 @@ impl TurnToolGate<'_> {
                 };
                 let original_native = native.clone();
                 engine.open_staged_events(session);
-                engine.set_mail_steer_suppressed(session, ends_turn || suppresses_notices);
+                engine.set_mail_steer_suppressed(
+                    session,
+                    ends_turn
+                        || notices != hya_tool::Notices::Allowed
+                        || state.done
+                        || state.defer_notices,
+                );
                 native = apply_tool_execute_after_hooks(
                     tool_hooks.as_deref().unwrap_or(&HookChain::default()),
                     &hook_context,
@@ -293,6 +303,16 @@ impl TurnToolGate<'_> {
         }
         let mut stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
         stamps_by_path.extend(stamps.into_iter().map(|file| (file.path.clone(), file)));
+        // A result that withheld notices but does not reach the model as the
+        // tool returned it leaves what it showed pending: what was staged
+        // with it (an acknowledgement) is dropped, and the round's later
+        // results get no notice of it either.
+        let withheld = notices != hya_tool::Notices::Allowed;
+        if withheld && replacement.is_some() {
+            staged.clear();
+        }
+        state.defer_notices |=
+            notices == hya_tool::Notices::NotInRound || (withheld && replacement.is_some());
         let result = replacement.unwrap_or(result);
         let tool_succeeded = result.is_ok();
         state.done |= ends_turn && tool_succeeded;

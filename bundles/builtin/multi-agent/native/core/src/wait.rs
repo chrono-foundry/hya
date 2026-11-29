@@ -600,6 +600,35 @@ mod tests {
 
     use super::*;
 
+    /// A page of mail that leaves the rest for the next `wait` keeps the
+    /// round's other results from showing that rest as notices.
+    #[test]
+    fn a_partial_mail_page_withholds_notices_for_the_round() {
+        use hya_tool::{Notices, Tool as _};
+        let tool = crate::lifecycle::WaitTool::new(crate::supervisor::Supervisor::new());
+        let page = |more_mail| WaitOutcome {
+            woke_by: WaitWake::Mail,
+            finished: Vec::new(),
+            already_finished: Vec::new(),
+            running: Vec::new(),
+            mail: vec![WaitMail {
+                from: "main/a-1".to_string(),
+                channel: None,
+                preview: "hello".to_string(),
+            }],
+            more_mail,
+            waited_ms: 1,
+        };
+        assert_eq!(
+            tool.notices(&page(true).to_tool_result()),
+            Notices::NotInRound
+        );
+        assert_eq!(
+            tool.notices(&page(false).to_tool_result()),
+            Notices::NotInResult
+        );
+    }
+
     #[test]
     fn wait_spec_defaults_clamps_and_names_bad_fields() {
         let spec = WaitSpec::parse(&json!({}), false).unwrap();

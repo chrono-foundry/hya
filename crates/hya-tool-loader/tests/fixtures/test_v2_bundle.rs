@@ -48,8 +48,12 @@ impl Tool for TestV2Tool {
         true
     }
 
-    fn suppresses_notices(&self) -> bool {
-        true
+    fn notices(&self, output: &Value) -> hya_tool::Notices {
+        if output["more"] == true {
+            hya_tool::Notices::NotInRound
+        } else {
+            hya_tool::Notices::NotInResult
+        }
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {

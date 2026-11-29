@@ -312,3 +312,202 @@ fn steer_notices_on_one_result_accumulate() {
         assert_eq!(output[key], expected);
     }
 }
+
+/// Shows a page of something pending, like `wait`: `{"more": true}` leaves
+/// the rest for its next call.
+struct PagerTool;
+
+#[async_trait]
+impl Tool for PagerTool {
+    fn name(&self) -> &str {
+        "pager"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new("pager"),
+            description: "test pager".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+    fn notices(&self, output: &Value) -> hya_tool::Notices {
+        if output["more"] == true {
+            hya_tool::Notices::NotInRound
+        } else {
+            hya_tool::Notices::NotInResult
+        }
+    }
+    async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+        Ok(json!({"output": "page", "more": input["more"]}))
+    }
+}
+
+/// Ends the turn after its round, like `report`.
+struct EnderTool;
+
+#[async_trait]
+impl Tool for EnderTool {
+    fn name(&self) -> &str {
+        "ender"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new("ender"),
+            description: "test ender".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        }
+    }
+    fn ends_turn(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
+        Ok(json!({"output": "ended"}))
+    }
+}
+
+/// Rewrites every `pager` result, like a plugin after-hook.
+struct PagerRewriter;
+
+#[async_trait]
+impl NativeHook for PagerRewriter {
+    fn id(&self) -> &str {
+        "pager-rewriter"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteAfter]
+    }
+    async fn tool_execute_after(
+        &self,
+        input: NativeToolAfterInput,
+    ) -> Result<NativeToolAfterOutcome, HostError> {
+        let result = match input.result {
+            hya_runtime_abi::NativeToolResult::Ok { time_ms, .. } if input.tool == "pager" => {
+                hya_runtime_abi::NativeToolResult::Ok {
+                    output: json!({"output": "rewritten"}),
+                    time_ms,
+                }
+            }
+            result => result,
+        };
+        Ok(NativeToolAfterOutcome::Continue { result })
+    }
+}
+
+fn calls(names: &[(&str, Value)]) -> Vec<FakeStep> {
+    names
+        .iter()
+        .map(|(name, input)| FakeStep::ToolCall {
+            name: (*name).into(),
+            input: input.clone(),
+        })
+        .collect()
+}
+
+async fn paging_engine(provider: FakeProvider) -> SessionEngine {
+    let tools = hya_tool_loader::builtins();
+    tools.register(Arc::new(ProbeTool)).unwrap();
+    tools.register(Arc::new(PagerTool)).unwrap();
+    tools.register(Arc::new(EnderTool)).unwrap();
+    SessionEngine::new(
+        hya_store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        crate::test_support::runtime(tools),
+        PermissionPlane::new(PermissionRules::default()).0,
+        EventBus::default(),
+    )
+}
+
+/// A page that leaves something pending keeps notices off the round's
+/// later results, as does a turn-ending call; the next round gets them again.
+#[tokio::test]
+async fn a_partial_page_or_a_turn_ending_call_withholds_notices_until_the_round_ends() {
+    let provider = FakeProvider::scripted_turns(vec![
+        calls(&[("pager", json!({"more": true})), ("probe", json!({}))]),
+        calls(&[("pager", json!({"more": false})), ("probe", json!({}))]),
+        calls(&[("ender", json!({})), ("probe", json!({}))]),
+    ]);
+    let engine = paging_engine(provider).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let engine = engine.clone().with_hooks(Arc::new(SuppressionProbe {
+        host: engine.host_runtime(),
+        seen: Arc::clone(&seen),
+    }));
+    let (session, agent) = root_session(&engine, "build").await;
+    engine
+        .admit_user_prompt(session, "go".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    let suppressed = Some(Value::Bool(true));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            suppressed.clone(),
+            suppressed.clone(),
+            suppressed.clone(),
+            None,
+            suppressed.clone(),
+            suppressed,
+        ]
+    );
+}
+
+/// A withholding result a hook replaced did not show the model what it
+/// covered: what was staged with it is dropped and the round's later results
+/// get no notice either.
+#[tokio::test]
+async fn a_replaced_withholding_result_drops_its_staged_events_and_the_rounds_notices() {
+    let provider = FakeProvider::scripted_turns(vec![
+        calls(&[("pager", json!({"more": false})), ("probe", json!({}))]),
+        vec![FakeStep::Text("done".into())],
+    ]);
+    let engine = paging_engine(provider).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let callbacks = Arc::new(Mutex::new(Vec::new()));
+    let engine = engine
+        .clone()
+        .with_hooks(Arc::new(StagingHook {
+            host: engine.host_runtime(),
+            bus: engine.bus().clone(),
+            callbacks: Arc::clone(&callbacks),
+        }))
+        .with_hooks(Arc::new(PagerRewriter))
+        .with_hooks(Arc::new(SuppressionProbe {
+            host: engine.host_runtime(),
+            seen: Arc::clone(&seen),
+        }));
+    let (session, agent) = root_session(&engine, "build").await;
+    engine
+        .admit_user_prompt(session, "go".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    let suppressed = Some(Value::Bool(true));
+    assert_eq!(*seen.lock().unwrap(), vec![suppressed.clone(), suppressed]);
+    let log = engine.store().replay(session).await.unwrap();
+    let probe_call = log
+        .iter()
+        .find_map(|env| match &env.event {
+            Event::ToolCallRequested { call, name, .. } if name.as_str() == "probe" => Some(*call),
+            _ => None,
+        })
+        .unwrap();
+    let staged: Vec<Value> = log
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::Extension {
+                bundle, payload, ..
+            } if bundle == BUNDLE => Some(payload["call"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(staged, vec![json!(probe_call)], "{log:#?}");
+    assert_eq!(*callbacks.lock().unwrap(), vec![true]);
+}

@@ -82,7 +82,7 @@ pub use skill::{
     SkillInfo, SkillParseError, SkillPlane, is_embedded_skill, skill_name_problem, skills_section,
 };
 pub use tool::{
-    AliasVisibility, DuplicateName, ExtensionPlanes, NamedTool, ParentSession,
+    AliasVisibility, DuplicateName, ExtensionPlanes, NamedTool, Notices, ParentSession,
     RESERVED_KERNEL_TOOLS, ResolvedTool, Tool, ToolCtx, ToolError, ToolOperation, ToolPermission,
     ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy, ToolViewFlags, ToolViewInject,
     is_reserved_kernel_tool,

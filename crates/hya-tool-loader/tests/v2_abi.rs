@@ -684,7 +684,14 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         ["hya/observed"]
     );
     assert!(regs.tools[0].ends_turn());
-    assert!(regs.tools[0].suppresses_notices());
+    assert_eq!(
+        regs.tools[0].notices(&json!({"more": true})),
+        hya_tool::Notices::NotInRound
+    );
+    assert_eq!(
+        regs.tools[0].notices(&json!({})),
+        hya_tool::Notices::NotInResult
+    );
 
     // NativeBundleApiHandler
     let api_reply = regs.api_handlers[0]

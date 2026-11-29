@@ -1148,11 +1148,6 @@ async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool:
 async fn steer_hook_stages_ack_and_notifies_after_commit() {
     let (host, root, dm, hook) = steer_fixture().await;
 
-    // `wait` owns its own inbox ack.
-    let output = after_hook_output(&hook, root, "wait").await;
-    assert_eq!(output["output"], "done");
-    assert!(host.staged.lock().unwrap().is_empty());
-
     let output = after_hook_output(&hook, root, "bash").await;
     let text = output["output"].as_str().unwrap();
     assert!(text.contains("[NEW MAIL"), "{text}");

@@ -93,8 +93,8 @@ impl Tool for NativeTool {
         self.inner.ends_turn()
     }
 
-    fn suppresses_notices(&self) -> bool {
-        self.inner.suppresses_notices()
+    fn notices(&self, output: &Value) -> hya_tool::Notices {
+        self.inner.notices(output)
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {

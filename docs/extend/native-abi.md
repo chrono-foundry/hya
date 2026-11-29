@@ -419,7 +419,7 @@ bundle holds a fence on a child session, appends the child's directive with
 | `NativeTurnAdmitInput::actor_claim` | The fence of a bundle-driven turn; `None` for a client turn. |
 | `ToolVisibilityInput::depth` | Parent links between the session and its tree root (`0` for a root session). |
 | `ProjectionReducer::observed_bundles() -> &[&str]` | The host also passes these bundles' events to `apply`, after their own reducer, with `event.bundle` naming the owner. The reducer may fold them only into its own state. |
-| `Tool::suppresses_notices() -> bool` | A call of a tool that returns `true` gets no further `tool.execute.after` notices, whether or not it succeeds (the host sets `steer_suppressed` for the call). |
+| `Tool::notices(output: &Value) -> Notices` | Asked after a successful call. `NotInResult`: the result already shows everything pending, so its `tool.execute.after` hooks add no notice (the host sets `steer_suppressed` for the call). `NotInRound`: the result shows part and leaves the rest to a later call, so no later result of the round gets a notice either. When a hook replaces a `NotInResult` or `NotInRound` result, the events staged with it are dropped and the rest of the round gets no notice. A successful turn-ending call (`Tool::ends_turn`) also suppresses notices for the rest of its round. |
 
 The host records a `native_service` startup-trace mark, with the service
 id, as each native service starts (`HYA_STARTUP_TRACE_FILE`).

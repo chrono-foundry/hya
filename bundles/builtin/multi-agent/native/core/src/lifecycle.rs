@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use hya_proto::ToolSchema;
 use hya_runtime_abi::HostError;
 use hya_tool::tool::obj_schema;
-use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
+use hya_tool::{Notices, Tool, ToolCtx, ToolError, ToolResultPolicy};
 use serde_json::{Value, json};
 
 use crate::model::ReportOutcome;
@@ -202,8 +202,14 @@ impl Tool for WaitTool {
         ToolResultPolicy::SelfBudgeted
     }
 
-    fn suppresses_notices(&self) -> bool {
-        true
+    /// The result shows the mail it acknowledges; a page that leaves mail
+    /// for the next `wait` keeps the round's other results from showing it.
+    fn notices(&self, output: &Value) -> Notices {
+        if output["metadata"]["more_mail"] == true {
+            Notices::NotInRound
+        } else {
+            Notices::NotInResult
+        }
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {

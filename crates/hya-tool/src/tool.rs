@@ -343,6 +343,19 @@ pub enum ToolResultPolicy {
     CodingWithDiff,
 }
 
+/// Notices `tool.execute.after` hooks may add after a call ([`Tool::notices`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Notices {
+    /// Notices may join this result and later ones.
+    #[default]
+    Allowed,
+    /// The result already shows everything pending: no notice joins it.
+    NotInResult,
+    /// The result shows part of what is pending and leaves the rest to a
+    /// later call: no notice joins it or any later result of the round.
+    NotInRound,
+}
+
 /// Model-callable capability: stable name, advertised schema, and async execution.
 ///
 /// Implementations must not assume a particular UI. They assert permissions on
@@ -369,10 +382,10 @@ pub trait Tool: Send + Sync {
     fn ends_turn(&self) -> bool {
         false
     }
-    /// Whether the call's result already shows everything pending, so
-    /// `tool.execute.after` hooks add no further notices to it.
-    fn suppresses_notices(&self) -> bool {
-        false
+    /// Which notices `tool.execute.after` hooks may add after a successful
+    /// call that returned `output`.
+    fn notices(&self, _output: &Value) -> Notices {
+        Notices::Allowed
     }
     /// Run the tool body with validated (or raw) `input` and the call context.
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError>;
@@ -417,8 +430,8 @@ impl Tool for NamedTool {
         self.inner.ends_turn()
     }
 
-    fn suppresses_notices(&self) -> bool {
-        self.inner.suppresses_notices()
+    fn notices(&self, output: &Value) -> Notices {
+        self.inner.notices(output)
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {

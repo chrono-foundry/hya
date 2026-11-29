@@ -401,6 +401,7 @@ impl ToolGate for EngineHarness<'_> {
 impl Harness for EngineHarness<'_> {
     /// Prepare the runtime and reduce context before the next model call.
     async fn before_round(&mut self, projection: &Projection) -> Result<bool, CoreError> {
+        self.tool_state.defer_notices = false;
         let engine = self.engine;
         for entry in &mut self.entries {
             entry.before_round().await?;
