@@ -98,14 +98,15 @@ pub(crate) async fn commit_ending(
     let child = claim.actor_id;
     let (handle, cancel, agent, lease) = {
         let state = team.lock();
-        let slot = state
+        let (slot, lease) = state
             .slots
             .get(&child)
-            .filter(|slot| slot.claim() == Some(claim))
-            .ok_or_else(|| HostError::InvalidInput("episode ownership changed".into()))?;
-        let lease = slot
-            .lease
-            .clone()
+            .and_then(|slot| {
+                Some((
+                    slot,
+                    slot.lease.clone().filter(|lease| lease.claim == claim)?,
+                ))
+            })
             .ok_or_else(|| HostError::InvalidInput("episode ownership changed".into()))?;
         (
             slot.handle.clone(),
