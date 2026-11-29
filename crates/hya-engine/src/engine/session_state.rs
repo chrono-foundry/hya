@@ -322,24 +322,19 @@ impl SessionEngine {
         if depth == 0 {
             return Ok(());
         }
-        self.before_session_close(session, crate::hooks::SessionCloseKind::Delete)
-            .await
+        self.before_session_close(session).await
     }
 
-    /// Run the `session.close.before` hooks for closing `session`'s tree.
+    /// Run the `session.close.before` hooks for deleting `session`'s tree.
     ///
     /// # Errors
     /// [`CoreError::Invalid`] with the refusing hook's reason.
-    pub async fn before_session_close(
-        &self,
-        session: SessionId,
-        kind: crate::hooks::SessionCloseKind,
-    ) -> Result<(), CoreError> {
+    async fn before_session_close(&self, session: SessionId) -> Result<(), CoreError> {
         let Some(hooks) = self.session_hook_dispatcher(session) else {
             return Ok(());
         };
         hooks
-            .session_close(crate::hooks::NativeSessionCloseInput { session, kind })
+            .session_close(crate::hooks::NativeSessionCloseInput { session })
             .await
             .map_err(|error| CoreError::Invalid(error.to_string()))
     }
@@ -349,8 +344,7 @@ impl SessionEngine {
     /// # Errors
     /// Returns store failures.
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
-        self.before_session_close(session, crate::hooks::SessionCloseKind::Delete)
-            .await?;
+        self.before_session_close(session).await?;
         let deleted = self.store.delete_session(session).await?;
         if deleted {
             self.notify_session_lifecycle(session, false).await;

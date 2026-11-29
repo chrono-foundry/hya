@@ -12,7 +12,7 @@ use hya_runtime_abi::{
     NativeMessageUserBeforeInput, NativeSessionCloseInput, NativeSessionLifecycleInput,
     NativeSessionRestoreInput, NativeStreamPermit, NativeStreamPermitInput, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolResult, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
-    NativeTurnStopInput, SessionCloseKind, ToolVisibilityInput, ToolVisibilityOutcome,
+    NativeTurnStopInput, ToolVisibilityInput, ToolVisibilityOutcome,
 };
 
 use crate::contract::SPAWN_POINT;
@@ -232,27 +232,19 @@ impl NativeHook for MultiAgentHooks {
             return self.supervisor.teardown_root(root).await;
         }
         let team = store::team(host.as_ref(), root).await?;
-        let live = team
+        let registered = team
             .roster
             .values()
-            .any(|entry| entry.session == input.session);
-        let registered = live
-            || team
-                .archived
-                .values()
-                .any(|entry| entry.session == input.session);
-        match input.kind {
-            SessionCloseKind::Delete if registered => Err(HostError::InvalidInput(
+            .map(|entry| entry.session)
+            .chain(team.archived.values().map(|entry| entry.session))
+            .any(|session| session == input.session);
+        if registered {
+            return Err(HostError::InvalidInput(
                 "cannot delete a team member session; archive the subagent or delete the root"
                     .into(),
-            )),
-            SessionCloseKind::Archive if live => self
-                .supervisor
-                .archive_member_for_user(root, &input.session.to_string())
-                .await
-                .map(drop),
-            _ => Ok(()),
+            ));
         }
+        Ok(())
     }
 
     async fn headless_run(

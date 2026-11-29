@@ -4,7 +4,7 @@
 //! [`SessionEngine::host_runtime`] hands it to engine fixtures and to the
 //! `hya-app` host runtime, which delegates its session-tree calls here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -18,8 +18,8 @@ use hya_runtime_abi::{
     BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind, HostBundleStorage,
     HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry, HostModelCaller,
     HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest, ModelCallResponse,
-    ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta, SessionTreeArchive,
-    TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
+    ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta, TurnOutcome,
+    TurnSpawnRequest, TurnStartRequest, TurnStatus,
 };
 use hya_store::{BundleClaim, SessionStore};
 use hya_tool::{AgentDef, SkillCatalogEntry};
@@ -148,50 +148,29 @@ pub(crate) struct EngineHostRuntime {
     pub(crate) turn_gate: Arc<TurnGate>,
 }
 
-struct SessionTreeSnapshot {
-    root_exists: bool,
-    children: HashMap<SessionId, Vec<SessionId>>,
-    archived: HashSet<SessionId>,
-}
-
-impl SessionTreeSnapshot {
-    fn children(&self, parent: SessionId) -> &[SessionId] {
-        self.children.get(&parent).map_or(&[], Vec::as_slice)
-    }
-}
-
 impl EngineHostRuntime {
-    async fn read_tree(&self, root: SessionId) -> Result<SessionTreeSnapshot, HostError> {
+    /// Direct children of each session in `root`'s tree, in creation order.
+    async fn read_tree(
+        &self,
+        root: SessionId,
+    ) -> Result<HashMap<SessionId, Vec<SessionId>>, HostError> {
         let events = self
             .store
             .replay_tree(root)
             .await
             .map_err(|error| HostError::Storage(error.to_string()))?;
-        let mut tree = SessionTreeSnapshot {
-            root_exists: false,
-            children: HashMap::new(),
-            archived: HashSet::new(),
-        };
+        let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
         for envelope in events {
-            match envelope.event {
-                Event::SessionCreated {
-                    session, parent, ..
-                } => {
-                    tree.root_exists |= session == root;
-                    if let Some(parent) = parent {
-                        tree.children.entry(parent).or_default().push(session);
-                    }
-                }
-                Event::SessionArchived { session, .. } => {
-                    tree.archived.insert(session);
-                }
-                Event::SessionUnarchived { session } => {
-                    tree.archived.remove(&session);
-                }
-                _ => {}
+            if let Event::SessionCreated {
+                session,
+                parent: Some(parent),
+                ..
+            } = envelope.event
+            {
+                children.entry(parent).or_default().push(session);
             }
         }
-        Ok(tree)
+        Ok(children)
     }
 }
 
@@ -586,59 +565,11 @@ impl HostTurnRunner for EngineHostRuntime {
     }
 
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        Ok(self.read_tree(parent).await?.children(parent).to_vec())
-    }
-
-    async fn archive_session_tree(
-        &self,
-        session: SessionId,
-    ) -> Result<SessionTreeArchive, HostError> {
-        let tree = self.read_tree(session).await?;
-        if !tree.root_exists {
-            return Err(HostError::NotFound(format!(
-                "session `{session}` was not found"
-            )));
-        }
-        let mut sessions = vec![session];
-        let mut index = 0;
-        while index < sessions.len() {
-            sessions.extend_from_slice(tree.children(sessions[index]));
-            index += 1;
-        }
-
-        let mut descendants = Vec::new();
-        let mut events = Vec::new();
-        let stamp = serde_json::Number::from(now_millis().max(1));
-        // Walking in reverse visits descendants before their parent.
-        for current in sessions.into_iter().rev() {
-            if tree.archived.contains(&current) {
-                continue;
-            }
-            events.push((
-                current,
-                Event::SessionArchived {
-                    session: current,
-                    archived: stamp.clone(),
-                },
-            ));
-            if current != session {
-                descendants.push(current);
-            }
-        }
-        if !events.is_empty() {
-            let envelopes = self
-                .store
-                .append_events_batch(events)
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            for envelope in envelopes {
-                self.bus.publish(envelope);
-            }
-        }
-        Ok(SessionTreeArchive {
-            cancelled_turn: false,
-            descendants,
-        })
+        Ok(self
+            .read_tree(parent)
+            .await?
+            .remove(&parent)
+            .unwrap_or_default())
     }
 
     async fn run_turn(
@@ -904,7 +835,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn session_tree_lists_direct_children_and_archives_the_subtree() {
+    async fn session_tree_lists_direct_children() {
         let store = SessionStore::connect_memory().await.unwrap();
         let (permission, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
@@ -937,32 +868,7 @@ mod tests {
             vec![child, sibling]
         );
         assert_eq!(turns.list_child_sessions(child).await.unwrap(), vec![leaf]);
-        assert_eq!(
-            turns.archive_session_tree(child).await.unwrap(),
-            SessionTreeArchive {
-                cancelled_turn: false,
-                descendants: vec![leaf]
-            },
-        );
-        for (session, archived) in [(root, false), (child, true), (leaf, true), (sibling, false)] {
-            assert_eq!(
-                engine
-                    .read_projection_shared(session)
-                    .await
-                    .unwrap()
-                    .session
-                    .is_archived(),
-                archived
-            );
-        }
-        assert_eq!(
-            turns.list_child_sessions(root).await.unwrap(),
-            vec![child, sibling]
-        );
-        assert_eq!(
-            turns.archive_session_tree(child).await.unwrap(),
-            SessionTreeArchive::default()
-        );
+        assert!(turns.list_child_sessions(leaf).await.unwrap().is_empty());
     }
 
     #[tokio::test]

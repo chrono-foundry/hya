@@ -640,18 +640,10 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         .is_err()
     );
     assert!(matches!(
-        hook.session_close(hya_runtime_abi::NativeSessionCloseInput {
-            session,
-            kind: hya_runtime_abi::SessionCloseKind::Delete,
-        })
+        hook.session_close(hya_runtime_abi::NativeSessionCloseInput { session })
         .await,
-        Err(HostError::PermissionDenied(_))
+        Err(HostError::PermissionDenied(message)) if message == format!("probe refuses {session}")
     ));
-    hook.session_close(hya_runtime_abi::NativeSessionCloseInput {
-        session,
-        kind: hya_runtime_abi::SessionCloseKind::Archive,
-    })
-    .await?;
     assert_eq!(
         hook.headless_run(hya_runtime_abi::NativeHeadlessRunInput {
             session,

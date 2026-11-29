@@ -38,9 +38,9 @@ pub use extensions::{
     NativeStreamPermit, NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
     NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput, ProjectionReducer,
-    ServiceHealth, SessionCloseKind, ToolOutputOverride, ToolVisibilityInput,
-    ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandleAdapter, UriSchemaHandler,
-    adapt_uri_schema_handler, is_declared_hook_point,
+    ServiceHealth, ToolOutputOverride, ToolVisibilityInput, ToolVisibilityOutcome, UriContent,
+    UriResolveCtx, UriSchemaHandleAdapter, UriSchemaHandler, adapt_uri_schema_handler,
+    is_declared_hook_point,
 };
 pub use host::{
     AgentModelRequest, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
@@ -49,8 +49,8 @@ pub use host::{
     HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest, ModelCallResponse,
     ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, ResolvedModelRoute,
     ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot, SessionListFilter,
-    SessionSummaryMeta, SessionTreeArchive, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome,
-    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    SessionSummaryMeta, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest,
+    TurnStart, TurnStartRequest, TurnStatus,
 };
 /// HTTP method and mount scope of a [`NativeApiEndpoint`].
 pub use hya_bundle::{ApiMethod, ApiScope};

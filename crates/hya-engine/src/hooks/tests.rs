@@ -353,10 +353,7 @@ async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
     );
 
     let refused = chain
-        .session_close(NativeSessionCloseInput {
-            session,
-            kind: SessionCloseKind::Delete,
-        })
+        .session_close(NativeSessionCloseInput { session })
         .await;
     assert_eq!(
         refused,

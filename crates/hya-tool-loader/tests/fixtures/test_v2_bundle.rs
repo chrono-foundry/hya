@@ -15,7 +15,7 @@ use hya_runtime_abi::{
     NativeCompactionBeforeInput, NativeCompactionDecision, NativeDriver, NativeHeadlessRunInput,
     NativeHook, NativeService, NativeSessionCloseInput, NativeSessionRestoreInput,
     NativeStreamPermit, NativeStreamPermitInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
-    NativeTurnStopInput, ProjectionReducer, ServiceHealth, SessionCloseKind, ToolVisibilityInput,
+    NativeTurnStopInput, ProjectionReducer, ServiceHealth, ToolVisibilityInput,
     ToolVisibilityOutcome, TurnStart, TurnStartRequest, UriContent, UriResolveCtx,
     UriSchemaHandler,
 };
@@ -178,10 +178,10 @@ impl NativeHook for TestV2Hook {
 
     async fn session_close(&self, input: NativeSessionCloseInput) -> Result<(), HostError> {
         tokio::task::yield_now().await;
-        match input.kind {
-            SessionCloseKind::Delete => Err(HostError::PermissionDenied("probe refuses".into())),
-            SessionCloseKind::Archive => Ok(()),
-        }
+        Err(HostError::PermissionDenied(format!(
+            "probe refuses {}",
+            input.session
+        )))
     }
 
     async fn headless_run(

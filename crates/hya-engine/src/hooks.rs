@@ -24,7 +24,7 @@ pub use hya_runtime_abi::{
     NativeSessionLifecycleInput, NativeSessionRestoreInput, NativeStreamPermit,
     NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult, NativeTurnStopInput,
-    SessionCloseKind, ToolVisibilityInput, ToolVisibilityOutcome,
+    ToolVisibilityInput, ToolVisibilityOutcome,
 };
 
 /// Classification of a pre-stream provider failure, carried to

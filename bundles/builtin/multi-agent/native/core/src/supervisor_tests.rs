@@ -7,8 +7,7 @@ use hya_proto::{AgentName, Event, FinishCause, ModelRef, Role, SessionId};
 use hya_runtime_abi::{
     HeadlessRunPhase, NativeHeadlessRunInput, NativeHook as _, NativeSessionCloseInput,
     NativeSessionRestoreInput, NativeStreamPermitInput, NativeTurnAdmitInput,
-    NativeTurnAdmitOutcome, NativeTurnStopInput, SessionCloseKind, ToolVisibilityInput,
-    ToolVisibilityOutcome,
+    NativeTurnAdmitOutcome, NativeTurnStopInput, ToolVisibilityInput, ToolVisibilityOutcome,
 };
 use serde_json::json;
 
@@ -448,7 +447,6 @@ async fn closing_refuses_member_deletion_and_tears_down_the_root_team() {
     let refused = hooks
         .session_close(NativeSessionCloseInput {
             session: member.session,
-            kind: SessionCloseKind::Delete,
         })
         .await
         .unwrap_err();
@@ -467,10 +465,7 @@ async fn closing_refuses_member_deletion_and_tears_down_the_root_team() {
         let close = Arc::clone(&hooks);
         tokio::spawn(async move {
             close
-                .session_close(NativeSessionCloseInput {
-                    session: root,
-                    kind: SessionCloseKind::Delete,
-                })
+                .session_close(NativeSessionCloseInput { session: root })
                 .await
         })
     };

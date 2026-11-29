@@ -27,8 +27,8 @@ use hya_runtime_abi::{
     HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
     ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
     NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate, ScopeCatalogSnapshot,
-    SessionCloseKind, SessionListFilter, SessionSummaryMeta, SessionTreeArchive, TurnOutcome,
-    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStart,
+    TurnStartRequest, TurnStatus,
 };
 use hya_store::SessionStore;
 use hya_tool::{AgentDef, SkillCatalogEntry};
@@ -1029,22 +1029,6 @@ impl HostTurnRunner for AppHostRuntime {
                 .host_runtime()
                 .turn_runner()
                 .list_child_sessions(parent)
-                .await
-        })
-        .await
-    }
-
-    async fn archive_session_tree(&self, root: SessionId) -> Result<SessionTreeArchive, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            engine
-                .before_session_close(root, SessionCloseKind::Archive)
-                .await
-                .map_err(map_core_error)?;
-            engine
-                .host_runtime()
-                .turn_runner()
-                .archive_session_tree(root)
                 .await
         })
         .await

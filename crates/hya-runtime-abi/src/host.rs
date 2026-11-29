@@ -514,15 +514,6 @@ pub struct TurnRouteOutcome {
     pub failure_class: TurnRouteFailureClass,
 }
 
-/// Result of archiving a session subtree.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SessionTreeArchive {
-    /// Whether an active turn of the requested session was cancelled.
-    pub cancelled_turn: bool,
-    /// Sessions newly archived below the requested session, descendants first.
-    pub descendants: Vec<SessionId>,
-}
-
 /// Session creation and turn-driving capability without linking `hya-engine`.
 #[async_trait]
 pub trait HostTurnRunner: Send + Sync {
@@ -531,14 +522,6 @@ pub trait HostTurnRunner: Send + Sync {
 
     /// Return direct child IDs in creation order, including archived children.
     async fn list_child_sessions(&self, _parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        Err(HostError::Unavailable("session tree is unavailable".into()))
-    }
-
-    /// Archive this session and its descendants.
-    async fn archive_session_tree(
-        &self,
-        _root: SessionId,
-    ) -> Result<SessionTreeArchive, HostError> {
         Err(HostError::Unavailable("session tree is unavailable".into()))
     }
 
