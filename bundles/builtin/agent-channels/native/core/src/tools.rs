@@ -1,26 +1,32 @@
 //! Model-facing tools exported by `hya/agent-channels`:
-//! `send`, `list_channel`, `report`, and mail-aware `wait`.
+//! `send` and `list_channel` (`report` and `wait` belong to `hya/multi-agent`).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{ChannelKind, MailEndpoint, MailKind, ToolSchema};
+use hya_proto::{SessionId, ToolSchema};
+
+use crate::mail::{ChannelKind, MailEndpoint, MailKind};
+use hya_runtime_abi::{HostError, HostRuntime};
 use hya_tool::tool::obj_schema;
-use hya_tool::{
-    LifecyclePlane, MailboxError, MailboxPlane, ReportOutcome, Tool, ToolCtx, ToolError,
-};
+use hya_tool::{Tool, ToolCtx, ToolError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::service::{AgentChannelsService, host_error_to_tool_error};
 
-fn channel_error(error: MailboxError) -> ToolError {
-    match error {
-        MailboxError::Unavailable => {
-            ToolError::Other("mailbox is only available inside a running team".to_string())
-        }
-        error => error.into(),
-    }
+/// The started service's host runtime and the calling session.
+fn team_session(
+    service: &AgentChannelsService,
+    ctx: &ToolCtx,
+) -> Result<(Arc<dyn HostRuntime>, SessionId), ToolError> {
+    let session = ctx
+        .session
+        .ok_or_else(|| HostError::Unavailable("no team session".to_string()));
+    service
+        .runtime()
+        .and_then(|runtime| Ok((runtime, session?)))
+        .map_err(host_error_to_tool_error)
 }
 
 /// Send mail on a channel, peer DM, or default role channel (`send`).
@@ -29,8 +35,7 @@ pub struct SendTool {
 }
 
 impl SendTool {
-    /// Create a `send` tool backed by `service` (with [`hya_tool::MailboxPlane`] fallback
-    /// for disconnected unit-test harnesses).
+    /// Create a `send` tool backed by `service`.
     #[must_use]
     pub fn new(service: Arc<AgentChannelsService>) -> Self {
         Self { service }
@@ -59,6 +64,41 @@ fn send_endpoint(raw: &str) -> Option<MailEndpoint> {
         return Some(MailEndpoint::Channel(raw.to_string()));
     }
     Some(MailEndpoint::Handle(raw.to_string()))
+}
+
+#[derive(Deserialize)]
+struct Receipt {
+    from: String,
+    to: MailEndpoint,
+    recipients: usize,
+}
+
+/// The default channel: the unit group `session` leads (an announcement),
+/// else its parent.
+async fn default_endpoint(
+    runtime: &dyn HostRuntime,
+    session: SessionId,
+) -> Result<(MailEndpoint, MailKind), HostError> {
+    let root = AgentChannelsService::team_root(runtime, session).await?;
+    let from = AgentChannelsService::resolve_handle(runtime, root, session).await?;
+    let projection = runtime.session_store().read_projection(root).await?;
+    let group = crate::model::team_projection(&projection)?
+        .channels
+        .into_iter()
+        .find(|(_, channel)| {
+            channel.kind == ChannelKind::Group && channel.unit.as_deref() == Some(from.as_str())
+        })
+        .map(|(id, _)| id);
+    if let Some(group) = group {
+        return Ok((MailEndpoint::Channel(group), MailKind::Announcement));
+    }
+    match crate::model::scope::parent_path(&from) {
+        Some(parent) => Ok((MailEndpoint::Handle(parent.to_string()), MailKind::Message)),
+        None => Err(HostError::InvalidInput(
+            "no default channel: you neither lead a unit nor report to one; address a channel explicitly with `#channel` or a peer handle"
+                .to_string(),
+        )),
+    }
 }
 
 fn send_address(endpoint: &MailEndpoint) -> String {
@@ -98,48 +138,28 @@ impl Tool for SendTool {
         if input.body.trim().is_empty() {
             return Err(ToolError::Input("message body is empty".to_string()));
         }
-        let mailbox = ctx
-            .extension::<MailboxPlane>()
-            .cloned()
-            .unwrap_or_else(MailboxPlane::disconnected);
-        let receipt = if let Ok(runtime) = self.service.runtime() {
-            let session = ctx.session.ok_or_else(|| {
-                ToolError::Other("mailbox is only available inside a running team".to_string())
-            })?;
-            let policy = mailbox.channel_policy().ok_or_else(|| {
-                ToolError::Input("channel policy snapshot missing for admitted send".to_string())
-            })?;
-            let claim = ctx.operation.actor_claim();
-            match send_endpoint(&input.channel) {
-                Some(endpoint) => AgentChannelsService::send(
-                    runtime.as_ref(),
-                    session,
-                    endpoint,
-                    MailKind::Message,
-                    input.body,
-                    claim,
-                    Some(policy),
-                    false,
-                )
+        let (runtime, session) = team_session(&self.service, ctx)?;
+        let (to, kind) = match send_endpoint(&input.channel) {
+            Some(endpoint) => (endpoint, MailKind::Message),
+            None => default_endpoint(runtime.as_ref(), session)
                 .await
                 .map_err(host_error_to_tool_error)?,
-                None => AgentChannelsService::send_default(
-                    runtime.as_ref(),
-                    session,
-                    input.body,
-                    claim,
-                    Some(policy),
-                )
-                .await
-                .map_err(host_error_to_tool_error)?,
-            }
-        } else {
-            match send_endpoint(&input.channel) {
-                Some(endpoint) => mailbox.send(endpoint, MailKind::Message, input.body).await,
-                None => mailbox.send_default(input.body).await,
-            }
-            .map_err(channel_error)?
         };
+        let reply = crate::send::send(
+            runtime.as_ref(),
+            session,
+            crate::send::SendRequest {
+                to: send_address(&to),
+                kind,
+                body: input.body,
+                user_steer: false,
+                harness: false,
+            },
+        )
+        .await
+        .map_err(host_error_to_tool_error)?;
+        let receipt: Receipt = serde_json::from_value(reply)
+            .map_err(|error| ToolError::Other(format!("send receipt: {error}")))?;
         let address = send_address(&receipt.to);
         Ok(json!({
             "title": format!("Sent to {address}"),
@@ -165,8 +185,7 @@ pub struct ListChannelTool {
 }
 
 impl ListChannelTool {
-    /// Create a `list_channel` tool backed by `service` (with [`hya_tool::MailboxPlane`]
-    /// fallback for disconnected unit-test harnesses).
+    /// Create a `list_channel` tool backed by `service`.
     #[must_use]
     pub fn new(service: Arc<AgentChannelsService>) -> Self {
         Self { service }
@@ -195,26 +214,13 @@ impl Tool for ListChannelTool {
     }
 
     async fn execute(&self, ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        let (rows, team) = if let Ok(runtime) = self.service.runtime() {
-            let session = ctx.session.ok_or_else(|| {
-                ToolError::Other("mailbox is only available inside a running team".to_string())
-            })?;
-            let rows = AgentChannelsService::list_channels(runtime.as_ref(), session)
-                .await
-                .map_err(host_error_to_tool_error)?;
-            let team = AgentChannelsService::team_status(runtime.as_ref(), session)
-                .await
-                .map_err(host_error_to_tool_error)?;
-            (rows, team)
-        } else {
-            let mailbox = ctx
-                .extension::<MailboxPlane>()
-                .cloned()
-                .unwrap_or_else(MailboxPlane::disconnected);
-            let rows = mailbox.list_channels().await.map_err(channel_error)?;
-            let team = mailbox.team_status().await.map_err(channel_error)?;
-            (rows, team)
-        };
+        let (runtime, session) = team_session(&self.service, ctx)?;
+        let rows = AgentChannelsService::list_channels(runtime.as_ref(), session)
+            .await
+            .map_err(host_error_to_tool_error)?;
+        let team = AgentChannelsService::team_status(runtime.as_ref(), session)
+            .await
+            .map_err(host_error_to_tool_error)?;
         let rendered: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -250,7 +256,7 @@ impl Tool for ListChannelTool {
                 };
                 format!(
                     "  {} · {} · {freshness}",
-                    hya_proto::scope::leaf(&row.handle),
+                    crate::model::scope::leaf(&row.handle),
                     row.status
                 )
             })
@@ -292,56 +298,5 @@ impl Tool for ListChannelTool {
             );
         }
         Ok(result)
-    }
-}
-
-/// Terminal subagent report tool (`report`, ADR-0015).
-pub struct ReportTool;
-
-#[async_trait]
-impl Tool for ReportTool {
-    fn name(&self) -> &str {
-        "report"
-    }
-
-    fn schema(&self) -> ToolSchema {
-        obj_schema(
-            "report",
-            "Submit your terminal report; it takes effect when this turn ends. The engine checks you have no unread mail and no live children (answer or archive them first). Submission ends your turn right after this tool round (no further model call). The engine then rechecks the gate, writes your state handoff, delivers the report to your parent, and archives you. If new mail, a live subagent, or a changed episode prevents archive, you receive a harness notice and must report again after handling it. Call it once per turn. Ending your turn with a final answer and no `report` submits that answer the same way with outcome `done`. Mail from your parent can wake you after archive for a new episode with that handoff context.",
-            json!({
-                "result": {
-                    "type": "string",
-                    "description": "The result summary your parent receives"
-                },
-                "outcome": {
-                    "type": "string",
-                    "enum": ["done", "failed"],
-                    "description": "Whether the task succeeded (default done)"
-                }
-            }),
-            &["result"],
-        )
-    }
-
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let result = input
-            .get("result")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| ToolError::Input("report requires a non-empty result".to_string()))?;
-        let outcome = match input.get("outcome").and_then(Value::as_str) {
-            Some("failed") => ReportOutcome::Failed,
-            _ => ReportOutcome::Done,
-        };
-        let lifecycle = ctx
-            .extension::<LifecyclePlane>()
-            .cloned()
-            .unwrap_or_else(LifecyclePlane::disconnected);
-        lifecycle.report(outcome, result).await?;
-        Ok(json!({
-            "title": "Report submitted",
-            "output": "Report submitted; it takes effect when this turn ends. If new mail or a live subagent prevents it, you will receive a harness notice and must report again. After archive, mail from your parent can wake you for a new episode with your state handoff.",
-        }))
     }
 }

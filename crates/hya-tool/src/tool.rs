@@ -29,6 +29,27 @@ pub fn is_reserved_kernel_tool(name: &str) -> bool {
     RESERVED_KERNEL_TOOLS.contains(&name)
 }
 
+/// The standard tool no contributed alias may mask, whoever registers it.
+const PROTECTED_STANDARD_TOOL: &str = "read";
+
+/// Source files of this crate whose types cross the Native ABI v2 boundary
+/// (every file a [`ToolCtx`] field type, or a type such a field holds or
+/// returns, lives in); `hya-runtime-abi` hashes them into its lockstep digest.
+#[doc(hidden)]
+pub const NATIVE_ABI_SOURCES: &[&[u8]] = &[
+    include_bytes!("tool.rs"),
+    include_bytes!("handle/plane.rs"),
+    include_bytes!("handle/router.rs"),
+    // `HandleError` (`DynamicUriHandler`'s error) and the `HandleScheme` it holds.
+    include_bytes!("handle/mod.rs"),
+    include_bytes!("handle/reference.rs"),
+    include_bytes!("deadline.rs"),
+    include_bytes!("skill.rs"),
+    include_bytes!("permission.rs"),
+    include_bytes!("interaction.rs"),
+    include_bytes!("nested.rs"),
+];
+
 /// Registry rejected a registration because the name (or alias) is already taken
 /// or permanently reserved by the kernel.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -98,12 +119,9 @@ impl ErasedPlane {
 
 /// Type-indexed container of optional domain planes attached to [`ToolCtx`].
 ///
-/// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Extension bundles and
-/// host adapters attach domain planes (such as [`crate::SpawnerPlane`],
-/// [`crate::MailboxPlane`], [`crate::LifecyclePlane`], [`crate::WorkflowPlane`],
-/// [`crate::ProjectActivityPlane`], [`crate::LspPlane`], [`crate::FormatterPlane`],
-/// agent rosters, or [`ParentSession`]) without coupling [`ToolCtx`] to domain
-/// subsystems (ADR-0039).
+/// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Host adapters attach
+/// planes by type (such as [`ParentSession`]) so tools can read host state
+/// that [`ToolCtx`] does not name (ADR-0039).
 #[derive(Clone, Default)]
 pub struct ExtensionPlanes {
     planes: Option<Arc<BTreeMap<String, Arc<ErasedPlane>>>>,
@@ -206,6 +224,9 @@ pub struct ToolCtx {
     pub nested: crate::NestedToolPlane,
     /// Optional domain planes attached by extension bundles and host adapters.
     pub extensions: ExtensionPlanes,
+    /// Guidance layer of the calling turn's system prompt (for example the
+    /// project's `AGENTS.md`), for turns the call starts on its behalf.
+    pub guidance: Option<Arc<str>>,
 }
 
 impl ToolCtx {
@@ -227,6 +248,7 @@ impl ToolCtx {
             schemas: UriSchemaPlane::default(),
             nested: crate::NestedToolPlane::disconnected(),
             extensions: ExtensionPlanes::default(),
+            guidance: None,
         }
     }
 
@@ -341,6 +363,19 @@ pub enum ToolResultPolicy {
     CodingWithDiff,
 }
 
+/// Notices `tool.execute.after` hooks may add after a call ([`Tool::notices`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Notices {
+    /// Notices may join this result and later ones.
+    #[default]
+    Allowed,
+    /// The result already shows everything pending: no notice joins it.
+    NotInResult,
+    /// The result shows part of what is pending and leaves the rest to a
+    /// later call: no notice joins it or any later result of the round.
+    NotInRound,
+}
+
 /// Model-callable capability: stable name, advertised schema, and async execution.
 ///
 /// Implementations must not assume a particular UI. They assert permissions on
@@ -359,6 +394,18 @@ pub trait Tool: Send + Sync {
     /// method explicitly rather than relying on their name.
     fn result_policy(&self) -> ToolResultPolicy {
         ToolResultPolicy::Default
+    }
+    /// Whether a successful invocation ends the turn after all calls in the round.
+    ///
+    /// When offered to the model, a turn-ending tool can also be named in
+    /// deadline notices as the way to deliver the result.
+    fn ends_turn(&self) -> bool {
+        false
+    }
+    /// Which notices `tool.execute.after` hooks may add after a successful
+    /// call that returned `output`.
+    fn notices(&self, _output: &Value) -> Notices {
+        Notices::Allowed
     }
     /// Run the tool body with validated (or raw) `input` and the call context.
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError>;
@@ -397,6 +444,14 @@ impl Tool for NamedTool {
 
     fn result_policy(&self) -> ToolResultPolicy {
         self.inner.result_policy()
+    }
+
+    fn ends_turn(&self) -> bool {
+        self.inner.ends_turn()
+    }
+
+    fn notices(&self, output: &Value) -> Notices {
+        self.inner.notices(output)
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
@@ -544,6 +599,30 @@ pub enum AliasVisibility {
     Public,
 }
 
+/// How the resource-view compiler places a tool in agent views: the `view`
+/// block of the tool's bundle descriptor.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolViewFlags {
+    /// Add the tool to views whose `resource_view.allow` does not select it.
+    #[serde(default)]
+    pub inject: Option<ToolViewInject>,
+    /// A `resource_view.deny` that names the tool is a manifest error.
+    #[serde(default)]
+    pub undeniable: bool,
+}
+
+/// Which agent views [`ToolViewFlags::inject`] adds a tool to.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolViewInject {
+    /// Every agent view.
+    Always,
+    /// Views of agents that may spawn someone. Other agents never see the
+    /// tool, not even through an explicit `allow`.
+    SpawnRights,
+}
+
 #[derive(Clone, Default)]
 struct ToolRegistryInner {
     tools: HashMap<String, ResolvedTool>,
@@ -551,6 +630,18 @@ struct ToolRegistryInner {
     dispatch_identities: HashMap<String, [u8; 32]>,
     advertised_aliases: BTreeSet<String>,
     bundle_origins: HashMap<String, &'static str>,
+    /// Canonical builtin name → its line in the system prompt's `<tools>` list.
+    prompt_lines: HashMap<String, String>,
+    /// Canonical builtin name → its non-default [`ToolViewFlags`].
+    view_flags: HashMap<String, ToolViewFlags>,
+    /// Replacements for the kernel prompt's file-operations rule, in
+    /// registration order: the canonical tools that enable one, and its text.
+    file_operations_rules: Vec<(Vec<String>, String)>,
+    /// Canonical builtins registered as protected: no contributed alias may
+    /// mask them.
+    protected: BTreeSet<String>,
+    /// Canonical builtin name → the bundle whose same-named tool it replaces.
+    overrides: HashMap<String, String>,
 }
 
 /// Immutable, lock-free tool view retained by an admitted turn.
@@ -640,7 +731,7 @@ impl ToolRegistry {
     }
 
     /// Compare a candidate with a frozen view by names, permission classes,
-    /// aliases, and executor identity.
+    /// aliases, executor identity, and prompt text.
     #[must_use]
     pub fn logically_matches(&self, snapshot: &ToolRegistrySnapshot) -> bool {
         let candidate = self.read();
@@ -648,6 +739,11 @@ impl ToolRegistry {
             && maps_match(&candidate.aliases, &snapshot.inner.aliases)
             && candidate.dispatch_identities == snapshot.inner.dispatch_identities
             && candidate.bundle_origins == snapshot.inner.bundle_origins
+            && candidate.prompt_lines == snapshot.inner.prompt_lines
+            && candidate.view_flags == snapshot.inner.view_flags
+            && candidate.file_operations_rules == snapshot.inner.file_operations_rules
+            && candidate.protected == snapshot.inner.protected
+            && candidate.overrides == snapshot.inner.overrides
     }
 
     /// Register a tool on this candidate builder through a shared reference.
@@ -745,6 +841,13 @@ impl ToolRegistry {
         self.read().bundle_origins.get(canonical).copied()
     }
 
+    /// The bundle whose same-named tool the registered builtin `canonical`
+    /// declares it replaces (its descriptor's `overrides`).
+    #[must_use]
+    pub fn declared_override(&self, canonical: &str) -> Option<String> {
+        self.read().overrides.get(canonical).cloned()
+    }
+
     /// Resolve name or alias to the full [`ResolvedTool`] (tool + permission class).
     #[must_use]
     pub fn resolve(&self, name: &str) -> Option<ResolvedTool> {
@@ -756,12 +859,23 @@ impl ToolRegistry {
             .cloned()
     }
 
-    /// Remove a canonical tool and every alias that pointed at it.
+    /// Remove a canonical tool, every alias that pointed at it, and its name
+    /// from the file-operations rules (a rule left naming no tool goes too).
     pub fn remove(&self, name: &str) {
         let mut inner = self.write();
         if inner.tools.remove(name).is_some() {
             inner.dispatch_identities.remove(name);
             inner.bundle_origins.remove(name);
+            inner.prompt_lines.remove(name);
+            inner.view_flags.remove(name);
+            inner.protected.remove(name);
+            inner.overrides.remove(name);
+            for (tools, _) in &mut inner.file_operations_rules {
+                tools.retain(|tool| tool != name);
+            }
+            inner
+                .file_operations_rules
+                .retain(|(tools, _)| !tools.is_empty());
         }
         inner
             .aliases
@@ -787,7 +901,10 @@ impl ToolRegistry {
         schemas
     }
 
-    /// Register a native builtin with its dispatch identity, origin, and aliases.
+    /// Register a native builtin with its dispatch identity, origin, aliases,
+    /// and the line the system prompt's `<tools>` list shows for it (`prompt`,
+    /// the text after `- <name>: `; a tool without one is listed by its
+    /// schema only).
     ///
     /// # Panics
     ///
@@ -800,6 +917,7 @@ impl ToolRegistry {
         permission: ToolPermission,
         aliases: impl IntoIterator<Item = (&'a str, AliasVisibility)>,
         origin: &'static str,
+        prompt: Option<&str>,
     ) {
         let name = tool.name().to_string();
         assert!(
@@ -821,6 +939,9 @@ impl ToolRegistry {
         if let Some(identity) = builtin_dispatch_identity(&name) {
             inner.dispatch_identities.insert(name.clone(), identity);
         }
+        if let Some(prompt) = prompt {
+            inner.prompt_lines.insert(name.clone(), prompt.to_string());
+        }
         inner.bundle_origins.insert(name, origin);
         for (alias, visibility) in aliases {
             assert!(
@@ -836,12 +957,49 @@ impl ToolRegistry {
             );
             assert!(
                 replaced.is_none() && !inner.tools.contains_key(alias),
-                "duplicate tool-family preset alias `{alias}`"
+                "duplicate built-in tool alias `{alias}`"
             );
             if visibility == AliasVisibility::Public {
                 inner.advertised_aliases.insert(alias.to_string());
             }
         }
+    }
+
+    /// Record the [`ToolViewFlags`] of the registered builtin `canonical`.
+    #[doc(hidden)]
+    pub fn set_view_flags(&self, canonical: &str, flags: ToolViewFlags) {
+        let mut inner = self.write();
+        if flags == ToolViewFlags::default() {
+            inner.view_flags.remove(canonical);
+        } else {
+            inner.view_flags.insert(canonical.to_string(), flags);
+        }
+    }
+
+    /// Mark the registered builtin `canonical` as protected: no contributed
+    /// alias may mask it.
+    #[doc(hidden)]
+    pub fn set_protected(&self, canonical: &str) {
+        self.write().protected.insert(canonical.to_string());
+    }
+
+    /// Record that the registered builtin `canonical` replaces the same-named
+    /// tool of bundle `target`.
+    #[doc(hidden)]
+    pub fn set_overrides(&self, canonical: &str, target: &str) {
+        self.write()
+            .overrides
+            .insert(canonical.to_string(), target.to_string());
+    }
+
+    /// Record a loaded bundle's replacement for the kernel prompt's
+    /// file-operations rule: `text` applies to a round that offers one of
+    /// `tools`. The first recorded rule that applies wins.
+    #[doc(hidden)]
+    pub fn add_file_operations_rule(&self, tools: Vec<String>, text: &str) {
+        self.write()
+            .file_operations_rules
+            .push((tools, text.to_string()));
     }
 }
 
@@ -904,6 +1062,41 @@ impl ToolRegistrySnapshot {
             .iter()
             .map(|(name, resolved)| (name.clone(), resolved.clone()))
             .collect()
+    }
+
+    /// The `<tools>` line recorded with `canonical`'s registration.
+    #[must_use]
+    pub fn prompt_line(&self, canonical: &str) -> Option<&str> {
+        self.inner.prompt_lines.get(canonical).map(String::as_str)
+    }
+
+    /// The [`ToolViewFlags`] recorded with `canonical`'s registration.
+    #[must_use]
+    pub fn view_flags(&self, canonical: &str) -> ToolViewFlags {
+        self.inner
+            .view_flags
+            .get(canonical)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Whether a contributed alias may not mask `name`: a kernel-reserved
+    /// name, the standard `read`, or a builtin registered as protected.
+    #[must_use]
+    pub fn is_protected(&self, name: &str) -> bool {
+        is_reserved_kernel_tool(name)
+            || name == PROTECTED_STANDARD_TOOL
+            || self.inner.protected.contains(name)
+    }
+
+    /// The first recorded file-operations rule naming a tool `offered` accepts.
+    #[must_use]
+    pub fn file_operations_rule(&self, offered: impl Fn(&str) -> bool) -> Option<&str> {
+        self.inner
+            .file_operations_rules
+            .iter()
+            .find(|(tools, _)| tools.iter().any(|tool| offered(tool)))
+            .map(|(_, text)| text.as_str())
     }
 
     /// Alias spellings whose resolved tool name matches `canonical`.

@@ -18,6 +18,8 @@ members = [
     "bundles/builtin/loop/native",
     "bundles/builtin/workflow/native/core",
     "bundles/builtin/workflow/native",
+    "bundles/examples/cli-driver-example/native",
+    "bundles/examples/mini-agents/native",
 ]
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 
@@ -43,20 +45,13 @@ hya-hashline = { path = "bundles/builtin/hashline/native" }
 hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
 hya-coding-extras = { path = "bundles/builtin/coding-extras/native" }
 hya-multi-agent-core = { path = "bundles/builtin/multi-agent/native/core" }
-hya-multi-agent = { path = "bundles/builtin/multi-agent/native" }
 hya-agent-channels-core = { path = "bundles/builtin/agent-channels/native/core" }
 hya-agent-channels = { path = "bundles/builtin/agent-channels/native" }
-hya-network = { path = "bundles/builtin/network/native" }
-hya-compaction = { path = "bundles/builtin/compaction/native" }
-hya-plan = { path = "bundles/builtin/plan/native" }
-hya-goal = { path = "bundles/builtin/goal/native" }
-hya-loop = { path = "bundles/builtin/loop/native" }
-hya-workflow-bundle-core = { path = "bundles/builtin/workflow/native/core" }
-hya-workflow-bundle = { path = "bundles/builtin/workflow/native" }
+hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
+hya-workflow = { path = "bundles/builtin/workflow/native" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
 hya-engine = { path = "crates/hya-engine" }
-hya-workflow = { path = "crates/hya-workflow" }
 hya-server = { path = "crates/hya-server" }
 hya-child-io = { path = "crates/hya-child-io" }
 hya-mcp = { path = "crates/hya-mcp" }
@@ -67,7 +62,24 @@ hya-sdk = { path = "crates/hya-sdk" }
 hya-updater = { path = "crates/hya-updater" }
 hya-relay = { path = "crates/hya-relay" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
-tokio = { version = "1", features = ["full", "test-util"] }
+# `full` minus `parking_lot`: host and native bundle libraries each link their
+# own tokio, and tokio objects cross the Lockstep ABI (bus receivers, watch
+# channels, cancellation tokens). parking_lot parks threads in a per-copy global
+# table, so one copy cannot wake a thread the other parked; std locks can.
+tokio = { version = "1", features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "test-util",
+    "time",
+] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = "0.24"
@@ -116,7 +128,7 @@ anyhow = "1"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"] }
 tracing = "0.1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env", "string"] }
 toml = "0.8"
 secrecy = "0.8"
 sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", default-features = false }

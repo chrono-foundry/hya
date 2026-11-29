@@ -25,7 +25,7 @@ pub enum Action {
     Grep,
     /// Bash command execution (`bash`).
     Bash,
-    /// Subagent spawn (`task`).
+    /// Agent spawn (`task`).
     Task,
     /// MCP tool call (`mcp__…`).
     Mcp,
@@ -37,8 +37,9 @@ pub enum Action {
     TodoWrite,
     /// Load a skill by name (`skill`).
     Skill,
-    /// Language-server query (`lsp`).
-    Lsp,
+    /// Language-server query; saved rules and config keep the key `lsp`.
+    #[serde(rename = "lsp")]
+    LanguageServer,
     /// Path outside the session workdir trust boundary (never covered by call grant).
     ExternalDirectory,
 }
@@ -56,8 +57,8 @@ pub enum Resource {
     Glob(String),
     /// Shell command text, or namespaced MCP tool name.
     Command(String),
-    /// Subagent / agent type id.
-    Subagent(String),
+    /// Agent id (an agent run or spawn target).
+    Agent(String),
     /// Fetched URL.
     Url(String),
     /// Web-search query string.
@@ -77,7 +78,7 @@ impl Resource {
             | Resource::Path(s)
             | Resource::Glob(s)
             | Resource::Command(s)
-            | Resource::Subagent(s)
+            | Resource::Agent(s)
             | Resource::Url(s)
             | Resource::WebSearch(s)
             | Resource::Skill(s) => s.clone(),
@@ -125,9 +126,9 @@ pub enum ToolError {
     /// Transient capacity pressure (for example spawn admission overloaded).
     #[error("overloaded: {0}")]
     Overloaded(String),
-    /// App-owned Workflow control rejected a structured command.
+    /// A tool rejected the call with its own machine-stable error code.
     #[error("{code}: {message}")]
-    WorkflowControl {
+    Coded {
         /// Machine-stable control code.
         code: String,
         /// Bounded diagnostic.
@@ -156,4 +157,30 @@ pub enum ToolError {
     /// Catch-all message mapped to wire type `unknown`.
     #[error("{0}")]
     Other(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, PermissionError, Resource};
+
+    #[test]
+    fn language_server_keeps_its_saved_name_and_denied_text() {
+        assert_eq!(
+            serde_json::to_value(Action::LanguageServer).ok(),
+            Some(serde_json::json!("lsp"))
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(serde_json::json!("lsp")).ok(),
+            Some(Action::LanguageServer)
+        );
+        let denied = PermissionError::Denied {
+            action: Action::LanguageServer,
+            resource: Resource::Path("src/main.rs".to_string()),
+            feedback: Some("not now".to_string()),
+        };
+        assert_eq!(
+            denied.to_string(),
+            "permission denied: LanguageServer on Path(\"src/main.rs\") — user says: not now"
+        );
+    }
 }

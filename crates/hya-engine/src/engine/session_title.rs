@@ -5,7 +5,7 @@ use hya_provider::{CompletionRequest, ProviderRouter};
 
 use super::SessionEngine;
 use super::{
-    FixedSystemAgent, fixed_system_agent, projection_workdir, summarize_options_from_definition,
+    FixedSystemAgent, fixed_system_agent, projection_workdir, side_call_options_from_definition,
 };
 use crate::error::CoreError;
 use crate::title;
@@ -48,7 +48,7 @@ impl SessionEngine {
             .bind_session_runtime_with_router(session, &workdir, &router)
             .await?;
         let definition = fixed_system_agent(&binding, FixedSystemAgent::Title)?;
-        let options = summarize_options_from_definition(
+        let options = side_call_options_from_definition(
             &definition,
             &self.model_categories,
             binding.agent_model_preference(definition.stable_id),
@@ -112,7 +112,7 @@ impl SessionEngine {
         let stream = router
             .stream(request, SessionId::new(), MessageId::new())
             .await?;
-        let (output, reported) = crate::terminal_handoff::collect_text_and_usage(stream).await;
+        let (output, reported) = super::side_call::collect_text_and_usage(stream).await;
         if let Some(tokens) = reported.filter(|tokens| !tokens.is_zero()) {
             usage.record(model.clone(), tokens);
         }

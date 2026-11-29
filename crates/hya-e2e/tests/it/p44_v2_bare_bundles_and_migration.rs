@@ -1,4 +1,11 @@
 //! Track P v2 E2E matrix scenarios (ADR-0039):
+//! - `T1.26`: `hya/agent-channels` disabled: no `channel://` scheme, mail tools,
+//!   or BundleApi, while the rest of the full set stays active; a multi-agent
+//!   worker's answer still reaches the lead.
+//! - `T1.27`: Composition matrix: bare, each first-party bundle alone plus
+//!   its declared prerequisites, cross pairs, and full; each cell checks that
+//!   only the enabled bundles' tools, native services and hooks, BundleApis,
+//!   and agents exist, and that the default agent follows the set.
 //! - `T2.56`: Pure `hya --bare` (`exec` and `serve`) from an isolated prefix with
 //!   zero `bundles/builtin/` present on disk.
 //! - `T2.57`: Selective `bundles.builtin.disable` matrix (`hya/hashline` falling back
@@ -6,9 +13,16 @@
 //!   `hya/multi-agent` hiding `agent()` in Core Code Mode and multi-agent tools).
 //! - `T2.58`: Standalone `hya-migration` CLI E2E (`check` -> `run` -> v2 `hya`
 //!   replay -> SHA-256 verified `rollback`).
+//! - `T2.59`: `--bare serve` and `--bare exec` start no native service and
+//!   offer none of the multi-agent tools; the full set starts
+//!   `hya/multi-agent`'s service.
+//! - `T2.60`: `--bare serve` and `--bare exec` start exactly the kernel
+//!   service set (`service` startup marks) and no native service; the full
+//!   set starts a superset.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -58,6 +72,9 @@ fn all_requests_json(reqs: &[Value], start: usize) -> String {
         .join("\n")
 }
 
+/// The tool error a `read channel://…` gets when no bundle registers the scheme.
+const UNKNOWN_CHANNEL_SCHEME: &str = "unknown handle scheme: channel://";
+
 /// T2.56 — Pure `hya --bare` (`exec` and `serve`) runs cleanly from an isolated
 /// `<prefix>/bin/hya` directory with zero `bundles/builtin/` present on disk.
 #[tokio::test]
@@ -95,6 +112,7 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
                 "todo",
                 json!({"ops": [{"op": "add", "content": "Bare kernel task"}]}),
             ),
+            tool_step("read", json!({"path": "channel://main?last=5"})),
             text_step("PURE_BARE_EXEC_OK"),
         ])
         .build_headless()
@@ -140,6 +158,7 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         "task",
         "list_agents",
         "send",
+        "list_channel",
         "ls",
         "glob",
         "find",
@@ -156,6 +175,28 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         exec_dump.contains("BARE_EDITED") && exec_dump.contains("Bare kernel task"),
         "expected bare grep and todo results in follow-up requests: {exec_dump}"
     );
+    assert!(
+        exec_dump.contains(UNKNOWN_CHANNEL_SCHEME),
+        "bare has no `channel://` scheme: {exec_dump}"
+    );
+
+    // `hya workflow` is contributed by `hya/workflow`, so bare has no such command.
+    let mut workflow_cmd = headless.command();
+    workflow_cmd
+        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
+        .args(["--bare", "workflow", "list"]);
+    let workflow_out = tokio::time::timeout(Duration::from_secs(30), workflow_cmd.output())
+        .await
+        .expect("bare workflow list timed out")
+        .expect("spawn bare workflow list");
+    assert!(
+        workflow_out.status.code() == Some(2)
+            && String::from_utf8_lossy(&workflow_out.stderr)
+                .contains("unrecognized subcommand 'workflow'"),
+        "bare workflow list must be an unknown command: status={:?} stderr={}",
+        workflow_out.status,
+        String::from_utf8_lossy(&workflow_out.stderr)
+    );
 
     // 2. Pure `hya --bare serve` with zero `bundles/builtin/` present.
     let serve_env = E2eEnvBuilder::new()
@@ -170,6 +211,7 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         .scripts(vec![
             tool_step("read", json!({"path": "serve_bare.txt"})),
             tool_step("grep", json!({"pattern": "SERVE_BARE_NEEDLE"})),
+            tool_step("read", json!({"path": "channel://main?last=5"})),
             text_step("PURE_BARE_SERVE_OK"),
         ])
         .build()
@@ -196,12 +238,24 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
             "pure bare serve missing core tool `{core_tool}`: {serve_tools:?}"
         );
     }
-    for bundle_tool in ["webfetch", "task", "ls", "workflow", "send", "plan_exit"] {
+    for bundle_tool in [
+        "webfetch",
+        "task",
+        "ls",
+        "workflow",
+        "send",
+        "list_channel",
+        "plan_exit",
+    ] {
         assert!(
             !serve_tools.iter().any(|t| t == bundle_tool),
             "pure bare serve must not expose bundle tool `{bundle_tool}`: {serve_tools:?}"
         );
     }
+    assert!(
+        all_requests_json(&serve_reqs, 1).contains(UNKNOWN_CHANNEL_SCHEME),
+        "bare serve has no `channel://` scheme"
+    );
     let agents = serve_env.list_agents().await.unwrap();
     let agents_str = agents.to_string();
     assert!(
@@ -398,6 +452,558 @@ async fn selective_builtin_bundle_disable_matrix() {
         assert!(
             followups.contains("hya/multi-agent"),
             "expected blocked agent() script to mention hya/multi-agent: {followups}"
+        );
+    }
+}
+
+/// The multi-agent tools: none exists without `hya/multi-agent`.
+const MULTI_AGENT_TOOLS: [&str; 6] = [
+    "task",
+    "wait",
+    "report",
+    "archive",
+    "list_agents",
+    "search_agent",
+];
+
+/// Details of the `mark` startup marks in a JSONL trace.
+fn trace_marks(trace: &str, mark: &str) -> Vec<String> {
+    trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|value| value["mark"] == mark)
+        .map(|value| value["detail"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Service ids of the `native_service` startup marks in a JSONL trace.
+fn native_service_marks(trace: &str) -> Vec<String> {
+    trace_marks(trace, "native_service")
+}
+
+/// Details of the `mark` startup marks a served backend recorded.
+fn backend_marks(backend: &hya_e2e::BackendProcess, mark: &str) -> Vec<String> {
+    backend
+        .startup_marks(mark)
+        .unwrap()
+        .iter()
+        .map(|value| value["detail"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// T2.59 — Bare starts no multi-agent runtime: `--bare serve` and `--bare
+/// exec` record no `native_service` startup mark and offer none of the
+/// multi-agent tools, while the full set starts `hya/multi-agent`'s service.
+#[tokio::test]
+async fn bare_startup_starts_no_multi_agent_service() {
+    // 1. `--bare serve`.
+    let serve = E2eEnvBuilder::new()
+        .bare(true)
+        .agent("hya-bare")
+        .startup_trace()
+        .scripts(vec![text_step("BARE_SERVE_NO_SERVICE")])
+        .build()
+        .await
+        .expect("bare serve env");
+    let session = serve.create_session().await.unwrap();
+    let turn = serve.prompt(session, "bare serve turn").await.unwrap();
+    assert!(turn.error_message.is_empty(), "{}", turn.error_message);
+    let services = serve.backend.startup_marks("native_service").unwrap();
+    assert!(services.is_empty(), "bare serve started {services:?}");
+    let tools = offered_tool_names(&serve.fake.requests().unwrap()[0]);
+    for tool in MULTI_AGENT_TOOLS {
+        assert!(
+            !tools.iter().any(|t| t == tool),
+            "bare serve offers `{tool}`: {tools:?}"
+        );
+    }
+
+    // 2. `--bare exec`.
+    let headless = E2eEnvBuilder::new()
+        .scripts(vec![text_step("BARE_EXEC_NO_SERVICE")])
+        .build_headless()
+        .await
+        .expect("headless bare env");
+    let trace = headless.root.join("bare-exec-trace.jsonl");
+    let mut exec = headless.command();
+    exec.env("HYA_STARTUP_TRACE_FILE", &trace)
+        .args(["--bare", "--model", "fake/model", "--yolo", "--db"])
+        .arg(headless.root.join("bare-exec.db"))
+        .args(["exec", "--json", "bare exec turn"]);
+    let out = tokio::time::timeout(Duration::from_secs(30), exec.output())
+        .await
+        .expect("bare exec timed out")
+        .expect("spawn bare exec");
+    assert!(
+        out.status.success(),
+        "bare exec failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let services = native_service_marks(&std::fs::read_to_string(&trace).unwrap());
+    assert!(services.is_empty(), "bare exec started {services:?}");
+    let tools = offered_tool_names(&headless.fake.requests().unwrap()[0]);
+    for tool in MULTI_AGENT_TOOLS {
+        assert!(
+            !tools.iter().any(|t| t == tool),
+            "bare exec offers `{tool}`: {tools:?}"
+        );
+    }
+
+    // 3. The full set starts the multi-agent service.
+    let full = E2eEnvBuilder::new()
+        .startup_trace()
+        .scripts(vec![text_step("FULL_SERVICE")])
+        .build()
+        .await
+        .expect("full serve env");
+    let session = full.create_session().await.unwrap();
+    full.prompt(session, "full serve turn").await.unwrap();
+    let services: Vec<String> = full
+        .backend
+        .startup_marks("native_service")
+        .unwrap()
+        .iter()
+        .map(|mark| mark["detail"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        services.iter().any(|service| service == "multi-agent"),
+        "the full set did not start hya/multi-agent's service: {services:?}"
+    );
+}
+
+/// The services every runtime starts while it is built (`service` startup
+/// marks): the catalog-scope sweeper releases idle Project scopes and their
+/// processes. No MCP server is configured, so no deferred MCP reconcile runs.
+const KERNEL_SERVICES: &[&str] = &["catalog_scope_sweeper"];
+
+/// T2.60 — Bare startup spawns only kernel services: `--bare serve` records
+/// exactly [`KERNEL_SERVICES`] as `service` marks, `--bare exec` records those
+/// plus the headless permission `reject_responder` (no user answers an ask),
+/// and neither records a `native_service` mark. The full set records a
+/// superset of the bare serve services.
+#[tokio::test]
+async fn bare_startup_spawns_only_kernel_services() {
+    let kernel = KERNEL_SERVICES
+        .iter()
+        .map(|service| (*service).to_owned())
+        .collect::<BTreeSet<_>>();
+
+    // 1. `--bare serve`.
+    let serve = E2eEnvBuilder::new()
+        .bare(true)
+        .agent("hya-bare")
+        .startup_trace()
+        .scripts(vec![text_step("BARE_SERVE_KERNEL_SERVICES")])
+        .build()
+        .await
+        .expect("bare serve env");
+    let session = serve.create_session().await.unwrap();
+    let turn = serve.prompt(session, "bare serve turn").await.unwrap();
+    assert!(turn.error_message.is_empty(), "{}", turn.error_message);
+    let services = backend_marks(&serve.backend, "service");
+    assert_eq!(
+        services.iter().cloned().collect::<BTreeSet<_>>(),
+        kernel,
+        "bare serve services: {services:?}"
+    );
+    assert_eq!(services.len(), kernel.len(), "{services:?}");
+    let native = backend_marks(&serve.backend, "native_service");
+    assert!(native.is_empty(), "bare serve started {native:?}");
+
+    // 2. `--bare exec`.
+    let headless = E2eEnvBuilder::new()
+        .scripts(vec![text_step("BARE_EXEC_KERNEL_SERVICES")])
+        .build_headless()
+        .await
+        .expect("headless bare env");
+    let trace = headless.root.join("bare-exec-services.jsonl");
+    let mut exec = headless.command();
+    exec.env("HYA_STARTUP_TRACE_FILE", &trace)
+        .args(["--bare", "--model", "fake/model", "--yolo", "--db"])
+        .arg(headless.root.join("bare-exec-services.db"))
+        .args(["exec", "--json", "bare exec turn"]);
+    let out = tokio::time::timeout(Duration::from_secs(30), exec.output())
+        .await
+        .expect("bare exec timed out")
+        .expect("spawn bare exec");
+    assert!(
+        out.status.success(),
+        "bare exec failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    let services = trace_marks(&trace, "service");
+    let mut exec_kernel = kernel.clone();
+    exec_kernel.insert("reject_responder".to_owned());
+    assert_eq!(
+        services.iter().cloned().collect::<BTreeSet<_>>(),
+        exec_kernel,
+        "bare exec services: {services:?}"
+    );
+    assert_eq!(services.len(), exec_kernel.len(), "{services:?}");
+    let native = native_service_marks(&trace);
+    assert!(native.is_empty(), "bare exec started {native:?}");
+
+    // 3. The full set starts a superset.
+    let full = E2eEnvBuilder::new()
+        .startup_trace()
+        .scripts(vec![text_step("FULL_SERVICES")])
+        .build()
+        .await
+        .expect("full serve env");
+    let session = full.create_session().await.unwrap();
+    full.prompt(session, "full serve turn").await.unwrap();
+    let services = backend_marks(&full.backend, "service")
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    assert!(
+        services.is_superset(&kernel),
+        "full serve services {services:?} miss part of {kernel:?}"
+    );
+    assert!(
+        !backend_marks(&full.backend, "native_service").is_empty(),
+        "the full set started no native service"
+    );
+}
+
+/// T1.26 — With `hya/agent-channels` disabled there is no mail surface: no
+/// `channel://` scheme, no `send`/`list_channel` tools, and no BundleApi. The
+/// rest of the full set, multi-agent included, stays active.
+#[tokio::test]
+async fn agent_channels_disabled_has_no_mail_surface() {
+    let env = E2eEnvBuilder::new()
+        .disable_builtin_bundle("hya/agent-channels")
+        .scripts(vec![
+            tool_step("read", json!({"path": "channel://main?last=5"})),
+            text_step("CHANNELS_DISABLED_OK"),
+        ])
+        .build()
+        .await
+        .expect("disable agent-channels env");
+
+    let session = env.create_session().await.unwrap();
+    let turn = env
+        .prompt(session, "read a channel without hya/agent-channels")
+        .await
+        .unwrap();
+    assert!(
+        turn.error_message.is_empty(),
+        "channels-disabled turn error: {}",
+        turn.error_message
+    );
+    assert_eq!(turn.state, pb::TurnState::Finished as i32);
+
+    let reqs = env.fake.requests().unwrap();
+    let tools = offered_tool_names(&reqs[0]);
+    for removed in ["send", "list_channel"] {
+        assert!(
+            !tools.iter().any(|t| t == removed),
+            "channel tool `{removed}` must be absent when hya/agent-channels is disabled: {tools:?}"
+        );
+    }
+    for kept in ["read", "task", "list_agents"] {
+        assert!(
+            tools.iter().any(|t| t == kept),
+            "`{kept}` must remain offered with only hya/agent-channels disabled: {tools:?}"
+        );
+    }
+    let followups = all_requests_json(&reqs, 1);
+    assert!(
+        followups.contains(UNKNOWN_CHANNEL_SCHEME),
+        "`read channel://` must fail as an unknown scheme: {followups}"
+    );
+
+    let inbox = env
+        .get_json(&format!(
+            "/v2/sessions/{session}/bundles/hya%2Fagent-channels/inbox"
+        ))
+        .await
+        .expect_err("agent-channels BundleApi must not be served when the bundle is disabled");
+    assert!(
+        inbox.to_string().contains("-> 404"),
+        "expected 404 from the disabled agent-channels BundleApi: {inbox}"
+    );
+}
+
+/// T1.26 — With `hya/agent-channels` disabled and `hya/multi-agent` enabled, a
+/// lead spawns a worker and the worker's answer reaches the lead.
+#[tokio::test]
+async fn multi_agent_without_agent_channels_delivers_to_the_lead() {
+    const LEAD: &str = "delegate without agent-channels";
+    let env = E2eEnvBuilder::new()
+        .disable_builtin_bundle("hya/agent-channels")
+        .route(
+            "MARKER_NO_CHANNELS_WORKER",
+            vec![text_step("NO_CHANNELS_WORKER_ANSWER")],
+        )
+        .build()
+        .await
+        .expect("channels-disabled multi-agent env");
+
+    let session = env.create_session().await.unwrap();
+    env.fake
+        .route_session(
+            LEAD,
+            [
+                tool_step(
+                    "task",
+                    json!({
+                        "description": "worker without channels",
+                        "prompt": "do the unit",
+                        "subagent_type": "hya-task",
+                        "inline_agent": {
+                            "prompt": "MARKER_NO_CHANNELS_WORKER You are a worker."
+                        }
+                    }),
+                ),
+                text_step("LEAD_SPAWNED"),
+                text_step("LEAD_GOT_ANSWER"),
+                text_step("LEAD_EXTRA"),
+            ],
+        )
+        .unwrap();
+    let turn = env.prompt(session, LEAD).await.unwrap();
+    assert!(
+        turn.error_message.is_empty(),
+        "channels-disabled lead turn error: {}",
+        turn.error_message
+    );
+    env.wait_route_contains(LEAD, "NO_CHANNELS_WORKER_ANSWER", Duration::from_secs(30))
+        .await
+        .expect("worker answer reaches the lead");
+}
+
+/// Which built-in bundles a T1.27 composition cell enables.
+#[derive(Clone, Copy)]
+enum Composition {
+    /// The default profile: every first-party bundle.
+    Full,
+    /// `bundles.builtin.profile: bare` plus these bundles and, transitively,
+    /// the bundles their manifests `requires`.
+    Enable(&'static [&'static str]),
+}
+
+/// Tools the core registers without any bundle (ADR-0040 §6).
+const CORE_TOOLS: [&str; 8] = [
+    "read", "write", "edit", "bash", "grep", "todo", "rewrite", "skill",
+];
+
+/// One table of composition cells; each row is also its own test so the
+/// cells run in parallel under the per-test limit.
+macro_rules! composition_cells {
+    ($($name:ident: $composition:expr;)*) => {
+        const COMPOSITION_CELLS: &[(&str, Composition)] =
+            &[$((stringify!($name), $composition)),*];
+        $(
+            #[tokio::test]
+            async fn $name() {
+                run_composition_cell($composition).await;
+            }
+        )*
+    };
+}
+
+composition_cells! {
+    composition_bare: Composition::Enable(&[]);
+    composition_full: Composition::Full;
+    composition_alone_hashline: Composition::Enable(&["hya/hashline"]);
+    composition_alone_coding_extras: Composition::Enable(&["hya/coding-extras"]);
+    composition_alone_multi_agent: Composition::Enable(&["hya/multi-agent"]);
+    composition_alone_network: Composition::Enable(&["hya/network"]);
+    composition_alone_core_skills: Composition::Enable(&["hya/core-skills"]);
+    composition_alone_core_commands: Composition::Enable(&["hya/core-commands"]);
+    composition_alone_core_agents: Composition::Enable(&["hya/core-agents"]);
+    composition_alone_agent_channels: Composition::Enable(&["hya/agent-channels"]);
+    composition_alone_goal: Composition::Enable(&["hya/goal"]);
+    composition_alone_loop: Composition::Enable(&["hya/loop"]);
+    composition_alone_workflow: Composition::Enable(&["hya/workflow"]);
+    composition_alone_plan: Composition::Enable(&["hya/plan"]);
+    composition_alone_basic_tui_components: Composition::Enable(&["hya/basic-tui-components"]);
+    composition_alone_compaction: Composition::Enable(&["hya/compaction"]);
+    composition_pair_plan_goal: Composition::Enable(&["hya/plan", "hya/goal"]);
+    composition_pair_hashline_coding_extras: Composition::Enable(&["hya/hashline", "hya/coding-extras"]);
+    composition_pair_multi_agent_agent_channels: Composition::Enable(&["hya/multi-agent", "hya/agent-channels"]);
+    composition_pair_workflow_multi_agent: Composition::Enable(&["hya/workflow", "hya/multi-agent"]);
+}
+
+/// T1.27 — a first-party bundle added without an alone cell fails here.
+#[test]
+fn composition_cells_cover_every_first_party_bundle() {
+    for bundle in hya_bundle::FIRST_PARTY_BUNDLES {
+        assert!(
+            COMPOSITION_CELLS.iter().any(|(_, composition)| matches!(
+                composition,
+                Composition::Enable([only]) if only == bundle
+            )),
+            "no composition cell enables `{bundle}` alone"
+        );
+    }
+}
+
+fn first_party_bundle(id: &str) -> &'static hya_bundle::Bundle {
+    let catalog = hya_bundle::first_party_bundle_optional(id)
+        .unwrap()
+        .unwrap_or_else(|| panic!("first-party bundle `{id}` is not on disk"));
+    &catalog.bundles()[0]
+}
+
+/// The bundle ids a composition enables, prerequisites included.
+fn composition_set(composition: Composition) -> BTreeSet<&'static str> {
+    let Composition::Enable(roots) = composition else {
+        return hya_bundle::FIRST_PARTY_BUNDLES.iter().copied().collect();
+    };
+    let mut set = BTreeSet::new();
+    let mut pending: Vec<&str> = roots.to_vec();
+    while let Some(id) = pending.pop() {
+        let id = hya_bundle::FIRST_PARTY_BUNDLES
+            .iter()
+            .copied()
+            .find(|known| *known == id)
+            .unwrap_or_else(|| panic!("`{id}` is not a first-party bundle"));
+        if set.insert(id) {
+            pending.extend(first_party_bundle(id).requires().iter().map(String::as_str));
+        }
+    }
+    set
+}
+
+/// T1.27 — boot `serve` on one composition, run one turn, and check that only
+/// the set's tools, native services and hooks, bundles, APIs, and agents exist.
+async fn run_composition_cell(composition: Composition) {
+    let set = composition_set(composition);
+    let bundles: Vec<&hya_bundle::Bundle> = set.iter().map(|id| first_party_bundle(id)).collect();
+    let mut builder = E2eEnvBuilder::new()
+        .startup_trace()
+        .project_file("composition.txt", b"COMPOSITION_NEEDLE\n".to_vec())
+        .scripts(vec![
+            tool_step("read", json!({"path": "composition.txt"})),
+            text_step("COMPOSITION_OK"),
+        ]);
+    if let Composition::Enable(_) = composition {
+        builder = builder.builtin_bundles(&set.iter().copied().collect::<Vec<_>>());
+    }
+    let env = builder.build().await.expect("composition env");
+    let with_core_agents = set.contains("hya/core-agents");
+
+    // A session created without an agent runs the catalog's default agent.
+    let session = env
+        .client
+        .create_session(&pb::CreateSessionRequest {
+            model: env.model.clone(),
+            workdir: Some(env.backend.workdir_str()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session
+        .unwrap();
+    let default_agent = if with_core_agents {
+        "hya-main"
+    } else {
+        "hya-bare"
+    };
+    assert_eq!(session.agent, default_agent, "{set:?}");
+    let session: SessionId = session.id.parse().unwrap();
+    let turn = env.prompt(session, "read composition.txt").await.unwrap();
+    assert!(
+        turn.error_message.is_empty(),
+        "{set:?} turn error: {}",
+        turn.error_message
+    );
+    assert_eq!(turn.state, pb::TurnState::Finished as i32, "{set:?}");
+    let reqs = env.fake.requests().unwrap();
+    assert!(
+        all_requests_json(&reqs, 1).contains("COMPOSITION_NEEDLE"),
+        "{set:?}: `read` result missing from the follow-up request"
+    );
+
+    // Tools: the core's plus the ones the set's manifests declare.
+    let declared_tools: BTreeSet<&str> = bundles
+        .iter()
+        .flat_map(|bundle| bundle.tools())
+        .map(|tool| tool.local_id.as_str())
+        .chain(CORE_TOOLS)
+        .collect();
+    let offered = offered_tool_names(&reqs[0]);
+    for tool in &offered {
+        assert!(
+            declared_tools.contains(tool.as_str()),
+            "{set:?} offers `{tool}`, which no enabled bundle declares: {offered:?}"
+        );
+    }
+
+    // Services and hooks: exactly the set's native bundles installed theirs.
+    let marked: Vec<String> = env
+        .backend
+        .startup_marks("native_bundle")
+        .unwrap()
+        .iter()
+        .map(|mark| {
+            let detail: Value = serde_json::from_str(mark["detail"].as_str().unwrap()).unwrap();
+            detail["bundle"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let native: Vec<&str> = bundles
+        .iter()
+        .filter(|bundle| {
+            bundle
+                .runtime()
+                .is_some_and(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native)
+        })
+        .map(|bundle| bundle.identity().id.as_str())
+        .collect();
+    let mut marked_sorted = marked.clone();
+    marked_sorted.sort();
+    assert_eq!(
+        marked_sorted, native,
+        "{set:?}: native bundles that installed services and hooks"
+    );
+
+    // Bundles: the first-party inventory is exactly the set, all active.
+    let listed = env.get_json("/v2/bundles").await.unwrap();
+    let first_party: Vec<&Value> = listed["bundles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["scope"] == "first_party")
+        .collect();
+    let listed_ids: BTreeSet<&str> = first_party
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, set, "first-party bundles listed");
+    for row in &first_party {
+        assert_eq!(row["state"], "active", "{set:?}: {row}");
+    }
+
+    // BundleApis: only the set's bundles serve endpoints.
+    let apis = env
+        .get_json(&format!("/v2/bundle-apis?session={session}"))
+        .await
+        .unwrap();
+    for api in apis["apis"].as_array().into_iter().flatten() {
+        let bundle = api["bundle"].as_str().unwrap();
+        assert!(set.contains(bundle), "{set:?} serves an API of `{bundle}`");
+    }
+
+    // Agents: `hya-bare` only without a bundle default, else the set's agents.
+    let agents = env.list_agents().await.unwrap();
+    let names: BTreeSet<&str> = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["name"].as_str().unwrap())
+        .collect();
+    let declared_agents: BTreeSet<&str> = bundles
+        .iter()
+        .flat_map(|bundle| bundle.agents())
+        .map(|agent| agent.id.as_str())
+        .collect();
+    assert_eq!(names.contains("hya-bare"), !with_core_agents, "{names:?}");
+    for name in &names {
+        assert!(
+            *name == "hya-bare" || declared_agents.contains(name),
+            "{set:?} lists agent `{name}`, which no enabled bundle declares"
         );
     }
 }

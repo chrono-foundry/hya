@@ -12,13 +12,8 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
-use hya_engine::{
-    AgentSpec, CompactionConfig, EventBus, ResidentSupervisor, SessionEngine, SummarizeOptions,
-    Summarizer,
-};
-use hya_proto::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
-};
+use hya_engine::{EventBus, SessionEngine};
+use hya_proto::{Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
     ProviderRouter,
@@ -537,103 +532,6 @@ async fn public_delete(state: AppState, session: SessionId, grpc: bool) -> Resul
     }
 }
 
-async fn spawn_member(
-    engine: &SessionEngine,
-    supervisor: &ResidentSupervisor,
-    parent: SessionId,
-) -> (SessionId, String) {
-    let agent = AgentSpec {
-        name: AgentName::new("hya-scout"),
-        model: ModelRef::new("fake"),
-        workdir: ".".into(),
-        system_prompt: String::new(),
-        reasoning: None,
-    };
-    let binding = engine.bind_runtime(&agent.workdir).unwrap();
-    let resources = binding.agent_resource_policy(agent.name.as_str()).unwrap();
-    let (child, handle) = supervisor
-        .spawn_resident(
-            parent,
-            agent,
-            (binding, Arc::from([]), resources, None),
-            "work".into(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !engine.turn_active(child) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    (child, handle)
-}
-
-#[tokio::test]
-async fn delete_session_enforces_team_ownership_and_joins_live_episodes() {
-    for (grpc, archived) in [(false, false), (true, true)] {
-        let gate = Arc::new(Semaphore::new(0));
-        let state = state_with_provider(GatedProvider::new(Arc::clone(&gate))).await;
-        let engine = state.engine.clone();
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        let root: SessionId = create_session(&router(state.clone()), &std::env::temp_dir())
-            .await
-            .parse()
-            .unwrap();
-        let (child, handle) = spawn_member(&engine, &supervisor, root).await;
-        let (grandchild, _) = spawn_member(&engine, &supervisor, child).await;
-        if archived {
-            engine.archive_subagent(child).await.unwrap();
-        }
-
-        let err = public_delete(state.clone(), child, grpc).await.unwrap_err();
-        assert!(
-            err.contains("archive the subagent or delete the root"),
-            "{err}"
-        );
-        assert!(
-            engine.store().session_exists(child).await.unwrap()
-                && engine.store().session_exists(grandchild).await.unwrap()
-        );
-        let proj = engine.read_projection(root).await.unwrap();
-        let team = hya_tool::extension::team_projection(&proj);
-        if archived {
-            assert_eq!(
-                (supervisor.episode_count(), team.archived[&handle].session),
-                (0, child)
-            );
-        } else {
-            assert_eq!(
-                (supervisor.episode_count(), team.roster[&handle].session),
-                (2, child)
-            );
-            assert!(engine.turn_active(child) && engine.turn_active(grandchild));
-        }
-
-        public_delete(state, root, grpc).await.unwrap();
-        assert_eq!(supervisor.episode_count(), 0);
-        use hya_engine::SessionStoreExt as _;
-        assert!(
-            supervisor.team_cancel(root).is_none()
-                && !engine.turn_active(child)
-                && engine.store().active_actor_ids().await.unwrap().is_empty()
-        );
-        gate.add_permits(10);
-        supervisor
-            .drain(hya_proto::FinishCause::UserCancel, Duration::from_secs(5))
-            .await;
-        for s in [root, child, grandchild] {
-            assert!(
-                !engine.store().session_exists(s).await.unwrap()
-                    && engine.replay(s).await.unwrap().is_empty()
-            );
-        }
-    }
-}
-
 #[tokio::test]
 async fn delete_session_settles_inflight_root_turn_and_auto_title() {
     for (grpc, title) in [(false, true), (true, false)] {
@@ -645,7 +543,6 @@ async fn delete_session_settles_inflight_root_turn_and_auto_title() {
         .await
         .with_auto_title(title);
         let engine = state.engine.clone();
-        let supervisor = ResidentSupervisor::start(engine.clone());
         let app = router(state.clone());
         let root: SessionId = create_session(&app, &std::env::temp_dir())
             .await
@@ -669,9 +566,6 @@ async fn delete_session_settles_inflight_root_turn_and_auto_title() {
         public_delete(state, root, grpc).await.unwrap();
         assert!(!engine.turn_active(root));
         gate.add_permits(10);
-        supervisor
-            .drain(hya_proto::FinishCause::UserCancel, Duration::from_secs(5))
-            .await;
         assert!(
             !engine.store().session_exists(root).await.unwrap()
                 && engine.replay(root).await.unwrap().is_empty()
@@ -814,34 +708,19 @@ async fn shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unav
     }
 }
 
-struct FixedSummary;
-#[async_trait]
-impl Summarizer for FixedSummary {
-    async fn summarize(
-        &self,
-        _: &[hya_proto::Message],
-        _: SummarizeOptions,
-    ) -> Result<String, hya_engine::CoreError> {
-        Ok("SUMMARY OF EVERYTHING".into())
-    }
-}
-
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
     let (perm, _) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
         Action::Read,
         "*",
         Mode::Allow,
     )]));
-    let engine = Arc::new(
-        SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
-            Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
-            perm,
-            EventBus::default(),
-        )
-        .with_compaction(Arc::new(FixedSummary), CompactionConfig::default()),
-    );
+    let engine = Arc::new(SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        support::test_runtime(support::hashline_tools()),
+        perm,
+        EventBus::default(),
+    ));
     state_of(engine, workdir)
 }
 

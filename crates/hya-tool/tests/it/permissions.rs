@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_proto::SessionId;
+use hya_proto::{ToolName, ToolSchema};
 use hya_tool::{
     Action, AskRequest, Decision, GrantScope, Invocation, InvocationPolicy, InvocationRule, Mode,
     PermissionError, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionRules,
-    PermissionTarget, RememberScope, Resource, Rule, ToolError,
+    PermissionTarget, ProjectScope, RememberScope, Resource, Rule, Tool, ToolCtx, ToolError,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -21,7 +22,6 @@ use crate::common::{TempDirGuard, allow, ctx_with, deny, tempdir};
 
 const DIR_A: &str = "/outside/a/*";
 const DIR_B: &str = "/outside/b/*";
-const FILE_TOOLS: [&str; 7] = ["read", "write", "edit", "glob", "find", "grep", "ls"];
 
 fn path(pattern: &str) -> Resource {
     Resource::Path(pattern.to_string())
@@ -632,19 +632,53 @@ fn roots_layout() -> RootsLayout {
     }
 }
 
+/// How an in-test file tool names the `ExternalDirectory` it asks for.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    /// A file: the directory it lives in (`read`, `write`, `edit`).
+    File,
+    /// A directory searched kind-blind: its parent (`glob`, `grep`).
+    Search,
+    /// A directory listed: the directory itself (`ls`, `find`).
+    Directory,
+}
+
+/// Authorizes its `path` through [`ProjectScope`], as the file tools do.
+struct ScopedTool(Target);
+
+#[async_trait]
+impl Tool for ScopedTool {
+    fn name(&self) -> &str {
+        "scoped"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: ToolName::new("scoped"),
+            description: "scoped".into(),
+            input_schema: json!({ "type": "object" }),
+            output_schema: None,
+        }
+    }
+    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+        let path = PathBuf::from(input["path"].as_str().unwrap());
+        let target = self.0;
+        ProjectScope::for_ctx(ctx)
+            .authorize(&ctx.permission, &path, |scope| match target {
+                Target::File | Target::Search => scope.outside_dir_pattern(&path),
+                Target::Directory => scope.outside_directory_pattern(&path),
+            })
+            .await?;
+        Ok(json!({ "ok": true }))
+    }
+}
+
 async fn run_in_roots(
     layout: &RootsLayout,
-    tool: &str,
-    input: Value,
+    target: Target,
+    path: &Path,
     model: Option<PermissionModel>,
 ) -> (Result<Value, ToolError>, Vec<(Action, String)>) {
-    let rules = PermissionRules::new(
-        [Action::Read, Action::Edit, Action::Glob, Action::Grep]
-            .into_iter()
-            .map(|a| allow(a, "*"))
-            .collect(),
-    );
-    let (permission, mut rx) = PermissionPlane::new(rules);
+    let (permission, mut rx) = PermissionPlane::new(PermissionRules::default());
     let permission = match model {
         Some(m) => permission.with_invocation_model(m),
         None => permission,
@@ -664,112 +698,71 @@ async fn run_in_roots(
     let mut ctx = ctx_with(vec![], layout.one.clone());
     ctx.permission = permission;
     ctx.roots = vec![layout.one.clone(), layout.two.clone()];
-    let tool = hya_tool_loader::builtins().get(tool).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(10), tool.execute(&ctx, input))
-        .await
-        .expect("tool call timed out");
+    let input = json!({ "path": path.to_string_lossy() });
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        ScopedTool(target).execute(&ctx, input),
+    )
+    .await
+    .expect("tool call timed out");
     drop(ctx);
     drain.abort();
     let recorded = asks.lock().unwrap().clone();
     (result, recorded)
 }
 
-fn input_for_tool(tool: &str, target: &Path) -> Value {
-    let file = target.join("file.txt");
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    match tool {
-        "read" => json!({ "path": s(&file) }),
-        "write" => json!({ "path": s(&target.join("new.txt")), "content": "x\n" }),
-        "edit" => json!({ "path": s(&file), "edits": [{ "op": "append", "lines": ["omega"] }] }),
-        "glob" | "find" => json!({ "pattern": "*.txt", "path": s(target) }),
-        "grep" => json!({ "pattern": "needle", "path": s(target) }),
-        "ls" => json!({ "path": s(target) }),
-        other => panic!("unexpected {other}"),
-    }
-}
-
 #[tokio::test]
 async fn project_roots_enforce_second_root_outside_symlink_and_yolo() {
-    let ext = |asks: &[(Action, String)]| -> Vec<String> {
-        asks.iter()
-            .filter(|(a, _)| *a == Action::ExternalDirectory)
-            .map(|(_, r)| r.clone())
-            .collect()
-    };
-
-    for tool in FILE_TOOLS {
-        let layout = roots_layout();
-        // Second root runs without ExternalDirectory ask.
-        let (ok, asks) = run_in_roots(&layout, tool, input_for_tool(tool, &layout.two), None).await;
-        assert!(ok.is_ok(), "{tool}: {ok:?}");
-        assert!(ext(&asks).is_empty(), "{tool}");
-
-        // Outside every root asks for canonical ExternalDirectory.
-        let expected_outside = match tool {
-            "glob" | "grep" => format!("{}/*", layout.outside.parent().unwrap().to_string_lossy()),
-            _ => format!("{}/*", layout.outside.to_string_lossy()),
+    let layout = roots_layout();
+    let outside_dir = format!("{}/*", layout.outside.to_string_lossy());
+    let outside_parent = format!("{}/*", layout.outside.parent().unwrap().to_string_lossy());
+    for (target, path_in, expected) in [
+        (Target::File, Path::new("file.txt"), &outside_dir),
+        (Target::Search, Path::new(""), &outside_parent),
+        (Target::Directory, Path::new(""), &outside_dir),
+    ] {
+        let at = |root: &Path| root.join(path_in);
+        let external = |asks: &[(Action, String)]| -> Vec<String> {
+            asks.iter()
+                .filter(|(a, _)| *a == Action::ExternalDirectory)
+                .map(|(_, r)| r.clone())
+                .collect()
         };
-        let (denied, asks) =
-            run_in_roots(&layout, tool, input_for_tool(tool, &layout.outside), None).await;
-        assert_eq!(ext(&asks), vec![expected_outside.clone()], "{tool}");
-        assert!(matches!(denied, Err(ToolError::Permission(_))), "{tool}");
 
-        // Symlink escape asks for canonical outside directory without touching it.
+        // A second root runs without an ExternalDirectory ask.
+        let (ok, asks) = run_in_roots(&layout, target, &at(&layout.two), None).await;
+        assert!(ok.is_ok(), "{target:?}: {ok:?}");
+        assert!(asks.is_empty(), "{target:?}");
+
+        // Outside every root asks for the canonical ExternalDirectory.
+        let (denied, asks) = run_in_roots(&layout, target, &at(&layout.outside), None).await;
+        assert_eq!(external(&asks), vec![expected.clone()], "{target:?}");
+        assert!(
+            matches!(denied, Err(ToolError::Permission(_))),
+            "{target:?}"
+        );
+
+        // A symlink escape asks for the canonical outside directory.
         #[cfg(unix)]
         {
-            let through_link = layout.one.join("escape");
             let (escaped, asks) =
-                run_in_roots(&layout, tool, input_for_tool(tool, &through_link), None).await;
-            assert_eq!(ext(&asks), vec![expected_outside], "{tool}");
-            assert!(matches!(escaped, Err(ToolError::Permission(_))), "{tool}");
-            assert_eq!(
-                std::fs::read_to_string(layout.outside.join("file.txt")).unwrap(),
-                "alpha\nneedle\n"
+                run_in_roots(&layout, target, &at(&layout.one.join("escape")), None).await;
+            assert_eq!(external(&asks), vec![expected.clone()], "{target:?}");
+            assert!(
+                matches!(escaped, Err(ToolError::Permission(_))),
+                "{target:?}"
             );
-            assert!(!layout.outside.join("new.txt").exists());
         }
 
         // Yolo mode runs outside without asking.
-        let (yolo_ok, asks) = run_in_roots(
+        let (yolo, asks) = run_in_roots(
             &layout,
-            tool,
-            input_for_tool(tool, &layout.outside),
+            target,
+            &at(&layout.outside),
             Some(PermissionModel::Danger),
         )
         .await;
-        assert!(yolo_ok.is_ok(), "{tool} yolo: {yolo_ok:?}");
-        assert!(asks.is_empty(), "{tool} yolo");
+        assert!(yolo.is_ok(), "{target:?} yolo: {yolo:?}");
+        assert!(asks.is_empty(), "{target:?} yolo");
     }
-
-    // apply_patch accepts second root and rejects outside, traversal, and symlink escape.
-    let layout = roots_layout();
-    let patch_for = |p: &str| json!({ "patchText": format!("*** Begin Patch\n*** Add File: {p}\n+added\n*** End Patch") });
-    let in_two = layout.two.join("added.txt");
-    let (ok, asks) = run_in_roots(
-        &layout,
-        "apply_patch",
-        patch_for(&in_two.to_string_lossy()),
-        None,
-    )
-    .await;
-    assert!(ok.is_ok() && ext(&asks).is_empty());
-    assert_eq!(std::fs::read_to_string(&in_two).unwrap(), "added\n");
-
-    for bad in [
-        layout
-            .outside
-            .join("added.txt")
-            .to_string_lossy()
-            .into_owned(),
-        layout
-            .one
-            .join("../escaped.txt")
-            .to_string_lossy()
-            .into_owned(),
-        "escape/added.txt".to_string(),
-    ] {
-        let (err, _) = run_in_roots(&layout, "apply_patch", patch_for(&bad), None).await;
-        assert!(matches!(err, Err(ToolError::Input(_))), "{bad}: {err:?}");
-    }
-    assert!(!layout.outside.join("added.txt").exists());
 }

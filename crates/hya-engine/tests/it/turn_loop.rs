@@ -1,4 +1,4 @@
-//! Core turn loop, streaming delta/snapshot parity, context reduction/eviction,
+//! Core turn loop, streaming delta/snapshot parity, kernel context rewrite,
 //! single-active-turn serialization, and event-sourced todo projection.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -7,20 +7,17 @@ use crate::support;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_engine::{
-    AgentSpec, CompactionConfig, CoreError, CreateSession, EventBus, ResidentSupervisor,
-    SessionEngine, SubagentGovernor, SubagentLimits, Summarizer, TokenAccountingMode, TokenSource,
-};
+use hya_engine::{AgentSpec, CoreError, CreateSession, EventBus, SessionEngine};
 use hya_proto::{
-    AgentName, Envelope, Event, FinishReason, MailEndpoint, MailKind, Message, MessageId,
-    MessageProjection, ModelRef, Part, PartId, PartProjection, Projection, Role, RosterStatus,
-    SessionId, SessionProjection, TodoItem, TodoStatus, TokenUsage, ToolPartState,
+    AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
+    Part, PartId, PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem,
+    TodoStatus, TokenUsage, ToolPartState,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -29,38 +26,13 @@ use hya_provider::{
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::json;
-use tokio::sync::{Barrier, Notify, broadcast};
+use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
-
-struct NoSummarizer;
-
-#[async_trait]
-impl Summarizer for NoSummarizer {
-    async fn summarize(
-        &self,
-        _messages: &[Message],
-        _options: hya_engine::SummarizeOptions,
-    ) -> Result<String, CoreError> {
-        Err(CoreError::Invalid("no summarizer in this test".into()))
-    }
-}
 
 fn rewrite_count(envelopes: &[Envelope]) -> usize {
     envelopes
         .iter()
         .filter(|e| matches!(e.event, Event::ContextCompacted { .. }))
-        .count()
-}
-
-fn eviction_count(envelopes: &[Envelope]) -> usize {
-    envelopes
-        .iter()
-        .filter(|e| {
-            matches!(
-                hya_tool::extension::ExtensionEvent::from_event(&e.event),
-                Some(hya_tool::extension::ExtensionEvent::ContextEvicted { .. })
-            )
-        })
         .count()
 }
 
@@ -70,7 +42,7 @@ async fn text_tool_result_text_round_trip_and_order() {
     let file = dir.path().join("foo.txt");
     tokio::fs::write(&file, "42 lines").await.unwrap();
     let path = file.to_string_lossy().into_owned();
-    let read_input = json!({ "filePath": path, "path": path, "offset": 0, "limit": 2000 });
+    let read_input = json!({ "path": path });
 
     let provider = FakeProvider::scripted_turns(vec![
         vec![
@@ -137,7 +109,7 @@ async fn text_tool_result_text_round_trip_and_order() {
                 name,
                 state: ToolPartState::Completed { output, .. },
                 ..
-            } if name.as_str() == "read" && output["content"] == "42 lines" => Some("<read>"),
+            } if name.as_str() == "read" && output["output"] == "42 lines" => Some("<read>"),
             _ => None,
         })
         .collect();
@@ -254,7 +226,7 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     // 3. Unresolved model surfaces error and still closes assistant message with Error.
     let engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new()),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+        support::builtin_test_runtime(),
         PermissionRules::default(),
     )
     .await;
@@ -382,19 +354,42 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     }
 }
 
+/// A reducer's tool-output overrides become the tool part's eviction notice,
+/// whichever bundle registered the reducer.
 #[tokio::test]
-async fn tool_output_eviction_avoids_rewrite_sticks_and_matches_after_restart() {
-    let dir = support::TestDir::new("turn-evict-restart");
-    let big_file = dir.path().join("big.txt");
-    tokio::fs::write(&big_file, format!("{}\n", "R".repeat(100)).repeat(200))
-        .await
-        .unwrap();
-    let provider = Arc::new(
-        FakeProvider::scripted_turns(vec![
+async fn reducer_tool_output_overrides_replace_the_tool_output() {
+    struct NoteReducer;
+    impl hya_runtime_abi::ProjectionReducer for NoteReducer {
+        fn bundle_id(&self) -> &str {
+            "acme/notes"
+        }
+        fn apply(
+            &self,
+            _state: &mut serde_json::Value,
+            _event: &hya_runtime_abi::ExtensionEventContext,
+        ) -> Result<(), hya_runtime_abi::HostError> {
+            Ok(())
+        }
+        fn tool_output_overrides(
+            &self,
+            event: &hya_runtime_abi::ExtensionEventContext,
+        ) -> Vec<hya_runtime_abi::ToolOutputOverride> {
+            vec![hya_runtime_abi::ToolOutputOverride {
+                part: serde_json::from_value(event.payload["part"].clone()).unwrap(),
+                output: "[noted]".into(),
+            }]
+        }
+    }
+
+    let dir = support::TestDir::new("turn-output-override");
+    let file = dir.path().join("note.txt");
+    tokio::fs::write(&file, "hello\n").await.unwrap();
+    let engine = support::engine_with_provider(
+        Arc::new(FakeProvider::scripted_turns(vec![
             vec![
                 FakeStep::ToolCall {
                     name: "read".into(),
-                    input: json!({ "path": big_file.to_string_lossy() }),
+                    input: json!({ "path": file.to_string_lossy() }),
                 },
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
@@ -402,111 +397,14 @@ async fn tool_output_eviction_avoids_rewrite_sticks_and_matches_after_restart() 
                 FakeStep::Text("read it".into()),
                 FakeStep::Finish(FinishReason::Stop),
             ],
-            vec![FakeStep::Finish(FinishReason::Stop)],
-            vec![
-                FakeStep::Text("restarted".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("third turn".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-        ])
-        .with_max_context(26_000),
-    );
-    let db = dir.path().join("hya.db").to_string_lossy().into_owned();
-    let build_engine = |store: SessionStore| {
-        let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-            Action::Read,
-            "/**",
-            Mode::Allow,
-        )]));
-        SessionEngine::new(
-            store,
-            Arc::new(ProviderRouter::new().with(provider.clone())),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
-            perm,
-            EventBus::default(),
-        )
-        .with_compaction(
-            Arc::new(NoSummarizer),
-            CompactionConfig {
-                keep_recent: 1,
-                ..CompactionConfig::default()
-            },
-        )
-    };
-    let agent = support::agent_spec("build", "fake", dir.path());
-
-    let engine = build_engine(SessionStore::connect(&db).await.unwrap());
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    for prompt in ["read big".to_string(), "now summarize ".repeat(3_000)] {
-        engine.admit_user_prompt(session, prompt).await.unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
-    }
-    let envelopes = engine.replay(session).await.unwrap();
-    assert_eq!(eviction_count(&envelopes), 1);
-    assert_eq!(rewrite_count(&envelopes), 0);
-    // Log keeps full fidelity even though the request evicted the stale output.
-    let proj = Projection::from_events(&envelopes);
-    assert!(
-        proj.session
-            .messages
-            .iter()
-            .any(|m| m.parts.iter().any(|p| matches!(
-                p,
-                PartProjection::Tool { state: ToolPartState::Completed { output, .. }, .. }
-                    if output.to_string().contains("RRRRRRRRRR")
-            )))
-    );
-    drop(engine);
-
-    // Reopened engine sends the identical evicted request without re-evicting,
-    // and a follow-up prompt stays sticky without escalating to rewrite.
-    let engine = build_engine(SessionStore::connect(&db).await.unwrap());
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    let requests = provider.requests();
-    let [.., before, after] = requests.as_slice() else {
-        panic!("expected requests before and after restart");
-    };
-    let before = format!("{before:?}");
-    assert!(before.contains("artifact://"));
-    assert_eq!(before, format!("{after:?}"));
-
-    engine
-        .admit_user_prompt(session, "and once more".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    let after_envelopes = engine.replay(session).await.unwrap();
-    assert_eq!(eviction_count(&after_envelopes), 1);
-    assert_eq!(rewrite_count(&after_envelopes), 0);
-}
-
-#[tokio::test]
-async fn context_status_reports_round_occupancy_and_accounting_mode() {
-    let dir = support::TestDir::new("turn-ctx-status");
-    let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted_turns(vec![vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]])),
-        PermissionRules::default(),
+        ])),
+        PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
     )
-    .await
-    .with_compaction(Arc::new(NoSummarizer), CompactionConfig::default());
+    .await;
+    engine.register_native_projection_reducers(vec![Arc::new(NoteReducer)]);
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
-        .admit_user_prompt(session, "hello".into())
+        .admit_user_prompt(session, "read the note".into())
         .await
         .unwrap();
     engine
@@ -517,37 +415,40 @@ async fn context_status_reports_round_occupancy_and_accounting_mode() {
         )
         .await
         .unwrap();
-
-    let envelopes = engine.store().replay(session).await.unwrap();
-    let statuses: Vec<_> = envelopes
-        .iter()
-        .filter_map(
-            |e| match hya_tool::extension::ExtensionEvent::from_event(&e.event) {
-                Some(hya_tool::extension::ExtensionEvent::ContextStatus {
-                    tokens,
-                    source,
-                    mode,
-                    threshold,
+    let tool_part = |projection: &Projection| {
+        projection
+            .session
+            .messages
+            .iter()
+            .flat_map(|row| row.parts.iter())
+            .find_map(|part| match part {
+                PartProjection::Tool {
+                    id,
+                    eviction_notice,
                     ..
-                }) => Some((tokens, source, mode, threshold)),
+                } => Some((*id, eviction_notice.clone())),
                 _ => None,
-            },
+            })
+            .unwrap()
+    };
+    let (part, notice) = tool_part(&engine.read_projection(session).await.unwrap());
+    assert_eq!(notice, None);
+
+    engine
+        .store()
+        .append_events(
+            session,
+            vec![Event::Extension {
+                session,
+                bundle: "acme/notes".into(),
+                kind: "noted".into(),
+                payload: json!({ "part": part }),
+            }],
         )
-        .collect();
-    assert_eq!(statuses.len(), 1);
-    let (tokens, source, mode, threshold) = statuses[0];
-    assert!(tokens > 0);
-    assert_eq!(
-        (mode, source, threshold),
-        (TokenAccountingMode::Auto, TokenSource::Estimate, 160_000)
-    );
-    let projection = engine.read_projection(session).await.unwrap();
-    let folded =
-        hya_tool::extension::context_status_projection(&projection).expect("context status");
-    assert_eq!(
-        (folded.tokens, folded.source, folded.mode, folded.threshold),
-        (tokens, source, mode, threshold)
-    );
+        .await
+        .unwrap();
+    let (_, notice) = tool_part(&engine.read_projection(session).await.unwrap());
+    assert_eq!(notice.as_deref(), Some("[noted]"));
 }
 
 struct OpaqueReasoningRoute {
@@ -603,144 +504,6 @@ impl Provider for OpaqueReasoningRoute {
             other => other,
         })))
     }
-}
-
-#[tokio::test]
-async fn stale_tool_outputs_spill_mid_turn_and_escalate_to_rewrite_when_needed() {
-    let dir = support::TestDir::new("turn-spill");
-    let big_file = dir.path().join("big.txt");
-    tokio::fs::write(&big_file, format!("{}\n", "R".repeat(100)).repeat(200))
-        .await
-        .unwrap();
-    let path = big_file.to_string_lossy().into_owned();
-    let read = || FakeStep::ToolCall {
-        name: "read".into(),
-        input: json!({ "path": path }),
-    };
-    let read_rules = || PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]);
-
-    // 1. Mid-turn spilling inside one assistant message keeps rewrites at 0.
-    let provider = FakeProvider::scripted_turns(vec![
-        vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-        vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-        vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
-    ])
-    .with_max_context(30_000);
-    let engine = support::engine_with_provider(Arc::new(provider), read_rules())
-        .await
-        .with_compaction(
-            Arc::new(NoSummarizer),
-            CompactionConfig {
-                keep_recent: 1,
-                ..CompactionConfig::default()
-            },
-        );
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read three times".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let envelopes = engine.replay(session).await.unwrap();
-    assert_eq!(
-        Projection::from_events(&envelopes)
-            .session
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::Assistant)
-            .count(),
-        1
-    );
-    assert!(eviction_count(&envelopes) > 0 && rewrite_count(&envelopes) == 0);
-
-    // 2. When spilling alone is insufficient, kernel rewrites before sending the round.
-    let tokenizer = hya_engine::tokens::TokenAccounting::default();
-    let unit = "earlier context ".repeat(100);
-    let prompt = unit.repeat(40_000 / tokenizer.tokenizer().count_text(&unit) + 1);
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let window = Arc::new(AtomicU32::new(10_000_000));
-    let route = OpaqueReasoningRoute {
-        inner: FakeProvider::scripted_turns(vec![
-            vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-            vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-            vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-            vec![
-                FakeStep::Text("read".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-        ]),
-        blob: String::new(),
-        max_context: Arc::clone(&window),
-        requests: Arc::clone(&requests),
-    };
-    let engine = support::engine_with_provider(Arc::new(route), read_rules())
-        .await
-        .with_compaction(
-            Arc::new(NoSummarizer),
-            CompactionConfig {
-                keep_recent: 2,
-                ..CompactionConfig::default()
-            },
-        );
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    let agent = support::agent_spec("build", "fake", dir.path());
-    engine.admit_user_prompt(session, prompt).await.unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    window.store(80_000, Ordering::SeqCst);
-    engine
-        .admit_user_prompt(session, "go on".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    let reductions: Vec<_> = engine
-        .replay(session)
-        .await
-        .unwrap()
-        .iter()
-        .filter_map(|e| {
-            if matches!(
-                hya_tool::extension::ExtensionEvent::from_event(&e.event),
-                Some(hya_tool::extension::ExtensionEvent::ContextEvicted { .. })
-            ) {
-                return Some("spill");
-            }
-            match e.event {
-                Event::ContextCompacted {
-                    strategy: hya_proto::CompactionStrategy::Rewrite,
-                    ..
-                } => Some("rewrite"),
-                Event::StepStarted { .. } => Some("step"),
-                _ => None,
-            }
-        })
-        .collect();
-    assert_eq!(
-        reductions,
-        ["step", "step", "step", "step", "spill", "rewrite", "step"]
-    );
-    let last = format!("{:?}", requests.lock().unwrap().last().unwrap());
-    assert!(!last.contains(&"R".repeat(100)) && last.contains("HYA_COMPACTED_CONTEXT"));
 }
 
 #[tokio::test]
@@ -836,14 +599,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
         Arc::new(route),
         PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
     )
-    .await
-    .with_compaction(
-        Arc::new(NoSummarizer),
-        CompactionConfig {
-            keep_recent: 1,
-            ..CompactionConfig::default()
-        },
-    );
+    .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "work".into())
@@ -931,7 +687,7 @@ async fn invalid_tool_argument_json_fails_without_running() {
             FakeStep::Finish(FinishReason::Stop),
         ],
     ]));
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     let optional = Arc::new(Optional::default());
     tools.register(optional.clone()).unwrap();
     let engine = support::engine_with_router_and_runtime(
@@ -1485,7 +1241,7 @@ async fn forked_reasoning_provider_data_reaches_next_request() {
 }
 
 // ---------------------------------------------------------------------------
-// Single-active-turn serialization & deferred wakes
+// Single-active-turn serialization
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -1494,8 +1250,6 @@ struct GateProvider {
     entered: Notify,
     release: Notify,
     streams: Mutex<HashMap<SessionId, usize>>,
-    rendezvous: Mutex<Option<(HashSet<SessionId>, Arc<Barrier>)>>,
-    rendezvous_met: AtomicBool,
 }
 
 impl GateProvider {
@@ -1537,23 +1291,6 @@ impl Provider for GateProvider {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        let barrier = self
-            .rendezvous
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(members, _)| members.contains(&session))
-            .map(|(_, b)| Arc::clone(b));
-        if let Some(barrier) = barrier {
-            match tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await {
-                Ok(_) => self.rendezvous_met.store(true, Ordering::SeqCst),
-                Err(_) => {
-                    return Err(ProviderError::Decode(
-                        "members never streamed concurrently".into(),
-                    ));
-                }
-            }
-        }
         let events = FakeProvider::materialize(
             &[
                 FakeStep::Text("ok".into()),
@@ -1568,11 +1305,8 @@ impl Provider for GateProvider {
 
 async fn gate_engine() -> (Arc<SessionEngine>, AgentSpec, Arc<GateProvider>) {
     let provider = Arc::new(GateProvider::default());
-    let engine = Arc::new(
-        support::engine_with_provider(provider.clone(), PermissionRules::default())
-            .await
-            .with_governor(SubagentGovernor::new(SubagentLimits::default())),
-    );
+    let engine =
+        Arc::new(support::engine_with_provider(provider.clone(), PermissionRules::default()).await);
     let agent = support::agent_spec("hya-task", "hya/offline", "/tmp");
     (engine, agent, provider)
 }
@@ -1593,31 +1327,6 @@ async fn make_team_session(
         })
         .await
         .unwrap()
-}
-
-async fn register_main(
-    supervisor: &ResidentSupervisor,
-    engine: &SessionEngine,
-    agent: &AgentSpec,
-    root: SessionId,
-) {
-    let binding = engine.bind_runtime(&agent.workdir).unwrap();
-    let agents = engine
-        .agent_roster_for_binding(&binding, "hya-main")
-        .unwrap();
-    let resources = engine
-        .agent_resource_policy_for_binding(&binding, "hya-main")
-        .unwrap();
-    supervisor
-        .ensure_main(
-            root,
-            agent.clone(),
-            (binding, agents, resources),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
 }
 
 fn max_open_assistant(events: &[Envelope], session: SessionId) -> usize {
@@ -1648,22 +1357,6 @@ fn max_open_assistant(events: &[Envelope], session: SessionId) -> usize {
     max
 }
 
-async fn has_quiesced(engine: &SessionEngine, root: SessionId) -> bool {
-    engine
-        .read_projection(root)
-        .await
-        .unwrap()
-        .session
-        .messages
-        .iter()
-        .any(|m| {
-            m.role == Role::User
-                && m.parts
-                    .iter()
-                    .any(|p| matches!(p, PartProjection::Text { text, .. } if text.contains("TEAM QUIESCED")))
-        })
-}
-
 async fn assistant_count(engine: &SessionEngine, session: SessionId, finished: bool) -> usize {
     engine
         .replay(session)
@@ -1681,300 +1374,7 @@ async fn assistant_count(engine: &SessionEngine, session: SessionId, finished: b
 }
 
 #[tokio::test]
-async fn quiescence_and_mail_queue_behind_leads_active_turn() {
-    for trigger_mail in [false, true] {
-        let (engine, agent, provider) = gate_engine().await;
-        let root = make_team_session(&engine, None, "hya-main").await;
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        provider.gate(root);
-        engine.admit_user_prompt(root, "lead".into()).await.unwrap();
-        let lead = {
-            let e = engine.clone();
-            let a = agent.clone();
-            tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
-        };
-        tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
-            .await
-            .unwrap();
-
-        register_main(&supervisor, &engine, &agent, root).await;
-        let scout = make_team_session(&engine, Some(root), "hya-task").await;
-        supervisor
-            .register_existing_resident(
-                root,
-                scout,
-                "scout".into(),
-                agent.clone(),
-                (!trigger_mail).then(|| "scout the repo".into()),
-            )
-            .await
-            .unwrap();
-        if trigger_mail {
-            engine
-                .mail_send(
-                    scout,
-                    MailEndpoint::Handle("main".into()),
-                    MailKind::Message,
-                    "findings".into(),
-                )
-                .await
-                .unwrap();
-        } else {
-            assert!(
-                support::poll_until(Duration::from_secs(5), || async {
-                    provider.streams_for(scout) == 1
-                        && hya_tool::extension::team_projection(
-                            &engine.read_projection(root).await.unwrap(),
-                        )
-                        .roster
-                        .get("main/scout")
-                        .map(|e| e.status)
-                            == Some(RosterStatus::Idle)
-                })
-                .await
-            );
-        }
-
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(assistant_count(&engine, root, false).await, 1);
-        assert!(!has_quiesced(&engine, root).await);
-
-        provider.release.notify_one();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), lead)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-            FinishReason::Stop
-        );
-        assert!(
-            support::poll_until(Duration::from_secs(5), || async {
-                assistant_count(&engine, root, true).await == 2
-                    && (trigger_mail || has_quiesced(&engine, root).await)
-            })
-            .await
-        );
-        let events = engine.replay(root).await.unwrap();
-        assert_eq!(max_open_assistant(&events, root), 1);
-        if !trigger_mail {
-            let first_finish = events
-                .iter()
-                .position(|e| matches!(&e.event, Event::MessageFinished { session, role: Role::Assistant, .. } if *session == root))
-                .unwrap();
-            let notice = events
-                .iter()
-                .position(|e| matches!(&e.event, Event::TextDelta { delta, .. } if delta.contains("TEAM QUIESCED")))
-                .unwrap();
-            assert!(notice > first_finish);
-        }
-    }
-}
-
-#[tokio::test]
-async fn consumed_results_suppress_redundant_synthesis_while_unseen_mail_wakes() {
-    #[derive(Clone, Copy)]
-    enum ModeCase {
-        ChannelRead,
-        Wait,
-        LateMailAfterRead,
-        OtherChannelUnseen,
-    }
-    for case in [
-        ModeCase::ChannelRead,
-        ModeCase::Wait,
-        ModeCase::LateMailAfterRead,
-        ModeCase::OtherChannelUnseen,
-    ] {
-        let (engine, agent, provider) = gate_engine().await;
-        let root = make_team_session(&engine, None, "hya-main").await;
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        provider.gate(root);
-        engine.admit_user_prompt(root, "lead".into()).await.unwrap();
-        let lead = {
-            let e = engine.clone();
-            let a = agent.clone();
-            tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
-        };
-        tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
-            .await
-            .unwrap();
-
-        register_main(&supervisor, &engine, &agent, root).await;
-        let scout = make_team_session(&engine, Some(root), "hya-task").await;
-        supervisor
-            .register_existing_resident(root, scout, "scout".into(), agent.clone(), None)
-            .await
-            .unwrap();
-        engine
-            .mail_send(
-                scout,
-                MailEndpoint::Handle("^parent".into()),
-                MailKind::Message,
-                "findings ready".into(),
-            )
-            .await
-            .unwrap();
-        if matches!(case, ModeCase::OtherChannelUnseen) {
-            let other = make_team_session(&engine, Some(root), "hya-task").await;
-            supervisor
-                .register_existing_resident(root, other, "other".into(), agent.clone(), None)
-                .await
-                .unwrap();
-            engine
-                .mail_send(
-                    other,
-                    MailEndpoint::Handle("^parent".into()),
-                    MailKind::Message,
-                    "other report".into(),
-                )
-                .await
-                .unwrap();
-        }
-        assert!(
-            support::poll_until(Duration::from_secs(2), || async {
-                hya_engine::TurnBoundaryObserver::mail_mark(supervisor.as_ref(), root).unwrap_or(0)
-                    >= if matches!(case, ModeCase::OtherChannelUnseen) {
-                        2
-                    } else {
-                        1
-                    }
-            })
-            .await
-        );
-
-        match case {
-            ModeCase::Wait => {
-                let (lifecycle, rx) = hya_tool::LifecyclePlane::new();
-                let svc = tokio::spawn(hya_engine::run_lifecycle_service(
-                    engine.clone(),
-                    supervisor.clone(),
-                    rx,
-                    CancellationToken::new(),
-                ));
-                let out = lifecycle
-                    .for_session(root)
-                    .wait(
-                        hya_tool::WaitSpec::parse(&json!({"timeout_secs": 0}), true).unwrap(),
-                        &CancellationToken::new(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(out.mail.len(), 1);
-                svc.abort();
-            }
-            _ => {
-                let read = engine
-                    .read_channel_history(None, root, "scout", None)
-                    .await
-                    .unwrap();
-                assert_eq!(read.messages[0].1, "findings ready");
-            }
-        }
-        if matches!(case, ModeCase::LateMailAfterRead) {
-            engine
-                .mail_send(
-                    scout,
-                    MailEndpoint::Handle("^parent".into()),
-                    MailKind::Message,
-                    "late".into(),
-                )
-                .await
-                .unwrap();
-            assert!(
-                support::poll_until(Duration::from_secs(2), || async {
-                    hya_engine::TurnBoundaryObserver::mail_mark(supervisor.as_ref(), root)
-                        .unwrap_or(0)
-                        >= 2
-                })
-                .await
-            );
-        }
-
-        provider.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), lead)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if matches!(
-            case,
-            ModeCase::LateMailAfterRead | ModeCase::OtherChannelUnseen
-        ) {
-            assert!(
-                support::poll_until(Duration::from_secs(5), || async {
-                    provider.streams_for(root) == 2
-                })
-                .await
-            );
-        } else {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            assert!(provider.streams_for(root) <= 1 && !has_quiesced(&engine, root).await);
-        }
-    }
-
-    // Outgoing directive on another DM does not retain synthesis once incoming mail is read.
-    let (engine, agent, provider) = gate_engine().await;
-    let root = make_team_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    let lease = engine.try_begin_turn(root).unwrap();
-    register_main(&supervisor, &engine, &agent, root).await;
-    let scout = make_team_session(&engine, Some(root), "hya-task").await;
-    let other = make_team_session(&engine, Some(root), "hya-task").await;
-    supervisor
-        .register_existing_resident(root, scout, "scout".into(), agent.clone(), None)
-        .await
-        .unwrap();
-    supervisor
-        .register_existing_resident(root, other, "other".into(), agent.clone(), None)
-        .await
-        .unwrap();
-    let other_dm =
-        hya_tool::extension::team_projection(&engine.read_projection(root).await.unwrap())
-            .channels
-            .iter()
-            .find(|(_, c)| c.kind == hya_proto::ChannelKind::Dm && c.members.contains("main/other"))
-            .unwrap()
-            .0
-            .clone();
-    engine
-        .mail_send(
-            root,
-            MailEndpoint::Channel(other_dm),
-            MailKind::Message,
-            "outgoing".into(),
-        )
-        .await
-        .unwrap();
-    engine
-        .mail_send(
-            scout,
-            MailEndpoint::Handle("^parent".into()),
-            MailKind::Message,
-            "incoming".into(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        support::poll_until(Duration::from_secs(2), || async {
-            hya_engine::TurnBoundaryObserver::mail_mark(supervisor.as_ref(), root).unwrap_or(0) >= 2
-        })
-        .await
-    );
-    engine
-        .read_channel_history(None, root, "scout", None)
-        .await
-        .unwrap();
-    drop(lease);
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(!has_quiesced(&engine, root).await && provider.streams_for(root) == 0);
-    supervisor
-        .drain(hya_proto::FinishCause::Shutdown, Duration::from_secs(2))
-        .await;
-}
-
-#[tokio::test]
-async fn concurrent_turns_serialize_queued_cancel_claim_error_and_sibling_concurrency() {
+async fn concurrent_turns_serialize_queued_cancel_and_claim_error() {
     // 1. Duplicate try_begin_turn is typed TurnAlreadyActive; distinct sessions stay independent.
     let (engine, agent, provider) = gate_engine().await;
     let root = make_team_session(&engine, None, "hya-main").await;
@@ -2034,31 +1434,6 @@ async fn concurrent_turns_serialize_queued_cancel_claim_error_and_sibling_concur
     let events = engine.replay(root).await.unwrap();
     assert_eq!(assistant_count(&engine, root, false).await, 2);
     assert_eq!(max_open_assistant(&events, root), 1);
-
-    // 3. Separate member sessions stream concurrently.
-    let (engine, agent, provider) = gate_engine().await;
-    let root = make_team_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    register_main(&supervisor, &engine, &agent, root).await;
-    let a = make_team_session(&engine, Some(root), "hya-task").await;
-    let b = make_team_session(&engine, Some(root), "hya-task").await;
-    *provider.rendezvous.lock().unwrap() = Some((HashSet::from([a, b]), Arc::new(Barrier::new(2))));
-    for (s, h) in [(a, "worker-a"), (b, "worker-b")] {
-        supervisor
-            .register_existing_resident(root, s, h.into(), agent.clone(), Some("work".into()))
-            .await
-            .unwrap();
-    }
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            let team =
-                hya_tool::extension::team_projection(&engine.read_projection(root).await.unwrap());
-            team.roster.get("main/worker-a").map(|e| e.status) == Some(RosterStatus::Idle)
-                && team.roster.get("main/worker-b").map(|e| e.status) == Some(RosterStatus::Idle)
-        })
-        .await
-    );
-    assert!(provider.rendezvous_met.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -2082,10 +1457,10 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
     };
     let make_engine = |script: Vec<Vec<FakeStep>>| {
         let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
-        SessionEngine::new(
+        support::fixture_engine(
             store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(script)))),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+            support::builtin_test_runtime(),
             perm,
             EventBus::default(),
         )
@@ -2105,14 +1480,16 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
     let first = make_engine(call_todo(json!({"ops": [
         {"op": "add", "content": "first"},
         {"op": "add", "content": "second"}
-    ]})));
+    ]})))
+    .await;
     let session = support::create_root_session(&first, "build", "fake", dir.path()).await;
     run(&first, session, dir.path()).await;
     drop(first);
 
     let second = make_engine(call_todo(
         json!({"ops": [{"op": "status", "id": "2", "status": "completed"}]}),
-    ));
+    ))
+    .await;
     run(&second, session, dir.path()).await;
 
     let proj = store.read_projection(session).await.unwrap();

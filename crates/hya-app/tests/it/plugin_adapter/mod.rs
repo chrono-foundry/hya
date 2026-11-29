@@ -12,10 +12,10 @@ use std::path::PathBuf;
 
 use hya_plugin::config::PluginSpec;
 use hya_plugin::messages::{
-    AgentSpawnParams, CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams,
-    CompactionTriggerWire, HookName, HostInfo, ModelFallbackOutcomeWire, ModelFallbackParams,
-    PermissionApproveParams, PermissionOutcomeWire, PluginKindWire, SessionLifecycleParams,
-    WireResource,
+    CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams,
+    CompactionTriggerWire, HookId, HookName, HostInfo, ModelFallbackOutcomeWire,
+    ModelFallbackParams, PermissionApproveParams, PermissionOutcomeWire, PluginKindWire,
+    SessionLifecycleParams, WireResource,
 };
 use hya_proto::{ModelRef, SessionId};
 use hya_tool::{Action, InteractionPlane, PermissionPlane, PermissionRules, ToolCtx};
@@ -76,11 +76,6 @@ fn wire_hook_names_and_shapes_round_trip() {
         (HookName::CompactionAfter, "compaction.after"),
         (HookName::SessionStart, "session.start"),
         (HookName::SessionEnd, "session.end"),
-        (HookName::AgentSpawn, "agent.spawn"),
-        (HookName::GoalEvaluate, "goal.evaluate"),
-        (HookName::LoopVerifier, "loop.verifier"),
-        (HookName::LoopPlanner, "loop.planner"),
-        (HookName::LoopShouldStop, "loop.should_stop"),
         (HookName::ModelFallback, "model.fallback"),
         (HookName::PermissionApprove, "permission.approve"),
     ] {
@@ -90,6 +85,20 @@ fn wire_hook_names_and_shapes_round_trip() {
         assert_eq!(name.method(), format!("hook/{wire}"));
     }
     assert_eq!(HookName::from_wire("compaction.beforex"), None);
+
+    for wire in [
+        "hya/goal:evaluate",
+        "hya/loop:verifier",
+        "hya/loop:planner",
+        "hya/loop:should_stop",
+        "hya/multi-agent:spawn",
+    ] {
+        let name = HookId::Declared(wire.into());
+        assert_eq!(serde_json::to_string(&name).unwrap(), format!("\"{wire}\""));
+        assert_eq!(HookId::from_wire(wire), Some(name.clone()));
+        assert_eq!(name.as_str(), wire);
+        assert_eq!(name.method(), format!("hook/{wire}"));
+    }
 
     let session = SessionId::new();
     let before = CompactionBeforeParams {
@@ -120,19 +129,6 @@ fn wire_hook_names_and_shapes_round_trip() {
     assert_eq!(
         serde_json::to_value(SessionLifecycleParams { session }).unwrap()["session"],
         serde_json::to_value(session).unwrap()
-    );
-    let spawn = AgentSpawnParams {
-        parent: session,
-        child: SessionId::new(),
-    };
-    let spawn_val = serde_json::to_value(&spawn).unwrap();
-    assert_eq!(
-        spawn_val["parent"],
-        serde_json::to_value(spawn.parent).unwrap()
-    );
-    assert_eq!(
-        spawn_val["child"],
-        serde_json::to_value(spawn.child).unwrap()
     );
 
     // Legacy chat.params without additive lineage fields still decodes.

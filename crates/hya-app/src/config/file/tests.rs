@@ -74,17 +74,6 @@ fn permission_catalog_scopes_and_v1_rejection() {
             "missing hya-migration guidance in error for `{bad_cfg}`: {err}"
         );
     }
-
-    assert_eq!(GoalSettings::from_block(None), GoalSettings::default());
-    assert_eq!(
-        resolve_evaluator_model(Some("cli/m"), Some("cfg/m"), "w/m"),
-        "cli/m"
-    );
-    assert_eq!(
-        resolve_evaluator_model(Some("  "), Some("  cfg/m "), "w/m"),
-        "cfg/m"
-    );
-    assert_eq!(resolve_evaluator_model(None, Some(""), "w/m"), "w/m");
 }
 
 #[test]
@@ -96,7 +85,7 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     std::fs::create_dir_all(dir.join("hya")).unwrap();
     std::fs::write(
         &cfg_path,
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n    enable: [hya/coding-extras, hya/network, hya/compaction, hya/goal-loop, hya/multi-agent]\n    disable: [hya/agent-channels]\n",
+        "schema_version: 2\ncontext:\n  token_accounting: estimate\nbundles:\n  builtin:\n    profile: bare\n    enable: [hya/coding-extras, hya/network, hya/compaction, hya/goal-loop, hya/multi-agent]\n    disable: [hya/agent-channels]\n",
     )
     .unwrap();
 
@@ -110,16 +99,8 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
         std::fs::create_dir_all(loc.dir()).unwrap();
         std::fs::write(loc.file(), body).unwrap();
     };
-    write_bundle_cfg("hya/goal-loop", "goal:\n  evaluator_model: deep/o3-mini\n");
     write_bundle_cfg("hya/coding-extras", "lsp: false\n");
-    write_bundle_cfg(
-        "hya/multi-agent",
-        "subagents:\n  max_concurrency: 200\n  per_run_budget: 1000\n  per_team_turn_budget: 700\n  per_team_message_budget: 800\n",
-    );
-    write_bundle_cfg(
-        "hya/compaction",
-        "compaction:\n  keep_recent: 12\n  summary_max_tokens: 8192\n  token_accounting: estimate\n",
-    );
+    write_bundle_cfg("hya/compaction", "compaction:\n  keep_recent: 12\n");
     write_bundle_cfg(
         "hya/network",
         "webfetch:\n  enabled: false\nwebsearch:\n  provider: parallel\n  endpoint: https://search.example/mcp\n  key: secret\n  enabled: false\n",
@@ -135,10 +116,6 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
         file,
         config_file: Some(cfg_path.clone()),
     };
-    assert_eq!(
-        settings.goal().evaluator_model.as_deref(),
-        Some("deep/o3-mini")
-    );
     let net_json = settings.bundle_config_json("hya/network");
     assert_eq!(net_json["webfetch"]["enabled"], false);
     assert_eq!(net_json["websearch"]["provider"], "parallel");
@@ -148,60 +125,15 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     );
     assert_eq!(net_json["websearch"]["enabled"], false);
 
-    let sub = settings.subagents();
-    assert_eq!(
-        (
-            sub.max_concurrency,
-            sub.per_run_budget,
-            sub.per_team_turn_budget,
-            sub.per_team_message_budget
-        ),
-        (200, 1000, 700, 800)
-    );
-    assert_eq!(resolve_subagent_limits(None).per_run_budget, 1024);
+    assert_eq!(settings.token_accounting(), TokenAccountingMode::Estimate);
+    assert_eq!(resolve_token_accounting(None), TokenAccountingMode::Auto);
 
-    env.set("HYA_SUBAGENT_MESSAGE_BUDGET", "5");
-    env.set("HYA_SUBAGENT_MAX_CONCURRENCY", "64");
-    let over = settings.subagents();
-    assert_eq!(
-        (
-            over.max_concurrency,
-            over.per_team_message_budget,
-            over.per_team_turn_budget
-        ),
-        (64, 5, 700)
-    );
-
-    let ctx = settings.context();
-    assert_eq!(
-        (
-            ctx.compaction.keep_recent,
-            ctx.compaction.summary_max_tokens,
-            ctx.token_accounting
-        ),
-        (12, 8_192, TokenAccountingMode::Estimate)
-    );
-    assert_eq!(
-        resolve_context_settings(None).token_accounting,
-        TokenAccountingMode::Auto
-    );
-
-    env.set("HYA_COMPACTION_SUMMARY_MAX_TOKENS", "2048");
     env.set("HYA_TOKEN_ACCOUNTING", "provider");
-    let ctx_over = settings.context();
-    assert_eq!(
-        (
-            ctx_over.compaction.summary_max_tokens,
-            ctx_over.token_accounting,
-            ctx_over.compaction.keep_recent
-        ),
-        (2_048, TokenAccountingMode::Provider, 12)
-    );
+    assert_eq!(settings.token_accounting(), TokenAccountingMode::Provider);
     env.set("HYA_TOKEN_ACCOUNTING", "banana");
-    assert_eq!(
-        settings.context().token_accounting,
-        TokenAccountingMode::Estimate
-    );
+    assert_eq!(settings.token_accounting(), TokenAccountingMode::Estimate);
+
+    assert!(parse_config("schema_version: 2\ncontext:\n  token_accounting: banana\n").is_err());
 
     // Bare without hya/network disables the network bundle cleanly.
     let bare_settings = EngineSettings {

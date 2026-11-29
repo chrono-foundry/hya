@@ -22,5 +22,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 
+# `tests/engine.rs` runs this bundle's tool and hook through the engine's turn
+# loop, loading the cdylib Cargo builds in the same invocation.
 [dev-dependencies]
+hya-bundle = { workspace = true }
+hya-engine = { workspace = true }
+hya-provider = { workspace = true, features = ["test-support"] }
+hya-store = { workspace = true }
+hya-tool-loader = { workspace = true }
 tokio-util = { workspace = true }

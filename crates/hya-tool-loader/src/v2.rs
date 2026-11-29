@@ -7,7 +7,7 @@
 //! registered traits are wrapped so every future poll enters the bundle's
 //! Tokio runtime via `hya_native_with_runtime_v2`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -19,28 +19,27 @@ use hya_bundle::{FirstPartySource, first_party_bundle, first_party_source, load_
 use hya_context::rewrite::Rewriter;
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_runtime_abi::{
-    AbiDigestFn, AbiError, DriverRunOutcome, GoalDriver, GoalRunRequest, HookPoint, HostError,
-    HostRuntime, LoopDriver, LoopRunRequest, NativeAgentSpawnInput, NativeApiEndpoint,
-    NativeBundleApiHandler, NativeBundleApiReply, NativeBundleApiRequest, NativeChatParamsInput,
-    NativeCommandBeforeInput, NativeCompactionAfterInput, NativeCompactionBeforeInput,
-    NativeCompactionDecision, NativeGoalEvaluateVerdict, NativeHook, NativeLoopPlanInput,
-    NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
-    NativePlannerOutput, NativePluginContext, NativeRegistrations, NativeService,
-    NativeSessionLifecycleInput, NativeTextCompleteInput, NativeToolAfterInput,
-    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeVerifierVerdict,
-    RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2, SYMBOL_SHARE_DEADLINE_V2,
-    SYMBOL_WITH_RUNTIME_V2, ServiceHealth, ShareDeadlineFn, ToolVisibilityInput,
-    ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler, abi_digest_v2,
-    deadline_cell_v2,
+    AbiDigestFn, AbiError, DriverReport, DriverRequest, HookPoint, HostError, HostRuntime,
+    NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply, NativeBundleApiRequest,
+    NativeChatParamsInput, NativeCommandBeforeInput, NativeCompactionAfterInput,
+    NativeCompactionBeforeInput, NativeCompactionDecision, NativeDriver, NativeHeadlessRunInput,
+    NativeHook, NativeMessageUserBeforeInput, NativeModelFallbackInput,
+    NativePermissionApproveInput, NativePluginContext, NativeRegistrations, NativeService,
+    NativeSessionCloseInput, NativeSessionLifecycleInput, NativeSessionRestoreInput,
+    NativeStreamPermit, NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput,
+    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeTurnAdmitInput,
+    NativeTurnAdmitOutcome, NativeTurnStopInput, RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2,
+    SYMBOL_SHARE_DEADLINE_V2, SYMBOL_WITH_RUNTIME_V2, ServiceHealth, ShareDeadlineFn,
+    ToolVisibilityInput, ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler,
+    abi_digest_v2, deadline_cell_v2,
 };
 use hya_tool::{Action, Decision, Resource, Tool};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::native_bundle::{
-    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, cache_library,
-    library_source_for_package, native_cache_root, record_library_source, symbol,
+use crate::library::{
+    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, library_source, remove_staged_temp,
+    stage_library, symbol,
 };
 
 struct GenericPollState<R> {
@@ -155,6 +154,18 @@ struct NativeHookAdapter {
     with_runtime: RuntimeEntry,
 }
 
+struct EventCall<'a> {
+    hook: &'a dyn NativeHook,
+    envelope: &'a Envelope,
+}
+
+unsafe extern "C" fn deliver_event(state: *mut libc::c_void) {
+    // SAFETY: `with_runtime` invokes this callback synchronously while the
+    // caller's `EventCall` is live.
+    let call = unsafe { &*state.cast::<EventCall<'_>>() };
+    call.hook.on_event(call.envelope);
+}
+
 #[async_trait]
 impl NativeHook for NativeHookAdapter {
     fn id(&self) -> &str {
@@ -205,10 +216,6 @@ impl NativeHook for NativeHookAdapter {
         poll_host_result(self.inner.session_end(input), self.with_runtime).await
     }
 
-    async fn agent_spawn(&self, input: NativeAgentSpawnInput) -> Result<(), HostError> {
-        poll_host_result(self.inner.agent_spawn(input), self.with_runtime).await
-    }
-
     async fn command_execute_before(
         &self,
         input: NativeCommandBeforeInput,
@@ -221,6 +228,13 @@ impl NativeHook for NativeHookAdapter {
         input: NativeMessageUserBeforeInput,
     ) -> Result<String, HostError> {
         poll_host_result(self.inner.message_user_before(input), self.with_runtime).await
+    }
+
+    async fn turn_admit(
+        &self,
+        input: NativeTurnAdmitInput,
+    ) -> Result<NativeTurnAdmitOutcome, HostError> {
+        poll_host_result(self.inner.turn_admit(input), self.with_runtime).await
     }
 
     async fn text_complete(&self, input: NativeTextCompleteInput) -> Result<String, HostError> {
@@ -258,51 +272,75 @@ impl NativeHook for NativeHookAdapter {
         poll_host_result(self.inner.permission_approve(input), self.with_runtime).await
     }
 
-    async fn goal_evaluate(
-        &self,
-        condition: &str,
-        transcript: &str,
-    ) -> Result<Option<NativeGoalEvaluateVerdict>, HostError> {
-        poll_host_result(
-            self.inner.goal_evaluate(condition, transcript),
-            self.with_runtime,
-        )
-        .await
+    fn declared_points(&self) -> &[String] {
+        self.inner.declared_points()
     }
 
-    async fn loop_verify(
-        &self,
-        target: &str,
-        transcript: &str,
-    ) -> Result<Option<NativeVerifierVerdict>, HostError> {
-        poll_host_result(
-            self.inner.loop_verify(target, transcript),
-            self.with_runtime,
-        )
-        .await
+    async fn invoke_declared(&self, point: &str, input: Value) -> Result<Option<Value>, HostError> {
+        poll_host_result(self.inner.invoke_declared(point, input), self.with_runtime).await
     }
 
-    async fn loop_plan(
-        &self,
-        input: NativeLoopPlanInput,
-    ) -> Result<Option<NativePlannerOutput>, HostError> {
-        poll_host_result(self.inner.loop_plan(input), self.with_runtime).await
+    fn is_healthy(&self) -> bool {
+        self.inner.is_healthy()
     }
 
-    async fn loop_should_stop(
+    fn permission_identity(&self) -> Option<[u8; 32]> {
+        self.inner.permission_identity()
+    }
+
+    fn on_event(&self, envelope: &Envelope) {
+        // An observer may spawn work, so it runs inside the runtime bridge
+        // like every async method; off a host runtime there is none to enter.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.inner.on_event(envelope);
+            return;
+        };
+        let mut call = EventCall {
+            hook: self.inner.as_ref(),
+            envelope,
+        };
+        // SAFETY: `with_runtime` belongs to the checked lockstep library and
+        // calls `deliver_event` synchronously before `call` and `handle` drop.
+        unsafe {
+            (self.with_runtime)(
+                (&handle as *const tokio::runtime::Handle).cast(),
+                deliver_event,
+                (&mut call as *mut EventCall<'_>).cast(),
+            );
+        }
+    }
+
+    async fn model_stream_permit(
         &self,
-        target: &str,
-        transcript: &str,
+        input: NativeStreamPermitInput,
+    ) -> Result<Option<NativeStreamPermit>, HostError> {
+        poll_host_result(self.inner.model_stream_permit(input), self.with_runtime).await
+    }
+
+    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool, HostError> {
+        poll_host_result(self.inner.turn_stop(input), self.with_runtime).await
+    }
+
+    async fn session_close(&self, input: NativeSessionCloseInput) -> Result<(), HostError> {
+        poll_host_result(self.inner.session_close(input), self.with_runtime).await
+    }
+
+    async fn headless_run(
+        &self,
+        input: NativeHeadlessRunInput,
     ) -> Result<Option<String>, HostError> {
-        poll_host_result(
-            self.inner.loop_should_stop(target, transcript),
-            self.with_runtime,
-        )
-        .await
+        poll_host_result(self.inner.headless_run(input), self.with_runtime).await
     }
 
-    async fn on_event(&self, envelope: &Envelope) -> Result<(), HostError> {
-        poll_host_result(self.inner.on_event(envelope), self.with_runtime).await
+    async fn session_restore(
+        &self,
+        input: NativeSessionRestoreInput,
+    ) -> Result<Option<String>, HostError> {
+        poll_host_result(self.inner.session_restore(input), self.with_runtime).await
+    }
+
+    async fn runtime_restored(&self) -> Result<(), HostError> {
+        poll_host_result(self.inner.runtime_restored(), self.with_runtime).await
     }
 }
 
@@ -340,6 +378,10 @@ impl UriSchemaHandler for UriSchemaHandlerAdapter {
         self.inner.scheme()
     }
 
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
     fn writable(&self) -> bool {
         self.inner.writable()
     }
@@ -358,53 +400,24 @@ impl UriSchemaHandler for UriSchemaHandlerAdapter {
     }
 }
 
-struct GoalDriverAdapter {
-    inner: Arc<dyn GoalDriver>,
+struct NativeDriverAdapter {
+    inner: Arc<dyn NativeDriver>,
     with_runtime: RuntimeEntry,
 }
 
 #[async_trait]
-impl GoalDriver for GoalDriverAdapter {
-    fn id(&self) -> &str {
-        self.inner.id()
+impl NativeDriver for NativeDriverAdapter {
+    fn name(&self) -> &str {
+        self.inner.name()
     }
 
-    async fn run_goal(
+    async fn run(
         &self,
         runtime: Arc<dyn HostRuntime>,
-        request: GoalRunRequest,
+        request: DriverRequest,
         cancel: CancellationToken,
-    ) -> Result<DriverRunOutcome, HostError> {
-        poll_host_result(
-            self.inner.run_goal(runtime, request, cancel),
-            self.with_runtime,
-        )
-        .await
-    }
-}
-
-struct LoopDriverAdapter {
-    inner: Arc<dyn LoopDriver>,
-    with_runtime: RuntimeEntry,
-}
-
-#[async_trait]
-impl LoopDriver for LoopDriverAdapter {
-    fn id(&self) -> &str {
-        self.inner.id()
-    }
-
-    async fn run_loop(
-        &self,
-        runtime: Arc<dyn HostRuntime>,
-        request: LoopRunRequest,
-        cancel: CancellationToken,
-    ) -> Result<DriverRunOutcome, HostError> {
-        poll_host_result(
-            self.inner.run_loop(runtime, request, cancel),
-            self.with_runtime,
-        )
-        .await
+    ) -> Result<DriverReport, HostError> {
+        poll_host_result(self.inner.run(runtime, request, cancel), self.with_runtime).await
     }
 }
 
@@ -413,6 +426,7 @@ fn wrap_registrations_with_runtime(
     with_runtime: RuntimeEntry,
 ) -> NativeRegistrations {
     NativeRegistrations {
+        hook_points: regs.hook_points,
         tools: regs
             .tools
             .into_iter()
@@ -474,31 +488,21 @@ fn wrap_registrations_with_runtime(
                 }) as Arc<dyn UriSchemaHandler>
             })
             .collect(),
-        goal_drivers: regs
-            .goal_drivers
+        drivers: regs
+            .drivers
             .into_iter()
             .map(|inner| {
-                Arc::new(GoalDriverAdapter {
+                Arc::new(NativeDriverAdapter {
                     inner,
                     with_runtime,
-                }) as Arc<dyn GoalDriver>
-            })
-            .collect(),
-        loop_drivers: regs
-            .loop_drivers
-            .into_iter()
-            .map(|inner| {
-                Arc::new(LoopDriverAdapter {
-                    inner,
-                    with_runtime,
-                }) as Arc<dyn LoopDriver>
+                }) as Arc<dyn NativeDriver>
             })
             .collect(),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic library open, ABI v2 digest check, and selective loader
+// Dynamic library open and ABI v2 digest check
 // ---------------------------------------------------------------------------
 
 static LIBRARIES_V2: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -512,116 +516,6 @@ struct CheckedLibraryV2 {
     register: RegisterV2Fn,
 }
 
-/// Outcome of loading a selective list of native ABI v2 bundles.
-#[derive(Default)]
-pub struct LoadedNativeBundles {
-    /// Combined registrations across every loaded bundle in order.
-    pub registrations: NativeRegistrations,
-    /// Identities of bundles that were successfully loaded.
-    pub loaded_identities: Vec<String>,
-    /// Identities of requested bundles skipped because they were disabled.
-    pub skipped_disabled: Vec<String>,
-}
-
-/// Non-panicking selective loader for ABI v2 native bundles.
-#[derive(Clone)]
-pub struct NativeBundleLoader {
-    runtime: Arc<dyn HostRuntime>,
-    disabled: BTreeSet<String>,
-    search_dirs: Vec<PathBuf>,
-}
-
-impl NativeBundleLoader {
-    /// Create a loader wired to `runtime`.
-    #[must_use]
-    pub fn new(runtime: Arc<dyn HostRuntime>) -> Self {
-        Self {
-            runtime,
-            disabled: BTreeSet::new(),
-            search_dirs: Vec::new(),
-        }
-    }
-
-    /// Mark the specified bundle identities as disabled (e.g. `hya/hashline`).
-    #[must_use]
-    pub fn with_disabled<I, S>(mut self, disabled: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.disabled = disabled.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Add explicit directories searched before default Cargo/installed paths.
-    #[must_use]
-    pub fn with_search_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
-        self.search_dirs = dirs;
-        self
-    }
-
-    /// Return `true` when `identity` is marked disabled on this loader.
-    #[must_use]
-    pub fn is_disabled(&self, identity: &str) -> bool {
-        self.disabled.contains(identity)
-    }
-
-    /// Load a single native ABI v2 bundle by identity (e.g. `hya/goal`).
-    ///
-    /// # Errors
-    /// Returns [`AbiError::DisabledOrMissing`] if disabled or not found,
-    /// [`AbiError::DigestMismatch`] on ABI incompatibility, or symbol/load
-    /// diagnostics without panicking.
-    pub fn load_bundle(&self, identity: &str) -> Result<NativeRegistrations, AbiError> {
-        if self.is_disabled(identity) {
-            return Err(AbiError::DisabledOrMissing {
-                bundle: identity.to_string(),
-                detail: "bundle is disabled by configuration".to_string(),
-            });
-        }
-        load_v2_inner(identity, &self.search_dirs, Arc::clone(&self.runtime))
-    }
-
-    /// Load a native ABI v2 bundle directly from an explicit shared library path.
-    ///
-    /// # Errors
-    /// Returns [`AbiError`] if disabled, missing, ABI-incompatible, or if
-    /// registration fails.
-    pub fn load_from_path(
-        &self,
-        identity: &str,
-        library_path: &Path,
-    ) -> Result<NativeRegistrations, AbiError> {
-        if self.is_disabled(identity) {
-            return Err(AbiError::DisabledOrMissing {
-                bundle: identity.to_string(),
-                detail: "bundle is disabled by configuration".to_string(),
-            });
-        }
-        load_v2_from_path(identity, library_path, Arc::clone(&self.runtime))
-    }
-
-    /// Selectively load `identities`, skipping disabled bundles cleanly and
-    /// returning a typed [`AbiError`] if any enabled bundle cannot be loaded.
-    ///
-    /// # Errors
-    /// Returns [`AbiError`] for the first enabled bundle that is missing,
-    /// fails ABI verification, or fails registration.
-    pub fn load_selected(&self, identities: &[&str]) -> Result<LoadedNativeBundles, AbiError> {
-        let mut loaded = LoadedNativeBundles::default();
-        for &identity in identities {
-            if self.is_disabled(identity) {
-                loaded.skipped_disabled.push(identity.to_string());
-                continue;
-            }
-            let regs = self.load_bundle(identity)?;
-            loaded.registrations.extend(regs);
-            loaded.loaded_identities.push(identity.to_string());
-        }
-        Ok(loaded)
-    }
-}
-
 /// Load one native ABI v2 bundle by identity using `runtime`.
 ///
 /// # Errors
@@ -631,7 +525,26 @@ pub fn load_v2(
     identity: &str,
     runtime: Arc<dyn HostRuntime>,
 ) -> Result<NativeRegistrations, AbiError> {
-    load_v2_inner(identity, &[], runtime)
+    let stem = bundle_stem(identity)?;
+    let filename = format!(
+        "{}{}{}",
+        std::env::consts::DLL_PREFIX,
+        stem,
+        std::env::consts::DLL_SUFFIX
+    );
+
+    if let Some(&cached_handle) = LIBRARIES_V2
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&stem)
+    {
+        let checked = resolve_v2_symbols(identity, cached_handle)?;
+        return invoke_register_v2(identity, checked, runtime);
+    }
+
+    let checked = open_discovered_v2(identity, &stem, &filename)?;
+    invoke_register_v2(identity, checked, runtime)
 }
 
 /// Load one native ABI v2 bundle from an explicit shared library `path`.
@@ -667,54 +580,7 @@ fn bundle_stem(identity: &str) -> Result<String, AbiError> {
         .strip_prefix("hya/")
         .filter(|rest| !rest.is_empty())
         .ok_or_else(|| AbiError::InvalidBundleIdentity(identity.to_string()))?;
-    if name == "workflow" {
-        return Ok("hya_workflow_bundle".to_string());
-    }
     Ok(format!("hya_{}", name.replace('-', "_")))
-}
-
-fn bundle_package_stem(identity: &str) -> Result<String, AbiError> {
-    let name = identity
-        .strip_prefix("hya/")
-        .filter(|rest| !rest.is_empty())
-        .ok_or_else(|| AbiError::InvalidBundleIdentity(identity.to_string()))?;
-    Ok(format!("hya_{}", name.replace('-', "_")))
-}
-
-fn load_v2_inner(
-    identity: &str,
-    search_dirs: &[PathBuf],
-    runtime: Arc<dyn HostRuntime>,
-) -> Result<NativeRegistrations, AbiError> {
-    let stem = bundle_stem(identity)?;
-    let filename = format!(
-        "{}{}{}",
-        std::env::consts::DLL_PREFIX,
-        stem,
-        std::env::consts::DLL_SUFFIX
-    );
-
-    for dir in search_dirs {
-        let candidate = dir.join(&filename);
-        if candidate.is_file() {
-            let checked = open_or_cached_v2(identity, &stem, &candidate)?;
-            record_library_source(&stem, &candidate);
-            return invoke_register_v2(identity, checked, runtime);
-        }
-    }
-
-    if let Some(&cached_handle) = LIBRARIES_V2
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&stem)
-    {
-        let checked = resolve_v2_symbols(identity, cached_handle)?;
-        return invoke_register_v2(identity, checked, runtime);
-    }
-
-    let checked = open_discovered_v2(identity, &stem, &filename)?;
-    invoke_register_v2(identity, checked, runtime)
 }
 
 fn open_or_cached_v2(
@@ -765,8 +631,7 @@ fn open_discovered_v2(
         bundle: identity.to_string(),
         detail: "backend executable has no parent directory".to_string(),
     })?;
-    let package_stem = bundle_package_stem(identity)?;
-    match library_source_for_package(parent, filename, stem, &package_stem) {
+    match library_source(parent, filename, stem) {
         Some(LibrarySource::Local(libraries)) => {
             let mut failures = Vec::new();
             for library in &libraries {
@@ -778,7 +643,6 @@ fn open_discovered_v2(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(stem.to_string(), checked.handle);
-                        record_library_source(stem, library);
                         return Ok(checked);
                     }
                     Err(error) => failures.push(error),
@@ -799,10 +663,9 @@ fn open_discovered_v2(
             })
         }
         Some(LibrarySource::Package(package)) => {
-            record_library_source(stem, &package);
             let extracted = extract_packaged_library_v2(parent, &package, identity, filename)?;
             let checked = load_checked_v2(identity, &extracted);
-            cleanup_extracted_temp(&extracted);
+            remove_staged_temp(&extracted);
             let checked = checked?;
             ensure_deadline_shared_v2(checked.handle, checked.share_deadline);
             LIBRARIES_V2
@@ -832,27 +695,12 @@ fn open_discovered_v2(
 }
 
 #[cfg(unix)]
-fn cleanup_extracted_temp(extracted: &Path) {
-    if let Some(directory) = extracted.parent().filter(|directory| {
-        directory
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.starts_with("hya-native-v2-"))
-    }) {
-        let _ = std::fs::remove_file(extracted);
-        let _ = std::fs::remove_dir(directory);
-    }
-}
-
-#[cfg(unix)]
 fn extract_packaged_library_v2(
     executable_dir: &Path,
     package: &Path,
     identity: &str,
     filename: &str,
 ) -> Result<PathBuf, AbiError> {
-    use std::os::unix::fs::DirBuilderExt as _;
-
     let map_bundle_err = |detail: String| AbiError::LoadFailed {
         bundle: identity.to_string(),
         detail,
@@ -889,49 +737,7 @@ fn extract_packaged_library_v2(
     let payload = library
         .source_bytes()
         .map_err(|error| map_bundle_err(error.to_string()))?;
-
-    if let Some(root) = native_cache_root()
-        && let Ok(path) = cache_library(&root, &payload, filename)
-    {
-        return Ok(path);
-    }
-
-    let digest = Sha256::digest(&payload);
-    let prefix = digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let directory =
-        std::env::temp_dir().join(format!("hya-native-v2-{}-{prefix}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .map_err(|error| map_bundle_err(format!("create private native directory: {error}")))?;
-    let path = directory.join(filename);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            file.write_all(&payload)
-                .map_err(|error| map_bundle_err(error.to_string()))?;
-            file.sync_all()
-                .map_err(|error| map_bundle_err(error.to_string()))?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::read(&path).map_err(|err| map_bundle_err(err.to_string()))? != payload {
-                return Err(map_bundle_err(format!(
-                    "native library cache collision at {}",
-                    path.display()
-                )));
-            }
-        }
-        Err(error) => return Err(map_bundle_err(error.to_string())),
-    }
-    Ok(path)
+    stage_library(&payload, filename).map_err(map_bundle_err)
 }
 
 #[cfg(unix)]

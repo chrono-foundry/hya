@@ -13,7 +13,8 @@ use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 use crate::common::{
-    Daemons, ForegroundServer, Scratch, TestResult, assert_success, combined_text, run_bounded,
+    Daemons, ForegroundServer, Scratch, TestResult, assert_success, combined_text, create_db,
+    run_bounded,
 };
 
 struct RecordingProvider {
@@ -290,6 +291,7 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let work = scratch.0.join("work");
     fs::create_dir_all(&work)?;
     let db = scratch.0.join("bare-serve.db");
+    create_db(&db)?;
 
     // 1. Foreground `hya serve --bare` with zero builtin bundles.
     let mut serve_cmd = scratch.hya();
@@ -457,6 +459,7 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
 
     // 2. Detached daemon `hya serve start --bare` / `status` / `stop` with zero builtin bundles.
     let daemon_db = scratch.0.join("bare-daemon.db");
+    create_db(&daemon_db)?;
     let mut daemons = Daemons(Vec::new());
     let started = scratch
         .hya()

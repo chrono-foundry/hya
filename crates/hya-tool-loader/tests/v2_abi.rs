@@ -14,17 +14,19 @@ use hya_proto::{
 };
 use hya_runtime_abi::{
     AbiError, BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
-    BundleClaimRequest, BundleStateEntry, DriverRunOutcome, ExtensionEntry, ExtensionEventContext,
-    ExtensionKind, GoalRunRequest, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    BundleClaimRequest, BundleStateEntry, DriverRequest, ExtensionEntry, ExtensionEventContext,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
     HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    LoopRunRequest, ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo,
-    NativeBundleApiRequest, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeCompactionTrigger, NativeToolBeforeInput, NativeToolBeforeOutcome, SessionListFilter,
-    SessionSummaryMeta, ToolVisibilityInput, ToolVisibilityOutcome, TurnOutcome, TurnSpawnRequest,
-    TurnStartRequest, TurnStatus, UriResolveCtx,
+    ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeBundleApiRequest,
+    NativeCompactionBeforeInput, NativeCompactionDecision, NativeCompactionTrigger,
+    NativeToolBeforeInput, NativeToolBeforeOutcome, SessionListFilter, SessionSummaryMeta,
+    ToolVisibilityInput, ToolVisibilityOutcome, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
+    TurnStatus, UriResolveCtx,
 };
-use hya_tool::{AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx};
-use hya_tool_loader::{NativeBundleLoader, load_v2_from_path, try_from_tool_families};
+use hya_tool::{
+    AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx, ToolRegistry,
+};
+use hya_tool_loader::{load_native_bundles, load_v2, load_v2_from_path};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -226,8 +228,9 @@ impl HostTurnRunner for MockHostRuntime {
             session: request.session,
             message_id: None,
             finish_reason: Some(FinishReason::Stop),
-            output_text: format!("goal-turn: {}", request.prompt),
+            output_text: format!("goal-turn: {}", request.prompt.unwrap_or_default()),
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -242,6 +245,7 @@ impl HostTurnRunner for MockHostRuntime {
             finish_reason: Some(FinishReason::Stop),
             output_text: request.prompt,
             error: None,
+            route_outcomes: Vec::new(),
         })
     }
 
@@ -482,14 +486,6 @@ impl CompactionHooks for DummyCompactionHooks {
     async fn after(&self, _session: SessionId, _summary_tokens: usize) {}
 }
 
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn find_example_cdylib(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let examples = exe
@@ -533,8 +529,7 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
     assert_eq!(regs.api_handlers.len(), 1);
     assert_eq!(regs.projection_reducers.len(), 1);
     assert_eq!(regs.uri_schema_handlers.len(), 1);
-    assert_eq!(regs.goal_drivers.len(), 1);
-    assert_eq!(regs.loop_drivers.len(), 1);
+    assert_eq!(regs.drivers.len(), 1);
 
     let session = SessionId::new();
     let parent = SessionId::new();
@@ -561,7 +556,7 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         overhead_tokens: 0,
         pressure: None,
         workdir: &ctx.workdir,
-        config: &Value::Null,
+        token_accounting: hya_context::tokens::TokenAccountingMode::Auto,
         log: &DummySessionLog,
         transcript: &DummyTranscript,
         models: Some(&DummyModelHost),
@@ -595,6 +590,7 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
             agent: None,
             candidate_tools: vec!["read".to_string(), "edit".to_string()],
             interactive: true,
+            depth: 0,
         })
         .await?;
     assert_eq!(
@@ -612,6 +608,78 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         })
         .await?;
     assert!(matches!(comp, NativeCompactionDecision::Replace { .. }));
+
+    // Every CHR-43 lifecycle point crosses the cdylib boundary to the bundle's
+    // implementation, not the trait default.
+    let hook = &regs.hooks[0];
+    let permit = hook
+        .model_stream_permit(hya_runtime_abi::NativeStreamPermitInput {
+            session,
+            root: parent,
+            depth: 2,
+        })
+        .await?;
+    assert!(permit.is_some());
+    assert!(
+        hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
+            session,
+            cause: hya_proto::FinishCause::UserCancel,
+        })
+        .await?
+    );
+    assert!(
+        hook.turn_stop(hya_runtime_abi::NativeTurnStopInput {
+            session,
+            cause: hya_proto::FinishCause::Archived,
+        })
+        .await
+        .is_err()
+    );
+    assert!(matches!(
+        hook.session_close(hya_runtime_abi::NativeSessionCloseInput { session })
+        .await,
+        Err(HostError::PermissionDenied(message)) if message == format!("probe refuses {session}")
+    ));
+    assert_eq!(
+        hook.headless_run(hya_runtime_abi::NativeHeadlessRunInput {
+            session,
+            phase: hya_runtime_abi::HeadlessRunPhase::Start,
+        })
+        .await?
+        .as_deref(),
+        Some("probe Start")
+    );
+    assert_eq!(
+        hook.session_restore(hya_runtime_abi::NativeSessionRestoreInput { session })
+            .await?,
+        Some(format!("restore {session}"))
+    );
+    assert_eq!(
+        hook.runtime_restored().await,
+        Err(HostError::Unavailable("probe restored".into()))
+    );
+    // A synchronous observer runs inside the bundle's runtime bridge too.
+    hook.on_event(&Envelope {
+        seq: EventSeq(1),
+        ts_millis: 1,
+        event: Event::SessionMetadataSet {
+            session,
+            metadata: json!({}),
+        },
+    });
+    assert_eq!(
+        regs.projection_reducers[0].observed_bundles(),
+        ["hya/observed"]
+    );
+    assert!(regs.tools[0].ends_turn());
+    assert_eq!(
+        regs.tools[0].notices(&json!({"more": true})),
+        hya_tool::Notices::NotInRound
+    );
+    assert_eq!(
+        regs.tools[0].notices(&json!({})),
+        hya_tool::Notices::NotInResult
+    );
 
     // NativeBundleApiHandler
     let api_reply = regs.api_handlers[0]
@@ -645,6 +713,10 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
     assert_eq!(ext_state, json!({"count": 1, "kinds": ["started"]}));
 
     // UriSchemaHandler
+    assert_eq!(
+        regs.uri_schema_handlers[0].description(),
+        "fixture channels"
+    );
     let uri_ctx = UriResolveCtx {
         session: Some(session),
         actor_claim: None,
@@ -670,55 +742,22 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         .await?;
     assert_eq!(write_res["bytes"], 5);
 
-    // GoalDriver & LoopDriver
-    let goal_outcome = regs.goal_drivers[0]
-        .run_goal(
+    // NativeDriver
+    let report = regs.drivers[0]
+        .run(
             Arc::clone(&runtime),
-            GoalRunRequest {
+            DriverRequest {
                 session,
-                goal: "ship v2".to_string(),
-                max_iterations: 3,
-                max_wall_clock_secs: 60,
                 agent: None,
                 model: None,
-                config: Value::Null,
+                workdir: std::env::temp_dir(),
+                args: serde_json::json!({ "prompt": "ship v2" }),
             },
             CancellationToken::new(),
         )
         .await?;
-    assert_eq!(
-        goal_outcome,
-        DriverRunOutcome::Achieved {
-            iterations: 1,
-            reason: "goal-turn: ship v2".to_string(),
-        }
-    );
-
-    let loop_outcome = regs.loop_drivers[0]
-        .run_loop(
-            Arc::clone(&runtime),
-            LoopRunRequest {
-                session,
-                target: "all tests green".to_string(),
-                budget: 5,
-                max_wall_clock_secs: 60,
-                satisfaction_threshold: 80,
-                max_no_progress: 2,
-                predicate: None,
-                agent: None,
-                model: None,
-                config: Value::Null,
-            },
-            CancellationToken::new(),
-        )
-        .await?;
-    assert_eq!(
-        loop_outcome,
-        DriverRunOutcome::Achieved {
-            iterations: 2,
-            reason: "verified: all tests green".to_string(),
-        }
-    );
+    assert_eq!(report.stdout, "goal-turn: ship v2");
+    assert_eq!(report.exit_code, 0);
 
     // Verify registration error propagation from cdylib without panicking.
     let err = load_v2_from_path("hya/fail-register", &lib_path, runtime)
@@ -749,45 +788,170 @@ fn cdylib_v2_digest_mismatch_is_rejected_without_calling_register()
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
-fn selective_loader_skips_disabled_and_errors_cleanly_on_missing()
--> Result<(), Box<dyn std::error::Error>> {
-    let lib_path = find_example_cdylib("test_v2_bundle")?;
-    let temp_dir = std::env::temp_dir().join(format!(
-        "hya-tool-loader-selective-v2-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&temp_dir)?;
-    let _guard = TempDirGuard(temp_dir.clone());
-
-    let mapped_name = format!(
-        "{}hya_probe_v2{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    std::fs::copy(&lib_path, temp_dir.join(mapped_name))?;
-
+fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std::error::Error>> {
     let runtime: Arc<dyn HostRuntime> = Arc::new(MockHostRuntime::default());
-    let loader = NativeBundleLoader::new(runtime)
-        .with_disabled(["hya/disabled-bundle"])
-        .with_search_dirs(vec![temp_dir]);
-
-    let loaded = loader.load_selected(&["hya/disabled-bundle", "hya/probe-v2"])?;
-    assert_eq!(loaded.skipped_disabled, vec!["hya/disabled-bundle"]);
-    assert_eq!(loaded.loaded_identities, vec!["hya/probe-v2"]);
-    assert_eq!(loaded.registrations.tools.len(), 1);
-
-    let missing_err = loader
-        .load_selected(&["hya/missing-bundle"])
+    let missing_err = load_v2("hya/missing-bundle", Arc::clone(&runtime))
         .err()
         .ok_or("expected DisabledOrMissing error for absent bundle")?;
     assert!(matches!(missing_err, AbiError::DisabledOrMissing { .. }));
 
-    // Non-panicking v1 selective loader rejects unknown family cleanly.
-    let v1_err = try_from_tool_families(&["hya/unknown-family"])
+    // An id that is no first-party native bundle fails to load, cleanly.
+    let unknown_err =
+        load_native_bundles(&ToolRegistry::default(), &["hya/unknown-family"], runtime)
+            .err()
+            .ok_or("expected a load error for an unknown bundle")?;
+    assert!(
+        unknown_err.contains("load hya/unknown-family"),
+        "{unknown_err}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "HYA_TEST_MISSING_NATIVE_LIBRARY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // The host's startup load path (`hya-app` runtime) for an enabled bundle.
+        let Err(error) = hya_tool_loader::load_native_bundles(
+            &ToolRegistry::default(),
+            &["hya/compaction"],
+            Arc::new(hya_tool_loader::MinimalHostRuntime::empty()),
+        ) else {
+            panic!("startup must return a bundle load error");
+        };
+        assert!(error.contains("hya/compaction"), "{error}");
+        return Ok(());
+    }
+
+    // A fresh process with no adjacent libraries cannot reuse the loader cache.
+    let exe = std::env::current_exe()?;
+    let dir = exe.with_file_name(format!("missing-native-library-{}", SessionId::new()));
+    std::fs::create_dir(&dir)?;
+    let child = dir.join("fixture");
+    let result = std::fs::hard_link(exe, &child).and_then(|()| {
+        std::process::Command::new(child)
+            .args([
+                "--exact",
+                "missing_native_bundle_library_fails_startup_load",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+    });
+    std::fs::remove_dir_all(dir)?;
+    let output = result?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+/// A packaged bundle around the `test_v2_bundle` library (which exports
+/// `v2_probe`), declaring one tool `id` with `descriptor`.
+fn probe_package(
+    id: &str,
+    descriptor: &str,
+) -> Result<hya_bundle::PreparedCatalog, Box<dyn std::error::Error>> {
+    use hya_bundle::{BundleSource, SourceFile};
+    let library = std::fs::read(find_example_cdylib("test_v2_bundle")?)?;
+    let manifest = format!(
+        "kind: Bundle
+schema_version: 2
+identity: {{ id: acme/probe, version: 1.0.0, publisher: acme }}
+runtime:
+  kind: native
+  abi_version: 2
+  library: native/libprobe.so
+  capabilities: [tools]
+resources:
+  tools:
+    - {{ id: {id}, path: tools/{id}.json }}
+"
+    );
+    Ok(hya_bundle::prepare_package(BundleSource::new(
+        "acme-probe",
+        vec![
+            SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
+            SourceFile::new(format!("tools/{id}.json"), descriptor.as_bytes().to_vec()),
+            SourceFile::new("native/libprobe.so", library),
+        ],
+    ))?)
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_bundle_registers_its_descriptor_metadata_through_the_one_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let catalog = probe_package(
+        "v2_probe",
+        r#"{ "schema_version": 2, "name": "v2_probe", "description": "Probe.",
+             "permission": "read_only", "prompt_hint": "probe the host", "protected": true,
+             "aliases": [{ "name": "probe", "visibility": "hidden" }],
+             "view": { "inject": "always" }, "entrypoint": { "native": "v2_probe" } }"#,
+    )?;
+    let [bundle] = catalog.bundles() else {
+        return Err("one bundle".into());
+    };
+    let runtime: Arc<dyn HostRuntime> = Arc::new(MockHostRuntime::default());
+    let registry = hya_tool::ToolRegistry::default();
+    let regs =
+        hya_tool_loader::load_installed_native_bundle(&registry, bundle, Arc::clone(&runtime))?;
+    assert!(regs.tools.is_empty(), "tools go to the registry");
+    assert!(!regs.drivers.is_empty());
+
+    let snapshot = registry.snapshot();
+    assert_eq!(
+        registry.builtin_bundle_origin("v2_probe"),
+        Some("acme/probe")
+    );
+    assert_eq!(
+        registry
+            .resolve("probe")
+            .map(|resolved| resolved.permission),
+        Some(hya_tool::ToolPermission::ReadOnly)
+    );
+    assert_eq!(snapshot.prompt_line("v2_probe"), Some("probe the host"));
+    assert!(snapshot.is_protected("v2_probe"));
+    assert!(snapshot.view_flags("v2_probe").inject.is_some());
+    assert!(
+        registry
+            .schemas()
+            .iter()
+            .all(|schema| schema.name.as_str() != "probe"),
+        "a hidden alias is not advertised"
+    );
+
+    // The same bundle again: the name is taken and neither side overrides.
+    let error = hya_tool_loader::load_installed_native_bundle(&registry, bundle, runtime)
         .err()
-        .ok_or("expected error for unknown v1 tool family")?;
-    assert!(v1_err.contains("unknown tool family"));
+        .ok_or("a second load must fail")?;
+    assert!(error.contains("exactly one must declare"), "{error}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn library_tools_must_equal_the_declared_tools() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = probe_package(
+        "other_tool",
+        r#"{ "name": "other_tool", "description": "Not exported.", "entrypoint": { "native": "other_tool" } }"#,
+    )?;
+    let [bundle] = catalog.bundles() else {
+        return Err("one bundle".into());
+    };
+    let error = hya_tool_loader::load_installed_native_bundle(
+        &hya_tool::ToolRegistry::default(),
+        bundle,
+        Arc::new(MockHostRuntime::default()),
+    )
+    .err()
+    .ok_or("a mismatched declaration must fail")?;
+    assert!(
+        error.contains("other_tool") && error.contains("v2_probe"),
+        "{error}"
+    );
     Ok(())
 }

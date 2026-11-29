@@ -138,7 +138,7 @@ async fn app(engine_router: hya_provider::ProviderRouter) -> (axum::Router, hya_
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(engine_router),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins()), &[]),
+        support::test_runtime(Arc::new(hya_app::bare_tool_registry()), &[]),
         permission,
         EventBus::default(),
     ));

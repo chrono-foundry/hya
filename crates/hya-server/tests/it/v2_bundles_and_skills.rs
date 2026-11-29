@@ -81,7 +81,7 @@ fn api(id: &str, method: ApiMethod, scope: ApiScope, path: &str) -> SourceApi {
 
 async fn bundle_api_state() -> AppState {
     let runtime = support::runtime_with_catalog(
-        Arc::new(hya_tool_loader::builtins()),
+        Arc::new(hya_tool::ToolRegistry::default()),
         &[
             AgentFixture::main("build"),
             AgentFixture::subagent("api-user"),
@@ -192,22 +192,6 @@ async fn bundle_apis_list_session_and_global_passthrough_all_methods() {
             "item-post",
             "item-put",
             "usage"
-        ]
-    );
-    let multi_agent_apis: Vec<&str> = apis
-        .iter()
-        .filter(|a| a["bundle"] == json!("hya/multi-agent"))
-        .map(|a| a["api"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        multi_agent_apis,
-        [
-            "archive_subagent",
-            "archive_subagent_global",
-            "list_members",
-            "list_members_global",
-            "steer_subagent",
-            "steer_subagent_global",
         ]
     );
     assert_eq!(
@@ -430,13 +414,6 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
         .into_inner()
         .apis;
     assert_eq!(grpc_apis.iter().filter(|a| a.bundle == BUNDLE).count(), 8);
-    assert_eq!(
-        grpc_apis
-            .iter()
-            .filter(|a| a.bundle == "hya/multi-agent")
-            .count(),
-        6
-    );
 
     for (method, path, code) in [
         ("GET", "/missing", tonic::Code::NotFound),
@@ -529,7 +506,7 @@ async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
         ],
     });
     let runtime = support::runtime_with_catalog(
-        Arc::new(hya_tool_loader::builtins()),
+        Arc::new(hya_tool::ToolRegistry::default()),
         &[
             AgentFixture::main("build"),
             AgentFixture::subagent("native-api-test"),
@@ -610,7 +587,7 @@ async fn skill_app() -> axum::Router {
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
-        support::runtime_with_catalog(Arc::new(hya_tool_loader::builtins()), &agents),
+        support::runtime_with_catalog(Arc::new(hya_tool::ToolRegistry::default()), &agents),
         perm,
         EventBus::default(),
     ));

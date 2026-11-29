@@ -382,8 +382,8 @@ pub(crate) fn spawn_frame_hub(st: &ServerState) {
                     Err(RecvError::Closed) => break,
                 },
             };
-            let channel = if source == 0 { &st.frames.frames } else { &st.frames.notices };
-            let _ = channel.send(Arc::new(PublishedFrame {
+            let sender = if source == 0 { &st.frames.frames } else { &st.frames.notices };
+            let _ = sender.send(Arc::new(PublishedFrame {
                 source, index, audience, encoded: SharedFrame::new(frame),
             }));
         }
@@ -399,16 +399,10 @@ fn session_list_event(event: &hya_proto::Event) -> ListEvent {
                 ListEvent::Never
             }
         }
-        hya_proto::Event::Extension { .. } => {
-            match hya_tool::extension::ExtensionEvent::from_event(event) {
-                Some(
-                    hya_tool::extension::ExtensionEvent::AgentArchived { .. }
-                    | hya_tool::extension::ExtensionEvent::AgentRestarted { .. },
-                ) => ListEvent::Always,
-                _ => ListEvent::Never,
-            }
-        }
-        hya_proto::Event::SessionTitled { session, .. }
+        // A bundle's facts on a root session (a team's member archived or
+        // revived) change what clients show for that session tree.
+        hya_proto::Event::Extension { session, .. }
+        | hya_proto::Event::SessionTitled { session, .. }
         | hya_proto::Event::AgentSwitched { session, .. }
         | hya_proto::Event::ModelSwitched { session, .. }
         | hya_proto::Event::SessionPermissionModeSet { session, .. }
@@ -732,7 +726,7 @@ mod fanout_tests {
     async fn state() -> crate::AppState {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
-            hya_tool_loader::from_tool_families(&[]).snapshot(),
+            hya_tool::ToolRegistry::default().snapshot(),
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         );
         let (permission, _asks) = PermissionPlane::new(PermissionRules::default());

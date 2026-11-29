@@ -1024,7 +1024,7 @@ pub(super) fn resolve_source_agent_entry(
         let agent = SourceAgent {
             id,
             description: file_agent.description,
-            role: file_agent.role.unwrap_or(AgentRole::Subagent),
+            role: file_agent.role.unwrap_or(AgentRole::Child),
             color: file_agent.color,
             prompt: None,
             model_policy: file_agent.model_policy,

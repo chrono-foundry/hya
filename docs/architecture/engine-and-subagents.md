@@ -8,15 +8,15 @@
 
 When a prompt, slash command, or shell turn enters `SessionEngine`:
 
-1. **Lease reservation:** Each session allows at most one active turn at a time (`TurnGate` / `TurnLease`). Concurrent requests receive `409 session_busy`.
-2. **Immutable `TurnBinding`:** At turn start, the engine resolves the session's `CatalogScope` (`Global`, `Directory`, or `Project`) into an immutable snapshot of tools, skills, hooks, agent definitions, and guidance. If a user installs a bundle or reloads skills mid-turn, the running turn finishes cleanly on its captured binding while the *next* turn picks up the new generation.
+1. **Lease reservation:** Each session allows at most one active turn at a time (`TurnGate` / `TurnLease`). A client prompt, like a bundle's `run_turn` prompt, is admitted only under the lease of the turn that answers it (`SessionEngine::admit_turn`, then `run_admitted_turn`), so no other turn, such as a resident wake of the lead, can answer it first. A lead wake's own prompt is the exception: the wake appends it before it claims the turn, so a client prompt that claims in between is answered together with it, and the wake then finds the session busy and runs no turn. Concurrent requests, including one that meets a resident wake's turn, receive `409 session_busy`.
+2. **Immutable `TurnBinding`:** At turn start, the engine resolves the session's `CatalogScope` (`Global`, `Directory`, or `Project`) into an immutable snapshot of tools, skills, hooks, agent definitions, and guidance. Agent definitions form one roster (`AgentCatalog`) from the enabled bundles alone: `hya-main` comes from `hya/core-agents` like any bundle agent, and the core's compiled-in `hya-bare` joins the roster (as the default) only when no enabled bundle declares `default_agent`. If a user installs a bundle or reloads skills mid-turn, the running turn finishes cleanly on its captured binding while the *next* turn picks up the new generation.
 3. **File snapshots & `/undo`:** Before mutating tools run, workspace file hashes/blobs are recorded (`FilesChanged` + `file_blob`). Calling `RevertSession` (`/undo`) hides the reverted messages in the projection and restores prior bytes on disk until `/redo` or the next user message commits the cut.
 
 ---
 
 ## 2. Episodic Resident Subagents (`hya/multi-agent`)
 
-Since `0.41.0` ([ADR-0015](../adr/0015-unified-resident-subagent-lifecycle.md)), Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (`MAX_SUBAGENT_DEPTH = 2`), packaged in `bundles/builtin/multi-agent` over Lockstep Native ABI v2.
+Since `0.41.0` ([ADR-0015](../adr/0015-unified-resident-subagent-lifecycle.md)), Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), packaged in `bundles/builtin/multi-agent` over Lockstep Native ABI v2. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
 
 ```mermaid
 stateDiagram-v2
@@ -24,6 +24,8 @@ stateDiagram-v2
     ActiveEpisode --> Archived: Calls report() (or parent archive())<br/>Commits state Handoff + releases claim & budget
     Archived --> ActiveEpisode: Parent sends mail on #DM<br/>agent_restarted(epoch+1) with system prompt + prior Handoff + DM
 ```
+
+The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents), built only against `hya-runtime-abi` and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
 
 ### Key invariants
 
@@ -41,13 +43,15 @@ Inter-agent mail ([ADR-0016](../adr/0016-channel-communication-plane.md)) is eve
 - **`#DM-{8}`:** Private 1-on-1 pipe between a parent and one direct child, persisted across archive/revive episodes.
 - **`#announce-{8}`:** Broadcast pipe owned by a unit leader (`main` or a depth-1 parent) to all of its live direct children. Siblings cannot discover or message each other sideways.
 - **Exactly-once cursor (`mail_consumed`):** Shared across in-turn `[NEW MAIL]` steering notices (`unread-mail-steer` `NativeHook`), mail-aware `wait` wakes, and `read channel://...` calls (`UriSchemaHandler`), preventing duplicate synthesis turns (`TEAM QUIESCED`) when a parent already read its children's reports during its turn.
+- **When a notice may join a result:** the `unread-mail-steer` hook appends `[NEW MAIL]` only when its `tool.execute.after` input says `notices: true`. The engine sets it `false` for a turn-ending call and the rest of its round, a tool that withholds notices (`Tool::notices`), a paged or altered result, and a user shell command; it keeps no mail state of its own.
+- **Channel templates are bundle assets:** a template is an `assets:` entry at `channels/<id>.yaml`. `hya/agent-channels` owns the template types and validation: it parses its own templates (`unit-default`, `parent-dm-default`) when it registers and the other catalog bundles' templates when it compiles a scope's channel policy. `hya-bundle` has no channel types, and a top-level `channels:` key is rejected.
 
 ---
 
 ## 4. Governed Execution (`hya/goal`, `hya/loop` & `hya/workflow`)
 
-- **Goal (`hya -p`, `hya/goal`) & Loop (`hya loop`, `hya/loop`) drivers:** Implemented as ABI v2 `GoalDriver` / `LoopDriver` native bundles running over `HostRuntime` where stop authority belongs strictly to budgets, stall detection, `--until`/`--while` shell exit codes, and independent evaluator/verifier sessions or hooks.
-- **Durable Workflow executor (`hya/workflow`):** Runs compiled `hya_workflow::CompiledWorkflow` Stage DAGs on top of `HostTurnRunner` and `Event::Extension` (`extensions["hya/workflow"]`)—mapping anonymous Stages to one-shot episodes, `actor:` keys to persistent resident sessions woken by mail, and `mode: loop` Stages to fresh verifier sessions, exposed via `BundleApi` (`/workflows`, `/state`, `/command`).
+- **Goal (`hya -p`, `hya/goal`) & Loop (`hya loop`, `hya/loop`) drivers:** Implemented as ABI v2 `NativeDriver`s (`hya/goal:goal`, `hya/loop:loop`) in native bundles running over `HostRuntime` where stop authority belongs strictly to budgets, stall detection, `--until`/`--while` shell exit codes, and independent evaluator/verifier sessions or hooks.
+- **Durable Workflow executor (`hya/workflow`):** Compiles `*.hya.md` sources (project, user, and bundle `workflows/` assets) with its own `compile` module and runs the resulting `CompiledWorkflow` Stage DAGs on top of `HostTurnRunner` and `Event::Extension` (`extensions["hya/workflow"]`)—mapping anonymous Stages to one-shot episodes, `actor:` keys to persistent resident sessions woken by mail, and `mode: loop` Stages to fresh verifier sessions, exposed via `BundleApi` (`/workflows`, `/state`, `/command`).
 - **Sidecar wire contract:** Per-activation JavaScript sidecars and bundle processes speak newline-delimited JSON-RPC 2.0 using plugin protocol version 1 (`initialize` retains existing `protocol_version` and `host` fields, and the only activation-specific metadata is `{ activation_id, lifecycle }`).
 
 ---
@@ -58,6 +62,6 @@ Inter-agent mail ([ADR-0016](../adr/0016-channel-communication-plane.md)) is eve
 
 1. Fence new turn/Workflow admissions and close open SSE/gRPC streams with `serverStopping { reason }`.
 2. Cancel in-flight root and subagent turns (5s `DRAIN_DEADLINE`), recording `pending_resume` rows on graceful server stops.
-3. Join `ResidentSupervisor`, mailbox/lifecycle workers, and Workflow tasks.
+3. Stop the native services together (the `hya/multi-agent` supervisor ends its members, Workflow joins its runs) within the same drain deadline.
 4. Gracefully shut down (`shutdown` RPC) and reap all MCP and plugin child processes and their tracked I/O tasks.
 5. Flush queued store writes (`EXIT_DRAIN_TIMEOUT` = 30s) and release `<db>.runtime-owner.lock`.

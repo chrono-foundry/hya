@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // ---------------------------------------------------------------------------
 
 static NEXT_TEMP_SKILL_DIR: AtomicU64 = AtomicU64::new(0);
+/// The tools `hya/multi-agent` and `hya/agent-channels` flag `view.inject`.
+const INJECTED_TOOLS: [&str; 6] = ["report", "wait", "task", "archive", "send", "list_channel"];
+const SPAWN_RIGHTS_TOOLS: [&str; 2] = ["task", "archive"];
 const WITHOUT_CHANNEL_TOOLS: [&str; 4] = [
     "hya/hashline",
     "hya/coding-extras",
@@ -28,14 +31,20 @@ const WITHOUT_CHANNEL_TOOLS: [&str; 4] = [
     "hya/network",
 ];
 
+/// `bundles` over the first-party `hya/core-agents` (the `hya-main` roster).
 fn catalog_from(bundles: &[Bundle]) -> Arc<AgentCatalog> {
-    Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::from_prepared(bundles).unwrap())).unwrap())
+    let mut all = bundles.to_vec();
+    all.extend(crate::test_support::first_party(&["hya/core-agents"]));
+    Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::from_prepared(&all).unwrap())).unwrap())
 }
 
+/// `catalogs` over the first-party `hya/core-agents` (the `hya-main` roster).
 fn verified_catalog(catalogs: &[&hya_bundle::PreparedCatalog]) -> Arc<AgentCatalog> {
+    let mut all = catalogs.to_vec();
+    all.push(crate::test_support::first_party_catalog("hya/core-agents"));
     Arc::new(
         AgentCatalog::new(Arc::new(
-            BundleCatalog::from_verified_catalogs(catalogs).unwrap(),
+            BundleCatalog::from_verified_catalogs(&all).unwrap(),
         ))
         .unwrap(),
     )
@@ -86,6 +95,8 @@ fn reg_with(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegistry 
             })
         })
         .collect();
+    // `hya/agent-channels` registers `channel://` together with its tools.
+    let channels = tools.get("list_channel").is_some();
     let reg = RuntimeRegistry::new(tools, catalog).with_skill_discovery(
         crate::skill_catalog::discover,
         crate::skill_catalog::builtin_skills,
@@ -94,11 +105,20 @@ fn reg_with(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegistry 
         reg.refresh(|c| c.replace_sources_of_kind(RuntimeSourceKind::Bundle, sources))
             .unwrap();
     }
+    if channels {
+        reg.set_uri_schemes(BTreeMap::from([(
+            "channel".to_owned(),
+            "team mail history.".to_owned(),
+        )]));
+    }
     reg
 }
 
 fn reg_for(bundles: &[Bundle]) -> RuntimeRegistry {
-    reg_with(hya_tool_loader::builtins(), catalog_from(bundles))
+    reg_with(
+        crate::test_support::stand_in_registry(),
+        catalog_from(bundles),
+    )
 }
 
 fn bind(reg: &RuntimeRegistry) -> TurnBinding {
@@ -287,7 +307,7 @@ fn agent(id: &str, resource_view: ResourceView) -> PreparedAgent {
 fn bundle_with_agent(id: &str, ag: PreparedAgent, skills: Vec<PreparedResource>) -> Bundle {
     Bundle {
         check: None,
-        format_version: 4,
+        format_version: 5,
         identity: BundleIdentity {
             id: id.into(),
             version: "0.0.0".into(),
@@ -302,14 +322,15 @@ fn bundle_with_agent(id: &str, ag: PreparedAgent, skills: Vec<PreparedResource>)
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        workflow: None,
-        channels: Vec::new(),
         schemas: Vec::new(),
         process: None,
         apis: Vec::new(),
         commands: Vec::new(),
         runtime: None,
         permission_modes: Vec::new(),
+        cli: Vec::new(),
+        requires: Vec::new(),
+        default_agent: None,
         overrides: None,
     }
 }
@@ -378,9 +399,7 @@ fn compile_bundle_agent(
         ag,
         Vec::new(),
     )];
-    if let Ok(multi_agent) = hya_bundle::first_party_bundle("hya/multi-agent") {
-        bundles.extend(multi_agent.bundles().iter().cloned());
-    }
+    bundles.extend(crate::test_support::first_party(&["hya/multi-agent"]));
     let reg = reg_with(tools, catalog_from(&bundles));
     compile_on(&bind(&reg), &id, None)
 }
@@ -399,13 +418,16 @@ fn dispatch_ctx(workdir: &Path) -> ToolCtx {
 }
 
 fn is_coord(name: &str) -> bool {
-    crate::coordination::COORDINATION_TOOLS
-        .contains(&name.strip_prefix("harness:tool/").unwrap_or(name))
+    INJECTED_TOOLS.contains(&name.strip_prefix("harness:tool/").unwrap_or(name))
 }
 
-fn has_mail_only_read(c: &CompiledResourceView) -> bool {
-    c.resolve_tool("read")
-        .is_some_and(|r| r.tool.schema().description.starts_with("Read team mail"))
+fn has_uri_only_read(c: &CompiledResourceView) -> bool {
+    c.resolve_tool("read").is_some_and(|r| {
+        r.tool
+            .schema()
+            .description
+            .starts_with("Read a URI resource")
+    })
 }
 
 fn schema_names(c: &CompiledResourceView) -> BTreeSet<String> {
@@ -416,7 +438,7 @@ fn schema_names(c: &CompiledResourceView) -> BTreeSet<String> {
 }
 
 fn domain_tool_names(c: &CompiledResourceView) -> BTreeSet<String> {
-    let mail = has_mail_only_read(c);
+    let mail = has_uri_only_read(c);
     c.tools
         .keys()
         .filter(|n| !is_coord(n) && (!mail || *n != "read"))
@@ -425,7 +447,7 @@ fn domain_tool_names(c: &CompiledResourceView) -> BTreeSet<String> {
 }
 
 fn domain_schema_names(c: &CompiledResourceView) -> BTreeSet<String> {
-    let mail = has_mail_only_read(c);
+    let mail = has_uri_only_read(c);
     schema_names(c)
         .into_iter()
         .filter(|n| !is_coord(n) && (!mail || n != "read"))
@@ -451,7 +473,8 @@ fn fp_of(snapshot: Arc<RuntimeSnapshot>, workdir: &str, perm: &PermissionPlane) 
 
 #[test]
 fn skill_discovery_is_unlocked_and_pure_mode_excludes_filesystem_skills() {
-    let unlocked = RuntimeRegistry::new(hya_tool_loader::builtins(), catalog_from(&[]));
+    let unlocked =
+        RuntimeRegistry::new(crate::test_support::stand_in_registry(), catalog_from(&[]));
     let p = Path::new("/skill-discovery-lock-test");
     unlocked
         .bind_scoped_with_skills(&CatalogScope::Directory(p.to_path_buf()), p, || {
@@ -609,7 +632,7 @@ fn bundle_owner_scoping_for_plugin_skills_and_process_tools() {
     .unwrap();
 
     let reg = reg_with(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         verified_catalog(&[&plugin, &private, &process]),
     );
     let mut unknown = reg.active().sources[&RuntimeSourceId::bundle("acme/shared")].clone();
@@ -631,7 +654,7 @@ fn bundle_owner_scoping_for_plugin_skills_and_process_tools() {
                     ToolPermission::Tool,
                 )],
             )
-            .with_hooks(Arc::new(crate::hooks::HookChain::new(Vec::new()))),
+            .with_hooks(Arc::new(PrivateProcessHook)),
         ])
     })
     .unwrap();
@@ -682,7 +705,7 @@ fn bundled_mcp_partitioning_and_owner_server_expansion() {
     ))
     .unwrap();
     let reg = reg_with(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         verified_catalog(&[&shared_mcp, &private_mcp]),
     );
     reg.refresh(|c| {
@@ -877,7 +900,7 @@ fn dispatch_identity_and_base_semantic_fingerprint_invariants() {
             )],
         ))
         .unwrap();
-        let tr = hya_tool_loader::builtins();
+        let tr = crate::test_support::stand_in_registry();
         let mut custom: Vec<(Arc<dyn Tool>, [u8; 32])> = vec![
             (Arc::new(StubTool::marked("custom_one", sch)), did),
             (Arc::new(StubTool::marked("custom_two", "stable")), [2; 32]),
@@ -995,7 +1018,7 @@ fn semantic_fingerprint_tracks_selected_workdir_skills() {
     ))
     .unwrap();
     let fp_for = |sel: Vec<SkillCatalogEntry>, unrelated: Vec<SkillCatalogEntry>| {
-        let tools = hya_tool_loader::builtins().snapshot();
+        let tools = crate::test_support::stand_in_registry().snapshot();
         let mut skills = BTreeMap::from([(PathBuf::from("/tmp/rf-sk"), Arc::new(sel))]);
         if !unrelated.is_empty() {
             skills.insert(PathBuf::from("/tmp/rf-other"), Arc::new(unrelated));
@@ -1094,7 +1117,10 @@ fn semantic_fingerprint_tracks_plugin_and_mcp_sources() {
         rev: bool,
     }
     let fp_for = |c: C| {
-        let reg = reg_with(hya_tool_loader::builtins(), verified_catalog(&[&pkg]));
+        let reg = reg_with(
+            crate::test_support::stand_in_registry(),
+            verified_catalog(&[&pkg]),
+        );
         let probe = match c.kind {
             RuntimeSourceKind::Mcp => format!("mcp__{}__probe", c.pid),
             _ => format!("plugin__{}__probe", c.pid),
@@ -1477,15 +1503,14 @@ fn explicit_aliases_namespace_and_candidate_alias_suppression() {
 
 #[test]
 fn both_planes_keep_builtin_aliases_out_of_model_schemas() {
-    let mut expected: BTreeSet<String> = hya_tool_loader::builtins()
+    let mut expected: BTreeSet<String> = crate::test_support::stand_in_registry()
         .schemas()
         .into_iter()
         .map(|s| s.name.as_str().into())
         .collect();
-    assert_eq!(expected.len(), 23);
-    expected.insert(crate::kernel::tools::SKILL.to_string());
-    expected.insert(crate::kernel::tools::BASH.to_string());
-    for name in crate::coordination::SPAWN_TOOLS {
+    // The six standard tools plus the nineteen first-party bundle tools.
+    assert_eq!(expected.len(), 25);
+    for name in SPAWN_RIGHTS_TOOLS {
         expected.remove(name);
     }
     for (id, plane) in [
@@ -1741,7 +1766,7 @@ fn bundle_local_skill_inlining_and_prompt_spelling_dedup() {
     assert_eq!(pol.selected_bundle_skill_ids(), &[stable.to_string()]);
 
     let c = b.compile_agent_resources(&pol).unwrap();
-    assert!(domain_tool_names(&c).is_empty() && has_mail_only_read(&c));
+    assert!(domain_tool_names(&c).is_empty() && has_uri_only_read(&c));
     for absent in ["skill", "dynamic_marker", "bash"] {
         assert!(c.resolve_tool(absent).is_none(), "`{absent}` leaked");
     }
@@ -1830,7 +1855,7 @@ fn bundle_sidecar_collision_requires_provider_safe_names_for_both_targets() {
         "export default {}".into(),
         &[],
     ));
-    let tools = hya_tool_loader::builtins();
+    let tools = crate::test_support::stand_in_registry();
     tools
         .register_with_permission(Arc::new(StubTool::noop("echo")), ToolPermission::Tool)
         .unwrap();
@@ -2094,10 +2119,32 @@ fn bundle_agent_view_with_sidecar_owner_reads_registered_scheme() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn bundle_descriptors_flag_the_injected_tools() {
+    let tools = crate::test_support::stand_in_registry().snapshot();
+    let flagged: BTreeSet<String> = tools
+        .canonical_tools()
+        .into_iter()
+        .filter(|(name, _)| tools.view_flags(name) != hya_tool::ToolViewFlags::default())
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(flagged, INJECTED_TOOLS.map(String::from).into());
+    for name in INJECTED_TOOLS {
+        let flags = tools.view_flags(name);
+        let inject = if SPAWN_RIGHTS_TOOLS.contains(&name) {
+            hya_tool::ToolViewInject::SpawnRights
+        } else {
+            hya_tool::ToolViewInject::Always
+        };
+        assert_eq!(flags.inject, Some(inject), "`{name}`");
+        assert_eq!(flags.undeniable, name == "report", "`{name}`");
+    }
+}
+
+#[test]
 fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
     let narrow = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             agent("narrow-scout", view(&["harness:tool/grep"], &[])),
         )
         .unwrap(),
@@ -2111,7 +2158,7 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
 
     let lead = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             PreparedAgent {
                 can_spawn: vec![AgentName::new("hya-scout")],
                 ..agent("narrow-lead", view(&["harness:tool/grep"], &[]))
@@ -2123,7 +2170,7 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
 
     let leaf = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             agent("leaf-worker", ResourceView::default()),
         )
         .unwrap(),
@@ -2137,15 +2184,18 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
 
     let quiet = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::from_tool_families(&WITHOUT_CHANNEL_TOOLS),
+            crate::test_support::standard_with_stand_ins(&WITHOUT_CHANNEL_TOOLS),
             agent("quiet-scout", view(&["harness:tool/grep"], &[])),
         )
         .unwrap(),
     );
-    assert_eq!(quiet, BTreeSet::from(["grep".into(), "wait".into()]));
+    assert_eq!(
+        quiet,
+        BTreeSet::from(["grep".into(), "report".into(), "wait".into()])
+    );
 
     let explicit = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent(
             "explicit-scout",
             view(
@@ -2180,7 +2230,7 @@ fn coordination_read_injection_and_deny_rules() {
             .description
     };
     let mail_only = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("mail-reader", view(&["harness:tool/grep"], &[])),
     )
     .unwrap();
@@ -2196,14 +2246,14 @@ fn coordination_read_injection_and_deny_rules() {
     );
 
     let full_read = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("file-reader", view(&["harness:tool/read"], &[])),
     )
     .unwrap();
-    assert!(read_desc(&full_read).starts_with("Read a file"));
+    assert!(!has_uri_only_read(&full_read), "{}", read_desc(&full_read));
 
     let denied_read = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("no-files", view(&[], &["harness:tool/read"])),
     )
     .unwrap();
@@ -2211,7 +2261,7 @@ fn coordination_read_injection_and_deny_rules() {
 
     let reduced = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             PreparedAgent {
                 can_spawn: vec![AgentName::new("hya-scout")],
                 ..agent(
@@ -2230,7 +2280,7 @@ fn coordination_read_injection_and_deny_rules() {
     );
 
     let report_err = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("stuck-scout", view(&[], &["harness:tool/report"])),
     )
     .err()
@@ -2242,10 +2292,10 @@ fn coordination_read_injection_and_deny_rules() {
 
 #[test]
 fn builtin_agent_views_enforce_read_only_and_coordination_sets() {
-    let plan_bundle = hya_bundle::first_party_bundle("hya/plan").unwrap();
-    let multi_agent_bundle = hya_bundle::first_party_bundle("hya/multi-agent").unwrap();
+    let plan_bundle = crate::test_support::first_party_catalog("hya/plan");
+    let multi_agent_bundle = crate::test_support::first_party_catalog("hya/multi-agent");
     let b = bind(&reg_with(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         verified_catalog(&[plan_bundle, multi_agent_bundle]),
     ));
     let names = |id: &str| schema_names(&basic(&b, id));
@@ -2279,5 +2329,148 @@ fn builtin_agent_views_enforce_read_only_and_coordination_sets() {
         "read",
     ]) {
         assert!(main.contains(k), "hya-main lacks `{k}`");
+    }
+}
+
+/// A deny naming a Harness tool no composed bundle registers has nothing to
+/// remove when a known bundle declares that tool: without `hya/coding-extras`
+/// (`apply_patch`) the first-party agents that deny it still resolve and lack
+/// every tool they deny, once the host has handed over the tools its known
+/// bundles declare. Without that data the same deny names nothing and fails.
+/// An allow of the absent tool, a deny spelling a present tool answers to, and
+/// a deny no known bundle declares (a misspelt, wrong-case, or never-installed
+/// name, any skill or MCP name) still refuse.
+#[test]
+fn deny_of_an_uncomposed_known_tool_needs_no_bundle_to_register_it() {
+    let without_patch = || {
+        crate::test_support::standard_with_stand_ins(&[
+            "hya/multi-agent",
+            "hya/agent-channels",
+            "hya/plan",
+        ])
+    };
+    let first_party = || {
+        verified_catalog(&[
+            crate::test_support::first_party_catalog("hya/plan"),
+            crate::test_support::first_party_catalog("hya/multi-agent"),
+        ])
+    };
+    let reg = reg_with(without_patch(), first_party());
+    reg.set_known_bundle_tools(crate::test_support::first_party_declared_tools());
+    let b = bind(&reg);
+    for id in ["hya-plan", "hya-scout", "hya-reviewer"] {
+        let names = schema_names(&basic(&b, id));
+        assert!(
+            names.contains("read")
+                && ["write", "edit", "apply_patch"]
+                    .iter()
+                    .all(|denied| !names.contains(*denied)),
+            "{id}: {names:?}"
+        );
+    }
+    let unknown = reg_with(without_patch(), first_party());
+    let err = compile_on(&bind(&unknown), "hya-scout", None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BundleError::UnknownResourceReference { reference, .. } if reference == "harness:tool/apply_patch"),
+        "{err:?}"
+    );
+
+    let allow_err = compile_bundle_agent(
+        without_patch(),
+        agent("needs-patch", view(&["harness:tool/apply_patch"], &[])),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&allow_err, BundleError::UnknownResourceReference { reference, .. } if reference == "harness:tool/apply_patch"),
+        "{allow_err:?}"
+    );
+    for denied in [
+        "harness:tool/patch",
+        "harness:tool/wirte",
+        "harness:tool/Write",
+        "harness:tool/never_installed",
+        "harness:skill/read",
+        "harness:skill/no-such-skill",
+        "harness:mcp/no-such-server",
+        "harness:hook/apply_patch",
+    ] {
+        // The full plane admits Harness skills, so `harness:skill/read` reaches
+        // the reference lookup instead of `ResourceNotInPlane`.
+        let reg = reg_for(&[one(
+            "hya/misspelt-deny",
+            "misspelt-deny",
+            view(&[], &[denied]),
+            Vec::new(),
+        )]);
+        reg.set_known_bundle_tools(crate::test_support::first_party_declared_tools());
+        let err = compile_on(&bind(&reg), "misspelt-deny", Some(AgentToolPlane::Full))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, BundleError::UnknownResourceReference { reference, .. } if reference == denied),
+            "{denied}: {err:?}"
+        );
+    }
+
+    // A tool an installed bundle declares counts whether that bundle is
+    // enabled or not: the host hands its id over with the rest.
+    let reg = reg_for(&[one(
+        "hya/installed-deny",
+        "installed-deny",
+        view(&[], &["harness:tool/acme_lint"]),
+        Vec::new(),
+    )]);
+    reg.set_known_bundle_tools(BTreeSet::from(["acme_lint".to_owned()]));
+    let names = schema_names(&compile_on(&bind(&reg), "installed-deny", None).unwrap());
+    assert!(
+        names.contains("read") && !names.contains("acme_lint"),
+        "{names:?}"
+    );
+
+    // A bundle of the bound catalog is known, but its bundle-local
+    // `apply_patch` is not what `harness:tool/apply_patch` removes: the deny of
+    // the absent Harness tool has nothing to do and the local tool stays.
+    let patcher = prepare_package(BundleSource::new(
+        "patcher",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "schema_version: 2\nkind: Bundle\nidentity: { id: acme/patcher, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [fixture] }\nresources:\n  tools: [{ id: apply_patch, path: apply_patch.json }]\nagents:\n  - { id: patcher, role: main, resource_view: { deny: [harness:tool/apply_patch] } }\n",
+            ),
+            SourceFile::new("apply_patch.json", "{}"),
+        ],
+    ))
+    .unwrap();
+    let reg = reg_with(without_patch(), verified_catalog(&[&patcher]));
+    reg.refresh(|c| {
+        c.upsert_sources(vec![RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/patcher"),
+            [3; 32],
+            Arc::new(()),
+            vec![export(
+                "apply_patch",
+                "patcher__apply_patch",
+                &[],
+                ToolPermission::Tool,
+            )],
+        )])
+    })
+    .unwrap();
+    let patcher_view = basic(&bind(&reg), "patcher");
+    assert!(patcher_view.resolve_tool("apply_patch").is_some());
+}
+
+struct PrivateProcessHook;
+
+impl crate::NativeHook for PrivateProcessHook {
+    fn id(&self) -> &str {
+        "private-process"
+    }
+
+    fn hook_points(&self) -> &[crate::HookPoint] {
+        &[crate::HookPoint::ChatParams]
     }
 }

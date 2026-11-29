@@ -23,25 +23,15 @@
 mod agents;
 /// Wall-clock budget and staged notices for a headless run.
 pub mod deadline;
-/// Domain extension event codecs, projection structs, and reducers (v2 bridge).
-pub mod extension;
-mod formatter;
 /// Internal resource URLs (`artifact://`, `skill://`, `local://`) for
 /// agent-owned payloads. Ordinary filesystem paths are unaffected.
 pub mod handle;
 /// Human interaction channel for structured questions and free-text asks.
 pub mod interaction;
-/// Subagent lifecycle requests (`report`, `archive`, `wait`) to the supervisor.
-pub mod lifecycle;
 pub mod literal_span;
-mod lsp_plane;
-/// Team mailbox requests and the mailbox plane used by send/channel tools.
-pub mod mailbox;
 pub mod media;
 /// Namespaced tool names (`namespace__local`) and namespaced registration.
 pub mod namespace;
-/// Lockstep native-library ABI for first-party bundles.
-pub mod native_bundle;
 /// Nested tool calls from inside a tool call.
 pub mod nested;
 mod output_cap;
@@ -50,44 +40,16 @@ pub mod path;
 pub mod permission;
 #[cfg(unix)]
 pub mod process_group;
-/// Read-only activity query scoped to the caller's Project.
-pub mod project_activity;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).
 pub mod project_scope;
 mod skill;
-/// Subagent spawn plane and request types used by the `task` tool.
-pub mod spawn;
 /// Tool trait, registry, and permission class metadata.
 pub mod tool;
-/// User-authored workflow plane and the `workflow` tool.
-pub mod workflow_plane;
-pub use workflow_plane::{
-    WorkflowCommand, WorkflowCommandResult, WorkflowDelivery, WorkflowHostError,
-    WorkflowMemberProjection, WorkflowMemberRole, WorkflowPlane, WorkflowProjection,
-    WorkflowRequest, WorkflowRequestSink, WorkflowRouteFailureClass, WorkflowRunProjection,
-    WorkflowRunResult, WorkflowRunStatus, WorkflowSendError, WorkflowStagePlan,
-    WorkflowStageProjection, WorkflowStageRouteOutcome, WorkflowStageStatus,
-};
 
 pub use agents::AgentDef;
-pub use formatter::{
-    FormatterConfig, FormatterEntry, FormatterError, FormatterPlane, FormatterProvider,
-    FormatterStatus,
-};
 pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,
     QuestionPrompt, QuestionReply, QuestionRequest,
-};
-pub use lifecycle::{
-    ArchiveReason, ArchiveReceipt, LifecyclePlane, LifecycleRequest, REPORT_ALREADY_ACCEPTED,
-    ReportLatch, ReportOutcome, WAIT_DEFAULT_TIMEOUT_SECS, WAIT_MAX_TIMEOUT_SECS,
-    WAIT_OUTPUT_BUDGET_CHARS, WaitAckSlot, WaitMail, WaitMailAck, WaitMember, WaitMemberState,
-    WaitMode, WaitOutcome, WaitSpec, WaitWake, wait_tool_schema,
-};
-pub use lsp_plane::{LspError, LspOperation, LspPlane, LspProvider, LspRequest};
-pub use mailbox::{
-    ArchivedAgentRow, ChannelInfo, ChannelPolicySnapshot, ChannelRow, MailReceipt, MailboxError,
-    MailboxPlane, MailboxRequest, MemberStatusRow,
 };
 pub use namespace::{InvalidNamespacedName, NAMESPACE_SEPARATOR, namespace_of, namespaced_name};
 pub use nested::{NestedToolPlane, NestedTools};
@@ -102,22 +64,15 @@ pub use permission::{
     PermissionModel, PermissionPlane, PermissionRules, PermissionTarget, RememberScope, Resource,
     Rule, external_directory_grant_matches, glob_match,
 };
-pub use project_activity::{
-    ProjectActivityError, ProjectActivityFile, ProjectActivityPlane, ProjectActivityRequest,
-    ProjectActivityRequestMsg, ProjectActivityResult, ProjectActivitySession,
-};
 pub use project_scope::ProjectScope;
 pub use skill::{
     MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, ParsedSkill, SkillCatalogEntry,
     SkillCatalogOrigin, SkillDiagnostic, SkillDiagnosticKind, SkillDiscovery, SkillError,
     SkillInfo, SkillParseError, SkillPlane, is_embedded_skill, skill_name_problem, skills_section,
 };
-pub use spawn::{
-    HANDLE_PREFIX_MAX_LEN, InlineAgent, MemberOutcome, SpawnError, SpawnMember, SpawnRequest,
-    SpawnRequestSendError, SpawnRequestSink, SpawnerPlane, sanitize_handle_prefix,
-};
 pub use tool::{
-    AliasVisibility, DuplicateName, ExtensionPlanes, NamedTool, ParentSession,
+    AliasVisibility, DuplicateName, ExtensionPlanes, NamedTool, Notices, ParentSession,
     RESERVED_KERNEL_TOOLS, ResolvedTool, Tool, ToolCtx, ToolError, ToolOperation, ToolPermission,
-    ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy, is_reserved_kernel_tool,
+    ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy, ToolViewFlags, ToolViewInject,
+    is_reserved_kernel_tool,
 };

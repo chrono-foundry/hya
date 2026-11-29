@@ -15,11 +15,14 @@ fn builtin_agent_catalog_includes_first_party_workflow_bundle() {
         "fresh process includes the immutable first-party bundles"
     );
     assert!(
-        catalog
-            .bundles()
-            .resolve_workflow("plan-impl-review")
-            .is_some(),
-        "first-party Workflow must be cataloged"
+        catalog.bundles().bundles().iter().any(|bundle| {
+            bundle.identity().id == "hya/workflow"
+                && bundle
+                    .extensions()
+                    .iter()
+                    .any(|asset| asset.source_path == "workflows/plan-impl-review.hya.md")
+        }),
+        "first-party Workflow source must be cataloged"
     );
     let goal = catalog
         .bundles()

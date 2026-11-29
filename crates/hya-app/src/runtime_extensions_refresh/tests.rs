@@ -28,7 +28,7 @@ impl RefreshHarness {
         std::fs::create_dir_all(&root)?;
         std::fs::write(root.join("config.yaml"), "schema_version: 2\nplugins: {}\n")?;
         let registry = Arc::new(RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
+            hya_tool::ToolRegistry::default(),
             crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = Arc::new(RuntimeReconciler::new(registry.clone()));
@@ -282,6 +282,28 @@ impl hya_engine::BoundSidecarFactory for HookedSidecar {
     }
 }
 #[async_trait]
+impl hya_engine::NativeHook for HookedSidecar {
+    fn id(&self) -> &str {
+        "test-sidecar"
+    }
+    fn hook_points(&self) -> &[hya_engine::HookPoint] {
+        &[]
+    }
+}
+
+/// Starts a [`HookedSidecar`] for every agent.
+struct HookedEnvironment;
+impl hya_engine::SidecarEnvironment for HookedEnvironment {
+    fn factory_for(
+        &self,
+        _: &hya_engine::TurnBinding,
+        _: &str,
+    ) -> Result<Option<Arc<dyn hya_engine::BoundSidecarFactory>>, hya_engine::CoreError> {
+        Ok(Some(Arc::new(HookedSidecar)))
+    }
+}
+
+#[async_trait]
 impl hya_engine::SidecarHandle for HookedSidecar {
     async fn ready(&mut self) -> Result<(), hya_engine::CoreError> {
         Ok(())
@@ -289,17 +311,16 @@ impl hya_engine::SidecarHandle for HookedSidecar {
     async fn shutdown(&mut self) -> Result<(), hya_engine::CoreError> {
         Ok(())
     }
-    fn hook_dispatcher(&self) -> Option<Arc<dyn hya_engine::HookDispatcher>> {
-        Some(Arc::new(hya_engine::hooks::NoopHookHost))
+    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
+        Some(hya_engine::HookEntry::new(Arc::new(HookedSidecar)))
     }
 }
 
 #[tokio::test]
-async fn global_events_survive_eviction_and_include_resident_sidecar_preturn() -> anyhow::Result<()>
-{
+async fn global_events_survive_eviction_and_include_fenced_sidecar_preturn() -> anyhow::Result<()> {
     let _env = StableEnvGuard::new();
-    use hya_engine::{AgentSpec, CreateSession, ResidentSupervisor, SessionEngine};
-    use hya_proto::{Event, FinishCause, ModelRef, Role, SessionKind};
+    use hya_engine::{AgentSpec, CreateSession, DrivenTurn, FencedSidecars, SessionEngine};
+    use hya_proto::{ActorClaim, ActorEpoch, Event, ModelRef, OwnerRunId, Role, SessionKind};
     use tokio_util::sync::CancellationToken;
 
     let h = RefreshHarness::new().await?;
@@ -342,7 +363,7 @@ for line in sys.stdin:
     h.engine.set_title(s1, "after eviction".into()).await?;
     h.engine.archive_session(s1).await?;
 
-    // 2. Resident child with HookedSidecar still delivers every event envelope exactly once to global hooks.
+    // 2. A fenced child with HookedSidecar still delivers every event envelope exactly once to global hooks.
     let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
         "child",
         vec![hya_bundle::SourceFile::new(
@@ -359,16 +380,19 @@ for line in sys.stdin:
         Ok(())
     })?;
     let (permission, _) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-    let engine = Arc::new(SessionEngine::new(
-        hya_store::SessionStore::connect_memory().await?,
-        Arc::new(
-            hya_provider::ProviderRouter::new()
-                .with(Arc::new(hya_provider::FakeProvider::scripted(Vec::new()))),
-        ),
-        runtime,
-        permission,
-        hya_engine::EventBus::default(),
-    ));
+    let engine = Arc::new(
+        SessionEngine::new(
+            hya_store::SessionStore::connect_memory().await?,
+            Arc::new(
+                hya_provider::ProviderRouter::new()
+                    .with(Arc::new(hya_provider::FakeProvider::scripted(Vec::new()))),
+            ),
+            runtime,
+            permission,
+            hya_engine::EventBus::default(),
+        )
+        .with_sidecar_environment(Arc::new(HookedEnvironment)),
+    );
     let mut live = engine.bus().subscribe();
     let root_agent = AgentSpec {
         name: AgentName::new("hya-main"),
@@ -395,39 +419,63 @@ for line in sys.stdin:
     let binding = engine.bind_runtime(&h.root)?;
     let agents = engine.agent_roster_for_binding(&binding, "hooked-child")?;
     let resources = engine.agent_resource_policy_for_binding(&binding, "hooked-child")?;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    let (child, _) = supervisor
-        .spawn_resident(
-            root,
-            AgentSpec {
-                name: AgentName::new("hooked-child"),
-                ..root_agent
-            },
-            (binding, agents, resources, Some(Arc::new(HookedSidecar))),
-            "child prompt".into(),
+    let child = engine
+        .create(CreateSession {
+            parent: Some(root),
+            agent: AgentName::new("hooked-child"),
+            model: root_agent.model.clone(),
+            workdir: h.root.display().to_string(),
+            project: None,
+            kind: SessionKind::Temporary,
+        })
+        .await?;
+    let owner = OwnerRunId::new();
+    let fence = engine
+        .store()
+        .acquire_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &child.to_string(),
+            &owner.as_uuid().to_string(),
             None,
             None,
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let proj = engine.read_projection(child).await?;
-            if proj
-                .session
-                .messages
-                .iter()
-                .any(|m| m.role == Role::Assistant)
-                && !engine.turn_active(child)
-            {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-    supervisor
-        .drain(FinishCause::Shutdown, Duration::from_secs(2))
-        .await;
+    let claim = ActorClaim {
+        actor_id: child,
+        epoch: ActorEpoch::from_storage(fence.epoch),
+        owner_run_id: owner,
+    };
+    let admitted = engine
+        .admit_user_prompt_with_binding(
+            Some(&claim),
+            child,
+            "child prompt".into(),
+            &binding,
+            "hooked-child",
+        )
+        .await?;
+    let sidecars = FencedSidecars::default();
+    engine
+        .run_driven_turn(
+            child,
+            DrivenTurn {
+                agent: AgentSpec {
+                    name: AgentName::new("hooked-child"),
+                    ..root_agent
+                },
+                binding,
+                resolved: Some((agents, resources)),
+                claim: Some(claim),
+                guidance: None,
+                route: None,
+                lease: None,
+                admitted_prompt: Some(admitted),
+            },
+            &sidecars,
+            CancellationToken::new(),
+        )
+        .await?;
+    sidecars.release(&claim).await;
     engine.set_title(root, "event barrier".into()).await?;
 
     tokio::time::timeout(Duration::from_secs(3), async {

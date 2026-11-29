@@ -16,7 +16,6 @@ fn cargo_toml_has_no_hya_runtime_dependencies() {
         "hya-bundle",
         "hya-plugin",
         "hya-mcp",
-        "hya-workflow",
     ] {
         assert!(
             !manifest.contains(forbidden),

@@ -140,7 +140,7 @@ assets:
 
     assert_eq!(bundle.agents().len(), 1);
     assert_eq!(bundle.agents()[0].id.as_str(), "v2-scout");
-    assert_eq!(bundle.agents()[0].role, AgentRole::Subagent);
+    assert_eq!(bundle.agents()[0].role, AgentRole::Child);
     assert_eq!(
         bundle.agents()[0].prompt_source.as_deref(),
         Some("agents/scout.md")
@@ -590,7 +590,7 @@ agents:
     assert!(prepared.bundle_process("acme/managed").is_none());
     assert_eq!(bundle.tools().len(), 2);
     assert_eq!(bundle.agents()[0].id.as_str(), "claude-helper");
-    assert_eq!(bundle.agents()[0].role, AgentRole::Subagent);
+    assert_eq!(bundle.agents()[0].role, AgentRole::Child);
     let packed = write_public_package(&managed)?;
     assert_eq!(inspect_public_package(&packed)?.digest(), prepared.digest());
 
@@ -835,4 +835,40 @@ identity: { id: hya/coding-extras, version: 1.0.0, publisher: hya }
     ));
     assert_eq!(report.loaded.len(), 1);
     Ok(())
+}
+
+#[test]
+fn tool_descriptor_view_flags_are_validated() {
+    let bundle = |view: &str| {
+        BundleSource::new(
+            "view-flags",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/view-flags, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }\nresources:\n  tools: [{ id: ping, path: tools/ping.json }]\n"
+                        .as_slice(),
+                ),
+                SourceFile::new(
+                    "tools/ping.json",
+                    format!(
+                        r#"{{"name":"ping","description":"Ping.","view":{view},"entrypoint":{{"native":"ping"}}}}"#
+                    )
+                    .into_bytes(),
+                ),
+            ],
+        )
+    };
+    for ok in [
+        r#"{"inject":"always","undeniable":true}"#,
+        r#"{"inject":"spawn_rights"}"#,
+    ] {
+        assert!(prepare_package(bundle(ok)).is_ok(), "{ok}");
+    }
+    for bad in [r#"{"inject":"sometimes"}"#, r#"{"hidden":true}"#] {
+        let err = prepare_package(bundle(bad)).unwrap_err();
+        assert!(
+            matches!(&err, BundleError::InvalidManifest { detail, .. } if detail.contains("tools/ping.json")),
+            "{bad}: {err:?}"
+        );
+    }
 }

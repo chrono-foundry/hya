@@ -23,7 +23,14 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# `tests/engine` runs this bundle's rewriters and reducers through the
+# engine's turn loop, loading the cdylib Cargo builds in the same invocation.
 [dev-dependencies]
+futures = { workspace = true }
 hya-bundle = { workspace = true }
+hya-engine = { workspace = true }
+hya-provider = { workspace = true, features = ["test-support"] }
+hya-store = { workspace = true }
+hya-tool-loader = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

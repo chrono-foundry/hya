@@ -1747,7 +1747,6 @@ fn search_entry(listing: BundleListing) -> SearchEntry {
             } else {
                 components.agents.join(",")
             },
-            workflow: components.workflows.first().cloned().unwrap_or_else(dash),
             kind: if unreadable { dash() } else { listing.kind },
             state: if unreadable {
                 if listing.enabled {
@@ -1770,14 +1769,13 @@ fn search_entry(listing: BundleListing) -> SearchEntry {
     }
 }
 
-/// One `bundle list` row: NAME VERSION AGENT STATE KIND WORKFLOW SCOPE.
+/// One `bundle list` row: NAME VERSION AGENT STATE KIND SCOPE.
 struct BundleListRow {
     name: String,
     version: String,
     agents: String,
     state: String,
     kind: String,
-    workflow: String,
     scope: &'static str,
 }
 
@@ -1795,12 +1793,12 @@ fn print_list_rows<'a>(rows: impl Iterator<Item = &'a BundleListRow>) {
 
 fn format_list_rows<'a>(rows: impl Iterator<Item = &'a BundleListRow>) -> String {
     use std::fmt::Write as _;
-    let mut out = String::from("NAME VERSION AGENT STATE KIND WORKFLOW SCOPE\n");
+    let mut out = String::from("NAME VERSION AGENT STATE KIND SCOPE\n");
     for row in rows {
         let _ = writeln!(
             out,
-            "{} {} {} {} {} {} {}",
-            row.name, row.version, row.agents, row.state, row.kind, row.workflow, row.scope
+            "{} {} {} {} {} {}",
+            row.name, row.version, row.agents, row.state, row.kind, row.scope
         );
     }
     out
@@ -2187,9 +2185,6 @@ fn write_static_info(
 ) {
     use std::fmt::Write as _;
     let _ = writeln!(out, "kind{separator}{}", bundle.kind().as_str());
-    if let Some(workflow) = bundle.workflow() {
-        let _ = writeln!(out, "workflow{separator}{}", workflow.id);
-    }
     for agent in bundle.agents() {
         let _ = writeln!(out, "agent{separator}{}", agent.id);
     }
@@ -2287,7 +2282,6 @@ mod refresh_tests {
         enabled: bool,
         agents: &[&str],
         skills: &[&str],
-        workflows: &[&str],
     ) -> super::SearchEntry {
         use hya_server::{BundleListing, BundleListingComponents};
         let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).into()).collect();
@@ -2302,7 +2296,6 @@ mod refresh_tests {
             components: BundleListingComponents {
                 agents: to_vec(agents),
                 skills: to_vec(skills),
-                workflows: to_vec(workflows),
                 ..BundleListingComponents::default()
             },
             ..BundleListing::default()
@@ -2494,26 +2487,9 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
                 true,
                 &["hya-goal-guide"],
                 &["goal-contract"],
-                &[],
             ),
-            listing(
-                "hya/wf",
-                "user",
-                "active",
-                true,
-                &["demo-worker"],
-                &[],
-                &["demo"],
-            ),
-            listing(
-                "hya/broken-on",
-                "user",
-                "unreadable",
-                true,
-                &["x"],
-                &[],
-                &[],
-            ),
+            listing("hya/wf", "user", "active", true, &["demo-worker"], &[]),
+            listing("hya/broken-on", "user", "unreadable", true, &["x"], &[]),
             listing(
                 "hya/broken-off",
                 "project",
@@ -2521,16 +2497,15 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
                 false,
                 &["x"],
                 &[],
-                &[],
             ),
         ];
         let table = super::format_list_rows(entries.iter().map(|e| &e.row));
         for row in [
-            "NAME VERSION AGENT STATE KIND WORKFLOW SCOPE\n",
-            "hya/goal-loop 1.0.0 hya-goal-guide active Bundle - builtin\n",
-            "hya/wf 1.0.0 demo-worker active Bundle demo user\n",
-            "hya/broken-on 1.0.0 - unreadable (reinstall) - - user\n",
-            "hya/broken-off 1.0.0 - disabled, unreadable (reinstall) - - project\n",
+            "NAME VERSION AGENT STATE KIND SCOPE\n",
+            "hya/goal-loop 1.0.0 hya-goal-guide active Bundle builtin\n",
+            "hya/wf 1.0.0 demo-worker active Bundle user\n",
+            "hya/broken-on 1.0.0 - unreadable (reinstall) - user\n",
+            "hya/broken-off 1.0.0 - disabled, unreadable (reinstall) - project\n",
         ] {
             assert!(table.contains(row), "missing {row:?}:\n{table}");
         }

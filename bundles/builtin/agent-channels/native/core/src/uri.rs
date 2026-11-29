@@ -59,6 +59,15 @@ impl UriSchemaHandler for ChannelUriSchemaHandler {
         "channel"
     }
 
+    fn description(&self) -> &str {
+        concat!(
+            "team mail history. `channel://<id>` reads the latest message, ",
+            "`channel://<id>?last=N` the last N; channel ids come from `list_channel`, ",
+            "a `[NEW MAIL]` notice, or a rejected `report`; a member handle ",
+            "(`channel://main/scout-suzuran`) reads your DM with it. Reading marks your inbox seen."
+        )
+    }
+
     async fn read(&self, ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError> {
         let (channel, last) = parse_channel_uri(uri)?;
         let session = ctx.session.ok_or_else(|| {

@@ -8,7 +8,7 @@ Under Hya v2 ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), 
 
 Native ABI v2 solves two problems that limited ABI v1:
 
-1. **Unified registration:** A single `cdylib` can register any combination of **tools**, **context rewriters**, **background services**, **lifecycle hooks**, **HTTP/gRPC `BundleApi` handlers**, **event-log `ProjectionReducer`s**, **custom URI `UriSchemaHandler`s**, **`GoalDriver`s**, and **`LoopDriver`s** through one entry symbol (`hya_native_register_v2`).
+1. **Unified registration:** A single `cdylib` can register any combination of **tools**, **context rewriters**, **background services**, **lifecycle hooks**, **HTTP/gRPC `BundleApi` handlers**, **event-log `ProjectionReducer`s**, **custom URI `UriSchemaHandler`s**, **`NativeDriver`s**, and **declared hook points** through one entry symbol (`hya_native_register_v2`).
 2. **Zero-linkage host mediation:** Native bundles never link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`. Instead, the host injects an `Arc<dyn HostRuntime>` giving typed, mediated access to session logs, generic KV/claim persistence, turn execution, model calls, the live event bus, catalogs, and sibling extensions—verified before registration by a 32-byte lockstep SHA-256 ABI digest.
 
 ---
@@ -42,13 +42,14 @@ resources:
       path: tools/record_metric.json
 ```
 
-If your bundle intentionally replaces core `hya-bare` primitives (`read`, `write`, `edit`, or `grep`), declare `overrides: hya/bare` on the bundle and/or individual tool entries. **Reserved kernel tools (`todo` and `rewrite`) can never be overridden, shadowed, or aliased** by any bundle.
+A native tool registers under its own `Tool::name()`, whatever the publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>`, otherwise the load fails; load order never decides. To replace a standard `hya-bare` tool (`read`, `write`, `edit`, `grep`, or `bash`), declare `overrides: hya/bare` on the bundle and/or individual tool entries. **Reserved kernel tools (`todo` and `rewrite`) can never be overridden, shadowed, or aliased** by any bundle.
 
 ### Zero-linkage red line & crate layout
 
 Every native bundle crate MUST respect the **zero-linkage red line** (enforced in CI and crate boundaries):
 
-- **Allowed host/contract crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, `hya-tool-error`, `hya-context`, `hya-bundle`, `hya-version` (and `hya-workflow` for workflow authoring/compilation).
+- **Allowed host/contract crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, `hya-tool-error`, `hya-context`, `hya-bundle`, `hya-version`.
+- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and `ApiMethod`/`ApiScope` from `hya-bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) does exactly that: its `task` tool and child session replace `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
 - **Forbidden host-internal crates:** `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, `tonic`.
 
 > **Tip (rlib core + thin `cdylib` wrapper):** If a workspace test or another crate needs to import your bundle's Rust types directly alongside other native bundles, put the domain logic in a pure library crate (`crate-type = ["rlib"]`) and keep `export_native_bundle_v2!` inside a thin `cdylib`-only wrapper crate so two linked crates never export colliding `#[no_mangle]` ABI v2 C symbols.
@@ -67,10 +68,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 async-trait = "0.1"
-hya-bundle = { path = "../../../crates/hya-bundle" }
-hya-proto = { path = "../../../crates/hya-proto" }
 hya-runtime-abi = { path = "../../../crates/hya-runtime-abi" }
-hya-tool = { path = "../../../crates/hya-tool" }
 serde_json = "1"
 ```
 
@@ -79,13 +77,13 @@ serde_json = "1"
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::{ToolName, ToolSchema};
+use hya_runtime_abi::hya_proto::{ToolName, ToolSchema};
+use hya_runtime_abi::hya_tool::{Tool, ToolCtx, ToolError};
 use hya_runtime_abi::{
-    HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest, NativePluginContext, NativeRegistrations, NativeService, ServiceHealth,
+    ApiMethod, ApiScope, HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler,
+    NativeBundleApiReply, NativeBundleApiRequest, NativePluginContext, NativeRegistrations,
+    NativeService, ServiceHealth,
 };
-use hya_tool::{Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
 
 struct RecordMetricTool {
@@ -111,6 +109,7 @@ impl Tool for RecordMetricTool {
                 },
                 "required": ["key", "value"]
             }),
+            output_schema: None,
         }
     }
 
@@ -251,7 +250,7 @@ hya bundle pack . acme-metrics-pack.hyabundle
 
 ### Host loading (`crates/hya-tool-loader`)
 
-The host loads native ABI v2 bundles via `hya-tool-loader` (`load_v2` / `NativeBundleLoader`) in four strict steps:
+Every native bundle, first-party or installed, loads through one path in `hya-tool-loader` (`load_native_bundle`): the library comes from beside the executable for a first-party bundle (`load_v2`) or from the installed package (`load_v2_from_path`), and the tools it exports are registered from the bundle's own `resources.tools` descriptors (permission, aliases, prompt hint, view, `overrides`, protected, `file_operations_rule`). No bundle id selects a different branch. Loading runs in four strict steps:
 
 1. `dlopen(RTLD_NOW | RTLD_LOCAL)` the verified dynamic library.
 2. Call `hya_native_abi_v2` and compare its 32-byte digest against `hya_runtime_abi::abi_digest_v2()` (mismatches abort immediately with `AbiError::DigestMismatch` before any Rust object crosses FFI).
@@ -278,7 +277,9 @@ The block may return `()` or `Result<(), E>` (where `E: Display`, via `IntoRegis
 | `SYMBOL_SHARE_DEADLINE_V2` (`hya_native_share_deadline_v2`) | `unsafe extern "C" fn(cell: *const c_void)` (`ShareDeadlineFn`) | Adopts the host's process-lifetime deadline cell (`deadline_cell_v2()`) inside the bundle's `hya-tool` copy. |
 | `SYMBOL_REGISTER_V2` (`hya_native_register_v2`) | `unsafe extern "C" fn(ctx: *const NativePluginContext, out: *mut NativeRegistrations, error_out: *mut Option<String>) -> i32` (`RegisterV2Fn`) | Populates `NativeRegistrations`. Returns `0` on success, `-1` on null pointer, or `1` with `error_out` populated on registration failure. |
 
-**Lockstep digest coverage (`abi_digest_v2()`):** Covers the domain separator (`"hya.runtime.native-bundle-abi/v2"`), `ABI_VERSION_V2`, `hya_version::VERSION`, `hya_version::BACKEND_VERSION`, `hya_version::RUSTC`, `std::env::consts::{OS, ARCH}`, `hya_tool::native_bundle::abi_digest_v1()`, `size_of`/`align_of` of every ABI-crossing struct and trait object (`NativePluginContext`, `NativeRegistrations`, `HostError`, `AbiError`, `Arc<dyn HostRuntime>`, `Arc<dyn Tool>`, `Arc<dyn Rewriter>`, `Arc<dyn NativeService>`, `Arc<dyn NativeHook>`, `Arc<dyn NativeBundleApiHandler>`, `Arc<dyn ProjectionReducer>`, `Arc<dyn UriSchemaHandler>`, `Arc<dyn GoalDriver>`, `Arc<dyn LoopDriver>`, `ToolCtx`, `ToolError`, `tokio::runtime::Handle`, `Option<String>`), plus raw source bytes of every `hya-runtime-abi`, `hya-tool-error`, and `hya-context` ABI file.
+**Lockstep digest coverage (`abi_digest_v2()`):** Covers the domain separator (`"hya.runtime.native-bundle-abi/v2"`), `ABI_VERSION_V2`, `hya_version::VERSION`, `hya_version::BACKEND_VERSION`, `hya_version::RUSTC`, `std::env::consts::{OS, ARCH}`, `size_of`/`align_of` of every ABI-crossing struct and trait object (`NativePluginContext`, `NativeRegistrations`, `HostError`, `AbiError`, `Arc<dyn HostRuntime>`, `Arc<dyn Tool>`, `Arc<dyn Rewriter>`, `Arc<dyn NativeService>`, `Arc<dyn NativeHook>`, `Arc<dyn NativeBundleApiHandler>`, `Arc<dyn ProjectionReducer>`, `Arc<dyn UriSchemaHandler>`, `Arc<dyn NativeDriver>`, `ToolCtx`, `ToolError`, `tokio::runtime::Handle`, `Option<String>`), plus raw source bytes of every `hya-runtime-abi`, `hya-tool-error`, and `hya-context` ABI file and of the `hya-tool` sources whose types cross the boundary (`hya_tool::tool::NATIVE_ABI_SOURCES`: `tool.rs`, `handle/plane.rs`, `handle/router.rs`, `handle/mod.rs`, `handle/reference.rs`, `deadline.rs`, `skill.rs`, `permission.rs`, `interaction.rs`, and `nested.rs`). Any change to one of these files changes the digest, so the host refuses a library built from other sources.
+
+**One Tokio feature set, without `parking_lot`:** the host and every bundle library link their own copy of `tokio`, and tokio objects cross the boundary (`HostEventBus::subscribe` receivers, `subscribe_transient_state` watch channels, `CancellationToken`s). With tokio's `parking_lot` feature a thread parks in a table global to its `parking_lot` copy, so one copy cannot wake a thread the other parked, and a contended channel hangs. The workspace therefore enables tokio's `full` set minus `parking_lot` (root `Cargo.toml`); a bundle built in the same Cargo invocation inherits that set and must not add `parking_lot`.
 
 ### 3.2 `NativePluginContext` & `NativeRegistrations`
 
@@ -299,8 +300,10 @@ pub struct NativeRegistrations {
     pub api_handlers: Vec<Arc<dyn NativeBundleApiHandler>>,
     pub projection_reducers: Vec<Arc<dyn ProjectionReducer>>,
     pub uri_schema_handlers: Vec<Arc<dyn UriSchemaHandler>>,
-    pub goal_drivers: Vec<Arc<dyn GoalDriver>>,
-    pub loop_drivers: Vec<Arc<dyn LoopDriver>>,
+    /// Hook points this bundle declares (local names; namespaced `<bundle-id>:<name>`).
+    pub hook_points: Vec<String>,
+    /// Drivers that own a session run (namespaced `<bundle-id>:<name>`).
+    pub drivers: Vec<Arc<dyn NativeDriver>>,
 }
 ```
 
@@ -317,34 +320,145 @@ pub trait HostRuntime: Send + Sync {
     fn event_bus(&self) -> &dyn HostEventBus;
     fn catalog_reader(&self) -> &dyn HostCatalogReader;
     fn extension_registry(&self) -> &dyn HostExtensionRegistry;
-    fn goal_driver(&self) -> Option<Arc<dyn GoalDriver>> { None }
-    fn loop_driver(&self) -> Option<Arc<dyn LoopDriver>> { None }
 }
 ```
 
 | Sub-Trait | Methods & Purpose | Key DTOs |
 | --- | --- | --- |
-| **`HostSessionStore`** | `session_exists`, `read_events(session, after_seq, limit)`, `append_events(session, claim, events)`, `append_extension_event(session, bundle, kind, payload, claim)`, `read_projection(session)`, `read_extension_state(session, bundle)`, `session_metadata(session)`, `list_sessions(filter)`, `runtime_owner_id()`, `find_sessions_with_extension(bundle, kind)` | `SessionSummaryMeta`, `SessionListFilter`, `Envelope`, `Event`, `Projection` |
+| **`HostSessionStore`** | `session_exists`, `read_events(session, after_seq, limit)`, `append_events(session, claim, events)`, `append_extension_event(session, bundle, kind, payload, claim)`, `read_projection(session)`, `read_extension_state(session, bundle)`, `session_metadata(session)`, `list_sessions(filter)`, `runtime_owner_id()`, `find_sessions_with_extension(bundle, kind)`, `stage_extension_event(during, target, bundle, kind, payload, on_commit)`, `append_batch(AppendBatch { fence, expect, events, acquire, release })`, `project_changes(project, since_ms, limit, exclude)` | `SessionSummaryMeta`, `SessionListFilter`, `Envelope`, `Event`, `Projection`, `ProjectChanges` |
 | **`HostBundleStorage`** | Scoped KV (`bundle_state` table): `get_state`, `put_state(bundle, scope, key, value, expected_version)` (optimistic CAS), `delete_state`, `list_state(bundle, scope, prefix)`. Fenced leases (`bundle_claim` table): `acquire_claim`, `renew_claim`, `release_claim`, `read_claim`, `list_claims`. | `BundleStateEntry`, `BundleClaimRequest`, `BundleClaimLease` |
-| **`HostTurnRunner`** | Core turns: `spawn_session`, `run_turn(request, cancel)`, `spawn_session_and_run`, `steer_turn`, `cancel_turn`, `turn_status`. Managed resident members & channels: `preflight_member_capacity`, `begin_root_activity`, `spawn_managed_member`, `activate_managed_member`, `end_managed_member`, `session_channel_policy`, `mail_mark`, `notify_mail_consumed`, `is_member_stopped_by_user`, `is_mail_steer_suppressed`, `active_actor_claim`, `stage_mail_steer_ack`, `revive_archived_member_with_mail`, `archive_subagent`, `steer_subagent`. | `TurnStartRequest`, `TurnSpawnRequest`, `TurnOutcome`, `TurnStatus`, `ManagedMemberHandle`, `ManagedMemberSpawnRequest`, `ManagedMemberActivateRequest`, `ManagedMemberActivationOutcome`, `MemberMailRevivalRequest`, `StagedMailAck`, `TurnRouteOutcome`, `TurnRouteFailureClass` |
+| **`HostTurnRunner`** | Session trees: `spawn_session`, `list_child_sessions`. Core turns: `run_turn(request, cancel)`, `spawn_session_and_run`, `steer_turn`, `cancel_turn`, `turn_status`, `drain_cause`, `user_text`. | `TurnStartRequest`, `TurnStart`, `TurnSpawnRequest`, `TurnOutcome`, `TurnStatus`, `TurnRouteOutcome`, `TurnRouteFailureClass` |
 | **`HostModelCaller`** | `complete(request, cancel)`, `stream(request, cancel)`, `compact_window(model, messages)`, `model_window(model)`, `resolve_model_route(entries)` | `ModelCallRequest`, `ModelCallResponse`, `ModelToolCall`, `ModelStreamChunk`, `ModelWindowInfo`, `ModelRouteEntry`, `ResolvedModelRoute`, `ResolvedModelRouteCandidate` |
 | **`HostEventBus`** | `publish(envelope)`, `subscribe() -> broadcast::Receiver<Envelope>`, `publish_extension(session, bundle, kind, payload)` | `Envelope` |
-| **`HostCatalogReader`** | `list_agents(session)`, `get_agent(name, session)`, `list_skills(session)`, `list_bundles()`, `get_bundle(id)`, `bundle_config(bundle_id)`, `global_config()`, `resolve_scope_catalog(session, directory)`, `authorize_workflow_agent(session, caller, agent)` | `BundleCatalogSummary`, `ScopeCatalogSnapshot`, `AgentDef`, `PreparedAgent`, `SkillCatalogEntry`, `Bundle` |
-| **`HostExtensionRegistry`** | `list_extensions(kind)`, `has_bundle(bundle_id)`, `invoke_bundle_api(call)`, `invoke_tool(session, tool_name, input, cancel)`, plus goal/loop hook dispatch helpers (`has_goal_evaluate_hook`, `invoke_goal_evaluate_hook`, `invoke_loop_should_stop`, `invoke_loop_verify`, `invoke_loop_plan`) | `ExtensionKind`, `ExtensionEntry`, `BundleApiInvocation`, `BundleApiResult` |
+| **`HostCatalogReader`** | `list_agents(session)`, `get_agent(name, session)`, `list_skills(session)`, `list_bundles()`, `get_bundle(id)`, `bundle_config(bundle_id)`, `global_config()`, `resolve_scope_catalog(session, directory)`, `resolve_agent_model(request)`, `authorize_agent_run(session, caller, agent)` | `AgentModelRequest`, `BundleCatalogSummary`, `ScopeCatalogSnapshot`, `AgentDef`, `PreparedAgent`, `SkillCatalogEntry`, `Bundle` |
+| **`HostExtensionRegistry`** | `list_extensions(kind)`, `has_bundle(bundle_id)`, `invoke_bundle_api(call)`, `invoke_tool(session, tool_name, input, cancel)`, and bundle-declared hook dispatch: `has_hook(session, point)` and `invoke_hook(session, point, input) -> Option<Value>` (first answer wins; an undeclared point is `InvalidInput`) | `ExtensionKind`, `ExtensionEntry`, `BundleApiInvocation`, `BundleApiResult` |
+
+### Generic bundle host primitives
+
+Transient state lets a native bundle share per-session signals with host callbacks.
+Use the bundle ID from `NativePluginContext` and the session ID as the scope.
+Values live in the host process and disappear on restart.
+
+| Interface | Contract | Current consumer |
+| --- | --- | --- |
+| `bundle_storage().get_transient_state(bundle: &str, session: SessionId, key: &str)` | Returns `Result<Option<Value>, HostError>`. | The state regression test. |
+| `bundle_storage().set_transient_state(bundle: &str, session: SessionId, key: &str, value: Option<Value>)` | Returns `Result<(), HostError>`. Pass `None` to remove the key. | The state regression test. |
+| `bundle_storage().subscribe_transient_state(bundle: &str, session: SessionId, key: &str)` | Returns `Result<watch::Receiver<Option<Value>>, HostError>`. The receiver exposes the current value and coalesces updates. Equal writes do not signal a change. | The state regression test observes a key it writes. |
+
+The host itself writes no transient key: whether an after-hook may add a
+notice to a tool result reaches the hook as `NativeToolAfterInput::notices`
+(see [Bundle-driven turns and lifecycle points](#bundle-driven-turns-and-lifecycle-points)).
+
+For example, subscribe to a bundle's `"ready"` key, copy the value from
+`borrow_and_update()`, and await `changed()` for a later value. Release the
+borrow before waiting or writing to the key.
+
+### Staged extension events
+
+A `tool.execute.after` hook can stage an `Event::Extension` that commits in
+the same store transaction as the tool result it runs for. Use it when the
+event must exist only if the result does, such as an inbox acknowledgement for
+mail the hook shows in that result.
+
+| Interface | Contract | Current consumer |
+| --- | --- | --- |
+| `session_store().stage_extension_event(during: SessionId, target: SessionId, bundle: &str, kind: &str, payload: Value, on_commit: Option<Box<dyn FnOnce() + Send>>)` | Returns `Result<(), HostError>`. `during` is the session whose tool result is in its after-hooks; `target` is the log that receives the event. The event commits only when the tool succeeds and no `wait` acknowledgement owns the result; otherwise the host drops the event and `on_commit`. The host runs each `on_commit` after the commit, in staging order, before the next tool call. Returns `InvalidInput` when `during` has no tool result in its after-hooks, and `Unavailable` on a host without a turn path. | The unread-mail steer hook in `hya/agent-channels` stages `mail_consumed` for the team root and advances the host's mail watermark in `on_commit`. |
+
+For example, a hook stages `("acme/audit", "seen", json!({"call": call}))` for
+`input.session` and returns the result unchanged; the audit event is then
+appended in the same batch as the tool result, or not at all.
+
+### Session trees
+
+A bundle can bind an agent to a child session with
+`TurnSpawnRequest { parent: Some(lead), agent, .. }`. For example, the loop
+driver starts each worker iteration with `spawn_session_and_run` and passes
+the lead session as its parent.
+
+| Interface | Contract | Current consumer |
+| --- | --- | --- |
+| `turn_runner().spawn_session(request: TurnSpawnRequest)` and `spawn_session_and_run(request, cancel)` | The first returns `Result<SessionId, HostError>`. The second waits for a `Result<TurnOutcome, HostError>`. Both record the request's `parent: Option<SessionId>` and `agent: AgentName`. | `hya/loop` creates and runs an iteration worker under its lead. |
+| `turn_runner().list_child_sessions(parent: SessionId)` | Returns `Result<Vec<SessionId>, HostError>` with direct children in creation order, including archived children. A parent with no rows has an empty list. | |
+
+### Turn admission
+
+Register a native hook that lists `HookPoint::TurnAdmit` under the name
+`turn.admit`. Return `Steer { message: "Use the cached result".into() }` to
+append a system message before the first model request. The engine runs the
+process hooks followed by the selected agent's hooks while the turn holds
+its lease. A refusal discards all accumulated steer messages. The engine
+cancels a deferred wait when the turn is cancelled. An admission hook should
+signal readiness without starting another turn on the current session.
+
+| Interface | Contract | Current consumer |
+| --- | --- | --- |
+| `NativeHook::turn_admit(input: NativeTurnAdmitInput)` | Input fields are `session: SessionId`, `root: SessionId`, and `agent: Option<AgentName>`. Returns `Result<NativeTurnAdmitOutcome, HostError>`. Outcomes are `Admit`, `Defer { until: oneshot::Receiver<()> }`, `Refuse { reason: String }`, or `Steer { message: String }`. A dropped readiness sender or a hook error fails admission. | The engine's external-turn guard refuses direct turns on registered multi-agent members. Its existing error and mail guidance remain in effect. |
+
+The hook is available to native bundles. The JSON-RPC plugin hook list remains
+defined by the plugin wire contract.
+
+### Bundle-driven turns and lifecycle points
+
+These primitives let a bundle run child sessions itself: drive their turns
+under a session fence, commit multi-session updates atomically, and take part
+in stop, close, restore, and headless-run decisions. For example, a team
+bundle holds a fence on a child session, appends the child's directive with
+`append_batch`, and calls `run_turn` with `prompt: None` and
+`start: TurnStart::IfIdle`.
+
+| Interface | Contract |
+| --- | --- |
+| `turn_runner().run_turn(request: TurnStartRequest, cancel)` | `TurnStartRequest` adds `prompt: Option<String>` (`None` runs on the log tail), `guidance: Option<String>` (a system-prompt layer), `route: Option<ResolvedModelRoute>`, and `start: TurnStart` (`Always` queues behind an active turn; `IfIdle` returns `HostError::Conflict` without admitting the prompt when a turn is active; `run_turn` returns `Conflict` for no other reason). The host admits `prompt` only once it holds the session's turn, so no other turn can answer it first (a prompt the caller appends itself before a `prompt: None` turn has no such guarantee: a turn that claims the session in between answers it); a `cancel` or a drain while an `Always` turn with a `prompt` waits for it admits nothing and returns `HostError::Cancelled`. With `actor_claim: Some(fence)`, the session must have a parent (otherwise `HostError::InvalidInput`): the host resolves the agent, roster, and resource policy from the parent session's binding, admits the prompt under the fence, re-validates the fence before each round and stream, fences every append, and keeps one sidecar for the session until the fence is released through `release_claim` or the process stops. The fence must be a claim held under `SESSION_FENCE_CLAIMS` (`"hya/session-fence"`) with the session id as its key, acquired through `bundle_storage().acquire_claim` (metadata `{root_session_id, holder}`, `holder` naming the bundle that took the fence, so each bundle recovers and counts only its own fences); a fence held under any other bundle id fails as stale. A lost sidecar fails the turn with `HostError::Unavailable("sidecar lost")`. A superseded fence fails it with `HostError::StaleClaim` and writes nothing. The returned `TurnOutcome` lists in `route_outcomes` the attempts of `route` finalized during the turn, in order (`step` counts from 0 in each turn). |
+| `turn_runner().cancel_turn(session, reason)` and `turn_status(session)` | `cancel_turn` signals the session's active turn and returns whether one was running. `reason` names the recorded `FinishCause` on the wire (`archived`, `leader_failed`, …); other text records `other`, and `None` records `user_cancel`. `turn_status` returns `Running` or `Idle`. `steer_turn` stays `Unavailable`. `drain_cause()` is the `FinishCause` the host drains with once it began stopping (`leader_failed` after a failed headless lead, `user_cancel` on an interrupt, `shutdown`), `None` while it runs; a service's `stop` reads it. `user_text(session, text)` returns `text` after the session's `message.user.before` hooks (plugins, then its agent's bundle hooks; a member binds through its parent) without appending anything, so a bundle that writes a prompt itself (a woken member's mail) passes it through the same hooks as a user prompt. |
+| `session_store().append_batch(AppendBatch { fence: Option<ActorClaim>, expect: Vec<(SessionId, EventSeq)>, events: Vec<(SessionId, Event)>, acquire: Vec<BundleClaimRequest>, release: Vec<BundleClaimLease> })` | One transaction across sessions and leases. `fence` is a session fence, as for `run_turn`. It returns `StaleClaim` when `fence` no longer holds its session fence, or `Conflict` when a session in `expect` no longer ends at that sequence (`0` for an empty log). `acquire` takes leases as `acquire_claim` does and `release` gives them up as `release_claim` does (a released session fence ends its kept sidecar); a lease that cannot be taken or released fails the whole batch with that call's error. Otherwise it returns `AppendedBatch { envelopes, acquired }`, the envelopes in order (published after the commit) and the leases `acquire` took, in its order. `hya/multi-agent` registers members with their fences in one batch and archives a member with its fence released in the same batch. |
+| `catalog_reader().resolve_agent_model(AgentModelRequest { parent, agent, model, category, effort })` | Returns the `ModelRef` (with any `#effort` suffix) that `task` would give a child of `parent` running `agent`: the base model, the agent's remembered preference, its category, its model, the request's category, then the request's model matched against the provider catalog. The parent's agent must be allowed to spawn `agent`. |
+| `NativeHook::model_stream_permit(NativeStreamPermitInput { session, root, depth }) -> Option<NativeStreamPermit>` (`model.stream.permit`) | Awaited before each model stream opens. Every hook's guard is held together and dropped when the round's stream is collected or before the round waits to retry. |
+| `NativeHook::turn_stop(NativeTurnStopInput { session, cause }) -> bool` (`turn.stop`) | Awaited by `SessionEngine::stop_user_turn` before it cancels the session's turn and its live descendants' turns. `true` means the stop held back work of the bundle's own (a member's owed turn): the stop reports that it took effect even when no turn was active. |
+| `NativeHook::session_close(NativeSessionCloseInput { session })` (`session.close.before`) | Awaited before a session is deleted, latest hook first; the first error refuses the deletion with its message. |
+| `NativeHook::headless_run(NativeHeadlessRunInput { session, phase: Start \| TurnEnded { finish } \| End }) -> Option<String>` (`run.headless`) | Each hook may return one pending-work line; every line is kept, in hook order (`SessionEngine::headless_run_lines`). |
+| `NativeHook::session_restore(NativeSessionRestoreInput { session }) -> Option<String>` (`session.restore`) | When any hook implements the point, each answer is appended to the restore prompt as its own paragraph, in hook order, and the built-in interrupted-member line is not added. |
+| `NativeHook::runtime_restored()` (`runtime.restored`) | Notified once the host has admitted every restore prompt at startup, and right after startup when nothing was restored. |
+| `NativeTurnAdmitInput::actor_claim` | The fence of a bundle-driven turn; `None` for a client turn. |
+| `ToolVisibilityInput::depth` | Parent links between the session and its tree root (`0` for a root session). |
+| `ProjectionReducer::observed_bundles() -> &[&str]` | The host also passes these bundles' events to `apply`, after their own reducer, with `event.bundle` naming the owner. The reducer may fold them only into its own state. |
+| `StateEdit::new(state: &mut Value)` | Edits a reducer's object state in place: `get`/`put`/`remove`/`contains`/`keys` on map fields (keys kept sorted), `items`/`item`/`set_item`/`push` on array fields, `set_field` on single values, and `raw`/`raw_mut`/`put_raw` on stored JSON; `finish(order)` drops empty fields and orders the rest as `order` lists them. A fold that decodes only the entries an event touches costs the same however large the state grows; the result is what encoding the typed state would write. Edits land as they are made: a fold that returns an error partway keeps its earlier edits, and the host keeps that state, as it does for any `apply` that fails. `hya/multi-agent` and `hya/agent-channels` fold every team event this way. |
+| `NativeToolAfterInput::notices: bool` | Whether the host lets this `tool.execute.after` hook append notices to the result. It is `false` for a turn-ending call and the rest of its round, a call whose tool withholds notices (`Tool::notices`), a paged or altered result, and a user shell command. The unread-mail steer hook in `hya/agent-channels` adds unread mail only when it is `true`. |
+| `session_store().project_changes(project, since_ms, limit, exclude) -> ProjectChanges` | A kernel read with a default `Unavailable`: the sessions of a Project updated since `since_ms` (at most `limit`, without `exclude`) and the last `FilesChanged` per path. `hya/coding-extras`' `project_activity` tool builds its output from it, from `session_metadata` (relation, lineage root), and from `turn_status` (busy or idle). |
+| `Tool::notices(output: &Value) -> Notices` | Asked after a successful call. `NotInResult`: the result already shows everything pending, so its `tool.execute.after` hooks get `notices: false` for the call. `NotInRound`: the result shows part and leaves the rest to a later call, so no later result of the round gets a notice either. When a hook replaces a `NotInResult` or `NotInRound` result, the events staged with it are dropped and the rest of the round gets no notice. A successful turn-ending call (`Tool::ends_turn`) also suppresses notices for the rest of its round. |
+
+The host records a `native_service` startup-trace mark, with the service
+id, as each native service starts (`HYA_STARTUP_TRACE_FILE`).
+The host also records one `native_bundle` mark per installed native bundle,
+with `detail` = `{bundle, hooks: [id], services: [id]}`.
+
+`hya/multi-agent` and `hya/agent-channels` drive their teams through these
+points; the legacy methods below have no first-party caller left and are
+removed in the next CHR-43 step.
+
+### Legacy host methods
+
+The CHR-47 removals still expose resident capacity, root activity, managed
+spawn/activation/ending, and actor claims for older callers. Those
+operations carry supervisor scheduling or fencing rules beyond session
+creation and turn execution. Channel policies still come from the bound
+agent. Mail marks, consumption, and user-stop checks read or update the
+supervisor synchronously. Mail revival and steering still deliver through
+the parent DM. The unread-mail hook stages its compatibility acknowledgment
+at `tool.execute.after` for the tool-result transaction. Root deletion still
+waits for member teardown before deleting the session tree.
 
 ### 3.4 Native Extension Traits
 
 | Trait | Required Methods | Notes & Contracts |
 | --- | --- | --- |
 | **`Tool`** (`hya_tool::Tool`) | `name`, `schema`, `execute(&self, ctx: &ToolCtx, input: Value)` | Model-callable tool; uses slim v2 `ToolCtx` + `ExtensionPlanes`. |
-| **`Rewriter`** (`hya_context::rewrite::Rewriter`) | Context reduction pass invoked before Kernel `Rewrite` at 80% window occupancy | Used by `hya/compaction` (`shake` + `remote`). |
+| **`Rewriter`** (`hya_context::rewrite::Rewriter`) | `before_round(RewriteCtx)`, `rewrite_now(RewriteCtx)`: context reduction passes invoked before Kernel `Rewrite` at 80% window occupancy and on `/summarize` | `RewriteCtx` carries the session, turn message, model, projection, model window, request overhead, pressure, workdir, the host's `token_accounting` mode (`auto \| provider \| estimate`), and the session log, transcript, model, and compaction-hook services. A rewriter reads its own settings through `HostCatalogReader::bundle_config`. Used by `hya/compaction` (`shake` + `remote`). |
 | **`NativeService`** | `id`, `start(runtime)`, `stop()`, `health() -> ServiceHealth`; optional `is_session_busy`, `cancel_session`, `wait_session_idle` | Host starts/stops managed background services with the runtime lifecycle. |
-| **`NativeHook`** | `id`, `hook_points() -> &[HookPoint]` plus default no-op methods for all 20 `HookPoint` variants | Covers `tool.execute.{before,after}`, `tool.visibility`, `compaction.{before,after}`, `session.{start,end}`, `agent.spawn`, `command.execute.before`, `message.user.before`, `text.complete`, `chat.params`, `model.fallback`, `permission.{ask,approve}`, `goal.evaluate`, `loop.{verifier,planner,should_stop}`, `event`. |
+| **`NativeHook`** | `id`, `hook_points() -> &[HookPoint]` plus default no-op methods for all 22 `HookPoint` variants; `declared_points()` + `invoke_declared(point, input)` for bundle-declared points; `is_healthy()`, `permission_identity()`, and a synchronous `on_event(envelope)` | Covers `tool.execute.{before,after}`, `tool.visibility`, `compaction.{before,after}`, `session.{start,end}`, `command.execute.before`, `message.user.before`, `turn.admit`, `text.complete`, `chat.params`, `model.fallback`, `permission.{ask,approve}`, `event`, `model.stream.permit`, `turn.stop`, `session.close.before`, `run.headless`, `session.restore`, `runtime.restored`. Member creation is not a core point: `hya/multi-agent` declares `hya/multi-agent:spawn` and invokes it once per created member (`{parent, child}`); hooks and plugins subscribe to it by that name. This is the one hook shape: the engine's `HookChain` holds native bundle hooks, the JS plugin host, and core built-ins as `NativeHook` entries, and dispatches each point through one ordered chain. A hook is called only for the points it lists. |
 | **`NativeBundleApiHandler`** | `id`, `endpoints() -> &[NativeApiEndpoint]`, `handle(NativeBundleApiRequest) -> Result<NativeBundleApiReply, HostError>` | Mounted uniformly on `hya.v2.BundleApi` (`/v2/bundles/{bundle}/api/{path}` and `/v2/sessions/{session}/bundles/{bundle}/{path}`). |
-| **`ProjectionReducer`** | `bundle_id`, `initial_state() -> Value`, `apply(&self, state: &mut Value, event: &ExtensionEventContext)` | Deterministically folds `Event::Extension` records into `Projection::extensions[bundle_id]`. |
-| **`UriSchemaHandler`** | `scheme`, `writable()`, `read(UriResolveCtx, uri) -> Result<UriContent, HostError>`, `write(UriResolveCtx, uri, content)` | Plugged into `HandleRouter` via `adapt_uri_schema_handler` (`UriSchemaHandleAdapter`). Internal schemes (`artifact`, `skill`, `local`) are protected. |
-| **`GoalDriver`** | `id`, `run_goal(runtime, GoalRunRequest, cancel) -> Result<DriverRunOutcome, HostError>` | Drives `hya -p` goal mode (`hya/goal`). |
-| **`LoopDriver`** | `id`, `run_loop(runtime, LoopRunRequest, cancel) -> Result<DriverRunOutcome, HostError>` | Drives `hya loop` verified loops (`hya/loop`). |
+| **`ProjectionReducer`** | `bundle_id`, `initial_state() -> Value`, `apply(&self, state: &mut Value, event: &ExtensionEventContext)`; optional `tool_output_overrides(&self, event: &ExtensionEventContext) -> Vec<ToolOutputOverride>` (default empty) and `observed_bundles() -> &[&str]` (default empty) | Deterministically folds `Event::Extension` records into `Projection::extensions[bundle_id]`. After `apply` succeeds, the host sets each returned `ToolOutputOverride { part: PartId, output: String }` as that tool part's `PartProjection::Tool::eviction_notice`, which later requests send in place of the output; replay rebuilds the same notices only while the reducer's bundle is enabled. Used by `hya/compaction` for `context_evicted`. |
+| **`UriSchemaHandler`** | `scheme`, `description()`, `writable()`, `read(UriResolveCtx, uri) -> Result<UriContent, HostError>`, `write(UriResolveCtx, uri, content)` | Plugged into `HandleRouter` via `adapt_uri_schema_handler` (`UriSchemaHandleAdapter`). Internal schemes (`artifact`, `skill`, `local`) are protected. `description()` is the model-facing text for the scheme's URIs: an agent whose view has no `read` gets a `read` that serves only the registered schemes (no file paths), and its tool description lists each `<scheme>://` with this text (for example `channel://` from `hya/agent-channels`). |
+| **`NativeDriver`** | `name`, `run(runtime, DriverRequest, cancel) -> Result<DriverReport, HostError>` | A run that owns a session until it returns. The host registers it as `<bundle-id>:<name>` and knows nothing else about it. `DriverRequest` carries `session`, `agent`, `model`, `workdir`, and JSON `args` (for a CLI command, its parsed arguments); `DriverReport` carries `stdout`, `stderr`, and `exit_code`, which the CLI prints and exits with. `DriverRunOutcome` is a shared terminal-outcome type for iterating drivers. Consumers: `hya/goal:goal` (`hya -p`) and `hya/loop:loop` (`hya loop`). |
 
 ### 3.5 `ErasedPlane` & `ExtensionPlanes` (`crates/hya-tool`)
 

@@ -1,14 +1,14 @@
 //! Runtime evaluation of declarative AgentSet channel policies (ADR-0016, ADR-0039).
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::OnceLock;
 
-use hya_bundle::{
-    BundleCatalog, BundleError, ChannelCapability, ChannelParticipantRole, ChannelTemplateKind,
-    PreparedChannelParticipant, PreparedChannelTemplate, first_party_bundle_optional,
+use crate::mail::{ChannelKind, ChannelPolicySnapshot, MailEndpoint};
+use crate::model::{TeamProjection, scope};
+use crate::template::{
+    ChannelCapability, ChannelParticipant, ChannelParticipantRole, ChannelTemplate,
+    ChannelTemplateKind, bundle_templates, own_templates,
 };
-use hya_proto::{ChannelKind, ChannelPolicySnapshot, MailEndpoint, scope};
-use hya_tool::extension::TeamProjection;
+use hya_bundle::BundleCatalog;
 
 /// Stable identity of the trusted first-party `hya/agent-channels` bundle.
 pub const AGENT_CHANNELS_PRESET_ID: &str = "hya/agent-channels";
@@ -29,7 +29,10 @@ pub const BIT_RESIDENT_MAIL: u8 = 1 << 4;
 pub struct ChannelPolicy {
     unit_defaults: BTreeSet<ChannelCapability>,
     parent_dm_defaults: BTreeSet<ChannelCapability>,
-    restrictions: Vec<PreparedChannelTemplate>,
+    restrictions: Vec<ChannelTemplate>,
+    /// Kinds a refused catalog template would have restricted: they grant no
+    /// optional capability, since skipping the template would widen the policy.
+    closed: BTreeSet<ChannelTemplateKind>,
 }
 
 impl ChannelPolicy {
@@ -40,25 +43,44 @@ impl ChannelPolicy {
             unit_defaults: BTreeSet::new(),
             parent_dm_defaults: BTreeSet::new(),
             restrictions: Vec::new(),
+            closed: BTreeSet::new(),
         }
     }
 
-    /// Compile policy from the trusted first-party preset and installed declarations.
+    /// Compile policy from this bundle's own templates (the trusted
+    /// defaults) and every catalog bundle's `channels/*.yaml` templates (the
+    /// restrictions). A refused catalog template is logged and closes its
+    /// kind (both kinds when its kind is unreadable); it does not fail the policy.
     ///
     /// # Errors
-    /// Returns [`BundleError`] if the trusted first-party `hya/agent-channels`
-    /// manifest is malformed.
-    pub fn from_bundle_catalog(catalog: &BundleCatalog) -> Result<Self, BundleError> {
-        let (unit_defaults, parent_dm_defaults) = trusted_defaults()?;
-        let restrictions = catalog
-            .bundles()
-            .iter()
-            .flat_map(|bundle| bundle.channels().iter().cloned())
-            .collect();
+    /// A malformed or invalid template among this bundle's own.
+    pub fn from_bundle_catalog(catalog: &BundleCatalog) -> Result<Self, String> {
+        let defaults = own_templates()?;
+        let mut restrictions = Vec::new();
+        let mut closed = BTreeSet::new();
+        for bundle in catalog.bundles() {
+            let (templates, refused) = bundle_templates(bundle);
+            restrictions.extend(templates);
+            for refused in refused {
+                tracing::warn!(
+                    error = %refused.error,
+                    "refused a channel template: its kind grants no optional capability"
+                );
+                match refused.kind {
+                    Some(kind) => {
+                        closed.insert(kind);
+                    }
+                    None => {
+                        closed.extend([ChannelTemplateKind::Unit, ChannelTemplateKind::ParentDm])
+                    }
+                }
+            }
+        }
         Ok(Self {
-            unit_defaults: unit_defaults.clone(),
-            parent_dm_defaults: parent_dm_defaults.clone(),
+            unit_defaults: default_capabilities(&defaults, ChannelTemplateKind::Unit)?,
+            parent_dm_defaults: default_capabilities(&defaults, ChannelTemplateKind::ParentDm)?,
             restrictions,
+            closed,
         })
     }
 
@@ -146,7 +168,8 @@ impl ChannelPolicy {
             ChannelTemplateKind::Unit => &self.unit_defaults,
             ChannelTemplateKind::ParentDm => &self.parent_dm_defaults,
         };
-        defaults.contains(&capability)
+        !self.closed.contains(&kind)
+            && defaults.contains(&capability)
             && self
                 .restrictions
                 .iter()
@@ -156,10 +179,8 @@ impl ChannelPolicy {
                             .participants
                             .iter()
                             .any(|participant| match participant {
-                                PreparedChannelParticipant::Agent { agent } => agent == agent_type,
-                                PreparedChannelParticipant::Role { role: selected } => {
-                                    *selected == role
-                                }
+                                ChannelParticipant::Agent { agent } => agent == agent_type,
+                                ChannelParticipant::Role { role: selected } => *selected == role,
                             })
                 })
                 .all(|template| template.capabilities.contains(&capability))
@@ -289,45 +310,13 @@ pub fn mail_recipient_handles(team: &TeamProjection, from: &str, to: &MailEndpoi
     }
 }
 
-type TrustedDefaults = (BTreeSet<ChannelCapability>, BTreeSet<ChannelCapability>);
-
-fn trusted_defaults() -> Result<&'static TrustedDefaults, BundleError> {
-    static DEFAULTS: OnceLock<Result<TrustedDefaults, String>> = OnceLock::new();
-    DEFAULTS
-        .get_or_init(|| {
-            let Some(preset) = first_party_bundle_optional(AGENT_CHANNELS_PRESET_ID)
-                .map_err(|error| error.to_string())?
-            else {
-                return Ok((BTreeSet::new(), BTreeSet::new()));
-            };
-            let channels = preset
-                .bundles()
-                .first()
-                .map_or(&[][..], hya_bundle::Bundle::channels);
-            Ok((
-                default_capabilities(channels, ChannelTemplateKind::Unit)
-                    .map_err(|error| error.to_string())?,
-                default_capabilities(channels, ChannelTemplateKind::ParentDm)
-                    .map_err(|error| error.to_string())?,
-            ))
-        })
-        .as_ref()
-        .map_err(|detail| BundleError::InvalidManifest {
-            source_name: AGENT_CHANNELS_PRESET_ID.to_string(),
-            detail: detail.clone(),
-        })
-}
-
 fn default_capabilities(
-    templates: &[PreparedChannelTemplate],
+    templates: &[ChannelTemplate],
     kind: ChannelTemplateKind,
-) -> Result<BTreeSet<ChannelCapability>, BundleError> {
+) -> Result<BTreeSet<ChannelCapability>, String> {
     templates
         .iter()
         .find(|template| template.kind == kind)
         .map(|template| template.capabilities.iter().copied().collect())
-        .ok_or_else(|| BundleError::InvalidManifest {
-            source_name: AGENT_CHANNELS_PRESET_ID.to_string(),
-            detail: format!("trusted preset is missing {kind:?}"),
-        })
+        .ok_or_else(|| format!("{AGENT_CHANNELS_PRESET_ID} is missing its {kind:?} template"))
 }

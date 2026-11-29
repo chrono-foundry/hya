@@ -5,9 +5,8 @@ identity:
   id: hya/argus-example
   version: 0.0.0
   publisher: hya
-workflow:
-  id: argus
-  path: workflows/argus.hya.md
+assets:
+  - { id: argus, path: workflows/argus.hya.md }
 agents:
   - id: argus-investigator
     role: subagent

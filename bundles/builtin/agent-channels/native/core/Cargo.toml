@@ -18,9 +18,12 @@ hya-bundle = { workspace = true }
 hya-proto = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-tool = { workspace = true }
+rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_norway = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
 tokio-util = { workspace = true }

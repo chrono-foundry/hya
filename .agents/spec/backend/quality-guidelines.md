@@ -329,7 +329,7 @@ let (engine, ..) = build_session_engine(store, router, &model, mcp, plugins).awa
 #### Wrong
 
 ```rust
-let tools = Arc::new(hya_tool_loader::builtins());
+let tools = Arc::new(hya_core::kernel::tools::standard_registry());
 let engine = SessionEngine::new(..., tools.clone(), ...);
 tools.register(deferred_tool)?;
 ```
@@ -1262,8 +1262,8 @@ let models = snapshot.models();
   `name`, `prompt`, `category`, `model`, and `resident`. The hidden parser may
   retain `description` solely to normalize stale calls: blank/whitespace is
   `None`, while non-empty input remains available for typed rejection.
-- `hya_tool_loader::builtins()` creates one `Arc<HashlineRuntime>` shared by
-  Read/Edit/Write/Grep and a separate Bash executor. `ToolCallRequested` is
+- `hya/hashline`'s library exports Read/Edit/Write/Grep sharing one
+  `Arc<HashlineRuntime>`; Bash stays the core standard tool. `ToolCallRequested` is
   admitted through the existing permission plane, then produces `ToolResult`
   or `ToolError`; projection yields an SDK `ToolPart`, which is consumed by
   `presentCodingTool(part) -> CodingToolView | undefined` and

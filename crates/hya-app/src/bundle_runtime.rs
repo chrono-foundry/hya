@@ -90,7 +90,7 @@ fn spawns_runtime(bundle: &Bundle, process: Option<&PreparedProcessExtension>) -
     }
     process.is_some()
         || !bundle.mcp().is_empty()
-        || ((bundle.agents().is_empty() && bundle.workflow().is_none())
+        || (bundle.agents().is_empty()
             && (!bundle.tools().is_empty() || !bundle.hooks().is_empty()))
 }
 
@@ -365,38 +365,36 @@ pub(crate) async fn prepare_source(
     let fingerprint = fingerprint(bundle, config)?;
     // A shared JavaScript Plugin has no agent activation to own a Bun sidecar.
     // Promote its explicit executable entrypoints to a generation-owned process.
-    let implicit_process = if !is_native_runtime(bundle)
-        && process.is_none()
-        && (bundle.agents().is_empty() && bundle.workflow().is_none())
-    {
-        let entrypoints = bundle
-            .tools()
-            .iter()
-            .chain(bundle.hooks())
-            .map(|resource| resource.source_path.as_str())
-            .collect::<BTreeSet<_>>();
-        if entrypoints.is_empty() {
-            None
-        } else {
-            let mut command = crate::plugins::bundle_sidecar_command().ok_or_else(|| {
-                CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
-            })?;
-            command.extend(["--plugin-id".into(), bundle.namespace().into()]);
-            for path in entrypoints {
-                command.extend([
-                    "--bundle-extension".into(),
-                    format!("${{BUNDLE_ROOT}}/{path}"),
-                ]);
+    let implicit_process =
+        if !is_native_runtime(bundle) && process.is_none() && bundle.agents().is_empty() {
+            let entrypoints = bundle
+                .tools()
+                .iter()
+                .chain(bundle.hooks())
+                .map(|resource| resource.source_path.as_str())
+                .collect::<BTreeSet<_>>();
+            if entrypoints.is_empty() {
+                None
+            } else {
+                let mut command = crate::plugins::bundle_sidecar_command().ok_or_else(|| {
+                    CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
+                })?;
+                command.extend(["--plugin-id".into(), bundle.namespace().into()]);
+                for path in entrypoints {
+                    command.extend([
+                        "--bundle-extension".into(),
+                        format!("${{BUNDLE_ROOT}}/{path}"),
+                    ]);
+                }
+                Some(PreparedProcessExtension {
+                    kind: PreparedProcessKind::Bun,
+                    command,
+                    timeout_ms: None,
+                })
             }
-            Some(PreparedProcessExtension {
-                kind: PreparedProcessKind::Bun,
-                command,
-                timeout_ms: None,
-            })
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let process = process.or(implicit_process.as_ref());
 
     let contributions = PluginContributionSet {
@@ -422,7 +420,7 @@ pub(crate) async fn prepare_source(
         _root: None,
     };
     let mut resources = BTreeMap::new();
-    let mut hooks: Option<Arc<dyn hya_engine::hooks::HookDispatcher>> = None;
+    let mut hooks: Option<Arc<dyn hya_engine::NativeHook>> = None;
     let mut api_provider: Option<Arc<dyn hya_engine::BundleApiProvider>> = None;
     let mut declaration = Sha256::new();
     declaration.update(fingerprint);
@@ -556,9 +554,7 @@ pub(crate) async fn prepare_source(
                     ToolPermission::Tool,
                 ));
                 for claim in &mut claims {
-                    if (bundle.agents().is_empty() && bundle.workflow().is_none())
-                        && claim.canonical_tool == metadata.stable_id
-                    {
+                    if bundle.agents().is_empty() && claim.canonical_tool == metadata.stable_id {
                         claim.canonical_tool = canonical.clone();
                     }
                 }

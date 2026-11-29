@@ -9,7 +9,9 @@ use tokio::task::JoinHandle;
 /// Used when no TUI or user is present to answer; every ask becomes
 /// [`Decision::Reject`]. Returns the spawned task handle.
 pub fn spawn_reject_responder(mut asks: mpsc::UnboundedReceiver<AskRequest>) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    // The caller owns the responder through the handle: it lives until the
+    // permission plane closes `asks`, so no runtime task set joins it.
+    crate::runtime::spawn_service("reject_responder", async move {
         while let Some(req) = asks.recv().await {
             let _ = req.reply.send(Decision::Reject { feedback: None });
         }

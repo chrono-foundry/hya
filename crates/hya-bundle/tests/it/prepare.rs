@@ -1,12 +1,11 @@
 //! Source preparation, digesting, rehashing, markdown bundles, agent sets,
-//! channel templates, manifest fields, process resources, TUI manifests, and version references.
+//! the removed `channels` key, manifest fields, process resources, TUI manifests, and version references.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use hya_bundle::{
-    BundleCatalog, BundleError, BundleSource, ChannelCapability, ChannelParticipantRole,
-    ChannelScope, ChannelTemplateKind, HandoffPolicy, PreparedCatalog, PreparedChannelParticipant,
-    SourceFile, inspect_public_package, prepare_package, write_public_package,
+    BundleCatalog, BundleError, BundleSource, HandoffPolicy, PreparedCatalog, SourceFile,
+    inspect_public_package, prepare_package, write_public_package,
 };
 use hya_version::VERSION;
 use sha2::{Digest, Sha256};
@@ -57,60 +56,22 @@ fn skill_source(resource_path: &str) -> BundleSource {
     )
 }
 
-fn workflow_source(include_orphan: bool) -> BundleSource {
-    let extra = if include_orphan {
-        "  - id: orphan\n    role: subagent\n    prompt: prompts/orphan.md\n"
-    } else {
-        ""
-    };
-    let manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/workflow-demo\n  version: 1.0.0\n  publisher: hya\nworkflow:\n  id: demo\n  path: workflows/demo.hya.md\nagents:\n  - id: worker\n    role: subagent\n    prompt: prompts/worker.md\n{extra}"
-    );
-    let workflow = b"---\nkind: Workflow\nname: demo\ndescription: One packaged Workflow.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute the request.\n---\nflowchart TD\n  execute\n";
-    let mut files = vec![
-        SourceFile::new("bundle.yaml", manifest.into_bytes()),
-        SourceFile::new("workflows/demo.hya.md", workflow.as_slice()),
-        SourceFile::new("prompts/worker.md", b"Execute carefully.\n".as_slice()),
-    ];
-    if include_orphan {
-        files.push(SourceFile::new(
-            "prompts/orphan.md",
-            b"Unreachable.\n".as_slice(),
-        ));
-    }
-    BundleSource::new("workflow-source", files)
-}
-
-fn workflow_closure_source(include_verifier: bool, include_helper: bool) -> BundleSource {
-    let verifier = if include_verifier {
-        "  - id: verifier\n    role: subagent\n    prompt: prompts/verifier.md\n"
-    } else {
-        ""
-    };
-    let helper = if include_helper {
-        "  - id: helper\n    role: subagent\n    prompt: prompts/helper.md\n"
-    } else {
-        ""
-    };
-    let manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/workflow-closure\n  version: 1.0.0\n  publisher: hya\nworkflow:\n  id: closure\n  path: workflows/closure.hya.md\nagents:\n  - id: worker\n    role: subagent\n    prompt: prompts/worker.md\n    can_spawn:\n      - helper\n{verifier}{helper}"
-    );
-    let workflow = b"---\nkind: Workflow\nname: closure\ndescription: Verifier and helper Workflow.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute the request.\n    mode: loop\n    verify:\n      agent: verifier\n      until: the result is valid\n      max_iterations: 2\n---\nflowchart TD\n  execute\n";
-    let mut files = vec![
-        SourceFile::new("bundle.yaml", manifest.into_bytes()),
-        SourceFile::new("workflows/closure.hya.md", workflow.as_slice()),
-        SourceFile::new("prompts/worker.md", b"Execute carefully.".as_slice()),
-    ];
-    if include_verifier {
-        files.push(SourceFile::new(
-            "prompts/verifier.md",
-            b"Verify.".as_slice(),
-        ));
-    }
-    if include_helper {
-        files.push(SourceFile::new("prompts/helper.md", b"Help.".as_slice()));
-    }
-    BundleSource::new("workflow-closure", files)
+/// A bundle shipping one Workflow source as an ordinary asset.
+fn workflow_asset_source() -> BundleSource {
+    BundleSource::new(
+        "workflow-source",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-demo, version: 1.0.0, publisher: hya }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n".as_slice(),
+            ),
+            SourceFile::new(
+                "workflows/demo.hya.md",
+                b"---\nkind: Workflow\nname: demo\nnodes:\n  execute: { agent: worker, directive: Work. }\n---\nflowchart TD\n  execute\n".as_slice(),
+            ),
+            SourceFile::new("prompts/worker.md", b"Execute carefully.\n".as_slice()),
+        ],
+    )
 }
 
 fn schema_bundle(schemas_block: Option<&str>) -> BundleSource {
@@ -287,129 +248,55 @@ fn deterministic_prepare_normalized_paths_directory_reader_and_process_digest() 
         Some("You are the directory fixture.")
     );
 
-    let wf_cmd = |cmd: &str| {
+    let process_cmd = |cmd: &str| {
         let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/workflow-demo, version: 1.0.0, publisher: hya }}\nworkflow: {{ id: demo, path: workflows/demo.hya.md }}\nagents: [{{ id: worker, role: subagent, prompt: prompts/worker.md }}]\nruntime: {{ kind: js, mode: process, command: [{cmd}] }}\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/workflow-demo, version: 1.0.0, publisher: hya }}\nagents: [{{ id: worker, role: subagent, prompt: prompts/worker.md }}]\nassets: [{{ id: demo, path: workflows/demo.hya.md }}]\nruntime: {{ kind: js, mode: process, command: [{cmd}] }}\n"
         );
-        prepare_package(workflow_source(false).with_file("bundle.yaml", manifest.into_bytes()))
-            .expect("process workflow")
+        prepare_package(workflow_asset_source().with_file("bundle.yaml", manifest.into_bytes()))
+            .expect("process bundle")
     };
     assert_ne!(
-        wf_cmd("provider-before").bundles()[0].digest(),
-        wf_cmd("provider-after").bundles()[0].digest()
+        process_cmd("provider-before").bundles()[0].digest(),
+        process_cmd("provider-after").bundles()[0].digest()
     );
 }
 
 #[test]
-fn workflow_bundle_prepares_v4_closure_and_retains_model_routes() {
-    let prepared = prepare_package(workflow_source(false)).expect("workflow prepares");
+fn workflow_sources_prepare_as_plain_assets_and_the_workflow_key_is_unknown() {
+    let prepared = prepare_package(workflow_asset_source()).expect("asset bundle prepares");
     let doc: serde_json::Value = serde_json::from_slice(prepared.bytes()).expect("JSON");
-    assert_eq!(doc["format_version"], 4);
-    assert!(doc.get("kind").is_none());
-    assert_eq!(doc["workflow"]["id"], "demo");
-    assert_eq!(doc["agents"][0]["id"], "worker");
-    assert_eq!(
-        doc["workflow"]["compiler_revision"],
-        "2ce247d3aaf2ecf6de48121779abf0056c467b0c1a01775cfdf1011108a76797"
-    );
-
-    let closure = prepare_package(workflow_closure_source(true, true)).expect("closure prepares");
-    let [bundle] = closure.bundles() else {
+    assert_eq!(doc["format_version"], 5);
+    assert!(doc.get("workflow").is_none());
+    let [bundle] = prepared.bundles() else {
         panic!("one bundle");
     };
-    assert_eq!(
-        bundle
-            .agents()
-            .iter()
-            .map(|a| a.id.as_str())
-            .collect::<Vec<_>>(),
-        ["helper", "verifier", "worker"]
-    );
-    assert_eq!(bundle.workflow().map(|w| w.id.as_str()), Some("closure"));
-
-    let routed = prepare_package(BundleSource::new(
-        "workflow-model-routes",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-model-routes, version: 1.0.0, publisher: hya }\nworkflow: { id: routed, path: workflows/routed.hya.md }\nagents:\n  - { id: worker, role: subagent, prompt: prompts/worker.md }\n  - { id: verifier, role: subagent, prompt: prompts/verifier.md }\n".as_slice(),
-            ),
-            SourceFile::new(
-                "workflows/routed.hya.md",
-                b"---\nkind: Workflow\nname: routed\ndescription: Routed.\nnodes:\n  execute:\n    agent: worker\n    directive: Execute.\n    mode: loop\n    model:\n      id: fake/worker-primary\n      reasoning: high\n      fallback:\n        - id: fake/worker-fallback\n          reasoning: medium\n    verify:\n      agent: verifier\n      until: valid\n      max_iterations: 2\n      model:\n        id: fake/worker-primary\n        reasoning: low\n---\nflowchart TD\n  execute\n".as_slice(),
-            ),
-            SourceFile::new("prompts/worker.md", b"Work.\n".as_slice()),
-            SourceFile::new("prompts/verifier.md", b"Verify.\n".as_slice()),
-        ],
-    ))
-    .expect("routed workflow");
-    let rdoc: serde_json::Value = serde_json::from_slice(routed.bytes()).expect("JSON");
-    assert_eq!(rdoc["format_version"], 4);
-    let src = rdoc["workflow"]["source"].as_str().unwrap_or_default();
-    assert!(src.contains("id: fake/worker-primary"));
-    assert!(src.contains("id: fake/worker-fallback"));
-    assert!(src.contains("reasoning: low"));
-    assert_ne!(rdoc["workflow"]["compiler_revision"], "");
-}
-
-#[test]
-fn workflow_bundle_rejects_unreachable_and_missing_closure_agents() {
-    assert!(prepare_package(workflow_source(true)).is_err());
-
-    let stage_source = |stage_agent: &str| {
-        BundleSource::new(
-            "workflow-missing-agent",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-missing-agent, version: 1.0.0, publisher: hya }\nworkflow: { id: demo, path: workflows/demo.hya.md }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\n".as_slice(),
-                ),
-                SourceFile::new(
-                    "workflows/demo.hya.md",
-                    format!(
-                        "---\nkind: Workflow\nname: demo\ndescription: Missing.\nnodes:\n  execute:\n    agent: {stage_agent}\n    directive: Work.\n---\nflowchart TD\n  execute\n"
-                    )
-                    .into_bytes(),
-                ),
-                SourceFile::new("prompts/worker.md", b"Work.".as_slice()),
-            ],
-        )
+    let [asset] = bundle.extensions() else {
+        panic!("one asset");
     };
-    for (source, bundle_id, agent_id, reference) in [
-        (
-            stage_source("missing"),
-            "hya/workflow-missing-agent",
-            "missing",
-            "stage:execute",
-        ),
-        (
-            stage_source("general"),
-            "hya/workflow-missing-agent",
-            "general",
-            "stage:execute",
-        ),
-        (
-            workflow_closure_source(false, true),
-            "hya/workflow-closure",
-            "verifier",
-            "verifier:execute",
-        ),
-        (
-            workflow_closure_source(true, false),
-            "hya/workflow-closure",
-            "helper",
-            "agent:worker",
-        ),
-    ] {
-        assert_eq!(
-            prepare_package(source).err(),
-            Some(BundleError::WorkflowAgentMissing {
-                bundle_id: bundle_id.into(),
-                agent_id: agent_id.into(),
-                reference: reference.into(),
-            })
-        );
-    }
+    assert_eq!(asset.local_id, "demo");
+    assert_eq!(asset.stable_id, "bundle:hya/workflow-demo/extension/demo");
+    assert_eq!(asset.source_path, "workflows/demo.hya.md");
+    assert!(
+        asset
+            .content
+            .starts_with("---\nkind: Workflow\nname: demo\n")
+    );
+    let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest()).expect("decode");
+    assert_eq!(decoded.bundles(), prepared.bundles());
+
+    // Core no longer compiles Workflow sources: an invalid one prepares too.
+    let broken =
+        workflow_asset_source().with_file("workflows/demo.hya.md", b"not a Workflow".to_vec());
+    assert!(prepare_package(broken).is_ok());
+
+    let removed_key = workflow_asset_source().with_file(
+        "bundle.yaml",
+        b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow-demo, version: 1.0.0, publisher: hya }\nworkflow: { id: demo, path: workflows/demo.hya.md }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\n".to_vec(),
+    );
+    let detail = prepare_package(removed_key)
+        .expect_err("workflow key")
+        .to_string();
+    assert!(detail.contains("unknown field `workflow`"), "{detail}");
 }
 
 #[test]
@@ -872,8 +759,6 @@ fn agent_set_determinism_private_flag_and_rejections() {
             catalog.resolve_agent(&format!("bundle:acme/team/agent/{id}"))
         );
     }
-    assert!(decoded.index()[0].workflow_ids.is_empty());
-    assert!(decoded.bundles()[0].workflow().is_none());
     assert!(catalog.semantic_identity_v1().is_some());
 
     // Private flag defaults to public and round-trips through packages.
@@ -915,113 +800,74 @@ fn agent_set_determinism_private_flag_and_rejections() {
     }
 }
 
+/// A top-level `channels:` is rejected by name, in a source and in a
+/// prepared document an older build wrote; templates are plain
+/// `channels/<id>.yaml` assets.
 #[test]
-fn agent_channels_prepare_validate_reject_forged_and_first_party_preset() {
-    let ch_src = |channels: &str, agents: &str| {
-        BundleSource::new(
-            "channels",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/agent-channels, version: 1.0.0, publisher: hya }}\nagents: {agents}\nchannels:\n{channels}\n"
-                ),
-            )],
-        )
-    };
-
-    let channels = "  - { id: unit-default, kind: unit, participants: [{ kind: role, role: direct_reports }, { kind: role, role: unit_leader }], capabilities: [steer, send, resident_mail, follow_up], scope: unit, retention: team_session }\n  - { id: parent-dm-default, kind: parent_dm, participants: [{ kind: role, role: child }, { kind: role, role: parent }], capabilities: [steer, send, report, resident_mail, follow_up], scope: vertical, retention: team_session }";
-    let prepared = prepare_package(ch_src(channels, "[]")).expect("channels");
-    let bundle = &prepared.bundles()[0];
-    assert!(bundle.agents.is_empty() && bundle.channels.len() == 2);
-    assert_eq!(bundle.channels[0].kind, ChannelTemplateKind::ParentDm);
-    assert_eq!(bundle.channels[0].scope, ChannelScope::Vertical);
-    assert_eq!(bundle.channels[0].capabilities[0], ChannelCapability::Send);
-    assert_eq!(
-        bundle.channels[0].participants[0],
-        PreparedChannelParticipant::Role {
-            role: ChannelParticipantRole::Parent
-        }
+fn removed_channels_key_is_rejected_and_templates_are_assets() {
+    let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nchannels:\n  - { id: unit, kind: unit, participants: [{ kind: role, role: unit_leader }], capabilities: [send], scope: unit, retention: team_session }\n";
+    let removed = prepare_package(BundleSource::new(
+        "channels",
+        vec![SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec())],
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(&removed, BundleError::RemovedManifestKey { key, .. } if key == "channels"),
+        "{removed:?}"
     );
-    let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest()).expect("decode");
-    let catalog = BundleCatalog::from_prepared(decoded.bundles()).expect("catalog");
-    assert_eq!(catalog.channels_for_bundle("hya/agent-channels").len(), 2);
+    assert!(
+        removed.to_string().contains("channels/<id>.yaml"),
+        "{removed}"
+    );
 
-    // Empty bundle without agents or channels prepares.
-    assert!(prepare_package(BundleSource::new(
-        "empty",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/empty, version: 1.0.0, publisher: acme }\nagents: []\n".as_slice(),
-        )],
+    let assets = prepare_package(BundleSource::new(
+        "channels",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nassets: [{ id: unit, path: channels/unit.yaml }]\n".as_slice(),
+            ),
+            SourceFile::new("channels/unit.yaml", b"id: unit\nkind: unit\n".as_slice()),
+        ],
     ))
-    .is_ok());
+    .expect("a template is an ordinary asset");
+    let mut doc: serde_json::Value = serde_json::from_slice(assets.bytes()).expect("JSON");
+    assert_eq!(doc["extensions"][0]["source_path"], "channels/unit.yaml");
+    assert!(doc.get("channels").is_none());
 
-    // Invalid channel declarations rejected.
-    for (ch, agents) in [
-        (
-            "  - { id: same, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session }\n  - { id: same, kind: unit, participants: [{kind: role, role: direct_reports}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: one, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session }\n  - { id: two, kind: unit, participants: [{kind: role, role: direct_reports}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: broadcast, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: parent}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: parent_dm, participants: [{kind: role, role: parent}], capabilities: [send, send], scope: vertical, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: parent_dm, participants: [{kind: agent, agent: missing}], capabilities: [], scope: vertical, retention: team_session }",
-            "[{id: actual, role: main}]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: vertical, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: forever }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session, surprise: true }",
-            "[]",
-        ),
-    ] {
-        assert!(
-            prepare_package(ch_src(ch, agents)).is_err(),
-            "accepted {ch}"
-        );
-    }
+    // A prepared document written before the move carries `channels`.
+    doc["channels"] = serde_json::json!([{ "id": "unit", "kind": "unit" }]);
+    let old = rehash_bundle(&mut doc);
+    let stale = PreparedCatalog::decode(&old, &sha256_hex(&old)).unwrap_err();
+    assert!(
+        matches!(&stale, BundleError::RemovedManifestKey { key, source_name, .. }
+            if key == "channels" && source_name == "acme/team"),
+        "{stale:?}"
+    );
+    assert!(stale.to_string().contains("reinstall"), "{stale}");
 
-    // Forged noncanonical capabilities rejected on decode.
-    let single = prepare_package(ch_src(
-        "  - { id: unit, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [send], scope: unit, retention: team_session }",
-        "[]",
-    ))
-    .expect("single");
-    let mut doc: serde_json::Value = serde_json::from_slice(single.bytes()).expect("JSON");
-    doc["channels"][0]["capabilities"] = serde_json::json!(["send", "send"]);
-    let forged = serde_json::to_vec(&doc).expect("encode");
-    assert!(PreparedCatalog::decode(&forged, &sha256_hex(&forged)).is_err());
-
-    // First-party agent-channels preset check.
-    let preset_src = BundleSource::read_directory(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/builtin/agent-channels"),
+    // The first-party agent-channels bundle ships its two templates as assets.
+    let preset = prepare_package(
+        BundleSource::read_directory(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bundles/builtin/agent-channels"),
+        )
+        .expect("read preset"),
     )
-    .expect("read preset");
-    let preset = prepare_package(preset_src).expect("prepare preset");
-    assert_eq!(preset.bundles()[0].identity.id, "hya/agent-channels");
-    assert!(preset.bundles()[0].agents.is_empty());
-    assert_eq!(preset.bundles()[0].channels.len(), 2);
+    .expect("prepare preset");
+    let templates: Vec<&str> = preset.bundles()[0]
+        .extensions()
+        .iter()
+        .map(|asset| asset.source_path.as_str())
+        .filter(|path| path.starts_with("channels/"))
+        .collect();
+    assert_eq!(
+        templates,
+        [
+            "channels/parent-dm-default.yaml",
+            "channels/unit-default.yaml"
+        ]
+    );
 }
 
 #[test]
@@ -1030,7 +876,7 @@ fn manifest_fields_advertise_timeout_handoff_and_legacy_bytes_parity() {
     let legacy_bytes = include_bytes!("../fixtures/legacy_manifest.json");
     let legacy_dec = PreparedCatalog::decode(
         legacy_bytes,
-        "c1d2fd35397977b19174e2360fd9895163a68919ed368964a7cd5c452b5e042d",
+        "41c28edcba6fd369c85908753a8c88ef73fa1b241e6b356b1df6d760044b1bda",
     )
     .expect("legacy prepared catalog decodes");
     assert_eq!(legacy_dec.bundles()[0].identity().id, "acme/legacy");
@@ -1112,7 +958,7 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: declarations.json }]\n  hooks:\n    - { id: goal.evaluate, path: declarations.json }\n    - { id: message.user.before, path: declarations.json }\n".as_slice(),
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: declarations.json }]\n  hooks:\n    - { id: 'hya/goal:evaluate', path: declarations.json }\n    - { id: message.user.before, path: declarations.json }\n".as_slice(),
             ),
             SourceFile::new("runtime.py", b"print('fixture')\n".as_slice()),
             SourceFile::new("declarations.json", b"{}".as_slice()),
@@ -1123,6 +969,43 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
     assert_eq!(prep.bundles()[0].hooks().len(), 2);
     PreparedCatalog::decode(prep.bytes(), prep.digest()).expect("decode");
     write_public_package(&proc_src).expect("package");
+    // The legacy core goal and loop hook names are gone; their bundles
+    // declare `hya/goal:evaluate` and `hya/loop:*` points instead.
+    for (hooks, accepted) in [
+        (
+            "hooks: [{ id: message.user.before, path: declarations.json }]",
+            true,
+        ),
+        (
+            "hooks: [{ id: goal.evaluate, path: declarations.json }]",
+            false,
+        ),
+        (
+            "hooks: [{ id: loop.verifier, path: declarations.json }]",
+            false,
+        ),
+        (
+            "hooks: [{ id: loop.planner, path: declarations.json }]",
+            false,
+        ),
+        (
+            "hooks: [{ id: loop.should_stop, path: declarations.json }]",
+            false,
+        ),
+    ] {
+        let manifest = format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/process, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, runtime.py] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  {hooks}\n"
+        );
+        let prepared = prepare_package(BundleSource::new(
+            "legacy-hook",
+            vec![
+                SourceFile::new("bundle.yaml", manifest.into_bytes()),
+                SourceFile::new("runtime.py", b"print('fixture')\n".as_slice()),
+                SourceFile::new("declarations.json", b"{}".as_slice()),
+            ],
+        ));
+        assert_eq!(prepared.is_ok(), accepted, "{hooks}: {:?}", prepared.err());
+    }
 
     // 2. Inert static support assets without process.
     let orphan = prepare_package(BundleSource::new(

@@ -11,9 +11,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::BundleError;
-use crate::model::{
-    AgentRole, BundleIdentity, HandoffPolicy, ModelPolicy, PreparedChannelTemplate, ResourceView,
-};
+use crate::model::{AgentRole, BundleIdentity, HandoffPolicy, ModelPolicy, ResourceView};
 
 /// One logical file in a bundle source: relative path plus raw bytes.
 #[derive(Clone, Debug)]
@@ -202,6 +200,12 @@ pub(crate) struct SourceManifest {
     /// Optional bundle identity overridden by this bundle (e.g. `hya/bare`).
     #[serde(default)]
     pub overrides: Option<String>,
+    /// Bundles that must be enabled with this one (`<publisher>/<name>`).
+    #[serde(default)]
+    pub requires: Vec<String>,
+    /// This bundle's Agent that becomes the default primary agent.
+    #[serde(default)]
+    pub default_agent: Option<String>,
     /// External URI-scheme extensions this bundle provides.
     #[serde(default)]
     pub schemas: Vec<SourceSchema>,
@@ -222,12 +226,13 @@ pub(crate) struct SourceManifest {
     /// The complete Agent set this bundle defines (inline or standalone `.md` file references).
     #[serde(default)]
     pub agents: Vec<SourceAgentEntry>,
-    /// Channel policies/templates. Concrete channel ids are minted by the runtime.
+    /// Removed: templates are `channels/<id>.yaml` assets. Kept only to
+    /// reject the key by name.
+    #[serde(default, rename = "channels")]
+    pub removed_templates: Option<IgnoredAny>,
+    /// `hya` CLI commands this bundle contributes.
     #[serde(default)]
-    pub channels: Vec<PreparedChannelTemplate>,
-    /// Optional packaged Workflow.
-    #[serde(default)]
-    pub workflow: Option<SourceWorkflow>,
+    pub cli: Vec<crate::cli::CliCommand>,
 }
 
 /// Standardized runtime archetype (`runtime.kind`).
@@ -335,16 +340,6 @@ pub(crate) struct SourceSchema {
     /// Whether the scheme accepts writes in addition to reads.
     #[serde(default)]
     pub writable: bool,
-}
-
-/// Workflow source declaration in a Bundle manifest.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SourceWorkflow {
-    /// Workflow-local identity that must equal the compiled name.
-    pub id: String,
-    /// Relative path to the Workflow Markdown document.
-    pub path: String,
 }
 
 fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -571,6 +566,34 @@ pub(crate) struct SourceToolDescriptor {
     pub entrypoint: Option<SourceToolDescriptorEntrypoint>,
     #[serde(default)]
     pub overrides: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub view: Option<SourceToolView>,
+    /// Replaces the kernel prompt's rule that sends file operations to the
+    /// shell in a round that offers this tool (read by the native loader).
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub file_operations_rule: Option<String>,
+}
+
+/// How the resource-view compiler places a tool in agent views.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceToolView {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub inject: Option<SourceToolInject>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub undeniable: bool,
+}
+
+/// Agent views a tool is added to without a `resource_view.allow` entry.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SourceToolInject {
+    Always,
+    SpawnRights,
 }
 
 /// Multi-tool descriptor file (`tools/tools.yaml` or `tools/tools.json`).

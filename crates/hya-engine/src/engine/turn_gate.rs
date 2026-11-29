@@ -1,22 +1,24 @@
 //! Engine-owned single-active-turn invariant.
 //!
 //! A session is one agent, and an agent runs at most ONE turn at any time.
-//! Every path that executes an assistant turn — `run_turn*` (exec, serve, goal and
-//! loop drivers, Workflow stages, subagents), shell turns, and resident actor
-//! wakes — first takes the session's [`TurnLease`] from the engine's
-//! [`TurnGate`]. A second claim on a busy session is refused with
-//! [`CoreError::TurnAlreadyActive`] (non-blocking claims) or waits for the
-//! active turn to end (queued `run_turn*` calls). Separate sessions — team
-//! members, subagents — hold separate leases and stream concurrently.
+//! Every path that executes an assistant turn — `run_turn*` (exec, serve,
+//! bundle drivers, bundle-driven child turns) and shell turns — first takes
+//! the session's [`TurnLease`] from the engine's [`TurnGate`]. A second claim
+//! on a busy session is refused with [`CoreError::TurnAlreadyActive`]
+//! (non-blocking claims) or waits for the active turn to end (queued
+//! `run_turn*` calls). Separate sessions hold separate leases and stream
+//! concurrently.
+//! A client or `run_turn` prompt is admitted under the claim of the turn
+//! that answers it ([`SessionEngine::admit_turn`]), so no other turn can
+//! answer it first. A lead's resident wake appends its own prompt before it
+//! claims the turn: a prompt that claims in between is answered together
+//! with the wake's, and the wake then finds the session busy.
 //! A turn that admitted its prompt owns it: a refused turn closes that prompt
 //! with an empty assistant start/finish pair without executing or acquiring a
 //! lease, and a lease records the ownership so a closer acting for the turn
 //! (drain deadline, stop deadline) can do the same.
 //!
-//! When a lease is released the gate wakes queued `run_turn*` callers and
-//! notifies the installed [`TurnBoundaryObserver`] (the resident supervisor),
-//! which delivers wakes that were deferred while the turn ran (child mail to a
-//! lead, the team-quiescence synthesis notice) at that turn boundary.
+//! When a lease is released the gate wakes queued `run_turn*` callers.
 //!
 //! Each active turn also carries an engine-owned cancellation token and an
 //! optional [`FinishCause`]. [`TurnGate::cancel`] stops one session's turn
@@ -26,9 +28,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex};
 
 use hya_proto::{FinishCause, MessageId, SessionId};
+use hya_runtime_abi::TurnStart;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -40,35 +43,6 @@ tokio::task_local! {
     /// last. Lets a nested same-session `run_turn*` fail fast with
     /// [`CoreError::TurnAlreadyActive`] instead of waiting on itself forever.
     static HELD_TURNS: Vec<SessionId>;
-}
-
-/// Observer of turn boundaries, installed by the resident supervisor.
-///
-/// [`TurnBoundaryObserver::turn_released`] runs after a session's lease is
-/// released, on a fresh task when a Tokio runtime is available, so it never
-/// runs while the releasing caller still holds its own locks.
-pub trait TurnBoundaryObserver: Send + Sync {
-    /// The team's work counter for `session`'s team, taken BEFORE a reader
-    /// snapshots the inbox it will consume (see
-    /// [`mail_consumed`](Self::mail_consumed)). `None` outside a team.
-    fn mail_mark(&self, _session: SessionId) -> Option<u64> {
-        None
-    }
-    /// Mail consumed by the active turn is no longer owed as a wake. `mark`
-    /// is the [`mail_mark`](Self::mail_mark) taken before the consumed
-    /// snapshot: work counted after it was not consumed and stays owed.
-    fn mail_consumed(&self, _session: SessionId, _mark: u64) {}
-    /// `session` has no active turn any more.
-    fn turn_released(&self, session: SessionId);
-
-    /// A turn on `session` claimed its lease and is about to run. Called
-    /// synchronously on the turn's task.
-    fn turn_started(&self, _session: SessionId) {}
-
-    /// A turn on `session` failed with a runtime/provider error (never a
-    /// cancel). Called synchronously on the turn's task BEFORE its lease is
-    /// released, so wakes the release would deliver can be held back.
-    fn turn_failed(&self, _session: SessionId) {}
 }
 
 /// One session's active turn: its lease id, engine-owned cancel token, and
@@ -96,30 +70,9 @@ pub(crate) struct TurnGate {
     state: Mutex<GateState>,
     next_id: AtomicU64,
     released: Notify,
-    observer: RwLock<Option<Weak<dyn TurnBoundaryObserver>>>,
-    observer_tasks: tokio_util::task::TaskTracker,
 }
 
 impl TurnGate {
-    pub(crate) fn mail_mark(&self, session: SessionId) -> Option<u64> {
-        self.observer()
-            .and_then(|observer| observer.mail_mark(session))
-    }
-
-    pub(crate) fn notify_mail_consumed(
-        &self,
-        session: SessionId,
-        mark: Option<u64>,
-        incoming: bool,
-    ) {
-        if incoming
-            && let Some(mark) = mark
-            && let Some(observer) = self.observer()
-        {
-            observer.mail_consumed(session, mark);
-        }
-    }
-
     fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
         match self.state.lock() {
             Ok(guard) => guard,
@@ -263,7 +216,6 @@ impl TurnGate {
         let (sessions, tokens) = {
             let mut state = self.state();
             state.draining.get_or_insert(cause);
-            self.observer_tasks.close();
             let mut sessions = Vec::with_capacity(state.active.len());
             let mut tokens = Vec::with_capacity(state.active.len());
             for (session, turn) in &mut state.active {
@@ -344,62 +296,15 @@ impl TurnGate {
         token
     }
 
-    pub(crate) fn set_observer(&self, observer: Weak<dyn TurnBoundaryObserver>) {
-        match self.observer.write() {
-            Ok(mut slot) => *slot = Some(observer),
-            Err(poisoned) => *poisoned.into_inner() = Some(observer),
-        }
-    }
-
-    pub(crate) fn observer(&self) -> Option<Arc<dyn TurnBoundaryObserver>> {
-        let slot = match self.observer.read() {
-            Ok(slot) => slot,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        slot.as_ref().and_then(Weak::upgrade)
-    }
-
-    pub(crate) async fn join_observers(&self) {
-        self.observer_tasks.wait().await;
-    }
-
     fn release(&self, session: SessionId, id: u64) {
-        let observer = {
+        {
             let mut state = self.state();
             if state.active.get(&session).is_none_or(|turn| turn.id != id) {
                 return;
             }
             state.active.remove(&session);
-            let observer = if state.draining.is_none() {
-                self.observer
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-            } else {
-                None
-            };
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                if let Some(observer) = observer {
-                    // Register under the gate lock before drain closes the tracker.
-                    // A queued callback must not retain the supervisor or engine.
-                    self.observer_tasks.spawn_on(
-                        async move {
-                            if let Some(observer) = observer.upgrade() {
-                                observer.turn_released(session);
-                            }
-                        },
-                        &runtime,
-                    );
-                }
-                None
-            } else {
-                observer
-            }
-        };
-        self.released.notify_waiters();
-        if let Some(observer) = observer.and_then(|observer| observer.upgrade()) {
-            observer.turn_released(session);
         }
+        self.released.notify_waiters();
     }
 }
 
@@ -453,6 +358,30 @@ impl Drop for TurnLease {
     }
 }
 
+/// A prompt admitted under its session's turn claim
+/// ([`SessionEngine::admit_turn`]); the turn that runs on the claim answers
+/// it however it ends.
+#[must_use = "dropping an admitted turn ends its claim and leaves its prompt unanswered"]
+#[derive(Debug)]
+pub struct AdmittedTurn {
+    pub(crate) lease: TurnLease,
+    pub(crate) prompt: MessageId,
+}
+
+impl AdmittedTurn {
+    /// The admitted prompt.
+    #[must_use]
+    pub fn prompt(&self) -> MessageId {
+        self.prompt
+    }
+
+    /// The claim and the prompt, for a turn that decides itself whether it
+    /// answers the prompt ([`crate::DrivenTurn`]).
+    pub fn into_parts(self) -> (TurnLease, MessageId) {
+        (self.lease, self.prompt)
+    }
+}
+
 /// Run `future` with `session` recorded as held by the current task.
 pub(crate) async fn scope_held_turn<F: std::future::Future>(
     session: SessionId,
@@ -481,27 +410,6 @@ impl SessionEngine {
         self.turn_gate.is_active(session)
     }
 
-    /// Install the turn-boundary observer (the resident supervisor). Held
-    /// weakly so the observer may own the engine.
-    pub fn set_turn_observer(&self, observer: std::sync::Weak<dyn TurnBoundaryObserver>) {
-        self.turn_gate.set_observer(observer);
-    }
-
-    /// The turn-boundary observer's work mark for `session`: take it before
-    /// snapshotting the inbox a read will consume, and pass it to
-    /// [`notify_mail_consumed`](Self::notify_mail_consumed).
-    #[must_use]
-    pub fn mail_mark(&self, session: SessionId) -> Option<u64> {
-        self.turn_gate.mail_mark(session)
-    }
-
-    /// Notify the turn-boundary observer that this turn consumed its mail up
-    /// to the snapshot taken after `mark` ([`mail_mark`](Self::mail_mark)).
-    /// Outgoing-only cursor cleanup never acknowledges team work.
-    pub fn notify_mail_consumed(&self, session: SessionId, mark: Option<u64>, incoming: bool) {
-        self.turn_gate.notify_mail_consumed(session, mark, incoming);
-    }
-
     /// Claim `session`'s turn, queueing behind an active one. `Ok(None)` when
     /// `cancel` fires while waiting.
     pub(crate) async fn begin_turn(
@@ -510,5 +418,42 @@ impl SessionEngine {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<TurnLease>, CoreError> {
         self.turn_gate.acquire(session, cancel).await
+    }
+
+    /// Claim `session`'s turn, then run `admit` under the claim: the one way
+    /// a prompt is admitted for the turn that answers it. No other turn (a
+    /// resident wake) can start between the prompt's append and its turn, so
+    /// none answers the prompt first and leaves the prompt's own turn a round
+    /// on the same history.
+    ///
+    /// `start` queues the claim behind an active turn ([`TurnStart::Always`])
+    /// or refuses a busy session ([`TurnStart::IfIdle`]). `admit` returns the
+    /// prompt it admitted. `Ok(None)`: `cancel` fired or a drain began while
+    /// the claim queued, or `admit` admitted nothing; nothing is held. A
+    /// claim taken after `cancel` fired is cancelled with `user_cancel`.
+    ///
+    /// # Errors
+    /// [`CoreError::TurnAlreadyActive`] for `IfIdle` on a busy session,
+    /// [`CoreError::Cancelled`] for `IfIdle` while draining, or `admit`'s.
+    pub async fn admit_turn<E: From<CoreError>>(
+        &self,
+        session: SessionId,
+        start: TurnStart,
+        cancel: &tokio_util::sync::CancellationToken,
+        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
+    ) -> Result<Option<AdmittedTurn>, E> {
+        let lease = match start {
+            TurnStart::Always => match self.begin_turn(session, cancel).await? {
+                Some(lease) => lease,
+                None => return Ok(None),
+            },
+            TurnStart::IfIdle => self.try_begin_turn(session)?,
+        };
+        // A cancel before the claim found no turn to record its cause on;
+        // record it now so a drain during admission cannot make it `Shutdown`.
+        if cancel.is_cancelled() {
+            self.turn_gate.cancel(session, FinishCause::UserCancel);
+        }
+        Ok(admit.await?.map(|prompt| AdmittedTurn { lease, prompt }))
     }
 }

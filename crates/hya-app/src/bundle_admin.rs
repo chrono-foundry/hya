@@ -329,10 +329,11 @@ async fn run_self_check_in(
     Ok(shown)
 }
 
-/// Built-in agent ids an installed bundle must not claim.
+/// Built-in agent ids an installed bundle must not claim: the compiled-in
+/// `hya-bare`. Other agent id clashes fail at catalog composition.
 #[must_use]
 pub fn reserved_agent_ids() -> Vec<&'static str> {
-    hya_engine::builtin_agent_ids()
+    vec![hya_engine::BARE_AGENT_ID]
 }
 
 /// The registry candidate of an inspected package.
@@ -561,11 +562,6 @@ fn components(prepared: &PreparedCatalog, bundle: &Bundle) -> BundleListingCompo
         skills: ids(bundle.skills()),
         tools: ids(bundle.tools()),
         mcp_servers: ids(bundle.mcp()),
-        workflows: bundle
-            .workflow()
-            .map(|workflow| workflow.id.clone())
-            .into_iter()
-            .collect(),
         permission_modes: prepared
             .bundle_permission_modes(id)
             .iter()
@@ -721,7 +717,17 @@ pub async fn listings_for(
             higher_namespaces.insert(loaded.prepared.bundles()[0].namespace().to_string());
         }
     }
+    let catalogs = crate::first_party_catalogs_for(selection).map_err(failure)?;
+    let catalog_ids: BTreeSet<&str> = catalogs
+        .iter()
+        .flat_map(PreparedCatalog::bundles)
+        .map(|bundle| bundle.identity().id.as_str())
+        .collect();
+    // A preset the catalog rows below list (with shadowing) gets no second row.
     for preset in crate::trusted_preset_inventory_for(selection).map_err(failure)? {
+        if catalog_ids.contains(preset.id.as_str()) {
+            continue;
+        }
         rows.push(BundleListing {
             id: preset.id.clone(),
             version: preset.version.clone(),
@@ -739,7 +745,7 @@ pub async fn listings_for(
             ..BundleListing::default()
         });
     }
-    for catalog in crate::first_party_catalogs_for(selection).map_err(failure)? {
+    for catalog in &catalogs {
         let [bundle] = catalog.bundles() else {
             continue;
         };
@@ -751,7 +757,7 @@ pub async fn listings_for(
             continue;
         }
         let state = if enabled { "active" } else { "disabled" };
-        rows.push(listing(&catalog, bundle, SCOPE_FIRST_PARTY, state, enabled));
+        rows.push(listing(catalog, bundle, SCOPE_FIRST_PARTY, state, enabled));
     }
     let rank = |scope: &str| match scope {
         SCOPE_PROJECT => 0,

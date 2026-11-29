@@ -39,26 +39,6 @@ impl SessionEngine {
         agent_from_definition(base, stable_id, binding)
     }
 
-    /// Resolve the exact recorded resident identity and all its capabilities
-    /// from one binding. Recovery and revival keep the recorded member identity.
-    pub fn resolve_resident_runtime(
-        &self,
-        binding: TurnBinding,
-        base: &AgentSpec,
-        recorded: &AgentName,
-    ) -> Result<(AgentSpec, crate::resident::ResolvedResidentRuntime), CoreError> {
-        let stable = recorded.as_str();
-        let agent = self.agent_spec_for_binding(&binding, base, stable)?;
-        let agents = self.agent_roster_for_binding(&binding, stable)?;
-        let resources = self.agent_resource_policy_for_binding(&binding, stable)?;
-        let factory = self
-            .sidecar_environment()
-            .map(|environment| environment.factory_for(&binding, stable))
-            .transpose()?
-            .flatten();
-        Ok((agent, (binding, agents, resources, factory)))
-    }
-
     /// Build the caller's authorized spawn roster for tools.
     ///
     /// # Errors

@@ -13,6 +13,8 @@ use crate::error::E2eError;
 
 const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 const LISTEN_PREFIX: &str = "hya server listening on ";
+/// Startup-trace JSONL file under the isolation root ([`BackendSpec::startup_trace`]).
+const STARTUP_TRACE_FILE: &str = "startup-trace.jsonl";
 
 /// How long a backend gets to exit on its own after SIGTERM before the group is SIGKILLed.
 ///
@@ -67,6 +69,12 @@ pub struct BackendSpec {
     pub serve_args: Vec<String>,
     /// Built-in bundle ids disabled under `bundles.builtin.disable` in config.yaml.
     pub disabled_builtin_bundles: Vec<String>,
+    /// When set, config.yaml selects `bundles.builtin.profile: bare` with exactly
+    /// these ids under `enable` (replaces `disabled_builtin_bundles`).
+    pub enabled_builtin_bundles: Option<Vec<String>>,
+    /// When true, the backend appends its startup marks to
+    /// `<root>/startup-trace.jsonl` (`HYA_STARTUP_TRACE_FILE`).
+    pub startup_trace: bool,
 }
 
 impl BackendSpec {
@@ -89,6 +97,8 @@ impl BackendSpec {
             env: Vec::new(),
             serve_args: Vec::new(),
             disabled_builtin_bundles: Vec::new(),
+            enabled_builtin_bundles: None,
+            startup_trace: false,
         }
     }
 }
@@ -193,7 +203,10 @@ pub(crate) fn materialize_root(spec: &BackendSpec) -> Result<MaterializedRoot, E
         .as_ref()
         .map(|mode| format!("tools:\n  code:\n    mode: {mode}\n"))
         .unwrap_or_default();
-    let bundles_yaml = if spec.disabled_builtin_bundles.is_empty() {
+    let bundles_yaml = if let Some(enabled) = &spec.enabled_builtin_bundles {
+        let items = enabled.join(", ");
+        format!("bundles:\n  builtin:\n    profile: bare\n    enable: [{items}]\n")
+    } else if spec.disabled_builtin_bundles.is_empty() {
         String::new()
     } else {
         let items = spec.disabled_builtin_bundles.join(", ");
@@ -266,12 +279,19 @@ impl BackendProcess {
     /// Create temp dirs, write config/auth, spawn serve on ephemeral port.
     pub fn start(spec: &BackendSpec) -> Result<Self, E2eError> {
         let mat = materialize_root(spec)?;
+        let mut env = spec.env.clone();
+        if spec.startup_trace {
+            env.push((
+                "HYA_STARTUP_TRACE_FILE".into(),
+                mat.root.join(STARTUP_TRACE_FILE).display().to_string(),
+            ));
+        }
         let serve = ServeOptions {
             model_ref: mat.model_ref,
             bare: spec.bare,
             yolo: spec.yolo,
             has_mcp: mat.has_mcp,
-            env: spec.env.clone(),
+            env,
             args: spec.serve_args.clone(),
         };
         let (url, child) = serve
@@ -370,6 +390,20 @@ impl BackendProcess {
     #[must_use]
     pub fn workdir_str(&self) -> String {
         self.project.display().to_string()
+    }
+
+    /// Startup marks named `mark` the backend wrote so far
+    /// (needs [`BackendSpec::startup_trace`]).
+    pub fn startup_marks(&self, mark: &str) -> Result<Vec<serde_json::Value>, E2eError> {
+        let trace = std::fs::read_to_string(self.root.join(STARTUP_TRACE_FILE))?;
+        let mut marks = Vec::new();
+        for line in trace.lines() {
+            let value: serde_json::Value = serde_json::from_str(line)?;
+            if value["mark"] == mark {
+                marks.push(value);
+            }
+        }
+        Ok(marks)
     }
 
     /// Run `hya bundle …` with this process's data home.

@@ -1,26 +1,24 @@
 //! Turn termination: the end-event invariant, the graceful drain, and the
-//! leader-failed broadcast.
+//! user stop.
 //!
 //! Invariant: the turn that admitted a prompt answers it with an assistant
 //! start/finish pair, even when stopped or failed before its message started;
 //! a turn that admitted nothing never answers. Every assistant message ends
-//! exactly once,
-//! every non-terminal tool part reaches a terminal state, and every member
-//! reaches a terminal status. A turn that does not end on its own (cancel,
-//! provider/runtime error) is closed here with a [`FinishCause`]; a process
+//! exactly once, and every non-terminal tool part reaches a terminal state.
+//! A turn that does not end on its own (cancel, provider/runtime error) is
+//! closed here with a [`FinishCause`]; a process
 //! stop drains every in-flight turn in every session; a crash is repaired by
 //! the next runtime owner (`SessionStore::recover_interrupted_turns`).
 
 use std::time::Duration;
 
 use hya_proto::{
-    ActorClaim, Event, FinishCause, FinishReason, MemberRunStatus, MessageId, PartProjection, Role,
-    RosterStatus, SessionId, SubagentMode, ToolPartState,
+    ActorClaim, Event, FinishCause, FinishReason, MessageId, PartProjection, Role, SessionId,
+    ToolPartState,
 };
 
 use super::SessionEngine;
 use crate::error::CoreError;
-use crate::store_bridge::SessionStoreExt as _;
 
 /// How long a graceful stop waits for cancelled turns to end on their own
 /// before closing whatever is still open itself.
@@ -34,26 +32,6 @@ pub struct TurnDrainReport {
     /// Sessions whose turn had not ended by the deadline; their open messages
     /// were closed by the drain itself.
     pub stragglers: Vec<SessionId>,
-}
-
-/// Body of the harness mail every live member receives when its lead's turn
-/// fails. `{error}` is the lead's (truncated) failure.
-pub(crate) fn leader_failed_notice(error: &str) -> String {
-    const MAX: usize = 400;
-    let error = if error.len() > MAX {
-        let mut end = MAX;
-        while !error.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}…", &error[..end])
-    } else {
-        error.to_string()
-    };
-    format!(
-        "LEADER FAILED: your team lead's turn ended with an error and the lead will not \
-         respond ({error}). Wrap up now: finish or commit the unit you are on, send your \
-         report, then stop. Do not start new work."
-    )
 }
 
 /// The `cause` a failed turn records next to `finish: error`.
@@ -78,14 +56,9 @@ pub(crate) fn error_code(error: &CoreError) -> &'static str {
         CoreError::Bundle(_) => "bundle_error",
         CoreError::RuntimeRefresh(_) => "runtime_refresh_error",
         CoreError::Cancelled => "cancelled",
-        CoreError::WorkflowActivationFailed(_) => "workflow_activation_failed",
         CoreError::AgentDefinitionMissing { .. } => "agent_definition_missing",
         CoreError::Invalid(_) | CoreError::BundleRefresh(_) => "invalid",
         CoreError::TurnAlreadyActive { .. } => "turn_already_active",
-        CoreError::CapacityExceeded { .. } => "capacity_exceeded",
-        CoreError::MailAuthorizationRejected { .. } => "mail_authorization_rejected",
-        CoreError::MailRevivalRequired { .. } => "mail_revival_required",
-        CoreError::MailboxRejected(_) => "mailbox_rejected",
         // The failure keeps its own code; the bundle id is in the text.
         CoreError::BundleRuntime { source, .. } => error_code(source),
     }
@@ -170,48 +143,73 @@ impl SessionEngine {
         self.turn_gate.cancel(session, cause)
     }
 
-    /// The user cancelled `session`: cancel its in-flight turn and those of
-    /// every live subagent below it (`cause: user_cancel`), and stop them so
-    /// the harness does not restart them — no mail wake, no quiescence
-    /// synthesis, and their parents' mail to them is refused — until the user
-    /// prompts or steers them ([`resume_after_user_stop`](Self::resume_after_user_stop)).
-    /// Nothing is archived. When none of them is running or owes a turn
-    /// nothing is stopped either. `false` when none of them had an active turn
-    /// and no stop took effect.
+    /// Cancel `session`'s in-flight turn with `cause: user_cancel`. `false`
+    /// when it had no active turn. [`stop_user_turn`](Self::stop_user_turn)
+    /// also runs the `turn.stop` hooks and cancels the turns below it.
     pub fn cancel_user_turn(&self, session: SessionId) -> bool {
-        let stopped = self
-            .archive_reviver()
-            .map(|reviver| reviver.stop_for_user(session))
-            .unwrap_or_default();
-        // A stop held back an owed turn even when no turn was in flight.
-        let mut cancelled = !stopped.is_empty();
-        cancelled |= self.cancel_turn(session, FinishCause::UserCancel);
-        for member in stopped.into_iter().filter(|member| *member != session) {
-            cancelled |= self.cancel_turn(member, FinishCause::UserCancel);
+        self.cancel_turn(session, FinishCause::UserCancel)
+    }
+
+    /// The user stops `session`: the `turn.stop` hooks run first, so a hook
+    /// sees the turns still live, then `session`'s turn and every active turn
+    /// of a session below it are cancelled with `cause: user_cancel`. `false`
+    /// when no turn was active and no hook held back work of its own.
+    pub async fn stop_user_turn(&self, session: SessionId) -> bool {
+        let mut cancelled = match self.session_hook_dispatcher(session) {
+            Some(hooks) => {
+                hooks
+                    .turn_stop(crate::hooks::NativeTurnStopInput {
+                        session,
+                        cause: FinishCause::UserCancel,
+                    })
+                    .await
+            }
+            None => false,
+        };
+        cancelled |= self.cancel_user_turn(session);
+        for active in self.turn_gate.active_sessions() {
+            if active != session && self.descends_from(active, session).await {
+                cancelled |= self.cancel_turn(active, FinishCause::UserCancel);
+            }
         }
         cancelled
     }
 
-    /// Distinguish an external cancellation from one about to be caused by loss.
-    pub(crate) fn turn_cancel_cause(&self, session: SessionId) -> Option<FinishCause> {
-        self.turn_gate.cancel_cause(session)
+    /// Whether `ancestor` is a parent, grandparent, ... of `session`.
+    async fn descends_from(&self, session: SessionId, ancestor: SessionId) -> bool {
+        let mut current = session;
+        // Bounded like `session_lineage`: a corrupt parent cycle ends here.
+        for _ in 0..1024 {
+            match self
+                .store
+                .with_projection(current, |projection| projection.session.parent)
+                .await
+            {
+                Ok(Some(parent)) if parent == ancestor => return true,
+                Ok(Some(parent)) => current = parent,
+                Ok(None) => return false,
+                Err(error) => {
+                    tracing::warn!(%session, %error, "user stop could not read a session's parent");
+                    return false;
+                }
+            }
+        }
+        false
     }
 
-    /// Whether a [`cancel_user_turn`](Self::cancel_user_turn) stop holds
-    /// `session`: nothing but the user may start its next turn.
-    #[must_use]
-    pub fn stopped_by_user(&self, session: SessionId) -> bool {
-        self.archive_reviver()
-            .is_some_and(|reviver| reviver.session_stopped_by_user(session))
-    }
-
-    /// The user acted on `session` again: lift a
-    /// [`cancel_user_turn`](Self::cancel_user_turn) stop from it and every
-    /// subagent below it. Their queued mail wakes them; the rest stay idle
-    /// until mailed.
-    pub fn resume_after_user_stop(&self, session: SessionId) {
-        if let Some(reviver) = self.archive_reviver() {
-            reviver.resume_for_user(session);
+    /// The `run.headless` pending-work lines for `session` at `phase`.
+    pub async fn headless_run_lines(
+        &self,
+        session: SessionId,
+        phase: crate::hooks::HeadlessRunPhase,
+    ) -> Vec<String> {
+        match self.session_hook_dispatcher(session) {
+            Some(hooks) => {
+                hooks
+                    .headless_run(crate::hooks::NativeHeadlessRunInput { session, phase })
+                    .await
+            }
+            None => Vec::new(),
         }
     }
 
@@ -272,16 +270,21 @@ impl SessionEngine {
         self.turn_gate.begin_drain(cause)
     }
 
+    /// The cause of the drain [`begin_drain`](Self::begin_drain) started, if any.
+    #[must_use]
+    pub fn drain_cause(&self) -> Option<FinishCause> {
+        self.turn_gate.draining()
+    }
+
     /// Gracefully stop every in-flight turn in every session.
     ///
     /// Refuses new turns from now on, cancels each active turn with `cause`
     /// (each turn then closes its own message: `MessageFinished { cancelled,
-    /// cause }`, open tool parts errored, the members it spawned cancelled),
+    /// cause }`, open tool parts errored),
     /// and waits up to `deadline` for them to end. A turn still running at the
     /// deadline has its open messages closed here instead.
     pub async fn drain_turns(&self, cause: FinishCause, deadline: Duration) -> TurnDrainReport {
         let cancelled = self.turn_gate.begin_drain(cause);
-        self.turn_gate.join_observers().await;
         let until = tokio::time::Instant::now() + deadline;
         let mut report = TurnDrainReport {
             cancelled,
@@ -417,29 +420,6 @@ impl SessionEngine {
                 _ => None,
             })
             .collect();
-        for member in hya_tool::extension::members_projection(&projection) {
-            if matches!(
-                member.status,
-                MemberRunStatus::Spawning | MemberRunStatus::Running
-            ) && member
-                .tool_call
-                .is_some_and(|call| open_parts.iter().any(|(_, open)| *open == call))
-            {
-                self.emit_for_actor(
-                    actor_claim,
-                    session,
-                    hya_tool::extension::ExtensionEvent::MemberFinished {
-                        session,
-                        member: member.member,
-                        status: MemberRunStatus::Cancelled,
-                        summary: reason.to_string(),
-                        child: member.child,
-                    }
-                    .into_event(),
-                )
-                .await?;
-            }
-        }
         for (part, call) in open_parts {
             self.emit_for_actor(
                 actor_claim,
@@ -468,43 +448,5 @@ impl SessionEngine {
             },
         )
         .await
-    }
-
-    /// Leader-failed broadcast: when a team root's (lead's) turn fails, mail
-    /// every live resident member of its team — author `harness` — telling
-    /// it to wrap up. Sessions that are not a team root, or teams without
-    /// live members, send nothing. Best effort: a member that went terminal
-    /// meanwhile is skipped.
-    pub(crate) async fn broadcast_leader_failed(&self, session: SessionId, error: &CoreError) {
-        let Ok(projection) = self.store.read_projection_shared(session).await else {
-            return;
-        };
-        if projection.session.parent.is_some() {
-            return;
-        }
-        let members: Vec<String> = hya_tool::extension::team_projection(&projection)
-            .roster
-            .values()
-            .filter(|entry| {
-                entry.session != session
-                    && entry.mode == SubagentMode::Resident
-                    && !matches!(entry.status, RosterStatus::Done | RosterStatus::Failed)
-            })
-            .map(|entry| entry.handle.clone())
-            .collect();
-        drop(projection);
-        if members.is_empty() {
-            return;
-        }
-        let body = leader_failed_notice(&error.to_string());
-        for handle in members {
-            if let Ok(envelope) = self
-                .store
-                .append_harness_mail(session, &handle, body.clone())
-                .await
-            {
-                self.publish_envelope(envelope);
-            }
-        }
     }
 }

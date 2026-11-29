@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::common::{Scratch, TestResult, assert_success};
+use crate::common::{Scratch, TestResult, assert_no_memory_fallback, assert_success, create_db};
 
 fn session_created_field(
     output: &str,
@@ -63,6 +63,8 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
     let scratch = Scratch::new("hya-exec-db")?;
     let db_a = scratch.0.join("a.db");
     let db_b = scratch.0.join("b.db");
+    create_db(&db_a)?;
+    create_db(&db_b)?;
 
     let first = scratch
         .hya()
@@ -77,6 +79,7 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
         ])
         .output()?;
     assert_success("exec --json --time-budget", &first);
+    assert_no_memory_fallback("exec --json --time-budget", &first);
     let first_out = String::from_utf8(first.stdout)?;
     assert!(
         first_out.contains("HEADLESS RUN — time budget: 30s"),
@@ -98,6 +101,7 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
         .args(["exec", "--json", "second in a"])
         .output()?;
     assert_success("second exec", &second);
+    assert_no_memory_fallback("second exec", &second);
     let second_id = session_created_field(&String::from_utf8(second.stdout)?, "session")?
         .ok_or("missing second id")?;
 
@@ -108,6 +112,7 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
         .args(["exec", "--json", "session in b"])
         .output()?;
     assert_success("exec db_b", &b_exec);
+    assert_no_memory_fallback("exec db_b", &b_exec);
     let b_id = session_created_field(&String::from_utf8(b_exec.stdout)?, "session")?
         .ok_or("missing b id")?;
 

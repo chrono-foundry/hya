@@ -1,6 +1,6 @@
 //! Consolidated integration tests for `hya-engine`: hook seam, command/text
 //! hooks, bundle hook generations, scoped session hook lifecycle, grant scope,
-//! session project/kind inheritance, workspace roots, and project activity.
+//! session project/kind inheritance, and workspace roots.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -14,13 +14,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile, prepare_package};
+use hya_engine::hooks::{
+    NativeChatParamsInput, NativeCommandBeforeInput, NativeMessageUserBeforeInput,
+    NativeSessionLifecycleInput, NativeTextCompleteInput, NativeToolAfterInput,
+    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
+};
 use hya_engine::{
-    AgentCatalog, CatalogScope, CatalogScopeCacheConfig, ChatParamsInput, ChatParamsOutcome,
-    CommandExecuteBeforeInput, CommandExecuteBeforeOutcome, CoreError, CreateSession, EventBus,
-    HookDispatcher, MessageUserBeforeInput, MessageUserBeforeOutcome, RuntimeCatalogRefresh,
-    RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey, ScopeOverlay, SessionEngine,
-    SessionLifecycleInput, TextCompleteInput, TextCompleteOutcome, ToolExecuteAfterInput,
-    ToolExecuteAfterOutcome, ToolExecuteBeforeInput, ToolExecuteBeforeOutcome,
+    AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CoreError, CreateSession, EventBus,
+    NativeHook, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey,
+    ScopeOverlay, SessionEngine,
 };
 use hya_proto::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
@@ -113,8 +115,25 @@ impl ScriptedHook {
 }
 
 #[async_trait]
-impl HookDispatcher for ScriptedHook {
-    fn dispatch_event(&self, envelope: &Envelope) {
+impl NativeHook for ScriptedHook {
+    fn id(&self) -> &str {
+        "ScriptedHook"
+    }
+    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+        &[
+            hya_runtime_abi::HookPoint::EventObserve,
+            hya_runtime_abi::HookPoint::CommandExecuteBefore,
+            hya_runtime_abi::HookPoint::TextComplete,
+            hya_runtime_abi::HookPoint::MessageUserBefore,
+            hya_runtime_abi::HookPoint::ChatParams,
+            hya_runtime_abi::HookPoint::ToolExecuteBefore,
+            hya_runtime_abi::HookPoint::ToolExecuteAfter,
+            hya_runtime_abi::HookPoint::SessionStart,
+            hya_runtime_abi::HookPoint::SessionEnd,
+        ]
+    }
+
+    fn on_event(&self, envelope: &Envelope) {
         self.counts.event.fetch_add(1, Ordering::SeqCst);
         if let (Some(g), Some(session)) = (&self.scope_probe, envelope.event.session()) {
             ScopeProbe::bump(&g.0.events, session);
@@ -123,8 +142,8 @@ impl HookDispatcher for ScriptedHook {
 
     async fn command_execute_before(
         &self,
-        mut input: CommandExecuteBeforeInput,
-    ) -> CommandExecuteBeforeOutcome {
+        mut input: NativeCommandBeforeInput,
+    ) -> Result<String, hya_runtime_abi::HostError> {
         if let Some((cmd, args)) = self.command_expect {
             assert_eq!(input.command, cmd);
             assert_eq!(input.arguments, args);
@@ -132,40 +151,47 @@ impl HookDispatcher for ScriptedHook {
         if let Some(suffix) = self.command_suffix {
             input.text.push_str(suffix);
         }
-        CommandExecuteBeforeOutcome::Continue { text: input.text }
+        Ok(input.text)
     }
 
-    async fn text_complete(&self, input: TextCompleteInput) -> TextCompleteOutcome {
+    async fn text_complete(
+        &self,
+        input: NativeTextCompleteInput,
+    ) -> Result<String, hya_runtime_abi::HostError> {
         let text = match self.text_replace {
             Some((from, to)) if input.text == from => to.to_string(),
             _ => input.text,
         };
-        TextCompleteOutcome::Continue { text }
+        Ok(text)
     }
 
     async fn message_user_before(
         &self,
-        mut input: MessageUserBeforeInput,
-    ) -> MessageUserBeforeOutcome {
+        mut input: NativeMessageUserBeforeInput,
+    ) -> Result<String, hya_runtime_abi::HostError> {
         self.counts.user_before.fetch_add(1, Ordering::SeqCst);
         if let Some(suffix) = self.user_suffix {
             input.text.push_str(suffix);
         }
-        MessageUserBeforeOutcome::Continue { text: input.text }
+        Ok(input.text)
     }
 
-    async fn chat_params(&self, input: ChatParamsInput) -> ChatParamsOutcome {
+    async fn chat_params(
+        &self,
+        input: NativeChatParamsInput,
+    ) -> Result<serde_json::Value, hya_runtime_abi::HostError> {
         self.counts.chat_params.fetch_add(1, Ordering::SeqCst);
         self.lineage
             .lock()
             .unwrap()
             .push((input.session, input.root_session, input.agent.clone()));
-        ChatParamsOutcome::Continue {
-            request: input.request,
-        }
+        Ok(input.params)
     }
 
-    async fn tool_execute_before(&self, input: ToolExecuteBeforeInput) -> ToolExecuteBeforeOutcome {
+    async fn tool_execute_before(
+        &self,
+        input: NativeToolBeforeInput,
+    ) -> Result<NativeToolBeforeOutcome, hya_runtime_abi::HostError> {
         self.counts.tool_before.fetch_add(1, Ordering::SeqCst);
         let mut value = input.input;
         if let Some(cmd) = self.rewrite_bash_to
@@ -173,28 +199,39 @@ impl HookDispatcher for ScriptedHook {
         {
             value["command"] = json!(cmd);
         }
-        ToolExecuteBeforeOutcome::Continue { input: value }
+        Ok(NativeToolBeforeOutcome::Continue { input: value })
     }
 
-    async fn tool_execute_after(&self, input: ToolExecuteAfterInput) -> ToolExecuteAfterOutcome {
+    async fn tool_execute_after(
+        &self,
+        input: NativeToolAfterInput,
+    ) -> Result<NativeToolAfterOutcome, hya_runtime_abi::HostError> {
         self.counts.tool_after.fetch_add(1, Ordering::SeqCst);
-        ToolExecuteAfterOutcome::Continue {
+        Ok(NativeToolAfterOutcome::Continue {
             result: input.result,
-        }
+        })
     }
 
-    async fn session_start(&self, input: SessionLifecycleInput) {
+    async fn session_start(
+        &self,
+        input: NativeSessionLifecycleInput,
+    ) -> Result<(), hya_runtime_abi::HostError> {
         self.counts.starts.fetch_add(1, Ordering::SeqCst);
         if let Some(g) = &self.scope_probe {
             ScopeProbe::bump(&g.0.starts, input.session);
         }
+        Ok(())
     }
 
-    async fn session_end(&self, input: SessionLifecycleInput) {
+    async fn session_end(
+        &self,
+        input: NativeSessionLifecycleInput,
+    ) -> Result<(), hya_runtime_abi::HostError> {
         self.counts.ends.fetch_add(1, Ordering::SeqCst);
         if let Some(g) = &self.scope_probe {
             ScopeProbe::bump(&g.0.ends, input.session);
         }
+        Ok(())
     }
 }
 
@@ -354,7 +391,7 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+            support::builtin_test_runtime(),
             permission,
             EventBus::default(),
         )
@@ -440,7 +477,7 @@ async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     assert_eq!(counts.tool_after.load(Ordering::SeqCst), 1);
     assert!(counts.event.load(Ordering::SeqCst) > 0);
     assert_eq!(
-        completed_tool_output(&engine, root, "read").await["content"],
+        completed_tool_output(&engine, root, "read").await["output"],
         "42 lines"
     );
 
@@ -521,7 +558,7 @@ async fn tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact()
         PermissionRules::new(vec![Rule::new(Action::Bash, "*", Mode::Allow)]),
     )
     .await
-    .with_hooks(Arc::clone(&mask) as Arc<dyn HookDispatcher>);
+    .with_hooks(Arc::clone(&mask) as Arc<dyn NativeHook>);
     let bash_sess =
         support::create_root_session(&bash_engine, "hya-main", "fake", bash_dir.path()).await;
     assert_eq!(
@@ -651,12 +688,11 @@ async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindin
     .unwrap();
     let catalog = Arc::new(
         AgentCatalog::new(Arc::new(
-            BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap(),
+            BundleCatalog::from_verified_catalogs(&[&prepared, support::core_agents()]).unwrap(),
         ))
         .unwrap(),
     );
-    let registry =
-        support::test_runtime_with_catalog(Arc::new(hya_tool_loader::builtins()), catalog);
+    let registry = support::builtin_test_runtime_with_catalog(catalog);
     let source_id = RuntimeSourceId::bundle("acme/rewrite");
     let counts = Arc::new(HookCounts::default());
     registry
@@ -736,8 +772,8 @@ async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindin
         "fresh"
     );
 
-    let MessageUserBeforeOutcome::Continue { text } = old_hooks[0]
-        .message_user_before(MessageUserBeforeInput {
+    let text = hya_engine::HookChain::new(old_hooks)
+        .message_user_before(NativeMessageUserBeforeInput {
             session: SessionId::new(),
             text: "body".into(),
         })
@@ -824,7 +860,7 @@ async fn scope_hook_harness(cache: Option<CatalogScopeCacheConfig>) -> ScopeHook
     let config = Arc::new(ScopeProbe::default());
     let mut engine = support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new()),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+        support::builtin_test_runtime(),
         PermissionRules::default(),
     )
     .await
@@ -1010,7 +1046,7 @@ async fn probe_harness(turns: usize) -> ProbeHarness {
         .flat_map(|_| tool_then_stop("context_probe", json!({}), None))
         .collect();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     tools
         .register(Arc::new(ContextProbe(Arc::clone(&seen))))
         .unwrap();
@@ -1098,7 +1134,7 @@ async fn grant_scope_falls_back_to_session_for_temporary_unassigned_and_deleted_
 async fn empty_engine() -> SessionEngine {
     support::engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new()),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+        support::builtin_test_runtime(),
         PermissionRules::default(),
     )
     .await
@@ -1290,80 +1326,4 @@ async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
         .await
         .unwrap();
     assert_eq!(run_probe(&h, root, &a).await.roots, vec![a, c]);
-}
-
-// ---------------------------------------------------------------------------
-// Section 6: Read-only project activity tool
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn project_activity_lists_project_peer_and_created_file_but_not_outsider_or_self() {
-    let root = TestDir::new("project-activity");
-    let outsider_root = TestDir::new("project-activity-outsider");
-    let mut turns = tool_then_stop(
-        "write",
-        json!({"path": root.path().join("created.txt"), "content": "created"}),
-        Some("write complete"),
-    );
-    turns.extend(tool_then_stop(
-        "project_activity",
-        json!({}),
-        Some("activity complete"),
-    ));
-    let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted_turns(turns)),
-        PermissionRules::new(vec![Rule::new(Action::Edit, "/**", Mode::Allow)]),
-    )
-    .await;
-    let project_p = make_project(&engine, "P", &[root.path()]).await;
-    let project_q = make_project(&engine, "Q", &[outsider_root.path()]).await;
-
-    let a = proj_sess(&engine, "build", root.path(), project_p).await;
-    let b = proj_sess(&engine, "build", root.path(), project_p).await;
-    let child = create_sess(
-        &engine,
-        Some(a),
-        "build",
-        root.path(),
-        Some(project_p),
-        SessionKind::Project,
-    )
-    .await;
-    let outsider = proj_sess(&engine, "build", outsider_root.path(), project_q).await;
-
-    for id in [b, a] {
-        run_prompt(&engine, id, "build", root.path(), "do the requested work").await;
-    }
-
-    let output = completed_tool_output(&engine, a, "project_activity").await;
-    let sessions = output["sessions"].as_array().expect("sessions");
-    let peer = sessions
-        .iter()
-        .find(|r| r["id"] == b.to_string())
-        .expect("peer B");
-    assert_eq!(peer["relation"], "unrelated");
-    assert_eq!(peer["status"], "idle");
-    assert_eq!(peer["lineage_root"], b.to_string());
-    assert!(!sessions.iter().any(|r| r["id"] == a.to_string()));
-    assert!(!sessions.iter().any(|r| r["id"] == outsider.to_string()));
-
-    let sub = sessions
-        .iter()
-        .find(|r| r["id"] == child.to_string())
-        .expect("subagent child of A");
-    assert_eq!(sub["relation"], "child");
-    assert_eq!(sub["parent"], a.to_string());
-    assert_eq!(sub["lineage_root"], a.to_string());
-
-    let files = output["files"].as_array().expect("files");
-    let file = files
-        .iter()
-        .find(|r| r["session"] == b.to_string())
-        .expect("created file");
-    assert_eq!(file["change_kind"], "created");
-    assert!(
-        file["path"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("created.txt"))
-    );
 }

@@ -12,16 +12,12 @@ use async_trait::async_trait;
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
 };
+use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
 use hya_engine::{
-    AgentCatalog, AgentSpec, ChatParamsInput, ChatParamsOutcome, CommandExecuteBeforeInput,
-    CommandExecuteBeforeOutcome, CreateSession, EventBus, HookDispatcher, MessageUserBeforeInput,
-    MessageUserBeforeOutcome, RuntimeRegistry, SessionEngine, TextCompleteInput,
-    TextCompleteOutcome, ToolExecuteAfterInput, ToolExecuteAfterOutcome, ToolExecuteBeforeInput,
-    ToolExecuteBeforeOutcome, ToolOutcomeNative,
+    AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
 };
 use hya_proto::{
-    AgentName, Envelope, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName,
-    ToolSchema,
+    AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
 };
 use hya_provider::{Provider, ProviderRouter};
 use hya_store::SessionStore;
@@ -29,6 +25,10 @@ use hya_tool::{
     PermissionPlane, PermissionRules, SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry,
 };
 use serde_json::{Value, json};
+
+#[path = "../../../src/test_support/stand_ins.rs"]
+mod stand_ins;
+pub use stand_ins::stand_in_registry;
 
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -49,17 +49,39 @@ pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> Skill
     discovery
 }
 
-/// One installed bundle per requested agent, over the compiled-in built-ins.
+/// The first-party `hya/core-agents` package (`hya-main`, `hya-title`).
+pub fn core_agents() -> &'static hya_bundle::PreparedCatalog {
+    hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents")
+}
+
+/// `bundles` plus the first-party `hya/core-agents`.
+pub fn with_core_agents(bundles: &[Bundle]) -> Vec<Bundle> {
+    let mut all = bundles.to_vec();
+    all.extend(core_agents().bundles().iter().cloned());
+    all
+}
+
+fn is_core_agent(stable_id: &str) -> bool {
+    core_agents().bundles()[0]
+        .agents()
+        .iter()
+        .any(|agent| agent.id.as_str() == stable_id)
+}
+
+/// One installed bundle per requested agent, over the first-party
+/// `hya/core-agents` and (unless a fixture agent replaces one of its agents)
+/// `hya/multi-agent`.
 ///
 /// A bundle defines exactly one agent, so a fixture asking for N agents becomes
-/// N single-agent bundles.
+/// N single-agent bundles; a requested `hya-main` or `hya-title` is the
+/// first-party one.
 pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> {
     let mut bundles = agents
         .iter()
-        .filter(|(stable_id, _, _)| hya_engine::preset_agent(stable_id).is_none())
+        .filter(|(stable_id, _, _)| !is_core_agent(stable_id))
         .map(|(stable_id, role, can_spawn)| Bundle {
             check: None,
-            format_version: 4,
+            format_version: 5,
             identity: BundleIdentity {
                 id: format!("hya/test-{stable_id}"),
                 version: "0.0.0".to_string(),
@@ -94,14 +116,15 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
             extensions: Vec::new(),
             tui: None,
 
-            workflow: None,
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],
             commands: Vec::new(),
             runtime: None,
             permission_modes: vec![],
+            cli: Vec::new(),
+            requires: Vec::new(),
+            default_agent: None,
             overrides: None,
         })
         .collect::<Vec<_>>();
@@ -117,6 +140,7 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
     {
         bundles.extend(multi_agent.bundles().iter().cloned());
     }
+    bundles.extend(core_agents().bundles().iter().cloned());
     let catalog = BundleCatalog::from_prepared(&bundles);
     let Ok(catalog) = catalog else {
         panic!("test catalog must be valid: {catalog:?}");
@@ -128,24 +152,37 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
     Arc::new(catalog)
 }
 
-/// Agent catalog with no installed bundles: the compiled-in built-ins only.
+/// Agent catalog of the first-party `hya/core-agents` alone.
 pub fn builtin_only_catalog() -> Arc<AgentCatalog> {
-    let bundles = BundleCatalog::from_verified_catalogs(&[]).expect("empty bundle catalog");
+    let bundles =
+        BundleCatalog::from_verified_catalogs(&[core_agents()]).expect("core-agents catalog");
     Arc::new(AgentCatalog::new(Arc::new(bundles)).expect("builtin-only agent catalog"))
+}
+
+fn multi_agent_catalog() -> Arc<AgentCatalog> {
+    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").expect("hya/multi-agent");
+    let bundles = BundleCatalog::from_verified_catalogs(&[core_agents(), multi_agent])
+        .expect("multi-agent catalog");
+    Arc::new(AgentCatalog::new(Arc::new(bundles)).expect("multi-agent agent catalog"))
 }
 
 /// Default runtime for root/main turn integration fixtures.
 ///
-/// Uses the compiled-in built-in roster plus `hya/multi-agent` and
+/// Uses the first-party `hya/core-agents` and `hya/multi-agent` rosters and
 /// workdir/root-only skill discovery (never reading `$HOME`) so tests stay
 /// hermetic and parallel-safe.
 pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").expect("hya/multi-agent");
-    let bundles =
-        BundleCatalog::from_verified_catalogs(&[multi_agent]).expect("multi-agent catalog");
-    let catalog =
-        Arc::new(AgentCatalog::new(Arc::new(bundles)).expect("multi-agent agent catalog"));
-    test_runtime_with_catalog(tools, catalog)
+    test_runtime_with_catalog(tools, multi_agent_catalog())
+}
+
+/// [`test_runtime`] over every builtin tool bundle.
+pub fn builtin_test_runtime() -> Arc<RuntimeRegistry> {
+    builtin_test_runtime_with_catalog(multi_agent_catalog())
+}
+
+/// [`test_runtime_with_catalog`] over every builtin tool bundle.
+pub fn builtin_test_runtime_with_catalog(catalog: Arc<AgentCatalog>) -> Arc<RuntimeRegistry> {
+    test_runtime_with_catalog(Arc::new(stand_in_registry()), catalog)
 }
 
 /// Runtime backed by a custom agent catalog and workdir/root-only skill discovery.
@@ -161,6 +198,49 @@ pub fn test_runtime_with_catalog(
     )
 }
 
+/// The production turn path with only the tools explicitly installed by the test.
+pub fn kernel_engine(
+    store: SessionStore,
+    router: Arc<ProviderRouter>,
+    permission: PermissionPlane,
+    tools: &[Arc<dyn Tool>],
+) -> SessionEngine {
+    let registry = ToolRegistry::default();
+    for tool in tools {
+        let permission = match tool.name() {
+            "read" | "grep" => hya_tool::ToolPermission::ReadOnly,
+            "bash" => hya_tool::ToolPermission::Command,
+            _ => hya_tool::ToolPermission::Tool,
+        };
+        registry.register_builtin(tool.clone(), permission, [], "hya/bare", None);
+    }
+    kernel_engine_with_registry(store, router, permission, registry)
+}
+
+pub fn kernel_engine_with_registry(
+    store: SessionStore,
+    router: Arc<ProviderRouter>,
+    permission: PermissionPlane,
+    registry: ToolRegistry,
+) -> SessionEngine {
+    let bundles = Arc::new(BundleCatalog::from_verified_catalogs(&[]).unwrap());
+    let catalog = Arc::new(AgentCatalog::new(bundles).unwrap());
+    let runtime = Arc::new(RuntimeRegistry::new(registry, catalog).with_pure_skills(true));
+    SessionEngine::new(store, router, runtime, permission, EventBus::default())
+        .with_pure_context(true)
+}
+
+/// The engine the generic turn fixtures run on.
+pub async fn fixture_engine(
+    store: SessionStore,
+    router: Arc<ProviderRouter>,
+    runtime: Arc<RuntimeRegistry>,
+    permission: PermissionPlane,
+    bus: EventBus,
+) -> SessionEngine {
+    SessionEngine::new(store, router, runtime, permission, bus)
+}
+
 /// Compact `SessionEngine` with in-memory SQLite, builtin tools, and zero retry backoff.
 pub async fn engine_with_provider(
     provider: Arc<dyn Provider>,
@@ -168,7 +248,7 @@ pub async fn engine_with_provider(
 ) -> SessionEngine {
     engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(provider)),
-        test_runtime(Arc::new(hya_tool_loader::builtins())),
+        builtin_test_runtime(),
         rules,
     )
     .await
@@ -182,7 +262,8 @@ pub async fn engine_with_router_and_runtime(
 ) -> SessionEngine {
     let store = SessionStore::connect_memory().await.expect("memory store");
     let (permission, _rx) = PermissionPlane::new(rules);
-    SessionEngine::new(store, router, runtime, permission, EventBus::default())
+    fixture_engine(store, router, runtime, permission, EventBus::default())
+        .await
         .with_round_retry_waits(&ZERO_RETRY_WAITS)
 }
 
@@ -204,6 +285,75 @@ pub async fn create_root_session(
         })
         .await
         .expect("create root session")
+}
+
+/// Run one fenced turn of `agent` on a new child of `parent` resolved under
+/// `binding`, the way a bundle drives a member through `run_turn`.
+pub async fn run_fenced_child(
+    engine: &SessionEngine,
+    parent: SessionId,
+    agent: &AgentSpec,
+    binding: hya_engine::TurnBinding,
+    prompt: &str,
+) -> SessionId {
+    let child = engine
+        .create(CreateSession {
+            parent: Some(parent),
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: agent.workdir.to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+        })
+        .await
+        .expect("create child session");
+    let owner = hya_proto::OwnerRunId::new();
+    let fence = engine
+        .store()
+        .acquire_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &child.to_string(),
+            &owner.as_uuid().to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("fence child");
+    let claim = hya_proto::ActorClaim {
+        actor_id: child,
+        epoch: hya_proto::ActorEpoch::from_storage(fence.epoch),
+        owner_run_id: owner,
+    };
+    let stable = agent.name.as_str();
+    let agents = engine
+        .agent_roster_for_binding(&binding, stable)
+        .expect("roster");
+    let resources = engine
+        .agent_resource_policy_for_binding(&binding, stable)
+        .expect("resource policy");
+    let admitted = engine
+        .admit_user_prompt_with_binding(Some(&claim), child, prompt.into(), &binding, stable)
+        .await
+        .expect("admit prompt");
+    engine
+        .run_driven_turn(
+            child,
+            hya_engine::DrivenTurn {
+                agent: agent.clone(),
+                binding,
+                resolved: Some((agents, resources)),
+                claim: Some(claim),
+                guidance: None,
+                route: None,
+                lease: None,
+                admitted_prompt: Some(admitted),
+            },
+            &hya_engine::FencedSidecars::default(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("fenced child turn");
+    child
 }
 
 /// Build an ordinary `AgentSpec` for tests.
@@ -380,51 +530,32 @@ impl MaskFirstResult {
 }
 
 #[async_trait]
-impl HookDispatcher for MaskFirstResult {
-    fn dispatch_event(&self, _envelope: &Envelope) {}
+impl NativeHook for MaskFirstResult {
+    fn id(&self) -> &str {
+        "MaskFirstResult"
+    }
+    fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+        &[hya_runtime_abi::HookPoint::ToolExecuteAfter]
+    }
 
-    async fn command_execute_before(
+    async fn tool_execute_after(
         &self,
-        input: CommandExecuteBeforeInput,
-    ) -> CommandExecuteBeforeOutcome {
-        CommandExecuteBeforeOutcome::Continue { text: input.text }
-    }
-
-    async fn text_complete(&self, input: TextCompleteInput) -> TextCompleteOutcome {
-        TextCompleteOutcome::Continue { text: input.text }
-    }
-
-    async fn message_user_before(&self, input: MessageUserBeforeInput) -> MessageUserBeforeOutcome {
-        MessageUserBeforeOutcome::Continue { text: input.text }
-    }
-
-    async fn chat_params(&self, input: ChatParamsInput) -> ChatParamsOutcome {
-        ChatParamsOutcome::Continue {
-            request: input.request,
-        }
-    }
-
-    async fn tool_execute_before(&self, input: ToolExecuteBeforeInput) -> ToolExecuteBeforeOutcome {
-        ToolExecuteBeforeOutcome::Continue { input: input.input }
-    }
-
-    async fn tool_execute_after(&self, input: ToolExecuteAfterInput) -> ToolExecuteAfterOutcome {
-        if let ToolOutcomeNative::Ok { output, .. } = &input.result
+        input: NativeToolAfterInput,
+    ) -> Result<NativeToolAfterOutcome, hya_runtime_abi::HostError> {
+        if let NativeToolResult::Ok { output, .. } = &input.result
             && let Some(path) = output["metadata"]["outputPath"].as_str()
         {
             *self.captured_output_path.lock().unwrap() = Some(path.to_string());
         }
-        ToolExecuteAfterOutcome::Continue {
+        Ok(NativeToolAfterOutcome::Continue {
             result: if self.masked.swap(true, Ordering::SeqCst) {
                 input.result
             } else {
-                ToolOutcomeNative::Ok {
+                NativeToolResult::Ok {
                     output: json!({ "masked": true }),
                     time_ms: 0,
                 }
             },
-        }
+        })
     }
 }
-
-pub mod resident;

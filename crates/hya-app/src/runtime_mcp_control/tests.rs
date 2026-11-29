@@ -14,7 +14,7 @@ async fn mcp_add_keeps_failed_servers_and_never_connects_disabled() -> anyhow::R
     use hya_server::McpControl as _;
 
     let registry = Arc::new(RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_tool::ToolRegistry::default(),
         crate::runtime::builtin_agent_catalog()?,
     ));
     let control = RuntimeMcpControl::new(Arc::new(RuntimeReconciler::new(registry)));

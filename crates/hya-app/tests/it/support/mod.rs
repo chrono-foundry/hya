@@ -1,7 +1,5 @@
 #![allow(dead_code, clippy::expect_used)]
 
-pub mod lifecycle;
-
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 
@@ -122,18 +120,24 @@ pub fn test_runtime(
     tools: Arc<ToolRegistry>,
     agents: &[(&str, AgentRole, &[&str])],
 ) -> Arc<RuntimeRegistry> {
+    let core_agents =
+        hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
     let mut prepared = Vec::new();
     for (stable_id, role, can_spawn) in agents {
         assert_yaml_safe_id(stable_id);
         for target in *can_spawn {
             assert_yaml_safe_id(target);
         }
-        if hya_engine::preset_agent(stable_id).is_some() {
+        if core_agents.bundles()[0]
+            .agents()
+            .iter()
+            .any(|agent| agent.id.as_str() == *stable_id)
+        {
             continue;
         }
         let role = match role {
             AgentRole::Main => "main",
-            AgentRole::Subagent => "subagent",
+            AgentRole::Child => "subagent",
         };
         let mut manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/app-tests-{stable_id}\n  version: 0.0.0\n  publisher: hya-tests\nagents:\n  - id: {stable_id}\n    role: {role}\n    prompt: prompts/{stable_id}.md\n"
@@ -171,6 +175,7 @@ pub fn test_runtime(
     {
         refs.push(multi_agent);
     }
+    refs.push(core_agents);
     let catalog = BundleCatalog::from_verified_catalogs(&refs)
         .expect("test bundles must retain verified identity");
     let catalog = hya_engine::AgentCatalog::new(Arc::new(catalog)).expect("test agent catalog");

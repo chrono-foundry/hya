@@ -330,7 +330,7 @@ Live stream across all sessions of a directory scope.
 
 ## Service `Files`
 
-Filesystem reads for frontends (tree views, editors, go-to-symbol).
+Filesystem reads for frontends (tree views, editors).
 
 | RPC | HTTP | gRPC | Request | Response |
 |---|---|---|---|---|
@@ -338,7 +338,6 @@ Filesystem reads for frontends (tree views, editors, go-to-symbol).
 | `ListDirectory` | `GET /v2/fs/list` | `hya.v2.Files.ListDirectory` | `ListDirectoryRequest` | `ListDirectoryResponse` |
 | `FindFiles` | `GET /v2/fs/find` | `hya.v2.Files.FindFiles` | `FindFilesRequest` | `FindFilesResponse` |
 | `SearchText` | `GET /v2/fs/search` | `hya.v2.Files.SearchText` | `SearchTextRequest` | `SearchTextResponse` |
-| `SearchSymbols` | `GET /v2/fs/symbols` | `hya.v2.Files.SearchSymbols` | `SearchSymbolsRequest` | `SearchSymbolsResponse` |
 
 ### `Files.ReadFile`
 
@@ -358,11 +357,6 @@ Find files by glob-ish name pattern.
 ### `Files.SearchText`
 
 Full-text search across files (ripgrep-backed).
-
-
-### `Files.SearchSymbols`
-
-Symbol search (definitions) across the directory.
 
 
 ## Service `Interactions`
@@ -1363,7 +1357,6 @@ What a bundle contributes, by id.
 | `skills` (2) | `repeated string` |  |
 | `tools` (3) | `repeated string` |  |
 | `mcp_servers` (4) | `repeated string` |  |
-| `workflows` (5) | `repeated string` |  |
 | `permission_modes` (6) | `repeated string` |  |
 | `apis` (7) | `repeated string` |  |
 | `hooks` (8) | `uint32` |  |
@@ -1707,7 +1700,7 @@ Pagination outcome attached to every paginated response.
 |---|---|---|
 | `directory` (1) | `string` | Ignored: this rpc does not depend on a directory. |
 | `since_seq` (2) | `uint64` | Skip durable events with `seq` at or below this watermark. Live-only frames (`seq = 0`) are always delivered. No history is replayed. |
-| `interactions_only` (3) | `bool` | Deliver only interaction and session-list frames: the live interaction frames (`permissionRequested`, `questionRequested`, `interactionResolved`) of every session, the process-wide `catalogUpdated` and `projectsUpdated` notices, and the session-list frames of root sessions — durable `sessionStarted` and `sessionUpdated` (title, agent, model, permission mode, archived), live `sessionUpdated.busy`, live `sessionDeleted`, and durable `extensionEvent` notices for team-root lifecycle transitions. Every other engine event (text, tools, messages, and any child session's list changes) is skipped. A `resync` frame means session-list frames were lost: list the sessions again. For a client that follows one session on its session stream and needs only the asks of the others and live session and Project lists. |
+| `interactions_only` (3) | `bool` | Deliver only interaction and session-list frames: the live interaction frames (`permissionRequested`, `questionRequested`, `interactionResolved`) of every session, the process-wide `catalogUpdated` and `projectsUpdated` notices, and the session-list frames of root sessions — durable `sessionStarted` and `sessionUpdated` (title, agent, model, permission mode, archived), live `sessionUpdated.busy`, live `sessionDeleted`, and durable `extensionEvent` notices of root sessions (a bundle's facts there, such as a team member archived or revived). Every other engine event (text, tools, messages, and any child session's list changes) is skipped. A `resync` frame means session-list frames were lost: list the sessions again. For a client that follows one session on its session stream and needs only the asks of the others and live session and Project lists. |
 
 ### `StreamFrame`
 
@@ -2081,33 +2074,6 @@ One text search match.
 | Field | Type | Description |
 |---|---|---|
 | `matches` (1) | `repeated TextMatch` | Matches in path order. |
-
-### `SearchSymbolsRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute). Required: without one the rpc fails with invalid_argument (the backend has no working directory of its own). |
-| `query` (2) | `string` | Symbol name query. |
-| `limit` (3) | `uint32` | Maximum symbols to return; 0 uses the server default. |
-
-### `Symbol`
-
-One discovered symbol.
-
-| Field | Type | Description |
-|---|---|---|
-| `path` (1) | `string` | Relative file path. |
-| `name` (2) | `string` | Symbol name. |
-| `kind` (3) | `SymbolKind` | Symbol kind. |
-| `line_number` (4) | `uint32` | 1-based line number. |
-
-### `SearchSymbolsResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `symbols` (1) | `repeated Symbol` | Symbols matching the query. |
 
 ### `Interaction`
 
@@ -2606,7 +2572,6 @@ One-round-trip startup snapshot for frontends.
 | `tools` (8) | `repeated ToolSummary` | Tool catalog including hidden aliases for completion UIs. |
 | `interactions` (9) | `repeated Interaction` | Pending permission/question requests across sessions. |
 | `saved_rules` (10) | `repeated SavedRule` | Saved permission rules. |
-| `formatter_available` (11) | `bool` | Formatter availability advertised to the frontend. |
 | `sessions_cursor` (12) | `string` | Cursor for the session list; fetch sessions with `Session.List`. |
 | `context_files` (13) | `repeated ContextFile` | `AGENTS.md` files a full-mode session in this directory reads into its initial context, parent first (from the directory up to `$HOME`). Empty without a directory scope and with `hya serve --pure`. |
 
@@ -3417,18 +3382,6 @@ Kind of a directory entry.
 | `DIR_ENTRY_KIND_FILE` | 1 | A regular file. |
 | `DIR_ENTRY_KIND_DIRECTORY` | 2 | A subdirectory. |
 | `DIR_ENTRY_KIND_SYMLINK` | 3 | A symbolic link. |
-
-### `SymbolKind`
-
-Kind of a discovered symbol.
-
-| Value | Number | Description |
-|---|---|---|
-| `SYMBOL_KIND_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
-| `SYMBOL_KIND_FUNCTION` | 1 | A function definition. |
-| `SYMBOL_KIND_TYPE` | 2 | A type, struct, or class definition. |
-| `SYMBOL_KIND_MODULE` | 3 | A module or namespace. |
-| `SYMBOL_KIND_OTHER` | 4 | Anything else. |
 
 ### `InteractionType`
 

@@ -1,0 +1,105 @@
+//! Inert stand-ins for first-party bundle tools. A test that needs a tool by
+//! name, with the permission, aliases, view flags, and prompt line its bundle
+//! declares, registers one of these instead of loading the bundle's library.
+//! Shared by the unit tests (`crate::test_support`) and `tests/it/support`.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use hya_proto::{ToolName, ToolSchema};
+use hya_tool::{
+    AliasVisibility, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolViewFlags,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+struct Descriptor {
+    name: String,
+    description: String,
+    permission: ToolPermission,
+    #[serde(default)]
+    aliases: Vec<Alias>,
+    #[serde(default)]
+    view: ToolViewFlags,
+    #[serde(default)]
+    prompt_hint: Option<String>,
+    #[serde(default)]
+    parameters: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Alias {
+    name: String,
+    visibility: AliasVisibility,
+}
+
+/// The first-party tools whose implementation ends the turn (a behaviour,
+/// not a descriptor field).
+const TURN_ENDING_TOOLS: [&str; 1] = ["report"];
+
+/// A tool that answers every call with `{"stand_in": <name>}`.
+struct StandIn(ToolSchema);
+
+#[async_trait]
+impl Tool for StandIn {
+    fn name(&self) -> &str {
+        self.0.name.as_str()
+    }
+
+    fn schema(&self) -> ToolSchema {
+        self.0.clone()
+    }
+
+    fn ends_turn(&self) -> bool {
+        TURN_ENDING_TOOLS.contains(&self.name())
+    }
+
+    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
+        Ok(json!({ "stand_in": self.0.name.as_str() }))
+    }
+}
+
+/// The standard registry plus a stand-in for every tool the first-party
+/// bundles `ids` declare that it does not already hold.
+pub fn standard_with_stand_ins(ids: &[&'static str]) -> ToolRegistry {
+    let registry = hya_core::kernel::tools::standard_registry();
+    for id in ids {
+        let catalog = hya_bundle::first_party_bundle(id)
+            .unwrap_or_else(|error| panic!("first-party {id}: {error}"));
+        for resource in catalog.bundles().iter().flat_map(|bundle| bundle.tools()) {
+            let descriptor: Descriptor = serde_json::from_str(&resource.content)
+                .unwrap_or_else(|error| panic!("{id} tool {}: {error}", resource.local_id));
+            if registry.resolve(&descriptor.name).is_some() {
+                continue;
+            }
+            let schema = ToolSchema {
+                name: ToolName::new(descriptor.name.clone()),
+                description: descriptor.description,
+                input_schema: descriptor
+                    .parameters
+                    .unwrap_or_else(|| json!({ "type": "object" })),
+                output_schema: None,
+            };
+            registry.register_builtin(
+                Arc::new(StandIn(schema)),
+                descriptor.permission,
+                descriptor
+                    .aliases
+                    .iter()
+                    .map(|alias| (alias.name.as_str(), alias.visibility)),
+                id,
+                descriptor.prompt_hint.as_deref(),
+            );
+            registry.set_view_flags(&descriptor.name, descriptor.view);
+        }
+    }
+    registry
+}
+
+/// [`standard_with_stand_ins`] over every first-party bundle.
+pub fn stand_in_registry() -> ToolRegistry {
+    standard_with_stand_ins(hya_bundle::FIRST_PARTY_BUNDLES)
+}

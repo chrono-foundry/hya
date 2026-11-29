@@ -10,8 +10,9 @@ impl RuntimeCandidate {
     /// - MCP sources must publish exactly `mcp__<server>__<local>` with valid
     ///   tokens;
     /// - canonical names must be unique across sources (hard error);
-    /// - the protected bare name `read` can never be claimed or masked by a
-    ///   contributed alias (hard error);
+    /// - a protected name (kernel-reserved, the standard `read`, or a builtin
+    ///   whose descriptor declares `protected`) can never be claimed or masked
+    ///   by a contributed alias (hard error);
     /// - any other alias collision — with a built-in canonical name, another
     ///   source's canonical name, or another source's alias — becomes an
     ///   explicit mask instead of an error. A source always beats a built-in
@@ -72,6 +73,7 @@ impl RuntimeCandidate {
             (source_rank, label.clone())
         };
 
+        let tools = self.tools.snapshot();
         let replaced: BTreeSet<String> = sources.iter().map(|s| s.id.to_string()).collect();
         let mut conflicts: Vec<String> = Vec::new();
         // Canonical name → owning source label, for hard duplicate detection
@@ -131,7 +133,7 @@ impl RuntimeCandidate {
                 }
                 canonical_owner.insert(name.to_string(), label.clone());
                 for alias in &export.aliases {
-                    if hya_tool_loader::is_protected_tool_name(alias) {
+                    if tools.is_protected(alias) {
                         conflicts.push(format!(
                             "source {label}: protected tool `{alias}` cannot be masked; \
                              the alias is rejected"
@@ -188,9 +190,7 @@ impl RuntimeCandidate {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let tool_canonicals: BTreeSet<String> = self
-            .tools
-            .snapshot()
+        let tool_canonicals: BTreeSet<String> = tools
             .canonical_tools()
             .into_iter()
             .map(|(name, _)| name)

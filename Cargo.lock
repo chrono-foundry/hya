@@ -1295,10 +1295,13 @@ dependencies = [
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
+ "rand_core 0.9.5",
  "serde",
  "serde_json",
+ "serde_norway",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1323,21 +1326,12 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "http-body-util",
- "hya-agent-channels",
  "hya-api",
  "hya-bundle",
  "hya-child-io",
- "hya-coding-extras",
- "hya-coding-extras-core",
  "hya-core",
  "hya-engine",
- "hya-goal",
- "hya-hashline",
- "hya-loop",
  "hya-mcp",
- "hya-multi-agent",
- "hya-network",
- "hya-plan",
  "hya-plugin",
  "hya-proto",
  "hya-provider",
@@ -1347,8 +1341,6 @@ dependencies = [
  "hya-tool",
  "hya-tool-loader",
  "hya-version",
- "hya-workflow-bundle",
- "hya-workflow-bundle-core",
  "libc",
  "libsqlite3-sys",
  "rand_core 0.9.5",
@@ -1366,6 +1358,7 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1417,7 +1410,6 @@ dependencies = [
  "base64 0.22.1",
  "hya-proto",
  "hya-version",
- "hya-workflow",
  "serde",
  "serde_json",
  "serde_norway",
@@ -1434,6 +1426,16 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "hya-cli-driver-example"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-runtime-abi",
+ "serde_json",
  "tokio-util",
 ]
 
@@ -1460,6 +1462,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "similar",
+ "thiserror 1.0.69",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1470,11 +1473,16 @@ name = "hya-compaction"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "futures",
  "hya-bundle",
  "hya-context",
+ "hya-engine",
  "hya-proto",
+ "hya-provider",
  "hya-runtime-abi",
+ "hya-store",
  "hya-tool",
+ "hya-tool-loader",
  "serde",
  "serde_json",
  "tokio",
@@ -1498,17 +1506,12 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
- "hya-bundle",
- "hya-coding-extras",
- "hya-compaction",
  "hya-context",
- "hya-hashline",
  "hya-proto",
  "hya-provider",
  "hya-runtime-abi",
  "hya-store",
  "hya-tool",
- "hya-tool-loader",
  "image",
  "libc",
  "notify",
@@ -1535,7 +1538,6 @@ dependencies = [
  "hya-proto",
  "hya-sdk",
  "hya-store",
- "hya-tool",
  "libc",
  "rcgen",
  "reqwest",
@@ -1555,26 +1557,14 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
- "hya-agent-channels",
- "hya-agent-channels-core",
  "hya-bundle",
- "hya-coding-extras",
- "hya-coding-extras-core",
- "hya-compaction",
  "hya-context",
  "hya-core",
- "hya-hashline",
- "hya-multi-agent",
- "hya-multi-agent-core",
- "hya-network",
- "hya-plan",
  "hya-proto",
  "hya-provider",
  "hya-runtime-abi",
  "hya-store",
  "hya-tool",
- "hya-tool-loader",
- "hya-workflow-bundle",
  "libc",
  "serde",
  "serde_json",
@@ -1610,9 +1600,11 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "hya-engine",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
+ "hya-tool-loader",
  "image",
  "libc",
  "regex",
@@ -1671,7 +1663,6 @@ dependencies = [
  "hya-bundle",
  "hya-proto",
  "hya-store",
- "hya-tool",
  "hya-version",
  "serde",
  "serde_json",
@@ -1686,11 +1677,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-mini-agents-example"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-runtime-abi",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hya-multi-agent"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "axum 0.7.9",
+ "futures",
+ "http-body-util",
+ "hya-agent-channels",
+ "hya-api",
+ "hya-app",
+ "hya-bundle",
+ "hya-coding-extras",
+ "hya-engine",
+ "hya-hashline",
  "hya-multi-agent-core",
+ "hya-plugin",
+ "hya-proto",
+ "hya-provider",
  "hya-runtime-abi",
+ "hya-server",
+ "hya-store",
+ "hya-tool",
+ "hya-workflow",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tower",
 ]
 
 [[package]]
@@ -1698,6 +1723,7 @@ name = "hya-multi-agent-core"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "futures",
  "hya-bundle",
  "hya-proto",
  "hya-runtime-abi",
@@ -1706,6 +1732,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1732,9 +1760,14 @@ name = "hya-plan"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "hya-bundle",
+ "hya-engine",
  "hya-proto",
+ "hya-provider",
  "hya-runtime-abi",
+ "hya-store",
  "hya-tool",
+ "hya-tool-loader",
  "serde",
  "serde_json",
  "tokio",
@@ -1869,7 +1902,6 @@ dependencies = [
  "hya-server",
  "hya-store",
  "hya-tool",
- "hya-tool-loader",
  "pbjson-types",
  "reqwest",
  "serde",
@@ -1944,20 +1976,9 @@ name = "hya-tool"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "futures",
- "hya-agent-channels",
- "hya-coding-extras",
- "hya-context",
- "hya-hashline",
- "hya-multi-agent",
- "hya-network",
- "hya-plan",
  "hya-proto",
- "hya-runtime-abi",
  "hya-tool-error",
- "hya-tool-loader",
  "hya-version",
- "hya-workflow-bundle",
  "image",
  "libc",
  "regex",
@@ -1984,21 +2005,12 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
- "hya-agent-channels",
  "hya-bundle",
- "hya-coding-extras",
  "hya-context",
- "hya-goal",
- "hya-hashline",
- "hya-loop",
- "hya-multi-agent",
- "hya-network",
- "hya-plan",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
  "hya-tool-error",
- "hya-workflow-bundle",
  "libc",
  "serde",
  "serde_json",
@@ -2025,24 +2037,12 @@ version = "0.0.0"
 name = "hya-workflow"
 version = "0.0.0"
 dependencies = [
- "hya-proto",
- "serde",
- "serde_ignored",
- "serde_norway",
- "sha2",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "hya-workflow-bundle"
-version = "0.0.0"
-dependencies = [
  "hya-runtime-abi",
- "hya-workflow-bundle-core",
+ "hya-workflow-core",
 ]
 
 [[package]]
-name = "hya-workflow-bundle-core"
+name = "hya-workflow-core"
 version = "0.0.0"
 dependencies = [
  "async-trait",
@@ -2051,14 +2051,16 @@ dependencies = [
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
- "hya-workflow",
  "serde",
+ "serde_ignored",
  "serde_json",
+ "serde_norway",
  "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4360,7 +4362,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.5",
@@ -5150,9 +5151,9 @@ dependencies = [
  "hya-provider",
  "hya-store",
  "hya-tool",
- "hya-tool-loader",
  "hya-version",
  "pbjson-build",
+ "proc-macro2",
  "prost",
  "prost-types",
  "protoc-bin-vendored",

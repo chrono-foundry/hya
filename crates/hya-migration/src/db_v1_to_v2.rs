@@ -14,9 +14,6 @@ use std::time::Duration;
 
 use hya_proto::{Event, SessionId, now_millis};
 use hya_store::SessionStore;
-use hya_tool::extension::{
-    BUNDLE_CHANNELS, BUNDLE_COMPACTION, BUNDLE_MULTI_AGENT, BUNDLE_WORKFLOW,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -27,6 +24,11 @@ use crate::backup::{
     atomic_swap_file, remove_sqlite_sidecars, sqlite_sidecar_paths, unique_temp_path,
 };
 use crate::error::{MigrationError, Result};
+
+/// Bundle owning the v2 mail and channel events.
+const BUNDLE_CHANNELS: &str = "hya/agent-channels";
+/// Bundle owning the v2 team, member, and handoff events.
+const BUNDLE_MULTI_AGENT: &str = "hya/multi-agent";
 
 /// Status of `sessions.db` returned by [`check_db`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,14 +101,14 @@ pub struct DbMigrationReport {
 #[must_use]
 pub fn legacy_event_bundle(event_type: &str) -> Option<&'static str> {
     match event_type {
-        "context_evicted" | "context_status" => Some(BUNDLE_COMPACTION),
+        "context_evicted" | "context_status" => Some("hya/compaction"),
         "workflow_selected"
         | "workflow_run_started"
         | "workflow_stage_started"
         | "workflow_stage_member_linked"
         | "workflow_stage_route_outcome"
         | "workflow_stage_finished"
-        | "workflow_run_finished" => Some(BUNDLE_WORKFLOW),
+        | "workflow_run_finished" => Some("hya/workflow"),
         "mail_sent" | "channel_joined" | "channel_created" | "mail_consumed" => {
             Some(BUNDLE_CHANNELS)
         }
@@ -818,13 +820,14 @@ async fn run_db_migration(
             let claim_key = decode_session_id_blob(&actor_blob)?;
             let root_str = decode_session_id_blob(&root_blob)?;
             let owner = decode_owner_run_id_blob(&owner_blob)?;
-            let metadata = json!({ "root_session_id": root_str }).to_string();
+            let metadata =
+                json!({ "root_session_id": root_str, "holder": BUNDLE_MULTI_AGENT }).to_string();
 
             sqlx::query(
                 "INSERT OR REPLACE INTO bundle_claim (bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at, state)
                  VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
             )
-            .bind(BUNDLE_MULTI_AGENT)
+            .bind(hya_proto::SESSION_FENCE_CLAIMS)
             .bind(&claim_key)
             .bind(&owner)
             .bind(epoch)
@@ -1145,7 +1148,8 @@ async fn run_db_migration(
     ];
     if claims_migrated > 0 {
         notes.push(format!(
-            "migrated {claims_migrated} `resident_actor_claim` row(s) to `bundle_claim` (`{BUNDLE_MULTI_AGENT}`)"
+            "migrated {claims_migrated} `resident_actor_claim` row(s) to `bundle_claim` (`{}`)",
+            hya_proto::SESSION_FENCE_CLAIMS
         ));
     }
 

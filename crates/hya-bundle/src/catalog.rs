@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    Bundle, BundleError, PreparedAgent, PreparedCatalog, PreparedChannelTemplate, PreparedResource,
-    PreparedWorkflow, prepare::validate_hook_local_id,
+    Bundle, BundleError, PreparedAgent, PreparedCatalog, PreparedResource,
+    prepare::validate_hook_local_id,
 };
 
 const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identity/v1";
@@ -44,8 +44,6 @@ impl ExportKind {
 pub struct BundleCatalog {
     bundles: Vec<Arc<Bundle>>,
     agents: BTreeMap<String, (usize, usize)>,
-    workflows: BTreeMap<String, (usize, usize)>,
-    workflow_names: BTreeMap<String, Vec<(usize, usize)>>,
     resources: BTreeMap<(ExportKind, String), (usize, usize)>,
     local_resources: BTreeMap<(String, ExportKind, String), String>,
     semantic_identity_v1: Option<Vec<u8>>,
@@ -54,8 +52,9 @@ pub struct BundleCatalog {
 impl BundleCatalog {
     /// Build a catalog by indexing already-prepared installable payloads.
     ///
-    /// Rejects duplicate bundle/Agent ids, namespace/alias collisions, and
-    /// unsupported hook declarations. Empty input is valid.
+    /// Rejects duplicate bundle/Agent ids, namespace/alias collisions, two
+    /// `default_agent` declarers, and unsupported hook declarations. Empty
+    /// input is valid.
     pub fn from_prepared(bundles: &[Bundle]) -> Result<Self, BundleError> {
         Self::from_shared(bundles.iter().cloned().map(Arc::new).collect())
     }
@@ -64,19 +63,27 @@ impl BundleCatalog {
         let mut catalog = Self {
             bundles,
             agents: BTreeMap::new(),
-            workflows: BTreeMap::new(),
-            workflow_names: BTreeMap::new(),
             resources: BTreeMap::new(),
             local_resources: BTreeMap::new(),
             semantic_identity_v1: None,
         };
         let mut bundle_ids = BTreeSet::new();
         let mut stable_agent_ids = BTreeSet::new();
+        let mut default_agent_bundle: Option<&str> = None;
         for (bundle_index, bundle) in catalog.bundles.iter().enumerate() {
             if !bundle_ids.insert(bundle.identity().id.as_str()) {
                 return Err(BundleError::DuplicateBundleId {
                     bundle_id: bundle.identity().id.clone(),
                 });
+            }
+            if bundle.default_agent().is_some() {
+                if let Some(first) = default_agent_bundle {
+                    return Err(BundleError::DuplicateDefaultAgent {
+                        first: first.to_string(),
+                        second: bundle.identity().id.clone(),
+                    });
+                }
+                default_agent_bundle = Some(bundle.identity().id.as_str());
             }
             for (agent_index, agent) in bundle.agents().iter().enumerate() {
                 if !stable_agent_ids.insert(agent.id.as_str()) {
@@ -99,24 +106,6 @@ impl BundleCatalog {
                         });
                     }
                 }
-            }
-            if let Some(workflow) = bundle.workflow() {
-                let qualified = format!("bundle:{}/workflow/{}", bundle.identity().id, workflow.id);
-                if catalog
-                    .workflows
-                    .insert(qualified.clone(), (bundle_index, 0))
-                    .is_some()
-                {
-                    return Err(BundleError::NamespaceCollision {
-                        bundle_id: bundle.identity().id.clone(),
-                        name: qualified,
-                    });
-                }
-                catalog
-                    .workflow_names
-                    .entry(workflow.id.clone())
-                    .or_default()
-                    .push((bundle_index, 0));
             }
             for kind in [
                 ExportKind::Tool,
@@ -202,37 +191,6 @@ impl BundleCatalog {
             bundle.identity().id.as_str(),
             bundle.agents().get(agent_index)?,
         ))
-    }
-
-    /// All channel templates declared by one bundle, or an empty slice when absent.
-    #[must_use]
-    pub fn channels_for_bundle(&self, bundle_id: &str) -> &[PreparedChannelTemplate] {
-        self.bundles
-            .iter()
-            .find(|bundle| bundle.identity().id == bundle_id)
-            .map_or(&[], |bundle| bundle.channels())
-    }
-
-    /// Resolve a Workflow by its exact qualified id or an unambiguous bare id.
-    #[must_use]
-    pub fn resolve_workflow(&self, reference: &str) -> Option<&PreparedWorkflow> {
-        self.resolve_workflow_entry(reference)
-            .map(|(_, workflow)| workflow)
-    }
-
-    /// Like [`Self::resolve_workflow`], also returning the owning bundle id.
-    #[must_use]
-    pub fn resolve_workflow_entry(&self, reference: &str) -> Option<(&str, &PreparedWorkflow)> {
-        let slot = if reference.starts_with("bundle:") {
-            self.workflows.get(reference).copied()
-        } else {
-            self.workflow_names
-                .get(reference)
-                .filter(|candidates| candidates.len() == 1)
-                .and_then(|candidates| candidates.first().copied())
-        }?;
-        let bundle = self.bundles.get(slot.0)?;
-        Some((bundle.identity().id.as_str(), bundle.workflow()?))
     }
 
     /// All prepared resources of `kind` for `bundle_id`, if that bundle exists.

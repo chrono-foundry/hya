@@ -1,5 +1,6 @@
 import { HOOK_METHODS, isHookParams } from "./wire.gen"
 import { runStdio } from "./stdio"
+import { isRecord } from "./validate"
 export { readLines } from "./stdio"
 /**
  * NDJSON JSON-RPC stdio runtime for the Claude adapter.
@@ -9,7 +10,7 @@ export { readLines } from "./stdio"
  * Claude Code shell commands and translating their decisions.
  */
 
-import { claudeHookPayload, claudeToolName, matcherMatches, runClaudeHookCommand, toolDecisionFromClaudeStdout } from "./hooks"
+import { claudeHookPayload, claudeToolName, matcherMatches, runClaudeHookCommand, SPAWN_POINT, toolDecisionFromClaudeStdout } from "./hooks"
 import { handleInitialize, PROTOCOL_VERSION } from "./initialize"
 import {
   ERROR_CODES,
@@ -37,7 +38,7 @@ const METHOD_TOOL_EXECUTE_AFTER = HOOK_METHODS.ToolExecuteAfter
 const METHOD_COMPACTION_BEFORE = HOOK_METHODS.CompactionBefore
 const METHOD_SESSION_START = HOOK_METHODS.SessionStart
 const METHOD_SESSION_END = HOOK_METHODS.SessionEnd
-const METHOD_AGENT_SPAWN = HOOK_METHODS.AgentSpawn
+const METHOD_SPAWN_POINT = `hook/${SPAWN_POINT}`
 
 /** Dispatch one parsed request or notification. */
 export function handleRequest(
@@ -45,7 +46,7 @@ export function handleRequest(
   context: RequestContext,
 ): Promise<HandledRequest> | HandledRequest {
   if (request.id === undefined) {
-    if (request.method === METHOD_SESSION_START || request.method === METHOD_SESSION_END || request.method === METHOD_AGENT_SPAWN) {
+    if (request.method === METHOD_SESSION_START || request.method === METHOD_SESSION_END) {
       return handleObservation(request.method, request.params, context)
     }
     return { response: "", shouldExit: false }
@@ -60,9 +61,14 @@ function handleRequestWithResponse(
   switch (request.method) {
     case METHOD_SESSION_START:
     case METHOD_SESSION_END:
-    case METHOD_AGENT_SPAWN:
       return handleObservation(request.method, request.params, context).then(() => ({
         response: okResponse(request.id, {}), shouldExit: false,
+      }))
+    case METHOD_SPAWN_POINT:
+      // An observer of the declared point answers nothing, so every
+      // subscriber is reached.
+      return handleSpawn(request.params, context).then(() => ({
+        response: okResponse(request.id, null), shouldExit: false,
       }))
     case METHOD_INITIALIZE:
       return handleInitialize(request, context)
@@ -102,20 +108,32 @@ async function handleObservation(
   params: unknown,
   context: RequestContext,
 ): Promise<HandledRequest> {
-  const wireName = method.slice("hook/".length) as "session.start" | "session.end" | "agent.spawn"
+  const wireName = method.slice("hook/".length) as "session.start" | "session.end"
   if (context.translation === undefined || !isHookParams(wireName, params)) {
     return { response: "", shouldExit: false }
   }
-  const groups = context.translation.hookGroups[wireName] ?? []
-  const record = params
-  for (const group of groups) {
+  for (const group of context.translation.hookGroups[wireName] ?? []) {
     for (const hook of group.commands) {
       await runClaudeHookCommand(hook, claudeHookPayload(wireName, {
-        session: "session" in record ? record.session : record.parent,
+        session: params.session,
       }), context.bundleRoot)
     }
   }
   return { response: "", shouldExit: false }
+}
+
+/** `SubagentStart` for `hya/multi-agent:spawn` `{parent, child}`, run on the parent. */
+async function handleSpawn(params: unknown, context: RequestContext): Promise<void> {
+  if (context.translation === undefined || !isRecord(params) || typeof params["parent"] !== "string") {
+    return
+  }
+  for (const group of context.translation.hookGroups[SPAWN_POINT] ?? []) {
+    for (const hook of group.commands) {
+      await runClaudeHookCommand(hook, claudeHookPayload(SPAWN_POINT, {
+        session: params["parent"],
+      }), context.bundleRoot)
+    }
+  }
 }
 
 async function handleCompactionBefore(

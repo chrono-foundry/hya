@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 pub enum AgentRole {
     /// Shown as a primary/main agent in selectors (`selector_mode` → `"primary"`).
     Main,
-    /// Shown as a subagent-only entry (`selector_mode` → `"subagent"`).
-    Subagent,
+    /// A child-only entry: spawned by another agent, not offered as a
+    /// primary (manifest value and `selector_mode` `"subagent"`).
+    #[serde(rename = "subagent")]
+    Child,
 }
 
 impl AgentRole {
@@ -27,7 +29,7 @@ impl AgentRole {
     pub const fn selector_mode(self) -> &'static str {
         match self {
             Self::Main => "primary",
-            Self::Subagent => "subagent",
+            Self::Child => "subagent",
         }
     }
 }
@@ -109,6 +111,9 @@ pub struct ResourceView {
     pub namespace: Option<String>,
 }
 
+/// `can_spawn` entry that, alone, grants every non-private agent of the catalog.
+pub const SPAWN_ANY_AGENT: &str = "*";
+
 /// One prepared Agent: id, prompt material, spawn graph, and resource view.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -133,7 +138,8 @@ pub struct PreparedAgent {
     pub workdir: Option<String>,
     /// Per-agent allow/deny/alias resource view.
     pub resource_view: ResourceView,
-    /// Stable agent ids this agent is allowed to spawn.
+    /// Stable agent ids this agent is allowed to spawn, or only
+    /// [`SPAWN_ANY_AGENT`] for every non-private agent of the catalog.
     pub can_spawn: Vec<AgentName>,
     /// Excluded from ordinary selection and spawn; workflows and explicit grants may use it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -146,99 +152,6 @@ pub struct PreparedAgent {
     pub handoff: HandoffPolicy,
     /// Hook resource refs selected for this agent (exact-path join at activation).
     pub hook_refs: Vec<String>,
-}
-
-/// Runtime channel topology represented by a declarative template.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChannelTemplateKind {
-    /// One leader and its direct reports on the existing group broadcast pipe.
-    Unit,
-    /// The existing vertical direct-message pair between parent and child.
-    ParentDm,
-}
-
-/// Participant topology role used by a channel template.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChannelParticipantRole {
-    /// Leader of the unit that owns a group channel.
-    UnitLeader,
-    /// Direct reports in the unit that owns a group channel.
-    DirectReports,
-    /// Parent endpoint of a vertical DM.
-    Parent,
-    /// Child endpoint of a vertical DM.
-    Child,
-}
-
-/// A local Agent definition or topology role selected by a channel template.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PreparedChannelParticipant {
-    /// One Agent declared in the same Bundle.
-    Agent {
-        /// Manifest-local Agent id.
-        agent: String,
-    },
-    /// A runtime topology role.
-    Role {
-        /// Role resolved when the engine creates a concrete channel.
-        role: ChannelParticipantRole,
-    },
-}
-
-/// Capability ceiling declared by a channel template.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChannelCapability {
-    /// Send ordinary mail through the channel.
-    Send,
-    /// Submit a terminal child report through the parent-child DM.
-    Report,
-    /// Surface unread channel mail as an in-turn steer.
-    Steer,
-    /// Deliver follow-up work after a member turn.
-    FollowUp,
-    /// Wake or deliver mail to resident members.
-    ResidentMail,
-}
-
-/// Runtime hierarchy fence for a channel template.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChannelScope {
-    /// A leader and its direct reports.
-    Unit,
-    /// One parent-child edge.
-    Vertical,
-}
-
-/// Durable lifetime supported by the current event-sourced mailbox.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChannelRetention {
-    /// Retain events for the lifetime of the team session, including archive/revival.
-    TeamSession,
-}
-
-/// Prepared policy/template used to mint runtime channels later.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreparedChannelTemplate {
-    /// Stable bundle-local template id; never a runtime channel id.
-    pub id: String,
-    /// Supported runtime topology.
-    pub kind: ChannelTemplateKind,
-    /// Local Agent or topology-role selectors.
-    pub participants: Vec<PreparedChannelParticipant>,
-    /// Restrictive capability ceiling. Empty denies every optional capability.
-    #[serde(default)]
-    pub capabilities: Vec<ChannelCapability>,
-    /// Hierarchy boundary enforced by the runtime.
-    pub scope: ChannelScope,
-    /// Event retention contract.
-    pub retention: ChannelRetention,
 }
 
 /// One tool/skill/mcp/hook/extension resource with embedded content and digests.
@@ -405,7 +318,7 @@ pub struct PreparedRuntime {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
-    /// Prepared-document format version (currently `4`).
+    /// Prepared-document format version (currently `5`).
     pub format_version: u32,
     /// Bundle identity block.
     pub identity: BundleIdentity,
@@ -418,15 +331,16 @@ pub struct Bundle {
     /// Target bundle identity overridden by this bundle (e.g. `hya/bare`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<String>,
+    /// Bundles that must be enabled with this one, sorted and unique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// This bundle's Agent that becomes the default primary agent while it is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<AgentName>,
     /// Digest of this bundle's canonical content for integrity checks.
     pub digest: String,
     /// All Agents this bundle defines.
     pub agents: Vec<PreparedAgent>,
-    /// Optional compiled Workflow.
-    pub workflow: Option<PreparedWorkflow>,
-    /// Declarative channel templates; concrete ids remain runtime-minted event facts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub channels: Vec<PreparedChannelTemplate>,
     /// Prepared tool resources.
     pub tools: Vec<PreparedResource>,
     /// Prepared Skill resources.
@@ -454,22 +368,9 @@ pub struct Bundle {
     pub apis: Vec<PreparedApi>,
     /// Permission modes owned by this bundle.
     pub permission_modes: Vec<PreparedPermissionMode>,
-}
-
-/// One compiled Workflow source retained in a prepared Bundle.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreparedWorkflow {
-    /// Manifest-local Workflow identifier.
-    pub id: String,
-    /// Canonical source path inside the bundle.
-    pub source_path: String,
-    /// Complete UTF-8 Workflow Markdown source.
-    pub source: String,
-    /// SHA-256 (hex) digest of the complete source bytes.
-    pub source_digest: String,
-    /// Hex digest of the normalized `hya-workflow` compiler revision.
-    pub compiler_revision: String,
+    /// `hya` CLI commands this bundle contributes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli: Vec<crate::cli::CliCommand>,
 }
 
 /// Validated bundle-owned TUI entrypoint and requested frontend capabilities.
@@ -509,14 +410,6 @@ impl Bundle {
     /// Published Agents.
     pub fn agents(&self) -> &[PreparedAgent] {
         &self.agents
-    }
-    /// Channel templates.
-    pub fn channels(&self) -> &[PreparedChannelTemplate] {
-        &self.channels
-    }
-    /// Compiled Workflow, if declared.
-    pub fn workflow(&self) -> Option<&PreparedWorkflow> {
-        self.workflow.as_ref()
     }
     /// Frontend extension, if declared.
     pub fn tui(&self) -> Option<&PreparedTuiExtension> {
@@ -565,9 +458,24 @@ impl Bundle {
     pub fn runtime(&self) -> Option<&PreparedRuntime> {
         self.runtime.as_ref()
     }
+    /// `hya` CLI commands this bundle contributes.
+    #[must_use]
+    pub fn cli(&self) -> &[crate::cli::CliCommand] {
+        &self.cli
+    }
     /// Target bundle identity overridden by this bundle, if declared.
     pub fn overrides(&self) -> Option<&str> {
         self.overrides.as_deref()
+    }
+    /// Bundles that must be enabled with this one.
+    #[must_use]
+    pub fn requires(&self) -> &[String] {
+        &self.requires
+    }
+    /// This bundle's default primary Agent, if declared.
+    #[must_use]
+    pub fn default_agent(&self) -> Option<&AgentName> {
+        self.default_agent.as_ref()
     }
 }
 
@@ -716,8 +624,6 @@ pub struct PreparedBundleIndex {
     pub digest: String,
     /// Stable ids of all Agents this bundle exports.
     pub agent_ids: Vec<AgentName>,
-    /// Local ids of all Workflows this bundle exports (zero or one).
-    pub workflow_ids: Vec<String>,
 }
 
 /// One decoded Bundle with derived runtime lookups and its canonical stored bytes.

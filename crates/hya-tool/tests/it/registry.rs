@@ -1,21 +1,21 @@
 //! Registry invariants: canonical names, hidden aliases, bundle ownership,
-//! namespacing, `wait` override precedence, output spill, and native ABI replacement.
+//! protected names, namespacing, and output spill.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{SessionId, ToolName, ToolSchema};
+use hya_proto::{ToolName, ToolSchema};
 use hya_tool::handle::ArtifactStore;
 use hya_tool::{
-    DuplicateName, LifecyclePlane, LifecycleRequest, MAX_TOOL_OUTPUT_CHARS, Tool, ToolCtx,
-    ToolError, ToolPermission, ToolRegistry, ToolResultPolicy, WaitOutcome, WaitWake,
-    cap_tool_output_spilling, namespace_of, namespaced_name,
+    AliasVisibility, DuplicateName, MAX_TOOL_OUTPUT_CHARS, Tool, ToolCtx, ToolError,
+    ToolPermission, ToolRegistry, ToolResultPolicy, cap_tool_output_spilling, namespace_of,
+    namespaced_name,
 };
 use serde_json::{Value, json};
 
-use crate::common::{TempDirGuard, ctx_with, tempdir};
+use crate::common::{TempDirGuard, tempdir};
 
 struct NamedTestTool(&'static str);
 
@@ -39,42 +39,62 @@ impl Tool for NamedTestTool {
     }
 }
 
+/// A registry with three builtins: `peek` (read-only, hidden alias `glance`),
+/// `fetch_url` (hidden alias `fetch`), and `run` (command), all from `acme/tools`.
+fn builtin_registry() -> ToolRegistry {
+    let registry = ToolRegistry::default();
+    for (name, permission, aliases) in [
+        ("peek", ToolPermission::ReadOnly, ["glance"].as_slice()),
+        ("fetch_url", ToolPermission::Tool, ["fetch"].as_slice()),
+        ("run", ToolPermission::Command, [].as_slice()),
+    ] {
+        registry.register_builtin(
+            Arc::new(NamedTestTool(name)),
+            permission,
+            aliases
+                .iter()
+                .map(|alias| (*alias, AliasVisibility::Hidden)),
+            "acme/tools",
+            None,
+        );
+    }
+    registry
+}
+
 #[test]
 fn registry_rejects_duplicates_hides_aliases_and_freezes_snapshots() {
-    let registry = hya_tool_loader::builtins();
-    assert!(registry.register(Arc::new(NamedTestTool("read"))).is_err());
+    let registry = builtin_registry();
+    assert!(registry.register(Arc::new(NamedTestTool("peek"))).is_err());
     assert!(
         registry
-            .get("read")
-            .unwrap()
-            .schema()
-            .description
-            .starts_with("Read a file or directory's contents.")
+            .register(Arc::new(NamedTestTool("glance")))
+            .is_err()
     );
+    for reserved in hya_tool::RESERVED_KERNEL_TOOLS {
+        assert!(
+            registry
+                .register(Arc::new(NamedTestTool(reserved)))
+                .is_err()
+        );
+    }
 
     let visible: Vec<_> = registry
         .schemas()
         .into_iter()
         .map(|s| s.name.as_str().to_string())
         .collect();
-    for (canonical, alias) in [
-        ("webfetch", "fetch"),
-        ("websearch", "search"),
-        ("ask_user", "question"),
-        ("apply_patch", "patch"),
-        ("plan_exit", "plan"),
-    ] {
-        assert!(registry.get(canonical).is_some(), "{canonical} missing");
-        assert!(registry.get(alias).is_some(), "{alias} missing");
+    for (canonical, alias) in [("peek", "glance"), ("fetch_url", "fetch")] {
+        assert_eq!(registry.get(alias).unwrap().name(), canonical);
         assert!(visible.iter().any(|n| n == canonical), "{canonical} hidden");
         assert!(visible.iter().all(|n| n != alias), "{alias} leaked");
     }
 
     let frozen = registry.snapshot();
-    registry.remove("websearch");
-    assert!(registry.get("websearch").is_none());
-    assert!(registry.get("search").is_none());
-    assert!(frozen.resolve("websearch").is_some());
+    registry.remove("fetch_url");
+    assert!(registry.get("fetch_url").is_none());
+    assert!(registry.get("fetch").is_none());
+    assert!(frozen.resolve("fetch").is_some());
+    assert_eq!(frozen.aliases_for_canonical("fetch_url"), ["fetch"]);
 
     registry
         .register_with_permission(Arc::new(NamedTestTool("late_tool")), ToolPermission::Mcp)
@@ -88,21 +108,25 @@ fn registry_rejects_duplicates_hides_aliases_and_freezes_snapshots() {
 
 #[test]
 fn dispatch_identity_and_permission_metadata_resolution() {
-    let first = hya_tool_loader::builtins().snapshot();
-    let second = hya_tool_loader::builtins().snapshot();
+    let first = builtin_registry().snapshot();
+    let second = builtin_registry().snapshot();
     let canonical_names: Vec<_> = first
         .canonical_tools()
         .into_iter()
         .map(|(n, _)| n)
         .collect();
-    assert_eq!(canonical_names.len(), 23);
+    assert_eq!(canonical_names.len(), 3);
     for name in &canonical_names {
         let a = first.dispatch_identity_v1(name).expect("builtin identity");
         assert_eq!(Some(a), second.dispatch_identity_v1(name));
         assert_ne!(a, [0_u8; 32]);
     }
+    assert_ne!(
+        first.dispatch_identity_v1("peek"),
+        first.dispatch_identity_v1("run")
+    );
 
-    let registry = hya_tool_loader::builtins();
+    let registry = builtin_registry();
     registry
         .register_with_permission(
             Arc::new(NamedTestTool("unidentified")),
@@ -125,33 +149,27 @@ fn dispatch_identity_and_permission_metadata_resolution() {
     assert_eq!(registry.snapshot().dispatch_identity_v1("identified"), None);
     assert_eq!(snap.dispatch_identity_v1("identified"), Some([0x42_u8; 32]));
 
-    for name in [
-        "read",
-        "ls",
-        "glob",
-        "find",
-        "grep",
-        "lsp",
-        "list_agents",
-        "list_channel",
-        "search_agent",
+    for (name, permission) in [
+        ("peek", ToolPermission::ReadOnly),
+        ("glance", ToolPermission::ReadOnly),
+        ("fetch", ToolPermission::Tool),
+        ("run", ToolPermission::Command),
     ] {
         assert_eq!(
             registry.resolve(name).unwrap().permission,
-            ToolPermission::ReadOnly
+            permission,
+            "{name}"
         );
     }
-    assert_eq!(
-        registry.resolve("task").unwrap().permission,
-        ToolPermission::Task
+    assert_eq!(registry.resolve("fetch").unwrap().tool.name(), "fetch_url");
+    assert!(
+        registry
+            .resolve("run")
+            .unwrap()
+            .invocation(&json!({}))
+            .is_err(),
+        "a command tool needs a string command"
     );
-    assert_eq!(
-        registry.resolve("write").unwrap().permission,
-        ToolPermission::Tool
-    );
-    let alias = registry.resolve("fetch").unwrap();
-    assert_eq!(alias.tool.name(), "webfetch");
-    assert_eq!(alias.permission, ToolPermission::Tool);
 
     registry
         .register(Arc::new(NamedTestTool("mcp__looks_like_mcp")))
@@ -191,7 +209,7 @@ fn namespaced_names_compose_validate_and_register() {
         );
     }
 
-    let registry = hya_tool_loader::builtins();
+    let registry = builtin_registry();
     registry
         .register_with_permission(Arc::new(NamedTestTool("alpha__read")), ToolPermission::Tool)
         .unwrap();
@@ -205,117 +223,75 @@ fn namespaced_names_compose_validate_and_register() {
 }
 
 #[test]
-fn builtin_bundle_ownership_and_removed_kill_tool() {
-    let registry = hya_tool_loader::builtins();
-    for (bundle, names) in [
-        ("hya/hashline", ["read", "write", "edit", "grep"].as_slice()),
-        (
-            "hya/coding-extras",
-            [
-                "ls",
-                "glob",
-                "find",
-                "apply_patch",
-                "ask_user",
-                "lsp",
-                "project_activity",
-            ]
-            .as_slice(),
-        ),
-        (
-            "hya/multi-agent",
-            ["list_agents", "task", "search_agent", "archive"].as_slice(),
-        ),
-        ("hya/workflow", ["workflow"].as_slice()),
-        ("hya/plan", ["plan_exit"].as_slice()),
-        ("hya/network", ["webfetch", "websearch"].as_slice()),
-        (
-            "hya/agent-channels",
-            ["send", "list_channel", "report", "wait"].as_slice(),
-        ),
-    ] {
-        for name in names {
-            assert_eq!(registry.builtin_bundle_origin(name), Some(bundle), "{name}");
-        }
+fn origin_protected_and_override_records_follow_the_entry() {
+    let registry = builtin_registry();
+    registry.set_protected("peek");
+    registry.set_overrides("peek", "hya/bare");
+    let frozen = registry.snapshot();
+    assert_eq!(registry.builtin_bundle_origin("peek"), Some("acme/tools"));
+    assert_eq!(
+        registry.declared_override("peek").as_deref(),
+        Some("hya/bare")
+    );
+    assert!(frozen.is_protected("peek"));
+    assert!(!frozen.is_protected("run"));
+    // Kernel-reserved names and the standard `read` are protected unregistered.
+    for always in ["read", "todo", "rewrite"] {
+        assert!(frozen.is_protected(always), "{always}");
     }
 
-    assert!(registry.resolve("kill").is_none());
-    let archive = registry.resolve("archive").expect("archive registered");
-    assert_eq!(archive.permission, ToolPermission::Task);
-    let schema = serde_json::to_string(&archive.tool.schema()).unwrap_or_default();
-    assert!(schema.contains("\"target\"") && schema.contains("wakes it again"));
+    let copy = ToolRegistry::from_snapshot(&frozen);
+    assert!(copy.logically_matches(&frozen));
+    copy.set_overrides("run", "acme/other");
+    assert!(!copy.logically_matches(&frozen));
+
+    registry.remove("peek");
+    assert_eq!(registry.builtin_bundle_origin("peek"), None);
+    assert_eq!(registry.declared_override("peek"), None);
+    assert!(!registry.snapshot().is_protected("peek"));
+    assert!(frozen.is_protected("peek"));
 }
 
-async fn requested_mail_wake(registry: &ToolRegistry) -> bool {
-    let tool = registry.get("wait").expect("wait registered");
-    let (plane, mut rx) = LifecyclePlane::new();
-    let ctx = ctx_with(vec![], std::path::PathBuf::from("."))
-        .with_extension(plane.for_session(SessionId::new()));
-    let call = tokio::spawn(async move { tool.execute(&ctx, json!({"timeout_secs": 5})).await });
-    let Some(LifecycleRequest::Wait { spec, reply, .. }) = rx.recv().await else {
-        panic!("wait must send lifecycle wait request");
+#[test]
+fn prompt_lines_and_file_operations_rules_are_recorded_with_registration() {
+    let alpha: Arc<dyn Tool> = Arc::new(NamedTestTool("alpha"));
+    let beta: Arc<dyn Tool> = Arc::new(NamedTestTool("beta"));
+    let build = |line: &str, rule: &str| {
+        let registry = ToolRegistry::default();
+        registry.register_builtin(
+            Arc::clone(&alpha),
+            ToolPermission::Tool,
+            [],
+            "acme/alpha",
+            Some(line),
+        );
+        registry.register_builtin(
+            Arc::clone(&beta),
+            ToolPermission::Tool,
+            [],
+            "acme/alpha",
+            None,
+        );
+        registry.add_file_operations_rule(vec!["alpha".to_string()], rule);
+        registry
     };
-    reply
-        .send(Ok(WaitOutcome {
-            woke_by: WaitWake::NothingToWaitFor,
-            finished: Vec::new(),
-            already_finished: Vec::new(),
-            running: Vec::new(),
-            mail: Vec::new(),
-            more_mail: false,
-            waited_ms: 0,
-        }))
-        .unwrap();
-    let result = call.await.unwrap().unwrap();
-    assert_eq!(result["metadata"]["woke_by"], "nothing_to_wait_for");
-    spec.wake_on_mail
-}
+    let frozen = build("do alpha", "Use alpha").snapshot();
+    assert_eq!(frozen.prompt_line("alpha"), Some("do alpha"));
+    assert_eq!(frozen.prompt_line("beta"), None);
+    assert_eq!(
+        frozen.file_operations_rule(|t| t == "alpha"),
+        Some("Use alpha")
+    );
+    assert_eq!(frozen.file_operations_rule(|t| t == "beta"), None);
 
-#[tokio::test]
-async fn wait_override_selects_mail_aware_or_member_only_variant() {
-    let full = hya_tool_loader::builtins();
-    assert_eq!(
-        full.builtin_bundle_origin("wait"),
-        Some("hya/agent-channels")
-    );
-    assert_eq!(
-        full.resolve("wait").unwrap().permission,
-        ToolPermission::ReadOnly
-    );
-    assert!(
-        full.resolve("wait")
-            .unwrap()
-            .tool
-            .schema()
-            .description
-            .contains("mail arrives")
-    );
-    assert_eq!(
-        full.schemas()
-            .iter()
-            .filter(|s| s.name.as_str() == "wait")
-            .count(),
-        1
-    );
-    assert!(requested_mail_wake(&full).await);
+    let copy = ToolRegistry::from_snapshot(&frozen);
+    assert!(copy.logically_matches(&frozen));
+    copy.remove("alpha");
+    assert_eq!(copy.snapshot().prompt_line("alpha"), None);
 
-    let without_channels = hya_tool_loader::from_tool_families(&[
-        "hya/coding-extras",
-        "hya/multi-agent",
-        "hya/network",
-    ]);
-    assert!(without_channels.get("send").is_none());
-    assert_eq!(
-        without_channels.builtin_bundle_origin("wait"),
-        Some("hya/multi-agent")
-    );
-    assert!(!requested_mail_wake(&without_channels).await);
-
-    let channel_only = hya_tool_loader::from_tool_families(&["hya/agent-channels"]);
-    assert_eq!(
-        channel_only.builtin_bundle_origin("wait"),
-        Some("hya/agent-channels")
-    );
+    assert!(build("do alpha", "Use alpha").logically_matches(&frozen));
+    assert!(!build("do alpha differently", "Use alpha").logically_matches(&frozen));
+    assert!(!build("do alpha", "Use beta").logically_matches(&frozen));
 }
 
 #[test]
@@ -365,91 +341,4 @@ fn output_spill_bounds_default_leaves_small_and_coding_untouched() {
     assert_eq!(std::fs::read_to_string(spill_dir.join(id)).unwrap(), body);
     assert!(notice.contains("\nHEAD_LINE\n") && notice.ends_with("\nTAIL_LINE"));
     assert!(notice.chars().count() <= MAX_TOOL_OUTPUT_CHARS + 200);
-}
-
-#[cfg(unix)]
-#[test]
-fn replacement_child() {
-    let Ok(mode) = std::env::var("HYA_REPLACEMENT_TEST") else {
-        return;
-    };
-    if mode == "wrong" {
-        let panic =
-            std::panic::catch_unwind(|| hya_tool_loader::from_tool_families(&["hya/multi-agent"]));
-        let error = panic.err().expect("wrong ABI must be rejected");
-        let message = error
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| error.downcast_ref::<&str>().copied())
-            .unwrap();
-        assert!(
-            message.contains("ABI") || message.contains("abi"),
-            "{message}"
-        );
-        return;
-    }
-    let registry = hya_tool_loader::from_tool_families(&["hya/multi-agent"]);
-    let tool = registry.resolve("list_agents").unwrap();
-    let ctx = ctx_with(vec![], std::env::current_dir().unwrap());
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let result = runtime
-        .block_on(tool.tool.execute(&ctx, json!({"nonce": 42})))
-        .unwrap();
-    assert_eq!(
-        result,
-        json!({"implementation": "replacement", "input": {"nonce": 42}})
-    );
-    hya_tool::deadline::install(std::time::Duration::from_secs(8));
-    let result = runtime
-        .block_on(tool.tool.execute(&ctx, json!({})))
-        .unwrap();
-    assert_eq!(result["budgetSeconds"], 8);
-    assert_eq!(result["cappedSeconds"], hya_tool::deadline::MIN_TOOL_SECS);
-    let _ = hya_tool_loader::from_tool_families(&["hya/multi-agent"]);
-    assert_eq!(
-        registry.builtin_bundle_origin("list_agents"),
-        Some("hya/multi-agent")
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn native_family_can_be_replaced_and_wrong_abi_is_rejected() {
-    let executable = std::env::current_exe().unwrap();
-    let examples = executable
-        .ancestors()
-        .map(|directory| directory.join("examples"))
-        .find(|examples| examples.is_dir())
-        .expect("cargo test builds the cdylib examples");
-    let root = tempdir("replacement");
-    let _guard = TempDirGuard::new(&root);
-    for (mode, fixture) in [("valid", "replacement_tools"), ("wrong", "wrong_abi_tools")] {
-        let dir = root.join(mode);
-        std::fs::create_dir_all(&dir).unwrap();
-        let child = dir.join("replacement-test");
-        std::fs::copy(&executable, &child).unwrap();
-        let src = format!(
-            "{}{}{}",
-            std::env::consts::DLL_PREFIX,
-            fixture,
-            std::env::consts::DLL_SUFFIX
-        );
-        let dst = format!(
-            "{}hya_multi_agent{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        );
-        std::fs::copy(examples.join(src), dir.join(dst)).expect("cdylib example exists");
-        let output = std::process::Command::new(child)
-            .args(["--exact", "registry::replacement_child", "--nocapture"])
-            .env("HYA_REPLACEMENT_TEST", mode)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{mode}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }

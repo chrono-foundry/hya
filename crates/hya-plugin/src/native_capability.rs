@@ -190,7 +190,8 @@ enum NativeResource {
     Path(String),
     Glob(String),
     Command(String),
-    Subagent(String),
+    #[serde(rename = "subagent")]
+    Agent(String),
     Url(String),
     WebSearch(String),
     Skill(String),
@@ -204,7 +205,7 @@ impl From<NativeResource> for Resource {
             NativeResource::Path(value) => Self::Path(value),
             NativeResource::Glob(value) => Self::Glob(value),
             NativeResource::Command(value) => Self::Command(value),
-            NativeResource::Subagent(value) => Self::Subagent(value),
+            NativeResource::Agent(value) => Self::Agent(value),
             NativeResource::Url(value) => Self::Url(value),
             NativeResource::WebSearch(value) => Self::WebSearch(value),
             NativeResource::Skill(value) => Self::Skill(value),

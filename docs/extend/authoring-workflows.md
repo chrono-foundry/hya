@@ -2,15 +2,15 @@
 
 Hya gives you three ways to build multi-step, verified agent automation:
 
-1. **Compiled Workflows (`*.hya.md`)** — Declarative Stage DAGs compiled by `hya-workflow` and executed on resident subagent sessions.
-2. **Goal & Loop Evaluators** — Custom judge models or plugin hooks (`goal.evaluate`, `loop.verifier`, `loop.planner`) for `hya -p` and `hya loop`.
+1. **Compiled Workflows (`*.hya.md`)** — Declarative Stage DAGs compiled and executed on resident subagent sessions by the `hya/workflow` bundle.
+2. **Goal & Loop Evaluators** — Custom judge models or hooks on the points `hya/goal` and `hya/loop` declare (`hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`) for `hya -p` and `hya loop`.
 3. **Orchestrator Workflow Programs** — Dynamic JavaScript coordination scripts run by the optional `hya-extra/orchestrator` bundle.
 
 ---
 
 ## 1. Authoring `*.hya.md` Workflows
 
-Place Workflow files in `<project>/.hya/workflows/*.hya.md`, `~/.config/hya/workflows/*.hya.md`, or package them inside a `Bundle` (`workflow:` key in `bundle.yaml`). Project files override user and bundle Workflows of the same `name`.
+Place Workflow files in `<project>/.hya/workflows/*.hya.md`, `~/.config/hya/workflows/*.hya.md`, or package them inside a `Bundle` (an `assets:` entry `{ id: <name>, path: workflows/<name>.hya.md }` in `bundle.yaml`). Project files override user and bundle Workflows of the same `name`.
 
 ### Complete example
 
@@ -105,7 +105,17 @@ nodes:
 
 ### Packaging a Workflow inside a `Bundle`
 
-To distribute a Workflow and its custom Agents together as a `.hyabundle`, declare `workflow:` alongside the exact reachable `agents:` closure in `bundle.yaml` (using `prompts/*.md` and `workflows/*.hya.md`). `hya_app::WorkflowControl` exposes list, info, select, run, and state across CLI, TUI (`session.updated` sync), and `/v1`. On restart, nonterminal runs whose owner died become `interrupted`, missing sources show `unavailable`, and edited revisions show `stale` until reselected.
+To distribute a Workflow and its custom Agents together as a `.hyabundle`, list the source under `assets:` with the Workflow's `name` as its `id` and `workflows/<name>.hya.md` as its path, and declare every Agent its stages use (and the Agents those can spawn) under `agents:`:
+
+```yaml
+agents:
+  - { id: release-planner, role: subagent, prompt: prompts/planner.md }
+  - { id: release-reviewer, role: subagent, prompt: prompts/reviewer.md }
+assets:
+  - { id: release, path: workflows/release.hya.md }
+```
+
+Installing the bundle does not compile the source. The `hya/workflow` bundle compiles it when it builds its catalog: a source that does not compile, whose `name` or path does not match its asset `id`, or that names an Agent the bundle does not define shows as an `INVALID:` row in `hya workflow list` and is refused by `info`, `use`, and `run` (`WorkflowControlError::InvalidSource`). The bundle's own `plan-impl-review` is compiled when the bundle registers, so a broken copy fails the bundle's load instead. The same `hya/workflow` control seam (`WorkflowControlError` codes) serves list, info, select, run, and state across the CLI, the TUI (`session.updated` sync), and the bundle's API. On restart, nonterminal runs whose owner died become `interrupted`, missing sources show `unavailable`, and edited revisions show `stale` until reselected.
 
 ---
 
@@ -114,8 +124,15 @@ To distribute a Workflow and its custom Agents together as a `.hyabundle`, decla
 When running `hya -p "<goal>"` or `hya loop`, the engine—never the worker—owns stop decisions (including iteration ceilings, stall guards, and `--until`/`--while` shell predicates).
 
 You can customize the intelligence behind evaluations in two ways:
-1. **Configure a judge model:** Pass `--evaluator-model provider/model` on the CLI or set `goal.evaluator_model` in `~/.config/hya/config.yaml`.
-2. **Write a plugin hook:** Register `goal.evaluate` (`{condition, transcript}` → `{outcome: "verdict", met, reason}`), `loop.verifier`, or `loop.planner` in a Bundle/Plugin process (see **[Plugins & Hooks](plugins-and-hooks.md)**).
+1. **Configure a judge model:** Pass `--evaluator-model provider/model` on the CLI, or set `goal.evaluator_model` in `~/.config/hya/bundles/hya%2Fgoal/config.yml` (goal mode) or `loop.evaluator_model` in `~/.config/hya/bundles/hya%2Floop/config.yml` (loop mode).
+2. **Write a hook:** Implement a declared hook point in a Bundle/Plugin process (see **[Plugins & Hooks](plugins-and-hooks.md)**):
+
+   | Point | Input | Reply (`null` defers to the next provider) |
+   | --- | --- | --- |
+   | `hya/goal:evaluate` | `{condition, transcript}` | `{met, reason}` |
+   | `hya/loop:verifier` | `{target, transcript}` | `{score, satisfied, evidence_quality, critical_gaps, iteration_summary, reason}` |
+   | `hya/loop:planner` | `{target, history, last, planner_notes}` | `{directive, continuity_brief, planner_notes, strategy_change, change_note}` |
+   | `hya/loop:should_stop` | `{target, transcript}` | `{stop, reason}`; `stop: true` ends the loop with `hya/loop:should_stop: <reason>` |
 
 ---
 

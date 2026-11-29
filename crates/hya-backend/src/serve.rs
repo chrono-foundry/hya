@@ -318,10 +318,7 @@ pub(crate) async fn serve_until(
     relay.shutdown().await;
     drop(lock);
     let mut runtime = drain_result.await.context("receive drain result")?;
-    let shutdown_result = runtime
-        .finish_shutdown()
-        .await
-        .context("shutdown spawn supervisor");
+    let shutdown_result = runtime.finish_shutdown().await.context("shutdown runtime");
     extra_result?;
     shutdown_result
 }

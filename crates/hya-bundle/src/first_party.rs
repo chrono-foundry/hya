@@ -35,10 +35,26 @@ pub const FIRST_PARTY_BUNDLES: &[&str] = &[
     "hya/compaction",
 ];
 
-/// First-party internal bundles under `bundles/builtin/`: native libraries that
-/// carry full-mode features out of the kernel (ADR-0033). Every entry is also in
-/// [`FIRST_PARTY_BUNDLES`]; bare mode loads none of them.
-pub const INTERNAL_BUNDLES: &[&str] = &["hya/compaction"];
+/// First-party bundles whose agents run on the full Harness plane
+/// (ADR-0012): they see project skills, Harness MCP, and plugin tools. Every
+/// other bundle's agents are clamped to the internal-public plane.
+pub const FULL_PLANE_BUNDLES: &[&str] = &["hya/core-agents", "hya/multi-agent", "hya/plan"];
+
+/// First-party bundles that are immutable trusted presets: an installed or
+/// project bundle cannot take their id, and they cannot be removed or
+/// disabled through the bundle registry. Every other first-party bundle can be
+/// overridden by an installed bundle of the same id.
+pub const PRESET_BUNDLES: &[&str] = &[
+    "hya/hashline",
+    "hya/coding-extras",
+    "hya/multi-agent",
+    "hya/network",
+    "hya/core-skills",
+    "hya/core-commands",
+    "hya/core-agents",
+    "hya/agent-channels",
+    "hya/compaction",
+];
 
 /// In-tree source groups searched for a first-party bundle directory.
 const SOURCE_GROUPS: &[&str] = &["builtin"];

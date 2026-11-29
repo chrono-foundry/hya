@@ -13,6 +13,6 @@ mod tests {
     #[test]
     fn cdylib_exports_match_core_registrations() {
         let state = Arc::new(hya_coding_extras_core::CodingExtrasState::new());
-        assert_eq!(hya_coding_extras_core::coding_extras_tools(state).len(), 7);
+        assert_eq!(hya_coding_extras_core::coding_extras_tools(state).len(), 6);
     }
 }

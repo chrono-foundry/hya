@@ -101,7 +101,7 @@ const NATIVE_BUNDLE_CRATES: [&str; 10] = [
     "hya-plan",
     "hya-goal",
     "hya-loop",
-    "hya-workflow-bundle",
+    "hya-workflow",
 ];
 
 /// Production dependencies the staged TUI must contain (besides its native package).

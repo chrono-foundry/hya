@@ -300,6 +300,10 @@ impl Default for OwnerRunId {
     }
 }
 
+/// `bundle_claim` namespace of session fences: an [`ActorClaim`] is the claim
+/// held under this id with its session id as the key.
+pub const SESSION_FENCE_CLAIMS: &str = "hya/session-fence";
+
 /// Internal, non-wire capability for one resident actor incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActorClaim {
@@ -335,7 +339,7 @@ impl OperationId {
         ))
     }
 
-    /// Underlying UUID used to derive durable Workflow identity.
+    /// Underlying UUID, for identities a bundle derives from this operation.
     #[must_use]
     pub fn as_uuid(&self) -> Uuid {
         self.0
@@ -348,37 +352,17 @@ impl std::fmt::Display for OperationId {
     }
 }
 
-uuid_id!(TeamRunId, "team", "Team-run identity (`team_` + UUIDv7).");
-uuid_id!(
-    WorkflowRunId,
-    "wfrun",
-    "Durable Workflow run identity (`wfrun_` + UUIDv7)."
-);
 uuid_id!(
     MemberId,
     "mbr",
     "Subagent member id on a parent log (`mbr_` + UUIDv7)."
 );
 
-const WORKFLOW_RUN_ID_NAMESPACE: Uuid = Uuid::from_u128(0x19aa_6124_335d_54fb_b7e1_c271_82d6_6638);
-
-impl WorkflowRunId {
-    /// Derive the single durable Workflow run id for one Tool operation.
-    #[must_use]
-    pub fn from_operation(operation: OperationId) -> Self {
-        Self::from_uuid(Uuid::new_v5(
-            &WORKFLOW_RUN_ID_NAMESPACE,
-            operation.as_uuid().as_bytes(),
-        ))
-    }
-}
 uuid_id!(
     ProjectId,
     "prj",
     "Project identity (`prj_` + UUIDv7): a named, ordered set of workspace roots (ADR-0024)."
 );
-uuid_id!(GoalId, "goal", "Goal-mode run id (`goal_` + UUIDv7).");
-uuid_id!(LoopRunId, "loop", "Loop-mode run id (`loop_` + UUIDv7).");
 uuid_id!(
     PermissionRequestId,
     "perm",

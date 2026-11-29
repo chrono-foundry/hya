@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use crate::common::{Scratch, TestResult, run_bounded, wait_until};
+use crate::common::{
+    Scratch, TestResult, assert_no_memory_fallback, create_db, run_bounded, wait_until,
+};
 
 const T10: Duration = Duration::from_secs(10);
 
@@ -93,11 +95,10 @@ fn stale_live_pid_is_never_signalled_and_readonly_never_creates_missing_db() -> 
         unrelated.0.try_wait()?.is_none(),
         "stop signalled an unrelated live process"
     );
-    assert!(
-        run(&s, &db, &["exec", "stale PID ignored"])?
-            .status
-            .success()
-    );
+    create_db(&db)?;
+    let exec = run(&s, &db, &["exec", "stale PID ignored"])?;
+    assert!(exec.status.success());
+    assert_no_memory_fallback("exec", &exec);
     Ok(())
 }
 
@@ -105,6 +106,7 @@ fn stale_live_pid_is_never_signalled_and_readonly_never_creates_missing_db() -> 
 fn an_unreaped_killed_owner_does_not_block_stop() -> TestResult {
     let s = Scratch::new("hya-own-zombie")?;
     let db = s.0.join("sessions.db");
+    create_db(&db)?;
     let mut srv = spawn_serve(&s, &db)?;
     wait_until("server.json", T10, || sidecar(&s, "server.json").exists())?;
     srv.0.kill()?;
@@ -120,11 +122,11 @@ fn an_unreaped_killed_owner_does_not_block_stop() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn concurrent_direct_writers_own_the_database_before_migration() -> TestResult {
+#[test]
+fn concurrent_direct_writers_own_the_database_before_migration() -> TestResult {
     let s = Scratch::new("hya-own-race")?;
     let db = s.0.join("sessions.db");
-    drop(hya_store::SessionStore::connect(&db.to_string_lossy()).await?);
+    create_db(&db)?;
     let mut blocker = block_migration(&db)?;
     let mut writers: Vec<Process> = (0..2)
         .map(|_| {
@@ -165,14 +167,14 @@ async fn concurrent_direct_writers_own_the_database_before_migration() -> TestRe
     Ok(())
 }
 
-#[tokio::test]
-async fn dangling_and_existing_symlinks_have_one_discoverable_owner() -> TestResult {
+#[test]
+fn dangling_and_existing_symlinks_have_one_discoverable_owner() -> TestResult {
     for existing in [false, true] {
         let s = Scratch::new("hya-own-symlink")?;
         let (db, alias) = (s.0.join("sessions.db"), s.0.join("alias.db"));
         std::os::unix::fs::symlink("sessions.db", &alias)?;
         if existing {
-            drop(hya_store::SessionStore::connect(&db.to_string_lossy()).await?);
+            create_db(&db)?;
         }
         let mut srv = spawn_serve(&s, &alias)?;
         wait_until("discovery", T10, || {
@@ -216,11 +218,11 @@ async fn dangling_and_existing_symlinks_have_one_discoverable_owner() -> TestRes
     Ok(())
 }
 
-#[tokio::test]
-async fn stop_notice_written_during_startup_keeps_its_reason() -> TestResult {
+#[test]
+fn stop_notice_written_during_startup_keeps_its_reason() -> TestResult {
     let s = Scratch::new("hya-own-stop-notice")?;
     let db = s.0.join("sessions.db");
-    drop(hya_store::SessionStore::connect(&db.to_string_lossy()).await?);
+    create_db(&db)?;
     let mut blocker = block_migration(&db)?;
     std::fs::write(sidecar(&s, "server.stop"), r#"{"pid":1,"reason":"stop"}"#)?;
     let mut srv = spawn_serve(&s, &db)?;

@@ -3,7 +3,8 @@
   "name": "task",
   "description": "Launch one or more subagents concurrently on independent tasks.",
   "permission": "task",
-  "prompt_hint": "start subagents on independent tasks",
+  "prompt_hint": "start subagents on independent tasks. A result marked running acknowledges launch: keep working while the children run, mail a child at its returned handle, and expect results later as mail.",
+  "view": { "inject": "spawn_rights" },
   "parameters": {
     "type": "object",
     "properties": {

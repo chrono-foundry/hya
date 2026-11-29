@@ -1,7 +1,8 @@
-//! Real-binary integration tests for `hya workflow`: offline fan-in run,
-//! cross-process durable Session handoff, and the shipped Argus WorkflowBundle.
-//! Pure input/revision parsing, output formatting, and read-only catalog scope
-//! resolution live in `src/workflow_cmd.rs` unit tests.
+//! Real-binary integration tests for `hya workflow` (contributed by
+//! `hya/workflow`): offline fan-in run, cross-process durable Session handoff,
+//! and the shipped Argus WorkflowBundle. Input/revision parsing, output
+//! formatting, and catalog scope resolution are unit tests of the bundle's
+//! `cli.rs`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,9 @@ use std::process::Output;
 use hya_bundle::{BundleSource, write_public_package};
 use serde_json::Value;
 
-use crate::common::{Scratch, TestResult, assert_success, combined_text};
+use crate::common::{
+    Scratch, TestResult, assert_no_memory_fallback, assert_success, combined_text, create_db,
+};
 
 const FAN_JOIN_WF: &str = "---\nkind: Workflow\nname: fan-join\ndescription: Two parallel branches joined.\ninputs:\n  topic: Subject.\nnodes:\n  branch-a: { agent: hya-scout, directive: 'alpha {{input.topic}}' }\n  branch-b: { agent: hya-task, directive: 'beta {{input.topic}}' }\n  merge: { agent: hya-task, directive: MERGED REPORT }\n---\nflowchart TD\n  branch-a & branch-b --> merge\n";
 const ECHO_WF: &str = "---\nkind: Workflow\nname: echo-input\ndescription: Echo.\ninputs:\n  v: Any value.\nnodes:\n  capture: { agent: hya-task, directive: 'captured={{input.v}}' }\n---\nflowchart TD\n  capture\n";
@@ -90,6 +93,7 @@ fn cli_use_run_and_state_share_durable_session_and_reject_bad_inputs() -> TestRe
     write_wf(&s, "echo-input.hya.md", ECHO_WF)?;
     write_wf(&s, "fan-join.hya.md", FAN_JOIN_WF)?;
     let db = s.0.join("sessions.db");
+    create_db(&db)?;
 
     let missing = wf(&s, Some(&db), &["run", "echo-input"])?;
     assert!(
@@ -105,6 +109,22 @@ fn cli_use_run_and_state_share_durable_session_and_reject_bad_inputs() -> TestRe
         !unknown.status.success()
             && combined_text(&unknown).contains("Workflow input `ghost` is not declared")
     );
+    let malformed = wf(&s, Some(&db), &["run", "echo-input", "--input", "v"])?;
+    assert!(
+        !malformed.status.success()
+            && combined_text(&malformed).contains("--input expects KEY=VALUE, got `v`")
+    );
+    let root_sessions = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let out = s.hya().args(["sessions", "--db"]).arg(&db).output()?;
+        assert_success("sessions", &out);
+        Ok(String::from_utf8(out.stdout)?
+            .lines()
+            .filter(|l| l.starts_with("hysec_"))
+            .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+            .collect())
+    };
+    // A rejected run leaves no empty Session behind.
+    assert_eq!(root_sessions()?, Vec::<String>::new());
 
     let init = wf(
         &s,
@@ -112,16 +132,14 @@ fn cli_use_run_and_state_share_durable_session_and_reject_bad_inputs() -> TestRe
         &["run", "echo-input", "--input", "v=a=b=c&d=e", "--json"],
     )?;
     assert_success("initial run", &init);
+    assert_no_memory_fallback("initial run", &init);
     assert!(!String::from_utf8(init.stdout)?.contains("a=b=c&d=e"));
 
-    let sess_out = s.hya().args(["sessions", "--db"]).arg(&db).output()?;
-    assert_success("sessions", &sess_out);
-    let sess_text = String::from_utf8(sess_out.stdout)?;
-    let session = sess_text
-        .lines()
-        .find(|l| l.starts_with("hysec_"))
-        .and_then(|l| l.split_whitespace().next())
-        .ok_or("missing root session")?;
+    let sessions = root_sessions()?;
+    let [session] = sessions.as_slice() else {
+        return Err(format!("expected one root session, got {sessions:?}").into());
+    };
+    let session = session.as_str();
 
     assert_eq!(
         wf_json(
@@ -216,15 +234,84 @@ fn cli_installs_and_runs_shipped_argus_workflowbundle() -> TestResult {
     Ok(())
 }
 
+/// `list` (`database: read`) resolves the database's Project from a
+/// subdirectory without claiming the database, and prints the scope's
+/// skipped bundles as `warning:` lines.
 #[test]
-fn cli_rejects_workflow_commands_in_bare_or_when_bundle_disabled() -> TestResult {
-    let s = Scratch::new("hya-wf-disabled")?;
-    let bare_out = s.hya().args(["--bare", "workflow", "list"]).output()?;
-    assert!(
-        !bare_out.status.success() && combined_text(&bare_out).contains("hya/workflow"),
-        "expected actionable --bare error, got:\n{}",
-        combined_text(&bare_out)
+fn list_reads_the_db_project_from_a_subdirectory_and_warns_about_broken_bundles() -> TestResult {
+    let s = Scratch::new("hya-wf-read")?;
+    write_wf(&s, "echo-input.hya.md", ECHO_WF)?;
+    let db = s.0.join("sessions.db");
+    create_db(&db)?;
+    // The in-process run registers a Project for the scratch directory.
+    let run = wf(&s, Some(&db), &["run", "echo-input", "--input", "v=1"])?;
+    assert_success("run", &run);
+    assert_no_memory_fallback("run", &run);
+    fs::create_dir_all(s.0.join(".hya/bundles/broken"))?;
+    fs::write(s.0.join(".hya/bundles/broken/bundle.yaml"), "kind: [\n")?;
+    // `list` loads no project plugins: neither a broken manifest's warning
+    // nor a spawned process.
+    fs::create_dir_all(s.0.join(".hya/plugins/bad"))?;
+    fs::write(s.0.join(".hya/plugins/bad/plugin.toml"), "id = [\n")?;
+    fs::create_dir_all(s.0.join(".hya/plugins/spy"))?;
+    let spawned = s.0.join("SPAWNED");
+    fs::write(
+        s.0.join(".hya/plugins/spy/plugin.toml"),
+        format!(
+            "id = \"spy\"\nkind = \"rust\"\ncommand = [\"sh\", \"-c\", \"touch '{}'; exit 1\"]\n",
+            spawned.display()
+        ),
+    )?;
+    let wal = s.0.join("sessions.db-wal");
+    for _ in 0..200 {
+        if !wal.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let before = fs::read(&db)?;
+    // The finished `run` leaves its released lock file behind.
+    let lock = s.0.join("sessions.db.runtime-owner.lock");
+    assert!(lock.exists());
+    fs::remove_file(&lock)?;
+    let sub = s.0.join("sub/dir");
+    fs::create_dir_all(&sub)?;
+    let out = s
+        .hya()
+        .current_dir(&sub)
+        .arg("--db")
+        .arg(&db)
+        .args(["workflow", "list"])
+        .output()?;
+    assert_success("list", &out);
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
     );
+    assert!(stdout.starts_with("echo-input\n"), "{stdout}");
+    assert!(
+        stderr.starts_with("warning: project bundle ")
+            && stderr.contains(".hya/bundles/broken: ")
+            && stderr.lines().count() == 1,
+        "{stderr}"
+    );
+    assert!(!spawned.exists(), "list spawned a project plugin");
+    assert_eq!(fs::read(&db)?, before, "list changed the database");
+    assert!(!lock.exists(), "list claimed the database");
+    Ok(())
+}
+
+/// `hya workflow` is `hya/workflow`'s contributed command: under `--bare` or
+/// with the bundle disabled it does not exist.
+#[test]
+fn workflow_is_an_unknown_command_in_bare_or_when_bundle_disabled() -> TestResult {
+    let s = Scratch::new("hya-wf-disabled")?;
+    let unknown = |out: &Output| {
+        out.status.code() == Some(2)
+            && String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand 'workflow'")
+    };
+    let bare_out = s.hya().args(["--bare", "workflow", "list"]).output()?;
+    assert!(unknown(&bare_out), "{}", combined_text(&bare_out));
 
     let cfg = s.0.join("config/hya");
     fs::create_dir_all(&cfg)?;
@@ -233,10 +320,6 @@ fn cli_rejects_workflow_commands_in_bare_or_when_bundle_disabled() -> TestResult
         "schema_version: 2\nbundles:\n  builtin:\n    profile: full\n    disable:\n      - hya/workflow\n",
     )?;
     let disabled_out = wf(&s, None, &["list"])?;
-    assert!(
-        !disabled_out.status.success() && combined_text(&disabled_out).contains("hya/workflow"),
-        "expected actionable disabled-bundle error, got:\n{}",
-        combined_text(&disabled_out)
-    );
+    assert!(unknown(&disabled_out), "{}", combined_text(&disabled_out));
     Ok(())
 }

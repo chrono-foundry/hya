@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hya_proto::Event;
 use hya_runtime_abi::{
     HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
     NativeToolResult,
@@ -17,12 +18,12 @@ pub const UNREAD_MAIL_STEER_HOOK_ID: &str = "unread-mail-steer";
 
 /// In-turn unread-mail steer hook running on `HookPoint::ToolExecuteAfter`.
 ///
-/// For any successful non-`wait` / non-`report` tool call where steering is not
-/// suppressed on the host (`report` latch or deferred steer), checks the
-/// session's durable team inbox past its acknowledged cursor, splices any
-/// policy-permitted `[NEW MAIL]` notice into the tool result, and stages the
-/// corresponding `mail_consumed` event on the host so the tool result and inbox
-/// acknowledgment commit atomically in one store transaction.
+/// For any successful tool call whose result the host lets take notices
+/// ([`NativeToolAfterInput::notices`]), checks the session's durable
+/// team inbox past its acknowledged cursor, splices any policy-permitted
+/// `[NEW MAIL]` notice into the tool result, and stages the `mail_consumed`
+/// event with the tool result so both commit in one store transaction. The
+/// host's mail watermark advances only after that commit.
 pub struct UnreadMailSteerHook {
     service: Arc<AgentChannelsService>,
 }
@@ -49,12 +50,6 @@ impl NativeHook for UnreadMailSteerHook {
         &self,
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
-        // `wait` owns its own inbox ack and `report` ends the turn immediately.
-        if input.tool == "wait" || input.tool == "report" {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: input.result,
-            });
-        }
         let NativeToolResult::Ok {
             mut output,
             time_ms,
@@ -64,25 +59,43 @@ impl NativeHook for UnreadMailSteerHook {
                 result: input.result,
             });
         };
+        if !input.notices {
+            return Ok(NativeToolAfterOutcome::Continue {
+                result: NativeToolResult::Ok { output, time_ms },
+            });
+        }
         let Ok(runtime) = self.service.runtime() else {
             return Ok(NativeToolAfterOutcome::Continue {
                 result: NativeToolResult::Ok { output, time_ms },
             });
         };
-        if runtime
-            .turn_runner()
-            .is_mail_steer_suppressed(input.session)
-        {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
-        }
         if let Some(prepared) =
             AgentChannelsService::prepare_unread_steer(runtime.as_ref(), input.session).await?
         {
-            runtime
-                .turn_runner()
-                .stage_mail_steer_ack(input.session, prepared.ack);
+            let Event::Extension {
+                session: root,
+                bundle,
+                kind,
+                payload,
+            } = prepared.ack
+            else {
+                return Err(HostError::Internal(
+                    "mail acknowledgement is not an extension event".into(),
+                ));
+            };
+            let notifier = Arc::clone(&runtime);
+            let (session, mark, incoming) =
+                (input.session, prepared.mark, prepared.consumed_incoming);
+            runtime.session_store().stage_extension_event(
+                input.session,
+                root,
+                &bundle,
+                &kind,
+                payload,
+                Some(Box::new(move || {
+                    crate::team_contract::mail_consumed(notifier.as_ref(), session, mark, incoming);
+                })),
+            )?;
             if let Some(notice) = prepared.notice {
                 append_steer_notice(&mut output, &notice);
             }

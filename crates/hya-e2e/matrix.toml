@@ -133,6 +133,24 @@ track = "P"
 path = "crates/hya-e2e/tests/it/p01_core_session.rs"
 
 [[scenario]]
+id = "T1.25"
+title = "full mode formats files after write/edit (hashline and standard) and apply_patch via hya/coding-extras; no external observation; nothing formats with it disabled"
+track = "P"
+path = "crates/hya-e2e/tests/it/p07_bundle_policies_and_extras.rs"
+
+[[scenario]]
+id = "T1.26"
+title = "hya/agent-channels disabled: no channel:// scheme, send/list_channel tools, or BundleApi; multi-agent tools stay and a worker's plain answer reaches the lead"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
+id = "T1.27"
+title = "bundle composition matrix (bare, each builtin alone plus its prerequisites, cross pairs, full): only the enabled bundles' tools, native services and hooks, BundleApis, and agents exist; the default agent follows the set"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
 id = "T2.1"
 title = "subagent task spawn (single + batch)"
 track = "P"
@@ -431,13 +449,13 @@ path = "crates/hya-e2e/tests/it/p43_store_robustness.rs"
 id = "I.nested"
 title = "nested spawn tree (in-process)"
 track = "I"
-path = "crates/hya-app/tests/it/nested_spawn_tree.rs"
+path = "bundles/builtin/multi-agent/native/tests/it/nested_spawn_tree.rs"
 
 [[scenario]]
 id = "I.subagent"
 title = "subagent/resident core"
 track = "I"
-path = "crates/hya-engine/tests/it/subagent_lifecycle.rs"
+path = "bundles/builtin/multi-agent/native/tests/it/resident_lifecycle.rs"
 
 [[scenario]]
 id = "I.v2_api"
@@ -503,15 +521,15 @@ reason = "never defined — same as T1.1; the tier list it came from was not com
 
 [[retired]]
 id = "T2.10"
-reason = "the explicit swarm `join` tool was removed by ADR-0016's simplified channel plane; channel membership rules live in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs)"
+reason = "the explicit swarm `join` tool was removed by ADR-0016's simplified channel plane; channel membership rules live in Track I (bundles/builtin/multi-agent/native/tests/it/team_mail.rs)"
 
 [[retired]]
 id = "T2.11"
-reason = "the explicit swarm `leave` tool was removed by ADR-0016's simplified channel plane; channel delivery and policy denial live in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs) and Track P T2.25"
+reason = "the explicit swarm `leave` tool was removed by ADR-0016's simplified channel plane; channel delivery and policy denial live in Track I (bundles/builtin/multi-agent/native/tests/it/mail_routing.rs) and Track P T2.25"
 
 [[retired]]
 id = "T2.12"
-reason = "cross-unit channel isolation is enforced and exhaustively tested in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs); Track P covers installed channel policy enforcement in T2.25"
+reason = "cross-unit channel isolation is enforced and exhaustively tested in Track I (bundles/builtin/multi-agent/native/tests/it/mail_routing.rs); Track P covers installed channel policy enforcement in T2.25"
 
 [[retired]]
 id = "T2.18"
@@ -548,3 +566,21 @@ id = "T2.58"
 title = "hya-migration CLI E2E: check -> run -> v2 hya replay -> SHA-256 verified rollback"
 track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
+id = "T2.59"
+title = "bare serve and exec start no native service and offer no multi-agent tool; the full set starts hya/multi-agent's service"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
+id = "T2.60"
+title = "bare serve and exec start exactly the kernel service set"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
+id = "T2.61"
+title = "an installed example bundle replaces hya/multi-agent's task tool and child session under --bare"
+track = "P"
+path = "crates/hya-e2e/tests/it/p06_bundle_lifecycle_and_runtime.rs"

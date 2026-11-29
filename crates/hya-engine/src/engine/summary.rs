@@ -3,7 +3,7 @@ use hya_proto::{
     AgentName, Message, MessageId, ModelRef, PartProjection, Projection, Role, SessionId,
 };
 
-use super::turn::rewrite_host::{EpisodeTranscript, HostErrors, TurnLog, TurnModels, model_window};
+use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
 use super::{SessionEngine, projection_workdir};
 use crate::error::CoreError;
 
@@ -32,7 +32,6 @@ impl SessionEngine {
             .clone()
             .unwrap_or_else(|| ModelRef::new("unknown"));
         let errors = HostErrors::default();
-        let config = self.rewriter_config();
         let log = TurnLog {
             engine: self,
             actor_claim: None,
@@ -63,9 +62,9 @@ impl SessionEngine {
             overhead_tokens: 0,
             pressure: None,
             workdir: &workdir,
-            config: &config,
+            token_accounting: self.token_accounting.mode(),
             log: &log,
-            transcript: &EpisodeTranscript,
+            transcript: &WindowTranscript,
             models: Some(&models),
             hooks: Some(self),
         };
@@ -88,9 +87,10 @@ impl SessionEngine {
     }
 }
 
-/// Handoffs describe the whole current episode, including its local
-/// compactions. The earlier handoff is supplied separately as the anchor.
-pub(crate) fn episode_messages(projection: &Projection) -> &[hya_proto::MessageProjection] {
+/// The messages of the current context window: everything after the last
+/// prior-handoff marker (a revived session starts a new window there),
+/// including the window's local compactions.
+pub(crate) fn window_messages(projection: &Projection) -> &[hya_proto::MessageProjection] {
     let prefix = format!("{COMPACT_CONTEXT_MARKER}\nPRIOR HANDOFF (generation ");
     let start = projection
         .session
@@ -117,7 +117,7 @@ pub(crate) fn summary_messages(projection: &Projection) -> Result<Vec<Message>, 
         .model
         .clone()
         .unwrap_or_else(|| ModelRef::new("unknown"));
-    Ok(episode_messages(projection)
+    Ok(window_messages(projection)
         .iter()
         .map(|message| match message.role {
             Role::User => Message::User {

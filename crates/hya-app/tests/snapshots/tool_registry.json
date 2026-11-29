@@ -1,0 +1,530 @@
+{
+  "full": {
+    "tools": {
+      "apply_patch": {
+        "origin": "hya/coding-extras",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "patch",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "add, update, move, or delete files with one patch",
+        "protected": false
+      },
+      "archive": {
+        "origin": "hya/multi-agent",
+        "permission": "Task",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(SpawnRights), undeniable: false }",
+        "prompt": "stop a LIVE subagent you no longer need (by handle or session id) and archive it. Archiving is not deletion: an archived agent keeps its handle and session, `send` to its handle wakes it again, and `search_agent` finds archived agents.",
+        "protected": false
+      },
+      "ask_user": {
+        "origin": "hya/coding-extras",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "question",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "ask the user structured questions and wait for the answers",
+        "protected": false
+      },
+      "bash": {
+        "origin": "hya/bare",
+        "permission": "Command",
+        "aliases": [
+          {
+            "name": "shell",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "edit": {
+        "origin": "hya/hashline",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "find": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "find files by path or name",
+        "protected": false
+      },
+      "glob": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list files matching a glob pattern",
+        "protected": false
+      },
+      "grep": {
+        "origin": "hya/hashline",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "search file contents with a regular expression",
+        "protected": false
+      },
+      "list_agents": {
+        "origin": "hya/multi-agent",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list the agents you can start with task",
+        "protected": false
+      },
+      "list_channel": {
+        "origin": "hya/agent-channels",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: false }",
+        "prompt": "list your channels with unread counts and team status (each child's busy state and last heartbeat). New mail arrives appended to tool results (`[NEW MAIL]`): never poll this tool or sleep waiting for mail. Read history with `read channel://<id>` (latest) or `channel://<id>?last=N`; a `#id` is never a file path.",
+        "protected": false
+      },
+      "ls": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list a directory",
+        "protected": false
+      },
+      "lsp": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "query a language server about code",
+        "protected": false
+      },
+      "plan_exit": {
+        "origin": "hya/plan",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "plan",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "submit the finished plan for the user's approval",
+        "protected": false
+      },
+      "project_activity": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "show recent sessions and changed files in this project",
+        "protected": false
+      },
+      "read": {
+        "origin": "hya/hashline",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": true
+      },
+      "report": {
+        "origin": "hya/multi-agent",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: true }",
+        "prompt": "finish your subagent task with its result, once; an accepted report ends your turn. It is refused while you have unread mail (read the channel the error names, answer if needed, then report again) or live subagents (`archive` them first). A final answer without `report` is delivered as a done report and ends your episode, so ask your parent questions with `send` and use `report` to say failed.",
+        "protected": false
+      },
+      "search_agent": {
+        "origin": "hya/multi-agent",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "search your archived subagents",
+        "protected": false
+      },
+      "send": {
+        "origin": "hya/agent-channels",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: false }",
+        "prompt": "send mail: `#channel` posts on that channel (a group channel broadcasts to your unit, leader only); a bare handle DMs that vertical peer (`^parent` DMs your parent; an archived child revives with its saved state). Without a channel it goes to your default: the unit you lead, else your parent.",
+        "protected": false
+      },
+      "skill": {
+        "origin": "hya/bare",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "task": {
+        "origin": "hya/multi-agent",
+        "permission": "Task",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(SpawnRights), undeniable: false }",
+        "prompt": "start subagents on independent tasks. A result marked running acknowledges launch: keep working while the children run, mail a child at its returned handle, and expect results later as mail.",
+        "protected": false
+      },
+      "wait": {
+        "origin": "hya/multi-agent",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: false }",
+        "prompt": "block until your subagents finish or, with the channel tools, new mail arrives (each message once); call it once, optionally naming targets, any/all, and a timeout. A subagent finishes when it reports (a final answer that ends its turn counts as a done report) or is archived. One listed stalled ended its turn with nothing delivered: mail it to continue or `archive` it, waiting again will not restart it. One listed `[stopped by the user]` must not be restarted: tell the user what you need from it. Never loop on status tools to wait.",
+        "protected": false
+      },
+      "webfetch": {
+        "origin": "hya/network",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "fetch",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "fetch a web page",
+        "protected": false
+      },
+      "websearch": {
+        "origin": "hya/network",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "search",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "search the web",
+        "protected": false
+      },
+      "workflow": {
+        "origin": "hya/workflow",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list, inspect, and run workflows",
+        "protected": false
+      },
+      "write": {
+        "origin": "hya/hashline",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      }
+    },
+    "file_operations_rule": "Use the file tools, not shell commands, to list, find, and search files"
+  },
+  "bare": {
+    "tools": {
+      "bash": {
+        "origin": "hya/bare",
+        "permission": "Command",
+        "aliases": [
+          {
+            "name": "shell",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "edit": {
+        "origin": "hya/bare",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "grep": {
+        "origin": "hya/bare",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "read": {
+        "origin": "hya/bare",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": true
+      },
+      "skill": {
+        "origin": "hya/bare",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "write": {
+        "origin": "hya/bare",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      }
+    },
+    "file_operations_rule": null
+  },
+  "full_without_hashline": {
+    "tools": {
+      "apply_patch": {
+        "origin": "hya/coding-extras",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "patch",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "add, update, move, or delete files with one patch",
+        "protected": false
+      },
+      "archive": {
+        "origin": "hya/multi-agent",
+        "permission": "Task",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(SpawnRights), undeniable: false }",
+        "prompt": "stop a LIVE subagent you no longer need (by handle or session id) and archive it. Archiving is not deletion: an archived agent keeps its handle and session, `send` to its handle wakes it again, and `search_agent` finds archived agents.",
+        "protected": false
+      },
+      "ask_user": {
+        "origin": "hya/coding-extras",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "question",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "ask the user structured questions and wait for the answers",
+        "protected": false
+      },
+      "bash": {
+        "origin": "hya/bare",
+        "permission": "Command",
+        "aliases": [
+          {
+            "name": "shell",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "edit": {
+        "origin": "hya/bare",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "find": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "find files by path or name",
+        "protected": false
+      },
+      "glob": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list files matching a glob pattern",
+        "protected": false
+      },
+      "grep": {
+        "origin": "hya/bare",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "list_agents": {
+        "origin": "hya/multi-agent",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list the agents you can start with task",
+        "protected": false
+      },
+      "list_channel": {
+        "origin": "hya/agent-channels",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: false }",
+        "prompt": "list your channels with unread counts and team status (each child's busy state and last heartbeat). New mail arrives appended to tool results (`[NEW MAIL]`): never poll this tool or sleep waiting for mail. Read history with `read channel://<id>` (latest) or `channel://<id>?last=N`; a `#id` is never a file path.",
+        "protected": false
+      },
+      "ls": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list a directory",
+        "protected": false
+      },
+      "lsp": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "query a language server about code",
+        "protected": false
+      },
+      "plan_exit": {
+        "origin": "hya/plan",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "plan",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "submit the finished plan for the user's approval",
+        "protected": false
+      },
+      "project_activity": {
+        "origin": "hya/coding-extras",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "show recent sessions and changed files in this project",
+        "protected": false
+      },
+      "read": {
+        "origin": "hya/bare",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": true
+      },
+      "report": {
+        "origin": "hya/multi-agent",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: true }",
+        "prompt": "finish your subagent task with its result, once; an accepted report ends your turn. It is refused while you have unread mail (read the channel the error names, answer if needed, then report again) or live subagents (`archive` them first). A final answer without `report` is delivered as a done report and ends your episode, so ask your parent questions with `send` and use `report` to say failed.",
+        "protected": false
+      },
+      "search_agent": {
+        "origin": "hya/multi-agent",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "search your archived subagents",
+        "protected": false
+      },
+      "send": {
+        "origin": "hya/agent-channels",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: false }",
+        "prompt": "send mail: `#channel` posts on that channel (a group channel broadcasts to your unit, leader only); a bare handle DMs that vertical peer (`^parent` DMs your parent; an archived child revives with its saved state). Without a channel it goes to your default: the unit you lead, else your parent.",
+        "protected": false
+      },
+      "skill": {
+        "origin": "hya/bare",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      },
+      "task": {
+        "origin": "hya/multi-agent",
+        "permission": "Task",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(SpawnRights), undeniable: false }",
+        "prompt": "start subagents on independent tasks. A result marked running acknowledges launch: keep working while the children run, mail a child at its returned handle, and expect results later as mail.",
+        "protected": false
+      },
+      "wait": {
+        "origin": "hya/multi-agent",
+        "permission": "ReadOnly",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: Some(Always), undeniable: false }",
+        "prompt": "block until your subagents finish or, with the channel tools, new mail arrives (each message once); call it once, optionally naming targets, any/all, and a timeout. A subagent finishes when it reports (a final answer that ends its turn counts as a done report) or is archived. One listed stalled ended its turn with nothing delivered: mail it to continue or `archive` it, waiting again will not restart it. One listed `[stopped by the user]` must not be restarted: tell the user what you need from it. Never loop on status tools to wait.",
+        "protected": false
+      },
+      "webfetch": {
+        "origin": "hya/network",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "fetch",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "fetch a web page",
+        "protected": false
+      },
+      "websearch": {
+        "origin": "hya/network",
+        "permission": "Tool",
+        "aliases": [
+          {
+            "name": "search",
+            "visibility": "hidden"
+          }
+        ],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "search the web",
+        "protected": false
+      },
+      "workflow": {
+        "origin": "hya/workflow",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": "list, inspect, and run workflows",
+        "protected": false
+      },
+      "write": {
+        "origin": "hya/bare",
+        "permission": "Tool",
+        "aliases": [],
+        "view": "ToolViewFlags { inject: None, undeniable: false }",
+        "prompt": null,
+        "protected": false
+      }
+    },
+    "file_operations_rule": "Use the file tools, not shell commands, to list, find, and search files"
+  }
+}

@@ -1,4 +1,5 @@
 use super::*;
+use hya_tool::{ToolViewFlags, ToolViewInject};
 
 impl TurnBinding {
     pub(in crate::runtime_registry::compile) fn collect_resource_candidates(
@@ -77,6 +78,8 @@ impl TurnBinding {
             tool: tool_candidates,
             skill: skill_candidates,
             mcp: mcp_candidates,
+            known_bundle_tools: Arc::clone(&self.place.known_bundle_tools),
+            catalog: Arc::clone(bundles),
         })
     }
 }
@@ -99,6 +102,7 @@ pub(in crate::runtime_registry::compile) enum ResourceCandidate {
         qualified_name: String,
         resolved: ResolvedTool,
         aliases: Vec<String>,
+        view: ToolViewFlags,
     },
     HarnessSkill {
         short_name: String,
@@ -142,6 +146,14 @@ impl ResourceCandidate {
         )
     }
 
+    /// The registry's [`ToolViewFlags`] for a Harness tool; none otherwise.
+    pub(super) fn view(&self) -> ToolViewFlags {
+        match self {
+            Self::HarnessTool { view, .. } => *view,
+            _ => ToolViewFlags::default(),
+        }
+    }
+
     pub(in crate::runtime_registry::compile) fn aliases(&self) -> &[String] {
         match self {
             Self::BundleLocal { aliases, .. }
@@ -157,6 +169,10 @@ pub(in crate::runtime_registry::compile) struct CandidatePartitions {
     pub(in crate::runtime_registry::compile) tool: BTreeMap<String, ResourceCandidate>,
     pub(in crate::runtime_registry::compile) skill: BTreeMap<String, ResourceCandidate>,
     pub(in crate::runtime_registry::compile) mcp: BTreeMap<String, ResourceCandidate>,
+    /// Tool ids the host's known bundles declare.
+    known_bundle_tools: Arc<BTreeSet<String>>,
+    /// The bound catalog, whose bundles are known too.
+    catalog: Arc<BundleCatalog>,
 }
 
 pub(in crate::runtime_registry::compile) struct SelectedIds {
@@ -215,8 +231,7 @@ fn collect_bundle_tool_candidates(
 fn is_harness_source(source: &RuntimeSource, bundles: &BundleCatalog) -> bool {
     source.id.kind() != RuntimeSourceKind::Bundle
         || bundles.bundles().iter().any(|bundle| {
-            bundle.identity().id == source.id.configured_id()
-                && (bundle.agents().is_empty() && bundle.workflow().is_none())
+            bundle.identity().id == source.id.configured_id() && bundle.agents().is_empty()
         })
 }
 
@@ -288,6 +303,7 @@ fn collect_harness_tool_candidates(
                 qualified_name: qualified,
                 resolved,
                 aliases: selected.aliases_for_canonical(&name),
+                view: selected.view_flags(&name),
             },
         );
     }
@@ -399,7 +415,7 @@ fn collect_harness_skill_candidates(
                 .bundles()
                 .iter()
                 .find(|bundle| bundle.identity().id == source.id.configured_id())
-                .is_some_and(|bundle| bundle.agents().is_empty() && bundle.workflow().is_none());
+                .is_some_and(|bundle| bundle.agents().is_empty());
         if source.id.kind() != RuntimeSourceKind::Plugin && !agentless_bundle_plugin {
             continue;
         }
@@ -556,23 +572,34 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
             .collect();
         selected.mcp = selected.mcp.intersection(&allowed.mcp).cloned().collect();
     }
-    // Coordination tools are harness-owned: `allow` never narrows them away.
-    let coordination = coordination_tool_ids(policy, partitions, &selected);
-    selected.tool.extend(coordination);
+    // Tools flagged `view.inject` reach the view whatever `allow` selects.
+    let injected = injected_tool_ids(policy, partitions, &selected);
+    selected.tool.extend(injected);
     for reference in &view.deny {
-        let hit = resolve_global_reference(policy, reference, partitions)?;
+        let hit = match resolve_global_reference(policy, reference, partitions) {
+            Ok(hit) => hit,
+            // A known bundle's tool this composition does not register leaves
+            // nothing to deny: a deny never requires its tool's bundle.
+            Err(BundleError::UnknownResourceReference { .. })
+                if names_an_uncomposed_known_tool(reference, partitions) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         match hit.kind {
             "tool" => {
-                if let Some(name) = crate::coordination::UNDENIABLE_TOOLS
-                    .iter()
-                    .find(|name| hit.canonical == harness_id("tool", name))
+                if let Some(candidate) = partitions
+                    .tool
+                    .get(&hit.canonical)
+                    .filter(|candidate| candidate.view().undeniable)
                 {
                     return Err(BundleError::InvalidManifest {
                         source_name: bundle_id.to_string(),
                         detail: format!(
-                            "resource_view.deny `{reference}` removes the coordination tool \
-                             `{name}`; a subagent without it can never finish (root agents \
-                             never see it anyway)"
+                            "resource_view.deny `{reference}` removes `{}`, which its bundle \
+                             marks `view.undeniable`",
+                            candidate.short_name()
                         ),
                     });
                 }
@@ -593,35 +620,69 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
             }
         }
     }
-    // `task`/`archive` exist only for agents that can spawn someone, however
-    // the view reached them (default view or an explicit allow).
+    // `view.inject: spawn_rights` tools exist only for agents that can spawn
+    // someone, however the view reached them (default view or an explicit allow).
     if !policy.spawn_rights {
-        for name in crate::coordination::SPAWN_TOOLS {
-            selected.tool.remove(&harness_id("tool", name));
-        }
+        selected.tool.retain(|id| {
+            partitions.tool.get(id).is_none_or(|candidate| {
+                candidate.view().inject != Some(ToolViewInject::SpawnRights)
+            })
+        });
     }
     Ok(selected)
 }
 
-/// Harness coordination tool ids to inject into `policy`'s view (see
-/// [`crate::coordination`]): each one present in the candidate pool, minus the
-/// spawn tools without spawn rights, minus any whose bare name the view already
-/// gives to one of its own selected resources or aliases (the bundle's own
-/// resource keeps the name; nothing collides).
-fn coordination_tool_ids(
+/// Whether `reference` is `harness:tool/<id>` for a tool id a known bundle
+/// declares under `resources.tools` (the host's known bundles, enabled or not,
+/// and every bundle of the bound catalog) that no Harness tool answers to by
+/// its short name or alias (a bundle-local tool of that name is not what a
+/// `harness:` deny removes). The agent's own bundle counts too: a native
+/// bundle's agents compile even when its tool library registered nothing, so
+/// a `harness:` deny of its own bundle-local tool is also satisfied as is. Any
+/// other unknown reference (a misspelling, an alias, another kind's spelling
+/// of a present resource) still fails.
+fn names_an_uncomposed_known_tool(reference: &str, partitions: &CandidatePartitions) -> bool {
+    let Some(name) = reference.strip_prefix("harness:tool/") else {
+        return false;
+    };
+    let answered = partitions
+        .tool
+        .iter()
+        .filter(|(id, _)| id.starts_with("harness:tool/"))
+        .any(|(_, candidate)| {
+            candidate.short_name() == name || candidate.aliases().iter().any(|alias| alias == name)
+        });
+    !answered
+        && (partitions.known_bundle_tools.contains(name)
+            || partitions
+                .catalog
+                .bundles()
+                .iter()
+                .any(|bundle| bundle.tools().iter().any(|tool| tool.local_id == name)))
+}
+
+/// Ids of the `view.inject` tools to add to `policy`'s view: each one in the
+/// candidate pool (`spawn_rights` ones only with spawn rights), minus any whose
+/// bare name the view already gives to one of its own selected resources or
+/// aliases (the bundle's own resource keeps the name; nothing collides).
+fn injected_tool_ids(
     policy: &AgentResourcePolicy,
     partitions: &CandidatePartitions,
     selected: &SelectedIds,
 ) -> Vec<String> {
-    crate::coordination::COORDINATION_TOOLS
+    partitions
+        .tool
         .iter()
-        .filter(|name| policy.spawn_rights || !crate::coordination::SPAWN_TOOLS.contains(name))
-        .filter_map(|name| {
-            let id = harness_id("tool", name);
-            if !partitions.tool.contains_key(&id) || selected.tool.contains(&id) {
-                return None;
+        .filter(|(id, candidate)| match candidate.view().inject {
+            Some(ToolViewInject::Always) => !selected.tool.contains(*id),
+            Some(ToolViewInject::SpawnRights) => {
+                policy.spawn_rights && !selected.tool.contains(*id)
             }
-            let claimed_by_view = policy.resource_view.aliases.contains_key(*name)
+            None => false,
+        })
+        .filter_map(|(id, candidate)| {
+            let name = candidate.short_name();
+            let claimed_by_view = policy.resource_view.aliases.contains_key(name)
                 || [
                     (&partitions.tool, &selected.tool),
                     (&partitions.mcp, &selected.mcp),
@@ -630,11 +691,11 @@ fn coordination_tool_ids(
                 .flat_map(|(candidates, chosen)| {
                     chosen.iter().filter_map(|chosen| candidates.get(chosen))
                 })
-                .any(|candidate| {
-                    candidate.short_name() == *name
-                        || candidate.aliases().iter().any(|alias| alias == name)
+                .any(|chosen| {
+                    chosen.short_name() == name
+                        || chosen.aliases().iter().any(|alias| alias == name)
                 });
-            (!claimed_by_view).then_some(id)
+            (!claimed_by_view).then(|| id.clone())
         })
         .collect()
 }

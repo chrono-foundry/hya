@@ -22,36 +22,16 @@ resources:
       path: tools/send.json
     - id: list_channel
       path: tools/list_channel.json
-    - id: report
-      path: tools/report.json
-    - id: wait
-      path: tools/wait.json
-      overrides: hya/multi-agent
-channels:
-  - id: unit-default
-    kind: unit
-    participants:
-      - { kind: role, role: unit_leader }
-      - { kind: role, role: direct_reports }
-    capabilities: [send, steer, follow_up, resident_mail]
-    scope: unit
-    retention: team_session
-  - id: parent-dm-default
-    kind: parent_dm
-    participants:
-      - { kind: role, role: parent }
-      - { kind: role, role: child }
-    capabilities: [send, report, steer, follow_up, resident_mail]
-    scope: vertical
-    retention: team_session
 assets:
+  - { id: parent-dm-default, path: channels/parent-dm-default.yaml }
+  - { id: unit-default, path: channels/unit-default.yaml }
   - { id: tui-main, path: tui/main.ts }
   - { id: tui-renderers, path: tui/renderers.ts }
   - { id: tui-status, path: tui/status.ts }
 tui:
   api_version: 2
   entry: tui/main.ts
-  sdk: "2.0.0"
+  sdk: "2.1.0"
   permissions:
     - tui.render
     - tui.status_item

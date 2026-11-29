@@ -48,7 +48,7 @@ impl AgentFixture {
     pub fn subagent(stable_id: &'static str) -> Self {
         Self {
             stable_id,
-            role: AgentRole::Subagent,
+            role: AgentRole::Child,
             description: None,
             can_spawn: Vec::new(),
             prompt: None,
@@ -178,14 +178,23 @@ pub fn test_agents() -> Vec<AgentFixture> {
     ]
 }
 
-/// One prepared bundle per agent, over the compiled-in built-ins and `hya/multi-agent`.
+/// One prepared bundle per agent, over the first-party `hya/core-agents` and
+/// `hya/multi-agent`.
 fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
+    let core_agents =
+        hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
+    let is_core_agent = |id: &str| {
+        core_agents.bundles()[0]
+            .agents()
+            .iter()
+            .any(|agent| agent.id.as_str() == id)
+    };
     let mut out: Vec<Bundle> = agents
         .iter()
-        .filter(|agent| hya_engine::preset_agent(agent.stable_id).is_none())
+        .filter(|agent| !is_core_agent(agent.stable_id))
         .map(|agent| Bundle {
             check: None,
-            format_version: 4,
+            format_version: 5,
             identity: BundleIdentity {
                 id: format!("hya/server-tests-{}", agent.stable_id),
                 version: "0.0.0".to_string(),
@@ -240,14 +249,15 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
             extensions: Vec::new(),
             tui: None,
 
-            workflow: None,
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],
             commands: Vec::new(),
             runtime: None,
             permission_modes: vec![],
+            cli: Vec::new(),
+            requires: Vec::new(),
+            default_agent: None,
             overrides: None,
         })
         .collect();
@@ -263,6 +273,7 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
     {
         out.extend(multi_agent.bundles().iter().cloned());
     }
+    out.extend(core_agents.bundles().iter().cloned());
     out
 }
 
@@ -320,6 +331,19 @@ fn bundle_skill_source(bundle: &Bundle) -> Option<RuntimeSource> {
 /// Compaction/title/summary are fixed system subagents (ordinarily unreachable).
 pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
     runtime_with_catalog(tools, &test_agents())
+}
+
+/// `hya/hashline`'s `read`/`write`/`edit`/`grep`, loaded through the production
+/// native path, for fixtures whose scripted turns call those tools.
+pub fn hashline_tools() -> Arc<ToolRegistry> {
+    let tools = ToolRegistry::default();
+    hya_tool_loader::load_native_bundles(
+        &tools,
+        &["hya/hashline"],
+        hya_tool_loader::noop_host_runtime(),
+    )
+    .unwrap();
+    Arc::new(tools)
 }
 
 pub fn tempdir(label: &str) -> PathBuf {

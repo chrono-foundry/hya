@@ -1,4 +1,4 @@
-//! Catalog assembly, workflow/resource resolution, manifest `apis:`, and `permission_modes:`.
+//! Catalog assembly, resource resolution, manifest `apis:`, and `permission_modes:`.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -32,34 +32,6 @@ fn skill_bundle(root: &str, bundle_id: &str, agent_id: &str, content: &str) -> B
         vec![
             SourceFile::new("bundle.yaml", manifest.into_bytes()),
             SourceFile::new("resources/skills/docs.md", content.as_bytes()),
-        ],
-    )
-}
-
-fn workflow_bundle(
-    bundle_id: &str,
-    workflow_id: &str,
-    agent_id: &str,
-    extra_node_yaml: &str,
-) -> BundleSource {
-    let manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: {bundle_id}\n  version: 1.0.0\n  publisher: hya\nworkflow:\n  id: {workflow_id}\n  path: workflows/{workflow_id}.hya.md\nagents:\n  - id: {agent_id}\n    role: subagent\n    prompt: prompts/{agent_id}.md\n"
-    );
-    let workflow = format!(
-        "---\nkind: Workflow\nname: {workflow_id}\ndescription: Catalog Workflow.\nnodes:\n  run:\n    agent: {agent_id}\n    directive: Run the stage.\n{extra_node_yaml}---\nflowchart TD\n  run\n"
-    );
-    BundleSource::new(
-        bundle_id,
-        vec![
-            SourceFile::new("bundle.yaml", manifest.into_bytes()),
-            SourceFile::new(
-                format!("workflows/{workflow_id}.hya.md"),
-                workflow.into_bytes(),
-            ),
-            SourceFile::new(
-                format!("prompts/{agent_id}.md"),
-                b"Run the stage.\n".as_slice(),
-            ),
         ],
     )
 }
@@ -286,73 +258,6 @@ fn catalog_resource_resolution_prefers_local_and_parses_nested_kind_segments() {
         )
         .expect("nested qualified");
     assert_eq!(nested_qual.content, "nested docs");
-}
-
-#[test]
-fn workflow_catalog_indexes_defers_model_availability_and_disambiguates_bare_names() {
-    let single = prepare_package(workflow_bundle(
-        "hya/workflow-catalog",
-        "demo",
-        "worker",
-        "",
-    ))
-    .expect("workflow");
-    let catalog = BundleCatalog::from_prepared(single.bundles()).expect("catalog");
-    let (owner, agent) = catalog
-        .resolve_agent_entry("worker")
-        .expect("worker indexed");
-    assert_eq!(owner, "hya/workflow-catalog");
-    assert_eq!(agent.id.as_str(), "worker");
-    let (wf_owner, wf) = catalog
-        .resolve_workflow_entry("bundle:hya/workflow-catalog/workflow/demo")
-        .expect("qualified workflow");
-    assert_eq!(wf_owner, "hya/workflow-catalog");
-    assert_eq!(wf.id, "demo");
-    assert_eq!(catalog.resolve_workflow("demo"), Some(wf));
-
-    // Model route availability is deferred to runtime.
-    let routed = prepare_package(workflow_bundle(
-        "hya/workflow-routed-catalog",
-        "routed",
-        "worker",
-        "    model:\n      id: unavailable-during-package/model\n      reasoning: medium\n",
-    ))
-    .expect("routed");
-    let routed_cat = BundleCatalog::from_verified_catalogs(&[&routed]).expect("verified routed");
-    let (_, routed_wf) = routed_cat
-        .resolve_workflow_entry("bundle:hya/workflow-routed-catalog/workflow/routed")
-        .expect("routed workflow");
-    assert!(
-        routed_wf
-            .source
-            .contains("unavailable-during-package/model")
-    );
-
-    // Ambiguous bare workflow names return None while qualified ids stay resolvable.
-    let one = prepare_package(workflow_bundle(
-        "hya/workflow-one",
-        "demo",
-        "worker-one",
-        "",
-    ))
-    .expect("one");
-    let two = prepare_package(workflow_bundle(
-        "hya/workflow-two",
-        "demo",
-        "worker-two",
-        "",
-    ))
-    .expect("two");
-    let merged =
-        BundleCatalog::from_prepared(&[one.bundles(), two.bundles()].concat()).expect("merged");
-    assert!(merged.resolve_workflow("demo").is_none());
-    assert!(
-        merged
-            .resolve_workflow("bundle:hya/workflow-one/workflow/demo")
-            .is_some()
-    );
-    assert!(merged.resolve_agent("worker-one").is_some());
-    assert!(merged.resolve_agent("worker-two").is_some());
 }
 
 #[test]

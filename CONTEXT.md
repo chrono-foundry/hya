@@ -38,21 +38,48 @@ rewrite}`. The kernel starts one before a round when the request is still over
 starts one with the `rewrite` tool. A marker repeats the removed user messages
 and the current todo list. Removed text stays in the log and cannot be read
 back.
-_Avoid_: summarize, compaction (compaction is the full-mode extension's steps)
+_Avoid_: summarize, compaction (compaction is the `hya/compaction` bundle's
+rewriter steps, `shake` and `remote`, which run before the kernel's Rewrite)
 
 **Bare mode**:
-Running the kernel alone with `hya exec --bare`: no bundle, six tools (`bash`,
-`read`, `write`, `edit`, `rewrite`, `todo`), the minimal system prompt, and the event
-log. It has no permissions, hooks, or subagents.
+Running with global `--bare`: the core with no built-in bundle enabled. It
+offers the five standard tools (`read`, `write`, `edit`, `bash`, `grep`) plus
+`todo`, `rewrite`, and `skill`, and keeps MCP, Code Mode, the plugin host,
+skills, and installed bundles. It is not a separate mode in code: bare is the
+empty set of enabled built-in bundles, and full is all of them enabled
+(ADR-0040).
 _Avoid_: minimal mode, safe mode
 
-**Internal bundle**:
-A first-party `.hyabundle` under `bundles/builtin/` (such as `bundles/builtin/compaction`) that carries a full-mode
-feature outside the kernel. It extends the kernel and never replaces its
-logic: `hya/compaction` registers context-reduction steps (`shake`, `remote`)
-that run before the kernel's own Rewrite. Full mode loads them; bare mode does
-not.
-_Avoid_: plugin, module
+**Core**:
+What stays in `crates/` when every bundle is disabled (ADR-0040): the context
+kernel (event log, Projection, View, the three primitives, turn loop,
+providers), the standard tools, the tool registry and permission plane, MCP,
+Code Mode, the plugin host, skills, the extension host with its `HookChain`,
+the `RuntimeRegistry`, the Native ABI, and the bundle loader. It knows the
+first-party bundles as data (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES`, and
+`PRESET_BUNDLES`, the immutable presets, in `hya-bundle`); two reads by id remain, `hya/core-skills` and
+`hya/core-commands`, left to a follow-up (ADR-0040).
+_Avoid_: host (unqualified), base
+
+**Registration shape**:
+How a source enters the core. Every hook source is a `NativeHook` entry in
+one `HookChain` per point. Native bundles, first-party and installed, produce
+`NativeRegistrations` through one load path and one install function. A JS
+bundle enters the chain as one `PluginHostAdapter` entry of its
+catalog-scoped `RuntimeSource`, with scope as a property of the entry. The
+standard tools are kernel primitives (`standard_registry()`). This is the
+"one registration shape" of CHR-48 (ADR-0040); JS sources and kernel tools
+are not converted into `NativeRegistrations`, because nothing would consume
+the conversion.
+_Avoid_: side-channel registration
+
+**Injection point**:
+A generic place where a bundle adds behavior to the core: a tool, rewriter,
+hook, service, BundleApi route, projection reducer, URI scheme, driver, CLI
+command, or TUI contribution (ADR-0040). The core never names the bundle or
+its concepts, and first-party bundles use the same points as third-party
+ones. Each point exists because a bundle uses it.
+_Avoid_: extension slot, plugin hook
 
 ## Sessions, Agents & Bundles
 
@@ -78,8 +105,9 @@ import or Bundles).
 _Avoid_: persona, bot
 
 **Agent origin**:
-Which source an Agent came from: **built-in** (`hya/core-agents`, granted the
-`Full` Harness tool plane) or **bundle** (clamped `InternalPublic` tool plane
+Which source an Agent came from: **built-in** (the agents of the bundles in
+`FULL_PLANE_BUNDLES`: `hya/core-agents`, `hya/multi-agent`, and `hya/plan`,
+granted the `Full` Harness tool plane) or **bundle** (clamped `InternalPublic` tool plane
 plus its own bundle's declared resources). Origin is determined by provenance,
 never by a manifest field ([ADR-0012](docs/adr/0012-one-agent-per-bundle-and-host-controlled-tool-plane.md)).
 _Avoid_: kind, type
@@ -93,24 +121,35 @@ bundle agent may still spawn a built-in subagent that runs on its own plane.
 _Avoid_: permission set, sandbox
 
 **Bundle (`kind: Bundle`)**:
-The unified deterministic package unit (`.hyabundle`, prepared format v4) parsed
-and validated by `hya-bundle`. A `Bundle` may carry `agents[]` (one or many),
-an optional compiled `workflow`, declarative `channels[]`, Skills, Hooks, Tools,
-MCP server declarations, out-of-process sidecars (`kind: rust | bun | claude`),
-custom `/v1/bundles/.../api/*` endpoints, custom `permission_modes`, and TUI
-extensions (`tui:`). Historically split shapes are referred to by role as
+The unified deterministic package unit (`.hyabundle`) parsed and validated by
+`hya-bundle`. A `Bundle` may carry `agents[]` (one or many), Skills, Hooks,
+Tools, MCP server declarations, a `js` or `native` runtime, BundleApi
+endpoints (`apis:`), custom `permission_modes`, CLI commands (`cli:`), TUI
+extensions (`tui:`), and data `assets:`. Domain sources are assets read by the
+bundle that owns their domain: Workflow sources (`workflows/<id>.hya.md`, read
+by `hya/workflow`) and channel templates (`channels/<id>.yaml`, read by
+`hya/agent-channels`); the manifest has no `workflow:` or `channels:` key. Historically split shapes are referred to by role as
 **Plugin** (resources only, no agents/workflow), **AgentBundle** (one agent),
 **AgentSetBundle** (multiple agents / channel templates), and **WorkflowBundle**
 (one Workflow + reachable Agent closure).
 
 **First-party bundle (Preset)**:
-One of the thirteen trusted bundles shipped with the backend (`hya/base-tools`,
-`hya/extended-tools`, `hya/network-tools`, `hya/channel-tools`,
-`hya/core-agents`, `hya/core-skills`, `hya/core-commands`,
-`hya/agent-channels`, `hya/goal-loop`, `hya/plan-impl-review`,
-`hya/basic-tui-components`, `hya/code-mode`, and the internal bundle
-`hya/compaction`). Loaded from in-tree sources in Cargo builds or
-`<prefix>/bundles/hya-*.hyabundle` in installed layouts.
+One of the fourteen trusted bundles under `bundles/builtin/` shipped with the
+backend (`FIRST_PARTY_BUNDLES`, ADR-0039). Loaded from in-tree sources in Cargo
+builds or `<prefix>/bundles/hya-*.hyabundle` in installed layouts, through the
+same Native ABI v2 and `@hya/tui-sdk` v2 path as an installed bundle. No core
+code branches on its id except the reads of `hya/core-skills` and
+`hya/core-commands`, left to a follow-up (ADR-0040).
+`bundles/examples/mini-agents` shows the point: built
+against `hya-runtime-abi` and `@hya/tui-sdk` alone, it replaces
+`hya/multi-agent`'s `task` under `--bare`.
+
+**Known bundle**:
+A bundle whose manifest the runtime can read: every first-party manifest,
+every installed bundle (enabled or not), and every bundle in the bound
+scope's catalog. A `resource_view.deny` of `harness:tool/<id>` that no Harness
+tool answers is satisfied when a known bundle declares `<id>` under
+`resources.tools`; any other deny that names nothing fails.
 
 **Agent catalog**:
 The immutable set of Agent definitions available in a bound `CatalogScope`,
@@ -129,7 +168,7 @@ _Avoid_: lead (use *unit leader* for intermediate parents), root agent
 **Subagent (Member)**:
 A child Session spawned via `task` (or a Workflow Stage). Since `0.41.0`
 ([ADR-0015](docs/adr/0015-unified-resident-subagent-lifecycle.md)), **every
-spawned subagent is an episodic resident actor** (`MAX_SUBAGENT_DEPTH = 2`). Use
+spawned subagent is an episodic resident actor** (`hya/multi-agent`'s depth cap: 2). Use
 *member* for spawn/supervision mechanics (`MemberId`, `MemberInfo`) and
 *subagent* for the agent concept.
 _Avoid_: worker thread, blocking transient subagent (retired)
@@ -137,9 +176,9 @@ _Avoid_: worker thread, blocking transient subagent (retired)
 **Episode**:
 One bounded activation of a resident subagent from spawn (or downward DM
 revival) until `report` (or `archive` / drain / budget kill). On `report`, the
-engine generates a state-only **Handoff** anchored on the prior handoff, refunds
-its `SubagentGovernor` budget lease, releases its `ActorClaim`, and archives the
-subagent. A later downward DM from its parent revives the same handle and
+`hya/multi-agent` supervisor generates a state-only **Handoff** anchored on the
+prior handoff, refunds the member's budget, releases its session fence
+(`ActorClaim`), and archives the subagent. A later downward DM from its parent revives the same handle and
 Session into episode `n + 1` with `system prompt + handoff(n) + DM body`.
 
 **Turn**:
@@ -185,9 +224,9 @@ team-root `event_log`.
 
 **Workflow**:
 A named, revisioned, acyclic graph of **Stages** authored in `*.hya.md`
-(YAML frontmatter + `flowchart TD` topology), compiled by `hya-workflow`,
-admitted/inspected through `hya_app::WorkflowControl`, and executed on the
-unified resident subagent substrate by `hya-engine`
+(YAML frontmatter + `flowchart TD` topology), compiled, admitted, inspected,
+and executed on the unified resident subagent substrate by the `hya/workflow`
+bundle. A bundle ships one as an `assets:` entry `workflows/<name>.hya.md`
 ([ADR-0013](docs/adr/0013-user-assembled-agent-workflows.md),
 [ADR-0014](docs/adr/0014-workflowbundle-and-event-sourced-control.md),
 [ADR-0017](docs/adr/0017-workflow-on-unified-substrate.md)).

@@ -93,7 +93,7 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 ### `hya/multi-agent` (Subagents, Resident Supervision & Team Control — Native ABI v2)
 
-`hya/multi-agent` (`bundles/builtin/multi-agent/`, Lockstep Native ABI v2, `schema_version: 2`, `capabilities: [tools, hooks, services, apis]`) packages Hya's multi-agent orchestration subsystem—subagent tools, built-in worker agents (`hya-task`, `hya-scout`, `hya-reviewer`), fenced actor claim persistence, handle naming, subagent concurrency governor, terminal handoffs, projection folding, and user control APIs—running solely over `Arc<dyn HostRuntime>`.
+`hya/multi-agent` (`bundles/builtin/multi-agent/`, Lockstep Native ABI v2, `schema_version: 2`, `capabilities: [tools, hooks, services, apis]`) packages Hya's multi-agent orchestration subsystem—the team supervisor, subagent tools, built-in worker agents (`hya-task`, `hya-scout`, `hya-reviewer`), session fences, handle naming, the subagent concurrency governor, terminal handoffs, projection folding, and the member and user control APIs—running solely over `Arc<dyn HostRuntime>`. With the bundle disabled no supervisor, governor or spawn queue runs and `task`, `wait`, `report` and `archive` are not registered.
 
 **Usage & Configuration:**
 - Enabled by default in `profile: full`; disable via `bundles.builtin.disable: [hya/multi-agent]` in `~/.config/hya/config.yaml` (or `--bare`) to remove subagent tools, worker agents, and Code Mode's `agent()` / `agents.run` bridge cleanly.
@@ -117,7 +117,7 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
   }
   ```
 
-**Tools (5):**
+**Tools (6):**
 
 | Tool | Default permission | Descriptor | What it does |
 | --- | --- | --- | --- |
@@ -125,17 +125,19 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 | `search_agent` | Allow (`read_only`) | `tools/search_agent.json` | Search available agents by keyword (`{ "query": string }`). |
 | `task` | Allow (`task`) | `tools/task.json` | Spawn one or more episodic resident subagents in parallel (`tasks[]`, `wait?: boolean`). |
 | `archive` | Allow (`task`) | `tools/archive.json` | Stop and archive a child subagent (`{ "target": string, "reason"?: string }`); wakes again on follow-up mail. |
-| `wait` | Allow (`read_only`) | `tools/wait.json` | Block until direct child subagents finish/report (`{ "targets"?: string[], "mode"?: "any" \| "all", "timeout_secs"?: integer }`; overridden by `hya/agent-channels`'s mail-aware `wait` when both bundles are enabled). |
+| `wait` | Allow (`read_only`) | `tools/wait.json` | Block until direct child subagents finish/report (`{ "targets"?: string[], "mode"?: "any" \| "all", "timeout_secs"?: integer }`); with `hya/agent-channels` loaded it also returns when new mail reaches the caller's inbox, and acknowledges the mail it returns. |
+| `report` | Allow *(subagents only)* | `tools/report.json` | Submit a subagent's terminal report (`{ "result": string, "outcome"?: "done" \| "failed" }`); ends the turn. The parent reads it through `wait`; with `hya/agent-channels` loaded it is also delivered as mail on the parent DM, and without it the parent's next prompt carries it. A second report in one episode is refused. |
 
 **Interfaces exposed by `hya/multi-agent`:**
 - **Built-in Subagents (3):** `hya-task` (full toolset, `can_spawn: [hya-task, hya-scout, hya-reviewer, hya-plan]`), `hya-scout` (read-only), and `hya-reviewer` (read-only + `bash`, `can_spawn: [hya-scout]`).
-- **Service (`hya/multi-agent:service`):** Implements `NativeService`; persists fenced actor lease claims (`bundle_claim`) and team checkpoints (`bundle_state`) under namespace `"hya/multi-agent"` via `HostRuntime::bundle_storage()`.
-- **Lifecycle Hook (`hya/multi-agent:lifecycle`):** Subscribes to `HookPoint::SessionEnd` to release session actor claim leases on teardown.
-- **Projection Reducer (`ProjectionReducer`):** Folds `hya/multi-agent` `Event::Extension` records (`member_spawned`, `member_status_changed`, `member_finished`, `agent_registered`, `agent_activity_changed`, `resident_work_started`, `resident_work_finished`, `agent_heartbeat`, `subagent_reported`, `handoff_committed`, `agent_archived`, `agent_restarted`) into `projection.extensions["hya/multi-agent"]`.
+- **Service (`multi-agent`):** Implements `NativeService` and runs the team supervisor: `start` recovers member fences from the previous run, `runtime.restored` starts the recovered episodes, and `stop` ends them within the host's drain deadline. Member fences are claims under `SESSION_FENCE_CLAIMS` (`"hya/session-fence"`, key = member session id); team checkpoints live in `bundle_state` under `"hya/multi-agent"`.
+- **Hook (`multi-agent`):** One `NativeHook` on `turn.admit` (refuses client turns on members), `turn.stop`, `session.close.before` (refuses member deletion; archives a member through the supervisor), `run.headless` (live-subagent and root-driver lines for `hya exec`), `session.restore` (the "Interrupted subagents" restore line), `runtime.restored`, `tool.visibility` (hides `report` at depth 0 and the orchestration tools at the depth cap), `message.user.before`, `session.end`, `event`, `tool.execute.after`, and `model.stream.permit` (the governor). It declares the point `hya/multi-agent:spawn`, invoked once per created member with `{parent, child}`.
+- **Projection Reducer (`ProjectionReducer`):** Observes `hya/agent-channels` (`mail_sent`, `mail_consumed` set inbox lengths and cursors) and folds `hya/multi-agent` `Event::Extension` records (`member_spawned`, `member_status_changed`, `member_finished`, `agent_registered`, `agent_activity_changed`, `resident_work_started`, `resident_work_finished`, `agent_heartbeat`, `subagent_reported`, `handoff_committed`, `agent_archived`, `agent_restarted`) into `projection.extensions["hya/multi-agent"]`.
 - **`NativeBundleApiHandler` (`apis`):**
   - `GET /v2/sessions/{id}/bundles/hya%2Fmulti-agent/members` & `GET /v2/bundles/hya%2Fmulti-agent/api/members?session=<id>` → `{ "root", "roster": [...], "archived": [...], "members": [...] }`
   - `POST /v2/sessions/{id}/bundles/hya%2Fmulti-agent/archive` & `POST /v2/bundles/hya%2Fmulti-agent/api/archive` (`{ "session": "<id>" }`) → `{ "handle", "cancelledTurn", "descendants" }`
   - `POST /v2/sessions/{id}/bundles/hya%2Fmulti-agent/steer` (`{ "text": string }`) & `POST /v2/bundles/hya%2Fmulti-agent/api/steer` (`{ "session": "<id>", "text": string }`) → `{ "from" }`
+  - Member endpoints that `hya/workflow` drives (session scope = the lead): `POST /members/preflight` (`{wanted}`), `POST /members/root-activity` → `{id}` and `DELETE /members/root-activity/{id}`, `POST /members/spawn` (`{caller, agent, label, route?, system_context?}`) → `{session, handle, member}`, `POST /members/{member}/activate` (`{directive, system_context?, route?}`) → `{status: "done" | "failed" | "cancelled", output_text, route_outcomes}`, `DELETE /members/{member}`, `POST /members/{member}/release`, and `POST /members/revive` (`{handle, mail?}`; `mail`: the `/send` body that wakes the member, committed in the revival's batch) → `{revived, sent?}` (`sent`: that mail's `/send` reply).
 
 ### `hya/plan` (Interactive Plan Mode — Native ABI v2)
 
@@ -200,22 +202,23 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 | --- | --- | --- | --- |
 | `send` | Allow (`tool`) | `tools/send.json` | Send mail to a child's `#DM`, a parent (`^parent`), or a unit leader's `#announce` group channel (reviving archived direct children). |
 | `list_channel` | Allow (`read_only`) | `tools/list_channel.json` | List the caller's visible channels, unread message counts, and direct-child heartbeat status. |
-| `wait` | Allow (`read_only`) | `tools/wait.json` (`overrides: hya/multi-agent`) | Block until child subagents finish/report **or** new mail arrives in the caller's inbox. |
-| `report` | Allow *(subagents only)* | `tools/report.json` | Deliver a subagent's final report to its parent, write a state handoff, and archive the episode. |
+
+`wait` and `report` belong to `hya/multi-agent`: with this bundle loaded, `wait` also wakes on mail and `report` is delivered as mail on the parent DM.
 
 - **Usage & configuration:**
   - Loaded by default in `profile: full`; disable with `bundles.builtin.disable: [hya/agent-channels]` or `--bare` to omit team channels, `channel://` resolution, and unread-mail steering.
-  - Agents read channel history through the standard `read` tool (`read channel://<id>` or `read channel://<id>?last=N`, or `read channel://<member-handle>` for a DM alias). Because `ChannelUriSchemaHandler` registers directly on `HandleRouter`, `channel://` reads work identically whether `hya/hashline` `read` or standard `hya-bare` `read` is active.
+  - Agents read channel history through the standard `read` tool (`read channel://<id>` or `read channel://<id>?last=N`, or `read channel://<member-handle>` for a DM alias). Because `ChannelUriSchemaHandler` registers directly on `HandleRouter`, `channel://` reads work identically whether `hya/hashline` `read` or standard `hya-bare` `read` is active. An agent whose view has no `read` still gets one that serves only the registered URI schemes (no file access); its description lists each scheme with the handler's own description.
   - Example:
     ```json
     { "tool": "send", "input": { "channel": "main/scout-1", "body": "check crates/hya-engine" } }
     { "tool": "read", "input": { "path": "channel://DM-aB12Cd34?last=5" } }
     ```
 - **Interface definitions:**
-  - **Manifest capabilities:** `runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools, hooks, services, schemas, apis] }` plus `channels: [unit-default, parent-dm-default]`.
+  - **Manifest capabilities:** `runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools, hooks, services, schemas, apis] }` plus the channel templates as `assets:` `channels/unit-default.yaml` and `channels/parent-dm-default.yaml`.
   - **URI schema (`UriSchemaHandler`):** `channel://<id>[?last=N]` (read-only; clamps `last` to `1..=50`, default `1`; returns `text/plain` messages plus structured metadata `{ type: "channel", channel, count, unreadRemaining, warning }` and commits `mail_consumed`).
-  - **Native hook (`NativeHook`):** `unread-mail-steer` on `HookPoint::ToolExecuteAfter` splices `[NEW MAIL · answer or acknowledge via dm]` notices into successful non-`wait`/`report` tool results and stages `mail_consumed` for atomic commit with `ToolResult`.
-  - **Projection reducer (`ProjectionReducer`):** Folds `hya/agent-channels` `Event::Extension` records (`channel_created`, `channel_joined`, `mail_sent`, `mail_consumed`) into `projection.extensions["hya/agent-channels"]` (`{ mail, inboxes, channels, cursors }`).
+  - **Native hooks (`NativeHook`):** a contract hook on `turn.admit` and `run.headless` (the unread-root-mail line of `hya exec`), and `unread-mail-steer` on `HookPoint::ToolExecuteAfter`, which splices `[NEW MAIL · answer or acknowledge via dm]` notices into successful non-`wait`/`report` tool results and stages `mail_consumed` for atomic commit with `ToolResult`.
+  - **Projection reducer (`ProjectionReducer`):** Folds `hya/agent-channels` `Event::Extension` records (`channel_created`, `channel_joined`, `mail_sent`, `mail_consumed`) into `projection.extensions["hya/agent-channels"]` (`{ mail, inboxes, channels, cursors }`), and observes `hya/multi-agent` roster facts (member registration and archive) for group membership.
+  - **`POST /send`** (session scope = the sender): `{ "to", "kind": "message" | "announcement", "body" }` → the mail receipt; the one send path other bundles (multi-agent report delivery, user steer, revive) use.
   - **Session `BundleApi` endpoints** (`/v2/sessions/{session}/bundles/hya%2Fagent-channels/...`):
     - `GET /channels` (`channels.list`) → `{ "channels": [{ "id", "kind", "can_speak", "peer", "unread" }], "team": [{ "handle", "status", "last_active_seconds" }] }`
     - `GET /channels/{channel}/messages?last=N` (`channels.messages`, read-only peek without advancing cursor, `last` default `20`, max `100`) → `{ "channel", "count", "unread_remaining", "warning", "messages": [{ "from", "body" }] }`
@@ -226,6 +229,8 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 ## 3. Built-in Agents (`hya/core-agents`, `hya/multi-agent` & `hya/plan`)
 
+Every agent comes from an enabled bundle, through the same catalog as an installed one. `hya/core-agents` declares `default_agent: hya-main`; when no enabled bundle declares a default agent (for example under `--bare`), the core's compiled-in `hya-bare` is the only agent and the default. `hya-main` declares `can_spawn: ["*"]` (every non-private agent of the catalog); `hya-title` is `private: true`.
+
 | Agent ID | Bundle | Kind | Tool restrictions | When to use |
 | --- | --- | --- | --- | --- |
 | `hya-main` | `hya/core-agents` | Main *(default)* | Full toolset | Everyday coding, debugging, refactoring, and delegating subtasks. |
@@ -233,7 +238,7 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 | `hya-task` | `hya/multi-agent` | Subagent *(default)* | Full toolset | Focused implementation or testing subtasks delegated via `task`. |
 | `hya-scout` | `hya/multi-agent` | Subagent | Read-only (blocks edits, `bash`, `task`, `archive`) | Fast codebase search and reading without cluttering the main chat. |
 | `hya-reviewer` | `hya/multi-agent` | Subagent | Blocks file edits (`write`, `edit`, `apply_patch`), allows `bash` | Reviewing patches and running check suites without modifying code. |
-| `hya-title` | `hya/core-agents` | System *(reserved)* | Internal only | Generates short session titles after your first prompt. |
+| `hya-title` | `hya/core-agents` | System *(private)* | Internal only | Generates short session titles after your first prompt. |
 
 *(Built-in workflow bundles also define private stage agents—`hya-goal-guide`, `hya-goal-verifier`, `hya-pir-planner`, `hya-pir-implementer`, and `hya-pir-reviewer`—used internally by Goal/Loop mode and the `plan-impl-review` Workflow.)*
 
@@ -247,18 +252,34 @@ Every Hya installation ships with 14 trusted first-party bundles sourced from `b
 | --- | --- | --- | --- |
 | `hya/hashline` | `bundles/builtin/hashline` | Native ABI v2 (`cdylib`) | Hashline-addressed `read`, `write`, `edit`, and `grep` + `HashlineRuntime` (`overrides: hya/bare`, 4 tools). |
 | `hya/coding-extras` | `bundles/builtin/coding-extras` | Native ABI v2 (`cdylib`) | Workspace search (`ls`, `glob`, `find`), `apply_patch`, `ask_user`, `lsp`, `project_activity`, `lsp-formatter` `NativeService`, and post-edit + visibility `NativeHook`s (7 tools). |
-| `hya/multi-agent` | `bundles/builtin/multi-agent` | Native ABI v2 (`cdylib`) + TUI v2 | Subagent orchestration: 5 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`), 3 subagents (`hya-task`, `hya-scout`, `hya-reviewer`), fenced actor claims (`bundle_claim`), `ProjectionReducer`, `SessionEnd` hook, `BundleApi` (`/members`, `/archive`, `/steer`), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command. |
+| `hya/multi-agent` | `bundles/builtin/multi-agent` | Native ABI v2 (`cdylib`) + TUI v2 | Subagent orchestration: the team supervisor service, 6 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`, `report`), 3 subagents (`hya-task`, `hya-scout`, `hya-reviewer`), session fences (`bundle_claim` under `hya/session-fence`), `ProjectionReducer`, one lifecycle hook, the declared point `hya/multi-agent:spawn`, `BundleApi` (`/members`, `/archive`, `/steer`, the member endpoints), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command. |
 | `hya/network` | `bundles/builtin/network` | Native ABI v2 (`cdylib`) | Web fetch and web search (`webfetch`, `websearch`) + per-bundle `config.yml` and air-gapped disable. |
-| `hya/agent-channels` | `bundles/builtin/agent-channels` | Native ABI v2 (`cdylib`) + static + TUI v2 | Unified team mailbox & channels (`send`, `list_channel`, `report`, mail-aware `wait` overriding `hya/multi-agent`), `channel://` `UriSchemaHandler`, `unread-mail-steer` `NativeHook`, read-only `BundleApi`, `ProjectionReducer`, default vertical channel policies (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 renderers + unread mail status badge. |
+| `hya/agent-channels` | `bundles/builtin/agent-channels` | Native ABI v2 (`cdylib`) + static + TUI v2 | Unified team mailbox & channels (`send`, `list_channel`), `POST /send`, `channel://` `UriSchemaHandler`, `unread-mail-steer` `NativeHook`, read-only `BundleApi`, `ProjectionReducer`, default vertical channel policies (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 renderers + unread mail status badge. |
 | `hya/compaction` | `bundles/builtin/compaction` | Native ABI v2 (`cdylib`) | Context `Rewriter` (`shake` + `remote`) and `ProjectionReducer` (`Event::Extension`) before Kernel `Rewrite`. |
 | `hya/plan` | `bundles/builtin/plan` | Native ABI v2 (`cdylib`) + TUI v2 | Read-only `hya-plan` agent, `plan_exit` tool (alias `plan`), `tool.visibility` native hook, and `@hya/tui-sdk` v2 `plan_exit` card renderer + `Plan` status badge. |
-| `hya/goal` | `bundles/builtin/goal` | Native ABI v2 (`cdylib`) | Autonomous goal-mode `GoalDriver` (`hya -p`), `GoalDriverService`, 3 goal skills (`goal-contract`, `guided-goal`, `evaluator-prompt`), and 2 private helper agents (`hya-goal-guide`, `hya-goal-verifier`). |
-| `hya/loop` | `bundles/builtin/loop` | Native ABI v2 (`cdylib`) | Verifier/planner `LoopDriver` (`hya loop`), `LoopService`, and `loop-verifier-prompt` / `loop-planner-prompt` skills (`capabilities: [services, drivers]`). |
-| `hya/core-agents` | `bundles/builtin/core-agents` | Static | Core built-in agent definitions (`hya-main`, `hya-title`). |
+| `hya/goal` | `bundles/builtin/goal` | Native ABI v2 (`cdylib`) | Autonomous goal-mode driver `hya/goal:goal` (`hya -p`), `GoalDriverService`, 3 goal skills (`goal-contract`, `guided-goal`, `evaluator-prompt`), and 2 private helper agents (`hya-goal-guide`, `hya-goal-verifier`). |
+| `hya/loop` | `bundles/builtin/loop` | Native ABI v2 (`cdylib`) | Verifier/planner driver `hya/loop:loop` (`hya loop`), `LoopService`, and `loop-verifier-prompt` / `loop-planner-prompt` skills (`capabilities: [services, drivers]`). |
+| `hya/core-agents` | `bundles/builtin/core-agents` | Static | Default agent `hya-main` and the private `hya-title`; an ordinary catalog bundle. |
 | `hya/core-skills` | `bundles/builtin/core-skills` | Static | Built-in fallback skills (`agent-bundle-authoring`, `secure-self-update`). |
 | `hya/core-commands` | `bundles/builtin/core-commands` | Static | Built-in slash command templates (`/init`, `/review`). |
 | `hya/workflow` | `bundles/builtin/workflow` | Native ABI v2 (`cdylib`) + TUI v2 | Workflow DAG execution, durable replay, `workflow` tool, `ProjectionReducer` (`extensions["hya/workflow"]`), `BundleApi` (`/workflows`, `/state`, `/command`), built-in `plan-impl-review` workflow + stage agents (`capabilities: [tools, services, apis]`), and `@hya/tui-sdk` v2 `workflows` pane + `/workflow` slash commands. |
 | `hya/basic-tui-components` | `bundles/builtin/basic-tui-components` | Static + TUI v2 | Standard `@hya/tui-sdk` v2 panels (Projects sidebar/view, Sessions, Todos, Context, Jobs). |
+
+**Any subset works.** `bundles.builtin` in `config.yaml` selects the set: `profile: full` (the default) enables every bundle above, `profile: bare` enables none, `enable` adds bundles to `bare`, and `disable` removes bundles from either. `--bare` always runs the empty set and ignores `bundles.builtin`, including its `enable` list. A bundle that cannot work without another declares it in `requires:` (see "Prerequisites and default agent" in the [`hyabundle` Specification](../extend/hyabundle-spec.md)), and startup fails with a message naming the missing bundle when a configured set misses one.
+
+| Bundle ID | `requires:` |
+| --- | --- |
+| every built-in bundle | none |
+
+No built-in bundle declares a prerequisite: the composition matrix (Track P `T1.27`) runs each one alone on the empty set, and every cell passes. For example, `profile: bare` with `enable: [hya/multi-agent]` runs subagents without `hya/agent-channels` (workers' answers still reach the lead), and `enable: [hya/workflow]` loads without `hya/multi-agent`.
+
+```yaml
+# ~/.config/hya/config.yaml — bare plus plan mode and goal mode
+bundles:
+  builtin:
+    profile: bare
+    enable: [hya/plan, hya/goal]
+```
 
 ---
 

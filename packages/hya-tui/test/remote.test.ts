@@ -76,7 +76,6 @@ function harness(options: { home?: boolean; bridgeError?: string; remote?: boole
     listInteractions: async () => [],
     listModels: async () => [{ id: "hya/echo", providerId: "hya", modelId: "echo" }],
     listAgents: async () => [{ name: "hya-main" }],
-    listWorkflows: async () => [],
     listProviders: async () => [],
     listCommands: async () => [],
     listPermissionModes: async () => [],

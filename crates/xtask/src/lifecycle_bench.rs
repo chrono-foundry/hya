@@ -1,13 +1,50 @@
-//! Real app-wired task lifecycle measurements with an offline scripted provider.
+//! Task lifecycle measurements through the real app composition, and their baseline gate.
+//!
+//! `hya/multi-agent` and `hya/agent-channels` load from the libraries `cargo build-hya` builds,
+//! as in a product build, and are reached only through public surfaces: the lead's `task` tool
+//! call, the members' `read` and `report` tool calls (an offline scripted provider makes them),
+//! and `POST /send` of `hya/agent-channels` through the host's BundleApi invoke path, as a client
+//! sends. `spawn` and `revive` measure the same work as the core-supervisor bench they replace
+//! (main at 8a7d52dc), so their wall times compare with its rows. `work` and `report+archive`
+//! split a member's chain at a different point than main's did, so only their sum compares:
+//!
+//! - `spawn`: from the lead's turn start until every member asked for its first model round and
+//!   the lead's `task` returned.
+//! - `work`: release the members' first rounds and wait until each asks for its second round,
+//!   which calls `report`. Main's member answered in that round and went idle within this phase.
+//! - `report+archive`: release one member's `report` round at a time and wait for its
+//!   `agent_archived`, as main submitted one report at a time (concurrent archives race on the
+//!   root log's compare-and-swap). Reporting is only a member's own tool call (no BundleApi
+//!   endpoint of `hya/multi-agent` submits a report), so this phase runs the second model round,
+//!   the `report` tool's checks, the turn's end, and the archive with its model-written handoff,
+//!   in series, where main ran the second round concurrently in `work`; that move counts against
+//!   this bench in the sum.
+//! - `revive`: `POST /send` to each archived member, until each revived member asks for its first
+//!   model round. Each send waits for its member's wake: `/send` decides on the root log under
+//!   compare-and-swap and a wake writes the root log, so overlapping them retries a varying number
+//!   of times (5 runs at N=64: 5468 to 5696 statements; serialized, 5441 in each). Main overlapped
+//!   the wakes with later sends, so its row also paid those retries, where this row pays each
+//!   wake's latency in turn; which way that moves the wall time is not measured.
+//!
+//! Counts at N=64, main -> now:
+//!
+//! | phase | statements | transactions | events | why |
+//! | --- | --- | --- | --- | --- |
+//! | spawn | 4094 -> 5398 | 395 -> 265 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
+//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which main's phase ran as its final answer |
+//! | report+archive | 1344 -> 4480 | 64 -> 512 | 320 -> 896 | the member's `report` round, the report checks, and the archive batch with its model-written handoff; main called the supervisor's `submit_report` |
+//! | revive | 5121 -> 5441 | 448 -> 256 | 1280 -> 1216 | the mail that wakes a member commits in its revival's batch |
+//!
+//! Statements are the median of seven runs. Transactions and events must match exactly;
+//! statements may drift by `2 + N/16`, and by `4 + N/2` on `work` rows, which stays under one
+//! statement per member; bytes by `3·(N+1)`. A `work` row's statements vary with its members'
+//! concurrent turns, and `spawn`'s are merged into it (seven runs at N=64 drifted up to 6 from
+//! the median with `spawn`'s; earlier splits of the phase drifted up to 23).
 use anyhow::{Context, bail};
-use hya_engine::{
-    AgentSpec, BoundSpawnSender, CategoryRegistry, CreateSession, EventBus, ResidentSupervisor,
-    RuntimeRegistry, SessionEngine, SubagentGovernor, SubagentLimits,
-};
-use hya_proto::{
-    AgentName, Event, FinishCause, FinishReason, MailEndpoint, MailKind, MessageId, ModelRef,
-    SessionId,
-};
+use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
+use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
+use hya_engine::{AgentSpec, ApiMethod, BundleApiCall, CreateSession, SessionEngine};
+use hya_proto::{AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
     ProviderRouter,
@@ -16,27 +53,94 @@ use hya_store::{
     SessionStore,
     bench::{Counts, snapshot},
 };
-use hya_tool::ReportOutcome;
-use hya_tool::extension::ExtensionEvent;
-use hya_tool::{Mode, PermissionPlane, PermissionRules};
+use hya_tool::PermissionModel;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+
+/// The handoff `hya/multi-agent` asks the model for when it archives a member.
+const HANDOFF: &str = "1. Goal\nAnswer\n2. Current state\nDone\n3. Files and code\nNone\n4. Decisions\nNone\n5. Pending tasks\nNone\n6. Next step\nnone";
+
+/// A provider request reached the bench's control point.
+enum Signal {
+    /// The lead's round after `task`; it never answers.
+    Lead,
+    /// A member's work round (`read` plus a streamed answer), held by `work`.
+    Work,
+    /// A member's second round, which calls `report`; held by `report`.
+    Report,
+}
 
 struct Script {
     n: usize,
+    root: OnceLock<SessionId>,
     calls: Mutex<HashMap<SessionId, usize>>,
-    root: Mutex<Option<SessionId>>,
-    gate: Semaphore,
-    entered: mpsc::UnboundedSender<()>,
-    root_ready: tokio::sync::Notify,
+    work: Semaphore,
+    report: Semaphore,
+    signals: mpsc::UnboundedSender<Signal>,
 }
+
+fn tool_round(calls: impl IntoIterator<Item = (&'static str, Value)>) -> Vec<FakeStep> {
+    let mut steps: Vec<FakeStep> = calls
+        .into_iter()
+        .map(|(name, input)| FakeStep::ToolCall {
+            name: name.into(),
+            input,
+        })
+        .collect();
+    steps.push(FakeStep::Finish(FinishReason::ToolCalls));
+    steps
+}
+
+impl Script {
+    fn signal(&self, signal: Signal) {
+        // The receiver lives until the measured phases end; later rounds are never awaited.
+        let _ = self.signals.send(signal);
+    }
+
+    async fn gate(&self, signal: Signal, gate: &Semaphore) -> Result<(), ProviderError> {
+        self.signal(signal);
+        gate.acquire()
+            .await
+            .map_err(|e| ProviderError::Transport(e.to_string()))?
+            .forget();
+        Ok(())
+    }
+
+    async fn lead(&self, call: usize) -> Vec<FakeStep> {
+        if call > 0 {
+            self.signal(Signal::Lead);
+            std::future::pending::<()>().await;
+        }
+        let tasks = (0..self.n)
+            .map(|i| json!({"description": format!("worker {i:02}"), "prompt": "Read input.txt and answer.", "subagent_type": "bench-worker", "model": "fake"}))
+            .collect::<Vec<_>>();
+        tool_round([("task", json!({ "tasks": tasks }))])
+    }
+
+    async fn member(&self, call: usize) -> Result<Vec<FakeStep>, ProviderError> {
+        Ok(if call.is_multiple_of(2) {
+            self.gate(Signal::Work, &self.work).await?;
+            let mut steps = vec![
+                FakeStep::Text("Measured ".into()),
+                FakeStep::Text("answer.".into()),
+            ];
+            steps.extend(tool_round([("read", json!({"path": "input.txt"}))]));
+            steps
+        } else {
+            self.gate(Signal::Report, &self.report).await?;
+            tool_round([("report", json!({"result": "Measured answer."}))])
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl Provider for Script {
     fn id(&self) -> &str {
@@ -46,60 +150,34 @@ impl Provider for Script {
         FakeProvider::scripted(vec![]).capabilities(model)
     }
     fn configured_identity_v1(&self) -> Option<Vec<u8>> {
-        Some(b"lifecycle-bench-v1".to_vec())
+        Some(b"lifecycle-bench-v2".to_vec())
     }
     async fn stream(
         &self,
-        _: CompletionRequest,
+        request: CompletionRequest,
         session: SessionId,
         message: MessageId,
     ) -> Result<EventStream, ProviderError> {
-        let root = *self
-            .root
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let call = {
-            let mut calls = self
-                .calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let call = calls.entry(session).or_default();
-            let value = *call;
-            *call += 1;
-            value
-        };
-        let steps = if root == Some(session) {
-            if call > 0 {
-                self.root_ready.notify_one();
-                std::future::pending::<()>().await;
-            }
+        let steps = if request.tools.is_empty() {
             vec![
-                FakeStep::ToolCall {
-                    name: "task".into(),
-                    input: json!({"tasks": (0..self.n).map(|i| json!({"description": format!("worker {i:02}"), "prompt":"Read input.txt and answer.", "subagent_type":"bench-worker"})).collect::<Vec<_>>()}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ]
-        } else if call % 2 == 0 {
-            let _ = self.entered.send(());
-            self.gate
-                .acquire()
-                .await
-                .map_err(|e| ProviderError::Transport(e.to_string()))?
-                .forget();
-            vec![
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({"path":"input.txt"}),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ]
-        } else {
-            vec![
-                FakeStep::Text("Measured ".into()),
-                FakeStep::Text("answer.".into()),
+                FakeStep::Text(HANDOFF.into()),
                 FakeStep::Finish(FinishReason::Stop),
             ]
+        } else {
+            let call = {
+                let mut calls = self
+                    .calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let call = calls.entry(session).or_default();
+                *call += 1;
+                *call - 1
+            };
+            if self.root.get() == Some(&session) {
+                self.lead(call).await
+            } else {
+                self.member(call).await?
+            }
         };
         Ok(Box::pin(futures::stream::iter(
             FakeProvider::materialize(&steps, session, message)
@@ -148,18 +226,6 @@ fn row(scenario: &str, n: usize, phase: &str, start: Instant, before: Counts) ->
         ]),
     }
 }
-fn runtime() -> anyhow::Result<Arc<RuntimeRegistry>> {
-    use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
-    let packages = [("bench-root", "main", "    can_spawn: [bench-worker]\n"), ("bench-worker", "subagent", "")].into_iter().map(|(id, role, extra)| {
-        hya_bundle::prepare_package(BundleSource::new(format!("hya/{id}"), vec![SourceFile::new("bundle.yaml", format!("schema_version: 2\nkind: Bundle\nidentity:\n  id: hya/{id}\n  version: 0.0.0\n  publisher: hya\nagents:\n  - id: {id}\n    role: {role}\n    prompt: prompt.md\n{extra}").into_bytes()), SourceFile::new("prompt.md", b"Complete the task.".to_vec())]))
-    }).collect::<Result<Vec<_>, _>>()?;
-    let catalog = BundleCatalog::from_verified_catalogs(&packages.iter().collect::<Vec<_>>())?;
-    Ok(Arc::new(RuntimeRegistry::from_snapshot(
-        hya_tool_loader::builtins().snapshot(),
-        Arc::new(hya_engine::AgentCatalog::new(Arc::new(catalog))?),
-    )))
-}
-
 fn sample(n: usize) -> anyhow::Result<Vec<Row>> {
     let dir = std::env::temp_dir().join(format!("hya-lifecycle-{}", SessionId::new()));
     std::fs::create_dir(&dir)?;
@@ -171,41 +237,100 @@ fn sample(n: usize) -> anyhow::Result<Vec<Row>> {
     std::fs::remove_dir_all(&dir)?;
     result
 }
-async fn sample_in(n: usize, dir: &std::path::Path) -> anyhow::Result<Vec<Row>> {
+
+/// Publish the enabled first-party catalog plus a lead that may spawn `bench-worker`.
+fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
+    use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
+    let packages = [
+        ("bench-root", "main", "    can_spawn: [bench-worker]\n"),
+        ("bench-worker", "subagent", ""),
+    ]
+    .into_iter()
+    .map(|(id, role, extra)| {
+        hya_bundle::prepare_package(BundleSource::new(
+            format!("hya/{id}"),
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    format!("schema_version: 2\nkind: Bundle\nidentity:\n  id: hya/{id}\n  version: 0.0.0\n  publisher: hya\nagents:\n  - id: {id}\n    role: {role}\n    prompt: prompt.md\n{extra}").into_bytes(),
+                ),
+                SourceFile::new("prompt.md", b"Complete the task.".to_vec()),
+            ],
+        ))
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    let binding = engine.bind_runtime(dir)?;
+    let mut verified = binding
+        .bundle_catalog()
+        .bundles()
+        .iter()
+        .map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id))
+        .collect::<Result<Vec<_>, _>>()?;
+    verified.extend(packages.iter());
+    let catalog = BundleCatalog::from_verified_catalogs(&verified)?;
+    engine
+        .runtime_registry()
+        .publish_catalog(Arc::new(hya_engine::AgentCatalog::new(Arc::new(catalog))?))?;
+    Ok(())
+}
+
+/// What a phase has observed so far: control points reached and bus facts.
+#[derive(Default)]
+struct Tally {
+    lead: usize,
+    work: usize,
+    report: usize,
+    text_chunks: usize,
+    archived: BTreeSet<String>,
+}
+
+struct Observer {
+    root: SessionId,
+    signals: mpsc::UnboundedReceiver<Signal>,
+    events: broadcast::Receiver<Envelope>,
+}
+
+impl Observer {
+    /// Fold signals and bus events into a fresh tally until `done`; any tool error fails.
+    async fn until(&mut self, done: impl Fn(&Tally) -> bool) -> anyhow::Result<Tally> {
+        let mut tally = Tally::default();
+        while !done(&tally) {
+            tokio::select! {
+                signal = self.signals.recv() => match signal.context("provider dropped")? {
+                    Signal::Lead => tally.lead += 1,
+                    Signal::Work => tally.work += 1,
+                    Signal::Report => tally.report += 1,
+                },
+                envelope = self.events.recv() => match envelope?.event {
+                    Event::TextDelta { session, .. } if session != self.root => tally.text_chunks += 1,
+                    Event::ToolError { message_text, .. } => bail!("tool failed: {message_text}"),
+                    Event::Extension { bundle, kind, payload, .. }
+                        if bundle == "hya/multi-agent" && kind == "agent_archived" =>
+                    {
+                        let handle = payload["handle"].as_str().context("agent_archived handle")?;
+                        tally.archived.insert(handle.to_owned());
+                    }
+                    _ => {}
+                },
+            }
+        }
+        Ok(tally)
+    }
+}
+
+async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
     std::fs::write(dir.join("input.txt"), "benchmark input\n")?;
     let store =
         SessionStore::connect(dir.join("events.db").to_str().context("database path")?).await?;
-    let (tx, mut entered) = mpsc::unbounded_channel();
+    let (signals, signal_rx) = mpsc::unbounded_channel();
     let provider = Arc::new(Script {
         n,
+        root: OnceLock::new(),
         calls: Mutex::new(HashMap::new()),
-        root: Mutex::new(None),
-        gate: Semaphore::new(0),
-        entered: tx,
-        root_ready: tokio::sync::Notify::new(),
+        work: Semaphore::new(0),
+        report: Semaphore::new(0),
+        signals,
     });
-    let (permission, _rx) = PermissionPlane::new(PermissionRules::new(vec![
-        hya_tool::Rule::new(hya_tool::Action::Task, "*", Mode::Allow),
-        hya_tool::Rule::new(hya_tool::Action::Read, "*", Mode::Allow),
-    ]));
-    let (sender, receiver) = BoundSpawnSender::with_capacity(128);
-    let bus = EventBus::new(65536);
-    let mut events = bus.subscribe();
-    let engine = Arc::new(
-        SessionEngine::new(
-            store,
-            Arc::new(ProviderRouter::new().with(provider.clone())),
-            runtime()?,
-            permission,
-            bus,
-        )
-        .with_handle_rng(Box::new(hya_engine::handle_naming::SplitMix64::seeded(0)))
-        .with_spawn_sender(sender)
-        .with_governor(SubagentGovernor::new(SubagentLimits {
-            max_concurrency: 100,
-            ..Default::default()
-        })),
-    );
     let agent = AgentSpec {
         name: AgentName::new("bench-root"),
         model: ModelRef::new("fake"),
@@ -213,6 +338,27 @@ async fn sample_in(n: usize, dir: &std::path::Path) -> anyhow::Result<Vec<Row>> 
         workdir: dir.into(),
         reasoning: None,
     };
+    let mut settings = EngineSettings::default();
+    settings.set_builtin_bundles(BuiltinBundleSelection {
+        profile: BuiltinBundleProfile::Bare,
+        enable: vec!["hya/multi-agent".into(), "hya/agent-channels".into()],
+        disable: Vec::new(),
+    });
+    // `--pure`: no installed bundles, plugins, or skill directories of this machine.
+    let mut built = build_session_engine_pure(
+        store,
+        ProviderRouter::new().with(provider.clone()),
+        &agent,
+        BTreeMap::new(),
+        Vec::new(),
+        (
+            InvocationPolicy::default().with_model(PermissionModel::Danger),
+            settings,
+        ),
+    )
+    .await?;
+    let engine = built.engine();
+    publish_agents(&engine, dir)?;
     let root = engine
         .create(CreateSession {
             parent: None,
@@ -223,109 +369,65 @@ async fn sample_in(n: usize, dir: &std::path::Path) -> anyhow::Result<Vec<Row>> 
             kind: hya_proto::SessionKind::Project,
         })
         .await?;
-    *provider
+    provider
         .root
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root);
+        .set(root)
+        .map_err(|_| anyhow::anyhow!("root session set twice"))?;
     hya_store::bench::warm(engine.store()).await?;
-    let resident = ResidentSupervisor::start(engine.clone());
-    let tasks = hya_app::spawn_team_supervisor(
-        receiver,
-        engine.clone(),
-        agent.clone(),
-        Arc::new(CategoryRegistry::default()),
-        resident.clone(),
-    );
+    let mut observer = Observer {
+        root,
+        signals: signal_rx,
+        events: engine.bus().subscribe(),
+    };
     let cancel = CancellationToken::new();
-    let worker_engine = engine.clone();
-    let worker_cancel = cancel.clone();
+    let lead_engine = engine.clone();
+    let lead_cancel = cancel.clone();
     let mut rows = vec![];
     let before = snapshot();
     let start = Instant::now();
-    let lead =
-        tokio::spawn(async move { worker_engine.run_turn(root, &agent, worker_cancel).await });
+    let lead = tokio::spawn(async move { lead_engine.run_turn(root, &agent, lead_cancel).await });
     let measured = async {
-        for _ in 0..n {
-            entered.recv().await.context("worker entry")?;
-        }
-        provider.root_ready.notified().await;
+        observer.until(|t| t.work == n && t.lead == 1).await?;
         rows.push(row("A", n, "spawn", start, before));
-        let mut handles: BTreeMap<String, ()> = BTreeMap::new();
+        let mut handles = BTreeSet::new();
         for scenario in ["A", "B"] {
             if scenario == "B" {
                 let before = snapshot();
                 let start = Instant::now();
-                for handle in handles.keys() {
-                    engine
-                        .mail_send(
-                            root,
-                            MailEndpoint::Handle(handle.clone()),
-                            MailKind::Message,
-                            "Read input.txt and answer.".into(),
-                        )
+                for handle in &handles {
+                    let sent = engine
+                        .invoke_bundle_api(BundleApiCall {
+                            bundle: "hya/agent-channels".into(),
+                            method: ApiMethod::Post,
+                            session: Some(root),
+                            path: "/send".into(),
+                            query: BTreeMap::new(),
+                            body: json!({"to": handle, "body": "Read input.txt and answer."}),
+                        })
                         .await?;
-                }
-                for _ in 0..n {
-                    entered.recv().await.context("revived worker entry")?;
+                    anyhow::ensure!(sent.status == 200, "send to {handle}: {}", sent.body);
+                    observer.until(|t| t.work == 1).await?;
                 }
                 rows.push(row(scenario, n, "revive", start, before));
             }
             let before = snapshot();
             let start = Instant::now();
-            provider.gate.add_permits(n);
-            let mut idle = std::collections::HashSet::new();
-            let mut text_chunks = 0;
-            let mut assistant_messages = std::collections::HashSet::new();
-            while idle.len() < n {
-                let envelope = events.recv().await?;
-                if let Event::MessageStarted {
-                    message,
-                    role: hya_proto::Role::Assistant,
-                    ..
-                } = &envelope.event
-                {
-                    assistant_messages.insert(*message);
-                }
-                if matches!(envelope.event, Event::TextDelta { session, message, .. } if session != root && assistant_messages.contains(&message))
-                {
-                    text_chunks += 1;
-                }
-                if let Event::ToolError {
-                    ref message_text, ..
-                } = envelope.event
-                {
-                    bail!("tool failed: {message_text}");
-                }
-                if let Some(ExtensionEvent::AgentActivityChanged {
-                    handle,
-                    status: hya_proto::RosterStatus::Idle,
-                    ..
-                }) = ExtensionEvent::from_event(&envelope.event)
-                    && handle != "main"
-                {
-                    idle.insert(handle.clone());
-                    handles.insert(handle, ());
-                }
-            }
-            anyhow::ensure!(
-                text_chunks == 2 * n,
-                "expected two streamed text chunks per member, got {text_chunks}"
-            );
+            provider.work.add_permits(n);
+            let tally = observer.until(|t| t.report == n).await?;
             rows.push(row(scenario, n, "work", start, before));
+            anyhow::ensure!(
+                tally.text_chunks == 2 * n,
+                "expected two streamed text chunks per member, got {}",
+                tally.text_chunks
+            );
             let before = snapshot();
             let start = Instant::now();
-            for handle in handles.keys() {
-                resident
-                    .submit_report(root, handle, ReportOutcome::Done, "Measured answer.".into())
-                    .await?;
-                loop {
-                    if matches!(
-                        ExtensionEvent::from_event(&events.recv().await?.event),
-                        Some(ExtensionEvent::AgentArchived { handle: archived, .. }) if archived == *handle
-                    ) {
-                        break;
-                    }
-                }
+            // One member at a time, as main's bench reported: concurrent archives race on the
+            // root log's compare-and-swap.
+            handles.clear();
+            for _ in 0..n {
+                provider.report.add_permits(1);
+                handles.append(&mut observer.until(|t| t.archived.len() == 1).await?.archived);
             }
             rows.push(row(scenario, n, "report+archive", start, before));
         }
@@ -334,11 +436,8 @@ async fn sample_in(n: usize, dir: &std::path::Path) -> anyhow::Result<Vec<Row>> 
     let result = tokio::time::timeout(Duration::from_secs(120), measured).await;
     cancel.cancel();
     let _ = lead.await;
-    tasks.shutdown().await;
-    resident
-        .drain(FinishCause::Shutdown, Duration::from_secs(10))
-        .await;
-    result??;
+    built.shutdown().await?;
+    result.context("lifecycle sample timed out")??;
     Ok(rows)
 }
 
@@ -353,19 +452,19 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
             _ => bail!("usage: lifecycle-bench [--json] [--check baseline.json]"),
         }
     }
+    // Counts must not depend on this machine's config, nor on random handle names.
+    let config = tempfile::tempdir()?;
+    // SAFETY: no other thread exists yet; every sample starts its runtime afterwards.
+    unsafe {
+        std::env::set_var("XDG_CONFIG_HOME", config.path());
+        std::env::set_var("HYA_HANDLE_SEED", "0");
+    }
     let mut rows = vec![];
     for n in [1, 16, 64] {
         rows.extend(sample(n)?);
     }
     if let Some(path) = baseline {
-        let expected: Vec<Row> = serde_json::from_slice(&std::fs::read(path)?)?;
-        anyhow::ensure!(expected.len() == rows.len(), "baseline row count differs");
-        let (mut actual_rows, mut expected_rows) = (rows.clone(), expected);
-        merge_spawn_statements(&mut actual_rows);
-        merge_spawn_statements(&mut expected_rows);
-        for (a, b) in actual_rows.iter().zip(expected_rows.iter()) {
-            check_row(a, b)?;
-        }
+        check(&rows, serde_json::from_slice(&std::fs::read(path)?)?)?;
     }
     if json_output {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -393,7 +492,19 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A spawned member's first wake starts before `spawn_batch` returns, so its reads fall on either
+/// Check `rows` against the `expected` baseline rows.
+fn check(rows: &[Row], expected: Vec<Row>) -> anyhow::Result<()> {
+    anyhow::ensure!(expected.len() == rows.len(), "baseline row count differs");
+    let (mut actual_rows, mut expected_rows) = (rows.to_vec(), expected);
+    merge_spawn_statements(&mut actual_rows);
+    merge_spawn_statements(&mut expected_rows);
+    for (a, b) in actual_rows.iter().zip(expected_rows.iter()) {
+        check_row(a, b, a.phase == "work")?;
+    }
+    Ok(())
+}
+
+/// A spawned member's first wake starts before `task` returns, so its reads fall on either
 /// side of the spawn/work boundary. Only the sum is stable: it is checked on the work row.
 fn merge_spawn_statements(rows: &mut [Row]) {
     for i in 1..rows.len() {
@@ -407,7 +518,10 @@ fn merge_spawn_statements(rows: &mut [Row]) {
     }
 }
 
-fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
+/// `racing` rows (`work`, with `spawn` merged into it) vary run to run with their members'
+/// concurrent turns, and woken members still read when `spawn` ends. Their statements may drift
+/// by `4 + N/2`, below the N of one more statement per member.
+fn check_row(actual: &Row, expected: &Row, racing: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         (actual.n, &actual.scenario, &actual.phase)
             == (expected.n, &expected.scenario, &expected.phase),
@@ -418,9 +532,11 @@ fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
             .counts
             .get(metric)
             .with_context(|| format!("missing metric {metric}"))?;
+        let n = actual.n as u64;
         let tolerance = match metric.as_str() {
-            "statements" => 2 + actual.n as u64 / 16,
-            "bytes" => 3 * (actual.n as u64 + 1),
+            "statements" if racing => 4 + n / 2,
+            "statements" => 2 + n / 16,
+            "bytes" => 3 * (n + 1),
             _ => 0,
         };
         anyhow::ensure!(
@@ -442,6 +558,39 @@ fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// The bench runs through the real composition at `n = 1` and matches the
+    /// baseline's `n = 1` rows. It runs in a child process of this test
+    /// binary, which gets the fixed handle seed and empty config directory
+    /// `run` sets for itself.
+    #[test]
+    fn one_member_lifecycle_matches_the_baseline() -> anyhow::Result<()> {
+        if std::env::var_os("HYA_HANDLE_SEED").is_none() {
+            let config = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "lifecycle_bench::tests::one_member_lifecycle_matches_the_baseline",
+                    "--nocapture",
+                ])
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HYA_HANDLE_SEED", "0")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the n = 1 bench failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let rows = sample(1)?;
+        let baseline: Vec<Row> = serde_json::from_str(include_str!("../lifecycle-baseline.json"))?;
+        check(
+            &rows,
+            baseline.into_iter().filter(|row| row.n == 1).collect(),
+        )
+    }
+
     #[test]
     fn baseline_gates_counts_with_documented_noise_but_ignores_time() -> anyhow::Result<()> {
         let expected = Row {
@@ -461,7 +610,7 @@ mod tests {
         actual.counts.insert("statements".into(), 12);
         actual.counts.insert("bytes".into(), 106);
         actual.counts.insert("projection_clones".into(), 10);
-        check_row(&actual, &expected)?;
+        check_row(&actual, &expected, false)?;
         for (metric, value) in [
             ("bytes", 107),
             ("statements", 13),
@@ -471,7 +620,7 @@ mod tests {
             let mut changed: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
             changed.counts.insert(metric.into(), value);
             assert!(
-                check_row(&changed, &expected).is_err(),
+                check_row(&changed, &expected, false).is_err(),
                 "{metric} regression must fail"
             );
         }
@@ -479,24 +628,55 @@ mod tests {
     }
 
     #[test]
-    fn statement_tolerance_scales_with_fanout() -> anyhow::Result<()> {
-        for (n, tolerance) in [(1, 2), (16, 3), (64, 6)] {
+    fn statement_tolerance_scales_with_fanout_and_widens_on_racing_rows() -> anyhow::Result<()> {
+        for (n, racing, tolerance) in [
+            (1, false, 2),
+            (16, false, 3),
+            (64, false, 6),
+            (1, true, 4),
+            (16, true, 12),
+            (64, true, 36),
+        ] {
             let expected = Row {
                 scenario: "B".into(),
                 n,
                 phase: "work".into(),
                 wall_ms: 0.0,
-                counts: BTreeMap::from([("statements".into(), 100)]),
+                counts: BTreeMap::from([("statements".into(), 1000)]),
             };
             let mut actual: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
-            actual.counts.insert("statements".into(), 100 + tolerance);
-            check_row(&actual, &expected)?;
-            actual.counts.insert("statements".into(), 101 + tolerance);
+            for value in [1000 + tolerance, 1000 - tolerance] {
+                actual.counts.insert("statements".into(), value);
+                check_row(&actual, &expected, racing)?;
+            }
+            actual.counts.insert("statements".into(), 1001 + tolerance);
             assert!(
-                check_row(&actual, &expected).is_err(),
-                "N={n} must reject SQL beyond {tolerance}"
+                check_row(&actual, &expected, racing).is_err(),
+                "N={n} racing={racing} must reject SQL beyond {tolerance}"
             );
         }
+        // Spawn statements count on the following work row, a racing row.
+        let mut rows = vec![
+            Row {
+                scenario: "A".into(),
+                n: 16,
+                phase: "spawn".into(),
+                wall_ms: 0.0,
+                counts: BTreeMap::from([("statements".into(), 900)]),
+            },
+            Row {
+                scenario: "A".into(),
+                n: 16,
+                phase: "work".into(),
+                wall_ms: 0.0,
+                counts: BTreeMap::from([("statements".into(), 100)]),
+            },
+        ];
+        let expected = rows.clone();
+        rows[0].counts.insert("statements".into(), 888);
+        check(&rows, expected.clone())?;
+        rows[0].counts.insert("statements".into(), 887);
+        assert!(check(&rows, expected).is_err());
         Ok(())
     }
 }

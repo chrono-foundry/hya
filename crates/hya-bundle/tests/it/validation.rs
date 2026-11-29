@@ -573,7 +573,7 @@ fn spawn_lifecycle_removed_and_old_v3_catalog_requires_reinstall() {
         ),
         (
             "workflow",
-            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/flow, version: 1.0.0, publisher: acme }\nworkflow: { id: flow, path: workflows/flow.hya.md }\nagents: [{ id: flow-worker, role: subagent, spawn_lifecycle: transient }]\n",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/flow, version: 1.0.0, publisher: acme }\nagents: [{ id: flow-worker, role: subagent, spawn_lifecycle: transient }]\nassets: [{ id: flow, path: workflows/flow.hya.md }]\n",
         ),
     ] {
         let mut files = vec![SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec())];
@@ -607,7 +607,7 @@ fn spawn_lifecycle_removed_and_old_v3_catalog_requires_reinstall() {
 }
 
 #[test]
-fn namespace_defaults_explicit_empty_and_workflow_resolution() {
+fn namespace_defaults_explicit_empty_and_declared_namespace() {
     for (ns, expected) in [
         (None, "acme-tools"),
         (Some("acme"), "acme"),
@@ -622,7 +622,7 @@ fn namespace_defaults_explicit_empty_and_workflow_resolution() {
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/flow-pack, version: 1.0.0, publisher: hya }\nnamespace: flow\nworkflow: { id: demo, path: workflows/demo.hya.md }\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\n".as_slice(),
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/flow-pack, version: 1.0.0, publisher: hya }\nnamespace: flow\nagents: [{ id: worker, role: subagent, prompt: prompts/worker.md }]\nassets: [{ id: demo, path: workflows/demo.hya.md }]\n".as_slice(),
             ),
             SourceFile::new(
                 "workflows/demo.hya.md",
@@ -631,7 +631,7 @@ fn namespace_defaults_explicit_empty_and_workflow_resolution() {
             SourceFile::new("prompts/worker.md", b"Work.\n".as_slice()),
         ],
     ))
-    .expect("workflow namespace");
+    .expect("declared namespace");
     assert_eq!(wf.bundles()[0].namespace.as_deref(), Some("flow"));
 }
 

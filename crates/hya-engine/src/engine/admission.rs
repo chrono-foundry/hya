@@ -1,16 +1,62 @@
-use hya_proto::{ActorClaim, Envelope, Event, FinishReason, MessageId, PartId, Role, SessionId};
+use std::sync::Arc;
+
+use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId};
+use hya_runtime_abi::{HookPoint, HostError, NativeTurnAdmitInput};
+use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
-use crate::TurnBinding;
 use crate::error::CoreError;
-use crate::hooks::{
-    CommandExecuteBeforeInput, CommandExecuteBeforeOutcome, HookDispatcher, MessageUserBeforeInput,
-    MessageUserBeforeOutcome,
-};
-use crate::store_bridge::{
-    RecoveredActorClaim, RecoveredResidentWork, ResidentArchive, ResidentArchiveOwner,
-    SessionStoreExt as _,
-};
+use crate::hooks::{NativeCommandBeforeInput, NativeMessageUserBeforeInput, activation_hook_for};
+use crate::{HookChain, TurnBinding};
+
+fn map_admission_error(error: HostError) -> CoreError {
+    match error {
+        HostError::Cancelled => CoreError::Cancelled,
+        HostError::InvalidInput(reason) => CoreError::Invalid(reason),
+        other => CoreError::Tool(Arc::new(other.into())),
+    }
+}
+
+fn completed_text_events(session: SessionId, role: Role, text: String) -> (MessageId, [Event; 5]) {
+    let message = MessageId::new();
+    let part = PartId::new();
+    (
+        message,
+        [
+            Event::MessageStarted {
+                session,
+                message,
+                role,
+                agent: None,
+                model: None,
+            },
+            Event::TextStart {
+                session,
+                message,
+                part,
+            },
+            Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: text,
+            },
+            Event::TextEnd {
+                session,
+                message,
+                part,
+            },
+            Event::MessageFinished {
+                session,
+                message,
+                role,
+                finish: FinishReason::Stop,
+                tokens: None,
+                cause: None,
+            },
+        ],
+    )
+}
 
 impl SessionEngine {
     async fn admission_binding(
@@ -50,138 +96,90 @@ impl SessionEngine {
         if hooks.is_empty() {
             return text;
         }
-        let dispatcher = crate::HookChain::new(hooks);
-        match dispatcher
-            .message_user_before(MessageUserBeforeInput { session, text })
+        crate::HookChain::new(hooks)
+            .message_user_before(NativeMessageUserBeforeInput { session, text })
             .await
-        {
-            MessageUserBeforeOutcome::Continue { text } => text,
-        }
     }
 
     async fn apply_bundle_command_hook(
         &self,
         binding: &TurnBinding,
         stable_id: &str,
-        input: CommandExecuteBeforeInput,
+        input: NativeCommandBeforeInput,
     ) -> String {
         let hooks = binding.bundle_hooks_for_agent(stable_id);
         if hooks.is_empty() {
             return input.text;
         }
-        let dispatcher = crate::HookChain::new(hooks);
-        let CommandExecuteBeforeOutcome::Continue { text } =
-            dispatcher.command_execute_before(input).await;
-        text
+        crate::HookChain::new(hooks)
+            .command_execute_before(input)
+            .await
     }
-    pub(crate) async fn recover_resident_actor_durable(
-        &self,
-        recovered: &RecoveredActorClaim,
-        root: SessionId,
-        handle: &str,
-    ) -> Result<RecoveredResidentWork, CoreError> {
-        let outcome = self
-            .store
-            .recover_resident_actor(recovered, root, handle)
-            .await?;
-        for envelope in outcome.envelopes {
-            self.publish_envelope(envelope);
-        }
-        Ok(outcome.work)
-    }
-
-    /// Root teardown requests episode-owned endings, then reconciles orphans.
-    /// No failure reports are mailed to parents during teardown.
-    pub async fn force_archive_team(&self, root: SessionId) -> Result<(), CoreError> {
-        if let Some(supervisor) = self.archive_reviver() {
-            return supervisor.teardown_root(root).await;
-        }
-        // Without a supervisor there can be no in-memory episode. The store's
-        // runtime-owner check remains authoritative for orphan Takeover.
-        let projection = self.read_projection_shared(root).await?;
-        let mut members = hya_tool::extension::team_projection(&projection)
-            .roster
-            .iter()
-            .filter(|(path, _)| path.as_str() != hya_proto::ROOT_HANDLE)
-            .map(|(path, entry)| (path.clone(), entry.session))
-            .collect::<Vec<_>>();
-        drop(projection);
-        members.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
-        for (handle, member) in members {
-            let handoff = self.degraded_terminal_handoff(member).await;
-            let (_, envelopes) = self
-                .store
-                .finalize_resident_archive(
-                    ResidentArchiveOwner::Takeover,
-                    root,
-                    &handle,
-                    ResidentArchive {
-                        actor: member,
-                        generation: handoff.generation,
-                        doc: handoff.doc,
-                        degraded: handoff.degraded,
-                        reason: hya_tool::ArchiveReason::RootTeardown,
-                        note: "root turn teardown".into(),
-                        member_status: hya_proto::MemberRunStatus::Cancelled,
-                        report: None,
-                        check_gate: false,
-                        expected_work: None,
-                    },
-                )
-                .await?;
-            self.publish_resident_finalization(envelopes);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn publish_resident_finalization(&self, envelopes: Vec<Envelope>) {
-        for envelope in envelopes {
-            self.publish_envelope(envelope);
-        }
-    }
-
-    /// Close this episode's straggler before its owner drops the turn future.
-    pub(crate) async fn close_harness_turn(
-        &self,
-        claim: Option<&ActorClaim>,
-        session: SessionId,
-        cause: hya_proto::FinishCause,
-    ) -> Result<(), CoreError> {
-        if let Some(message) = self.turn_gate.message(session) {
-            self.close_turn_message(
-                claim,
-                session,
-                message,
-                FinishReason::Cancelled,
-                Some(cause),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// Refuse client turns and execution-state edits on registered team members.
-    /// Member episodes are controlled through mail, including after archival.
+    /// Let the `turn.admit` hooks refuse a client turn or execution-state
+    /// edit on a child session (input without an actor claim).
     ///
     /// # Errors
-    /// [`CoreError::Invalid`] with mail guidance for a team member; store failures.
+    /// [`CoreError::Invalid`] with a hook's refusal; store failures.
     pub async fn ensure_external_turn_allowed(&self, session: SessionId) -> Result<(), CoreError> {
         let (root, depth) = self.session_lineage(session).await?;
-        // Registration is a permanent identity fact. Unlike the current roster
-        // or claim, its event survives archive/revive and needs no episode lock.
-        if depth > 0
-            && self.replay(root).await?.iter().any(|envelope| {
-                matches!(
-                    hya_tool::extension::ExtensionEvent::from_event(&envelope.event),
-                    Some(hya_tool::extension::ExtensionEvent::AgentRegistered {
-                        agent_session, ..
-                    }) if agent_session == session
-                )
+        if depth == 0 {
+            return Ok(());
+        }
+        let hooks = self.turn_admit_hooks(session);
+        if !hooks.handles(HookPoint::TurnAdmit) {
+            return Ok(());
+        }
+        let agent = self
+            .store
+            .with_projection(session, |projection| projection.session.agent.clone())
+            .await?;
+        hooks
+            .turn_admit(NativeTurnAdmitInput {
+                session,
+                root,
+                agent,
+                actor_claim: None,
             })
-        {
-            return Err(CoreError::Invalid(
-                "this subagent's episodes own its turns; steer this subagent with mail".into(),
-            ));
+            .await
+            .map_err(map_admission_error)?;
+        Ok(())
+    }
+
+    fn turn_admit_hooks(&self, session: SessionId) -> HookChain {
+        let global = self.global_hooks();
+        let scoped = activation_hook_for(session);
+        HookChain::concat([Some(&global), scoped.as_deref()].into_iter().flatten())
+    }
+
+    pub(super) async fn apply_turn_admission_hooks(
+        &self,
+        session: SessionId,
+        agent: AgentName,
+        claim: Option<&ActorClaim>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let hooks = self.turn_admit_hooks(session);
+        if !hooks.handles(HookPoint::TurnAdmit) {
+            return Ok(());
+        }
+        let (root, _) = self.session_lineage(session).await?;
+        let input = NativeTurnAdmitInput {
+            session,
+            root,
+            agent: Some(agent),
+            actor_claim: claim.copied(),
+        };
+        let steering = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
+            result = hooks.turn_admit(input) => result.map_err(map_admission_error)?,
+        };
+        if !steering.is_empty() {
+            let events = steering
+                .into_iter()
+                .flat_map(|text| completed_text_events(session, Role::System, text).1)
+                .collect();
+            self.emit_batch_for_actor(claim, session, events).await?;
         }
         Ok(())
     }
@@ -216,59 +214,10 @@ impl SessionEngine {
         content: String,
         role: Role,
     ) -> Result<MessageId, CoreError> {
-        let message = MessageId::new();
-        let part = PartId::new();
-        self.emit(
-            session,
-            Event::MessageStarted {
-                session,
-                message,
-                role,
-                agent: None,
-                model: None,
-            },
-        )
-        .await?;
-        self.emit(
-            session,
-            Event::TextStart {
-                session,
-                message,
-                part,
-            },
-        )
-        .await?;
-        self.emit(
-            session,
-            Event::TextDelta {
-                session,
-                message,
-                part,
-                delta: content,
-            },
-        )
-        .await?;
-        self.emit(
-            session,
-            Event::TextEnd {
-                session,
-                message,
-                part,
-            },
-        )
-        .await?;
-        self.emit(
-            session,
-            Event::MessageFinished {
-                session,
-                message,
-                role,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
-        )
-        .await?;
+        let (message, events) = completed_text_events(session, role, content);
+        for event in events {
+            self.emit(session, event).await?;
+        }
         Ok(message)
     }
 
@@ -282,15 +231,18 @@ impl SessionEngine {
             .await
     }
 
-    /// Admit a user prompt using a pre-captured runtime [`TurnBinding`].
+    /// Admit a user prompt using a pre-captured runtime [`TurnBinding`],
+    /// fenced by `actor_claim` when one is given.
     pub async fn admit_user_prompt_with_binding(
         &self,
+        actor_claim: Option<&ActorClaim>,
         session: SessionId,
         text: String,
         binding: &TurnBinding,
         stable_id: &str,
     ) -> Result<MessageId, CoreError> {
         self.admit_user_prompt_with_id_and_binding(
+            actor_claim,
             session,
             MessageId::new(),
             text,
@@ -309,8 +261,43 @@ impl SessionEngine {
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
         let (binding, stable_id) = self.admission_binding(session).await?;
-        self.admit_user_prompt_with_id_and_binding(session, message, text, &binding, &stable_id)
-            .await
+        self.admit_user_prompt_with_id_and_binding(
+            None, session, message, text, &binding, &stable_id,
+        )
+        .await
+    }
+
+    /// `text` after `session`'s `message.user.before` hooks, bound as a turn
+    /// on `session` binds (a member through its parent); nothing is appended.
+    ///
+    /// # Errors
+    /// An unknown session or a binding failure.
+    pub async fn user_text_for(
+        &self,
+        session: SessionId,
+        text: String,
+    ) -> Result<String, CoreError> {
+        let projection = self.read_projection_shared(session).await?;
+        let workdir = projection
+            .session
+            .workdir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
+        let bound = projection.session.parent.unwrap_or(session);
+        let agent = projection.session.agent.clone();
+        drop(projection);
+        let binding = self.bind_session_runtime(bound, &workdir).await?;
+        let stable_id = agent
+            .as_ref()
+            .map_or(
+                binding.agent_catalog().default_agent_id(),
+                hya_proto::AgentName::as_str,
+            )
+            .to_string();
+        Ok(self
+            .user_text_after_hooks(&binding, &stable_id, session, text)
+            .await)
     }
 
     /// The user text after the `message.user.before` hooks (global, then
@@ -322,13 +309,10 @@ impl SessionEngine {
         session: SessionId,
         text: String,
     ) -> String {
-        let mut text = text;
-        for hooks in self.native_hooks.iter().chain(self.hooks.iter()) {
-            let MessageUserBeforeOutcome::Continue { text: next } = hooks
-                .message_user_before(MessageUserBeforeInput { session, text })
-                .await;
-            text = next;
-        }
+        let text = self
+            .hooks
+            .message_user_before(NativeMessageUserBeforeInput { session, text })
+            .await;
         self.apply_bundle_message_hook(binding, stable_id, session, text)
             .await
     }
@@ -361,9 +345,6 @@ impl SessionEngine {
         crate::attachments::validate_prompt_attachments(&mut attachments)
             .map_err(|error| CoreError::Invalid(error.to_string()))?;
         let (binding, stable_id) = self.admission_binding(session).await?;
-        let channel_policy = crate::channel_policy::from_binding(&binding)
-            .map_err(CoreError::bundle)?
-            .snapshot_for(&stable_id);
         let text = self
             .user_text_after_hooks(&binding, &stable_id, session, text)
             .await;
@@ -425,27 +406,24 @@ impl SessionEngine {
         for envelope in envelopes {
             self.publish_envelope(envelope);
         }
-        self.update_session_channel_policy(session, channel_policy);
         Ok(message)
     }
 
     pub(crate) async fn admit_user_prompt_with_id_and_binding(
         &self,
+        actor_claim: Option<&ActorClaim>,
         session: SessionId,
         message: MessageId,
         text: String,
         binding: &TurnBinding,
         stable_id: &str,
     ) -> Result<MessageId, CoreError> {
-        let channel_policy = crate::channel_policy::from_binding(binding)
-            .map_err(CoreError::bundle)?
-            .snapshot_for(stable_id);
         let text = self
             .user_text_after_hooks(binding, stable_id, session, text)
             .await;
         let part = PartId::new();
         self.emit_batch_for_actor(
-            None,
+            actor_claim,
             session,
             vec![
                 Event::MessageStarted {
@@ -482,7 +460,6 @@ impl SessionEngine {
             ],
         )
         .await?;
-        self.update_session_channel_policy(session, channel_policy);
         Ok(message)
     }
 
@@ -532,23 +509,20 @@ impl SessionEngine {
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
         let (binding, stable_id) = self.admission_binding(session).await?;
-        let mut text = text;
-        for hooks in self.native_hooks.iter().chain(self.hooks.iter()) {
-            let CommandExecuteBeforeOutcome::Continue { text: next } = hooks
-                .command_execute_before(CommandExecuteBeforeInput {
-                    session,
-                    command: command.clone(),
-                    arguments: arguments.clone(),
-                    text,
-                })
-                .await;
-            text = next;
-        }
+        let text = self
+            .hooks
+            .command_execute_before(NativeCommandBeforeInput {
+                session,
+                command: command.clone(),
+                arguments: arguments.clone(),
+                text,
+            })
+            .await;
         let text = self
             .apply_bundle_command_hook(
                 &binding,
                 &stable_id,
-                CommandExecuteBeforeInput {
+                NativeCommandBeforeInput {
                     session,
                     command: command.clone(),
                     arguments: arguments.clone(),
@@ -557,7 +531,9 @@ impl SessionEngine {
             )
             .await;
         let message = self
-            .admit_user_prompt_with_id_and_binding(session, message, text, &binding, &stable_id)
+            .admit_user_prompt_with_id_and_binding(
+                None, session, message, text, &binding, &stable_id,
+            )
             .await?;
         self.emit(
             session,
@@ -585,6 +561,114 @@ mod tests {
 
     use super::*;
     use crate::{CreateSession, EventBus};
+    use hya_runtime_abi::{NativeHook, NativeTurnAdmitOutcome};
+
+    struct TestAdmissionHook {
+        outcome: std::sync::Mutex<Option<NativeTurnAdmitOutcome>>,
+        entered: CancellationToken,
+    }
+
+    impl TestAdmissionHook {
+        fn once(outcome: NativeTurnAdmitOutcome) -> Arc<Self> {
+            Arc::new(Self {
+                outcome: std::sync::Mutex::new(Some(outcome)),
+                entered: CancellationToken::new(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NativeHook for TestAdmissionHook {
+        fn id(&self) -> &str {
+            "test-admission"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::TurnAdmit]
+        }
+
+        async fn turn_admit(
+            &self,
+            _input: NativeTurnAdmitInput,
+        ) -> Result<NativeTurnAdmitOutcome, HostError> {
+            self.entered.cancel();
+            Ok(self.outcome.lock().unwrap().take().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_waits_in_order_and_commits_steering_only_after_acceptance() {
+        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+        let engine = SessionEngine::new(
+            store,
+            Arc::new(ProviderRouter::new()),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
+            permission,
+            EventBus::default(),
+        );
+        let agent = AgentName::new("build");
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: agent.clone(),
+                model: ModelRef::new("fake"),
+                workdir: "/tmp".into(),
+                project: None,
+                kind: hya_proto::SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let original_seq = engine
+            .read_projection_shared(session)
+            .await
+            .unwrap()
+            .last_seq;
+        let steer = || {
+            TestAdmissionHook::once(NativeTurnAdmitOutcome::Steer {
+                message: "steering".into(),
+            })
+        };
+        let refused = engine.clone().with_hook_list(vec![
+            steer(),
+            TestAdmissionHook::once(NativeTurnAdmitOutcome::Refuse {
+                reason: "admission refused".into(),
+            }),
+        ]);
+        let cancel = CancellationToken::new();
+        let error = refused
+            .apply_turn_admission_hooks(session, agent.clone(), None, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Invalid(reason) if reason == "admission refused"));
+        assert_eq!(
+            engine
+                .read_projection_shared(session)
+                .await
+                .unwrap()
+                .last_seq,
+            original_seq
+        );
+
+        let (ready, until) = tokio::sync::oneshot::channel();
+        let deferred = TestAdmissionHook::once(NativeTurnAdmitOutcome::Defer { until });
+        let entered = deferred.entered.clone();
+        let accepted = engine.with_hook_list(vec![deferred, steer()]);
+        let admission = accepted.apply_turn_admission_hooks(session, agent, None, &cancel);
+        let mut admission = std::pin::pin!(admission);
+        tokio::select! {
+            outcome = &mut admission => panic!("admitted before readiness: {outcome:?}"),
+            () = entered.cancelled() => {}
+        }
+        assert!(futures::poll!(&mut admission).is_pending());
+        ready.send(()).unwrap();
+        admission.await.unwrap();
+        let events = accepted.replay(session).await.unwrap();
+        assert_eq!(events.last().unwrap().seq.0, original_seq + 5);
+        assert!(events.iter().any(|envelope| {
+            matches!(&envelope.event, Event::TextDelta { delta, .. } if delta == "steering")
+        }));
+    }
 
     #[tokio::test]
     async fn ordinary_user_message_commits_once() {
@@ -594,7 +678,7 @@ mod tests {
         let engine = SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool_loader::builtins()),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         );

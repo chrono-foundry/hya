@@ -13,8 +13,8 @@ use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_engine::{EventBus, SessionEngine};
 use hya_proto::{
-    AgentName, Envelope, Event, FinishReason, MemberId, MemberRunStatus, Message, MessageId,
-    ModelRef, Part, PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
+    Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
+    PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -22,7 +22,6 @@ use hya_provider::{
 };
 use hya_server::router;
 use hya_store::{SavedPermission, SessionStore};
-use hya_tool::extension::ExtensionEvent;
 use hya_tool::interaction::{
     QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt, QuestionRequest,
 };
@@ -30,7 +29,6 @@ use hya_tool::permission::{
     Action, AskRequest, Decision, Invocation, InvocationPolicy, InvocationRule, Mode,
     PermissionModel, PermissionTarget, RememberScope, Resource,
 };
-use hya_tool::{ArchiveReason, ReportOutcome};
 use hya_tool::{PermissionPlane, PermissionRules, Rule};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -587,7 +585,7 @@ async fn saved_rules_report_allow_time_reload_and_revoke() {
     let engine = Arc::new(SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![])))),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+        support::test_runtime(support::hashline_tools()),
         plane.clone(),
         EventBus::default(),
     ));
@@ -922,16 +920,20 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
 
     let member = MemberId::new();
     let handle = "main/lead/helper";
+    // `hya/multi-agent` facts as the bundle writes them; no bundle reducer is
+    // loaded here, so snapshots carry them as raw records.
+    let fact = |session: SessionId, kind: &str, payload: Value| Event::Extension {
+        session,
+        bundle: "hya/multi-agent".into(),
+        kind: kind.into(),
+        payload,
+    };
     let reg = |s: SessionId, h: &str, p: Option<&str>| {
-        ExtensionEvent::AgentRegistered {
-            session: root,
-            agent_session: s,
-            handle: h.into(),
-            parent: p.map(str::to_owned),
-            agent_type: AgentName::new("build"),
-            mode: hya_proto::SubagentMode::Resident,
-        }
-        .into_event()
+        fact(
+            root,
+            "agent_registered",
+            json!({"agent_session": s, "handle": h, "parent": p, "agent_type": "build", "mode": "resident"}),
+        )
     };
     let emit = |ev: Event| {
         let engine = engine.clone();
@@ -962,32 +964,21 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
         reg(root, "main", None),
         reg(lead, "lead", Some("main")),
         reg(child, "helper", Some("main/lead")),
-        ExtensionEvent::MemberSpawned {
-            session: lead,
-            member,
-            child: Some(child),
-            subagent_type: AgentName::new("build"),
-            description: "nested review".into(),
-            depth: 2,
-            directive: "review".into(),
-            tool_call: Some(ToolCallId::new()),
-        }
-        .into_event(),
-        ExtensionEvent::MemberStatusChanged {
-            session: lead,
-            member,
-            status: MemberRunStatus::Running,
-        }
-        .into_event(),
-        ExtensionEvent::SubagentReported {
-            session: lead,
-            member,
-            child,
-            handle: handle.into(),
-            outcome: ReportOutcome::Done,
-            report: "review complete".into(),
-        }
-        .into_event(),
+        fact(
+            lead,
+            "member_spawned",
+            json!({"member": member, "child": child, "subagent_type": "build", "description": "nested review", "depth": 2, "directive": "review", "tool_call": ToolCallId::new()}),
+        ),
+        fact(
+            lead,
+            "member_status_changed",
+            json!({"member": member, "status": "running"}),
+        ),
+        fact(
+            lead,
+            "subagent_reported",
+            json!({"member": member, "child": child, "handle": handle, "outcome": "done", "report": "review complete"}),
+        ),
     ] {
         emit(ev).await;
     }
@@ -1009,7 +1000,7 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
     );
     let lead_snap = ok_get(&app, &format!("/v2/sessions/{lead_id}")).await;
     assert_eq!(
-        lead_snap["extensions"]["hya/multi-agent"]["members"][0]["status"],
+        lead_snap["extensions"]["hya/multi-agent"][2]["payload"]["outcome"],
         json!("done")
     );
 
@@ -1031,24 +1022,20 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
         (
             true,
             "agent_archived",
-            ExtensionEvent::AgentArchived {
-                session: root,
-                child,
-                handle: handle.into(),
-                reason: ArchiveReason::Reported,
-            }
-            .into_event(),
+            fact(
+                root,
+                "agent_archived",
+                json!({"handle": handle, "child": child, "reason": "reported"}),
+            ),
         ),
         (
             false,
             "agent_restarted",
-            ExtensionEvent::AgentRestarted {
-                session: root,
-                child,
-                handle: handle.into(),
-                epoch: hya_proto::ActorEpoch::INITIAL,
-            }
-            .into_event(),
+            fact(
+                root,
+                "agent_restarted",
+                json!({"handle": handle, "child": child, "epoch": 1}),
+            ),
         ),
     ] {
         if !archived {
@@ -1078,12 +1065,12 @@ async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_r
 
         let snap = ok_get(&app, &format!("/v2/sessions/{root_id}")).await;
         let ma = &snap["extensions"]["hya/multi-agent"];
-        if archived {
-            assert_eq!(ma["archived"][handle]["reason"], json!("reported"));
-            assert!(ma["roster"].get(handle).is_none());
-        } else {
-            assert!(ma["roster"].get(handle).is_some());
-        }
+        let records = ma.as_array().unwrap();
+        assert_eq!(
+            records.last().unwrap()["kind"],
+            json!(expected_kind),
+            "{archived}"
+        );
         assert_eq!(
             grpc_json(
                 session_client

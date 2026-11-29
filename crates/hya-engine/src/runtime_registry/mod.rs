@@ -109,6 +109,11 @@ pub struct RuntimeRegistry {
     session_sources: Mutex<HashMap<hya_proto::SessionId, SessionSources>>,
     source_owners: Mutex<Vec<Weak<dyn RuntimeSourceOwner>>>,
     native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
+    /// Native URI schemes the engine's `read` resolves (scheme → description).
+    uri_schemes: RwLock<Arc<BTreeMap<String, String>>>,
+    /// Tool ids known bundles declare under `resources.tools`, as the host
+    /// supplies them (see [`Self::set_known_bundle_tools`]).
+    known_bundle_tools: RwLock<Arc<BTreeSet<String>>>,
 }
 
 struct SessionSources {
@@ -289,6 +294,7 @@ impl RuntimeRegistry {
                     ToolPermission::ReadOnly,
                     [],
                     "hya/bare",
+                    None,
                 );
             }
             if needs_bash {
@@ -297,6 +303,7 @@ impl RuntimeRegistry {
                     ToolPermission::Command,
                     [("shell", hya_tool::AliasVisibility::Hidden)],
                     "hya/bare",
+                    None,
                 );
             }
             builder.snapshot()
@@ -329,6 +336,8 @@ impl RuntimeRegistry {
             session_sources: Default::default(),
             source_owners: Mutex::new(Vec::new()),
             native_bundle_apis,
+            uri_schemes: RwLock::default(),
+            known_bundle_tools: RwLock::default(),
         }
     }
 
@@ -477,6 +486,18 @@ impl RuntimeRegistry {
                 scope: scope.clone(),
                 project_bundle_dirs,
                 bundle_efforts,
+                uri_schemes: Arc::clone(
+                    &self
+                        .uri_schemes
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                known_bundle_tools: Arc::clone(
+                    &self
+                        .known_bundle_tools
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
                 resource_selections: Default::default(),
             }),
         })
@@ -700,6 +721,27 @@ impl RuntimeRegistry {
         self.active().tools.schemas()
     }
 
+    /// Replace the tool ids known bundles declare under `resources.tools`
+    /// (every bundle the host knows, enabled or not), for bindings made from
+    /// now on. A `resource_view.deny` of `harness:tool/<id>` that no Harness
+    /// tool answers is satisfied as is when `<id>` is in this set or declared
+    /// by a bundle of the bound catalog.
+    pub fn set_known_bundle_tools(&self, tools: BTreeSet<String>) {
+        *self
+            .known_bundle_tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(tools);
+    }
+
+    /// Replace the native URI schemes (scheme → model-facing description)
+    /// that bindings made from now on see.
+    pub fn set_uri_schemes(&self, schemes: BTreeMap<String, String>) {
+        *self
+            .uri_schemes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(schemes);
+    }
+
     /// Register ABI v2 native [`NativeBundleApiHandler`](hya_runtime_abi::NativeBundleApiHandler)
     /// implementations for `bundle_id`. They survive catalog refreshes and are
     /// exposed whenever `bundle_id` is present in the active scope catalog.
@@ -807,7 +849,7 @@ impl RuntimeRegistry {
     /// Current user-global config plugin hooks. Idle sessions never retain
     /// these dispatchers; a config removal releases them at publication.
     #[must_use]
-    pub fn global_plugin_hooks(&self) -> Vec<Arc<dyn crate::hooks::HookDispatcher>> {
+    pub fn global_plugin_hooks(&self) -> Vec<crate::hooks::HookEntry> {
         self.active()
             .sources
             .values()

@@ -15,7 +15,7 @@
  *   `PreCompact`      | `compaction.before`                      |
  *   `SessionStart`    | `session.start`                          |
  *   `SessionEnd`      | `session.end`                            |
- *   `SubagentStart`   | `agent.spawn`                            |
+ *   `SubagentStart`   | `hya/multi-agent:spawn` (declared point) |
  *
  * `Stop`, `SubagentStop`, and `Notification` have no exact native hya
  * lifecycle point and are rejected by bundle translation.
@@ -27,6 +27,9 @@ import type { HookName as WireHookName } from "./wire.gen"
 export type { HookRegistration } from "./wire.gen"
 import type { HookRegistration } from "./wire.gen"
 
+/** The point `hya/multi-agent` dispatches once per created member. */
+export const SPAWN_POINT = "hya/multi-agent:spawn"
+
 /** The subset translated from Claude Code lifecycle points. */
 export type HookName = Extract<WireHookName,
   | "event"
@@ -37,8 +40,7 @@ export type HookName = Extract<WireHookName,
   | "compaction.before"
   | "session.start"
   | "session.end"
-  | "agent.spawn"
->
+> | typeof SPAWN_POINT
 
 /** One CC hook command: the `hooks: [{type: "command", command}]` entry. */
 export type ClaudeHookCommand = {
@@ -61,13 +63,13 @@ export type ClaudeHooks = {
 }
 
 const CC_EVENT_TO_HYA: Readonly<Record<string, HookName>> = {
-  PreToolUse: "tool.execute.before",
-  PostToolUse: "tool.execute.after",
-  UserPromptSubmit: "message.user.before",
-  PreCompact: "compaction.before",
-  SessionStart: "session.start",
-  SessionEnd: "session.end",
-  SubagentStart: "agent.spawn",
+  "PreToolUse": "tool.execute.before",
+  "PostToolUse": "tool.execute.after",
+  "UserPromptSubmit": "message.user.before",
+  "PreCompact": "compaction.before",
+  "SessionStart": "session.start",
+  "SessionEnd": "session.end",
+  "SubagentStart": SPAWN_POINT,
 }
 
 /**
@@ -85,7 +87,7 @@ export function parseClaudeHooks(document: unknown): ClaudeHooks {
     "compaction.before": [],
     "session.start": [],
     "session.end": [],
-    "agent.spawn": [],
+    [SPAWN_POINT]: [],
   }
   if (!isRecord(document)) {
     return { groups }
@@ -307,7 +309,7 @@ function reverseEventName(hookName: HookName): string {
       return "SessionStart"
     case "session.end":
       return "SessionEnd"
-    case "agent.spawn":
+    case SPAWN_POINT:
       return "SubagentStart"
     default:
       return "SessionStart"

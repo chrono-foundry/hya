@@ -170,9 +170,9 @@ resources:
       path: commands/review.md
 agents:
   - path: agents/helper.md
-workflow:
-  id: sample
-  path: workflows/sample.hya.md
+assets:
+  - id: sample
+    path: workflows/sample.hya.md
 `,
         "tools/lookup.json": JSON.stringify({
           schema_version: 1,
@@ -207,6 +207,31 @@ workflow:
     });
   });
 
+  test("rejects the removed goal.evaluate and loop.* core hook names", () => {
+    for (const id of ["goal.evaluate", "loop.verifier", "loop.planner", "loop.should_stop"]) {
+      withTempDir((dir) => {
+        writeFiles(dir, {
+          "bundle.yaml": `kind: Bundle
+schema_version: 2
+identity:
+  id: acme/legacy-hook
+  version: 1.0.0
+  publisher: acme
+runtime:
+  kind: static
+resources:
+  hooks:
+    - id: ${id}
+      path: hooks/hook.md
+`,
+          "hooks/hook.md": "legacy\n",
+        });
+        const res = validateBundleStatic(dir);
+        expect(res.errors).toContain(`bundle.yaml: unsupported hook id \`${id}\``);
+      });
+    }
+  });
+
   test("rejects reserved namespace, unknown top-level key, and bad version_ref", () => {
     withTempDir((dir) => {
       writeFiles(dir, {
@@ -219,14 +244,58 @@ identity:
   publisher: acme
 namespace: mcp
 unknown_field: 123
+channels: []
 `,
       });
       const res = validateBundleStatic(dir);
       expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("unknown top-level key"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("unknown top-level key `unknown_field`"))).toBe(true);
+      // Channel templates are `channels/<id>.yaml` assets now.
+      expect(res.errors.some((e) => e.includes("unknown top-level key `channels`"))).toBe(true);
       expect(res.errors.some((e) => e.includes("version_ref requires identity.version"))).toBe(true);
       expect(res.errors.some((e) => e.includes("invalid or reserved namespace"))).toBe(true);
     });
+  });
+
+  test("accepts requires and default_agent, and rejects invalid entries", () => {
+    const manifest = (requires, defaultAgent) => `kind: Bundle
+schema_version: 2
+identity:
+  id: acme/needs
+  version: 1.0.0
+  publisher: acme
+requires: ${requires}
+default_agent: ${defaultAgent}
+agents:
+  - id: lead
+    role: main
+  - id: helper
+    role: subagent
+  - id: hidden
+    role: main
+    private: true
+`;
+    withTempDir((dir) => {
+      writeFiles(dir, { "bundle.yaml": manifest("[hya/agent-channels, acme/base]", "lead") });
+      const res = validateBundleStatic(dir);
+      expect(res.errors).toEqual([]);
+      expect(res.ok).toBe(true);
+    });
+    for (const [requires, defaultAgent, message] of [
+      ["hya/agent-channels", "lead", "requires must be a list"],
+      ["[not-an-id]", "lead", "requires entries must be <publisher>/<name>"],
+      ["[acme/needs]", "lead", "cannot require itself"],
+      ["[]", "absent", "must name an Agent of this bundle"],
+      ["[]", "helper", "must be a non-private `role: main` Agent"],
+      ["[]", "hidden", "must be a non-private `role: main` Agent"],
+    ]) {
+      withTempDir((dir) => {
+        writeFiles(dir, { "bundle.yaml": manifest(requires, defaultAgent) });
+        const res = validateBundleStatic(dir);
+        expect(res.ok).toBe(false);
+        expect(res.errors.some((e) => e.includes(message))).toBe(true);
+      });
+    }
   });
 
   test("rejects v1 schema_version, legacy extensions, exposure.yaml, and reserved kernel tools todo/rewrite", () => {

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use hya_proto::{Message, ModelRef, Projection, Role};
 use hya_provider::ReasoningEffort;
+use hya_tool::ToolRegistrySnapshot;
 
 use crate::engine::AgentSpec;
 use crate::hooks::ToolVisibilityOutcome;
@@ -32,28 +33,24 @@ pub(super) fn projection_to_messages(
 }
 
 /// The kernel prompt for `workdir` and the `tools` this round offers, then
-/// the agent prompt, the recorded initial context and the team reference for
-/// the offered coordination tools.
+/// the agent prompt and the recorded initial context.
 ///
-/// The kernel lists its own tools; a tool family's tool is listed with the
-/// line its exposure policy declares, and other tools only by their schemas.
+/// The kernel lists its own tools; another tool is listed with the line
+/// recorded at its registration in `registry`, or only by its schema.
 pub(super) fn system_prompt(
     agent: &AgentSpec,
     workdir: &Path,
     initial_context: Option<&str>,
     tools: &[hya_proto::ToolSchema],
-    depth: u32,
-    use_tool_family_prompts: bool,
+    registry: &ToolRegistrySnapshot,
 ) -> String {
     let offered = |name: &str| tools.iter().any(|schema| schema.name.as_str() == name);
     let lines = tools
         .iter()
         .filter_map(|schema| {
             let name = schema.name.as_str();
-            let family_line = use_tool_family_prompts
-                .then(|| hya_tool_loader::tool_prompt(name))
-                .flatten();
-            family_line
+            registry
+                .prompt_line(name)
                 .or_else(|| {
                     (name == crate::kernel::tools::SKILL)
                         .then_some(crate::kernel::tools::SKILL_PROMPT)
@@ -61,16 +58,12 @@ pub(super) fn system_prompt(
                 .map(|line| (name, line))
         })
         .collect::<Vec<_>>();
-    let file_ops_rule = use_tool_family_prompts
-        .then(|| hya_tool_loader::file_operations_rule(offered))
-        .flatten();
+    let file_ops_rule = registry.file_operations_rule(offered);
     let kernel = crate::kernel::prompt::compose(workdir, offered, &lines, file_ops_rule);
-    let reference = crate::prompt::team_quick_reference(offered, depth);
     [
         Some(kernel.as_str()),
         Some(agent.system_prompt.trim_end()),
         initial_context,
-        reference.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -127,20 +120,26 @@ pub(in crate::engine) fn tool_visible_by_outcome(
     }
 }
 
+/// The tools a round offers: the advertised ones `visibility` keeps. With an
+/// exclusive tool in effect only it and the tools that end the turn are
+/// offered; the rest are described inside the exclusive tool.
 pub(super) fn filtered_tool_schemas(
     resources: &CompiledResourceView,
     visibility: &ToolVisibilityOutcome,
-    depth: u32,
     exclusive: Option<&str>,
     model: &ModelRef,
 ) -> Vec<hya_proto::ToolSchema> {
-    let offered = offered_tool_schemas(resources, depth, visibility, model);
+    let offered = offered_tool_schemas(resources, visibility, model);
     let Some(exclusive) = exclusive_in_effect(&offered, exclusive) else {
         return offered;
     };
-    let (mut shown, hidden): (Vec<_>, Vec<_>) = offered
-        .into_iter()
-        .partition(|schema| [exclusive, "report"].contains(&schema.name.as_str()));
+    let (mut shown, hidden): (Vec<_>, Vec<_>) = offered.into_iter().partition(|schema| {
+        let name = schema.name.as_str();
+        name == exclusive
+            || resources
+                .resolve_tool(name)
+                .is_some_and(|resolved| resolved.tool.ends_turn())
+    });
     if let Some(tool) = shown
         .iter_mut()
         .find(|schema| schema.name.as_str() == exclusive)
@@ -150,9 +149,8 @@ pub(super) fn filtered_tool_schemas(
     shown
 }
 
-pub(super) fn offered_tool_schemas(
+fn offered_tool_schemas(
     resources: &CompiledResourceView,
-    depth: u32,
     visibility: &ToolVisibilityOutcome,
     model: &ModelRef,
 ) -> Vec<hya_proto::ToolSchema> {
@@ -161,11 +159,11 @@ pub(super) fn offered_tool_schemas(
         .into_iter()
         .filter(|schema| {
             let name = schema.name.as_str();
-            advertise_tool_at_depth(name, depth, model)
+            advertise_tool(name, model)
                 && resources.resolve_tool(name).is_some_and(|resolved| {
                     tool_visible_by_outcome(name, resolved.tool.name(), visibility)
                 })
-                && (resources.advertises(name) || (depth >= 1 && name == "report"))
+                && resources.advertises(name)
         })
         .collect()
 }
@@ -184,7 +182,8 @@ pub(super) fn hidden_behind<'a>(
     exclusive: Option<&'a str>,
     name: &str,
 ) -> Option<&'a str> {
-    exclusive_in_effect(offered, exclusive).filter(|tool| ![*tool, "report"].contains(&name))
+    exclusive_in_effect(offered, exclusive)
+        .filter(|_| !offered.iter().any(|schema| schema.name.as_str() == name))
 }
 
 /// What the exclusive tool's description says about the tools the model is
@@ -224,23 +223,6 @@ fn gpt_family(model: &ModelRef) -> bool {
     name.starts_with("gpt") || name.contains("codex")
 }
 
-/// The orchestration plane (ADR-0015): spawn, discovery, workflow control,
-/// archive search, and `archive`. Unadvertised for sessions at the hardcoded
-/// depth cap — the bottom layer communicates, it does not orchestrate.
-pub const ORCHESTRATION_TOOLS: &[&str] =
-    &["task", "list_agents", "workflow", "search_agent", "archive"];
-
-/// Depth-aware advertisement, two rules (ADR-0015 follow-up):
-/// - depth 0 (the main agent) never sees `report`: reporting ends a
-///   subagent's episode, and the main agent must deliver its answer as text.
-/// - at [`crate::MAX_SUBAGENT_DEPTH`] the orchestration plane disappears from
-///   the model-facing schema list.
-pub fn advertise_tool_at_depth(name: &str, depth: u32, model: &ModelRef) -> bool {
-    advertise_tool(name, model)
-        && !(depth == 0 && name == "report")
-        && !(depth >= crate::MAX_SUBAGENT_DEPTH && ORCHESTRATION_TOOLS.contains(&name))
-}
-
 /// The parts a request sends: those a step cut folded stay in the
 /// projection but are represented by the compaction summary.
 #[cfg(test)]
@@ -264,6 +246,16 @@ mod tests {
         fields: &str,
         agent: &str,
     ) -> Result<std::sync::Arc<CompiledResourceView>, Box<dyn std::error::Error>> {
+        let binding = advertise_binding(fields)?;
+        let policy = binding.agent_resource_policy(agent)?;
+        Ok(binding.compile_agent_resources(&policy)?)
+    }
+
+    /// A binding of the first-party builtins and a bundle agent
+    /// `selective-agent` declared with `fields`.
+    fn advertise_binding(
+        fields: &str,
+    ) -> Result<crate::runtime_registry::TurnBinding, Box<dyn std::error::Error>> {
         use crate::{AgentCatalog, RuntimeRegistry};
         use hya_bundle::{BundleCatalog, BundleSource, SourceFile, prepare_package};
 
@@ -278,30 +270,33 @@ mod tests {
         ))?;
         let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")?;
         let catalog = AgentCatalog::new(std::sync::Arc::new(
-            BundleCatalog::from_verified_catalogs(&[&prepared, multi_agent])?,
+            BundleCatalog::from_verified_catalogs(&[
+                &prepared,
+                multi_agent,
+                hya_bundle::first_party_bundle("hya/core-agents")?,
+            ])?,
         ))?;
-        let registry =
-            RuntimeRegistry::new(hya_tool_loader::builtins(), std::sync::Arc::new(catalog));
-        let binding = registry.bind_turn(std::path::Path::new("/tmp/hya-advertise"))?;
-        let policy = binding.agent_resource_policy(agent)?;
-        Ok(binding.compile_agent_resources(&policy)?)
+        let tools = crate::test_support::stand_in_registry();
+        tools.add_file_operations_rule(
+            ["ls", "glob", "find"].map(str::to_owned).to_vec(),
+            FILE_OPERATIONS_RULE,
+        );
+        let registry = RuntimeRegistry::new(tools, std::sync::Arc::new(catalog));
+        Ok(registry.bind_turn(std::path::Path::new("/tmp/hya-advertise"))?)
     }
 
+    /// The rule a loaded bundle with `ls`, `glob`, and `find` records in
+    /// place of the kernel's "use bash for file operations" rule.
+    const FILE_OPERATIONS_RULE: &str =
+        "Use the file tools, not shell commands, to list, find, and search files";
+
     /// The system prompt of a round of `agent` on `model`.
-    fn round_prompt(
-        agent: &str,
-        model: &str,
-        depth: u32,
-    ) -> Result<String, Box<dyn std::error::Error>> {
+    fn round_prompt(agent: &str, model: &str) -> Result<String, Box<dyn std::error::Error>> {
         let model = ModelRef::new(model);
-        let resources = agent_view("", agent)?;
-        let mut tools = filtered_tool_schemas(
-            &resources,
-            &ToolVisibilityOutcome::Preserve,
-            depth,
-            None,
-            &model,
-        );
+        let binding = advertise_binding("")?;
+        let resources = binding.compile_agent_resources(&binding.agent_resource_policy(agent)?)?;
+        let mut tools =
+            filtered_tool_schemas(&resources, &ToolVisibilityOutcome::Preserve, None, &model);
         tools.extend([
             crate::kernel::tools::rewrite_schema(),
             crate::kernel::tools::todo_schema(),
@@ -318,34 +313,30 @@ mod tests {
             Path::new("/work"),
             Some("INITIAL CONTEXT"),
             &tools,
-            depth,
-            true,
+            binding.tools(),
         ))
     }
 
     #[test]
     fn system_prompt_is_the_kernel_prompt_for_the_offered_tools_then_the_agents()
     -> Result<(), Box<dyn std::error::Error>> {
-        let rule =
-            hya_tool_loader::file_operations_rule(|_| true).ok_or("base-tools declares a rule")?;
-        let main = round_prompt("hya-main", "anthropic/claude-opus-5-5", 0)?;
+        let rule = FILE_OPERATIONS_RULE;
+        let main = round_prompt("hya-main", "anthropic/claude-opus-5-5")?;
         let kernel_end = main.find("</cwd>").ok_or("kernel prompt")?;
         assert!(main.starts_with("You are a coding assistant running inside hya"));
-        assert!(
-            main.contains("<cwd>\n/work\n</cwd>\n\nAGENT PROMPT\n\nINITIAL CONTEXT\n\n## Team")
-        );
+        assert!(main.ends_with("<cwd>\n/work\n</cwd>\n\nAGENT PROMPT\n\nINITIAL CONTEXT"));
         assert!(main[..kernel_end].contains("- bash: run a shell command\n"));
         assert!(main.contains("- todo: record the task's completion criteria"));
-        let grep = hya_tool_loader::tool_prompt("grep").ok_or("grep has a line")?;
+        let grep = "search file contents with a regular expression";
         assert!(main.contains(&format!("- grep: {grep}\n")));
         assert!(main.contains(&format!("<rules>\n- {rule}\n")));
         assert!(!main.contains("Use bash for file operations"));
         assert!(!main.contains("- apply_patch:"));
 
-        let gpt = round_prompt("hya-main", "openai/gpt-5.5", 0)?;
+        let gpt = round_prompt("hya-main", "openai/gpt-5.5")?;
         assert!(gpt.contains("- apply_patch: "));
 
-        let scout = round_prompt("hya-scout", "openai/gpt-5.5", 1)?;
+        let scout = round_prompt("hya-scout", "openai/gpt-5.5")?;
         assert!(!scout.contains("- bash:"), "{scout}");
         assert!(!scout.contains("Use bash"), "{scout}");
         assert!(!scout.contains("- apply_patch:"), "{scout}");
@@ -359,68 +350,46 @@ mod tests {
 
     #[test]
     fn advertise_filtering_aliases_and_validation() -> Result<(), Box<dyn std::error::Error>> {
-        // Explicit advertise limits schemas while keeping executable view; report stays at depth >= 1.
+        // Explicit advertise limits schemas while keeping executable view; the
+        // undeniable `report` stays offered.
         let resources = bundle_advertise_view(
             "advertise: [bash]\n    resource_view: { allow: ['harness:tool/bash', 'harness:tool/read'] }",
         )?;
-        for (depth, expected) in [
-            (0, vec!["bash"]),
-            (1, vec!["bash", "report"]),
-            (crate::MAX_SUBAGENT_DEPTH, vec!["bash", "report"]),
-        ] {
-            let mut names: Vec<_> = filtered_tool_schemas(
-                &resources,
-                &ToolVisibilityOutcome::Preserve,
-                depth,
-                None,
-                &model(),
-            )
-            .into_iter()
-            .map(|s| s.name.to_string())
-            .collect();
-            names.sort();
-            assert_eq!(names, expected, "depth {depth}");
-        }
+        let mut names: Vec<_> =
+            filtered_tool_schemas(&resources, &ToolVisibilityOutcome::Preserve, None, &model())
+                .into_iter()
+                .map(|s| s.name.to_string())
+                .collect();
+        names.sort();
+        assert_eq!(names, ["bash", "report"]);
         for name in ["bash", "read", "wait", "task", "archive", "report"] {
             assert!(resources.resolve_tool(name).is_some(), "{name}");
         }
 
-        // Public aliases work in advertise; missing/empty advertise preserves depth filtering.
+        // Public aliases work in advertise; missing/empty advertise offers every tool.
         let aliased = bundle_advertise_view(
             "advertise: [run]\n    resource_view: { allow: ['harness:tool/bash'], aliases: { run: 'harness:tool/bash' } }",
         )?;
-        let names: Vec<_> = filtered_tool_schemas(
-            &aliased,
-            &ToolVisibilityOutcome::Preserve,
-            0,
-            None,
-            &model(),
-        )
-        .into_iter()
-        .map(|s| s.name.to_string())
-        .collect();
-        assert_eq!(names, ["run"]);
-        for fields in ["", "advertise: []"] {
-            let view = bundle_advertise_view(fields)?;
-            for depth in [0, 1, crate::MAX_SUBAGENT_DEPTH] {
-                let expected: BTreeSet<_> = view
-                    .tool_schemas()
-                    .into_iter()
-                    .filter(|s| advertise_tool_at_depth(s.name.as_str(), depth, &model()))
-                    .map(|s| s.name.to_string())
-                    .collect();
-                let actual: BTreeSet<_> = filtered_tool_schemas(
-                    &view,
-                    &ToolVisibilityOutcome::Preserve,
-                    depth,
-                    None,
-                    &model(),
-                )
+        let names: Vec<_> =
+            filtered_tool_schemas(&aliased, &ToolVisibilityOutcome::Preserve, None, &model())
                 .into_iter()
                 .map(|s| s.name.to_string())
                 .collect();
-                assert_eq!(actual, expected);
-            }
+        assert_eq!(names, ["report", "run"]);
+        for fields in ["", "advertise: []"] {
+            let view = bundle_advertise_view(fields)?;
+            let expected: BTreeSet<_> = view
+                .tool_schemas()
+                .into_iter()
+                .filter(|s| advertise_tool(s.name.as_str(), &model()))
+                .map(|s| s.name.to_string())
+                .collect();
+            let actual: BTreeSet<_> =
+                filtered_tool_schemas(&view, &ToolVisibilityOutcome::Preserve, None, &model())
+                    .into_iter()
+                    .map(|s| s.name.to_string())
+                    .collect();
+            assert_eq!(actual, expected);
         }
 
         // Unknown/excluded advertise entries and reserved kernel tool aliases fail compile.
@@ -457,12 +426,11 @@ mod tests {
         let resources = bundle_advertise_view(
             "resource_view: { allow: ['harness:tool/bash', 'harness:tool/read'] }",
         )?;
-        for (depth, expected) in [(0, vec!["bash"]), (1, vec!["bash", "report"])] {
-            let offered =
-                filtered_tool_schemas(&resources, &preserve, depth, Some("bash"), &model());
+        {
+            let offered = filtered_tool_schemas(&resources, &preserve, Some("bash"), &model());
             let mut names: Vec<_> = offered.iter().map(|s| s.name.as_str()).collect();
             names.sort_unstable();
-            assert_eq!(names, expected);
+            assert_eq!(names, ["bash", "report"]);
             let bash = offered
                 .iter()
                 .find(|s| s.name.as_str() == "bash")
@@ -477,7 +445,7 @@ mod tests {
         }
         assert_eq!(
             hidden_behind(
-                &filtered_tool_schemas(&resources, &preserve, 0, Some("bash"), &model()),
+                &filtered_tool_schemas(&resources, &preserve, Some("bash"), &model()),
                 Some("bash"),
                 "read"
             ),
@@ -485,7 +453,7 @@ mod tests {
         );
         assert_eq!(
             hidden_behind(
-                &filtered_tool_schemas(&resources, &preserve, 1, Some("bash"), &model()),
+                &filtered_tool_schemas(&resources, &preserve, Some("bash"), &model()),
                 Some("bash"),
                 "report"
             ),
@@ -493,7 +461,7 @@ mod tests {
         );
         assert_eq!(
             hidden_behind(
-                &filtered_tool_schemas(&resources, &preserve, 0, Some("absent"), &model()),
+                &filtered_tool_schemas(&resources, &preserve, Some("absent"), &model()),
                 Some("absent"),
                 "read"
             ),
@@ -507,8 +475,8 @@ mod tests {
         ] {
             let view = bundle_advertise_view(fields)?;
             assert_eq!(
-                filtered_tool_schemas(&view, &preserve, 0, Some("bash"), &model()),
-                filtered_tool_schemas(&view, &preserve, 0, None, &model())
+                filtered_tool_schemas(&view, &preserve, Some("bash"), &model()),
+                filtered_tool_schemas(&view, &preserve, None, &model())
             );
         }
 
@@ -528,7 +496,7 @@ mod tests {
                 ["ask", "approve"]
             };
             // Without visibility hooks hiding them, neither human tool is hardcoded out.
-            let without_hook = filtered_tool_schemas(&view, &preserve, 0, None, &model());
+            let without_hook = filtered_tool_schemas(&view, &preserve, None, &model());
             for name in human {
                 assert!(
                     without_hook.iter().any(|t| t.name.as_str() == name),
@@ -544,9 +512,8 @@ mod tests {
                         tools: vec!["ask_user".to_string(), "plan_exit".to_string()],
                     }
                 };
-                let offered = filtered_tool_schemas(&view, &visibility, 0, None, &model());
-                let exclusive =
-                    filtered_tool_schemas(&view, &visibility, 0, Some("bash"), &model());
+                let offered = filtered_tool_schemas(&view, &visibility, None, &model());
+                let exclusive = filtered_tool_schemas(&view, &visibility, Some("bash"), &model());
                 let bash = exclusive
                     .iter()
                     .find(|t| t.name.as_str() == "bash")
@@ -565,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_variants_depth_cap_and_gpt_apply_patch_rules() {
+    fn reasoning_variants_and_gpt_apply_patch_rules() {
         let default = Some(ReasoningEffort::Low);
         assert_eq!(
             reasoning_for_model(&ModelRef::new("fallback#high"), default),
@@ -580,39 +547,13 @@ mod tests {
             None
         );
 
-        assert!(advertise_tool_at_depth("task", 1, &model()));
-        assert!(advertise_tool_at_depth("archive", 0, &model()));
-        for name in ORCHESTRATION_TOOLS {
-            assert!(!advertise_tool_at_depth(
-                name,
-                crate::MAX_SUBAGENT_DEPTH,
-                &model()
-            ));
-        }
-        assert!(advertise_tool_at_depth(
-            "send",
-            crate::MAX_SUBAGENT_DEPTH,
-            &model()
-        ));
-        assert!(advertise_tool_at_depth(
-            "bash",
-            crate::MAX_SUBAGENT_DEPTH,
-            &model()
-        ));
-        assert!(!advertise_tool_at_depth("report", 0, &model()));
-        assert!(advertise_tool_at_depth("report", 1, &model()));
-        assert!(advertise_tool_at_depth(
-            "report",
-            crate::MAX_SUBAGENT_DEPTH,
-            &model()
-        ));
-
-        let builtins: BTreeSet<_> = hya_tool_loader::builtins()
+        let builtins: BTreeSet<_> = crate::test_support::stand_in_registry()
             .schemas()
             .into_iter()
             .map(|s| s.name.to_string())
             .collect();
-        assert_eq!(builtins.len(), 23);
+        // The six standard tools plus the nineteen first-party bundle tools.
+        assert_eq!(builtins.len(), 25);
         for (model, gpt) in [
             ("openai/gpt-5.5", true),
             ("x/y/gpt-6.2-sol#high", true),

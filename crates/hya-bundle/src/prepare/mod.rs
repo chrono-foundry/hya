@@ -4,34 +4,31 @@ mod parse;
 mod resources;
 #[cfg(test)]
 mod tests;
-mod workflow;
 
 use std::collections::BTreeSet;
 
-use hya_workflow::is_valid_identifier;
+use hya_proto::AgentName;
 
-use self::decode::{digest_bytes, is_strictly_sorted, set_bundle_digest};
+use self::decode::{digest_bytes, set_bundle_digest};
 use self::extensions::{
-    ResolvedRuntime, resolve_runtime, validate_declared_apis, validate_declared_permission_modes,
-    validate_declared_schemas, validate_overrides,
+    ResolvedRuntime, is_bundle_identity, resolve_runtime, validate_declared_apis,
+    validate_declared_permission_modes, validate_declared_schemas, validate_overrides,
 };
 use self::parse::{parse_source, resolve_namespace, split_markdown, validate_identity};
 use self::resources::{
     PreparedResourceSets, prepare_agent, prepare_resource_sets, resolve_catalog_references,
     resolve_source_agent_entry, validate_resource_views,
 };
-use self::workflow::prepare_workflow;
 use crate::error::BundleError;
 use crate::model::{
-    Bundle, ChannelParticipantRole, ChannelScope, ChannelTemplateKind, PreparedCatalog,
-    PreparedChannelParticipant, PreparedChannelTemplate, PreparedCheck, PreparedResource,
-    PreparedTuiExtension,
+    AgentRole, Bundle, PreparedAgent, PreparedCatalog, PreparedCheck, PreparedResource,
+    PreparedTuiExtension, SPAWN_ANY_AGENT,
 };
 use crate::source::{BundleSource, ParsedSource, SourceTuiExtension};
 pub(crate) use extensions::validate_hook_local_id;
 pub(crate) use parse::normalize_source_path;
 
-const PREPARED_FORMAT_VERSION: u32 = 4;
+const PREPARED_FORMAT_VERSION: u32 = 5;
 
 fn reject_removed_exposure(
     bundle_id: &str,
@@ -125,14 +122,14 @@ fn prepared_check(check: &crate::source::SourceCheck) -> PreparedCheck {
 
 /// Validate and deterministically prepare one installable package source.
 ///
-/// Source parsing and Workflow compilation are build/install-time operations.
-/// Runtime callers should decode the returned immutable prepared bytes instead
-/// of reading source directories.
+/// Source parsing is a build/install-time operation. Runtime callers should
+/// decode the returned immutable prepared bytes instead of reading source
+/// directories.
 ///
 /// # Errors
 ///
-/// Returns a typed error when the source, Workflow graph, Agent closure,
-/// resources, or canonical prepared representation is invalid.
+/// Returns a typed error when the source, Agents, resources, or canonical
+/// prepared representation is invalid.
 pub fn prepare_package(source: BundleSource) -> Result<PreparedCatalog, BundleError> {
     let source = parse_source(source)?;
     let mut bundle = prepare_bundle(source, &mut BTreeSet::new())?;
@@ -158,6 +155,14 @@ fn prepare_bundle(
     let bundle_id = manifest.identity.id.clone();
     validate_identity(&bundle_id, &manifest.identity.version)?;
     reject_removed_exposure(&bundle_id, &files, &manifest.assets)?;
+    if manifest.removed_templates.is_some() {
+        return Err(BundleError::RemovedManifestKey {
+            source_name: bundle_id,
+            key: "channels".to_string(),
+            guidance: "list each template as an asset `channels/<id>.yaml` under `assets:`"
+                .to_string(),
+        });
+    }
     let namespace = Some(resolve_namespace(
         &bundle_id,
         &manifest.identity.id,
@@ -197,6 +202,14 @@ fn prepare_bundle(
         process.as_ref(),
         &hooks,
     )?;
+    crate::cli::validate_cli(
+        &bundle_id,
+        &manifest.cli,
+        &apis.iter().map(|api| api.id.as_str()).collect(),
+        runtime
+            .as_ref()
+            .is_some_and(|rt| rt.kind == crate::PreparedRuntimeKind::Native),
+    )?;
     let mut source_agents = manifest
         .agents
         .into_iter()
@@ -206,15 +219,6 @@ fn prepare_bundle(
     let mut agents = Vec::with_capacity(source_agents.len());
     let mut local_agent_ids = BTreeSet::new();
     for (source_agent, file_prompt) in source_agents {
-        if manifest.workflow.is_some()
-            && let Some(prompt) = &source_agent.prompt
-            && !normalize_source_path(&bundle_id, prompt)?.starts_with("prompts/")
-        {
-            return Err(BundleError::InvalidManifest {
-                source_name: bundle_id.clone(),
-                detail: "Workflow Agent prompt paths must be under `prompts/`".to_string(),
-            });
-        }
         if source_agent.harness_access.is_some() {
             return Err(BundleError::RemovedManifestKey {
                 source_name: bundle_id.clone(),
@@ -252,21 +256,22 @@ fn prepare_bundle(
     for agent in &agents {
         validate_resource_views(&bundle_id, agent, &tools, &skills)?;
     }
-    let channels = prepare_channel_templates(&bundle_id, manifest.channels, &local_agent_ids)?;
-    let workflow = manifest
-        .workflow
-        .map(|workflow| prepare_workflow(&bundle_id, &files, workflow, &agents))
-        .transpose()?;
+    let mut requires = manifest.requires;
+    requires.sort();
+    requires.dedup();
+    let default_agent = manifest.default_agent.map(AgentName::new);
+    validate_relations(&bundle_id, &requires, default_agent.as_ref(), &agents)?;
     let mut bundle = Bundle {
         format_version: PREPARED_FORMAT_VERSION,
         check,
         identity: manifest.identity,
         namespace,
         overrides: manifest.overrides,
+        requires,
+        default_agent,
         digest: String::new(),
         tui,
         agents,
-        channels,
         tools,
         skills,
         commands,
@@ -278,77 +283,57 @@ fn prepare_bundle(
         runtime,
         apis: apis.clone(),
         permission_modes: permission_modes.clone(),
-        workflow,
+        cli: manifest.cli,
     };
     set_bundle_digest(&mut bundle)?;
     Ok(bundle)
 }
 
-fn prepare_channel_templates(
+/// Validate `requires`, `default_agent`, and `can_spawn: ["*"]`; shared by
+/// preparation and installed-package decoding.
+pub(super) fn validate_relations(
     bundle_id: &str,
-    mut channels: Vec<PreparedChannelTemplate>,
-    local_agent_ids: &BTreeSet<String>,
-) -> Result<Vec<PreparedChannelTemplate>, BundleError> {
-    for channel in &mut channels {
-        channel.participants.sort();
-        channel.capabilities.sort();
+    requires: &[String],
+    default_agent: Option<&AgentName>,
+    agents: &[PreparedAgent],
+) -> Result<(), BundleError> {
+    let invalid = |detail: String| BundleError::InvalidManifest {
+        source_name: bundle_id.to_string(),
+        detail,
+    };
+    if let Some(required) = requires
+        .iter()
+        .find(|required| !is_bundle_identity(required) || *required == bundle_id)
+    {
+        return Err(invalid(format!(
+            "requires entry `{required}` must be the `<publisher>/<name>` id of another bundle"
+        )));
     }
-    channels.sort_by(|left, right| left.id.cmp(&right.id));
-    if !channels_are_canonical(
-        &channels,
-        &local_agent_ids.iter().map(String::as_str).collect(),
-    ) {
-        return Err(BundleError::InvalidManifest {
-            source_name: bundle_id.to_string(),
-            detail: "invalid, duplicate, or unsupported channel template policy".to_string(),
-        });
+    if let Some(name) = default_agent
+        && !agents
+            .iter()
+            .any(|agent| agent.id == *name && agent.role == AgentRole::Main && !agent.private)
+    {
+        return Err(invalid(format!(
+            "default_agent `{name}` must name a non-private `role: main` Agent of this bundle"
+        )));
     }
-    Ok(channels)
-}
-
-fn channels_are_canonical(
-    channels: &[PreparedChannelTemplate],
-    local_agent_ids: &BTreeSet<&str>,
-) -> bool {
-    let mut kinds = BTreeSet::new();
-    is_strictly_sorted(channels.iter().map(|channel| channel.id.as_str()))
-        && channels.iter().all(|channel| {
-            kinds.insert(channel.kind)
-                && is_valid_identifier(&channel.id)
-                && !channel.participants.is_empty()
-                && is_strictly_ordered(&channel.participants)
-                && is_strictly_ordered(&channel.capabilities)
-                && channel
-                    .participants
-                    .iter()
-                    .all(|participant| match participant {
-                        PreparedChannelParticipant::Agent { agent } => {
-                            local_agent_ids.contains(agent.as_str())
-                        }
-                        PreparedChannelParticipant::Role { role } => match channel.kind {
-                            ChannelTemplateKind::Unit => matches!(
-                                role,
-                                ChannelParticipantRole::UnitLeader
-                                    | ChannelParticipantRole::DirectReports
-                            ),
-                            ChannelTemplateKind::ParentDm => {
-                                matches!(
-                                    role,
-                                    ChannelParticipantRole::Parent | ChannelParticipantRole::Child
-                                )
-                            }
-                        },
-                    })
-                && matches!(
-                    (channel.kind, channel.scope),
-                    (ChannelTemplateKind::Unit, ChannelScope::Unit)
-                        | (ChannelTemplateKind::ParentDm, ChannelScope::Vertical)
-                )
-        })
-}
-
-fn is_strictly_ordered<T: Ord>(values: &[T]) -> bool {
-    values.windows(2).all(|pair| pair[0] < pair[1])
+    for agent in agents {
+        if !agent
+            .can_spawn
+            .iter()
+            .any(|target| target.as_str() == SPAWN_ANY_AGENT)
+        {
+            continue;
+        }
+        if agent.can_spawn.len() > 1 {
+            return Err(invalid(format!(
+                "agent `{}`: can_spawn `*` cannot be combined with agent ids",
+                agent.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn prepare_tui(
