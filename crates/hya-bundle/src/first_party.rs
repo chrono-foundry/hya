@@ -35,6 +35,11 @@ pub const FIRST_PARTY_BUNDLES: &[&str] = &[
     "hya/compaction",
 ];
 
+/// First-party bundles whose agents run on the full Harness plane
+/// (ADR-0012): they see project skills, Harness MCP, and plugin tools. Every
+/// other bundle's agents are clamped to the internal-public plane.
+pub const FULL_PLANE_BUNDLES: &[&str] = &["hya/core-agents", "hya/multi-agent", "hya/plan"];
+
 /// In-tree source groups searched for a first-party bundle directory.
 const SOURCE_GROUPS: &[&str] = &["builtin"];
 

@@ -24,18 +24,19 @@ pub enum AgentToolPlane {
 impl AgentToolPlane {
     /// Plane for an agent of this origin.
     ///
-    /// The compiled-in `hya-bare` and the trusted first-party interactive
-    /// agent bundles (`hya/core-agents`, `hya/multi-agent`, `hya/plan`) run on
-    /// the full Harness plane so agents like `hya-main`, `hya-task` and
-    /// `hya-plan` see project skills, Harness MCP, and plugin tools. All other
+    /// The compiled-in `hya-bare` and the agents of
+    /// [`hya_bundle::FULL_PLANE_BUNDLES`] run on the full Harness plane, so
+    /// they see project skills, Harness MCP, and plugin tools. All other
     /// bundle agents stay clamped to [`Self::InternalPublic`].
     #[must_use]
     pub fn for_origin(origin: &AgentOrigin<'_>) -> Self {
         match origin {
             AgentOrigin::Builtin => Self::Full,
-            AgentOrigin::Bundle {
-                bundle_id: "hya/core-agents" | "hya/multi-agent" | "hya/plan",
-            } => Self::Full,
+            AgentOrigin::Bundle { bundle_id }
+                if hya_bundle::FULL_PLANE_BUNDLES.contains(bundle_id) =>
+            {
+                Self::Full
+            }
             AgentOrigin::Bundle { .. } => Self::InternalPublic,
         }
     }
