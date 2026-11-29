@@ -102,6 +102,19 @@ pub async fn acquire_actor_claim(
     Ok(FencedActorLease { root, claim, lease })
 }
 
+/// Take over `stale`, a fence its holder can no longer release (a previous
+/// process, or an episode that is gone): release it in the holder's name,
+/// then acquire it for `owner`, which bumps the epoch past the holder's writes.
+pub async fn take_over_actor_claim(
+    runtime: &dyn HostRuntime,
+    stale: &FencedActorLease,
+    root: SessionId,
+    owner: OwnerRunId,
+) -> Result<FencedActorLease, HostError> {
+    runtime.bundle_storage().release_claim(&stale.lease).await?;
+    acquire_actor_claim(runtime, root, stale.claim.actor_id, owner, 0).await
+}
+
 /// Renew an active actor claim lease, returning [`HostError::StaleClaim`] if superseded.
 pub async fn renew_actor_claim(
     runtime: &dyn HostRuntime,

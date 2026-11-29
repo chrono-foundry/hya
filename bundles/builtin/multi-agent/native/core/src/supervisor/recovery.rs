@@ -7,7 +7,7 @@ use hya_runtime_abi::{HostError, HostRuntime};
 
 use super::team::Slot;
 use super::{Supervisor, lineage, lock};
-use crate::claims::{FencedActorLease, acquire_actor_claim, list_active_actor_claims};
+use crate::claims::{FencedActorLease, list_active_actor_claims, take_over_actor_claim};
 use crate::store::{self, Recovered};
 
 pub(crate) struct Staged {
@@ -30,7 +30,7 @@ impl Supervisor {
             }
             let actor = stale.claim.actor_id;
             let (root, _) = lineage(host, actor).await?;
-            let lease = acquire_actor_claim(host, root, actor, owner, 0).await?;
+            let lease = take_over_actor_claim(host, &stale, root, owner).await?;
             let team = store::team(host, root).await?;
             let Some(entry) = team
                 .roster

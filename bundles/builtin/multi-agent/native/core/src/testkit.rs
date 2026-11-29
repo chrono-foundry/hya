@@ -89,6 +89,9 @@ pub struct FakeHost {
     seq: AtomicU64,
     logs: Mutex<HashMap<SessionId, Vec<Envelope>>>,
     claims: Mutex<HashMap<(String, String), BundleClaimLease>>,
+    /// Last epoch of each released claim: like the store, a re-acquire
+    /// continues from it.
+    released_epochs: Mutex<HashMap<(String, String), u64>>,
     transient: Mutex<HashMap<TransientKey, watch::Sender<Option<Value>>>>,
     scripts: Mutex<HashMap<SessionId, VecDeque<Script>>>,
     script_ready: Notify,
@@ -113,6 +116,7 @@ impl FakeHost {
             seq: AtomicU64::new(0),
             logs: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
+            released_epochs: Mutex::new(HashMap::new()),
             transient: Mutex::new(HashMap::new()),
             scripts: Mutex::new(HashMap::new()),
             script_ready: Notify::new(),
@@ -542,7 +546,11 @@ impl HostBundleStorage for FakeHost {
     ) -> Result<BundleClaimLease, HostError> {
         let mut claims = self.claims.lock().unwrap();
         let key = (request.bundle.clone(), request.resource_key.clone());
-        let epoch = claims.get(&key).map_or(1, |old| old.epoch + 1);
+        let epoch = claims
+            .get(&key)
+            .map(|old| old.epoch)
+            .or_else(|| self.released_epochs.lock().unwrap().get(&key).copied())
+            .map_or(1, |old| old + 1);
         let lease = BundleClaimLease {
             bundle: request.bundle,
             resource_key: request.resource_key,
@@ -570,6 +578,10 @@ impl HostBundleStorage for FakeHost {
             current.epoch == lease.epoch && current.owner_id == lease.owner_id
         }) {
             claims.remove(&key);
+            self.released_epochs
+                .lock()
+                .unwrap()
+                .insert(key, lease.epoch);
             Ok(())
         } else {
             Err(HostError::StaleClaim("claim superseded".into()))

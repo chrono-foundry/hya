@@ -11,7 +11,9 @@ use super::episode::{ActivationResult, await_episode};
 use super::report::PendingReport;
 use super::team::{EpisodeDone, Team, TeamPhase};
 use super::{Supervisor, handle_in, lineage, lock, mail};
-use crate::claims::{FencedActorLease, acquire_actor_claim, read_actor_claim, release_actor_claim};
+use crate::claims::{
+    FencedActorLease, read_actor_claim, release_actor_claim, take_over_actor_claim,
+};
 use crate::handoff::{
     TerminalHandoffOptions, degraded_terminal_handoff, generate_terminal_handoff,
 };
@@ -572,7 +574,7 @@ impl Supervisor {
             )));
         };
         let lease =
-            acquire_actor_claim(host.as_ref(), previous.root, actor, self.owner()?, 0).await?;
+            take_over_actor_claim(host.as_ref(), &previous, previous.root, self.owner()?).await?;
         let handoff = degraded_terminal_handoff(host.as_ref(), actor).await;
         let (reason, member_status, note) = ending.forced_fields();
         let finalized = store::finalize(
