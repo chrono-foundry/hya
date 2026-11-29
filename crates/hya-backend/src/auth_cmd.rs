@@ -123,6 +123,11 @@ pub(crate) async fn run(
             api_key_stdin,
             ..
         } => {
+            if !hya_provider::valid_provider_id(&provider) {
+                anyhow::bail!(
+                    "invalid provider id `{provider}`: use letters, digits, `-`, or `_`"
+                );
+            }
             let token = if api_key_stdin {
                 let mut buf = String::new();
                 std::io::stdin()

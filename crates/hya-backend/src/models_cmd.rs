@@ -23,6 +23,7 @@ pub(crate) enum ModelCommand {
     /// Show or set `default_model` in `config.yaml`.
     Default {
         /// New default model (`provider/model` or `provider/model#effort`). Omit to display current.
+        #[arg(id = "default_model", value_name = "MODEL")]
         model: Option<String>,
         /// Emit JSON output.
         #[arg(long)]
@@ -61,7 +62,8 @@ pub(crate) fn cmd_default(model: Option<String>, json: bool) -> anyhow::Result<(
     let config_path = config::active_config_path();
     match model {
         None => {
-            let current = config::parse()?.and_then(|parsed| parsed.default_model);
+            let current = config::parse()?
+                .and_then(|parsed| parsed.default_model().map(str::to_string));
             if json {
                 println!(
                     "{}",

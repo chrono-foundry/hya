@@ -239,9 +239,11 @@ pub(crate) fn frontend_env(command: &mut std::process::Command, backend: &Backen
     };
 }
 
-/// `hya --resume [id]`: what the terminal TUI opens at start.
+/// `hya --continue` / `hya --resume [id]`: what the terminal TUI opens at start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Resume {
+    /// `--continue`: the most recent session for the current directory.
+    Continue,
     /// `--resume`: the TUI's picker of the directory's sessions.
     Pick,
     /// `--resume <id>`: that session.
@@ -320,6 +322,7 @@ pub(crate) fn tui_argv(
         WebStatus::Failed(reason) => argv.extend(["--web-error".into(), reason.into()]),
     }
     match resume {
+        Some(Resume::Continue) => argv.push("--continue".into()),
         Some(Resume::Pick) => argv.push("--resume".into()),
         Some(Resume::Session(id)) => argv.extend(["--resume".into(), id.into()]),
         None => {}
@@ -337,7 +340,7 @@ pub(crate) async fn connect(
     if let Some(url) = &request.backend {
         if !db_lock::probe(url, PROBE_TIMEOUT).await {
             anyhow::bail!(
-                "no hya server answers at --backend {url} (GET {url}/v2/health); start one (`hya serve start`) or drop --backend"
+                "no hya server answers at {url} (GET {url}/v2/health); start one (`hya server start`) or check the URL"
             );
         }
         let link = BackendLink {
@@ -347,7 +350,7 @@ pub(crate) async fn connect(
             remote: None,
             token: None,
         };
-        return Ok((link, vec![format!("hya: using --backend {url}")]));
+        return Ok((link, vec![format!("hya: attached to {url}")]));
     }
     // Validate `--bundles` / `HYA_BUILTIN_BUNDLES` before spawning a daemon so
     // invalid specs fail immediately instead of waiting on daemon exit.
@@ -1145,7 +1148,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains(&bad_url) && err.contains("--backend"), "{err}");
+        assert!(err.contains(&bad_url) && err.contains("hya server start"), "{err}");
     }
 
     #[tokio::test]

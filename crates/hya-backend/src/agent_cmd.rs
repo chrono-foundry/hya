@@ -55,7 +55,7 @@ fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Re
         return Ok(());
     }
 
-    let text = format_list(&ordinary);
+    let text = list_text(bare, bundles, pure)?;
     let mut out = std::io::stdout().lock();
     if let Err(error) = out.write_all(text.as_bytes()) {
         if error.kind() == std::io::ErrorKind::BrokenPipe {
@@ -66,7 +66,14 @@ fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Re
     Ok(())
 }
 
-fn format_list(ordinary: &[hya_engine::CatalogAgentSummary<'_>]) -> String {
+fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Result<String> {
+    let catalog =
+        hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection_for(bare, bundles)?)?;
+    let mut ordinary = catalog.selectable();
+    if pure {
+        ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+    }
+    ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
     let mut text = String::new();
     for agent in ordinary {
         text.push_str(agent.stable_id);
@@ -83,7 +90,7 @@ fn format_list(ordinary: &[hya_engine::CatalogAgentSummary<'_>]) -> String {
             text.push('\n');
         }
     }
-    text
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -104,13 +111,7 @@ mod tests {
     #[test]
     fn list_shows_the_catalog_and_never_disk_agents() {
         hya_bundle_tooling::install_source_preparer();
-        let catalog = hya_app::builtin_agent_catalog_for(
-            &hya_app::builtin_selection_for(false, None).unwrap(),
-        )
-        .unwrap();
-        let mut ordinary = catalog.selectable();
-        ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
-        let text = format_list(&ordinary);
+        let text = list_text(false, None, false).unwrap();
         let names = listed_agent_names(&text);
         assert!(names.iter().any(|name| name == "hya-main"), "{text}");
         assert!(names.iter().any(|name| name == "hya-task"), "{text}");

@@ -40,8 +40,8 @@ pub(crate) async fn run(
             detail: format!(
                 "{} ({} provider(s), default_model={})",
                 config_path.display(),
-                parsed.providers.len(),
-                parsed.default_model.as_deref().unwrap_or("(unset)")
+                parsed.provider_count(),
+                parsed.default_model().unwrap_or("(unset)")
             ),
             hint: None,
         },

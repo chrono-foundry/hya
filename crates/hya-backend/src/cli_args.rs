@@ -322,13 +322,6 @@ pub(crate) struct RelayFlags {
     pub(crate) relay_quiet_link: bool,
 }
 
-impl RelayFlags {
-    /// Whether any relay flag was given.
-    pub(crate) fn is_set(&self) -> bool {
-        self.relay.is_some() || self.relay_heartbeat.is_some()
-    }
-}
-
 /// `hya relay`: standalone relay tools (`proxy`, `bridge`, `doctor`) and
 /// loopback control of the running daemon's relay connector.
 #[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
@@ -782,6 +775,6 @@ mod tests {
         assert!(super::validate_flag_caps(&bad_db, "hya relay doctor", FlagCaps::NONE).is_err());
         let ok = p("hya --db /x.db server stop");
         assert!(super::validate_flag_caps(&ok, "hya server stop", FlagCaps::DB_ONLY).is_ok());
-        assert!(RelayFlags::default().is_set() == false);
+        assert!(RelayFlags::default().relay.is_none());
     }
 }

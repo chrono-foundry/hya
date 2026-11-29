@@ -331,7 +331,7 @@ struct Ready<'a> {
 /// Why no tunnel opened when the proxy says the room is not there. The
 /// proxy answers a wrong or rotated link's open token exactly like a room
 /// without a host, so the bridge cannot tell the two apart.
-pub(crate) const OFFLINE_MESSAGE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya serve relay link`)";
+pub(crate) const OFFLINE_MESSAGE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya relay link`)";
 
 /// The HTTP answer to a request that cannot reach the remote backend.
 pub(crate) fn unavailable_response(message: &str) -> String {
@@ -339,7 +339,7 @@ pub(crate) fn unavailable_response(message: &str) -> String {
 }
 
 /// The message of the `401` answer to a connection without the token.
-pub(crate) const UNAUTHENTICATED_MESSAGE: &str = "the hya bridge needs its token: send the x-hya-bridge-token header (the token is the `token` of `hya bridge --json`, or HYA_SERVER_TOKEN for the TUIs of bare `hya --connect`)";
+pub(crate) const UNAUTHENTICATED_MESSAGE: &str = "the hya bridge needs its token: send the x-hya-bridge-token header (the token is the `token` of `hya relay bridge --json`, or HYA_SERVER_TOKEN for `hya attach`)";
 
 /// The HTTP answer to a connection whose first request lacks the token.
 pub(crate) fn unauthenticated_response() -> String {
@@ -538,7 +538,7 @@ impl Shared {
             ),
             Health::Unreachable => format!("{detail}; retrying on the next connection"),
             Health::Rejected => {
-                "the remote backend rejected the relay link (rotated or wrong link); ask for a new one (`hya serve relay link`)"
+                "the remote backend rejected the relay link (rotated or wrong link); ask for a new one (`hya relay link`)"
                     .to_owned()
             }
             Health::Unknown => return,
@@ -619,7 +619,7 @@ impl Bridge {
                 shared.report(Health::Online, "").await;
             }
             Err(OpenError::Rejected) => anyhow::bail!(
-                "the remote backend rejected the relay link {} (rotated or wrong link); ask for a new one (`hya serve relay link`)",
+                "the remote backend rejected the relay link {} (rotated or wrong link); ask for a new one (`hya relay link`)",
                 shared.link.redacted()
             ),
             Err(error) => shared.report(error.health(), &error.message()).await,

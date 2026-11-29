@@ -525,14 +525,15 @@ fn find_matched_bundle<'a>(
 ) -> Option<(Vec<String>, &'a CliContribution)> {
     let mut path = Vec::new();
     let mut current = root;
+    let mut deepest: Option<(Vec<String>, &'a CliContribution)> = None;
     while let Some((name, sub)) = current.subcommand() {
         path.push(name.to_string());
         if let Some(contribution) = mounted.get(&path) {
-            return Some((path, *contribution));
+            deepest = Some((path.clone(), *contribution));
         }
         current = sub;
     }
-    None
+    deepest
 }
 
 fn walk_to_path<'a>(
