@@ -12,7 +12,8 @@ use super::report::PendingReport;
 use super::team::{EpisodeDone, Team, TeamPhase};
 use super::{Supervisor, handle_in, lineage, lock, mail};
 use crate::claims::{
-    FencedActorLease, read_actor_claim, release_actor_claim, take_over_actor_claim,
+    FencedActorLease, list_active_actor_claims, read_actor_claim, release_actor_claim,
+    take_over_actor_claim,
 };
 use crate::handoff::{
     TerminalHandoffOptions, degraded_terminal_handoff, generate_terminal_handoff,
@@ -599,6 +600,47 @@ impl Supervisor {
         release(host.as_ref(), &lease).await;
         debug_assert!(!matches!(finalized, Finalized::Refused(_)));
         Ok(())
+    }
+
+    /// Members with an active claim that no episode owns, deepest first: the
+    /// orphans a shutdown archives once the live teams have ended.
+    pub(crate) async fn orphans(&self) -> Result<Vec<(SessionId, String, SessionId)>, HostError> {
+        let host = self.host()?;
+        let mut orphans = Vec::new();
+        for lease in list_active_actor_claims(host.as_ref(), None).await? {
+            let actor = lease.claim.actor_id;
+            if self.team_with_member(actor).is_some() {
+                continue;
+            }
+            let team = store::team(host.as_ref(), lease.root).await?;
+            if let Some(handle) = team
+                .roster
+                .iter()
+                .find(|(path, entry)| !super::is_root_handle(path) && entry.session == actor)
+                .map(|(path, _)| path.clone())
+            {
+                orphans.push((lease.root, handle, actor));
+            }
+        }
+        orphans.sort_by_key(|(_, path, _)| std::cmp::Reverse(scope::depth(path)));
+        Ok(orphans)
+    }
+
+    /// Archive `orphans` with a shutdown ending.
+    pub(crate) async fn end_orphans(
+        &self,
+        orphans: Vec<(SessionId, String, SessionId)>,
+        cause: FinishCause,
+    ) {
+        for (root, handle, actor) in orphans {
+            let _write = self.writes.lock().await;
+            if let Err(error) = self
+                .archive_orphan(root, &handle, actor, &Ending::Shutdown(cause))
+                .await
+            {
+                tracing::error!(%root, %actor, %error, "shutdown orphan reconciliation failed");
+            }
+        }
     }
 
     /// Archive every live member of `root` that no episode owns.

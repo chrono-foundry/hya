@@ -247,10 +247,17 @@ impl Supervisor {
     }
 
     /// End every episode with `cause`, wait for their endings up to the
-    /// drain deadline, and unbind. Episodes still ending then keep their
-    /// claims, which the next start recovers.
+    /// drain deadline, archive the members orphaned before the stop, and
+    /// unbind. Episodes still ending then keep their claims, which the next
+    /// start recovers.
     pub async fn stop(&self, cause: FinishCause) {
         let deadline = tokio::time::Instant::now() + DRAIN_DEADLINE;
+        // Only members already orphaned now: a failed write below leaves an
+        // orphan for the next start.
+        let orphans = self.orphans().await.unwrap_or_else(|error| {
+            tracing::error!(%error, "shutdown could not list orphaned members");
+            Vec::new()
+        });
         let teams: Vec<Arc<Team>> = lock(&self.teams).values().cloned().collect();
         let mut done = Vec::new();
         for team in teams {
@@ -277,6 +284,7 @@ impl Supervisor {
             }
             Err(_) => tracing::error!("resident shutdown endings passed the drain deadline"),
         }
+        self.end_orphans(orphans, cause).await;
         self.stop.cancel();
         lock(&self.leases).clear();
         self.tasks.close();
