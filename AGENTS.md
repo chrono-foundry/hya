@@ -278,7 +278,7 @@ cargo build-hya
 Bundles are not Cargo dependencies of the core (ADR-0040), and a native bundle library loads only when it carries the host's lockstep ABI digest, that is, when Cargo built it in the same invocation as the crate that loads it:
 
 - R0/R1 crates (`hya-core`, `hya-tool`, `hya-tool-loader`, `hya-engine`) never load a first-party bundle library in tests. They use `standard_registry()`, `ToolRegistry::default()`, in-test tools, or in-crate cdylib fixtures; a test of a bundle's own behaviour belongs in that bundle's crate or in Track P. These tests pass in a target directory that holds no bundle library.
-- R2 tests that load first-party libraries (`hya-app`, `hya-server`, `hya-sdk`) go through the production path and co-select every bundle package in the same invocation: `cargo build-hya` first, then `cargo test -p <crate> $BUNDLES` with `BUNDLES="-p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow"`.
+- R2 tests that load first-party libraries (`hya-app`, `hya-server`, `hya-sdk`) go through the production path and co-select every bundle package in the same invocation: `cargo build-hya` first, then `cargo test -p <crate> -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow`.
 
 ### Process agent E2E (`crates/hya-e2e`)
 

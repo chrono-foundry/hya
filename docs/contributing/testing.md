@@ -42,9 +42,8 @@ Bundles are not Cargo dependencies of the core ([ADR-0040](../adr/0040-context-k
 - **R2 crates** (`hya-app`, `hya-server`, `hya-sdk`) may load first-party libraries through the production path. Build them with `cargo build-hya` and name every bundle package in the same `cargo test` invocation:
 
 ```sh
-BUNDLES="-p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow"
 cargo build-hya
-cargo test -p hya-app $BUNDLES
+cargo test -p hya-app -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow
 ```
 
 ---
