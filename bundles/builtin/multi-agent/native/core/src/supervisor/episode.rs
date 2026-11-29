@@ -224,7 +224,22 @@ pub(crate) async fn episode_task(
                 Action::Run(plan) => {
                     let handle = plan.handle.clone();
                     let is_main = plan.is_main;
-                    let result = team.run_one_turn(session, *plan).await;
+                    let result = match team.run_one_turn(session, *plan).await {
+                        // The host reports a loss that raced the user's stop:
+                        // the stop ended the turn, and the next wake starts
+                        // a fresh sidecar.
+                        Err(HostError::Unavailable(message))
+                            if message == hya_runtime_abi::SIDECAR_LOST
+                                && team
+                                    .lock()
+                                    .slots
+                                    .get(&session)
+                                    .is_some_and(|slot| slot.user_stopped) =>
+                        {
+                            Err(HostError::Cancelled)
+                        }
+                        result => result,
+                    };
                     if cancel.is_cancelled() && !ending_requested(&team, session) {
                         team.kill(Ending::Shutdown(FinishCause::Shutdown)).await;
                     }

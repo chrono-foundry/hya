@@ -152,7 +152,7 @@
 //! - global_events_survive_eviction_and_include_resident_sidecar_preturn (runtime_extensions_refresh/tests.rs) -> app::global_events_survive_eviction_and_include_fenced_sidecar_preturn
 //! - completed_turn_loss_preserves_done_report_and_live_episode (tests/it/resident_lifecycle.rs) -> resident_lifecycle::running_sidecar_loss_removes_episode_before_archive_publication
 //! - root_teardown_during_loss_sidecar_stop_wins_without_report_mail (tests/it/resident_lifecycle.rs) -> core::sidecar_tests::a_root_teardown_during_a_sidecar_loss_archives_for_the_teardown_without_a_report
-//! - sidecar_death_after_user_cancel_keeps_episode_held_and_forced_end_keeps_diagnostic (tests/it/resident_lifecycle.rs) -> gap: a sidecar death after a user stop
+//! - sidecar_death_after_user_cancel_keeps_episode_held_and_forced_end_keeps_diagnostic (tests/it/resident_lifecycle.rs) -> contract::user_stop_holds_the_member_and_publishes_it_as_user_stopped, core::sidecar_tests::a_sidecar_loss_during_a_user_stop_keeps_the_member_held_without_a_report; gone: the forced end's "sidecar did not stop" diagnostic (a fenced sidecar's failed stop is only logged, `FencedSidecars::release`)
 //! - sidecar_default_health_and_cached_loss_replacement (tests/it/resident_lifecycle.rs) -> resident_lifecycle::idle_sidecar_loss_drops_handle_and_next_wake_starts_fresh
 //! - with_built_engine_starts_recovery_before_body (tests/it/resident_lifecycle.rs) -> resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work
 //! - admission_overload_and_registration_failures_leave_zero_side_effects (tests/it/spawn_admission.rs) -> spawn_admission::admission_overload_leaves_zero_side_effects, spawn_admission::root_registration_failure_leaves_zero_side_effects

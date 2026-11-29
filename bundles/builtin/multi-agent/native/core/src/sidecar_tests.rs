@@ -3,6 +3,7 @@
 //! (its loss branch wins), and the cancelling ending must still decide.
 //!
 //! Replaces `root_teardown_during_loss_sidecar_stop_wins_without_report_mail`
+//! and part 1 of `sidecar_death_after_user_cancel_keeps_episode_held_and_forced_end_keeps_diagnostic`
 //! (`crates/hya-app/tests/it/resident_lifecycle.rs`), which held a mock
 //! sidecar's stop open: a real process kill cannot land inside the host's
 //! cancelled turn.
@@ -17,14 +18,14 @@ use hya_proto::{AgentName, FinishCause, FinishReason, ModelRef, SessionId};
 use hya_runtime_abi::{
     HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
     HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, NativeHook as _,
-    NativeSessionCloseInput, SIDECAR_LOST, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
-    TurnStatus,
+    NativeSessionCloseInput, NativeTurnStopInput, SIDECAR_LOST, TurnOutcome, TurnSpawnRequest,
+    TurnStartRequest, TurnStatus,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::governor::SubagentLimits;
 use crate::hooks::MultiAgentHooks;
-use crate::model::{ArchiveReason, Fact, MemberRunStatus, TeamState};
+use crate::model::{ArchiveReason, Fact, MemberRunStatus, RosterStatus, TeamState};
 use crate::supervisor::{MemberSpec, SpawnedMember, Supervisor};
 use crate::testkit::{FakeHost, Script};
 
@@ -218,6 +219,41 @@ async fn a_root_teardown_during_a_sidecar_loss_archives_for_the_teardown_without
         .find(|row| row.child == Some(member.session))
         .unwrap();
     assert_eq!(row.status, MemberRunStatus::Cancelled);
+    assert_eq!(reports(&fake, root).await, 0);
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+#[tokio::test]
+async fn a_sidecar_loss_during_a_user_stop_keeps_the_member_held_without_a_report() {
+    let (fake, host, supervisor, root, member) = running_member().await;
+    let hooks = MultiAgentHooks::new(Arc::clone(&supervisor));
+    assert!(
+        hooks
+            .turn_stop(NativeTurnStopInput {
+                session: root,
+                cause: FinishCause::UserCancel,
+            })
+            .await
+            .unwrap()
+    );
+    lose_the_sidecar(&fake, &host, member.session);
+    fake.until("the member's turn has ended", || {
+        let state = TeamState::of(&fake.fold(root)).unwrap();
+        state.archived.contains_key(&member.handle)
+            || state
+                .roster
+                .get(&member.handle)
+                .is_some_and(|entry| entry.status == RosterStatus::Idle)
+    })
+    .await;
+
+    let state = TeamState::of(&fake.fold(root)).unwrap();
+    assert!(
+        !state.archived.contains_key(&member.handle),
+        "{:?}",
+        state.archived
+    );
+    assert!(supervisor.member_stopped_by_user(member.session));
     assert_eq!(reports(&fake, root).await, 0);
     supervisor.stop(FinishCause::Shutdown).await;
 }
