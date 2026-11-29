@@ -71,6 +71,8 @@ pub struct Round {
     pub steps: Vec<FakeStep>,
     pub gate: Option<Arc<Gate>>,
     pub stream_gate: Option<Arc<Gate>>,
+    /// The provider refuses the request with this non-retryable error.
+    pub fail: Option<String>,
 }
 
 impl Round {
@@ -82,6 +84,7 @@ impl Round {
             ],
             gate: None,
             stream_gate: None,
+            fail: None,
         }
     }
 
@@ -96,6 +99,7 @@ impl Round {
             ],
             gate: None,
             stream_gate: None,
+            fail: None,
         }
     }
 
@@ -110,6 +114,17 @@ impl Round {
             ],
             gate: None,
             stream_gate: None,
+            fail: None,
+        }
+    }
+
+    /// A provider failure (HTTP 400) instead of a stream.
+    pub fn fail(message: &str) -> Self {
+        Self {
+            steps: Vec::new(),
+            gate: None,
+            stream_gate: None,
+            fail: Some(message.into()),
         }
     }
 
@@ -232,6 +247,13 @@ impl Provider for ScriptedProvider {
         if let Some(gate) = round.gate {
             gate.block().await;
         }
+        if let Some(message) = round.fail {
+            return Err(ProviderError::HttpStatus {
+                status: 400,
+                message,
+                retry_after: None,
+            });
+        }
         let mut events = FakeProvider::materialize(&round.steps, session, message);
         if let Some(gate) = round.stream_gate {
             // Hold TextEnd as well as Finish: cancellation must flush the
@@ -337,16 +359,19 @@ impl Harness {
         }
     }
 
-    /// Publish the current catalog plus one test bundle per `(id, role,
-    /// can_spawn)` agent; each agent's prompt is `"<id> prompt"`.
+    /// Publish the current (first-party) catalog plus one test bundle per
+    /// `(id, role, can_spawn)` agent; each agent's prompt is `"<id> prompt"`.
+    /// The catalog is built from verified packages, so it keeps the semantic
+    /// identity scope-catalog reads require.
     pub fn publish_agents(&self, agents: &[(&str, &str, &[&str])]) {
         let binding = self.engine.bind_runtime(&self.dir).unwrap();
-        let mut bundles: Vec<hya_bundle::Bundle> = binding
+        let first_party: Vec<&hya_bundle::PreparedCatalog> = binding
             .bundle_catalog()
             .bundles()
             .iter()
-            .map(|bundle| bundle.as_ref().clone())
+            .map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id).unwrap())
             .collect();
+        let mut packages = Vec::new();
         for (id, role, can_spawn) in agents {
             let mut manifest = format!(
                 "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/multi-agent-tests-{id}\n  version: 0.0.0\n  publisher: hya-tests\nagents:\n  - id: {id}\n    role: {role}\n    prompt: prompts/{id}.md\n"
@@ -365,10 +390,12 @@ impl Harness {
                 ],
             ))
             .unwrap();
-            bundles.extend(package.bundles().iter().cloned());
+            packages.push(package);
         }
+        let mut verified = first_party;
+        verified.extend(packages.iter());
         let catalog = hya_engine::AgentCatalog::new(Arc::new(
-            hya_bundle::BundleCatalog::from_prepared(&bundles).unwrap(),
+            hya_bundle::BundleCatalog::from_verified_catalogs(&verified).unwrap(),
         ))
         .unwrap();
         self.engine
