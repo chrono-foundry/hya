@@ -570,3 +570,41 @@ async fn member_turns_run_in_the_recorded_session_workdir() {
         "{system}"
     );
 }
+
+/// A lead wake that reaches the host after the restart stop began never
+/// streams: its admitted wake prompt is answered as cancelled by the
+/// shutdown, which owes the root a restore.
+/// (`root_mail_and_synthesis_wakes_stopped_during_binding_own_prompt`, mail case.)
+#[tokio::test]
+async fn a_lead_wake_refused_by_the_restart_stop_is_answered_and_owes_a_restore() {
+    let mut h = Harness::new().await;
+    let (child, handle) = h.spawn(vec![Round::unfinished("member idle")]).await;
+    h.idle(child, &handle).await;
+    synthesized(&h).await;
+    let report = h
+        .engine
+        .drain_turns(FinishCause::Shutdown, Duration::from_secs(5))
+        .await;
+    assert!(report.stragglers.is_empty());
+    let streamed = rounds(&h.provider, h.root);
+    send(&h.engine, child, "main", "WAKE_DURING_STOP")
+        .await
+        .unwrap();
+    h.until(h.root, |p| {
+        user_text_has(p, "WAKE_DURING_STOP")
+            && p.session.messages.last().is_some_and(|m| {
+                m.role == Role::Assistant
+                    && m.finish == Some(FinishReason::Cancelled)
+                    && m.cause == Some(FinishCause::Shutdown)
+            })
+    })
+    .await;
+    let pending = h.engine.store().list_pending_resumes().await.unwrap();
+    let after = rounds(&h.provider, h.root);
+    h.shutdown().await;
+    assert_eq!(
+        pending.iter().map(|row| row.session).collect::<Vec<_>>(),
+        vec![h.root]
+    );
+    assert_eq!(after, streamed, "the refused wake streamed");
+}

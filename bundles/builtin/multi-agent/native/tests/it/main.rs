@@ -69,7 +69,7 @@
 //! - interrupting_lead_or_subagent_stops_until_user_acts_and_idle_stops_nothing -> turn_end::user_stop_holds_members_until_the_user_acts, engine::a_stop_that_held_only_hook_work_reports_it_took_effect
 //! - queued_resident_resumes_running_aborts_and_repeat_recovery_is_idempotent -> core::restart_recovery_fences_aborts_and_starts_episodes_after_restore, core::repeating_recovery_takes_the_claim_over_and_writes_nothing
 //! - resident_recovery_rolls_back_actor_and_root_failure_atomically -> gone: recovery writes one `append_batch`, atomic by the host (`engine::append_batch_is_atomic_across_sessions_and_checks_expect_and_fence`)
-//! - root_mail_and_synthesis_wakes_stopped_during_binding_own_prompt -> gap: a root wake stopped while binding its prompt
+//! - root_mail_and_synthesis_wakes_stopped_during_binding_own_prompt -> supervisor_gaps::a_lead_wake_refused_by_the_restart_stop_is_answered_and_owes_a_restore
 //! - sidecar_loss_flushes_resident_text_and_tool_changes -> resident_lifecycle::sidecar_loss_flushes_stream_and_reports_failure_to_parent
 //! - stop_cancels_root_child_tools_and_shell_skipping_after_hooks -> engine::stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks (generic part), supervisor_gaps::the_restart_stop_cancels_a_members_running_tool
 //! - user_cancel_does_not_broadcast_while_lead_failure_broadcasts_wrap_up -> turn_end::user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does

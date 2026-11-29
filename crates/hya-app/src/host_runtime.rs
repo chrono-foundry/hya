@@ -1105,15 +1105,27 @@ impl HostTurnRunner for AppHostRuntime {
                     (binding, spec, None)
                 }
             };
+            let fenced = request.actor_claim.is_some();
             let lease = match request.start {
                 TurnStart::Always => None,
-                TurnStart::IfIdle => Some(engine.try_begin_turn(session).map_err(|_| {
-                    HostError::Conflict(format!("session `{session}` has an active turn"))
-                })?),
+                TurnStart::IfIdle => match engine.try_begin_turn(session) {
+                    Ok(lease) => Some(lease),
+                    // Draining: queue the turn so the drain ends it and
+                    // answers the prompt its caller appended.
+                    Err(CoreError::Cancelled) if !fenced && request.prompt.is_none() => None,
+                    Err(_) => {
+                        return Err(HostError::Conflict(format!(
+                            "session `{session}` has an active turn"
+                        )));
+                    }
+                },
             };
+            // A fenced turn answers the prompt admitted here however it ends;
+            // an unfenced one (a lead wake) the prompt its caller appended,
+            // which no member recovery answers.
             let admitted_prompt = match request.prompt {
-                Some(prompt) => Some(
-                    engine
+                Some(prompt) => {
+                    let admitted = engine
                         .admit_user_prompt_with_binding(
                             request.actor_claim.as_ref(),
                             session,
@@ -1122,11 +1134,20 @@ impl HostTurnRunner for AppHostRuntime {
                             agent_name.as_str(),
                         )
                         .await
-                        .map_err(map_turn_error)?,
-                ),
-                None => None,
+                        .map_err(map_turn_error)?;
+                    fenced.then_some(admitted)
+                }
+                None if fenced => None,
+                None => engine
+                    .read_projection_shared(session)
+                    .await
+                    .map_err(map_core_error)?
+                    .session
+                    .messages
+                    .last()
+                    .filter(|message| message.role == hya_proto::Role::User)
+                    .map(|message| message.id),
             };
-            let fenced = request.actor_claim.is_some();
             let route = request.route.as_ref().map(explicit_route_from_resolved);
             let end = engine
                 .run_driven_turn(
@@ -1139,8 +1160,7 @@ impl HostTurnRunner for AppHostRuntime {
                         guidance: request.guidance.map(Arc::from),
                         route: route.clone(),
                         lease,
-                        // A fenced turn answers its prompt however it ends.
-                        admitted_prompt: admitted_prompt.filter(|_| fenced),
+                        admitted_prompt,
                     },
                     &self.fenced_sidecars,
                     cancel,
