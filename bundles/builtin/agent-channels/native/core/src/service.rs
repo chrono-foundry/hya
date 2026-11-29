@@ -447,11 +447,10 @@ impl NativeService for AgentChannelsService {
         Ok(())
     }
 
+    /// Nothing to wind down. The runtime stays bound: services stop
+    /// concurrently, and `hya/multi-agent`'s shutdown endings still send
+    /// their reports and notices through `/send`.
     async fn stop(&self) -> Result<(), HostError> {
-        *self
-            .runtime
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 

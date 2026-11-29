@@ -1472,3 +1472,22 @@ fn the_headless_line_counts_the_leads_unread_mail() {
         "Your inbox has 2 unread message(s).\n  → Read and integrate the new mail before completing the run."
     );
 }
+
+/// Services stop concurrently: mail sent after this service stopped (a
+/// member's report committed during shutdown) is still delivered.
+#[tokio::test]
+async fn send_still_delivers_after_the_service_stopped() {
+    use hya_runtime_abi::NativeService as _;
+    let (host, root, _child, _group, dm) = setup_team();
+    host.set_policy(root, allow_all_policy());
+    let service = Arc::new(AgentChannelsService::with_runtime(
+        Arc::clone(&host) as Arc<dyn HostRuntime>
+    ));
+    service.stop().await.unwrap();
+    SendTool::new(Arc::clone(&service))
+        .execute(&tool_ctx(root), json!({ "channel": dm, "body": "late report" }))
+        .await
+        .unwrap();
+    let team = team_projection(&host.fold(root));
+    assert_eq!(team.mail.last().unwrap().body, "late report");
+}
