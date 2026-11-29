@@ -278,3 +278,68 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     );
     fx.built.shutdown().await.unwrap();
 }
+
+/// Records every live envelope the `event` hook chain delivers.
+struct EventProbe(Arc<std::sync::Mutex<Vec<hya_proto::Envelope>>>);
+
+#[async_trait::async_trait]
+impl hya_engine::NativeHook for EventProbe {
+    fn id(&self) -> &str {
+        "event-probe"
+    }
+    fn hook_points(&self) -> &[hya_engine::HookPoint] {
+        &[hya_engine::HookPoint::EventObserve]
+    }
+    fn on_event(&self, envelope: &hya_proto::Envelope) {
+        self.0.lock().unwrap().push(envelope.clone());
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
+    let mut fx = fixture().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = hya_engine::RuntimeSource::new(
+        hya_engine::RuntimeSourceId::plugin("event-probe"),
+        [7; 32],
+        Arc::new(()),
+        Vec::new(),
+    )
+    .with_hooks(Arc::new(EventProbe(Arc::clone(&seen))));
+    fx.built
+        .engine()
+        .runtime_registry()
+        .refresh(|candidate| candidate.upsert_sources(vec![probe]))
+        .unwrap();
+    let fact = |n: u32| hya_proto::Event::Extension {
+        session: fx.root,
+        bundle: "acme/probe".to_owned(),
+        kind: "fact".to_owned(),
+        payload: serde_json::json!({ "n": n }),
+    };
+
+    let appended = fx
+        .host
+        .session_store()
+        .append_events(fx.root, None, vec![fact(1), fact(2)])
+        .await
+        .unwrap();
+
+    let delivered: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|envelope| envelope.event.session() == Some(fx.root))
+        .map(|envelope| envelope.seq)
+        .collect();
+    assert_eq!(appended.len(), 2);
+    assert!(appended.iter().all(|envelope| envelope.seq.0 > 0));
+    assert_eq!(
+        delivered,
+        appended
+            .iter()
+            .map(|envelope| envelope.seq)
+            .collect::<Vec<_>>()
+    );
+    fx.built.shutdown().await.unwrap();
+}
