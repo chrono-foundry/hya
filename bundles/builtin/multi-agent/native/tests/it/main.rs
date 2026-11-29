@@ -14,8 +14,8 @@
 //! `hya-engine/tests/it/report_and_wait.rs`
 //! - accepted_report_ends_turn_after_batch_rejects_duplicate_and_revives -> accepted_report_ends_the_turn_refuses_a_duplicate_archives_and_revives
 //! - archive_idle_member_actionable_errors_and_user_steer_lifecycle -> core::archive_cancels_the_member_and_records_the_parent_archive, server_members::archive_and_steer_refuse_non_members_alike_over_http_and_grpc
-//! - channel_policy_captured_snapshot_stays_pinned_across_catalog_refresh -> gap: the policy snapshot is now agent-channels transient state; pinning across a catalog refresh is untested
-//! - channel_policy_defaults_bundle_restrictions_and_trust_isolation -> channels::send_enforces_policy_user_stop_claim_and_revival (bundle restrictions); gap: trust isolation of an installed bundle's policy
+//! - channel_policy_captured_snapshot_stays_pinned_across_catalog_refresh -> channel_gaps::a_members_channel_policy_holds_until_its_next_turn_is_admitted
+//! - channel_policy_defaults_bundle_restrictions_and_trust_isolation -> channels::send_enforces_policy_user_stop_claim_and_revival (bundle restrictions); channels::channel_gaps::installed_channel_declarations_only_narrow_the_trusted_defaults
 //! - channel_policy_denials_for_steer_report_public_send_and_unit_mail -> channels::send_enforces_policy_user_stop_claim_and_revival, channels::channel_read_tool_uri_parser_and_policy_helpers
 //! - channel_read_history_normalization_handle_dm_and_heartbeats_status -> channels::send_list_and_channel_uri_handler_round_trip, channels::send_routes_each_address_form_and_list_channel_renders_team_heartbeats
 //! - empty_or_length_cut_final_answer_leaves_member_idle_unreported -> empty_or_length_cut_final_answer_leaves_the_member_idle_unreported
@@ -28,7 +28,7 @@
 //! - resident_member_row_lifecycle_cancel_failed_turn_and_failed_shutdown_rollback -> turn_end::archiving_a_busy_member_cancels_its_turn_with_cause_archived, core::the_service_stop_ends_members_with_the_drain_cause; gap: a failed shutdown write rolling the row back
 //! - revive_rejects_non_parent_and_claim_conflict_leaves_child_unchanged -> members_api::concurrent_mail_revives_an_archived_member_once; gap: a non-parent revival refused without a write
 //! - root_teardown_and_delete_session_cancel_busy_and_archive_descendants -> server_members::deleting_a_member_is_refused_and_deleting_the_root_ends_the_team, core::root_deletion_is_refused_at_the_drain_deadline_when_a_turn_never_ends
-//! - steer_notice_multibyte_channel_id_and_harness_notice -> channels::steer_hook_stages_ack_and_notifies_after_commit, contract::user_stop_holds_the_member_and_publishes_it_as_user_stopped; gap: multibyte channel ids in the notice
+//! - steer_notice_multibyte_channel_id_and_harness_notice -> channels::steer_hook_stages_ack_and_notifies_after_commit, contract::user_stop_holds_the_member_and_publishes_it_as_user_stopped; channels::channel_gaps::steer_notices_cut_multibyte_mail_and_name_the_channel_but_not_for_harness_notices
 //! - steer_tool_result_injection_non_object_shapes_and_transactional_rollback -> engine::steer_notices_on_one_result_accumulate, engine::staged_extension_events_commit_with_the_tool_result_and_run_callbacks_after_commit
 //! - wait_distinguishes_stalled_user_stopped_nothing_to_wait_for_and_unknown_target -> wait_reports_a_member_that_stopped_without_a_result_as_stalled, wait_returns_the_report_then_already_finished_and_refuses_unknown_targets, core::wait_result_flags_already_finished_stalled_and_read_mail
 //! - wait_finishes_on_final_answer_and_defers_until_live_subagent_reports -> final_answer_is_the_report_and_unread_mail_defers_it, core::wait_returns_the_report_of_a_member_finishing_during_the_call
@@ -46,7 +46,7 @@
 //! - handle_naming_never_reuses_archived_leaf_and_preserves_legacy_counter_handles -> task_tool::handles_are_unique_nested_and_never_reuse_an_archived_leaf
 //! - handle_naming_prefix_sanitization_nesting_and_seeded_reproducibility -> core::sanitized_prefixes_are_always_valid, core::handle_namer_mints_unique_leaves_and_releases_reservations
 //! - message_budget_kill_terminates_sidecar_and_removes_resident_slot -> governor::the_message_budget_ends_the_team_and_archives_its_members
-//! - narrow_bundle_member_gets_coordination_tools_reads_dm_and_reports -> engine::reads_only_registered_schemes_and_lists_their_descriptions (view flags); gap: a narrow bundle agent reading its DM and reporting end to end
+//! - narrow_bundle_member_gets_coordination_tools_reads_dm_and_reports -> engine::reads_only_registered_schemes_and_lists_their_descriptions (view flags); channel_gaps::a_narrow_bundle_member_reads_its_dm_and_reports
 //! - observability_isolation_and_verbatim_spawn_directive -> core::a_spawned_member_runs_its_directive_and_reports_its_final_answer
 //! - resident_initial_task_survives_claim_takeover_and_parent_dm_policy -> core::restart_recovery_fences_aborts_and_starts_episodes_after_restore
 //! - resident_message_budget_kill_cancels_team_and_archives_members -> governor::the_message_budget_ends_the_team_and_archives_its_members
@@ -87,22 +87,22 @@
 //! - announce_and_group_posts_reach_direct_reports_and_reject_impersonation_or_leaf -> mail_routing::group_posts_reach_direct_reports_and_a_lead_cannot_announce_for_the_root
 //! - cross_unit_relay_through_common_ancestor_arrives -> mail_routing::cross_unit_relay_through_the_common_ancestor_arrives
 //! - mail_auth_dm_direction_relative_parent_and_bundle_policy_restrictions -> mail_routing::the_parent_sentinel_reaches_the_direct_parent, channels::send_enforces_policy_user_stop_claim_and_revival
-//! - mail_auth_group_vs_dm_with_released_claim_and_terminal_member -> channels::send_enforces_policy_user_stop_claim_and_revival (released claim); gap: a terminal member's group vs DM mail
+//! - mail_auth_group_vs_dm_with_released_claim_and_terminal_member -> channels::send_enforces_policy_user_stop_claim_and_revival (released claim); channels::channel_gaps::group_mail_skips_terminal_members_and_dm_needs_a_live_claimed_member
 //! - mail_auth_non_member_rejected_by_engine_and_send_tool -> mail_routing::a_member_cannot_post_on_a_dm_it_is_not_part_of
-//! - mail_auth_rejects_missing_unknown_skip_level_and_unregistered_senders -> gap: skip-level and unregistered senders refused by `send`
+//! - mail_auth_rejects_missing_unknown_skip_level_and_unregistered_senders -> channels::channel_gaps::send_refuses_unknown_targets_skip_level_and_unregistered_senders
 //! - parent_sentinel_routes_direct_parent_dm_for_lazy_root_and_depth_two -> mail_routing::the_parent_sentinel_reaches_the_direct_parent
-//! - cursor_cleanup_marks_only_incoming_work_for_wait_and_read -> channels::steer_hook_stages_ack_and_notifies_after_commit (incoming flag); gap: the read path's cursor cleanup
-//! - steer_skips_archived_members_and_acks_incoming_only -> gap: steering skips archived members
-//! - superseded_channel_reader_cannot_advance_the_inbox_cursor -> gap: a superseded reader's cursor write refused
+//! - cursor_cleanup_marks_only_incoming_work_for_wait_and_read -> channels::steer_hook_stages_ack_and_notifies_after_commit (incoming flag); channels::channel_gaps::reading_a_channel_acknowledges_the_inbox_and_flags_only_incoming_mail
+//! - steer_skips_archived_members_and_acks_incoming_only -> channels::channel_gaps::steer_skips_archived_members_and_flags_only_incoming_mail
+//! - superseded_channel_reader_cannot_advance_the_inbox_cursor -> channel_gaps::a_superseded_reader_cannot_advance_the_inbox_cursor
 //! - mail_auth_revival_requires_authorized_parent_and_deduplicates_concurrent_sends -> members_api::concurrent_mail_revives_an_archived_member_once, contract::members_revive_replies_whether_it_revived
-//! - resident_stop_commits_before_stale_alias_send_rechecks_the_dm -> gap: a send through a stale alias after a stop
+//! - resident_stop_commits_before_stale_alias_send_rechecks_the_dm -> channels::channel_gaps::a_send_racing_an_archive_decides_again_and_revives_the_member
 //!
 //! `hya-engine/src/engine/session_hooks_registration_tests.rs`
 //! - archive_stop_and_sidecar_failure_before_first_wake_preserve_directive -> resident_lifecycle::sidecar_start_failure_reports_failure_to_parent
 //! - concurrent_siblings_share_one_group_and_all_receive_announce -> team_mail::concurrent_siblings_share_one_group_and_all_receive_an_announcement
 //! - dropping_spawn_during_init_hooks_keeps_resident_driver -> core::a_dropped_spawn_call_still_completes_its_admission
 //! - failed_registrations_roll_back_main_claims_hooks_and_memory -> spawn_admission::root_registration_failure_leaves_zero_side_effects, spawn_admission::mid_batch_mail_failure_rolls_back_every_member_and_the_main_registration
-//! - mail_to_killed_team_waits_for_cleanup_and_restores_main -> gap: mail to a team being killed
+//! - mail_to_killed_team_waits_for_cleanup_and_restores_main -> channel_gaps::mail_after_a_budget_kill_revives_the_member_and_reaches_the_lead
 //! - registered_directive_before_bus_delivery_waits_cancels_and_blocks_quiescence -> core::with_channels_the_directive_is_mailed_by_the_parent
 //! - registered_session_start_precedes_hooks_and_batches_initial_mail_wake -> spawn_point::spawn_point_reaches_every_observer_once_per_member
 //! - revive_boundary_bypasses_user_hooks_keeps_latest_context_and_skips_spawn_hook -> spawn_point::revival_skips_the_spawn_point_and_starts_from_one_context_boundary, core::a_wake_through_the_message_hooks_does_not_resume_a_user_stop
@@ -124,10 +124,10 @@
 //! - member_name_reservations_release_on_commit_cancel_and_store_failure -> core::handle_namer_mints_unique_leaves_and_releases_reservations; gap: release on a failed store write
 //! - recovered_episode_ignores_outgoing_dm_and_staged_claim_recovers_root_mail -> resident_lifecycle::restore_prompt_precedes_queued_recovered_main_work
 //! - registration_frames_precede_siblings_and_activation_mail -> spawn_admission::member_row_concurrent_batch_registers_residents_that_run_together
-//! - resident_mail_live_and_catch_up_deliver_only_incoming_work -> gap: catch-up delivery skips the member's own outgoing mail
+//! - resident_mail_live_and_catch_up_deliver_only_incoming_work -> core::channel_gap_tests::live_and_caught_up_mail_wake_a_member_only_for_incoming_work
 //! - revival_keeps_preflighted_stage_spec_and_catalog -> resident_lifecycle::workflow_stage_loop_worker_and_verifier_are_residents
 //! - root_driver_policy_survives_replacement_and_task_registration -> core::headless_runs_hold_the_root_and_list_live_subagents
-//! - slow_team_mail_does_not_block_another_root_and_queue_drops_payloads -> gap: one team's slow mail routing blocking another team
+//! - slow_team_mail_does_not_block_another_root_and_queue_drops_payloads -> core::channel_gap_tests::a_team_slow_to_route_mail_does_not_hold_back_another_team
 //! - stage_activation_keeps_one_supervisor_subscription -> gone: the supervisor holds one bus subscription by construction (`Supervisor::start`)
 //! - supervisor_drop_drain_and_last_episode_retire_cleanly -> core::stop_returns_at_the_drain_deadline_when_a_turn_never_ends, resident_lifecycle::shutdown_reconciles_orphan_and_drop_releases_engine_ownership
 //! - wait_stalls_forget_ended_episodes_deleted_callers_and_reject_late_or_revived -> wait_reports_a_member_that_stopped_without_a_result_as_stalled; gap: stalls forgotten for deleted callers
@@ -198,6 +198,7 @@ mod public_delete;
 mod resident_lifecycle;
 mod spawn_admission;
 
+mod channel_gaps;
 mod mail_routing;
 mod members_api;
 mod report_and_wait;
