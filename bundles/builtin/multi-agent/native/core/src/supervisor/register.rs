@@ -116,9 +116,24 @@ impl Supervisor {
 
     /// Create `members` under `parent` in one batch and start their episodes.
     ///
+    /// The admission runs to completion on the supervisor's task set even when
+    /// the caller stops waiting (a cancelled `task` call): dropped partway, it
+    /// would keep fences no one releases or register members no episode runs.
+    ///
     /// # Errors
     /// Depth, capacity, and store failures; nothing is created then.
     pub async fn spawn_members(
+        &self,
+        parent: SessionId,
+        parent_claim: Option<ActorClaim>,
+        members: Vec<MemberSpec>,
+    ) -> Result<Vec<SpawnedMember>, HostError> {
+        let me = self.me.upgrade().ok_or(HostError::Cancelled)?;
+        self.detached(async move { me.admit_members(parent, parent_claim, members).await })
+            .await
+    }
+
+    async fn admit_members(
         &self,
         parent: SessionId,
         parent_claim: Option<ActorClaim>,
@@ -300,6 +315,9 @@ impl Supervisor {
     /// `false` when it is already live. The caller delivers the mail that
     /// wakes it.
     ///
+    /// Like [`Self::spawn_members`], the revival completes even when the
+    /// caller stops waiting.
+    ///
     /// # Errors
     /// Capacity and store failures, or an unknown handle.
     pub async fn revive(
@@ -308,7 +326,21 @@ impl Supervisor {
         handle: &str,
         parent_claim: Option<ActorClaim>,
     ) -> Result<bool, HostError> {
-        self.revive_with(root, handle, parent_claim, None).await
+        let me = self.me.upgrade().ok_or(HostError::Cancelled)?;
+        let handle = handle.to_owned();
+        self.detached(async move { me.revive_with(root, &handle, parent_claim, None).await })
+            .await
+    }
+
+    /// Run `admission` on the task set and wait for it; dropping the wait
+    /// leaves it running.
+    async fn detached<T: Send + 'static>(
+        &self,
+        admission: impl std::future::Future<Output = Result<T, HostError>> + Send + 'static,
+    ) -> Result<T, HostError> {
+        self.tasks.spawn(admission).await.map_err(|error| {
+            HostError::Internal(format!("member admission task failed: {error}"))
+        })?
     }
 
     async fn revive_with(

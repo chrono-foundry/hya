@@ -71,6 +71,7 @@ fn user_texts(host: &FakeHost, session: SessionId) -> Vec<String> {
 #[tokio::test]
 async fn a_spawned_member_runs_its_directive_and_reports_its_final_answer() {
     let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
     let root = host.root("build");
     let supervisor = started(&host).await;
     let spawned = supervisor
@@ -742,7 +743,11 @@ async fn with_channels_the_directive_is_mailed_by_the_parent() {
         json!(member.session)
     );
     assert!(
-        host.turns.lock().unwrap().is_empty(),
+        host.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|turn| turn.session != member.session),
         "the mail, not the spawn, wakes the member"
     );
     supervisor.stop(FinishCause::Shutdown).await;
@@ -874,6 +879,7 @@ async fn stop_returns_at_the_drain_deadline_when_a_turn_never_ends() {
 async fn the_service_stop_ends_members_with_the_drain_cause() {
     use hya_runtime_abi::NativeService as _;
     let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
     let root = host.root("build");
     let supervisor = started(&host).await;
     let member = supervisor
@@ -940,5 +946,52 @@ async fn a_wake_through_the_message_hooks_does_not_resume_a_user_stop() {
     hooks.message_user_before(input()).await.unwrap();
     assert!(!supervisor.member_stopped_by_user(member.session));
     host.script(member.session, Script::answer("done"));
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+/// A caller that stops waiting mid-admission (a cancelled `task` call) does
+/// not abort it: the member is registered, holds its fence and runs.
+#[tokio::test]
+async fn a_dropped_spawn_call_still_completes_its_admission() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    host.hold_claims.store(true, Ordering::SeqCst);
+    {
+        let spawn = supervisor.spawn_members(root, None, vec![spec("work")]);
+        tokio::pin!(spawn);
+        tokio::select! {
+            biased;
+            _ = &mut spawn => panic!("the admission passed the held claim"),
+            () = host.until("the admission waits for its fence", || {
+                host.held_claims.load(Ordering::SeqCst) > 0
+            }) => {}
+        }
+    }
+    host.hold_claims.store(false, Ordering::SeqCst);
+    host.claims_released.notify_waiters();
+    host.until("the member is registered", || {
+        team(&host, root)
+            .roster
+            .values()
+            .any(|entry| entry.session != root)
+    })
+    .await;
+    let member = team(&host, root)
+        .roster
+        .values()
+        .find(|entry| entry.session != root)
+        .unwrap()
+        .session;
+    host.until("the member's turn runs", || {
+        host.running.lock().unwrap().contains(&member)
+    })
+    .await;
+    assert!(
+        host.claim_of(member).is_some(),
+        "the member holds its fence"
+    );
+    host.script(member, Script::answer("done"));
     supervisor.stop(FinishCause::Shutdown).await;
 }

@@ -116,6 +116,11 @@ pub struct FakeHost {
     pub model_handoff: Mutex<HashSet<String>>,
     /// Requests of [`HostModelCaller::complete`], which answers `HANDOFF`.
     pub completes: Mutex<Vec<ModelCallRequest>>,
+    /// Claim acquisitions wait while set; each waiting one counts in
+    /// `held_claims` until `claims_released` is notified.
+    pub hold_claims: AtomicBool,
+    pub held_claims: AtomicU64,
+    pub claims_released: Notify,
 }
 
 impl FakeHost {
@@ -144,6 +149,9 @@ impl FakeHost {
             hooked: Mutex::new(Vec::new()),
             model_handoff: Mutex::new(HashSet::new()),
             completes: Mutex::new(Vec::new()),
+            hold_claims: AtomicBool::new(false),
+            held_claims: AtomicU64::new(0),
+            claims_released: Notify::new(),
         })
     }
 
@@ -558,6 +566,11 @@ impl HostBundleStorage for FakeHost {
         &self,
         request: BundleClaimRequest,
     ) -> Result<BundleClaimLease, HostError> {
+        while self.hold_claims.load(Ordering::SeqCst) {
+            let released = self.claims_released.notified();
+            self.held_claims.fetch_add(1, Ordering::SeqCst);
+            released.await;
+        }
         let mut claims = self.claims.lock().unwrap();
         let key = (request.bundle.clone(), request.resource_key.clone());
         let epoch = claims
