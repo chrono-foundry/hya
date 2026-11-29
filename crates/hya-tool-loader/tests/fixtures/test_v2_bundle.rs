@@ -150,6 +150,12 @@ impl NativeHook for TestV2Hook {
         ]
     }
 
+    fn on_event(&self, _envelope: &hya_proto::Envelope) {
+        // Panics (and aborts across the C boundary) outside a Tokio runtime
+        // of this library's copy.
+        drop(tokio::spawn(async {}));
+    }
+
     async fn model_stream_permit(
         &self,
         input: NativeStreamPermitInput,

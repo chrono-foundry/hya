@@ -156,6 +156,18 @@ struct NativeHookAdapter {
     with_runtime: RuntimeEntry,
 }
 
+struct EventCall<'a> {
+    hook: &'a dyn NativeHook,
+    envelope: &'a Envelope,
+}
+
+unsafe extern "C" fn deliver_event(state: *mut libc::c_void) {
+    // SAFETY: `with_runtime` invokes this callback synchronously while the
+    // caller's `EventCall` is live.
+    let call = unsafe { &*state.cast::<EventCall<'_>>() };
+    call.hook.on_event(call.envelope);
+}
+
 #[async_trait]
 impl NativeHook for NativeHookAdapter {
     fn id(&self) -> &str {
@@ -283,7 +295,25 @@ impl NativeHook for NativeHookAdapter {
     }
 
     fn on_event(&self, envelope: &Envelope) {
-        self.inner.on_event(envelope);
+        // An observer may spawn work, so it runs inside the runtime bridge
+        // like every async method; off a host runtime there is none to enter.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.inner.on_event(envelope);
+            return;
+        };
+        let mut call = EventCall {
+            hook: self.inner.as_ref(),
+            envelope,
+        };
+        // SAFETY: `with_runtime` belongs to the checked lockstep library and
+        // calls `deliver_event` synchronously before `call` and `handle` drop.
+        unsafe {
+            (self.with_runtime)(
+                (&handle as *const tokio::runtime::Handle).cast(),
+                deliver_event,
+                (&mut call as *mut EventCall<'_>).cast(),
+            );
+        }
     }
 
     async fn model_stream_permit(

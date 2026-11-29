@@ -670,6 +670,15 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
         hook.runtime_restored().await,
         Err(HostError::Unavailable("probe restored".into()))
     );
+    // A synchronous observer runs inside the bundle's runtime bridge too.
+    hook.on_event(&Envelope {
+        seq: EventSeq(1),
+        ts_millis: 1,
+        event: Event::SessionMetadataSet {
+            session,
+            metadata: json!({}),
+        },
+    });
     assert_eq!(
         regs.projection_reducers[0].observed_bundles(),
         ["hya/observed"]
