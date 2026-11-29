@@ -1,5 +1,6 @@
-//! Bundle-driven turns (`HostTurnRunner::run_turn`) and agent model
-//! resolution (`HostCatalogReader::resolve_agent_model`) on the app host.
+//! Bundle-driven turns (`HostTurnRunner::run_turn`), agent model resolution
+//! (`HostCatalogReader::resolve_agent_model`) and agent lookup (`get_agent`)
+//! on the app host.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -215,5 +216,25 @@ async fn resolve_agent_model_follows_the_task_spawn_precedence() {
         resolve("no-such-agent", None, None).await,
         Err(HostError::InvalidInput(_))
     ));
+    fx.built.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
+    let mut fx = fixture().await;
+    let catalog = fx.host.catalog_reader();
+    let scout = catalog
+        .get_agent(&AgentName::new("hya-scout"), Some(fx.child))
+        .await
+        .unwrap()
+        .expect("hya-scout is a catalog agent");
+    assert_eq!(scout.id, AgentName::new("hya-scout"));
+    assert!(
+        catalog
+            .get_agent(&AgentName::new("no-such-agent"), Some(fx.child))
+            .await
+            .unwrap()
+            .is_none()
+    );
     fx.built.shutdown().await.unwrap();
 }

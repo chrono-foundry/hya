@@ -1750,10 +1750,26 @@ impl HostCatalogReader for AppHostRuntime {
 
     async fn get_agent(
         &self,
-        _name: &AgentName,
-        _session: Option<SessionId>,
+        name: &AgentName,
+        session: Option<SessionId>,
     ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok(None)
+        self.on_host(async move {
+            let binding = match session {
+                Some(session) => {
+                    let workdir = self.session_workdir_strict(session).await?;
+                    self.engine()?
+                        .bind_session_runtime(session, &workdir)
+                        .await
+                        .map_err(map_core_error)?
+                }
+                None => self.bind_for_workdir(&self.default_agent.workdir).await?,
+            };
+            Ok(binding
+                .bundle_catalog()
+                .resolve_agent(name.as_str())
+                .cloned())
+        })
+        .await
     }
 
     async fn list_skills(
