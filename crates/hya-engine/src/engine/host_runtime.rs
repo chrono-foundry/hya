@@ -31,9 +31,6 @@ use super::turn_gate::TurnGate;
 use crate::bus::EventBus;
 use crate::store_bridge::SessionStoreExt as _;
 
-pub(super) const STEER_STATE_BUNDLE: &str = "hya/agent-channels";
-pub(super) const STEER_SUPPRESSION_KEY: &str = "steer_suppressed";
-
 type TransientKey = (SessionId, String, String);
 pub(super) type TransientState = Arc<RwLock<HashMap<TransientKey, watch::Sender<Option<Value>>>>>;
 
@@ -900,42 +897,34 @@ mod tests {
 
     #[tokio::test]
     async fn transient_state_watches_only_its_bundle_session_and_key() {
+        const BUNDLE: &str = "test/bundle";
+        const KEY: &str = "key";
         let state = TransientState::default();
         let session = SessionId::new();
-        let mut changes =
-            subscribe_transient(&state, STEER_STATE_BUNDLE, session, STEER_SUPPRESSION_KEY);
+        let mut changes = subscribe_transient(&state, BUNDLE, session, KEY);
         assert!(changes.borrow_and_update().is_none());
         set_transient(
             &state,
             "other/bundle",
             session,
-            STEER_SUPPRESSION_KEY,
+            KEY,
             Some(Value::Bool(true)),
         );
         set_transient(
             &state,
-            STEER_STATE_BUNDLE,
+            BUNDLE,
             SessionId::new(),
-            STEER_SUPPRESSION_KEY,
+            KEY,
             Some(Value::Bool(true)),
         );
         assert!(!changes.has_changed().unwrap());
 
         for value in [Some(Value::Bool(true)), None] {
-            set_transient(
-                &state,
-                STEER_STATE_BUNDLE,
-                session,
-                STEER_SUPPRESSION_KEY,
-                value.clone(),
-            );
+            set_transient(&state, BUNDLE, session, KEY, value.clone());
             assert!(changes.has_changed().unwrap());
             changes.changed().await.unwrap();
             assert_eq!(*changes.borrow(), value);
-            assert_eq!(
-                get_transient(&state, STEER_STATE_BUNDLE, session, STEER_SUPPRESSION_KEY),
-                value,
-            );
+            assert_eq!(get_transient(&state, BUNDLE, session, KEY), value);
         }
     }
 

@@ -363,8 +363,7 @@ impl SessionEngine {
     /// Replace dynamic URI scheme handlers on this engine's [`UriSchemaPlane`]
     /// with the given ABI v2 [`hya_runtime_abi::UriSchemaHandler`] list.
     ///
-    /// Passing an empty list clears any default URI handlers (e.g. when
-    /// `hya/agent-channels` is explicitly disabled).
+    /// Passing an empty list clears any default URI handlers.
     #[must_use]
     pub fn with_uri_schema_handlers(
         mut self,
@@ -424,16 +423,6 @@ impl SessionEngine {
         key: &str,
     ) -> tokio::sync::watch::Receiver<Option<Value>> {
         host_runtime::subscribe_transient(&self.transient_state, bundle, session, key)
-    }
-
-    /// Suppress or re-enable in-turn unread-mail steering for `session`.
-    pub fn set_mail_steer_suppressed(&self, session: SessionId, suppressed: bool) {
-        self.set_transient_state(
-            host_runtime::STEER_STATE_BUNDLE,
-            session,
-            host_runtime::STEER_SUPPRESSION_KEY,
-            suppressed.then_some(Value::Bool(true)),
-        );
     }
 
     /// Stage an extension event with the tool result `during` is committing

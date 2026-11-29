@@ -1037,6 +1037,7 @@ async fn a_wait_ack_follows_its_call_under_any_name_and_an_error_drops_it() {
         tool: "team__wait".into(),
         input: json!({}),
         result,
+        notices: true,
     };
     let ok = || NativeToolResult::Ok {
         output: json!({"output": "mail"}),

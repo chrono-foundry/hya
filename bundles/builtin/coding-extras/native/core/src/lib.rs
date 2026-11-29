@@ -637,6 +637,7 @@ mod tests {
                         output: envelope,
                         time_ms: 5,
                     },
+                    notices: true,
                 })
                 .await
                 .unwrap()
@@ -700,6 +701,7 @@ mod tests {
                     }),
                     time_ms: 1,
                 },
+                notices: true,
             })
             .await
             .unwrap();
@@ -722,6 +724,7 @@ mod tests {
                     }),
                     time_ms: 1,
                 },
+                notices: true,
             })
             .await
             .unwrap();

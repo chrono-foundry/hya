@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::append_steer_notice;
-use crate::engine::{AgentSpec, SessionEngine, host_runtime};
+use crate::engine::{AgentSpec, SessionEngine};
 use crate::{CreateSession, EventBus};
 
 const BUNDLE: &str = "test/staged";
@@ -83,16 +83,15 @@ impl NativeHook for StagingHook {
     }
 }
 
-/// Records the `steer_suppressed` transient value its after-hook sees.
-struct SuppressionProbe {
-    host: Arc<dyn HostRuntime>,
-    seen: Arc<Mutex<Vec<Option<Value>>>>,
+/// Records the `notices` flag each after-hook call sees.
+struct NoticesProbe {
+    seen: Arc<Mutex<Vec<bool>>>,
 }
 
 #[async_trait]
-impl NativeHook for SuppressionProbe {
+impl NativeHook for NoticesProbe {
     fn id(&self) -> &str {
-        "suppression-probe"
+        "notices-probe"
     }
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::ToolExecuteAfter]
@@ -101,12 +100,7 @@ impl NativeHook for SuppressionProbe {
         &self,
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
-        let value = self.host.bundle_storage().get_transient_state(
-            host_runtime::STEER_STATE_BUNDLE,
-            input.session,
-            host_runtime::STEER_SUPPRESSION_KEY,
-        )?;
-        self.seen.lock().unwrap().push(value);
+        self.seen.lock().unwrap().push(input.notices);
         Ok(NativeToolAfterOutcome::Continue {
             result: input.result,
         })
@@ -266,7 +260,7 @@ async fn tool_calls_carry_the_turns_guidance() {
 }
 
 #[tokio::test]
-async fn shell_tool_after_hooks_see_steer_suppressed() {
+async fn shell_tool_after_hooks_see_no_notices() {
     let rules = PermissionRules::new(vec![hya_tool::Rule::new(
         hya_tool::Action::Bash,
         "**",
@@ -274,8 +268,7 @@ async fn shell_tool_after_hooks_see_steer_suppressed() {
     )]);
     let engine = engine(FakeProvider::scripted(vec![]), rules).await;
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let engine = engine.clone().with_hooks(Arc::new(SuppressionProbe {
-        host: engine.host_runtime(),
+    let engine = engine.clone().with_hooks(Arc::new(NoticesProbe {
         seen: Arc::clone(&seen),
     }));
     let (session, agent) = root_session(&engine, "hya-main").await;
@@ -284,15 +277,7 @@ async fn shell_tool_after_hooks_see_steer_suppressed() {
         .await
         .unwrap();
 
-    assert_eq!(*seen.lock().unwrap(), vec![Some(Value::Bool(true))]);
-    assert_eq!(
-        engine.get_transient_state(
-            host_runtime::STEER_STATE_BUNDLE,
-            session,
-            host_runtime::STEER_SUPPRESSION_KEY,
-        ),
-        None
-    );
+    assert_eq!(*seen.lock().unwrap(), vec![false]);
 }
 
 #[test]
@@ -429,8 +414,7 @@ async fn a_partial_page_or_a_turn_ending_call_withholds_notices_until_the_round_
     ]);
     let engine = paging_engine(provider).await;
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let engine = engine.clone().with_hooks(Arc::new(SuppressionProbe {
-        host: engine.host_runtime(),
+    let engine = engine.clone().with_hooks(Arc::new(NoticesProbe {
         seen: Arc::clone(&seen),
     }));
     let (session, agent) = root_session(&engine, "build").await;
@@ -442,17 +426,12 @@ async fn a_partial_page_or_a_turn_ending_call_withholds_notices_until_the_round_
         .run_turn(session, &agent, CancellationToken::new())
         .await
         .unwrap();
-    let suppressed = Some(Value::Bool(true));
+    // Round 1: a partial page, then the rest of its round; round 2: a
+    // withholding final page, then an ordinary call; round 3: a turn-ending
+    // call, then the rest of its round.
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![
-            suppressed.clone(),
-            suppressed.clone(),
-            suppressed.clone(),
-            None,
-            suppressed.clone(),
-            suppressed,
-        ]
+        vec![false, false, false, true, false, false]
     );
 }
 
@@ -476,8 +455,7 @@ async fn a_replaced_withholding_result_drops_its_staged_events_and_the_rounds_no
             callbacks: Arc::clone(&callbacks),
         }))
         .with_hooks(Arc::new(PagerRewriter))
-        .with_hooks(Arc::new(SuppressionProbe {
-            host: engine.host_runtime(),
+        .with_hooks(Arc::new(NoticesProbe {
             seen: Arc::clone(&seen),
         }));
     let (session, agent) = root_session(&engine, "build").await;
@@ -489,8 +467,7 @@ async fn a_replaced_withholding_result_drops_its_staged_events_and_the_rounds_no
         .run_turn(session, &agent, CancellationToken::new())
         .await
         .unwrap();
-    let suppressed = Some(Value::Bool(true));
-    assert_eq!(*seen.lock().unwrap(), vec![suppressed.clone(), suppressed]);
+    assert_eq!(*seen.lock().unwrap(), vec![false, false]);
     let log = engine.store().replay(session).await.unwrap();
     let probe_call = log
         .iter()

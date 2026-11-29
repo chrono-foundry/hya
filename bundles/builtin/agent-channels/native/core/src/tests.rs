@@ -1149,7 +1149,12 @@ async fn steer_fixture() -> (Arc<MockHost>, SessionId, String, UnreadMailSteerHo
     (host, root, dm, UnreadMailSteerHook::new(service))
 }
 
-async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool: &str) -> Value {
+async fn after_hook_output(
+    hook: &UnreadMailSteerHook,
+    session: SessionId,
+    tool: &str,
+    notices: bool,
+) -> Value {
     let outcome = hook
         .tool_execute_after(NativeToolAfterInput {
             session,
@@ -1161,6 +1166,7 @@ async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool:
                 output: json!({"output": "done"}),
                 time_ms: 5,
             },
+            notices,
         })
         .await
         .unwrap();
@@ -1177,7 +1183,7 @@ async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool:
 async fn steer_hook_stages_ack_and_notifies_after_commit() {
     let (host, root, dm, hook) = steer_fixture().await;
 
-    let output = after_hook_output(&hook, root, "bash").await;
+    let output = after_hook_output(&hook, root, "bash", true).await;
     let text = output["output"].as_str().unwrap();
     assert!(text.contains("[NEW MAIL"), "{text}");
     assert!(text.contains("found root cause"), "{text}");
@@ -1199,18 +1205,10 @@ async fn steer_hook_stages_ack_and_notifies_after_commit() {
 }
 
 #[tokio::test]
-async fn steer_hook_is_silent_when_steer_is_suppressed() {
+async fn steer_hook_is_silent_when_the_host_takes_no_notices() {
     let (host, root, _dm, hook) = steer_fixture().await;
-    host.transient.lock().unwrap().insert(
-        (
-            root,
-            BUNDLE_CHANNELS.to_string(),
-            "steer_suppressed".to_string(),
-        ),
-        Value::Bool(true),
-    );
 
-    let output = after_hook_output(&hook, root, "bash").await;
+    let output = after_hook_output(&hook, root, "bash", false).await;
     assert_eq!(output, json!({"output": "done"}));
     assert!(host.staged.lock().unwrap().is_empty());
     assert!(host.notified.lock().unwrap().is_empty());
