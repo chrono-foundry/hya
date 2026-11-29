@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test"
 import type { Interaction, MessageInfo, SessionInfo } from "../src/client"
 import type { KeyLike } from "../src/keys/bindings"
+import { createAppStore } from "../src/state/store"
 import {
   currentPrompt,
   globalAskRoute,
   mergeInteractions,
+  observedChildIds,
   promptKey,
   promptQueue,
   promptView,
@@ -210,4 +212,59 @@ test("the global stream's frames: only asks and resolves count; the open tree's 
   expect(globalAskRoute({ seq: "0", session: "hysec_p", partAppended: { message: "m", part: "p", textDelta: "x" } }, ctx)).toBe("ignore")
   // No open session: every ask is another session's.
   expect(globalAskRoute(ask("hysec_p"), context({ selected: undefined }))).toBe("other")
+})
+
+test("child-session permission and question prompts are visible in promptQueue before listSessions() refreshes", () => {
+  // sessions list has ONLY the root session — listSessions() has not refreshed yet!
+  const root = session("hysec_root")
+  const sessions = [root]
+
+  // 1. Child session observed in tool call output (child_session_id and metadata.members)
+  const messages: MessageInfo[] = [
+    {
+      id: "m1",
+      role: "ROLE_ASSISTANT",
+      parts: [
+        {
+          id: "p1",
+          toolCall: {
+            tool: "task",
+            state: "TOOL_EXECUTION_STATE_OK",
+            outputJson: JSON.stringify({
+              child_session_id: "hysec_single",
+              metadata: { members: [{ sessionId: "hysec_batch_1" }, { session: "hysec_batch_2" }] },
+            }),
+          },
+        },
+      ],
+    },
+  ]
+  expect(observedChildIds(messages, root).sort()).toEqual(["hysec_batch_1", "hysec_batch_2", "hysec_single"])
+
+  const interactions = [
+    permission("perm_single", "hysec_single", { action: "bash", resource: "rm -rf tmp" }),
+    question("que_batch", "hysec_batch_1", "Proceed?"),
+    permission("perm_unrelated", "hysec_other", { action: "bash", resource: "ls" }),
+  ]
+  const ctx = context({ selected: root, sessions, messages })
+  expect(promptQueue(interactions, ctx).map((item) => item.id)).toEqual(["perm_single", "que_batch"])
+  expect(globalAskRoute({ session: "hysec_batch_2", permissionRequested: { interaction: permission("p2", "hysec_batch_2", {}) } }, ctx)).toBe("tree")
+  expect(globalAskRoute({ session: "hysec_other", permissionRequested: { interaction: permission("p3", "hysec_other", {}) } }, ctx)).toBe("other")
+
+  // 2. Child session observed from live descendantAsk on the open session's stream BEFORE any tool output or listSessions()!
+  const store = createAppStore()
+  store.openSession(root)
+  store.setSessions([root])
+  const livePerm = permission("perm_live_child", "hysec_stream_child", { action: "edit", resource: "src/app.ts" })
+  const liveQuestion = question("que_live_child", "hysec_stream_child", "Use strict mode?")
+  store.applyAsk({ session: "hysec_stream_child", permissionRequested: { interaction: livePerm } }, { descendantOf: root.id })
+  store.applyAsk({ session: "hysec_stream_child", questionRequested: { interaction: liveQuestion } }, { descendantOf: root.id })
+
+  expect(promptQueue(store.state.interactions, store.state).map((item) => item.id)).toEqual(["perm_live_child", "que_live_child"])
+  expect(currentPrompt(store.state)?.interaction.id).toBe("perm_live_child")
+  expect(globalAskRoute({ session: "hysec_stream_child", permissionRequested: { interaction: livePerm } }, store.state)).toBe("tree")
+
+  // Switching sessions clears observed descendantIds of the previous session.
+  store.openSession(session("hysec_other"))
+  expect(store.state.descendantIds).toEqual([])
 })

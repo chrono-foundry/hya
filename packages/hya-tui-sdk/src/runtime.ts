@@ -218,6 +218,22 @@ export function defineTuiExtension(extension: TuiExtension): TuiExtension {
   return extension;
 }
 
+/** Return `value` as a plain string-keyed record, or `{}` if it is null, primitive, or an array. */
+export function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** Unwrap a tool result's `{ output: ... }` envelope when present, returning the raw value otherwise. */
+export function unwrapToolOutput(output: unknown): unknown {
+  if (output !== null && typeof output === "object" && !Array.isArray(output) && "output" in output) {
+    const inner = (output as Record<string, unknown>).output;
+    if (inner !== undefined) return inner;
+  }
+  return output;
+}
+
 const error = (id: string | number | null, code: number, message: string): TuiResponse => ({ jsonrpc: "2.0", id, error: { code, message } });
 const result = (id: string | number, value: unknown): RpcEnvelope => ({ jsonrpc: "2.0", id, result: value as JsonValue });
 const idPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;

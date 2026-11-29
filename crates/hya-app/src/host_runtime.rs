@@ -505,6 +505,110 @@ pub(crate) async fn complete_with_router(
     })
 }
 
+pub(crate) async fn stream_with_router(
+    router: &ProviderRouter,
+    default_model: &ModelRef,
+    request: ModelCallRequest,
+    cancel: CancellationToken,
+) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
+    if cancel.is_cancelled() {
+        return Err(HostError::Cancelled);
+    }
+    let model = request.model.unwrap_or_else(|| default_model.clone());
+    let completion = CompletionRequest {
+        model,
+        system: request.system,
+        messages: request.messages,
+        tools: request.tools,
+        temperature: request.temperature,
+        max_output_tokens: request.max_tokens,
+        reasoning: request
+            .reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::parse),
+        headers: Default::default(),
+    };
+    let mut stream = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(HostError::Cancelled),
+        res = router.stream(completion, SessionId::new(), MessageId::new()) => {
+            res.map_err(|error| HostError::Unavailable(error.to_string()))?
+        }
+    };
+    let (tx, rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = tx.send(Err(HostError::Cancelled)).await;
+                    break;
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = next else {
+                break;
+            };
+            match item {
+                Ok(Event::TextDelta { delta, .. }) => {
+                    if tx
+                        .send(Ok(ModelStreamChunk::TextDelta(delta)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Event::ReasoningDelta { delta, .. }) => {
+                    if tx
+                        .send(Ok(ModelStreamChunk::ReasoningDelta(delta)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Event::ToolCallRequested {
+                    call, name, input, ..
+                }) => {
+                    if tx
+                        .send(Ok(ModelStreamChunk::ToolCall(ModelToolCall {
+                            id: call,
+                            name,
+                            arguments: input,
+                        })))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Event::UsageRecorded { tokens, .. }) => {
+                    if tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Event::MessageFinished { finish, tokens, .. }) => {
+                    if let Some(tokens) = tokens
+                        && tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err()
+                    {
+                        break;
+                    }
+                    let _ = tx.send(Ok(ModelStreamChunk::Finished(finish))).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(HostError::Unavailable(error.to_string())))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+    Ok(rx)
+}
+
 #[async_trait]
 impl HostSessionStore for AppHostRuntime {
     async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
@@ -1417,12 +1521,17 @@ impl HostModelCaller for AppHostRuntime {
 
     async fn stream(
         &self,
-        _request: ModelCallRequest,
-        _cancel: CancellationToken,
+        request: ModelCallRequest,
+        cancel: CancellationToken,
     ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable(
-            "model_caller.stream not wired on AppHostRuntime".into(),
-        ))
+        self.on_host(async move {
+            let router = self
+                .engine()
+                .map(|engine| engine.provider_snapshot().router().clone())
+                .unwrap_or_else(|_| (*self.router).clone());
+            stream_with_router(&router, &self.default_agent.model, request, cancel).await
+        })
+        .await
     }
 
     async fn compact_window(

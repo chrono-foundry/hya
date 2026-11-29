@@ -186,6 +186,24 @@ test("task cards keep legacy batch members and failed launches visible", async (
       "main/legacy · inspect routes", "done", "click to view · /open hysec_legacy",
       "hya-task · inspect tests", "failed  ↳ capacity exhausted",
     ]);
+
+    expect(contributions.renderers.find((renderer) => renderer.id === "report-card")?.tools).toEqual(["report", "multi-agent__report"]);
+    const reportCard = await call("tui/render", {
+      surface: { kind: "renderer", id: "report-card" },
+      width: 60,
+      height: 0,
+      now: 0,
+      input: {
+        id: "call_report",
+        tool: "report",
+        status: "completed",
+        summary: "done",
+        input: { outcome: "done", result: "All checks green" },
+      },
+    });
+    expect(reportCard.card?.summary).toBe("report · done");
+    expect(reportCard.card?.statusChip).toBe("done");
+    expect(flattenText(reportCard.root)).toEqual(["All checks green"]);
   } finally {
     vm.dispose();
   }

@@ -1,20 +1,24 @@
-import type { RenderNode, ToolCallInput, ToolCardPresentation, TuiExtensionApi, ExtensionContext } from "@hya/tui-sdk";
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
+import {
+  asRecord, unwrapToolOutput,
+  type ExtensionContext, type RenderNode, type ToolCallInput, type ToolCardPresentation, type TuiExtensionApi,
+} from "@hya/tui-sdk";
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function preview(raw: string, max: number): string {
+  const single = raw.replace(/\s+/g, " ").trim();
+  return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
+}
+
 function taskCard(call: ToolCallInput, context: ExtensionContext): ToolCardPresentation {
-  const input = record(call.input);
-  const output = record(call.output);
-  const metadata = record(output.metadata);
+  const input = asRecord(call.input);
+  const output = asRecord(call.output);
+  const metadata = asRecord(output.metadata);
   const batch = Array.isArray(input.tasks) ? input.tasks : input.members;
-  const specs = Array.isArray(batch) ? batch.map(record) : [];
-  const outcomes = Array.isArray(metadata.members) ? metadata.members.map(record) : [];
+  const specs = Array.isArray(batch) ? batch.map(asRecord) : [];
+  const outcomes = Array.isArray(metadata.members) ? metadata.members.map(asRecord) : [];
   const agent = text((specs[0] ?? input).subagent_type) || text(metadata.subagent_type) || "hya-task";
   const description = text((specs[0] ?? input).description) ?? text(output.title) ?? "";
   const count = Math.max(specs.length, outcomes.length);
@@ -48,6 +52,21 @@ function taskCard(call: ToolCallInput, context: ExtensionContext): ToolCardPrese
   };
 }
 
+function reportCard(call: ToolCallInput): ToolCardPresentation {
+  const args = asRecord(call.input);
+  const outcome = typeof args.outcome === "string" ? args.outcome.toLowerCase() : "done";
+  const lines: RenderNode[] = [];
+  if (typeof args.result === "string" && args.result) {
+    lines.push({ kind: "text", text: preview(args.result, 200) });
+  }
+  return {
+    summary: `report · ${outcome}`,
+    statusChip: outcome,
+    expandedByDefault: true,
+    body: { kind: "column", children: lines },
+  };
+}
+
 export function registerToolCards(api: TuiExtensionApi): void {
   api.registerToolRenderer({
     id: "task-card",
@@ -60,10 +79,17 @@ export function registerToolCards(api: TuiExtensionApi): void {
     },
   });
   api.registerToolRenderer({
+    id: "report-card",
+    tools: ["report", "multi-agent__report"],
+    priority: 10,
+    render: reportCard,
+  });
+  api.registerToolRenderer({
     id: "member-tools",
     tools: ["list_agents", "search_agent", "archive", "wait", "multi-agent__list_agents", "multi-agent__search_agent", "multi-agent__archive", "multi-agent__wait"],
     render: (call) => {
-      const output = text(record(call.output).output) ?? text(call.output) ?? JSON.stringify(call.output, null, 2);
+      const detail = unwrapToolOutput(call.output);
+      const output = text(detail) ?? (detail === undefined ? undefined : JSON.stringify(detail, null, 2));
       return {
         summary: call.summary,
         ...(output ? { body: { kind: "text", text: output.slice(0, 2048) } } : {}),

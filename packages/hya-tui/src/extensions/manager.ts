@@ -84,6 +84,10 @@ export interface ManagerOptions {
   readonly timeoutMs?: number
   /** Per-request extension VM/JIT execution deadline (default: SDK `VM_DEADLINE_MS` = 2000 ms). */
   readonly vmDeadlineMs?: number
+  /** Maximum cached tool-call renderer entries per extension before LRU eviction (default 500). */
+  readonly maxCachedSurfaces?: number
+  /** Minimum interval in ms between `tui/context` pushes (default 200 ms). */
+  readonly contextIntervalMs?: number
   readonly restartBudget?: number
   readonly restartWindowMs?: number
   /** Delay before restarting a failed extension (default 1000 ms). */
@@ -140,9 +144,16 @@ interface Running {
   log: string[]
   contributions?: Contributions
   starts: number[]
-  /** Bumped when the extension asks for a redraw; every cached surface of an older generation is stale. */
+  /** Bumped when the extension asks for a redraw; context-dependent surfaces of an older generation are stale. */
   generation: number
+  /** Bumped only on start/restart or when a renderer's own action invalidates; `pushContext` never bumps it. */
+  toolGeneration: number
+  /** Context-dependent surfaces (panels, panes, status items, composer). */
   surfaces: Map<string, { readonly key: string; readonly view: SurfaceView }>
+  /** Bounded LRU cache of pure tool-call renderer results keyed stably by `renderer:<id>:<toolCallId>`. */
+  toolSurfaces: Map<string, { readonly key: string; readonly view: SurfaceView }>
+  /** Most recent requested cacheKey per slot, so deltas arriving during in-flight renders trigger a follow-up. */
+  latestKeys: Map<string, string>
   inflight: Set<string>
   timers: Timer[]
   restartTimer?: Timer
@@ -152,11 +163,33 @@ interface Running {
   sentContext?: string
 }
 
-const contextIntervalMs = 200
+const defaultContextIntervalMs = 200
 const maxCached = 500
 const emptyContext: ExtensionContext = { terminal: { columns: 0, rows: 0 } }
 /** The first-party bundle that draws the panes the TUI no longer builds in (Sessions, Todos, Projects, Context). */
 const basicComponentsBundle = "hya/basic-tui-components"
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const value = map.get(key)
+  if (value === undefined) return undefined
+  map.delete(key)
+  map.set(key, value)
+  return value
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, capacity: number, onEvict?: (evicted: K) => void): void {
+  if (map.has(key)) {
+    map.delete(key)
+  } else {
+    while (map.size >= capacity) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+      onEvict?.(oldest)
+    }
+  }
+  map.set(key, value)
+}
 
 function signal(): [Accessor<number>, () => void] {
   const [read, write]: [Accessor<number>, Setter<number>] = createSignal(0)
@@ -192,9 +225,14 @@ export class ExtensionManager {
   /** Panel and status trees. */
   readonly surfaceVersion: Accessor<number>
   private readonly bumpSurfaces: () => void
-  /** Tool-call and composer hook trees. */
+  /** Composer hook trees (context-dependent). */
   readonly hookVersion: Accessor<number>
   private readonly bumpHooks: () => void
+  /** Tool-call renderer registration changes (load/enable/disable/fail/action-invalidate). */
+  readonly toolRegistryVersion: Accessor<number>
+  private readonly bumpToolRegistry: () => void
+  /** Per-tool-call reactive signals so one tool card's IPC reply never re-runs other mounted cards. */
+  private readonly toolSlots = new Map<string, { read: Accessor<number>; bump: () => void; refs: number }>()
   /** Formatted tool output. */
   readonly formatVersion: Accessor<number>
   private readonly bumpFormat: () => void
@@ -210,7 +248,54 @@ export class ExtensionManager {
     };
     [this.surfaceVersion, this.bumpSurfaces] = signal();
     [this.hookVersion, this.bumpHooks] = signal();
+    [this.toolRegistryVersion, this.bumpToolRegistry] = signal();
     [this.formatVersion, this.bumpFormat] = signal()
+  }
+
+  private maxCachedSurfaces(): number {
+    return Math.max(1, this.options.maxCachedSurfaces ?? maxCached)
+  }
+
+  /** Retain a mounted `ToolCard`'s per-slot signal until unmount. */
+  retainToolSlot(id: string): void {
+    let slot = this.toolSlots.get(id)
+    if (!slot) {
+      const [read, bump] = signal()
+      slot = { read, bump, refs: 0 }
+      this.toolSlots.set(id, slot)
+    }
+    slot.refs += 1
+  }
+
+  /** Release a `ToolCard`'s per-slot signal when unmounted. */
+  releaseToolSlot(id: string): void {
+    const slot = this.toolSlots.get(id)
+    if (!slot) return
+    slot.refs = Math.max(0, slot.refs - 1)
+    if (slot.refs === 0) this.toolSlots.delete(id)
+  }
+
+  private readToolSlot(id: string): void {
+    let slot = this.toolSlots.get(id)
+    if (!slot) {
+      const cap = this.maxCachedSurfaces() * 2
+      if (this.toolSlots.size >= cap) {
+        for (const [key, candidate] of this.toolSlots) {
+          if (candidate.refs === 0) {
+            this.toolSlots.delete(key)
+            if (this.toolSlots.size < cap) break
+          }
+        }
+      }
+      const [read, bump] = signal()
+      slot = { read, bump, refs: 0 }
+      this.toolSlots.set(id, slot)
+    }
+    slot.read()
+  }
+
+  private bumpToolSlot(id: string): void {
+    this.toolSlots.get(id)?.bump()
   }
 
   private isSettled(): boolean {
@@ -323,7 +408,7 @@ export class ExtensionManager {
     if (sequence !== this.loadSequence) return rejected
     const starts: Promise<void>[] = []
     for (const catalog of [...wanted.values()].sort((a, b) => a.bundleId.localeCompare(b.bundleId))) {
-      const entry: Running = { catalog, state: "starting", isolated: false, jit: this.trusted(catalog, options), warnings: [], log: [], starts: [], generation: 0, surfaces: new Map(), inflight: new Set(), timers: [], ready: Promise.resolve() }
+      const entry: Running = { catalog, state: "starting", isolated: false, jit: this.trusted(catalog, options), warnings: [], log: [], starts: [], generation: 0, toolGeneration: 0, surfaces: new Map(), toolSurfaces: new Map(), latestKeys: new Map(), inflight: new Set(), timers: [], ready: Promise.resolve() }
       this.running.set(catalog.bundleId, entry)
       const allowed = this.allowed(catalog.bundleId, options)
       if (allowed === false) {
@@ -366,7 +451,7 @@ export class ExtensionManager {
       // Scoped and serialized once per permission set, however many extensions share it.
       const scoped = new Map<string, { context: ExtensionContext; json: string }>()
       for (const entry of this.running.values()) void this.pushContext(entry, scoped)
-    }, contextIntervalMs)
+    }, this.options.contextIntervalMs ?? defaultContextIntervalMs)
   }
 
   /** The active Project's roots (the first is primary): what `api.fs` may read. */
@@ -379,6 +464,7 @@ export class ExtensionManager {
     this.contextTimer = undefined
     const entries = [...this.running.values()]
     this.running.clear()
+    this.toolSlots.clear()
     this.bumpAll()
     await Promise.all(entries.map((entry) => this.shutdown(entry)))
     await this.stopHost()
@@ -592,7 +678,8 @@ export class ExtensionManager {
 
   /** Extension trees around one tool card; `undefined` parts keep the built-in card. */
   toolCall(input: ToolCallInput, resultJson?: string): HookTrees {
-    this.hookVersion()
+    this.toolRegistryVersion()
+    this.readToolSlot(input.id)
     return this.hookTrees("tool_call", 0, input, resultJson)
   }
 
@@ -608,7 +695,7 @@ export class ExtensionManager {
     const formatters = this.ordered((contributions) => contributions.formatters)
     if (formatters.length === 0 || base.length > 64 * 1024) return base
     const key = `${formatters.map(({ entry }) => `${entry.catalog.bundleId}@${entry.generation}`).join(",")}:${Bun.hash(JSON.stringify(value) ?? "")}`
-    const cached = this.formatCache.get(key)
+    const cached = lruGet(this.formatCache, key)
     if (cached !== undefined) return cached
     if (!this.formatInflight.has(key)) {
       this.formatInflight.add(key)
@@ -620,8 +707,7 @@ export class ExtensionManager {
           if (next !== undefined) text = next
         }
         this.formatInflight.delete(key)
-        if (this.formatCache.size >= maxCached) this.formatCache.clear()
-        this.formatCache.set(key, text)
+        lruSet(this.formatCache, key, text, this.maxCachedSurfaces())
         this.bumpFormat()
       })()
     }
@@ -694,7 +780,9 @@ export class ExtensionManager {
     if (typeof value !== "object" || value === null) return
     const notice = "notice" in value ? safeText(value.notice) : undefined
     if (notice) this.options.notice?.(notice.slice(0, 200))
-    if ("invalidate" in value && value.invalidate === true) this.invalidate(entry)
+    if ("invalidate" in value && value.invalidate === true) {
+      this.invalidate(entry, { includeToolRenderers: origin.surface.kind === "renderer" })
+    }
     const commands = "commands" in value && Array.isArray(value.commands) ? value.commands : []
     for (const raw of commands) {
       const command = validateHostCommand(raw)
@@ -767,15 +855,23 @@ export class ExtensionManager {
   }
 
   private bumpAll(): void {
-    this.bumpList(); this.bumpSurfaces(); this.bumpHooks(); this.bumpFormat()
+    this.bumpList(); this.bumpSurfaces(); this.bumpHooks(); this.bumpToolRegistry(); this.bumpFormat()
   }
 
-  /** Mark every rendered surface of `entry` stale; only views that show its contributions re-render. */
-  private invalidate(entry: Running): void {
+  /**
+   * Mark context-dependent surfaces of `entry` stale; pure tool-call renderers
+   * depend on `(toolCallInput, resultJson, width)` and are NOT invalidated by
+   * `pushContext`, preventing O(T * N) IPC storms every 200 ms.
+   */
+  private invalidate(entry: Running, options?: { readonly includeToolRenderers?: boolean }): void {
     entry.generation += 1
     const contributions = entry.contributions
     if (contributions?.panels.length || contributions?.panes.length || contributions?.statusItems.length) this.bumpSurfaces()
-    if (contributions?.renderers.length) this.bumpHooks()
+    if (contributions?.renderers.some((renderer) => renderer.target === "composer")) this.bumpHooks()
+    if (options?.includeToolRenderers && contributions?.renderers.some((renderer) => renderer.target === "tool_call")) {
+      entry.toolGeneration += 1
+      this.bumpToolRegistry()
+    }
     if (contributions?.formatters.length) this.bumpFormat()
   }
 
@@ -791,14 +887,18 @@ export class ExtensionManager {
   private hookTrees(target: RendererContribution["target"], width: number, input?: ToolCallInput, resultJson?: string): HookTrees {
     const renderers = this.ordered((contributions) => contributions.renderers.filter((renderer) => renderer.target === target && (!renderer.tools || (input && renderer.tools.includes(input.tool)))))
     if (renderers.length === 0) return { decorators: [] }
-    const inputKey = input ? `${input.id}:${Bun.hash(JSON.stringify([input, resultJson]))}` : `w${width}`
+    const isToolCall = target === "tool_call" && input !== undefined
+    const inputHash = isToolCall ? `w${width}:${Bun.hash(JSON.stringify([input, resultJson]))}` : `w${width}`
     const decorators: HookTree[] = []
     let replace: HookTree | undefined
     let card: HookCard | undefined
     for (const { entry, item } of renderers) {
-      const slot = `renderer:${item.id}:${inputKey}`
-      const cacheKey = String(entry.generation)
-      const cached = entry.surfaces.get(slot)
+      // Stable slot per (renderer, toolCallId) so streaming deltas keep showing the previous custom card while the next render is in flight.
+      const slot = isToolCall ? `renderer:${item.id}:${input.id}` : `renderer:${item.id}`
+      const cacheKey = isToolCall ? `${entry.toolGeneration}:${inputHash}` : `${entry.generation}:${inputHash}`
+      entry.latestKeys.set(slot, cacheKey)
+      const cache = isToolCall ? entry.toolSurfaces : entry.surfaces
+      const cached = isToolCall ? lruGet(cache, slot) : cache.get(slot)
       if (cached?.key !== cacheKey && !entry.inflight.has(slot)) {
         entry.inflight.add(slot)
         let output: JsonValue | undefined
@@ -810,13 +910,23 @@ export class ExtensionManager {
           : input && item.tools ? { ...input, ...(output === undefined ? { output: undefined } : { output }) } : input
         void this.renderSurface(entry, { kind: "renderer", id: item.id }, width, 0, scoped as JsonValue | undefined, item.mode === "decorate" ? "require" : "forbid").then((rendered) => {
           entry.inflight.delete(slot)
+          if (entry.state !== "running") return
           // The composer is never re-parented (its input keeps focus): its decoration must be a column with the slot as a direct child.
           const composerShape = target !== "composer" || !rendered.node || (rendered.node.kind === "column" && rendered.node.children.some((child) => child.kind === "slot"))
           const view = composerShape ? rendered : { error: `${entry.catalog.bundleId}: a composer decoration must be a column with { kind: "slot" } as a direct child` }
           if (view.error) this.warn(entry, view.error)
-          if (entry.surfaces.size >= maxCached) entry.surfaces.clear()
-          entry.surfaces.set(slot, { key: cacheKey, view })
-          this.bumpHooks()
+          const previous = cache.get(slot)?.view
+          const same = previous !== undefined && JSON.stringify(previous) === JSON.stringify(view)
+          const stored = same ? previous : view
+          if (isToolCall) {
+            lruSet(cache, slot, { key: cacheKey, view: stored }, this.maxCachedSurfaces(), (evicted) => {
+              entry.latestKeys.delete(evicted)
+            })
+            if (!same || entry.latestKeys.get(slot) !== cacheKey) this.bumpToolSlot(input.id)
+          } else {
+            cache.set(slot, { key: cacheKey, view: stored })
+            if (!same || entry.latestKeys.get(slot) !== cacheKey) this.bumpHooks()
+          }
         })
       }
       const view = cached?.view
@@ -924,6 +1034,9 @@ export class ExtensionManager {
     entry.reason = reason
     entry.contributions = undefined
     entry.surfaces.clear()
+    entry.toolSurfaces.clear()
+    entry.latestKeys.clear()
+    entry.inflight.clear()
     for (const timer of entry.timers) clearInterval(timer)
     entry.timers = []
     this.files.release(entry.catalog.bundleId)
@@ -1013,6 +1126,7 @@ export class ExtensionManager {
       entry.warnings.push(...checked.warnings)
       entry.state = "running"
       entry.generation += 1
+      entry.toolGeneration += 1
       for (const panel of checked.contributions.panels) {
         if (panel.refreshMs) entry.timers.push(setInterval(() => this.invalidate(entry), panel.refreshMs))
       }
@@ -1143,6 +1257,9 @@ export class ExtensionManager {
     const wasLoaded = entry.state === "running" || entry.state === "starting"
     entry.contributions = undefined
     entry.surfaces.clear()
+    entry.toolSurfaces.clear()
+    entry.latestKeys.clear()
+    entry.inflight.clear()
     entry.state = "disabled"
     this.files.release(entry.catalog.bundleId)
     const host = this.host

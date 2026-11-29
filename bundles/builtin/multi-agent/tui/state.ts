@@ -3,7 +3,7 @@
  * Reads folded `Projection::extensions["hya/multi-agent"]` plus optional `/members`
  * snapshots fetched via `api.bundleApi`.
  */
-import type { ExtensionContext, JsonValue } from "@hya/tui-sdk";
+import { asRecord, type ExtensionContext, type JsonValue } from "@hya/tui-sdk";
 
 export interface RawMemberProjection {
   readonly member?: string;
@@ -89,16 +89,9 @@ function normalizeStatus(raw: string | undefined): string {
   return lower;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
 export function decodeSnapshot(raw: JsonValue | undefined): MultiAgentSnapshot | undefined {
-  const obj = asRecord(raw);
-  if (!obj) return undefined;
-  return obj as unknown as MultiAgentSnapshot;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  return asRecord(raw) as unknown as MultiAgentSnapshot;
 }
 
 /**

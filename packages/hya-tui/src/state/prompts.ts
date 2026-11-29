@@ -71,6 +71,8 @@ export interface PromptContext {
   sessions: readonly SessionInfo[]
   /** Projection of the open session. */
   messages: readonly MessageInfo[]
+  /** Optional descendant session IDs observed on the open session's stream before `sessions` refreshes. */
+  descendantIds?: readonly string[]
 }
 
 export type PromptKeyResult =
@@ -114,6 +116,59 @@ function clipBody(lines: ToolLine[], max = promptBodyLines): ToolLine[] {
   return [...lines.slice(0, head), { text: `… ${hidden} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)]
 }
 
+/** Child session IDs observed in tool outputs or session extension state before `listSessions()` refreshes. */
+export function observedChildIds(messages: readonly MessageInfo[], selected?: SessionInfo): string[] {
+  const ids = new Set<string>()
+  const add = (value: unknown): void => {
+    const id = str(value)?.trim()
+    if (id && id !== selected?.id) ids.add(id)
+  }
+  const addList = (value: unknown): void => {
+    if (!Array.isArray(value)) return
+    for (const entry of value) {
+      if (typeof entry === "string") {
+        add(entry)
+      } else {
+        const item = record(entry)
+        add(item.child)
+        add(item.sessionId)
+        add(item.session)
+      }
+    }
+  }
+  for (const message of messages) {
+    for (const part of message.parts ?? []) {
+      const raw = part.toolCall?.outputJson
+      if (!raw) continue
+      let parsed: Json
+      try {
+        parsed = record(JSON.parse(raw))
+      } catch {
+        continue
+      }
+      add(parsed.child_session_id)
+      const meta = record(parsed.metadata)
+      add(meta.child_session_id)
+      addList(meta.members)
+      addList(meta.children)
+    }
+  }
+  if (selected?.extensions) {
+    for (const slice of Object.values(record(selected.extensions))) {
+      const state = record(slice)
+      addList(state.members)
+      addList(state.children)
+      const roster = record(state.roster)
+      for (const entry of Object.values(roster)) {
+        const row = record(entry)
+        add(row.session)
+        add(row.sessionId)
+      }
+    }
+  }
+  return [...ids]
+}
+
 /** Whether any live descendant session of the open session is currently busy. */
 export function hasBusyDescendant(state: { selected: SessionInfo | undefined; sessions: readonly SessionInfo[] }): boolean {
   const root = state.selected?.id
@@ -122,9 +177,10 @@ export function hasBusyDescendant(state: { selected: SessionInfo | undefined; se
   return state.sessions.some((session) => session.id !== root && tree.has(session.id) && !session.archived && session.busy === true)
 }
 
-/** The open session and every session below it via `parent` links. */
-export function treeSessionIds(root: string, sessions: readonly SessionInfo[]): Set<string> {
+/** The open session and every session below it: `parent` links plus `direct` children not yet in `sessions`. */
+export function treeSessionIds(root: string, sessions: readonly SessionInfo[], direct: Iterable<string> = []): Set<string> {
   const tree = new Set([root])
+  for (const id of direct) if (id) tree.add(id)
   let grew = true
   while (grew) {
     grew = false
@@ -138,11 +194,18 @@ export function treeSessionIds(root: string, sessions: readonly SessionInfo[]): 
   return tree
 }
 
+function contextTreeIds(context: PromptContext): Set<string> {
+  const selected = context.selected
+  if (!selected) return new Set()
+  const direct = observedChildIds(context.messages, selected)
+  if (context.descendantIds?.length) direct.push(...context.descendantIds)
+  return treeSessionIds(selected.id, context.sessions, direct)
+}
+
 /** Pending asks of the open session's tree, in list order (oldest first). */
 export function promptQueue(interactions: readonly Interaction[], context: PromptContext): Interaction[] {
-  const selected = context.selected
-  if (!selected) return []
-  const tree = treeSessionIds(selected.id, context.sessions)
+  if (!context.selected) return []
+  const tree = contextTreeIds(context)
   return interactions.filter((item) => item.session !== undefined && tree.has(item.session))
 }
 
@@ -351,5 +414,5 @@ export function globalAskRoute(event: StreamEvent, context: PromptContext): "tre
   const selected = context.selected
   const asking = event.session || event.permissionRequested?.interaction?.session || event.questionRequested?.interaction?.session
   if (!selected || !asking) return "other"
-  return treeSessionIds(selected.id, context.sessions).has(asking) ? "tree" : "other"
+  return contextTreeIds(context).has(asking) ? "tree" : "other"
 }

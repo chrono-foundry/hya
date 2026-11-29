@@ -14,7 +14,7 @@ import { hooked } from "../extensions/renderTree"
  * Markdown renderable instead of rebuilding it.
  */
 import { TextAttributes } from "@opentui/core"
-import { createMemo, createSignal, For, Match, Show, Switch, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch, type JSX } from "solid-js"
 import { useApp } from "../app/context"
 import { formatBytes } from "../composer/attachments"
 import { foldAttachments, foldedAttachments } from "../composer/chips"
@@ -276,7 +276,15 @@ function BaseToolCard(props: { presentation?: HookCard | undefined; block: Extra
 
 /** A tool card inside any extension renderers (extensions/manager.ts): they may replace or decorate it. */
 function ToolCard(props: { block: Extract<Block, { kind: "tool" }> }) {
-  const input = (): ToolCallInput => {
+  // Key slot retention on the memoized id string so streaming updates to `props.block`
+  // with the same id never tear down and recreate the per-card reactive signal.
+  const blockId = createMemo(() => props.block.id)
+  createEffect(() => {
+    const id = blockId()
+    extensionManager.retainToolSlot(id)
+    onCleanup(() => extensionManager.releaseToolSlot(id))
+  })
+  const input = createMemo((): ToolCallInput => {
     const card = props.block.card
     let args: ToolCallInput["input"]
     try { args = card.args ? JSON.parse(card.args) : undefined } catch { args = card.args }
@@ -286,7 +294,7 @@ function ToolCard(props: { block: Extract<Block, { kind: "tool" }> }) {
       status: card.status === "done" ? "completed" : card.status === "failed" ? "error" : card.status,
       ...(args === undefined ? {} : { input: args }), ...(output ? { output } : {}), ...(card.error ? { error: card.error } : {}),
     }
-  }
+  })
   const trees = createMemo(() => extensionManager.toolCall(input(), props.block.card.resultJson))
   const base = () => <BaseToolCard {...props} presentation={trees().card} />
   // Keep the built-in subtree mounted when a projection update only changes

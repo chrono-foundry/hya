@@ -5,7 +5,7 @@
 //! - announcement continuation, ignored-notice cap, DSML leak & spurious `<summary>` recovery,
 //! - single-turn kernel Rewrite step folding (`T2.53`),
 //! - yielded bash process-group reaping (full + `--bare`) and large-output spill path,
-//! - one `hya-title` call titling the run's root session (`hya/session-title`).
+//! - one-shot `hya exec` suppresses background `hya/session-title` auto-titling.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
@@ -541,41 +541,25 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
 }
 
 #[tokio::test]
-async fn exec_titles_its_root_session_once() {
+async fn exec_suppresses_auto_title_on_root_session() {
     let env = E2eEnvBuilder::new()
-        .scripts(vec![
-            // The title call runs beside the turn; this step keeps the run
-            // alive until its request reaches the fake model (marker below).
-            bash("for _ in $(seq 600); do [ -f title.seen ] && exit 0; sleep 0.05; done; exit 1"),
-            text_step("TITLED_EXEC_OK"),
-        ])
+        .scripts(vec![text_step("UNTITLED_EXEC_OK")])
         .build_headless()
         .await
         .expect("headless env");
-    env.fake.set_title_reply("Exec title").unwrap();
-    let mark_title_seen = async {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while env.fake.title_requests().unwrap().is_empty() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        std::fs::write(env.project_path("title.seen"), b"").unwrap();
-    };
+    env.fake.set_title_reply("Must not be requested").unwrap();
 
-    let (output, ()) = tokio::join!(
-        run_exec(&env, "titled.db", &[], "name this run"),
-        mark_title_seen
-    );
+    let output = run_exec(&env, "untitled-exec.db", &[], "one-shot exec task").await;
 
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("TITLED_EXEC_OK"),
+        String::from_utf8_lossy(&output.stdout).contains("UNTITLED_EXEC_OK"),
         "{}",
         env.diagnostics()
     );
     let titles = env.fake.title_requests().unwrap();
-    assert_eq!(titles.len(), 1, "{}", env.diagnostics());
     assert!(
-        titles[0].to_string().contains("name this run"),
-        "{}",
-        titles[0]
+        titles.is_empty(),
+        "expected hya exec to suppress auto-titling, got {titles:?}; {}",
+        env.diagnostics()
     );
 }

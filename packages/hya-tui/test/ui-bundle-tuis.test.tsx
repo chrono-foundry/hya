@@ -266,18 +266,19 @@ test("plan, agent-channels, and basic-tui-components coexist: tool cards, status
         builtinTuiCatalogEntry("basic-tui-components"),
         builtinTuiCatalogEntry("plan"),
         builtinTuiCatalogEntry("agent-channels"),
+        builtinTuiCatalogEntry("multi-agent"),
       ],
     },
   })
 
   await app.waitFor(
     () =>
-      extensionManager.list().filter((e) => e.state === "running").length === 3
+      extensionManager.list().filter((e) => e.state === "running").length === 4
       && extensionManager.replacement("jobs")?.key === "hya/basic-tui-components#jobs",
-    "basic-tui-components, plan, and agent-channels running",
+    "basic-tui-components, plan, agent-channels, and multi-agent running",
   )
 
-  // Both plan and agent-channels tool-call renderers render in the same transcript!
+  // Plan, agent-channels, and multi-agent (report) tool-call renderers render in the same transcript!
   await app.waitForText("Plan Mode Exit")
   await app.waitForText("send → #unit-default")
   await app.waitForText("report · done")
@@ -290,9 +291,10 @@ test("plan, agent-channels, and basic-tui-components coexist: tool cards, status
   await app.controller.submit("/layout wrap root row jobs after", "command")
   await app.waitForText("Background Build · busy")
 
-  // Disabling plan and agent-channels cleanly removes their status badges and custom cards.
+  // Disabling plan and agent-channels cleanly removes their status badges and custom cards while multi-agent keeps `report`.
   await extensionManager.setEnabled("hya/plan", false)
   await app.waitForGone("PLAN (read-only)")
   await extensionManager.setEnabled("hya/agent-channels", false)
   await app.waitForGone("2 unread")
+  await app.waitForText("report · done")
 }, 15_000)
