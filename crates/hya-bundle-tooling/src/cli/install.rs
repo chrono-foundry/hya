@@ -48,13 +48,12 @@ pub(super) async fn install_dispatch(
     }
 }
 
-/// Run the package's declared self-check and say what it did.
-pub(super) async fn self_check(public: &PublicPackageInspection) -> anyhow::Result<()> {
-    match bundle_admin::run_self_check(public).await? {
+/// Say what a declared self-check did.
+pub(super) fn report_self_check(check: SelfCheck) {
+    match check {
         SelfCheck::None => println!("self-check: none declared"),
         SelfCheck::Passed(shown) => println!("self-check: passed (`{shown}`)"),
     }
-    Ok(())
 }
 
 /// After an install: ask the running backend of `db` to refresh its bundle
@@ -262,7 +261,7 @@ async fn install(
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
     let public = bundle_admin::inspect_installable(package)?;
-    self_check(&public).await?;
+    report_self_check(bundle_admin::run_self_check(&public).await?);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");
     };

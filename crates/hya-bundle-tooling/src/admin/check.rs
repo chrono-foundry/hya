@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use hya_app::bundle_registry::BundleInstallCandidate;
-use hya_bundle::{Bundle, BundleCatalog, PreparedCheck};
+use hya_bundle::{Bundle, BundleCatalog};
 use hya_server::{BUNDLE_IMMUTABLE, BundleControlError};
 
 use super::{failure, invalid};
@@ -111,38 +111,26 @@ pub enum SelfCheck {
     Passed(String),
 }
 
-/// Run the bundle's declared self-check (`check.command`) in a private copy
-/// of the package's source files, before anything is installed: cwd = that
-/// copy, env `HYA_BUNDLE_ID`, `HYA_BUNDLE_VERSION`, `HYA_BUNDLE_ROOT`, stdin
-/// closed, killed at `check.timeout_secs`.
+/// Run the package's declared self-check ([`run_check`]) in a private copy of
+/// its source files, before anything is installed.
 ///
 /// # Errors
-/// The check fails, times out, or cannot run.
+/// The package holds more than one bundle, or the check fails, times out, or
+/// cannot run.
 pub async fn run_self_check(
     public: &PublicPackageInspection,
 ) -> Result<SelfCheck, BundleControlError> {
     let [bundle] = public.prepared.bundles() else {
         return Err(invalid("a public package must contain exactly one bundle"));
     };
-    let Some(check) = bundle.check() else {
+    if bundle.check().is_none() {
         return Ok(SelfCheck::None);
-    };
+    }
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let root =
         std::env::temp_dir().join(format!("hya-bundle-check-{}-{nonce:x}", std::process::id()));
-    let result = run_self_check_in(&root, public, bundle, check).await;
-    let _ = fs::remove_dir_all(&root);
-    result.map(SelfCheck::Passed)
-}
-
-async fn run_self_check_in(
-    root: &Path,
-    public: &PublicPackageInspection,
-    bundle: &Bundle,
-    check: &PreparedCheck,
-) -> Result<String, BundleControlError> {
     let write = |path: &Path, bytes: &[u8]| -> Result<(), BundleControlError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -151,9 +139,27 @@ async fn run_self_check_in(
         fs::write(path, bytes)
             .map_err(|error| failure(format!("write {}: {error}", path.display())))
     };
-    for file in &public.files {
-        write(&root.join(file.path()), file.bytes())?;
+    let result = async {
+        for file in &public.files {
+            write(&root.join(file.path()), file.bytes())?;
+        }
+        run_check(&root, bundle).await
     }
+    .await;
+    let _ = fs::remove_dir_all(&root);
+    result
+}
+
+/// Run `bundle`'s declared self-check (`check.command`) in `root`, which holds
+/// its source files: cwd = `root`, env `HYA_BUNDLE_ID`, `HYA_BUNDLE_VERSION`,
+/// `HYA_BUNDLE_ROOT`, stdin closed, killed at `check.timeout_secs`.
+///
+/// # Errors
+/// The check fails, times out, or cannot run.
+pub async fn run_check(root: &Path, bundle: &Bundle) -> Result<SelfCheck, BundleControlError> {
+    let Some(check) = bundle.check() else {
+        return Ok(SelfCheck::None);
+    };
     let (program, args) = check
         .command
         .split_first()
@@ -193,7 +199,7 @@ async fn run_self_check_in(
             output.status
         )));
     }
-    Ok(shown)
+    Ok(SelfCheck::Passed(shown))
 }
 
 /// Built-in agent ids an installed bundle must not claim: the compiled-in

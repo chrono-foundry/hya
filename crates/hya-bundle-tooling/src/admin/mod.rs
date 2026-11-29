@@ -23,7 +23,7 @@ pub use changes::{
 };
 pub use check::{
     SelfCheck, inspect_installable, inspect_package, install_candidate, reserved_agent_ids,
-    run_self_check, validate_package_path,
+    run_check, run_self_check, validate_package_path,
 };
 pub use listings::{BundleManager, listings, listings_for};
 

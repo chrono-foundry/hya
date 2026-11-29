@@ -2,14 +2,12 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
 
 use anyhow::Context as _;
 use hya_app::bundle_registry::NamespaceInstallPolicy;
-use hya_bundle::{Bundle, BundleSource, inspect_public_package, prepare_package};
+use hya_bundle::{BundleSource, inspect_public_package, prepare_package};
 
-use super::install::{action_label, preview_install, self_check};
+use super::install::{action_label, preview_install, report_self_check};
 use super::smoke::run_protocol_smoke;
 use super::strict::verify_strict_bundle;
 use super::{Scope, hex_digest};
@@ -73,7 +71,7 @@ pub(super) async fn verify(
         return verify_directory(package, policy, scope, strict, protocol_smoke).await;
     }
     let public = bundle_admin::inspect_installable(package)?;
-    self_check(&public).await?;
+    report_self_check(bundle_admin::run_self_check(&public).await?);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");
     };
@@ -125,7 +123,7 @@ async fn verify_directory(
     let [bundle] = prepared.bundles() else {
         anyhow::bail!("bundle source must contain exactly one bundle");
     };
-    run_directory_self_check(dir, bundle).await?;
+    report_self_check(bundle_admin::run_check(dir, bundle).await?);
 
     let archive_a = write_public_package(&source)
         .with_context(|| format!("pack bundle source directory {}", dir.display()))?;
@@ -186,48 +184,6 @@ async fn verify_directory(
     if let Some(status) = smoke_status {
         println!("protocol_smoke={status}");
     }
-    Ok(())
-}
-
-async fn run_directory_self_check(dir: &Path, bundle: &Bundle) -> anyhow::Result<()> {
-    let Some(check) = bundle.check() else {
-        println!("self-check: none declared");
-        return Ok(());
-    };
-    let (program, args) = check
-        .command
-        .split_first()
-        .context("check.command is empty")?;
-    let mut command = tokio::process::Command::new(program);
-    command
-        .args(args)
-        .current_dir(dir)
-        .env("HYA_BUNDLE_ID", &bundle.identity().id)
-        .env("HYA_BUNDLE_VERSION", &bundle.identity().version)
-        .env("HYA_BUNDLE_ROOT", dir)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let shown = check.command.join(" ");
-    let output = tokio::time::timeout(Duration::from_secs(check.timeout_secs), command.output())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "self-check `{shown}` timed out after {} s",
-                check.timeout_secs
-            )
-        })?
-        .with_context(|| format!("run self-check `{shown}`"))?;
-    if !output.status.success() {
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let lines: Vec<&str> = text.lines().collect();
-        let tail = lines[lines.len().saturating_sub(40)..].join("\n");
-        anyhow::bail!("self-check `{shown}` failed ({})\n{tail}", output.status);
-    }
-    println!("self-check: passed (`{shown}`)");
     Ok(())
 }
 
