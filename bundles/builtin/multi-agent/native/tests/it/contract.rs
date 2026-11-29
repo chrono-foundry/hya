@@ -131,6 +131,16 @@ async fn members_revive_replies_whether_it_revived() {
         .expect("lead/member DM")
         .to_owned();
 
+    let channels_created = |events: &[hya_proto::Envelope]| {
+        events
+            .iter()
+            .filter(|envelope| {
+                matches!(&envelope.event, hya_proto::Event::Extension { kind, .. }
+                    if kind == "channel_created")
+            })
+            .count()
+    };
+    let created = channels_created(&h.engine.replay(h.root).await.unwrap());
     h.provider.script(vec![Round::unfinished("woken")]);
     let mail = json!({"to": handle, "kind": "message", "body": "wake up"});
     let body = json!({"handle": handle, "channel": channel, "mail": mail});
@@ -169,6 +179,11 @@ async fn members_revive_replies_whether_it_revived() {
         })
         .count();
     assert_eq!(woken, 1, "one wake mail, from the revival");
+    assert_eq!(
+        channels_created(&events),
+        created,
+        "the revival's registration puts the member back in its channels"
+    );
 }
 
 /// A user stop of the lead's turn holds a streaming member: it is listed
