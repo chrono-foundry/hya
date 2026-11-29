@@ -1734,7 +1734,6 @@ async fn agent_model_configuration_session_override_and_model_selection() {
             &[],
             None,
             Some(m("explicit")),
-            None,
         )
         .await
         .unwrap();
@@ -4342,20 +4341,19 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let prov_a = RecordingProvider::new();
     let eng_a = sidecar_engine(prov_a.clone(), spy_a.clone()).await;
     let s_a = create_root_session(&eng_a, "hya-main", "session-model", dir.path()).await;
-    let p_a = eng_a
-        .admit_user_prompt(s_a, "loss after ACK".into())
+    let cancel_a = CancellationToken::new();
+    let turn_a = eng_a
+        .admit_turn(s_a, hya_runtime_abi::TurnStart::Always, &cancel_a, async {
+            eng_a
+                .admit_user_prompt(s_a, "loss after ACK".into())
+                .await
+                .map(Some)
+        })
         .await
+        .unwrap()
         .unwrap();
     let err_a = eng_a
-        .run_turn_with_external_dirs_and_guidance(
-            s_a,
-            &spec,
-            CancellationToken::new(),
-            &[],
-            None,
-            None,
-            Some(p_a),
-        )
+        .run_admitted_turn(turn_a, &spec, cancel_a, &[], None, None)
         .await
         .unwrap_err();
     assert!(matches!(err_a, CoreError::Cancelled) && prov_a.requests().is_empty());

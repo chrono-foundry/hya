@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::turn_end::unstarted_answer;
-use super::turn_gate::{TurnLease, scope_held_turn};
+use super::turn_gate::{AdmittedTurn, TurnLease, scope_held_turn};
 use super::{
     AgentSpec, SessionEngine, agent_roster, agent_with_bound_skills, agent_with_guidance_layer,
     effective_agent_for_binding_with_sidecar_tools, session_workdir,
@@ -473,17 +473,21 @@ impl SessionEngine {
     }
     /// Run a headless lead turn and remember calls resolved by any of its
     /// round bindings, including kernel primitives and activation sidecars.
+    /// `admitted`: the run's prompt and its claim; without it the turn
+    /// queues for its claim and answers no prompt.
     pub async fn run_headless_lead_turn(
         &self,
         session: SessionId,
         agent: &AgentSpec,
         cancel: CancellationToken,
-        admitted_prompt: Option<MessageId>,
+        admitted: Option<AdmittedTurn>,
         ran_known_tool: &mut bool,
     ) -> Result<FinishReason, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
-        let mut request = TurnRequestContext::new(cancel, &[], None, None, None)
-            .with_admitted_prompt(admitted_prompt);
+        let mut request = TurnRequestContext::new(cancel, &[], None, None, None);
+        if let Some(AdmittedTurn { lease, prompt }) = admitted {
+            request = request.with_admitted_prompt(Some(prompt)).with_lease(lease);
+        }
         request.ran_known_tool = Some(ran_known_tool);
         self.run_turn_with_external_dirs_and_claim(session, agent, TurnActivation::Root, request)
             .await
@@ -510,11 +514,8 @@ impl SessionEngine {
     ///
     /// `guidance` is pre-rendered by the caller and composed once after Bundle
     /// agent_base resolution (and before skill prompt material). Absence is an
-    /// empty layer. `admitted_prompt` is the prompt the caller admitted for
-    /// this turn: the turn then owns it and answers it with an assistant
-    /// start/finish pair however it ends, even refused or stopped before its
-    /// message starts. Without it a turn that never started answers nothing.
-    #[allow(clippy::too_many_arguments)]
+    /// empty layer. The turn answers no prompt of its own: one that answers
+    /// its prompt is [`Self::run_admitted_turn`].
     pub async fn run_turn_with_external_dirs_and_guidance(
         &self,
         session: SessionId,
@@ -523,35 +524,34 @@ impl SessionEngine {
         external_dirs: &[PathBuf],
         guidance: Option<Arc<str>>,
         explicit_model: Option<ModelRef>,
-        admitted_prompt: Option<MessageId>,
     ) -> Result<FinishReason, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
         let mut request = TurnRequestContext::new(cancel, external_dirs, guidance, None, None);
         request.explicit_model = explicit_model;
-        request.admitted_prompt = admitted_prompt;
         self.run_turn_with_external_dirs_and_claim(session, agent, TurnActivation::Root, request)
             .await
     }
 
-    /// Run an admitted external turn under a lease reserved before admission.
-    /// Restore startup uses this to acknowledge admission only after excluding
-    /// recovered main work. The lease identifies the session and lasts through
-    /// the turn's own message closure.
-    #[allow(clippy::too_many_arguments)]
+    /// Run the turn of a prompt admitted under its claim
+    /// ([`Self::admit_turn`]), with the options of
+    /// [`Self::run_turn_with_external_dirs_and_guidance`]. The turn owns the
+    /// prompt and answers it with an assistant start/finish pair however it
+    /// ends, even refused or stopped before its message starts; the claim
+    /// lasts through the turn's own message closure.
     pub async fn run_admitted_turn(
         &self,
-        lease: TurnLease,
+        turn: AdmittedTurn,
         agent: &AgentSpec,
         cancel: CancellationToken,
         external_dirs: &[PathBuf],
         guidance: Option<Arc<str>>,
         explicit_model: Option<ModelRef>,
-        admitted_prompt: MessageId,
     ) -> Result<FinishReason, CoreError> {
+        let AdmittedTurn { lease, prompt } = turn;
         let session = lease.session();
         self.ensure_external_turn_allowed(session).await?;
         let mut request = TurnRequestContext::new(cancel, external_dirs, guidance, None, None)
-            .with_admitted_prompt(Some(admitted_prompt))
+            .with_admitted_prompt(Some(prompt))
             .with_lease(lease);
         request.explicit_model = explicit_model;
         self.run_turn_with_external_dirs_and_claim(session, agent, TurnActivation::Root, request)

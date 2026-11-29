@@ -779,7 +779,6 @@ async fn prompt_media_and_file_context_replay_correctly() {
             &[dir.path().to_path_buf()],
             Some(Arc::from("NATIVE_GUIDANCE_MARKER")),
             None,
-            None,
         )
         .await
         .unwrap();

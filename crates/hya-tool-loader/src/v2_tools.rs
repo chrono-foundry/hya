@@ -509,6 +509,45 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_never_takes_another_bundles_tool_name_whatever_the_load_order() {
+        // `acme/base` exports `wait`; `acme/aliased` exports `waiting`, aliased `wait`.
+        let load_one = |registry: &ToolRegistry, identity: &str, overrides: Option<&str>| {
+            if identity == "acme/base" {
+                return load(registry, identity, overrides);
+            }
+            let aliased = DeclaredTool {
+                aliases: vec![("wait".to_owned(), AliasVisibility::Hidden)],
+                ..declared(r#"{ "name": "waiting" }"#, overrides)
+            };
+            register_declared(
+                registry,
+                identity,
+                vec![aliased],
+                vec![Arc::new(Named("waiting"))],
+            )
+        };
+        for order in [["acme/base", "acme/aliased"], ["acme/aliased", "acme/base"]] {
+            // An `overrides:` naming the other bundle settles a shared tool
+            // name, never an alias.
+            for overrides in [None, Some(order[0])] {
+                let registry = ToolRegistry::default();
+                load_one(&registry, order[0], None).unwrap();
+                let error = load_one(&registry, order[1], overrides).unwrap_err();
+                assert!(error.contains("`wait`"), "{order:?} {overrides:?}: {error}");
+                // The refused bundle registered nothing.
+                let first = if order[0] == "acme/base" {
+                    "wait"
+                } else {
+                    "waiting"
+                };
+                assert_eq!(registry.resolve("wait").unwrap().tool.name(), first);
+                assert_eq!(registry.builtin_bundle_origin(first), Some(order[0]));
+                assert_eq!(registry.schemas().len(), 1, "{order:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_file_operations_rule_applies_only_while_its_tool_is_registered() {
         let base = || {
             (

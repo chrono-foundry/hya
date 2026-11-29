@@ -237,7 +237,7 @@ async fn tool_calls_carry_the_turns_guidance() {
         EventBus::default(),
     );
     let (session, agent) = root_session(&engine, "build").await;
-    let prompt = engine
+    engine
         .admit_user_prompt(session, "go".into())
         .await
         .unwrap();
@@ -249,7 +249,6 @@ async fn tool_calls_carry_the_turns_guidance() {
             &[],
             Some(Arc::from("follow AGENTS.md")),
             None,
-            Some(prompt),
         )
         .await
         .unwrap();

@@ -2,8 +2,9 @@
 //! control.
 //!
 //! `CreateTurn` prepares the turn, reserves the session, and hands both to a
-//! spawned task that admits the prompt and runs the turn; the call returns
-//! once the prompt is admitted and progress arrives through the event streams.
+//! spawned task that claims the session's turn, admits the prompt under the
+//! claim and runs the turn; the call returns once the prompt is admitted and
+//! progress arrives through the event streams.
 //! `WaitTurn` exists for synchronous clients only.
 
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ use hya_api::v2 as pb;
 use hya_api::v2::create_turn_request::Kind;
 use hya_engine::attachments::PromptAttachment;
 use hya_proto::{MessageId, ModelRef, SessionId};
+use hya_runtime_abi::TurnStart;
 
 use super::V2Error;
 use super::session::parse_session;
@@ -84,9 +86,9 @@ fn refuse_if_stopping(st: &ServerState) -> Result<(), V2Error> {
     Ok(())
 }
 
-/// Commit the run's prompt: the client prompt or command (bringing an
-/// archived session back and lifting a user stop first), or the restore
-/// prompt. `None`: no restore applies any more.
+/// Commit the run's prompt under the session's turn claim: the client prompt
+/// or command (bringing an archived session back and lifting a user stop
+/// first), or the restore prompt. `None`: no restore applies any more.
 async fn admit(
     st: &ServerState,
     session: SessionId,
@@ -154,22 +156,20 @@ async fn spawn_turn_run(
             )));
             return;
         }
-        let restore_lease = if matches!(&admission, Admission::Restore) {
-            match st.engine.try_begin_turn(session) {
-                Ok(lease) => Some(lease),
-                Err(error) => {
-                    drop(run);
-                    let _ = admitted.send(Err(V2Error::from(error)));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let prompt = match admit(&st, session, admission, &turn).await {
-            Ok(Some(prompt)) => prompt,
+        // A busy session (a resident wake's turn included) refuses the run:
+        // the server has no prompt queue.
+        let claimed = st
+            .engine
+            .admit_turn(
+                session,
+                TurnStart::IfIdle,
+                &run.token(),
+                admit(&st, session, admission, &turn),
+            )
+            .await;
+        let admitted_turn = match claimed {
+            Ok(Some(admitted_turn)) => admitted_turn,
             result => {
-                drop(restore_lease);
                 drop(run);
                 #[cfg(test)]
                 if let Some(hook) = &st.admission_reply_hook {
@@ -179,33 +179,19 @@ async fn spawn_turn_run(
                 return;
             }
         };
-        run.admitted(prompt);
+        run.admitted(admitted_turn.prompt());
         let _ = admitted.send(Ok(true));
-        let result = if let Some(lease) = restore_lease {
-            st.engine
-                .run_admitted_turn(
-                    lease,
-                    &turn.agent,
-                    run.token(),
-                    &turn.external_dirs,
-                    turn.guidance,
-                    turn.explicit_model,
-                    prompt,
-                )
-                .await
-        } else {
-            st.engine
-                .run_turn_with_external_dirs_and_guidance(
-                    session,
-                    &turn.agent,
-                    run.token(),
-                    &turn.external_dirs,
-                    turn.guidance,
-                    turn.explicit_model,
-                    Some(prompt),
-                )
-                .await
-        };
+        let result = st
+            .engine
+            .run_admitted_turn(
+                admitted_turn,
+                &turn.agent,
+                run.token(),
+                &turn.external_dirs,
+                turn.guidance,
+                turn.explicit_model,
+            )
+            .await;
         if let Err(error) = result {
             tracing::error!(%session, %error, "server turn failed");
         }

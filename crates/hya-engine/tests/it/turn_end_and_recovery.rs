@@ -27,6 +27,7 @@ use hya_provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, FakeProvider, FakeStep, Provider,
     ProviderError, ProviderRouter,
 };
+use hya_runtime_abi::TurnStart;
 use hya_store::{OwnerRunId, SessionStore, StoreError};
 use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolRegistry};
 use serde_json::json;
@@ -444,22 +445,23 @@ async fn make_session(engine: &SessionEngine, parent: Option<SessionId>, agent: 
         .unwrap()
 }
 
+/// Run the turn that answers `prompt`, admitted before this turn's claim (as
+/// a restore adopts the prompt a stopped process admitted).
 async fn run_prompt(
     engine: &SessionEngine,
     session: SessionId,
     agent: &AgentSpec,
     prompt: MessageId,
 ) -> Result<FinishReason, CoreError> {
+    let cancel = CancellationToken::new();
+    let turn = engine
+        .admit_turn(session, TurnStart::Always, &cancel, async {
+            Ok::<_, CoreError>(Some(prompt))
+        })
+        .await?
+        .unwrap();
     engine
-        .run_turn_with_external_dirs_and_guidance(
-            session,
-            agent,
-            CancellationToken::new(),
-            &[],
-            None,
-            None,
-            Some(prompt),
-        )
+        .run_admitted_turn(turn, agent, cancel, &[], None, None)
         .await
 }
 
@@ -945,23 +947,84 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
             .is_empty()
     );
 
-    // 4. Drain while queued behind an active lease records the interruption.
-    let (engine, agent, _) = engine_with_script().await;
+    // 4. A prompt whose claim is drained while queued behind an active lease
+    // is never admitted, so nothing is interrupted.
+    let (engine, _, _) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
-    let prompt = engine
-        .admit_user_prompt(session, "work".into())
-        .await
-        .unwrap();
     let lease = engine.try_begin_turn(session).unwrap();
-    let turn = run_prompt(&engine, session, &agent, prompt);
-    tokio::pin!(turn);
-    assert!(futures::poll!(&mut turn).is_pending());
+    let cancel = CancellationToken::new();
+    let admitted = engine.admit_turn(session, TurnStart::Always, &cancel, async {
+        engine
+            .admit_user_prompt(session, "work".into())
+            .await
+            .map(Some)
+    });
+    tokio::pin!(admitted);
+    assert!(futures::poll!(&mut admitted).is_pending());
     engine.begin_drain(FinishCause::Shutdown);
     drop(lease);
-    assert_eq!(turn.await.unwrap(), FinishReason::Cancelled);
+    assert!(admitted.await.unwrap().is_none());
+    assert!(
+        engine
+            .read_projection(session)
+            .await
+            .unwrap()
+            .session
+            .messages
+            .is_empty()
+    );
+    assert!(
+        engine
+            .store()
+            .list_pending_resumes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A caller cancel before the prompt's claim (a server run cancelled before
+/// its task claims) keeps `user_cancel` when a drain starts during the
+/// admission: the prompt closes as the user's stop and is not restored.
+#[tokio::test]
+async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_admission() {
+    let (engine, agent, _) = engine_with_script().await;
+    let session = make_session(&engine, None, "hya-main").await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let turn = engine
+        .admit_turn(session, TurnStart::IfIdle, &cancel, async {
+            engine.begin_drain(FinishCause::Shutdown);
+            engine
+                .admit_user_prompt(session, "work".into())
+                .await
+                .map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let finish = engine
+        .run_admitted_turn(turn, &agent, cancel, &[], None, None)
+        .await
+        .unwrap();
+    assert_eq!(finish, FinishReason::Cancelled);
+    let projection = engine.read_projection(session).await.unwrap();
+    let last = projection.session.messages.last().unwrap();
     assert_eq!(
-        engine.store().list_pending_resumes().await.unwrap().len(),
-        1
+        (last.role, last.finish, last.cause),
+        (
+            Role::Assistant,
+            Some(FinishReason::Cancelled),
+            Some(FinishCause::UserCancel)
+        )
+    );
+    assert!(
+        engine
+            .store()
+            .list_pending_resumes()
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 

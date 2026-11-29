@@ -8,9 +8,9 @@
 //! and in the final window one ignored notice ends the run.
 
 use anyhow::Context as _;
-use hya_engine::{AgentSpec, CoreError, SessionEngine};
+use hya_engine::{AdmittedTurn, AgentSpec, CoreError, SessionEngine};
 use hya_proto::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
-use hya_runtime_abi::HeadlessRunPhase;
+use hya_runtime_abi::{HeadlessRunPhase, TurnStart};
 use hya_tool::deadline::{RunDeadline, Stage};
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +25,9 @@ const MAX_ANNOUNCEMENT_CHARS: usize = 400;
 /// Characters of the announcing paragraph quoted back in the notice.
 const QUOTE_CHARS: usize = 200;
 
-/// Admit the prompt and run the headless lead through its continuation notices.
+/// Admit the prompt under the lead's turn claim and run the headless lead
+/// through its continuation notices. A `cancel` (or drain) while the claim
+/// waits for another turn admits nothing and ends the run `Cancelled`.
 ///
 /// # Errors
 /// Returns an error if prompt admission, a deadline notice, or the turn fails.
@@ -36,10 +38,15 @@ pub async fn run_headless_lead(
     cancel: CancellationToken,
     prompt: String,
 ) -> anyhow::Result<FinishReason> {
-    let prompt = engine
-        .admit_user_prompt(session, prompt)
+    let Some(prompt) = engine
+        .admit_turn(session, TurnStart::Always, &cancel, async {
+            engine.admit_user_prompt(session, prompt).await.map(Some)
+        })
         .await
-        .context("admit prompt")?;
+        .context("admit prompt")?
+    else {
+        return Ok(FinishReason::Cancelled);
+    };
     if let Some(deadline) = hya_tool::deadline::current() {
         engine
             .inject_system_message(session, deadline.opening())
@@ -65,7 +72,7 @@ async fn run_lead(
     session: SessionId,
     agent: &AgentSpec,
     cancel: CancellationToken,
-    initial_prompt: MessageId,
+    initial_prompt: AdmittedTurn,
 ) -> Result<FinishReason, CoreError> {
     let (mut ignored, mut notices) = (0u32, 0u32);
     let mut last_notice: Option<MessageId> = None;

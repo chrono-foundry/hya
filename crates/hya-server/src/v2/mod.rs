@@ -221,6 +221,8 @@ impl From<hya_engine::CoreError> for V2Error {
         let code = match &error {
             hya_engine::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
             hya_engine::CoreError::Invalid(_) => Code::InvalidArgument,
+            // A draining engine refuses new work.
+            hya_engine::CoreError::Cancelled => Code::Unavailable,
             _ => Code::Internal,
         };
         Self::new(code, error.to_string())

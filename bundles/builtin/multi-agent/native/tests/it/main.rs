@@ -207,5 +207,6 @@ mod server_members;
 mod supervisor_gaps;
 mod team_mail;
 mod turn_end;
+mod wake_admission;
 
 mod sidecar;

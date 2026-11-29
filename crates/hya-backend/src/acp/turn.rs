@@ -28,23 +28,23 @@ pub(super) async fn run(
         .await
         .map_err(api)?
         .last_seq;
-    let live = session
+    let mut live = session
         .sdk
         .stream_session(&session.id, watermark)
         .await
         .map_err(api)?;
-    if cancel.is_cancelled() {
+    let Some(turn) = admit(
+        session,
+        &mut live,
+        watermark,
+        &text,
+        cancel,
+        &BUSY_BACKOFF_MS,
+    )
+    .await?
+    else {
         return Ok(acp::StopReason::Cancelled);
-    }
-    let prompt = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
-        text,
-        attachments: Vec::new(),
-    });
-    let turn = session
-        .sdk
-        .create_turn(&session.id, prompt)
-        .await
-        .map_err(api)?;
+    };
     let mut output = Output {
         session,
         client,
@@ -64,6 +64,88 @@ pub(super) async fn run(
             .await;
     }
     result
+}
+
+/// Delays between `session_busy` retries, the TUI's
+/// (`packages/hya-tui/src/app/turns.ts`): a turn's run releases the session
+/// just after its last `messageFinished`.
+const BUSY_BACKOFF_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
+
+type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, hya_sdk::SdkError>>;
+
+/// Admit `text` as the session's next turn. The server has no prompt queue:
+/// while another turn holds the session (another client's, or a resident
+/// wake of the lead) `CreateTurn` answers `session_busy`, so the prompt
+/// waits here: retried after each delay of `backoff`, then again after each
+/// turn end on `live`. `None`: `cancel` fired first.
+async fn admit<'a>(
+    session: &'a Session,
+    live: &mut Live<'a>,
+    watermark: u64,
+    text: &str,
+    cancel: &CancellationToken,
+    backoff: &[u64],
+) -> Result<Option<pb::TurnInfo>> {
+    use pb::stream_event::Payload as P;
+    let mut seen = watermark;
+    // Messages known not to end a turn; one that started before `watermark`
+    // may be the busy turn's answer.
+    let mut not_answers = HashSet::new();
+    loop {
+        for delay in backoff.iter().map(Some).chain([None]) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let prompt = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+                text: text.to_owned(),
+                attachments: Vec::new(),
+            });
+            match session.sdk.create_turn(&session.id, prompt).await {
+                Ok(turn) => return Ok(Some(turn)),
+                Err(hya_sdk::SdkError::Api { code, .. }) if code == "session_busy" => {}
+                Err(error) => return Err(api(error)),
+            }
+            let Some(&ms) = delay else { break };
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(None),
+                () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            }
+        }
+        loop {
+            let frame = tokio::select! {
+                () = cancel.cancelled() => return Ok(None),
+                frame = live.next() => frame,
+            };
+            let event = match frame {
+                Some(Ok(pb::StreamFrame {
+                    frame: Some(pb::stream_frame::Frame::Event(event)),
+                })) => event,
+                // Lagged: a turn end may be lost, so try again now.
+                Some(Ok(_)) => break,
+                _ => {
+                    *live = session
+                        .sdk
+                        .stream_session(&session.id, seen)
+                        .await
+                        .map_err(api)?;
+                    break;
+                }
+            };
+            seen = seen.max(event.seq);
+            match event.payload {
+                Some(P::MessageStarted(m)) if m.role != pb::Role::Assistant as i32 => {
+                    not_answers.insert(m.message);
+                }
+                Some(P::MessageFinished(m))
+                    if m.finish != pb::FinishReason::ToolCalls as i32
+                        && !not_answers.contains(&m.message) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 struct Output<'a> {
@@ -346,6 +428,122 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt that meets a busy session (a resident wake's turn holds it)
+    /// waits for that turn's end on the session stream and is then admitted,
+    /// instead of failing the editor's prompt.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_prompt_on_a_busy_session_is_admitted_after_the_turn_ends() {
+        use axum::{
+            Json,
+            http::StatusCode,
+            response::{IntoResponse, sse},
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let (frames, stream) = tokio::sync::mpsc::unbounded_channel::<pb::StreamFrame>();
+        let stream = Arc::new(Mutex::new(Some(stream)));
+        let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ended, count) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let app = axum::Router::new()
+            .route(
+                "/v2/sessions/:id/events/stream",
+                get(move || {
+                    let frames = stream.lock().unwrap().take().unwrap();
+                    async move {
+                        sse::Sse::new(
+                            tokio_stream::wrappers::UnboundedReceiverStream::new(frames).map(
+                                |frame| {
+                                    Ok::<_, std::convert::Infallible>(
+                                        sse::Event::default()
+                                            .data(serde_json::to_string(&frame).unwrap()),
+                                    )
+                                },
+                            ),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/:id/turns",
+                post({
+                    let (ended, count) = (ended.clone(), count.clone());
+                    move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let ended = ended.load(Ordering::SeqCst);
+                        attempted.send(()).unwrap();
+                        async move {
+                            if ended {
+                                Json(pb::CreateTurnResponse {
+                                    turn: Some(pb::TurnInfo {
+                                        id: "prompt".into(),
+                                        ..Default::default()
+                                    }),
+                                })
+                                .into_response()
+                            } else {
+                                let body = serde_json::json!({"error": {"code": "session_busy", "message": "busy"}});
+                                (StatusCode::CONFLICT, Json(body)).into_response()
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let session = Session {
+            sdk: hya_sdk::Sdk::for_local_daemon(&url, "").unwrap(),
+            id: "lead".into(),
+            active: Mutex::new(None),
+            peers: None,
+        };
+        let mut live = session.sdk.stream_session(&session.id, 0).await.unwrap();
+        let cancel = CancellationToken::new();
+        let admitted = admit(&session, &mut live, 0, "prompt", &cancel, &[]);
+        tokio::pin!(admitted);
+        let first = async {
+            attempts.recv().await.unwrap();
+            ended.store(true, Ordering::SeqCst);
+            // The wake's answer finishes (it started before the watermark).
+            frames
+                .send(pb::StreamFrame {
+                    frame: Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
+                        seq: 1,
+                        session: "lead".into(),
+                        payload: Some(pb::stream_event::Payload::MessageFinished(
+                            pb::MessageFinished {
+                                message: "wake".into(),
+                                finish: pb::FinishReason::Stop as i32,
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    })),
+                })
+                .unwrap();
+            std::future::pending::<()>().await;
+        };
+        let turn = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                turn = &mut admitted => turn,
+                () = first => unreachable!(),
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        assert_eq!(turn.map(|turn| turn.id), Some("prompt".into()));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn live_text_and_replayed_replacements_emit_one_ordered_suffix() {

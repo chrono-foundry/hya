@@ -11,7 +11,6 @@ use hya_multi_agent::model::{Fact, MemberRunStatus, ReportOutcome, SubagentRepor
 use hya_proto::{FinishCause, FinishReason, PartProjection, Role, SessionId, ToolPartState};
 use hya_provider::{ProviderCatalogSnapshot, ProviderRouter};
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 use crate::support::lifecycle::{
     BOUND, Gate, Harness, Round, ScriptedProvider, isolated_config_in, output, request_for,
@@ -57,21 +56,6 @@ async fn tool_parts(h: &Harness, session: SessionId, name: &str) -> Vec<ToolPart
             _ => None,
         })
         .collect()
-}
-
-/// Start the lead's turn on `rounds` without waiting for it.
-async fn lead_turn(
-    h: &Harness,
-    rounds: Vec<Round>,
-) -> tokio::task::JoinHandle<Result<FinishReason, hya_engine::CoreError>> {
-    let marker = h.provider.script(rounds);
-    h.engine.admit_user_prompt(h.root, marker).await.unwrap();
-    let (engine, agent, root) = (h.engine.clone(), h.agent.clone(), h.root);
-    tokio::spawn(async move {
-        engine
-            .run_turn(root, &agent, CancellationToken::new())
-            .await
-    })
 }
 
 fn user_text_has(projection: &hya_proto::Projection, needle: &str) -> bool {
@@ -193,15 +177,13 @@ async fn a_zero_timeout_wait_returns_the_current_mail_snapshot() {
         .await;
     member_gate.arrived().await;
     let lead_gate = Arc::new(Gate::default());
-    let lead = lead_turn(
-        &h,
-        vec![
+    let lead = h
+        .lead_turn(vec![
             Round::tool("wait", json!({"timeout_secs": 0})).gated(lead_gate.clone()),
             Round::tool("wait", json!({"timeout_secs": 0})),
             Round::text("lead done"),
-        ],
-    )
-    .await;
+        ])
+        .await;
     lead_gate.arrived().await;
     send(&h.engine, child, "^parent", "SNAPSHOT_MAIL")
         .await
@@ -288,7 +270,9 @@ async fn a_report_during_the_leads_turn_wakes_the_lead_after_it() {
         .await;
     member_gate.arrived().await;
     let lead_gate = Arc::new(Gate::default());
-    let lead = lead_turn(&h, vec![Round::text("lead busy").gated(lead_gate.clone())]).await;
+    let lead = h
+        .lead_turn(vec![Round::text("lead busy").gated(lead_gate.clone())])
+        .await;
     lead_gate.arrived().await;
     member_gate.release();
     h.archived(&handle).await;
@@ -324,11 +308,9 @@ async fn the_restart_stop_cancels_a_members_running_tool() {
     })
     .await;
     let lead_gate = Arc::new(Gate::default());
-    let lead = lead_turn(
-        &h,
-        vec![Round::text("lead").stream_gated(lead_gate.clone())],
-    )
-    .await;
+    let lead = h
+        .lead_turn(vec![Round::text("lead").stream_gated(lead_gate.clone())])
+        .await;
     lead_gate.arrived().await;
 
     let report = h
@@ -421,14 +403,12 @@ async fn mail_the_lead_read_in_turn_owes_no_synthesis_while_later_mail_does() {
             _ => Round::tool("wait", json!({"timeout_secs": 0})),
         };
         let gates = [Arc::new(Gate::default()), Arc::new(Gate::default())];
-        let lead = lead_turn(
-            &h,
-            vec![
+        let lead = h
+            .lead_turn(vec![
                 read.gated(gates[0].clone()),
                 Round::text("lead read it").gated(gates[1].clone()),
-            ],
-        )
-        .await;
+            ])
+            .await;
         gates[0].arrived().await;
         mail_counted(&h, child, "FINDINGS_READY").await;
         gates[0].release();
