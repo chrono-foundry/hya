@@ -49,10 +49,18 @@ pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> Skill
     discovery
 }
 
+/// Load a first-party bundle catalog with source preparation registered for
+/// isolated test processes (e.g. `cargo-nextest`).
+pub fn first_party_bundle(identity: &str) -> &'static hya_bundle::PreparedCatalog {
+    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::first_party_bundle(identity).unwrap_or_else(|error| {
+        panic!("first-party `{identity}`: {error}");
+    })
+}
+
 /// The first-party `hya/core-agents` package (`hya-main`, `hya-title`).
 pub fn core_agents() -> &'static hya_bundle::PreparedCatalog {
-    hya_bundle_prepare::install_source_preparer();
-    hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents")
+    first_party_bundle("hya/core-agents")
 }
 
 /// `bundles` plus the first-party `hya/core-agents`.

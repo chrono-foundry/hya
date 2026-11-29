@@ -457,7 +457,7 @@ impl RuntimeCatalogRefresh for FnRefresh {
 
 #[test]
 fn core_agents_bundle_and_roster_invariants() {
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").unwrap();
+    let multi_agent = support::first_party_bundle("hya/multi-agent");
     let multi_agent_ids: Vec<_> = multi_agent.bundles()[0]
         .agents()
         .iter()
@@ -607,10 +607,7 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
         a.can_spawn = spawn.iter().map(|s| AgentName::new(*s)).collect();
         make_bundle(bid, a, vec![])
     };
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let cat = catalog_from_bundles(&[
         multi_agent,
         sub("acme/zeta", "acme-zeta", &[]),
@@ -768,10 +765,7 @@ fn agent_catalog_private_and_first_party_agent_runs() {
         a.can_spawn = spawn.iter().map(|s| AgentName::new(*s)).collect();
         make_bundle(bid, a, vec![])
     };
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let cat = catalog_from_bundles(&[
         multi_agent,
         mk("acme/helper", "acme-helper", true, &[]),
@@ -835,7 +829,7 @@ fn agent_catalog_private_and_first_party_agent_runs() {
     );
 
     for bundle_id in ["hya/goal", "hya/workflow"] {
-        let prepared = hya_bundle::first_party_bundle(bundle_id).unwrap();
+        let prepared = support::first_party_bundle(bundle_id);
         let fp_cat = catalog_from_verified(&[prepared]);
         let agents = prepared.bundles()[0].agents();
         assert!(!agents.is_empty());
@@ -965,10 +959,7 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
     let provider = RecordingProvider::new();
     let mut base_a = prep_agent("base");
     base_a.prompt = Some("base prompt".into());
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let engine = eng_with(
         catalog_from_bundles(&[multi_agent, make_bundle("hya/test-base", base_a, vec![])]),
         provider.clone(),
@@ -1641,10 +1632,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
 
     // Pre-session configuration + root-scoped override replay/isolation/immutability/precedence.
     let provider = RecordingProvider::new();
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let engine = eng_with(catalog_from_bundles(&[multi_agent]), provider.clone()).await;
     engine
         .runtime_registry()
@@ -3746,10 +3734,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
         RecordingProvider::new().with_first_tools(false, &[("marker", json!({}))]),
         Arc::new(AtomicUsize::new(0)),
     );
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let em = engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(pm.clone())),
         Arc::new(local_runtime(tools_m, catalog_from_bundles(&[multi_agent]))),
@@ -4046,10 +4031,7 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
     let mut exp = prep_agent("bundle-explorer");
     exp.prompt = Some(BUNDLE_PROMPT.into());
     let provider = RecordingProvider::new();
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let engine = eng_with(
         catalog_from_bundles(&[
             multi_agent,

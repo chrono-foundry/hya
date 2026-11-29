@@ -68,42 +68,54 @@ impl PreparedCatalog {
                 actual: actual_digest,
             });
         }
-        // Check the envelope before decoding fields removed from older payloads.
-        #[derive(serde::Deserialize)]
-        struct Format {
-            format_version: u32,
-            #[serde(default)]
-            identity: Option<Named>,
-            // Written by builds before channel templates became assets.
-            #[serde(default, rename = "channels")]
-            removed_templates: Option<serde::de::IgnoredAny>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Named {
-            id: String,
-        }
-        let format: Format =
-            serde_json::from_slice(bytes).map_err(|error| BundleError::PreparedDecode {
-                detail: error.to_string(),
-            })?;
-        if format.format_version != PREPARED_FORMAT_VERSION {
-            return Err(BundleError::UnsupportedPreparedFormat {
-                found: format.format_version,
-            });
-        }
-        if let (Some(_), Some(identity)) = (format.removed_templates, format.identity) {
-            return Err(BundleError::RemovedManifestKey {
-                source_name: identity.id,
-                key: "channels".to_string(),
-                guidance: "reinstall the bundle from a source that lists each template as an \
-                           asset `channels/<id>.yaml` under `assets:`"
-                    .to_string(),
-            });
-        }
-        let bundle: Bundle =
-            serde_json::from_slice(bytes).map_err(|error| BundleError::PreparedDecode {
-                detail: error.to_string(),
-            })?;
+        // Parse `Bundle` directly on the fast path so valid catalogs (which may
+        // embed multi-megabyte native libraries) only parse JSON once. Only fall
+        // back to the envelope `Format` check when `Bundle` fails to decode or
+        // carries a different format version, preserving typed diagnostics for
+        // older formats and removed top-level keys.
+        let bundle: Bundle = match serde_json::from_slice::<Bundle>(bytes) {
+            Ok(bundle) if bundle.format_version == PREPARED_FORMAT_VERSION => bundle,
+            Ok(bundle) => {
+                return Err(BundleError::UnsupportedPreparedFormat {
+                    found: bundle.format_version,
+                });
+            }
+            Err(decode_err) => {
+                #[derive(serde::Deserialize)]
+                struct Format {
+                    format_version: u32,
+                    #[serde(default)]
+                    identity: Option<Named>,
+                    // Written by builds before channel templates became assets.
+                    #[serde(default, rename = "channels")]
+                    removed_templates: Option<serde::de::IgnoredAny>,
+                }
+                #[derive(serde::Deserialize)]
+                struct Named {
+                    id: String,
+                }
+                if let Ok(format) = serde_json::from_slice::<Format>(bytes) {
+                    if format.format_version != PREPARED_FORMAT_VERSION {
+                        return Err(BundleError::UnsupportedPreparedFormat {
+                            found: format.format_version,
+                        });
+                    }
+                    if let (Some(_), Some(identity)) = (format.removed_templates, format.identity) {
+                        return Err(BundleError::RemovedManifestKey {
+                            source_name: identity.id,
+                            key: "channels".to_string(),
+                            guidance:
+                                "reinstall the bundle from a source that lists each template as an \
+                                       asset `channels/<id>.yaml` under `assets:`"
+                                    .to_string(),
+                        });
+                    }
+                }
+                return Err(BundleError::PreparedDecode {
+                    detail: decode_err.to_string(),
+                });
+            }
+        };
         let document = catalog_from_bundle(bundle, bytes.to_vec(), expected_digest.to_string());
         for bundle in document.bundles() {
             if !prepared_bundle_is_canonical(bundle) {
@@ -391,14 +403,14 @@ fn validate_prepared_content_digests(bundle: &Bundle) -> Result<(), BundleError>
         if resource.binary_base64.is_some() && !bundle.extensions().contains(resource) {
             return Err(BundleError::NonCanonicalPreparedCatalog);
         }
+        // `source_bytes()` decodes with `base64::engine::general_purpose::STANDARD`,
+        // which rejects non-canonical padding, non-zero trailing bits, whitespace,
+        // and out-of-alphabet bytes, so a successful decode already guarantees
+        // canonical standard base64 without re-encoding multi-megabyte binaries.
         let bytes = resource
             .source_bytes()
             .map_err(|_| BundleError::NonCanonicalPreparedCatalog)?;
-        if resource.binary_base64.is_some()
-            && (!resource.content.is_empty()
-                || base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
-                    != resource.binary_base64.as_deref().unwrap_or_default())
-        {
+        if resource.binary_base64.is_some() && !resource.content.is_empty() {
             return Err(BundleError::NonCanonicalPreparedCatalog);
         }
         if resource.digest != digest_bytes(&bytes) {

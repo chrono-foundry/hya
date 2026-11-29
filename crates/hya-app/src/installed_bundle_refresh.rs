@@ -45,10 +45,8 @@ pub fn first_party_catalogs_for(
         else {
             continue;
         };
-        let catalog = PreparedCatalog::decode(loaded.bytes(), loaded.digest())
-            .map_err(|error| CoreError::Invalid(format!("first-party `{identity}`: {error}")))?;
-        if catalog.bundles().iter().any(composes_into_catalog) {
-            catalogs.push(catalog);
+        if loaded.bundles().iter().any(composes_into_catalog) {
+            catalogs.push(loaded.clone());
         }
     }
     Ok(catalogs)
@@ -205,8 +203,8 @@ pub(crate) fn resolve_active_bundles_from(
     let installed = all_installed
         .iter()
         .filter(|catalog| kept_ids.contains(&catalog.bundles()[0].identity().id))
-        .map(|catalog| PreparedCatalog::decode(catalog.bytes(), catalog.digest()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .cloned()
+        .collect::<Vec<_>>();
     Ok(ActiveBundles {
         first_party,
         shadowed_first_party,

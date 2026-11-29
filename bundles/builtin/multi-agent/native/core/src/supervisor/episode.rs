@@ -3,6 +3,7 @@
 //! is coalesced into one follow-up turn.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use hya_proto::{ActorClaim, FinishCause, FinishReason, MessageId, Role, SessionId};
@@ -26,7 +27,6 @@ fn sidecar_lost_suffix(message: &str) -> Option<&str> {
 }
 
 struct WakeAdmission {
-    supervisor: Arc<Supervisor>,
     team: Arc<Team>,
     host: Arc<dyn HostRuntime>,
     claim: Option<ActorClaim>,
@@ -35,37 +35,34 @@ struct WakeAdmission {
     handle: String,
     cursor: u64,
     inbox_len: u64,
-    resumed: Option<MessageId>,
-    raw_text: String,
+    prompt: WakePrompt,
     task_label: String,
     mark_running: bool,
     started_ms: Option<u64>,
     heartbeat: Option<hya_proto::Event>,
-    cancel: CancellationToken,
+    coalesced: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
 impl TurnAdmission for WakeAdmission {
     async fn admit(&self) -> Result<Option<MessageId>, HostError> {
-        let mut text = self.raw_text.clone();
-        if !text.is_empty() {
-            // Hooks run strictly under the acquired turn lease (after sidecar
-            // readiness) so busy sessions never fire `message.user.before` or
-            // split coalesced mail across wakes.
-            let _wake = self.supervisor.hook_wake(self.session);
-            text = tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => return Err(HostError::Cancelled),
-                text = self.host.turn_runner().user_text(self.session, text) => text?,
-            };
+        // If newer mail arrived while `message.user.before` ran before acquiring
+        // the turn lease, yield without writing so the next iteration coalesces
+        // all queued mail into a single wake.
+        if self
+            .team
+            .lock()
+            .slots
+            .get(&self.session)
+            .is_some_and(|slot| {
+                slot.claim() == self.claim
+                    && slot.observed_inbox_len > self.inbox_len
+                    && slot.ending.is_none()
+            })
+        {
+            self.coalesced.store(true, Ordering::Release);
+            return Ok(None);
         }
-        let prompt = match self.resumed {
-            Some(message) => WakePrompt::Resume {
-                message,
-                append: text,
-            },
-            None => WakePrompt::Text(text),
-        };
         let Some(message) = store::begin_work(
             self.host.as_ref(),
             self.claim,
@@ -73,7 +70,7 @@ impl TurnAdmission for WakeAdmission {
             self.session,
             &self.handle,
             (self.cursor, self.inbox_len),
-            &prompt,
+            &self.prompt,
             &self.task_label,
             self.mark_running,
             self.heartbeat.as_ref(),
@@ -219,6 +216,9 @@ impl Drop for OwnTurn {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
     NotStarted,
+    /// Newer mail arrived while hooks ran; re-plan immediately without waiting
+    /// on a foreign turn.
+    Coalesce,
     /// Another turn holds the session; the work stays owed.
     Busy,
     Finished {
@@ -359,7 +359,7 @@ pub(crate) async fn episode_task(
                     // Idle before the roster says so: observers gate on it.
                     team.finish_run(session, claim);
                     match result {
-                        Ok(Outcome::NotStarted | Outcome::Busy) => {}
+                        Ok(Outcome::NotStarted | Outcome::Coalesce | Outcome::Busy) => {}
                         Ok(Outcome::Finished {
                             inbox_through,
                             heartbeat_ms,
@@ -709,11 +709,29 @@ impl Team {
         if sections.is_empty() && prompt_answered {
             sections.push("Continue the unfinished work.".into());
         }
-        let raw_text = sections.join("\n\n");
+        let mut text = sections.join("\n\n");
+        if !text.is_empty() {
+            // Hooks see the whole wake before any delivery commits.
+            let _wake = supervisor.hook_wake(session);
+            text = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(Outcome::Cancelled { cause: None, mail_owed });
+                }
+                text = host.turn_runner().user_text(session, text) => text?,
+            };
+        }
+        let prompt = match resumed {
+            Some(message) => WakePrompt::Resume {
+                message,
+                append: text,
+            },
+            None => WakePrompt::Text(text),
+        };
         let started_ms = self.turn_start_heartbeat(session, claim);
         let heartbeat = started_ms.map(|heartbeat_ms| self.heartbeat(&handle, heartbeat_ms));
+        let coalesced = Arc::new(AtomicBool::new(false));
         let admission: Arc<dyn TurnAdmission> = Arc::new(WakeAdmission {
-            supervisor: Arc::clone(&supervisor),
             team: Arc::clone(self),
             host: Arc::clone(&host),
             claim,
@@ -722,13 +740,12 @@ impl Team {
             handle: handle.clone(),
             cursor,
             inbox_len,
-            resumed,
-            raw_text,
+            prompt,
             task_label,
             mark_running: !is_main,
             started_ms,
             heartbeat,
-            cancel: cancel.clone(),
+            coalesced: Arc::clone(&coalesced),
         });
         let request = TurnStartRequest {
             session,
@@ -754,6 +771,9 @@ impl Team {
             {
                 let mut state = self.lock();
                 state.turns_used = state.turns_used.saturating_sub(1);
+                if coalesced.load(Ordering::Acquire) {
+                    return Ok(Outcome::Coalesce);
+                }
                 let owns = state
                     .slots
                     .get(&session)

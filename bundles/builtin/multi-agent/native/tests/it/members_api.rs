@@ -470,6 +470,49 @@ async fn activation_revives_across_archive_race_and_rejects_roster_orphan() {
         );
     }
     end(&h.engine, h.root, child).await;
+    // Wait for every lead quiesced synthesis turn triggered by archiving `child`
+    // to finish before snapshotting `h.root` for the orphan check.
+    let archived_count = facts(&h.engine.replay(h.root).await.unwrap())
+        .into_iter()
+        .filter(|fact| matches!(fact, Fact::AgentArchived(_)))
+        .count();
+    h.until(h.root, |p| {
+        let messages = &p.session.messages;
+        let is_quiesced = |m: &hya_proto::MessageProjection| {
+            m.role == hya_proto::Role::User
+                && m.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        hya_proto::PartProjection::Text { text, .. }
+                            if text.contains("TEAM QUIESCED")
+                    )
+                })
+        };
+        let quiesced_positions: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| is_quiesced(m).then_some(i))
+            .collect();
+        let Some(&last_q) = quiesced_positions.last() else {
+            return false;
+        };
+        quiesced_positions.len() >= archived_count
+            && messages[last_q + 1..]
+                .iter()
+                .any(|m| m.role == hya_proto::Role::Assistant && m.finish.is_some())
+            && crate::support::team(p)
+                .roster
+                .get("main")
+                .is_none_or(|entry| entry.status == hya_multi_agent::model::RosterStatus::Idle)
+    })
+    .await;
+    tokio::time::timeout(crate::support::lifecycle::BOUND, async {
+        while h.engine.turn_active(h.root) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("lead quiesced synthesis did not finish");
 
     // 2. External roster orphan (member back on roster with foreign claim and no live episode):
     // activation must reject without appending new mail.

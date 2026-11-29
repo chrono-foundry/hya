@@ -65,6 +65,8 @@ pub(crate) struct Slot {
     pub(crate) user_stopped: bool,
     /// Inbox messages already delivered to this slot.
     pub(crate) cursor: u64,
+    /// Highest inbox length observed on the event bus for this slot.
+    pub(crate) observed_inbox_len: u64,
     pub(crate) activation: Option<Activation>,
     pub(crate) guidance: Option<String>,
     pub(crate) route: Option<ResolvedModelRoute>,
@@ -92,6 +94,7 @@ impl Slot {
             report: None,
             user_stopped: false,
             cursor: 0,
+            observed_inbox_len: 0,
             activation: None,
             guidance: None,
             route: None,

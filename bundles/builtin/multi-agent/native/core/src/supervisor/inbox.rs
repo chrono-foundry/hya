@@ -239,6 +239,7 @@ impl Team {
                 continue;
             };
             let len = team.inbox_len(&handle);
+            slot.observed_inbox_len = slot.observed_inbox_len.max(len);
             let cursor = slot.cursor.max(team.cursor(&handle));
             if team
                 .unread(&handle, cursor)
