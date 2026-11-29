@@ -22,9 +22,12 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::support::lifecycle::{BOUND, Gate, Harness, Round};
+use crate::support::send;
 
 /// The lead's synthesis wake opens with this directive.
 const SYNTHESIS: &str = "TEAM QUIESCED";
+/// The member's mail that wakes the lead inside the prompt's window.
+const LEAD_MAIL: &str = "LEAD_MAIL_IN_THE_WINDOW";
 
 /// Roles of `session`'s finished messages in order, without the tool-call
 /// rounds that continue an assistant turn.
@@ -82,51 +85,48 @@ for line in sys.stdin:
     }
 }
 
-/// How many wakes of the lead have reached their admission so far.
-fn synthesis_attempts(log: &Path) -> usize {
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .matches(SYNTHESIS)
-        .count()
-}
-
-async fn until_attempts(log: &Path, n: usize) {
+/// Wait until `needle` was logged as a user text: the wake that carries it
+/// reached its admission.
+async fn until_logged(log: &Path, needle: &str) {
     tokio::time::timeout(BOUND, async {
-        while synthesis_attempts(log) < n {
+        while !std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .contains(needle)
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "synthesis wake {n} never reached its admission; user texts: {}",
+            "no wake carrying `{needle}` reached its admission; user texts: {}",
             std::fs::read_to_string(log).unwrap_or_default()
         )
     });
 }
 
-/// A user prompt admitted while the team quiesces is answered once. The
-/// lead's synthesis wake reaches its admission between the prompt's
+/// A user prompt admitted while a member mails the lead is answered once.
+/// The lead's mail wake reaches its admission between the prompt's
 /// admission and the prompt's turn and meets the prompt's claim, so it
 /// writes nothing there, instead of answering the prompt and leaving the
 /// prompt's turn a second reply on the same history.
 #[tokio::test]
-async fn a_prompt_admitted_as_the_team_quiesces_is_answered_once() {
+async fn a_prompt_admitted_as_a_member_mails_the_lead_is_answered_once() {
     let dir = std::env::temp_dir().join(format!("hya-m4-{}", SessionId::new()));
     std::fs::create_dir(&dir).unwrap();
     let log = dir.join("user-text.jsonl");
     let mut h = Harness::open(dir, None, vec![user_text_log(&log)]).await;
     let (member, handle) = h.spawn(vec![Round::unfinished("member idle")]).await;
     h.idle(member, &handle).await;
-    // The first synthesis runs once the spawning turn's end is observed.
-    // After it, nothing watches the lead's turns, so the next wake can only
-    // learn of a claim from the host when it tries to take the turn.
-    until_attempts(&log, 1).await;
+    // The synthesis runs once the spawning turn's end is observed. After it
+    // is answered, nothing watches the lead's turns, so the next wake can
+    // only learn of a claim from the host when it tries to take the turn.
     h.until(h.root, |p| {
         p.session
             .messages
-            .last()
-            .is_some_and(|m| m.role == Role::Assistant && m.finish.is_some())
+            .iter()
+            .skip_while(|m| !(m.role == Role::User && has_text(m, SYNTHESIS)))
+            .any(|m| m.role == Role::Assistant && m.finish.is_some())
     })
     .await;
     tokio::time::timeout(BOUND, async {
@@ -135,7 +135,7 @@ async fn a_prompt_admitted_as_the_team_quiesces_is_answered_once() {
         }
     })
     .await
-    .expect("the first synthesis never ended");
+    .expect("the synthesis never ended");
 
     let prompt = h.provider.script(vec![Round::text("user answer")]);
     let cancel = CancellationToken::new();
@@ -150,18 +150,8 @@ async fn a_prompt_admitted_as_the_team_quiesces_is_answered_once() {
         .await
         .unwrap()
         .unwrap();
-    // Mail wakes the member; its idle quiesces the team again while the
-    // prompt's claim holds the lead, and the second synthesis wake tries the
-    // lead's turn inside that window.
-    let gate = Arc::new(Gate::default());
-    let again = h
-        .provider
-        .script(vec![Round::unfinished("member again").gated(gate.clone())]);
-    h.mail(&handle, again).await.unwrap();
-    gate.arrived().await;
-    gate.release();
-    h.idle(member, &handle).await;
-    until_attempts(&log, 2).await;
+    send(&h.engine, member, "^parent", LEAD_MAIL).await.unwrap();
+    until_logged(&log, LEAD_MAIL).await;
     let finish = h
         .engine
         .run_admitted_turn(admitted, &h.agent, cancel, &[], None, None)
