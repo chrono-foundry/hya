@@ -119,7 +119,7 @@ const checkoutPackageEnv: Record<string, string> = externalHyaBin
 
 function bareHya(workspace: Workspace, port: number): [string[], { cwd: string; env: Record<string, string> }] {
   const { HYA_TUI_DIR: _tui, HYA_TUI_WEB_DIR: _web, ...env } = workspace.env
-  return [[hyaBin, "--port", String(port)], { cwd: workspace.dir, env: { ...env, ...checkoutPackageEnv } }]
+  return [[hyaBin, "--web-port", String(port)], { cwd: workspace.dir, env: { ...env, ...checkoutPackageEnv } }]
 }
 
 test.describe("daemon lifecycle, archive/resume, and empty-session cleanup", () => {
@@ -237,7 +237,7 @@ test.describe("daemon stop, restart hot-update, and multi-client crash recovery"
 
   test("`hya serve restart` hot-updates the TUI supervisor preserving session and unsent draft", async ({ tui, workspace }) => {
     const trace = join(workspace.dir, "reload.jsonl")
-    const term = await tui([hyaBin, "--port", "0"], {
+    const term = await tui([hyaBin, "--web-port", "0"], {
       cwd: workspace.dir,
       env: { ...workspace.env, HYA_TUI_DIR: resolve("../hya-tui"), HYA_TUI_WEB_DIR: resolve("."), HYA_STARTUP_TRACE_FILE: trace },
     })
@@ -325,7 +325,7 @@ test.describe("launch errors and cold startup trace", () => {
 
     // Cold startup trace via bare hya: all-bundle startup reaches ready and loads extensions.
     const trace = join(workspace.dir, "cold.jsonl")
-    const term = await tui(["bun", resolve("e2e/fixtures/startup-launch.ts"), hyaBin, "--port", "0"], {
+    const term = await tui(["bun", resolve("e2e/fixtures/startup-launch.ts"), hyaBin, "--web-port", "0"], {
       cwd: workspace.dir,
       env: {
         ...workspace.env,
