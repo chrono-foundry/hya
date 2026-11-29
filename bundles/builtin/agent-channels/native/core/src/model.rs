@@ -192,7 +192,7 @@ impl TeamProjection {
     /// [`HostError::Internal`] when the folded state does not decode.
     pub fn of(projection: &Projection) -> Result<Self, HostError> {
         let mut team: Self = match projection.extensions.get(BUNDLE_CHANNELS) {
-            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+            Some(value) => Self::deserialize(value).map_err(|error| {
                 HostError::Internal(format!("undecodable {BUNDLE_CHANNELS} state: {error}"))
             })?,
             None => Self::default(),

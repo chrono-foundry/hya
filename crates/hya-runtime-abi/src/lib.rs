@@ -19,6 +19,7 @@ mod abi;
 mod error;
 mod extensions;
 mod host;
+mod state;
 
 pub use abi::{
     ABI_VERSION_V2, AbiDigestFn, IntoRegistrationResult, NativeAbiV2, NativePluginContext,
@@ -56,3 +57,4 @@ pub use host::{
 pub use hya_bundle::{ApiMethod, ApiScope};
 /// Claim namespace of the fences `run_turn` and `append_batch` accept.
 pub use hya_proto::SESSION_FENCE_CLAIMS;
+pub use state::StateEdit;

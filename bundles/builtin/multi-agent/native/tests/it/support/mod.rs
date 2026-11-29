@@ -12,6 +12,7 @@ use hya_engine::{ApiMethod, BundleApiCall, SessionEngine};
 use hya_multi_agent::fold::{fold_fact, fold_mail};
 use hya_multi_agent::model::{Fact, MailFact, MailMessage, MemberProjection, TeamState};
 use hya_proto::{Envelope, Projection, SessionId};
+use hya_runtime_abi::StateEdit;
 use hya_store::SessionStore;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, RwLockReadGuard};
@@ -63,14 +64,16 @@ pub fn facts(events: &[Envelope]) -> Vec<Fact> {
 /// once `handle` takes it in (a consumed cursor, a registration, or the end of
 /// a resident turn), which a woken reader may do before the test looks.
 pub fn delivered(events: &[Envelope], handle: &str) -> Vec<MailMessage> {
-    let mut team = TeamState::default();
+    let decode = |state: &Value| -> TeamState { serde_json::from_value(state.clone()).unwrap() };
+    let mut state = json!({});
     let mut delivered = Vec::new();
     for envelope in events {
         if let Some((_, fact)) = Fact::from_event(&envelope.event) {
-            fold_fact(&mut team, fact);
+            fold_fact(&mut StateEdit::new(&mut state).unwrap(), fact).unwrap();
         } else if let Some((_, fact)) = MailFact::from_event(&envelope.event) {
-            let before = team.inbox_len(handle);
-            fold_mail(&mut team, fact);
+            let before = decode(&state).inbox_len(handle);
+            fold_mail(&mut StateEdit::new(&mut state).unwrap(), fact).unwrap();
+            let team = decode(&state);
             if team.inbox_len(handle) > before {
                 delivered.push(team.inboxes[handle].mail.last().unwrap().clone());
             }
