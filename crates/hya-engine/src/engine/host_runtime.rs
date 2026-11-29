@@ -638,49 +638,6 @@ impl HostTurnRunner for EngineHostRuntime {
         &self,
         session: SessionId,
     ) -> Result<SessionTreeArchive, HostError> {
-        let (root, depth) = self.session_lineage(session).await?;
-        let projection = self.read_root_projection(root).await?;
-        let projection = hya_tool::extension::team_projection(&projection);
-        let registered = projection
-            .roster
-            .values()
-            .map(|entry| entry.session)
-            .collect::<HashSet<_>>();
-        let closed = projection
-            .archived
-            .values()
-            .map(|entry| entry.session)
-            .collect::<HashSet<_>>();
-        if depth > 0 && (registered.contains(&session) || closed.contains(&session)) {
-            let receipt = self
-                .supervisor_for_archive()?
-                .archive_member_for_user(root, &session.to_string())
-                .await
-                .map_err(map_core_err)?;
-            let projection = self.read_root_projection(root).await?;
-            let projection = hya_tool::extension::team_projection(&projection);
-            let descendants = receipt
-                .descendants
-                .iter()
-                .map(|handle| {
-                    projection
-                        .archived
-                        .get(handle)
-                        .map(|entry| entry.session)
-                        .or_else(|| projection.roster.get(handle).map(|entry| entry.session))
-                        .ok_or_else(|| {
-                            HostError::Internal(format!(
-                                "archived session for `{handle}` is missing"
-                            ))
-                        })
-                })
-                .collect::<Result<_, _>>()?;
-            return Ok(SessionTreeArchive {
-                cancelled_turn: receipt.cancelled_turn,
-                descendants,
-            });
-        }
-
         let tree = self.read_tree(session).await?;
         if !tree.root_exists {
             return Err(HostError::NotFound(format!(
@@ -699,23 +656,16 @@ impl HostTurnRunner for EngineHostRuntime {
         let stamp = serde_json::Number::from(now_millis().max(1));
         // Walking in reverse visits descendants before their parent.
         for current in sessions.into_iter().rev() {
-            if closed.contains(&current) || tree.archived.contains(&current) {
+            if tree.archived.contains(&current) {
                 continue;
             }
-            if current != root && registered.contains(&current) {
-                self.supervisor_for_archive()?
-                    .archive_member_for_user(root, &current.to_string())
-                    .await
-                    .map_err(map_core_err)?;
-            } else {
-                events.push((
-                    current,
-                    Event::SessionArchived {
-                        session: current,
-                        archived: stamp.clone(),
-                    },
-                ));
-            }
+            events.push((
+                current,
+                Event::SessionArchived {
+                    session: current,
+                    archived: stamp.clone(),
+                },
+            ));
             if current != session {
                 descendants.push(current);
             }
@@ -854,47 +804,19 @@ impl HostTurnRunner for EngineHostRuntime {
                     .to_string(),
             ));
         }
-        self.supervisor_for_archive()?;
+        let supervisor = self.supervisor_for_archive()?;
         let projection = self.read_root_projection(root).await?;
-        let target = crate::resident::resolve_member_target(
+        crate::resident::resolve_member_target(
             &projection,
             root,
             hya_proto::ROOT_HANDLE,
             &child.to_string(),
         )
         .map_err(map_core_err)?;
-        let archived = self.archive_session_tree(child).await?;
-        let projection = self.read_root_projection(root).await?;
-        let projection = hya_tool::extension::team_projection(&projection);
-        let descendants = archived
-            .descendants
-            .into_iter()
-            .map(|id| {
-                projection
-                    .archived
-                    .values()
-                    .find(|entry| entry.session == id)
-                    .map(|entry| entry.handle.clone())
-                    .or_else(|| {
-                        projection
-                            .roster
-                            .values()
-                            .find(|entry| entry.session == id)
-                            .map(|entry| entry.handle.clone())
-                    })
-                    .ok_or_else(|| {
-                        HostError::Internal(format!(
-                            "archived session handle for `{id}` is missing"
-                        ))
-                    })
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(hya_tool::ArchiveReceipt {
-            handle: target.handle,
-            session: child,
-            cancelled_turn: archived.cancelled_turn,
-            descendants,
-        })
+        supervisor
+            .archive_member_for_user(root, &child.to_string())
+            .await
+            .map_err(map_core_err)
     }
 
     // Adapter: removed in CHR-47.
