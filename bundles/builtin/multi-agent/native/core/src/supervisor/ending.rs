@@ -173,6 +173,7 @@ pub(crate) async fn commit_ending(
             report_mail: channels,
             check_gate,
             expected_work,
+            usage: handoff.usage,
         },
     )
     .await?;
@@ -595,6 +596,7 @@ impl Supervisor {
                 report_mail: false,
                 check_gate: false,
                 expected_work: None,
+                usage: None,
             },
         )
         .await?;

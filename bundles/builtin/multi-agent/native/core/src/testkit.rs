@@ -748,7 +748,11 @@ impl HostModelCaller for FakeHost {
             reasoning: None,
             tool_calls: Vec::new(),
             finish_reason: hya_proto::FinishReason::Stop,
-            usage: None,
+            usage: Some(hya_proto::TokenUsage {
+                input: 30,
+                output: 7,
+                ..hya_proto::TokenUsage::default()
+            }),
         })
     }
 

@@ -585,6 +585,8 @@ pub struct Archive {
     pub check_gate: bool,
     /// Cursor and work observed before preparing the handoff.
     pub expected_work: Option<(u64, Option<ResidentWorkProjection>)>,
+    /// Serving model and usage of the handoff's model call.
+    pub usage: Option<(hya_proto::ModelRef, hya_proto::TokenUsage)>,
 }
 
 /// Result of [`finalize`].
@@ -760,6 +762,19 @@ pub async fn finalize(
                 })
                 .into_event(root),
             ));
+            if let Some((model, tokens)) = &archive.usage {
+                events.push((
+                    claim.actor_id,
+                    Event::UsageRecorded {
+                        session: claim.actor_id,
+                        message: None,
+                        step: None,
+                        model: model.clone(),
+                        purpose: hya_proto::UsagePurpose::Compaction,
+                        tokens: *tokens,
+                    },
+                ));
+            }
             events.push((
                 claim.actor_id,
                 Fact::HandoffCommitted(HandoffCommitted {

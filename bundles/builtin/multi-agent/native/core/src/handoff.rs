@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use hya_proto::{
     Message, MessageId, ModelRef, Part, PartId, PartProjection, Projection, Role, SessionId,
-    UsagePurpose,
+    TokenUsage, UsagePurpose,
 };
 use hya_runtime_abi::{HostRuntime, ModelCallRequest};
 
@@ -94,6 +94,9 @@ pub struct TerminalHandoff {
     pub doc: String,
     /// Whether deterministic projection fallback produced this document.
     pub degraded: bool,
+    /// Serving model and usage of the handoff's model call, billed to the
+    /// member session as `compaction` usage.
+    pub usage: Option<(ModelRef, TokenUsage)>,
 }
 
 /// Build the request message vector for model-backed terminal handoff generation:
@@ -277,6 +280,7 @@ pub async fn generate_terminal_handoff(
             generation: 1,
             doc: degraded_handoff_doc(None, &[]),
             degraded: true,
+            usage: None,
         };
     };
     let previous = handoff_projection(&projection);
@@ -296,13 +300,18 @@ pub async fn generate_terminal_handoff(
         json_schema: None,
         purpose: Some(UsagePurpose::Compaction),
     };
-    if let Ok(reply) = runtime.model_caller().complete(request, cancel).await
+    let reply = runtime.model_caller().complete(request, cancel).await.ok();
+    let usage = reply
+        .as_ref()
+        .and_then(|reply| Some((reply.model.clone(), reply.usage?)));
+    if let Some(reply) = reply
         && !reply.text.trim().is_empty()
     {
         return TerminalHandoff {
             generation,
             doc: reply.text,
             degraded: false,
+            usage,
         };
     }
     let unread = unread_handoff_mail(runtime, session).await;
@@ -310,6 +319,7 @@ pub async fn generate_terminal_handoff(
         generation,
         doc: degraded_handoff_doc(Some(&projection), &unread),
         degraded: true,
+        usage,
     }
 }
 
@@ -327,12 +337,14 @@ pub async fn degraded_terminal_handoff(
                 generation,
                 doc: degraded_handoff_doc(Some(&projection), &unread),
                 degraded: true,
+                usage: None,
             }
         }
         Err(_) => TerminalHandoff {
             generation: 1,
             doc: degraded_handoff_doc(None, &[]),
             degraded: true,
+            usage: None,
         },
     }
 }

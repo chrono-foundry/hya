@@ -381,6 +381,12 @@ async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() 
     let (written, deterministic) = (handoff(members[0].session), handoff(members[1].session));
     assert_eq!((written.doc.as_str(), written.degraded), ("HANDOFF", false));
     assert!(deterministic.degraded);
+    // The handoff call is billed to the member it wrote for.
+    let billed = |session| host.fold(session).session.usage.total().rounds;
+    assert_eq!(
+        (billed(members[0].session), billed(members[1].session)),
+        (1, 0)
+    );
     supervisor.stop(FinishCause::Shutdown).await;
 }
 
