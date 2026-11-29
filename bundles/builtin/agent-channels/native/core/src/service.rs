@@ -142,8 +142,7 @@ impl AgentChannelsService {
             agent_type,
             mode: SubagentMode::Transient,
         };
-        let env = append_extension(runtime, root, event, actor_claim).await?;
-        let _ = runtime.event_bus().publish(env);
+        append_extension(runtime, root, event, actor_claim).await?;
         Ok(MAIN_HANDLE.to_string())
     }
 
@@ -342,7 +341,7 @@ impl AgentChannelsService {
         drop(unread);
         drop(projection);
         if cursor < inbox_len {
-            let env = append_extension(
+            append_extension(
                 runtime,
                 root,
                 ExtensionEvent::MailConsumed {
@@ -353,7 +352,6 @@ impl AgentChannelsService {
                 actor_claim,
             )
             .await?;
-            let _ = runtime.event_bus().publish(env);
             if showed_all_unread && let Some(mark) = mark {
                 crate::team_contract::mail_consumed(runtime, session, mark, incoming);
             }
