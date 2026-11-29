@@ -15,8 +15,7 @@ use crate::support::{members, team};
 
 #[tokio::test]
 async fn nested_spawn_reaches_root_tree_and_registers_two_generations_in_roster() {
-    // `hya-scout` reads with `hya/coding-extras` tools.
-    let mut h = Harness::with_bundles(&["hya/coding-extras"]).await;
+    let mut h = Harness::new().await;
     let grandchild_directive = h
         .provider
         .script(vec![Round::unfinished("grandchild idle")]);

@@ -570,7 +570,17 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
     let injected = injected_tool_ids(policy, partitions, &selected);
     selected.tool.extend(injected);
     for reference in &view.deny {
-        let hit = resolve_global_reference(policy, reference, partitions)?;
+        let hit = match resolve_global_reference(policy, reference, partitions) {
+            Ok(hit) => hit,
+            // A Harness resource this composition does not register leaves
+            // nothing to deny: a deny never requires its tool's bundle.
+            Err(BundleError::UnknownResourceReference { .. })
+                if names_no_harness_resource(reference, partitions) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         match hit.kind {
             "tool" => {
                 if let Some(candidate) = partitions
@@ -614,6 +624,31 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
         });
     }
     Ok(selected)
+}
+
+/// Whether `reference` is a well-formed `harness:{tool,skill,mcp}/<name>` that
+/// no candidate of any kind answers to, by its canonical name, short name, or
+/// alias (an alias or another kind's spelling of a present resource is still
+/// an unknown reference, not an absent one).
+fn names_no_harness_resource(reference: &str, partitions: &CandidatePartitions) -> bool {
+    let Some((kind, name)) = reference
+        .strip_prefix("harness:")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    matches!(kind, "tool" | "skill" | "mcp")
+        && !name.is_empty()
+        && [&partitions.tool, &partitions.skill, &partitions.mcp]
+            .into_iter()
+            .flat_map(|candidates| candidates.iter())
+            .all(|(id, candidate)| {
+                id.strip_prefix("harness:")
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_none_or(|(_, canonical)| canonical != name)
+                    && candidate.short_name() != name
+                    && candidate.aliases().iter().all(|alias| alias != name)
+            })
 }
 
 /// Ids of the `view.inject` tools to add to `policy`'s view: each one in the

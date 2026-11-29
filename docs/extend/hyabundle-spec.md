@@ -485,6 +485,8 @@ resource_view:
 You are a read-only codebase scout. Return concise findings with `path:line` evidence.
 ```
 
+`resource_view.allow` and `advertise` entries must name a resource the agent's plane holds when the view is built; a missing one fails the agent. A `resource_view.deny` entry of the form `harness:{tool,skill,mcp}/<name>` that names nothing in the current composition is satisfied as is, so a deny never requires the bundle that registers its tool: `hya-scout` denies `harness:tool/apply_patch` and resolves with `hya/coding-extras` disabled. A deny naming a present resource by an alias or under the wrong kind, a malformed reference, or an unknown short name still fails.
+
 ### 4.5 Skill & Command Descriptors
 
 - **Skill (`skills/<skill-id>/SKILL.md`):** YAML frontmatter (`name`, `description`) plus Markdown body; maximum 256 KiB per file.
