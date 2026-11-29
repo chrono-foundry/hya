@@ -216,9 +216,14 @@ async fn a_superseded_reader_cannot_advance_the_inbox_cursor() {
     let superseded = h.claim_epoch(child).await;
     output(&h.tool("archive", json!({"target": handle})).await);
     h.archived(&handle).await;
-    let next = h.provider.script(vec![Round::unfinished("second episode")]);
+    // Hold the revived member inside its turn: at rest, its episode
+    // acknowledges its inbox and would race the reads below.
+    let gate = Arc::new(Gate::default());
+    let next = h.provider.script(vec![
+        Round::unfinished("second episode").gated(gate.clone()),
+    ]);
     h.mail(&handle, next).await.unwrap();
-    answered(&h, child, "second episode").await;
+    gate.arrived().await;
     let current = h.claim_epoch(child).await;
     // The member's own post leaves its inbox past its cursor.
     send(&h.engine, child, "^", "status up").await.unwrap();
@@ -253,6 +258,8 @@ async fn a_superseded_reader_cannot_advance_the_inbox_cursor() {
     )
     .await;
     let after_fresh = consumed(&h.engine.replay(h.root).await.unwrap(), &handle);
+    gate.release();
+    answered(&h, child, "second episode").await;
     h.shutdown().await;
     assert!(current > superseded, "{current} > {superseded}");
     assert!(stale.is_err(), "{stale:?}");
