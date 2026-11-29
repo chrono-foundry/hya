@@ -75,8 +75,11 @@ impl Told {
     };
 }
 
+/// One process's run deadline and unbudgeted job registry; a native bundle's
+/// copy of this crate reads the host's through [`adopt`].
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct ProcessDeadline {
+pub struct ProcessDeadline {
     deadline: OnceLock<RunDeadline>,
     unbudgeted: BackgroundJobs,
     override_count: AtomicUsize,
@@ -239,12 +242,19 @@ pub struct BackgroundJobGuard {
 }
 
 /// This copy's cell, for the loader to hand to a bundle.
-pub(crate) fn cell() -> &'static ProcessDeadline {
+#[doc(hidden)]
+#[must_use]
+pub fn cell() -> &'static ProcessDeadline {
     &DEADLINE
 }
 
 /// Read the host's cell from now on (in a bundle's copy, once at load).
-pub(crate) fn adopt(host: &'static ProcessDeadline) {
+///
+/// # Panics
+///
+/// Panics when this copy already adopted a host cell.
+#[doc(hidden)]
+pub fn adopt(host: &'static ProcessDeadline) {
     assert!(HOST.set(host).is_ok(), "host deadline adopted twice");
 }
 

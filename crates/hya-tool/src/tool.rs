@@ -29,6 +29,21 @@ pub fn is_reserved_kernel_tool(name: &str) -> bool {
     RESERVED_KERNEL_TOOLS.contains(&name)
 }
 
+/// Source files of this crate whose types cross the Native ABI v2 boundary
+/// (every file a [`ToolCtx`] field type, or a type such a field holds, lives
+/// in); `hya-runtime-abi` hashes them into its lockstep digest.
+#[doc(hidden)]
+pub const NATIVE_ABI_SOURCES: &[&[u8]] = &[
+    include_bytes!("tool.rs"),
+    include_bytes!("handle/plane.rs"),
+    include_bytes!("handle/router.rs"),
+    include_bytes!("deadline.rs"),
+    include_bytes!("skill.rs"),
+    include_bytes!("permission.rs"),
+    include_bytes!("interaction.rs"),
+    include_bytes!("nested.rs"),
+];
+
 /// Registry rejected a registration because the name (or alias) is already taken
 /// or permanently reserved by the kernel.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -98,10 +113,9 @@ impl ErasedPlane {
 
 /// Type-indexed container of optional domain planes attached to [`ToolCtx`].
 ///
-/// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Extension bundles and
-/// host adapters attach domain planes (such as
-/// [`crate::ProjectActivityPlane`], agent rosters, or [`ParentSession`])
-/// without coupling [`ToolCtx`] to domain subsystems (ADR-0039).
+/// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Host adapters attach
+/// planes by type (such as [`ParentSession`]) so tools can read host state
+/// that [`ToolCtx`] does not name (ADR-0039).
 #[derive(Clone, Default)]
 pub struct ExtensionPlanes {
     planes: Option<Arc<BTreeMap<String, Arc<ErasedPlane>>>>,
