@@ -582,7 +582,7 @@ hya bundle install --project -y ./my-bundle.hyabundle
 ```
 
 - **`hya bundle pack <source-dir> <output.hyabundle>`:** Validates the manifest and resource closure and writes a deterministic public `.hyabundle` archive.
-- **`hya bundle verify [--strict] [--protocol-smoke] <package-or-dir>`:** Accepts either a source directory or a `.hyabundle` file. `--strict` enforces schema, descriptor, and secret-hygiene checks; `--protocol-smoke` spawns JS process bundles in an isolated temp copy, sends `initialize`, verifies declared `tools`/`hooks`/`apis` parity, and sends `shutdown`.
+- **`hya bundle verify [--strict] [--protocol-smoke] <package-or-dir>`:** Accepts either a source directory or a `.hyabundle` file. `--strict` enforces SemVer and publisher identity, descriptor checks (no tool or hook descriptor may be an empty `{}` placeholder, whatever the manifest's form), MCP placeholder rules, skill and command bounds, and a secret scan of the manifest (`bundle.yaml` or `bundle.hya.md`), agent prompts, text resources, and a source directory's `config.example.yml`; `--protocol-smoke` spawns JS process bundles in an isolated temp copy, sends `initialize`, verifies declared `tools`/`hooks`/`apis` parity, and sends `shutdown`.
 
 ---
 
@@ -644,7 +644,7 @@ scripts/bundle-ci/
 
 ### 8.1 `builtin-bundles` Workflow (`.github/workflows/builtin-bundles.yml`)
 
-Scoped strictly to `bundles/builtin/**` (plus bundle core/loader crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
+Scoped strictly to `bundles/builtin/**` (plus the bundle core, loader, and tooling crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
 
 1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (15 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
 2. **`validate`** — runs `scripts/bundle-ci/verify.mjs` static schema and descriptor validation across all 21 built-in bundles.

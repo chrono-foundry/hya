@@ -12,9 +12,8 @@ pub mod agent_model_config;
 pub mod agent_model_control;
 /// Provider credential files under `~/.config/hya/auth/`.
 pub mod auth;
-/// Per-bundle `config.yml` location, environment contract, and scope resolver.
-pub mod bundle_admin;
 mod bundle_cli;
+/// Per-bundle `config.yml` location, environment contract, and scope resolver.
 pub mod bundle_config;
 mod bundle_install;
 /// SQLite registry and install types for user bundles.

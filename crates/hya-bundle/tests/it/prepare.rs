@@ -5,10 +5,12 @@
 
 use hya_bundle::{
     BundleCatalog, BundleError, BundleSource, HandoffPolicy, PreparedCatalog, SourceFile,
-    inspect_public_package, prepare_package, write_public_package,
+    inspect_public_package, package_closure, prepare_package,
 };
 use hya_version::VERSION;
 use sha2::{Digest, Sha256};
+
+use crate::support::closure_archive;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -747,8 +749,8 @@ fn agent_set_determinism_private_flag_and_rejections() {
         prepared.bytes(),
         prepare_package(second).expect("second").bytes()
     );
-    let pkg = write_public_package(&first).expect("pkg");
-    assert_eq!(pkg, write_public_package(&first).expect("pkg2"));
+    let pkg = closure_archive(&first);
+    assert_eq!(pkg, closure_archive(&first));
     let inspected = inspect_public_package(&pkg).expect("inspect");
     assert_eq!(prepared.bytes(), inspected.bytes());
     let decoded = PreparedCatalog::decode(inspected.bytes(), inspected.digest()).expect("decode");
@@ -773,8 +775,7 @@ fn agent_set_determinism_private_flag_and_rejections() {
     let priv_src = src("[{id: worker, role: subagent, private: true}]", "");
     let priv_prep = prepare_package(priv_src.clone()).expect("priv");
     assert_ne!(pub_prep.digest(), priv_prep.digest());
-    let priv_ins =
-        inspect_public_package(&write_public_package(&priv_src).expect("pkg")).expect("ins");
+    let priv_ins = inspect_public_package(&closure_archive(&priv_src)).expect("ins");
     assert!(
         PreparedCatalog::decode(priv_ins.bytes(), priv_ins.digest())
             .expect("dec")
@@ -968,7 +969,7 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
     assert_eq!(prep.bundles()[0].extensions().len(), 1);
     assert_eq!(prep.bundles()[0].hooks().len(), 2);
     PreparedCatalog::decode(prep.bytes(), prep.digest()).expect("decode");
-    write_public_package(&proc_src).expect("package");
+    package_closure(&proc_src).expect("package");
     // The legacy core goal and loop hook names are gone; their bundles
     // declare `hya/goal:evaluate` and `hya/loop:*` points instead.
     for (hooks, accepted) in [
@@ -1048,7 +1049,7 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
         dylib
     );
     assert_eq!(
-        inspect_public_package(&write_public_package(&lib_src).expect("pkg"))
+        inspect_public_package(&closure_archive(&lib_src))
             .expect("ins")
             .bytes(),
         lib_prep.bytes()
@@ -1078,7 +1079,7 @@ fn library_and_process_extensions_sort_by_local_id_and_admit_router_hooks() {
         ["runtime", "types"],
     );
     assert_eq!(
-        inspect_public_package(&write_public_package(&src).expect("pkg"))
+        inspect_public_package(&closure_archive(&src))
             .expect("ins")
             .bytes(),
         prep.bytes()

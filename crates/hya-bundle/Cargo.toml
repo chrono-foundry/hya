@@ -16,7 +16,11 @@ hya-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
-sevenz-rust2 = { workspace = true, features = ["compress"] }
+sevenz-rust2 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 base64 = { workspace = true }
+
+[dev-dependencies]
+# The tests encode archives the way the bundle tooling writer does.
+sevenz-rust2 = { workspace = true, features = ["compress"] }

@@ -180,7 +180,7 @@ impl BundleConfigResolver {
 /// or one of its lock/temporary siblings. Such paths are never part of a
 /// project bundle's sources, closure, or content fingerprint.
 #[must_use]
-pub(crate) fn is_bundle_config_entry(relative: &str) -> bool {
+pub fn is_bundle_config_entry(relative: &str) -> bool {
     relative == BUNDLE_CONFIG_FILE_NAME
         || relative
             .strip_prefix('.')

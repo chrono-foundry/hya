@@ -17,6 +17,7 @@ semver = "1"
 tempfile = "3"
 agent-client-protocol = { version = "=5.6.1", features = ["stdio"] }
 hya-bundle = { workspace = true }
+hya-bundle-tooling = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-version = { workspace = true }
 hya-api = { workspace = true }
@@ -28,7 +29,6 @@ hya-server = { workspace = true }
 hya-proto = { workspace = true }
 hya-app = { workspace = true }
 hya-sdk = { workspace = true }
-hya-plugin-claude = { workspace = true }
 hya-updater = { workspace = true }
 hya-relay = { workspace = true }
 tokio-stream = { workspace = true }

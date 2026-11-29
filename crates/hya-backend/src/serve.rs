@@ -409,6 +409,7 @@ async fn prepare_server_with_store(
         .await?
         .with_yolo(yolo);
     emit_startup_mark("runtime_resolved", None);
+    let selection = config.settings.builtin_bundles().clone();
     let engine = hya_app::ServerEngine::build(store, config).await?;
     let mut lock = if has_file_store {
         db_lock::owned_metadata(db)?
@@ -416,7 +417,11 @@ async fn prepare_server_with_store(
         None
     };
     emit_startup_mark("engine_built", None);
-    let runtime = engine.assemble(hosts.clone())?;
+    let runtime = engine
+        .assemble(hosts.clone())?
+        .with_bundle_control(Arc::new(
+            hya_bundle_tooling::admin::BundleManager::with_selection(selection),
+        ));
     if yolo {
         eprintln!("hya: --yolo on serve auto-approves ALL tool actions for any client (RCE risk)");
     }

@@ -54,13 +54,23 @@ pub fn is_downgrade(incoming: &str, installed: &str) -> bool {
     }
 }
 
+/// Where an install lands, which decides the rules [`plan_install`] applies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InstallScope {
+pub enum InstallScope {
+    /// The user registry: the merged catalog must validate, and a
+    /// same-version content change always conflicts.
     User,
+    /// A `.hya/bundles` directory: the caller validates the catalog
+    /// ([`validate_install_catalog`]), and overwrite replaces a same-version
+    /// content change.
     Project,
 }
 
-pub(crate) fn check_reserved_agents(
+/// Refuse an incoming bundle that claims one of `reserved_agent_ids`.
+///
+/// # Errors
+/// [`BundleRegistryError::BundleAgentIdReserved`] for the first such agent.
+pub fn check_reserved_agents(
     incoming: &Bundle,
     reserved_agent_ids: &[&str],
 ) -> Result<(), BundleRegistryError> {
@@ -76,7 +86,11 @@ pub(crate) fn check_reserved_agents(
 }
 
 /// Plan against the readable installations. Each scope supplies its own content digest.
-pub(crate) fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
+///
+/// # Errors
+/// A downgrade, namespace conflict, or same-version content conflict the
+/// policy refuses, or (user scope) a merged catalog that does not validate.
+pub fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     installed: impl Iterator<Item = (&'a Bundle, &'a D)> + Clone,
     incoming: &Bundle,
     incoming_digest: &D,
@@ -150,7 +164,12 @@ pub(crate) fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     Ok(BundleInstallPlan { action, displaced })
 }
 
-pub(crate) fn validate_install_catalog<'a>(
+/// Validate the catalog `installed` becomes after an install: without
+/// `replaced_id` and the `displaced` ids, plus `incoming`.
+///
+/// # Errors
+/// The resulting catalog does not validate.
+pub fn validate_install_catalog<'a>(
     installed: impl Iterator<Item = &'a Bundle>,
     replaced_id: Option<&str>,
     displaced: &[String],

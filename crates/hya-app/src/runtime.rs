@@ -1245,7 +1245,6 @@ pub struct ServerEngine {
     agent: Arc<AgentSpec>,
     default_agent: Option<String>,
     pure: bool,
-    builtin_selection: hya_bundle::BuiltinBundleSelection,
     use_core_commands: bool,
     pending_discovery: Vec<config::PendingCatalogDiscovery>,
     kinds: Arc<ProviderKinds>,
@@ -1286,7 +1285,6 @@ impl ServerEngine {
             agent,
             default_agent: runtime.default_agent,
             pure: runtime.pure,
-            builtin_selection,
             use_core_commands,
             pending_discovery: runtime.pending_discovery,
             kinds: runtime.kinds,
@@ -1304,9 +1302,6 @@ impl ServerEngine {
         let provider_manager = crate::ProviderManager::new(Arc::clone(&engine), self.kinds);
         let state = hya_server::AppState::new(engine, self.agent)
             .with_provider_control(Arc::new(provider_manager.clone()))
-            .with_bundle_control(Arc::new(
-                crate::bundle_admin::BundleManager::with_selection(self.builtin_selection),
-            ))
             .with_question_requests(questions)
             .with_mcp_control(self.built.mcp_control())
             .with_agent_model_control(Arc::new(self.built.agent_model_control()))
@@ -1325,6 +1320,8 @@ impl ServerEngine {
 }
 
 /// Full application runtime shared by the daemon and in-process servers.
+/// Assembled without bundle control; the host attaches one with
+/// [`ServerRuntime::with_bundle_control`].
 #[must_use]
 pub struct ServerRuntime {
     built: BuiltSessionEngine,
@@ -1342,6 +1339,14 @@ impl ServerRuntime {
     /// Attach the host's relay before building a server from this state.
     pub fn with_relay_host(mut self, relay: hya_server::RelayHost) -> Self {
         self.state = self.state.with_relay_host(relay);
+        self
+    }
+
+    /// Attach the host's bundle management (`ListBundles`, `InstallBundle`,
+    /// `UninstallBundle`, `SetBundleEnabled`). Without it those routes answer
+    /// `BUNDLE_CONTROL_UNAVAILABLE`.
+    pub fn with_bundle_control(mut self, control: Arc<dyn hya_server::BundleControl>) -> Self {
+        self.state = self.state.with_bundle_control(control);
         self
     }
 
@@ -1411,6 +1416,8 @@ pub struct HyaRuntime {
 
 impl HyaRuntime {
     /// Open the store, resolve providers, build the engine, and install the HTTP router.
+    /// The router has no bundle control, so the four bundle routes answer
+    /// `BUNDLE_CONTROL_UNAVAILABLE`.
     ///
     /// When `force_offline` is set, uses only [`offline_router`]. Otherwise loads
     /// config via [`resolve_runtime`]. `yolo` forces Danger permissions and logs

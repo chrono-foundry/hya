@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog};
 
 pub use crate::bundle_install::{
-    BundleInstallAction, BundleInstallPlan, NamespaceInstallPolicy, is_downgrade,
+    BundleInstallAction, BundleInstallPlan, InstallScope, NamespaceInstallPolicy,
+    check_reserved_agents, is_downgrade, plan_install, validate_install_catalog,
 };
-use crate::bundle_install::{InstallScope, check_reserved_agents, plan_install};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, Sqlite, Transaction};
 

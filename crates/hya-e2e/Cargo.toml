@@ -29,6 +29,7 @@ tokio-util = { workspace = true }
 [dev-dependencies]
 # integration tests may use unwrap
 hya-bundle = { path = "../hya-bundle" }
+hya-bundle-tooling = { path = "../hya-bundle-tooling" }
 # p43 hostile-storage E2E: external SQLite lock setup and read-only disk replay
 hya-store = { path = "../hya-store" }
 sqlx = { workspace = true }

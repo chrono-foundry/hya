@@ -47,7 +47,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-tool-loader`** | One native load path for every bundle, first-party or installed (`load_native_bundle`: `load_v2` beside the executable or `load_v2_from_path` from a package): verifies the lockstep ABI v2 digest, bridges the Tokio runtime and deadline cell, collects provider kinds only from a bundle that declares the `providers` capability, and registers the exported tools from the bundle's own `resources.tools` descriptors. Core tests load no first-party library. |
 | **`hya-provider`** | Provider contract (`Provider`, `Protocol`, `ProviderKinds`, `ProviderAuthFlow`), router, preflight, the one HTTP+SSE transport and model-list discovery loop, OpenAI-compatible Chat, scripted `FakeProvider`, and offline `DevProvider`; the other wires (Anthropic, Gemini, OpenAI Responses/Codex, Grok Build) are provider kinds registered by `bundles/builtin/provider-*`. |
 | **`hya-store`** | SQLite WAL v2 persistence (`format_version = 2`): `schema_meta`, `event_log`, `projection_snapshot`, `project`/`project_root`, generic `bundle_state` (CAS KV), generic `bundle_claim` (fenced leases), `pending_resume`, `saved_permission`, `file_blob`, and `<db>.runtime-owner.lock`. Fails fast on unmigrated v1 databases. |
-| **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, `BundleCatalog`, and loader for the 21 trusted built-in bundles. First-party knowledge is data only (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES`, and `PRESET_BUNDLES`, the immutable presets an installed bundle cannot replace); no channel templates (they are `hya/agent-channels` assets). |
+| **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, the public package reader (`read_public_package`) and the declared closure a package holds (`package_closure`), `BundleCatalog`, and loader for the 21 trusted built-in bundles. First-party knowledge is data only (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES`, and `PRESET_BUNDLES`, the immutable presets an installed bundle cannot replace); no channel templates (they are `hya/agent-channels` assets). |
 | **`hya-child-io`** | Bounded NDJSON line framing and async I/O task tracking shared by MCP and plugin child processes. |
 | **`hya-mcp`** | MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
 | **`hya-plugin`** | Out-of-process NDJSON JSON-RPC 2.0 plugin host, hook chain dispatcher, permission bridge, and `host/capability` handler. |
@@ -61,7 +61,8 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-migration`** | Standalone offline v1-to-v2 migration & SHA-256 rollback CLI (`bin/hya-migration`) for `sessions.db`, `config.yaml`, `tui.toml`, `tui.json`, `.hya/bundles/`, and `registry.sqlite3` (see **[Migrating v1 to v2](../guide/migration-v1-to-v2.md)**). |
 | **`hya-relay`** | Standalone `hya.relay.v1` protocol, `RelayLink` parser, `Noise_NKpsk0` tunnel, stateless room `proxy`, and gRPC + WebSocket client/server bindings. |
 | **`hya-updater`** | Standalone release updater embedding `scripts/hya-install.sh` for `hya update`. |
-| **`hya-backend`** | Unified `hya` CLI binary: global `--bare`/`--pure`, subcommand dispatch (`exec`, `-p`, `loop`, `workflow`, `serve`, `bundle`, `relay`, `acp`), detached daemon manager (`daemon.rs`), and Bun TUI/WebUI process supervisor (`frontend.rs`). |
+| **`hya-bundle-tooling`** | Offline bundle tooling: the deterministic package writer, staging of untrusted packages, install/remove/enable administration and listings (`BundleManager`, the server's `BundleControl`), and the `hya bundle` CLI. Only `hya-backend` and repository tooling depend on it. |
+| **`hya-backend`** | Unified `hya` CLI binary: global `--bare`/`--pure`, subcommand dispatch (`exec`, `-p`, `loop`, `workflow`, `serve`, `bundle` through `hya-bundle-tooling`, `relay`, `acp`), detached daemon manager (`daemon.rs`), and Bun TUI/WebUI process supervisor (`frontend.rs`). |
 | **`hya-e2e`** | Process-level E2E test harness (Track P: real `hya` binary + scripted `FakeLlm`, registered in `matrix.toml`). |
 | **`xtask`** | Developer CLI for `gen-api`, `gen-relay`, `gen-plugin`, `package-bundle`, `matrix-check`, benchmarks, and `release-rehearsal`. |
 
@@ -79,6 +80,7 @@ flowchart BT
     Bundles["bundles/builtin/* (11 native ABI v2 cdylibs · 3 static · 1 TUI v2)"]
     App["hya-app (Composition · HostRuntime · Code Mode)"]
     Surface["hya-server · hya-sdk · hya-migration · hya-relay · hya-updater"]
+    Tooling["hya-bundle-tooling (package writer · install admin · hya bundle CLI)"]
     CLI["hya-backend (bin/hya)"]
 
     Planes --> Foundation
@@ -88,7 +90,8 @@ flowchart BT
     Engine --> Kernel & Sidecars
     App --> Engine & Sidecars
     Surface --> Engine & Foundation
-    CLI --> App & Surface
+    Tooling --> App & Surface
+    CLI --> App & Surface & Tooling
 ```
 
 ---
@@ -109,6 +112,7 @@ flowchart BT
 | SQLite v2 tables, migrations, locks, `bundle_state`/`bundle_claim`, or event batching | `crates/hya-store` |
 | Offline v1-to-v2 migration or SHA-256 rollback | `crates/hya-migration` |
 | `.hyabundle` `schema_version: 2` manifest parsing or validation | `crates/hya-bundle` |
+| `hya bundle …` (pack, verify, install, remove, list), package writing, or what the server's bundle management routes do | `crates/hya-bundle-tooling` |
 | `*.hya.md` Workflow syntax or DAG compilation | `bundles/builtin/workflow/native/core` (`src/compile/`) |
 | Single-agent turn loops or extension host wiring | `crates/hya-engine` |
 | `config.yaml` v2 loading, per-bundle `config.yml`, OAuth, or Project catalog refresh | `crates/hya-app` |

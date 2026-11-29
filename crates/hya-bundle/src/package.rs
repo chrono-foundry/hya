@@ -1,20 +1,15 @@
 use crate::prepare::normalize_source_path;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Cursor;
 
 use crate::{BundleError, BundleSource, PreparedCatalog, SourceFile, prepare_package};
 use sevenz_rust2::{
-    ArchiveEntry, ArchiveReader, ArchiveReaderOptions, ArchiveWriter, EncoderConfiguration,
-    EncoderMethod, Error as ArchiveError, Password,
+    ArchiveReader, ArchiveReaderOptions, EncoderMethod, Error as ArchiveError, Password,
 };
-use sha2::{Digest, Sha256};
 
 const PUBLIC_MAGIC: &[u8; 6] = &[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c];
-const PUBLIC_PACKAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// The largest public package archive the reader accepts, in bytes.
+pub const PUBLIC_PACKAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const PUBLIC_MANIFEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PUBLIC_MANIFEST_MAX_BYTES_USIZE: usize = 64 * 1024 * 1024;
 const PUBLIC_EXPANDED_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -26,250 +21,12 @@ const WINDOWS_ATTRIBUTE_DEVICE: u32 = 0x40;
 const WINDOWS_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const UNIX_FILE_TYPE_MASK: u32 = 0o170000;
 const UNIX_REGULAR_FILE_TYPE: u32 = 0o100000;
-const STAGING_DIRECTORY_PREFIX: &str = "hya-bundle-stage-";
-const STAGING_BUILDING_PREFIX: &str = "hya-bundle-building-";
-const STAGED_PACKAGE_FILE_NAME: &str = "package";
-
-static NEXT_STAGED_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 /// Detected on-disk package format for a `.hyabundle` (or staged) byte stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageFormat {
     /// Public 7z archive (`PUBLIC_MAGIC`); expands to a prepareable source closure.
     PublicV1,
-}
-
-/// Result of expanding and preparing a public package archive.
-#[derive(Debug)]
-pub struct PublicPackageInspection {
-    /// Catalog produced by prepare over the archive's declared closure.
-    pub prepared: PreparedCatalog,
-    /// The archive's source files (the declared closure prepare consumed),
-    /// sorted by path. Paths are validated relative `/`-separated names.
-    pub files: Vec<SourceFile>,
-    /// SHA-256 of the raw package bytes before expansion.
-    pub source_digest: [u8; 32],
-}
-
-/// Exclusive, locked copy of a package under a staging root for safe inspection.
-///
-/// On drop, the staged file and directory are removed. Callers that fail mid-copy
-/// or mid-inspect still clean up via `Drop` unless another process holds the lock
-/// (see [`cleanup_orphaned_staging`]).
-pub struct StagedPackage {
-    directory: PathBuf,
-    file_path: PathBuf,
-    file: Option<File>,
-}
-
-/// Remove abandoned `hya-bundle-stage-*` directories under `staging_root`.
-///
-/// Only directories that contain a lone staged `package` file **and** whose
-/// package file can be exclusively locked are deleted. Live staging held by
-/// another process (`WouldBlock`) is left alone. Missing `staging_root` is a
-/// no-op success.
-pub fn cleanup_orphaned_staging(staging_root: &Path) -> Result<(), BundleError> {
-    let entries = match fs::read_dir(staging_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io_error(staging_root, error)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|error| io_error(staging_root, error))?;
-        let directory = entry.path();
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(STAGING_DIRECTORY_PREFIX) {
-            continue;
-        }
-        let directory_metadata =
-            fs::symlink_metadata(&directory).map_err(|error| io_error(&directory, error))?;
-        if !directory_metadata.file_type().is_dir() {
-            continue;
-        }
-        let Some(file_path) = lone_staged_package_file(&directory)? else {
-            continue;
-        };
-
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&file_path)
-            .map_err(|error| io_error(&file_path, error))?;
-        match file.try_lock() {
-            Ok(()) => {
-                drop(file);
-                fs::remove_file(&file_path).map_err(|error| io_error(&file_path, error))?;
-                fs::remove_dir(&directory).map_err(|error| io_error(&directory, error))?;
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(io_error(&file_path, error)),
-        }
-    }
-    Ok(())
-}
-
-/// Copy `source_path` into an exclusive staging directory under `staging_root`.
-///
-/// Steps: create `staging_root` if needed → create a unique building directory →
-/// create a mode-`0o600` `package` file → lock it → rename building dir to the
-/// final stage name → stream-copy source bytes (enforcing the public archive
-/// size cap) → return the locked [`StagedPackage`].
-///
-/// **On failure:** partial building directories are removed when file create fails;
-/// a returned `StagedPackage` still owns cleanup on drop. A crash mid-copy can
-/// leave a locked or unlocked stage directory; call
-/// [`cleanup_orphaned_staging`] at process start to reclaim unlocked orphans.
-/// Does not mutate the original `source_path`.
-pub fn stage_package(
-    source_path: &Path,
-    staging_root: &Path,
-) -> Result<StagedPackage, BundleError> {
-    fs::create_dir_all(staging_root).map_err(|error| io_error(staging_root, error))?;
-    let (building_directory, directory) = create_staging_directories(staging_root)?;
-    let file_path = building_directory.join(STAGED_PACKAGE_FILE_NAME);
-    let file = match OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&file_path)
-    {
-        Ok(file) => file,
-        Err(error) => {
-            let _ = fs::remove_dir(&building_directory);
-            return Err(io_error(&file_path, error));
-        }
-    };
-    let mut staged = StagedPackage {
-        directory: building_directory,
-        file_path,
-        file: Some(file),
-    };
-    let staged_path = staged.file_path.clone();
-    staged
-        .file_mut()?
-        .set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|error| io_error(&staged_path, error))?;
-
-    staged.lock()?;
-    staged.publish(directory)?;
-
-    let mut source = File::open(source_path).map_err(|error| io_error(source_path, error))?;
-    let staged_path = staged.file_path.clone();
-    copy_source_to_staging(&mut source, staged.file_mut()?, source_path, &staged_path)?;
-    Ok(staged)
-}
-
-impl StagedPackage {
-    /// Read and prepare a staged public package, deleting the stage on success or failure.
-    pub fn inspect(mut self) -> Result<PublicPackageInspection, BundleError> {
-        let (bytes, source_digest) = self.read_staged_bytes()?;
-        let (prepared, files) = read_public_package(&bytes)?;
-        Ok(PublicPackageInspection {
-            prepared,
-            files,
-            source_digest,
-        })
-    }
-
-    fn file_mut(&mut self) -> Result<&mut File, BundleError> {
-        let file_path = self.file_path.clone();
-        self.file.as_mut().ok_or_else(|| {
-            io_error(
-                &file_path,
-                std::io::Error::other("staged file handle is closed"),
-            )
-        })
-    }
-
-    fn lock(&mut self) -> Result<(), BundleError> {
-        let file_path = self.file_path.clone();
-        match self.file_mut()?.try_lock() {
-            Ok(()) => Ok(()),
-            Err(TryLockError::WouldBlock) => Err(io_error(
-                &file_path,
-                std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "new staged package file is locked",
-                ),
-            )),
-            Err(TryLockError::Error(error)) => Err(io_error(&file_path, error)),
-        }
-    }
-
-    fn publish(&mut self, directory: PathBuf) -> Result<(), BundleError> {
-        match fs::symlink_metadata(&directory) {
-            Ok(_) => {
-                return Err(io_error(
-                    &directory,
-                    std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "staged package directory already exists",
-                    ),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(&directory, error)),
-        }
-
-        let building_directory = self.directory.clone();
-        fs::rename(&building_directory, &directory).map_err(|error| io_error(&directory, error))?;
-        self.directory = directory;
-        self.file_path = self.directory.join(STAGED_PACKAGE_FILE_NAME);
-        Ok(())
-    }
-
-    fn read_staged_bytes(&mut self) -> Result<(Vec<u8>, [u8; 32]), BundleError> {
-        let file_path = self.file_path.clone();
-        let file = self.file_mut()?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| io_error(&file_path, error))?;
-
-        let mut bytes = Vec::new();
-        let mut digest = Sha256::new();
-        let mut total = 0_usize;
-        let mut buffer = [0_u8; 8 * 1024];
-        loop {
-            let read = file
-                .read(&mut buffer)
-                .map_err(|error| io_error(&file_path, error))?;
-            if read == 0 {
-                break;
-            }
-            let next_total = total
-                .checked_add(read)
-                .ok_or(BundleError::PackageLimitExceeded {
-                    limit: "archive bytes",
-                })?;
-            if next_total > PUBLIC_PACKAGE_MAX_BYTES {
-                return Err(BundleError::PackageLimitExceeded {
-                    limit: "archive bytes",
-                });
-            }
-            let chunk = buffer.get(..read).ok_or_else(|| {
-                io_error(
-                    &file_path,
-                    std::io::Error::other("staged file read exceeded buffer"),
-                )
-            })?;
-            digest.update(chunk);
-            bytes.extend_from_slice(chunk);
-            total = next_total;
-        }
-
-        Ok((bytes, digest.finalize().into()))
-    }
-}
-
-impl Drop for StagedPackage {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.file_path);
-        let _ = fs::remove_dir(&self.directory);
-    }
 }
 
 /// Recognize the supported public 7z package format.
@@ -284,80 +41,71 @@ pub fn detect_package_format(bytes: &[u8]) -> Result<PackageFormat, BundleError>
     }
 }
 
-/// Write a validated source tree as a deterministic public `.hyabundle` archive.
-///
-/// Only the manifest and files referenced by the prepared payload are emitted.
-/// Entries are sorted by normalized path and use the fixed COPY codec with no
-/// archive metadata, so repeated writes of identical source bytes are equal.
+/// The declared closure of `source`: its manifest plus every file the
+/// prepared payload references (agent prompts and resource sources), with
+/// normalized paths, sorted by path. A public package holds exactly these
+/// files: [`read_public_package`] rejects an archive whose files differ.
 ///
 /// # Errors
 ///
-/// Returns a typed preparation or archive error when the source is invalid or
-/// the archive cannot be encoded.
-pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleError> {
+/// The source does not prepare, repeats a normalized path, or lacks a
+/// referenced file.
+pub fn package_closure(source: &BundleSource) -> Result<Vec<SourceFile>, BundleError> {
     let prepared = prepare_package(source.clone())?;
-    let (_, source_files) = source.clone().into_parts();
-    let mut source_files_by_path = BTreeMap::new();
-    for file in source_files {
+    let (_, files) = source.clone().into_parts();
+    let mut by_path = BTreeMap::new();
+    for file in files {
         let (path, bytes) = file.into_parts();
         let path = normalize_source_path("public-package", &path)?;
-        if source_files_by_path.insert(path.clone(), bytes).is_some() {
+        if by_path.insert(path.clone(), bytes).is_some() {
             return Err(BundleError::DuplicateSourcePath {
                 source_name: "public-package".to_string(),
                 path,
             });
         }
     }
-    let mut paths = BTreeSet::new();
-    if source_files_by_path.contains_key("bundle.yaml") {
-        paths.insert("bundle.yaml".to_string());
+    let manifest = if by_path.contains_key("bundle.yaml") {
+        "bundle.yaml"
     } else {
-        paths.insert("bundle.hya.md".to_string());
-    }
-    for bundle in prepared.bundles() {
-        for agent in bundle.agents() {
-            if let Some(prompt_source) = &agent.prompt_source {
-                paths.insert(prompt_source.clone());
-            }
-        }
-        for resource in bundle
-            .tools()
-            .iter()
-            .chain(bundle.skills())
-            .chain(bundle.commands())
-            .chain(bundle.mcp())
-            .chain(bundle.hooks())
-            .chain(bundle.extensions())
-        {
-            paths.insert(resource.source_path.clone());
-        }
-    }
-
-    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).map_err(map_archive_error)?;
-    writer.set_encrypt_header(false);
-    writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::COPY)]);
-    for path in paths {
-        let bytes =
-            source_files_by_path
-                .get(&path)
+        "bundle.hya.md"
+    };
+    closure_paths(&prepared, manifest)
+        .into_iter()
+        .map(|path| {
+            let bytes = by_path
+                .remove(&path)
                 .ok_or_else(|| BundleError::MissingReference {
                     bundle_id: "public-package".to_string(),
                     path: path.clone(),
                 })?;
-        writer
-            .push_archive_entry(
-                ArchiveEntry::new_file(&path),
-                Some(Cursor::new(bytes.as_slice())),
-            )
-            .map_err(map_archive_error)?;
-    }
-    writer
-        .finish()
-        .map(|output| output.into_inner())
-        .map_err(|error| BundleError::Io {
-            path: "public-package".to_string(),
-            detail: error.to_string(),
+            Ok(SourceFile::new(path, bytes))
         })
+        .collect()
+}
+
+/// `manifest` plus every path the prepared payload references.
+fn closure_paths(prepared: &PreparedCatalog, manifest: &str) -> BTreeSet<String> {
+    let mut paths = BTreeSet::from([manifest.to_string()]);
+    for bundle in prepared.bundles() {
+        paths.extend(
+            bundle
+                .agents()
+                .iter()
+                .filter_map(|agent| agent.prompt_source.clone()),
+        );
+        paths.extend(
+            bundle
+                .tools()
+                .iter()
+                .chain(bundle.skills())
+                .chain(bundle.commands())
+                .chain(bundle.mcp())
+                .chain(bundle.hooks())
+                .chain(bundle.extensions())
+                .map(|resource| resource.source_path.clone()),
+        );
+    }
+    paths
 }
 
 /// Strictly validates, decodes, and prepares an untrusted public package.
@@ -371,8 +119,14 @@ pub fn inspect_public_package(bytes: &[u8]) -> Result<PreparedCatalog, BundleErr
 }
 
 /// [`inspect_public_package`] that also returns the archive's source files:
-/// exactly the declared closure prepare consumed, sorted by path.
-fn read_public_package(bytes: &[u8]) -> Result<(PreparedCatalog, Vec<SourceFile>), BundleError> {
+/// exactly the declared closure prepare consumed ([`package_closure`]), sorted
+/// by path.
+///
+/// # Errors
+/// The same as [`inspect_public_package`].
+pub fn read_public_package(
+    bytes: &[u8],
+) -> Result<(PreparedCatalog, Vec<SourceFile>), BundleError> {
     if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
         return Err(BundleError::PackageLimitExceeded {
             limit: "archive bytes",
@@ -626,31 +380,12 @@ fn read_public_package(bytes: &[u8]) -> Result<(PreparedCatalog, Vec<SourceFile>
 
     source_files.sort_by(|left, right| left.path().cmp(right.path()));
     let prepared = prepare_package(BundleSource::new("public-package", source_files.clone()))?;
-    let mut prepared_paths = BTreeSet::new();
-    if archive_paths.contains("bundle.yaml") {
-        prepared_paths.insert("bundle.yaml".to_string());
+    let manifest = if archive_paths.contains("bundle.yaml") {
+        "bundle.yaml"
     } else {
-        prepared_paths.insert("bundle.hya.md".to_string());
-    }
-    for bundle in prepared.bundles() {
-        for agent in bundle.agents() {
-            if let Some(prompt_source) = &agent.prompt_source {
-                prepared_paths.insert(prompt_source.clone());
-            }
-        }
-        for resource in bundle
-            .tools()
-            .iter()
-            .chain(bundle.skills())
-            .chain(bundle.commands())
-            .chain(bundle.mcp())
-            .chain(bundle.hooks())
-            .chain(bundle.extensions())
-        {
-            prepared_paths.insert(resource.source_path.clone());
-        }
-    }
-    if prepared_paths != archive_paths {
+        "bundle.hya.md"
+    };
+    if closure_paths(&prepared, manifest) != archive_paths {
         return Err(BundleError::UnsafePackage);
     }
     Ok((prepared, source_files))
@@ -671,109 +406,6 @@ fn valid_public_archive_path(path: &str) -> bool {
         return false;
     }
     segments.all(|segment| !segment.is_empty() && segment != "." && segment != "..")
-}
-
-fn create_staging_directories(staging_root: &Path) -> Result<(PathBuf, PathBuf), BundleError> {
-    loop {
-        let sequence = NEXT_STAGED_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-        let directory = staging_root.join(format!(
-            "{STAGING_DIRECTORY_PREFIX}{}-{sequence}",
-            std::process::id(),
-        ));
-        match fs::symlink_metadata(&directory) {
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(&directory, error)),
-        }
-        let building_directory = staging_root.join(format!(
-            "{STAGING_BUILDING_PREFIX}{}-{sequence}",
-            std::process::id(),
-        ));
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&building_directory) {
-            Ok(()) => {
-                if let Err(error) =
-                    fs::set_permissions(&building_directory, fs::Permissions::from_mode(0o700))
-                {
-                    let _ = fs::remove_dir(&building_directory);
-                    return Err(io_error(&building_directory, error));
-                }
-                return Ok((building_directory, directory));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(io_error(&building_directory, error)),
-        }
-    }
-}
-
-fn lone_staged_package_file(directory: &Path) -> Result<Option<PathBuf>, BundleError> {
-    let mut entries = fs::read_dir(directory).map_err(|error| io_error(directory, error))?;
-    let Some(entry) = entries.next() else {
-        return Ok(None);
-    };
-    let entry = entry.map_err(|error| io_error(directory, error))?;
-    match entries.next() {
-        None => {}
-        Some(Ok(_)) => return Ok(None),
-        Some(Err(error)) => return Err(io_error(directory, error)),
-    }
-
-    let name = entry.file_name();
-    if name.to_str() != Some(STAGED_PACKAGE_FILE_NAME) {
-        return Ok(None);
-    }
-    let file_path = entry.path();
-    let metadata = fs::symlink_metadata(&file_path).map_err(|error| io_error(&file_path, error))?;
-    if !metadata.file_type().is_file() {
-        return Ok(None);
-    }
-    Ok(Some(file_path))
-}
-
-fn copy_source_to_staging(
-    source: &mut File,
-    staged: &mut File,
-    source_path: &Path,
-    staged_path: &Path,
-) -> Result<(), BundleError> {
-    let mut total = 0_usize;
-    let mut buffer = [0_u8; 8 * 1024];
-    loop {
-        let read = source
-            .read(&mut buffer)
-            .map_err(|error| io_error(source_path, error))?;
-        if read == 0 {
-            return Ok(());
-        }
-        let next_total = total
-            .checked_add(read)
-            .ok_or(BundleError::PackageLimitExceeded {
-                limit: "archive bytes",
-            })?;
-        if next_total > PUBLIC_PACKAGE_MAX_BYTES {
-            return Err(BundleError::PackageLimitExceeded {
-                limit: "archive bytes",
-            });
-        }
-        let chunk = buffer.get(..read).ok_or_else(|| {
-            io_error(
-                source_path,
-                std::io::Error::other("source file read exceeded buffer"),
-            )
-        })?;
-        staged
-            .write_all(chunk)
-            .map_err(|error| io_error(staged_path, error))?;
-        total = next_total;
-    }
-}
-
-fn io_error(path: &Path, error: std::io::Error) -> BundleError {
-    BundleError::Io {
-        path: path.display().to_string(),
-        detail: error.to_string(),
-    }
 }
 
 fn map_archive_error(error: ArchiveError) -> BundleError {

@@ -102,7 +102,7 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
         ],
     );
     let pkg = root.join("tui-panel.hyabundle");
-    std::fs::write(&pkg, hya_bundle::write_public_package(&src)?)?;
+    std::fs::write(&pkg, hya_bundle_tooling::write_public_package(&src)?)?;
 
     let basic = api
         .row("", "hya/basic-tui-components", "first_party")
