@@ -235,7 +235,7 @@ fn build_read_only_scope_snapshot(
             }
             dirs.sort();
             for dir in dirs {
-                let declared_id = hya_bundle::read_bundle_identity(&dir)
+                let declared_id = hya_bundle::read_bundle_identity_via_hook(&dir)
                     .ok()
                     .map(|(id, _)| id);
                 if declared_id
@@ -253,8 +253,8 @@ fn build_read_only_scope_snapshot(
                                 dir.display()
                             )
                         })?;
-                        let catalog =
-                            hya_bundle::prepare_package(source).map_err(|e| e.to_string())?;
+                        let catalog = hya_bundle::prepare_source_via_hook(source)
+                            .map_err(|e| e.to_string())?;
                         if catalog.bundles().len() != 1 {
                             return Err(format!(
                                 "project bundle {} must prepare to exactly one bundle",
@@ -473,7 +473,7 @@ mod tests {
                 b"[package]\nname = \"p\"\n".to_vec(),
             ));
         }
-        hya_bundle::prepare_package(BundleSource::new("test-bundle", files)).unwrap()
+        hya_bundle_prepare::prepare_package(BundleSource::new("test-bundle", files)).unwrap()
     }
 
     #[test]

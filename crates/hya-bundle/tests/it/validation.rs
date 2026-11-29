@@ -4,8 +4,8 @@
 
 use hya_bundle::{
     BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog, SourceFile,
-    prepare_package,
 };
+use hya_bundle_prepare::prepare_package;
 use sha2::{Digest, Sha256};
 
 fn agent_source(root: &str, bundle_id: &str, stable_id: &str, can_spawn: &[&str]) -> BundleSource {

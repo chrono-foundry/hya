@@ -33,6 +33,8 @@ pub fn first_party_catalogs() -> Result<Vec<PreparedCatalog>, CoreError> {
 pub fn first_party_catalogs_for(
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<Vec<PreparedCatalog>, CoreError> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     let mut catalogs = Vec::new();
     for identity in hya_bundle::FIRST_PARTY_BUNDLES {
         if !selection.is_enabled(identity) {
@@ -163,6 +165,8 @@ pub(crate) fn resolve_active_bundles_from(
     all_installed: Vec<PreparedCatalog>,
     disabled: BTreeSet<String>,
 ) -> Result<ActiveBundles, BundleError> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     let mut candidate_first_party = Vec::new();
     for &identity in hya_bundle::FIRST_PARTY_BUNDLES {
         if !selection.is_enabled(identity) || disabled.contains(identity) {
@@ -221,6 +225,8 @@ pub(crate) fn resolve_active_bundles_from(
 pub(crate) fn known_bundle_tools<'a>(
     installed: impl IntoIterator<Item = &'a PreparedCatalog>,
 ) -> Result<BTreeSet<String>, CoreError> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     let mut first_party = Vec::new();
     for identity in hya_bundle::FIRST_PARTY_BUNDLES {
         if let Some(catalog) = hya_bundle::first_party_bundle_optional(identity)
@@ -254,6 +260,8 @@ pub(crate) fn retain_satisfied<'a>(
     selection: &hya_bundle::BuiltinBundleSelection,
     third_party: Vec<&'a PreparedCatalog>,
 ) -> Result<(Vec<&'a PreparedCatalog>, Unsatisfied), BundleError> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     let mut first_party = Vec::new();
     for identity in selection.enabled_identities() {
         if let Some(catalog) = hya_bundle::first_party_bundle_optional(identity)? {
@@ -1049,7 +1057,7 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: acme }}\n{body}"
         );
-        hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
             id,
             vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)],
         ))

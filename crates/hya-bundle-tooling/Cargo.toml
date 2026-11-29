@@ -17,6 +17,7 @@ futures = { workspace = true }
 hya-api = { workspace = true }
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
+hya-bundle-prepare = { workspace = true }
 hya-engine = { workspace = true }
 hya-plugin-claude = { workspace = true }
 hya-proto = { workspace = true }

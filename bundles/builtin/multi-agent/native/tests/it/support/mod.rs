@@ -23,6 +23,7 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 /// lead (`hya-main`), and `extra`. Each native one is a dev-dependency, so its
 /// cdylib comes from the same Cargo invocation.
 pub fn settings(extra: &[&str]) -> hya_app::config::EngineSettings {
+    hya_bundle_prepare::install_source_preparer();
     let mut settings = hya_app::config::EngineSettings::default();
     settings.set_builtin_bundles(BuiltinBundleSelection {
         enable: [

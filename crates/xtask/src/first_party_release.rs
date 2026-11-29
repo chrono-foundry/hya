@@ -157,6 +157,35 @@ fn verify_package(package: &Path, identity: &str, version: &str) -> anyhow::Resu
     Ok(())
 }
 
+/// Derive the canonical ordered list of first-party native bundle crate names
+/// from [`FIRST_PARTY_BUNDLES`] and each bundle's `native/Cargo.toml`.
+pub(crate) fn first_party_native_bundle_crates(root: &Path) -> anyhow::Result<Vec<String>> {
+    let mut crates = Vec::new();
+    for identity in FIRST_PARTY_BUNDLES {
+        let name = identity
+            .strip_prefix("hya/")
+            .with_context(|| format!("first-party identity {identity} lacks hya/"))?;
+        let manifest = root
+            .join("bundles/builtin")
+            .join(name)
+            .join("native/Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&manifest)
+            .with_context(|| format!("read {}", manifest.display()))?;
+        let value: toml::Value =
+            toml::from_str(&text).with_context(|| format!("parse {}", manifest.display()))?;
+        let pkg_name = value
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .with_context(|| format!("{} missing [package].name", manifest.display()))?;
+        crates.push(pkg_name.to_owned());
+    }
+    Ok(crates)
+}
+
 /// Dynamic library suffix for `target`, or for the host when `None`.
 fn library_suffix(target: Option<&str>) -> &'static str {
     match target {
@@ -164,5 +193,103 @@ fn library_suffix(target: Option<&str>) -> &'static str {
         Some(target) if target.contains("apple") => ".dylib",
         Some(target) if target.contains("windows") => ".dll",
         Some(_) => ".so",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use super::first_party_native_bundle_crates;
+
+    fn extract_dash_p_packages(line: &str) -> BTreeSet<String> {
+        let mut pkgs = BTreeSet::new();
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "-p" {
+                pkgs.insert(pair[1].to_owned());
+            }
+        }
+        pkgs
+    }
+
+    #[test]
+    fn canonical_native_bundle_crate_inventory_matches_cargo_alias_and_workflows() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let canonical: BTreeSet<String> = first_party_native_bundle_crates(&root)
+            .expect("derive canonical native bundle crates")
+            .into_iter()
+            .collect();
+        assert!(
+            !canonical.is_empty(),
+            "expected at least one first-party native bundle crate"
+        );
+
+        // 1. `.cargo/config.toml` `build-hya` alias must match canonical set + `hya-backend`.
+        let cargo_cfg: toml::Value = toml::from_str(
+            &std::fs::read_to_string(root.join(".cargo/config.toml"))
+                .expect("read .cargo/config.toml"),
+        )
+        .expect("parse .cargo/config.toml");
+        let build_hya = cargo_cfg["alias"]["build-hya"]
+            .as_str()
+            .expect("alias.build-hya");
+        let mut alias_crates = extract_dash_p_packages(build_hya);
+        assert!(
+            alias_crates.remove("hya-backend"),
+            "build-hya must include -p hya-backend"
+        );
+        assert_eq!(
+            alias_crates, canonical,
+            ".cargo/config.toml build-hya drifted from canonical FIRST_PARTY_BUNDLES native crates"
+        );
+
+        // 2. `.github/workflows/release.yml` `--lib` cargo builds must match canonical set.
+        let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
+            .expect("read release.yml");
+        let mut release_crates = BTreeSet::new();
+        for line in release_yml.lines() {
+            if line.contains("cargo build") && line.contains("--lib") {
+                release_crates.extend(extract_dash_p_packages(line));
+            }
+        }
+        assert_eq!(
+            release_crates, canonical,
+            ".github/workflows/release.yml native --lib crate list drifted from canonical inventory"
+        );
+
+        // 3. `.github/workflows/ci.yml` `for stem in hya_hashline ...` loops must match canonical stems
+        //    (ignoring documented example bundle stems).
+        let canonical_stems: BTreeSet<String> = canonical
+            .iter()
+            .map(|name| name.replace('-', "_"))
+            .collect();
+        let ci_yml =
+            std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+        let mut checked_loops = 0usize;
+        for line in ci_yml.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("for stem in ")
+                && rest.contains("hya_hashline")
+            {
+                let items = rest.split(';').next().unwrap_or(rest);
+                let mut stems: BTreeSet<String> =
+                    items.split_whitespace().map(str::to_owned).collect();
+                stems.remove("hya_cli_driver_example");
+                stems.remove("hya_mini_agents_example");
+                assert_eq!(
+                    stems, canonical_stems,
+                    ".github/workflows/ci.yml native stem loop drifted from canonical inventory: {trimmed}"
+                );
+                checked_loops += 1;
+            }
+        }
+        assert!(
+            checked_loops >= 2,
+            "expected at least 2 native bundle stem loops in .github/workflows/ci.yml"
+        );
     }
 }

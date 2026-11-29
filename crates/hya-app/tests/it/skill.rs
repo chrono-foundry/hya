@@ -278,6 +278,7 @@ async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
 
 #[test]
 fn skill_tool_lives_in_core_not_multi_agent_and_registers_in_bare_runtime() {
+    hya_bundle_prepare::install_source_preparer();
     let full = hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
         .unwrap();
     assert_eq!(

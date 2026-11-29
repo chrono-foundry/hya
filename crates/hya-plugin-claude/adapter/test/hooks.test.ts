@@ -50,13 +50,21 @@ describe("parseClaudeHooks", () => {
     expect(hooks.groups["tool.execute.before"]?.[0]?.matcher).toBe("Read")
   })
 
-  test("maps SubagentStart to the declared hya/multi-agent:spawn point", () => {
+  test("maps manifest-declared hook_aliases to generic bundle hook points", () => {
     const hooks = parseClaudeHooks({
-      SubagentStart: [{ hooks: [{ type: "command", command: "true" }] }],
+      hook_aliases: {
+        CustomLifecycle: "acme/worker:spawn",
+      },
+      CustomLifecycle: [{ hooks: [{ type: "command", command: "true" }] }],
     })
-    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "hya/multi-agent:spawn" }])
-    expect(claudeHookPayload("hya/multi-agent:spawn", { session: "ses_parent" })["hook_event_name"])
-      .toBe("SubagentStart")
+    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "acme/worker:spawn" }])
+    expect(hooks.eventNames?.["acme/worker:spawn"]).toBe("CustomLifecycle")
+    expect(
+      claudeHookPayload("acme/worker:spawn", {
+        session: "ses_parent",
+        eventName: hooks.eventNames?.["acme/worker:spawn"],
+      })["hook_event_name"],
+    ).toBe("CustomLifecycle")
   })
 
   test("tolerates malformed documents", () => {

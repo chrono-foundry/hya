@@ -204,10 +204,14 @@ impl Generator {
                 );
             }
         }
-        // SessionId implements serde manually instead of deriving it.
+        // SessionId and Action implement serde manually as flat strings.
         generator.definitions.insert(
             "SessionId".to_owned(),
             "export type SessionId = string\n".to_owned(),
+        );
+        generator.definitions.insert(
+            "Action".to_owned(),
+            "export type Action = string\n".to_owned(),
         );
         Ok(generator)
     }

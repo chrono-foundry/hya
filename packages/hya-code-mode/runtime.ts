@@ -1,6 +1,5 @@
-// Self-contained hya plugin protocol v1 process; stdout is NDJSON only.
+// Self-contained hya plugin protocol v1 process for core Code Mode; stdout is NDJSON only.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
@@ -8,11 +7,6 @@ import vm from "node:vm";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 
 export interface ToolSchema { name: string; description: string; input_schema: Record<string, unknown>; }
-export const PERSONALITIES = {
-  workflow: { name: "workflow", plugin: "orchestrator", label: "Workflow", file: "orchestrator-script.js", tools: false },
-  run: { name: "run", plugin: "code-mode", label: "Script", file: "code-mode-script.js", tools: true },
-};
-type Personality = typeof PERSONALITIES[keyof typeof PERSONALITIES];
 export type Host = (method: string, params: Record<string, unknown>, signal: AbortSignal) => Promise<any>;
 export interface Options {
   timeout_ms: number;
@@ -40,7 +34,6 @@ export interface AgentInput {
   model?: string;
   effort?: string;
   timeout_secs?: number;
-  cache?: boolean;
 }
 export interface AgentResult {
   handle: string;
@@ -48,7 +41,6 @@ export interface AgentResult {
   status: "done" | "failed" | "cancelled" | "timeout";
   report: string;
   result: Record<string, unknown> | null;
-  cached?: true;
 }
 export interface TraceEntry {
   seq: number;
@@ -66,14 +58,11 @@ export interface TraceEntry {
   result?: Record<string, unknown> | null;
   state_before?: string | null;
   state_after?: string | null;
-  cached?: true;
-  source?: { handle: string; session: string; trace: string; seq: number };
   abandoned?: boolean;
-  archived?: boolean;
-  archive_error?: string;
 }
 export const DEFAULT_OPTIONS: Options = { timeout_ms: 1_800_000, max_output_chars: 3000 };
 const MAX_RESULT_CHARS = 4799;
+const SCRIPT_FILENAME = "code-mode-script.js";
 
 function record(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -171,7 +160,7 @@ export function buildJevRequest(config: JudgeConfig, input: ClassifyInput): Reco
         for (const text of question.criteria) string(text, `question ${id}.criteria`);
         return [id, question];
       default:
-        throw new Error(`question ${id}: unknown type ${question.type}`);
+        throw new Error(`question ${id}: unknown type ${String((question as { type?: unknown }).type)}`);
     }
   }));
   return { model: config.model, state: input.state, questions };
@@ -206,7 +195,7 @@ export function parseJevAnswers(body: unknown, questions: Record<string, Questio
   return { answers };
 }
 export async function classify(config: JudgeConfig | null, input: ClassifyInput, signal: AbortSignal, fetchImpl: typeof fetch = fetch) {
-  if (!config) throw new Error("No judge configured; set judge.api_key or judge.api_key_file in the bundle config.yml");
+  if (!config) throw new Error("No judge configured; set judge.api_key or judge.api_key_file in code-mode config.yml");
   const response = await fetchImpl(config.endpoint, {
     method: "POST",
     headers: { authorization: `Bearer ${config.apiKey}`, "content-type": "application/json" },
@@ -215,16 +204,6 @@ export async function classify(config: JudgeConfig | null, input: ClassifyInput,
   });
   if (!response.ok) throw new Error(`Jev request failed: HTTP ${response.status}`);
   return parseJevAnswers(await response.json(), input.questions);
-}
-
-const WORKER_AGENTS = ["orchestrator-scout", "orchestrator-runner", "orchestrator-editor"];
-
-export async function callHostTool(host: Host, name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<any> {
-  if (!["task", "wait", "archive", "read"].includes(name)
-    || (name === "read" && (typeof input.path !== "string" || !input.path.startsWith("channel://")))) {
-    throw new Error("A workflow can only call agents.run and models.classify; host calls are limited to worker coordination and channel reads");
-  }
-  return (await host("tool.call", { name, input }, signal)).output;
 }
 
 function parseAgentResult(report: string, requested?: Record<string, string>): Record<string, unknown> | null {
@@ -236,11 +215,10 @@ function parseAgentResult(report: string, requested?: Record<string, string>): R
   return record(value) && Object.keys(requested ?? {}).every((key) => Object.hasOwn(value, key)) ? value : null;
 }
 
-function prepareAgent(input: AgentInput, personality = PERSONALITIES.workflow) {
+function prepareAgentRequest(input: AgentInput) {
   if (!record(input)) throw new Error("agents.run requires an argument object");
   string(input.prompt, "agents.run prompt");
   const agent = string(input.agent, "agents.run agent");
-  if (!personality.tools && !WORKER_AGENTS.includes(agent)) throw new Error(`agents.run agent must be one of: ${WORKER_AGENTS.join(", ")}`);
   let prompt = input.prompt;
   if (input.result !== undefined) {
     if (!record(input.result)) throw new Error("agents.run result must map field names to descriptions");
@@ -252,65 +230,41 @@ function prepareAgent(input: AgentInput, personality = PERSONALITIES.workflow) {
   if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 0 || timeout > 1800) {
     throw new Error("agents.run timeout_secs must be in 0..=1800");
   }
-  if (input.cache !== undefined && typeof input.cache !== "boolean") throw new Error("agents.run cache must be a boolean");
   return {
-    timeout,
-    task: {
-      subagent_type: agent,
-      prompt,
-      description: input.description ?? input.prompt.slice(0, 80),
-      ...(input.model === undefined ? {} : { model: input.model }),
-      ...(input.effort === undefined ? {} : { effort: input.effort }),
-    },
+    agent,
+    prompt,
+    description: input.description ?? input.prompt.slice(0, 80),
+    timeout_secs: Math.ceil(timeout),
+    ...(input.model === undefined ? {} : { model: input.model }),
+    ...(input.effort === undefined ? {} : { effort: input.effort }),
   };
 }
 
-export async function runAgent(input: AgentInput, host: Host, signal: AbortSignal, onStarted?: (result: AgentResult) => void, startSignal = signal, personality = PERSONALITIES.workflow): Promise<AgentResult> {
-  const prepared = prepareAgent(input, personality);
-  const call = (name: string, args: Record<string, unknown>) => callHostTool(host, name, args, signal);
-  const task = await callHostTool(host, "task", { tasks: [prepared.task] }, startSignal);
-  startSignal.throwIfAborted();
-  const member = task.metadata.members[0];
-  const result: AgentResult = { handle: member.member, session: member.session, status: "timeout", report: "", result: null };
-  onStarted?.(result);
-  if (member.status !== "running") {
-    result.status = member.status === "done" || member.status === "completed" ? "done" : member.status === "cancelled" ? "cancelled" : "failed";
-    result.report = member.summary;
-    result.result = parseAgentResult(result.report, input.result);
-    return result;
-  }
-  const deadline = Date.now() + prepared.timeout * 1000;
-  for (;;) {
-    signal.throwIfAborted();
-    const wait = await call("wait", { targets: [result.handle], mode: "all", timeout_secs: Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) });
-    const metadata = wait.metadata;
-    const terminal = [...metadata.finished, ...(metadata.already_finished ?? [])].find((entry) => entry.handle === result.handle);
-    if (terminal) {
-      result.status = terminal.outcome === "done" ? "done" : terminal.outcome === "failed" ? "failed" : "cancelled";
-      const read = await call("read", { path: `channel://${terminal.channel ?? result.handle}` });
-      // Channel reads expose rendered text, not a structured report body.
-      result.report = read.output;
-      result.result = parseAgentResult(result.report, input.result);
-      return result;
-    }
-    if (metadata.running.some((entry) => entry.handle === result.handle && entry.state === "stopped_by_user")) {
-      result.status = "cancelled";
-      return result;
-    }
-    if (metadata.woke_by === "timeout" || Date.now() >= deadline) {
-      // Nothing can reach a worker after its call returned, so it must not keep running.
-      await call("archive", { target: result.handle, reason: "agents.run timed out" });
-      return result;
-    }
-    // Mail/stall wakes are not terminal; wait again within the same deadline.
-  }
+export async function runAgent(input: AgentInput, host: Host, signal: AbortSignal): Promise<AgentResult> {
+  const params = prepareAgentRequest(input);
+  const outcome = await host("agent.run", params, signal);
+  signal.throwIfAborted();
+  const status: AgentResult["status"] =
+    outcome.status === "done" || outcome.status === "failed" || outcome.status === "cancelled" || outcome.status === "timeout"
+      ? outcome.status
+      : "failed";
+  const report = typeof outcome.report === "string" ? outcome.report : "";
+  const session = typeof outcome.session === "string" ? outcome.session : "";
+  const handle = typeof outcome.handle === "string" ? outcome.handle : session;
+  return {
+    handle,
+    session,
+    status,
+    report,
+    result: parseAgentResult(report, input.result),
+  };
 }
 
 function toolIdentifier(name: string): string {
   return name.replace(/[^\p{ID_Continue}$\u200C\u200D]/gu, "_").replace(/^[^\p{ID_Start}_$]/u, "_");
 }
 function scriptLine(): number {
-  const match = new Error().stack?.match(/(?:orchestrator|code-mode)-script\.js:(\d+):\d+/);
+  const match = new Error().stack?.match(/code-mode-script\.js:(\d+):\d+/);
   if (!match) throw new Error("could not locate the script call site");
   return Number(match[1]);
 }
@@ -321,7 +275,7 @@ function wrapScript(script: string): string {
 }
 function located(error: unknown): string {
   const line = record(error) && typeof error.stack === "string"
-    ? error.stack.match(/(?:orchestrator|code-mode)-script\.js:(\d+)/)?.[1] : undefined;
+    ? error.stack.match(/code-mode-script\.js:(\d+)/)?.[1] : undefined;
   return line ? `${message(error)} (line ${line})` : message(error);
 }
 
@@ -332,7 +286,7 @@ const transpiler = new Bun.Transpiler({ loader: "js" });
 function syntaxDiagnostics(script: string): Diagnostic[] {
   const wrapped = wrapScript(script);
   try {
-    new vm.Script(wrapped, { filename: "code-mode-script.js" });
+    new vm.Script(wrapped, { filename: SCRIPT_FILENAME });
     return [];
   } catch (error) {
     // JSC runs the script, so it decides validity; Bun's parser locates and explains the error.
@@ -342,7 +296,6 @@ function syntaxDiagnostics(script: string): Diagnostic[] {
       transpiler.transformSync(wrapped);
     } catch (explained) {
       const errors: any[] = record(explained) && Array.isArray(explained.errors) ? explained.errors : [explained];
-      // Later errors are usually cascades of the first; Bun columns are 1-based.
       const first = errors.find((entry) => record(entry?.position));
       if (first) {
         const { line, column } = first.position;
@@ -357,7 +310,6 @@ interface Token { kind: "id" | "punct" | "string" | "other"; value: string; line
 const idStart = (code: number) => (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 95 || code === 36 || code > 127;
 const idPart = (code: number) => idStart(code) || (code >= 48 && code <= 57);
 const REGEX_AFTER_WORD = new Set(["return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "await", "yield"]);
-// Tokens of a script that JSC has accepted: enough to see calls and the keys of object literals.
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
   const templateBraces: number[] = [];
@@ -462,7 +414,6 @@ function opening(tokens: Token[], close: number): number {
   }
   return 0;
 }
-// Every name the script binds anywhere; over-collecting only suppresses diagnostics.
 function boundNames(tokens: Token[]): Set<string> {
   const names = new Set<string>();
   const collect = (from: number, to: number) => {
@@ -488,7 +439,6 @@ function boundNames(tokens: Token[]): Set<string> {
 }
 
 interface ObjectLiteral { keys: string[]; open: boolean; values: Map<string, Token> }
-// Top-level keys of the object literal at `start`; `open` when a spread or computed key hides some.
 function objectLiteral(tokens: Token[], start: number): ObjectLiteral {
   const end = closing(tokens, start);
   const literal: ObjectLiteral = { keys: [], open: false, values: new Map() };
@@ -501,7 +451,6 @@ function objectLiteral(tokens: Token[], start: number): ObjectLiteral {
       const value = tokens[index + 2];
       if (after.value === ":" && value?.kind === "string" && [",", "}"].includes(tokens[index + 3]?.value ?? "")) literal.values.set(token.value, value);
     }
-    // Skip to the next top-level comma.
     while (index < end && tokens[index].value !== ",") index = OPENERS[tokens[index].value] && tokens[index].kind === "punct" ? closing(tokens, index) + 1 : index + 1;
     index++;
   }
@@ -527,7 +476,7 @@ function nearest(name: string, candidates: string[]): string[] {
 }
 
 const UNAVAILABLE = new Set(["require", "import", "process", "Bun", "fetch", "setTimeout", "setInterval", "setImmediate", "Buffer", "module", "exports", "__dirname", "__filename"]);
-const AGENT_KEYS = ["agent", "prompt", "description", "result", "model", "effort", "timeout_secs", "cache"];
+const AGENT_KEYS = ["agent", "prompt", "description", "result", "model", "effort", "timeout_secs"];
 interface CallShape { keys: string[]; required: string[]; closed: boolean }
 function argumentDiagnostics(call: string, shape: CallShape, literal: ObjectLiteral, at: Token): Diagnostic[] {
   const found: Diagnostic[] = [];
@@ -543,23 +492,23 @@ function argumentDiagnostics(call: string, shape: CallShape, literal: ObjectLite
 }
 
 export interface CapabilityOptions {
-  multiAgent?: boolean;
+  agentRun?: boolean;
 }
-export function parseMultiAgentEnv(value: string | undefined): boolean | undefined {
+export function parseAgentRunEnv(value: string | undefined): boolean | undefined {
   if (value === undefined || !value.trim()) return undefined;
   const normalized = value.trim().toLowerCase();
   if (normalized === "1" || normalized === "true") return true;
   if (normalized === "0" || normalized === "false") return false;
   return undefined;
 }
-function multiAgentEnabled(personality: Personality, explicit?: boolean): boolean {
-  return personality.tools ? (explicit ?? true) : true;
+function agentRunEnabled(explicit?: boolean): boolean {
+  return explicit ?? false;
 }
 
-export function checkScript(script: string, schemas: ToolSchema[], personality: Personality, options: CapabilityOptions = {}): Diagnostic[] {
+export function checkScript(script: string, schemas: ToolSchema[], options: CapabilityOptions = {}): Diagnostic[] {
   const syntax = syntaxDiagnostics(script);
   if (syntax.length) return syntax;
-  const multiAgent = multiAgentEnabled(personality, options.multiAgent);
+  const canRunAgents = agentRunEnabled(options.agentRun);
   const tokens = tokenize(script);
   const bound = boundNames(tokens);
   const tools = new Map(schemas.map((schema) => [toolIdentifier(schema.name), schema]));
@@ -572,18 +521,15 @@ export function checkScript(script: string, schemas: ToolSchema[], personality: 
     if (previous?.value === "." && previous.kind === "punct") return;
     if (next?.value === ":" && (previous?.value === "{" || previous?.value === ",")) return;
     if (UNAVAILABLE.has(token.value) && !bound.has(token.value) && previous?.value !== "typeof") {
-      const reachable = personality.tools
-        ? multiAgent ? "tools.*, agents.run and models.classify" : "tools.* and models.classify"
-        : "agents.run and models.classify";
+      const reachable = canRunAgents ? "tools.*, agents.run and models.classify" : "tools.* and models.classify";
       at(token, `\`${token.value}\` is not available: a script has no modules, process, network or timers, and reaches the outside only through ${reachable}`);
       return;
     }
-    if (!multiAgent && (token.value === "agent" || token.value === "agents") && !bound.has(token.value) && previous?.value !== "typeof") {
-      at(token, `\`${token.value}\` is not available: \`hya/multi-agent\` is not loaded`);
+    if (!canRunAgents && (token.value === "agent" || token.value === "agents") && !bound.has(token.value) && previous?.value !== "typeof") {
+      at(token, `\`${token.value}\` is not available: child agent execution is not enabled`);
       return;
     }
     if (token.value === "tools" && !bound.has("tools")) {
-      if (!personality.tools) { at(token, "A workflow can only call agents.run and models.classify; `tools` is not available"); return; }
       const name = tokens[index + 2];
       if (next?.value !== "." || name?.kind !== "id") return;
       const schema = tools.get(name.value);
@@ -600,7 +546,7 @@ export function checkScript(script: string, schemas: ToolSchema[], personality: 
       }, literal, name));
       return;
     }
-    if (multiAgent && personality.tools && token.value === "agent" && !bound.has("agent") && next?.value === "(") {
+    if (canRunAgents && token.value === "agent" && !bound.has("agent") && next?.value === "(") {
       const literal = literalArgument(index + 1);
       if (literal) found.push(...argumentDiagnostics("agent", { keys: AGENT_KEYS, required: ["agent", "prompt"], closed: true }, literal, token));
       return;
@@ -608,12 +554,9 @@ export function checkScript(script: string, schemas: ToolSchema[], personality: 
     const method = tokens[index + 2];
     if (next?.value !== "." || method?.kind !== "id") return;
     const call = `${token.value}.${method.value}`;
-    if (call === "agents.run" && !bound.has("agents")) {
+    if (canRunAgents && call === "agents.run" && !bound.has("agents")) {
       const literal = literalArgument(index + 3);
-      if (!literal) return;
-      found.push(...argumentDiagnostics(call, { keys: AGENT_KEYS, required: ["agent", "prompt"], closed: true }, literal, method));
-      const agent = literal.values.get("agent");
-      if (agent && !personality.tools && !WORKER_AGENTS.includes(agent.value)) at(agent, `agents.run agent must be one of: ${WORKER_AGENTS.join(", ")}`);
+      if (literal) found.push(...argumentDiagnostics(call, { keys: AGENT_KEYS, required: ["agent", "prompt"], closed: true }, literal, method));
     }
     if (call === "models.classify" && !bound.has("models")) {
       const literal = literalArgument(index + 3);
@@ -636,7 +579,7 @@ export function renderDiagnostics(script: string, diagnostics: Diagnostic[]): st
   return `the script was checked before running and made no call; fix it and send it again:\n${shown.join("\n")}${more}`;
 }
 function traceLine(entry: TraceEntry): string {
-  const elapsed = entry.cached ? "0.0 s" : `${(entry.ms / 1000).toFixed(1)} s`;
+  const elapsed = `${(entry.ms / 1000).toFixed(1)} s`;
   let call: string;
   let result: string;
   switch (entry.kind) {
@@ -651,10 +594,7 @@ function traceLine(entry: TraceEntry): string {
         : `agents.run ${entry.input}`;
       const output = entry.output ? JSON.parse(entry.output) : undefined;
       result = entry.abandoned
-        ? entry.handle
-          ? `abandoned and ${entry.archived ? "archived" : `archive failed: ${entry.archive_error}`}, ${entry.handle}`
-          : "abandoned (start unknown)"
-        : entry.cached ? `cached from ${entry.source!.handle}`
+        ? "abandoned"
         : entry.ok ? `${output.status}, ${entry.handle}` : `error: ${entry.error}`;
       break;
     }
@@ -677,7 +617,6 @@ function traceLine(entry: TraceEntry): string {
 }
 
 export interface RunContext {
-  personality?: Personality;
   host: Host;
   session: string;
   call: string;
@@ -688,7 +627,7 @@ export interface RunContext {
   args?: Record<string, unknown>;
   stored?: string | null;
   saveAs?: string;
-  multiAgent?: boolean;
+  agentRun?: boolean;
 }
 export interface ScriptResult {
   ok: boolean;
@@ -696,7 +635,7 @@ export interface ScriptResult {
   traceFile: string;
   trace: TraceEntry[];
 }
-interface WorkflowMetadata {
+interface ScriptMetadata {
   name: string;
   description: string;
   saved_ms: number;
@@ -705,29 +644,19 @@ interface WorkflowMetadata {
   last_status: "completed" | "failed";
   last_error: string;
 }
-interface Observation extends AgentResult {
-  key: string;
-  state: string;
-  agent: string;
-  description: string;
-  prompt: string;
-  trace: string;
-  seq: number;
-  stored_ms: number;
-}
 const INPUT_FORMS = '{script: string, args?: object, save_as?: string}, {run: string, args?: object}, {list: true}, or {show: string}';
-class WorkflowInputError extends Error {}
-function workflowDirectory(context: RunContext): string {
-  return resolve(context.configDir!, "workflows");
+class ScriptInputError extends Error {}
+function scriptDirectory(context: RunContext): string {
+  return resolve(context.configDir!, "scripts");
 }
-function storedWorkflows(context: RunContext): WorkflowMetadata[] {
-  const directory = workflowDirectory(context);
+function storedScripts(context: RunContext): ScriptMetadata[] {
+  const directory = scriptDirectory(context);
   if (!existsSync(directory)) return [];
   return readdirSync(directory).filter((name) => name.endsWith(".json")).sort()
     .map((name) => JSON.parse(readFileSync(join(directory, name), "utf8")));
 }
-export async function executeWorkflow(input: unknown, context: RunContext): Promise<{ ok: boolean; output: string }> {
-  const invalid = () => new WorkflowInputError(`workflow input must be exactly one of ${INPUT_FORMS}`);
+export async function executeInput(input: unknown, context: RunContext): Promise<{ ok: boolean; output: string }> {
+  const invalid = () => new ScriptInputError(`run input must be exactly one of ${INPUT_FORMS}`);
   if (!record(input)) throw invalid();
   const keys = Object.keys(input);
   const inline = typeof input.script === "string" && keys.every((key) => ["script", "args", "save_as"].includes(key));
@@ -738,30 +667,29 @@ export async function executeWorkflow(input: unknown, context: RunContext): Prom
   if (Object.hasOwn(input, "args") && !record(input.args)) throw invalid();
   for (const key of ["save_as", "run", "show"]) {
     if (Object.hasOwn(input, key) && (typeof input[key] !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(input[key]))) {
-      throw new WorkflowInputError(`${key} must match ^[a-z0-9][a-z0-9-]{0,63}$; forms: ${INPUT_FORMS}`);
+      throw new ScriptInputError(`${key} must match ^[a-z0-9][a-z0-9-]{0,63}$; forms: ${INPUT_FORMS}`);
     }
   }
   if (list) {
-    const workflows = storedWorkflows(context).map(({ name, description, saved_ms, runs, last_status, last_error = "" }) => ({
+    const scripts = storedScripts(context).map(({ name, description, saved_ms, runs, last_status, last_error = "" }) => ({
       name, description, saved_ms, runs, last_status,
       ...(last_status === "failed" ? { last_error: truncate(last_error, 200) } : {}),
     }));
-    return { ok: true, output: `Stored workflows:\n${json(workflows)}` };
+    return { ok: true, output: `Stored scripts:\n${json(scripts)}` };
   }
   let script = input.script;
   if (stored || show) {
-    const workflows = storedWorkflows(context);
+    const scripts = storedScripts(context);
     const name = stored ? input.run : input.show;
-    const metadata = workflows.find((workflow) => workflow.name === name);
-    if (!metadata) throw new Error(`Unknown workflow: ${name}. Stored workflows: ${workflows.map((workflow) => workflow.name).join(", ") || "(none)"}`);
-    script = readFileSync(join(workflowDirectory(context), `${name}.js`), "utf8");
+    const metadata = scripts.find((entry) => entry.name === name);
+    if (!metadata) throw new Error(`Unknown script: ${name}. Stored scripts: ${scripts.map((entry) => entry.name).join(", ") || "(none)"}`);
+    script = readFileSync(join(scriptDirectory(context), `${name}.js`), "utf8");
     if (show) return { ok: true, output: json({ script, metadata }) };
   }
   return executeScript(script, { ...context, args: input.args ?? {}, stored: stored ? input.run : null, saveAs: input.save_as });
 }
 export async function executeScript(script: string, context: RunContext): Promise<ScriptResult> {
-  const personality = context.personality ?? PERSONALITIES.workflow;
-  const multiAgent = multiAgentEnabled(personality, context.multiAgent);
+  const canRunAgents = agentRunEnabled(context.agentRun);
   const started = Date.now();
   const component = (value: string) => encodeURIComponent(value).replaceAll(".", "%2E");
   const traceDir = resolve(context.configDir ?? tmpdir(), "traces", component(context.session));
@@ -770,10 +698,8 @@ export async function executeScript(script: string, context: RunContext): Promis
   const items: string[] = [];
   const logs: string[] = [];
   const trace: TraceEntry[] = [];
-  // Summaries use the complete values; trace record fields have their own 4000-char budget.
   const lines: string[] = [];
   const controller = new AbortController();
-  const agents = new Map<TraceEntry, { started: Promise<void>; controller: AbortController; input: string }>();
   let active = true;
   let failure: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -784,7 +710,6 @@ export async function executeScript(script: string, context: RunContext): Promis
   };
   const tracked = (kind: TraceEntry["kind"], name: string, run: (input: any, entry: TraceEntry) => Promise<any>) => (input: any, line: number) => {
     ensureActive();
-    // Snapshot input before crossing the host boundary or awaiting another call.
     const rawInput = json(input);
     const entry: TraceEntry = { seq: trace.length + 1, line, kind, name, input: truncate(rawInput, 4000), ok: false, started_ms: Date.now(), ms: 0, ...(kind === "agent" ? { result: null, state_before: null, state_after: null } : {}) };
     trace.push(entry);
@@ -802,7 +727,6 @@ export async function executeScript(script: string, context: RunContext): Promis
           entry.result = output.result;
         }
         entry.ms = Date.now() - entry.started_ms;
-        // Render before cutting JSON; large outputs need not be parseable after truncation.
         lines[index] = traceLine({ ...entry, input: rawInput, output: rawOutput });
         return output;
       } catch (error) {
@@ -814,7 +738,6 @@ export async function executeScript(script: string, context: RunContext): Promis
         throw error;
       }
     })();
-    // Unawaited failures must not crash the plugin after the script has returned.
     void pending.catch(() => {});
     return pending;
   };
@@ -824,14 +747,12 @@ export async function executeScript(script: string, context: RunContext): Promis
       timer = setTimeout(() => reject(new Error(`Script timed out after ${options.timeout_ms} ms`)), options.timeout_ms);
     });
     const run = async () => {
-      const schemas: ToolSchema[] = personality.tools ? (await context.host("tools.list", {}, controller.signal)).tools : [];
+      const schemas: ToolSchema[] = (await context.host("tools.list", {}, controller.signal)).tools;
       ensureActive();
-      const problems = checkScript(script, schemas, personality, { multiAgent });
+      const problems = checkScript(script, schemas, { agentRun: canRunAgents });
       if (problems.length) throw new Error(renderDiagnostics(script, problems));
       await new Promise<void>((resolveRun, rejectRun) => {
-        // A worker lets the parent enforce the deadline even for a CPU loop
-        // resumed after an await, outside vm.Script's synchronous timeout.
-        worker = new Worker(new URL(import.meta.url), { workerData: { script, args: context.args ?? {}, options, personality, schemas, multiAgent } });
+        worker = new Worker(new URL(import.meta.url), { workerData: { script, args: context.args ?? {}, options, schemas, agentRun: canRunAgents } });
         worker.on("error", rejectRun);
         worker.on("exit", (code) => { if (active) rejectRun(new Error(`Script worker exited with code ${code}`)); });
         worker.on("message", (event) => {
@@ -848,47 +769,16 @@ export async function executeScript(script: string, context: RunContext): Promis
                     if (!record(input)) throw new Error(`tools.${event.name} expects an argument object`);
                     return (await context.host("tool.call", { name: event.name, input }, controller.signal)).output;
                   case "agent": {
-                    if (!multiAgent) throw new Error("agent() / agents.run is not available: hya/multi-agent is not loaded");
-                    const prepared = prepareAgent(input, personality);
-                    const start = Promise.withResolvers<void>();
-                    const startController = new AbortController();
-                    agents.set(entry, { started: start.promise, controller: startController, input: json(input) });
-                    try {
-                      const before = (await context.host("workspace.state", {}, controller.signal)).state as string | null;
-                      ensureActive();
-                      entry.state_before = before;
-                      const key = createHash("sha256").update(json([before, input.agent, prepared.task.prompt, input.model ?? null, input.effort ?? null])).digest("hex");
-                      const memoDir = resolve(context.configDir ?? tmpdir(), "memo");
-                      const memoFile = join(memoDir, `${key}.json`);
-                      // A command can depend on, or change, what the state does not cover; a scout only reads files.
-                      const remember = input.agent === "orchestrator-scout" && input.cache !== false && before !== null;
-                      if (remember && existsSync(memoFile)) {
-                        const memo: Observation = JSON.parse(readFileSync(memoFile, "utf8"));
-                        if (memo.key === key && memo.state === before && memo.status === "done") {
-                          entry.cached = true;
-                          entry.source = { handle: memo.handle, session: memo.session, trace: memo.trace, seq: memo.seq };
-                          return { handle: memo.handle, session: memo.session, status: memo.status, report: memo.report, result: memo.result, cached: true };
-                        }
-                      }
-                      const result = await runAgent(input, context.host, controller.signal, (result) => {
-                        entry.handle = result.handle;
-                        entry.session = result.session;
-                        entry.result = result.result;
-                        start.resolve();
-                      }, startController.signal, personality);
-                      ensureActive();
-                      const after = (await context.host("workspace.state", {}, controller.signal)).state as string | null;
-                      ensureActive();
-                      entry.state_after = after;
-                      if (remember && after === before && result.status === "done") {
-                        const memo: Observation = { key, state: before, agent: input.agent, description: prepared.task.description, prompt: prepared.task.prompt, ...result, trace: traceFile, seq: entry.seq, stored_ms: Date.now() };
-                        mkdirSync(memoDir, { recursive: true });
-                        writeFileSync(memoFile, json(memo) + "\n");
-                      }
-                      return result;
-                    } finally {
-                      start.resolve();
-                    }
+                    if (!canRunAgents) throw new Error("agent() / agents.run is not available: child agent execution is not enabled");
+                    const before = (await context.host("workspace.state", {}, controller.signal)).state as string | null;
+                    ensureActive();
+                    entry.state_before = before;
+                    const result = await runAgent(input, context.host, controller.signal);
+                    ensureActive();
+                    const after = (await context.host("workspace.state", {}, controller.signal)).state as string | null;
+                    ensureActive();
+                    entry.state_after = after;
+                    return result;
                   }
                   case "classify":
                     if (context.judgeError) throw new Error(context.judgeError);
@@ -913,66 +803,36 @@ export async function executeScript(script: string, context: RunContext): Promis
     controller.abort(new Error(failure ?? "Script completed; outstanding calls abandoned"));
     await worker?.terminate();
   }
-  const abandonedAgents = [...agents].filter(([entry]) => entry.output === undefined && entry.error === undefined);
-  if (abandonedAgents.length) {
-    let grace: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        Promise.all(abandonedAgents.map(([, state]) => state.started)),
-        new Promise<void>((resolve) => { grace = setTimeout(resolve, 5000); }),
-      ]);
-    } finally {
-      clearTimeout(grace);
-      for (const [, state] of abandonedAgents) state.controller.abort();
-    }
-    await Promise.all(abandonedAgents.map(async ([entry, state]) => {
-      entry.abandoned = true;
-      if (entry.handle) {
-        try {
-          await callHostTool(context.host, "archive", { target: entry.handle, reason: "Workflow script ended while agents.run was pending" }, new AbortController().signal);
-          entry.archived = true;
-        } catch (error) {
-          entry.archived = false;
-          entry.archive_error = message(error);
-        }
-      }
-      entry.error = "Abandoned when the script ended";
-      entry.ms = Date.now() - entry.started_ms;
-      lines[entry.seq - 1] = traceLine({ ...entry, input: state.input });
-    }));
-  }
   for (const entry of trace) {
     if (entry.output === undefined && entry.error === undefined) {
+      entry.abandoned = true;
       entry.error = "Abandoned when the script ended";
       entry.ms = Date.now() - entry.started_ms;
-      // Inputs may be cut JSON; abandoned lines need no parsing.
       lines[entry.seq - 1] = `#${entry.seq} L${entry.line} ${entry.kind === "tool" ? `tools.${toolIdentifier(entry.name)}` : entry.name} -> abandoned, ${(entry.ms / 1000).toFixed(1)} s`;
     }
   }
   const status = failure === undefined ? "completed" : "failed";
   if (context.stored) {
-    const path = join(workflowDirectory(context), `${context.stored}.json`);
-    const metadata: WorkflowMetadata = JSON.parse(readFileSync(path, "utf8"));
+    const path = join(scriptDirectory(context), `${context.stored}.json`);
+    const metadata: ScriptMetadata = JSON.parse(readFileSync(path, "utf8"));
     writeFileSync(path, json({ ...metadata, runs: metadata.runs + 1, last_run_ms: Date.now(), last_status: status, last_error: failure ?? "" }) + "\n");
   }
   if (context.saveAs) {
-    const directory = workflowDirectory(context);
+    const directory = scriptDirectory(context);
     mkdirSync(directory, { recursive: true });
     const now = Date.now();
     const firstLine = script.split("\n")[0];
     const description = /^\s*\/\//.test(firstLine) && !/^\s*\/\/\s*@options\s*:/.test(firstLine)
       ? firstLine.replace(/^\s*\/\/\s?/, "").trim() : "";
     writeFileSync(join(directory, `${context.saveAs}.js`), script);
-    const metadata: WorkflowMetadata = { name: context.saveAs, description, saved_ms: now, runs: 1, last_run_ms: now, last_status: status, last_error: failure ?? "" };
+    const metadata: ScriptMetadata = { name: context.saveAs, description, saved_ms: now, runs: 1, last_run_ms: now, last_status: status, last_error: failure ?? "" };
     writeFileSync(join(directory, `${context.saveAs}.json`), json(metadata) + "\n");
   }
-  const header = `${personality.label}${context.stored ? ` ${context.stored}` : ""} ${status} in ${((Date.now() - started) / 1000).toFixed(1)} s`;
+  const header = `Script${context.stored ? ` ${context.stored}` : ""} ${status} in ${((Date.now() - started) / 1000).toFixed(1)} s`;
   const savedLine = context.saveAs ? `\nsaved as ${context.saveAs}` : "";
   const fullBody = [...items, ...(logs.length ? [`<console_output>\n${logs.join("\n")}\n</console_output>`] : [])].join("\n");
   const errorLine = failure === undefined ? "" : `\nScript error: ${failure}`;
-  const reused = trace.filter((entry) => entry.cached).length;
-  const reusedLine = reused ? `\nreused observations: ${reused}` : "";
-  const footer = `\n</trace>${reusedLine}\ntrace file: ${traceFile}`;
+  const footer = `\n</trace>\ntrace file: ${traceFile}`;
   const fullOutput = `${header}${savedLine}\n${fullBody}${errorLine}\n<trace>\n${lines.join("\n")}${footer}`;
   mkdirSync(traceDir, { recursive: true });
   writeFileSync(traceFile, [
@@ -982,7 +842,6 @@ export async function executeScript(script: string, context: RunContext): Promis
   ].map((value) => JSON.stringify(value)).join("\n") + "\n");
 
   let prefix = `${header}${savedLine}\n${truncate(fullBody, options.max_output_chars)}${truncate(errorLine, 1600)}\n<trace>\n`;
-  // Reserve trace space even if an unusually long config directory consumes the budget.
   prefix = truncate(prefix, Math.max(0, MAX_RESULT_CHARS - footer.length - 400));
   const available = Math.max(0, MAX_RESULT_CHARS - prefix.length - footer.length);
   let renderedTrace = lines.join("\n");
@@ -997,7 +856,7 @@ export async function executeScript(script: string, context: RunContext): Promis
 }
 
 async function runVMWorker(): Promise<void> {
-  const { script, args, options, personality, schemas, multiAgent = true }: { script: string; args: Record<string, unknown>; options: Options; personality: Personality; schemas: ToolSchema[]; multiAgent?: boolean } = workerData;
+  const { script, args, options, schemas, agentRun = false }: { script: string; args: Record<string, unknown>; options: Options; schemas: ToolSchema[]; agentRun?: boolean } = workerData;
   const port = parentPort!;
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   let sequence = 0;
@@ -1018,65 +877,57 @@ async function runVMWorker(): Promise<void> {
     void result.catch(() => {});
     return result;
   };
+  const tools = Object.create(null);
+  for (const schema of schemas) {
+    const name = toolIdentifier(schema.name);
+    if (Object.hasOwn(tools, name)) throw new Error(`tool identifier collision: ${name}`);
+    tools[name] = invoke("tool", schema.name);
+  }
   const globals: Record<string, unknown> = {
-    get tools(): never { throw new Error("A workflow can only call agents.run and models.classify"); },
     args,
+    tools,
+    ALL_TOOLS: schemas.map(({ name, description }) => ({ name, description })),
+    describeTool: (name: string) => schemas.find((schema) => schema.name === name),
     models: { classify: invoke("classify", "models.classify") },
     text: (value: unknown) => port.postMessage({ type: "text", value: typeof value === "string" ? value : json(value) }),
     console: { log: (...values: unknown[]) => port.postMessage({ type: "log", value: values.map((value) => typeof value === "string" ? value : json(value)).join(" ") }) },
   };
-  if (multiAgent) {
+  if (agentRun) {
     const runAgentCall = invoke("agent", "agents.run");
     globals.agents = { run: runAgentCall };
-    if (personality.tools) globals.agent = runAgentCall;
-  }
-  if (personality.tools) {
-    const tools = Object.create(null);
-    for (const schema of schemas) {
-      const name = toolIdentifier(schema.name);
-      if (Object.hasOwn(tools, name)) throw new Error(`tool identifier collision: ${name}`);
-      tools[name] = invoke("tool", schema.name);
-    }
-    Object.defineProperty(globals, "tools", { value: tools });
-    Object.assign(globals, {
-      ALL_TOOLS: schemas.map(({ name, description }) => ({ name, description })),
-      describeTool: (name: string) => schemas.find((schema) => schema.name === name),
-    });
+    globals.agent = runAgentCall;
   }
   const sandbox = vm.createContext(globals);
-  const compiled = new vm.Script(wrapScript(script), { filename: personality.file });
+  const compiled = new vm.Script(wrapScript(script), { filename: SCRIPT_FILENAME });
   const value = await compiled.runInContext(sandbox, { timeout: options.timeout_ms });
   if (value !== undefined) port.postMessage({ type: "text", value: typeof value === "string" ? value : json(value) });
   port.postMessage({ type: "done" });
 }
 
-export const INITIALIZE_RESULT = {
-  protocol_version: 1,
-  plugin: { id: "orchestrator", version: "1.0.0", kind: "bun" },
-  hooks: [],
-  skills: [],
-  tools: [{
-    name: "workflow",
-    description: "Orchestrate specialised workers and an optional judge with a traced JavaScript async-function body. Use {script, args?, save_as?}, {run, args?}, {list:true}, or {show:name}. Globals: args, agents.run (agent required: orchestrator-scout, orchestrator-runner, orchestrator-editor; a scout's answer on an unchanged workspace is remembered unless cache:false), models.classify, text, console.log. No local tools, imports, process, fetch, Bun, or timers. A first-line // @options: JSON comment sets timeout_ms (default 1800000, max 3000000) and max_output_chars (default 3000, max 3600). Scripts are saved even on failure for inspection and repair with show. Before anything runs, the script is checked for syntax errors and unavailable globals; one that fails the check makes no call, and the result names the line and column to fix.",
-    inputSchema: {
-      type: "object",
-      oneOf: [
-        { type: "object", properties: { script: { type: "string" }, args: { type: "object" }, save_as: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,63}$" } }, required: ["script"], additionalProperties: false },
-        { type: "object", properties: { run: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,63}$" }, args: { type: "object" } }, required: ["run"], additionalProperties: false },
-        { type: "object", properties: { list: { const: true } }, required: ["list"], additionalProperties: false },
-        { type: "object", properties: { show: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,63}$" } }, required: ["show"], additionalProperties: false },
-      ],
-    },
-  }],
-};
-
-export function initializeResult(personality: Personality, options: CapabilityOptions = {}) {
-  const multiAgent = multiAgentEnabled(personality, options.multiAgent);
-  const runDescription = multiAgent
-    ? "Run a JavaScript program that calls your other tools and can start worker agents. Only what the program outputs comes back to you, so one call can run several tools, run them in parallel, branch on their results, and filter or combine them before you read them.\n\nInput is one of: `{script, args?, save_as?}` runs a program (`save_as` stores it under a name, also when it fails); `{run, args?}` runs a stored program with new `args`; `{list: true}` lists stored programs; `{show: name}` returns a stored program's source and last error so you can repair it.\n\n`script` is the body of an async function: top-level `await` and `return` work. It has no file, network, import, or timer access; it reaches the outside only through these globals:\n\n- `args`: the `args` object of the call, or `{}`.\n- `await tools.<name>(args)` calls a tool with the arguments you would pass it directly and resolves to the tool's result value. A character of the tool name that cannot be part of a JavaScript identifier becomes `_`. File and shell tools resolve to an object such as `{title, output, metadata}` whose `output` is the text you would see when calling the tool directly. A failed or denied call rejects with an `Error` carrying the tool's error text; use `Promise.allSettled` to keep the results of the calls that succeed.\n- `ALL_TOOLS` is `[{name, description}]` for every tool the program can call. `describeTool(name)` returns `{name, description, input_schema}` or `undefined`.\n- `await agents.run({agent, prompt, description?, result?, model?, effort?, timeout_secs?, cache?})` starts one worker agent you may spawn and waits for its report; it resolves to `{handle, session, status, report, result}`. `result` maps field names to descriptions: the worker must end its report with a `RESULT: {...}` line holding those fields, which comes back parsed as `result` (or `null`). A worker gets 600 seconds unless you pass `timeout_secs` (at most 1800); one that runs out is stopped. Start several with `Promise.all`.\n- `await models.classify({state, questions})` asks the configured judge model typed questions (`bool`, `choice`, `score`) about `state`; it rejects when no judge is configured.\n- `text(value)` adds an item to the output (a string as is, anything else as JSON); `return value` does the same. `console.log(...)` adds a line to a separate console block.\n- An optional first line sets limits: `// @options: {\"timeout_ms\": 1800000, \"max_output_chars\": 3000}` (at most 3000000 and 3600).\n\nOutput longer than `max_output_chars` keeps only its start and end, so select what you need inside the program: slice file text, filter matches, summarise command output. The result ends with one trace line per tool, agent, or judge call (source line, call, arguments, outcome, time). Calls are real: calls made before an error are not undone. Before anything runs, the program is checked for syntax errors, unknown tools, missing required arguments, and unavailable globals; a program that fails the check makes no call, and the result names the line and column to fix."
+export function initializeResult(options: CapabilityOptions = {}) {
+  const canRunAgents = agentRunEnabled(options.agentRun);
+  const description = canRunAgents
+    ? "Run a JavaScript program that calls your other tools and can run child agents. Only what the program outputs comes back to you, so one call can run several tools, run them in parallel, branch on their results, and filter or combine them before you read them.\n\nInput is one of: `{script, args?, save_as?}` runs a program (`save_as` stores it under a name, also when it fails); `{run, args?}` runs a stored program with new `args`; `{list: true}` lists stored programs; `{show: name}` returns a stored program's source and last error so you can repair it.\n\n`script` is the body of an async function: top-level `await` and `return` work. It has no file, network, import, or timer access; it reaches the outside only through these globals:\n\n- `args`: the `args` object of the call, or `{}`.\n- `await tools.<name>(args)` calls a tool with the arguments you would pass it directly and resolves to the tool's result value. A character of the tool name that cannot be part of a JavaScript identifier becomes `_`. File and shell tools resolve to an object such as `{title, output, metadata}` whose `output` is the text you would see when calling the tool directly. A failed or denied call rejects with an `Error` carrying the tool's error text; use `Promise.allSettled` to keep the results of the calls that succeed.\n- `ALL_TOOLS` is `[{name, description}]` for every tool the program can call. `describeTool(name)` returns `{name, description, input_schema}` or `undefined`.\n- `await agent({agent, prompt, description?, result?, model?, effort?, timeout_secs?})` (or `agents.run(...)`) starts one child agent you may run and waits for its report; it resolves to `{handle, session, status, report, result}`. `result` maps field names to descriptions: the child must end its report with a `RESULT: {...}` line holding those fields, which comes back parsed as `result` (or `null`). A child gets 600 seconds unless you pass `timeout_secs` (at most 1800). Start several with `Promise.all`.\n- `await models.classify({state, questions})` asks the configured judge model typed questions (`bool`, `choice`, `score`) about `state`; it rejects when no judge is configured.\n- `text(value)` adds an item to the output (a string as is, anything else as JSON); `return value` does the same. `console.log(...)` adds a line to a separate console block.\n- An optional first line sets limits: `// @options: {\"timeout_ms\": 1800000, \"max_output_chars\": 3000}` (at most 3000000 and 3600).\n\nOutput longer than `max_output_chars` keeps only its start and end, so select what you need inside the program: slice file text, filter matches, summarise command output. The result ends with one trace line per tool, agent, or judge call (source line, call, arguments, outcome, time). Calls are real: calls made before an error are not undone. Before anything runs, the program is checked for syntax errors, unknown tools, missing required arguments, and unavailable globals; a program that fails the check makes no call, and the result names the line and column to fix."
     : "Run a JavaScript program that calls your other tools. Only what the program outputs comes back to you, so one call can run several tools, run them in parallel, branch on their results, and filter or combine them before you read them.\n\nInput is one of: `{script, args?, save_as?}` runs a program (`save_as` stores it under a name, also when it fails); `{run, args?}` runs a stored program with new `args`; `{list: true}` lists stored programs; `{show: name}` returns a stored program's source and last error so you can repair it.\n\n`script` is the body of an async function: top-level `await` and `return` work. It has no file, network, import, or timer access; it reaches the outside only through these globals:\n\n- `args`: the `args` object of the call, or `{}`.\n- `await tools.<name>(args)` calls a tool with the arguments you would pass it directly and resolves to the tool's result value. A character of the tool name that cannot be part of a JavaScript identifier becomes `_`. File and shell tools resolve to an object such as `{title, output, metadata}` whose `output` is the text you would see when calling the tool directly. A failed or denied call rejects with an `Error` carrying the tool's error text; use `Promise.allSettled` to keep the results of the calls that succeed.\n- `ALL_TOOLS` is `[{name, description}]` for every tool the program can call. `describeTool(name)` returns `{name, description, input_schema}` or `undefined`.\n- `await models.classify({state, questions})` asks the configured judge model typed questions (`bool`, `choice`, `score`) about `state`; it rejects when no judge is configured.\n- `text(value)` adds an item to the output (a string as is, anything else as JSON); `return value` does the same. `console.log(...)` adds a line to a separate console block.\n- An optional first line sets limits: `// @options: {\"timeout_ms\": 1800000, \"max_output_chars\": 3000}` (at most 3000000 and 3600).\n\nOutput longer than `max_output_chars` keeps only its start and end, so select what you need inside the program: slice file text, filter matches, summarise command output. The result ends with one trace line per tool or judge call (source line, call, arguments, outcome, time). Calls are real: calls made before an error are not undone. Before anything runs, the program is checked for syntax errors, unknown tools, missing required arguments, and unavailable globals; a program that fails the check makes no call, and the result names the line and column to fix.";
-  return { ...INITIALIZE_RESULT, plugin: { ...INITIALIZE_RESULT.plugin, id: personality.plugin },
-    tools: [{ ...INITIALIZE_RESULT.tools[0], name: personality.name, description: personality.tools ? runDescription : INITIALIZE_RESULT.tools[0].description }] };
+  return {
+    protocol_version: 1,
+    plugin: { id: "code-mode", version: "1.0.0", kind: "bun" },
+    hooks: [],
+    skills: [],
+    tools: [{
+      name: "run",
+      description,
+      inputSchema: {
+        type: "object",
+        oneOf: [
+          { type: "object", properties: { script: { type: "string" }, args: { type: "object" }, save_as: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,63}$" } }, required: ["script"], additionalProperties: false },
+          { type: "object", properties: { run: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,63}$" }, args: { type: "object" } }, required: ["run"], additionalProperties: false },
+          { type: "object", properties: { list: { const: true } }, required: ["list"], additionalProperties: false },
+          { type: "object", properties: { show: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,63}$" } }, required: ["show"], additionalProperties: false },
+        ],
+      },
+    }],
+  };
 }
 
 interface Frame {
@@ -1114,17 +965,14 @@ export class CapabilityClient {
 }
 
 async function main(): Promise<void> {
-  const name = process.argv[2];
-  if (name !== "workflow" && name !== "run") throw new Error("Expected personality: workflow or run");
-  const personality = PERSONALITIES[name];
-  const multiAgent = multiAgentEnabled(personality, parseMultiAgentEnv(process.env.HYA_CODE_MODE_MULTI_AGENT));
+  const agentRun = agentRunEnabled(parseAgentRunEnv(process.env.HYA_CODE_MODE_AGENT_RUN));
   let judge: JudgeConfig | null = null;
   let judgeError: string | undefined;
   try {
     if (process.env.HYA_BUNDLE_CONFIG_FILE) judge = parseJudgeConfig(Bun.YAML.parse(readFileSync(process.env.HYA_BUNDLE_CONFIG_FILE, "utf8")));
   } catch (error) {
     judgeError = `Invalid judge config: ${message(error)}`;
-    process.stderr.write(`orchestrator: ${judgeError}\n`);
+    process.stderr.write(`code-mode: ${judgeError}\n`);
   }
   const write = (frame: Record<string, unknown>) => { process.stdout.write(JSON.stringify(frame) + "\n"); };
   const cap = new CapabilityClient(write);
@@ -1135,7 +983,7 @@ async function main(): Promise<void> {
     const error = (code: number, message: string) => write({ jsonrpc: "2.0", id: frame.id, error: { code, message } });
     if (frame.id === undefined || frame.id === null) return;
     switch (frame.method) {
-      case "initialize": respond(initializeResult(personality, { multiAgent })); return;
+      case "initialize": respond(initializeResult({ agentRun })); return;
       case "shutdown":
         closing = true;
         await Promise.all(active);
@@ -1143,19 +991,19 @@ async function main(): Promise<void> {
         return;
       case "tool/call": {
         const p = frame.params;
-        if (!record(p) || p.tool !== personality.name || typeof p.session !== "string" || typeof p.call !== "string" || typeof p.host_capability !== "string") {
-          error(-32602, `${personality.name} requires ${INPUT_FORMS}, session, call, and a host_capability`);
+        if (!record(p) || p.tool !== "run" || typeof p.session !== "string" || typeof p.call !== "string" || typeof p.host_capability !== "string") {
+          error(-32602, `run requires ${INPUT_FORMS}, session, call, and a host_capability`);
           return;
         }
         const start = Date.now();
         try {
-          const result = await executeWorkflow(p.input, {
-            session: p.session, call: p.call, configDir: process.env.HYA_BUNDLE_CONFIG_DIR, judge, judgeError, personality, multiAgent,
+          const result = await executeInput(p.input, {
+            session: p.session, call: p.call, configDir: process.env.HYA_BUNDLE_CONFIG_DIR, judge, judgeError, agentRun,
             host: (method, params, signal) => cap.call(p.host_capability, p.session, p.call, method, params, signal),
           });
           respond({ ok: result.ok, output: result.output, time_ms: Date.now() - start });
         } catch (failure) {
-          error(failure instanceof WorkflowInputError ? -32602 : -32003, message(failure));
+          error(failure instanceof ScriptInputError ? -32602 : -32003, message(failure));
         }
         return;
       }
@@ -1167,12 +1015,12 @@ async function main(): Promise<void> {
     if (!line.trim()) continue;
     let frame: Frame;
     try { frame = JSON.parse(line); }
-    catch { process.stderr.write("orchestrator: ignoring a non-JSON line\n"); continue; }
+    catch { process.stderr.write("code-mode: ignoring a non-JSON line\n"); continue; }
     if (!record(frame)) continue;
     if (cap.accept(frame)) continue;
     if (closing) continue;
     const pending = handle(frame).catch((error) => {
-      process.stderr.write(`orchestrator: ${message(error)}\n`);
+      process.stderr.write(`code-mode: ${message(error)}\n`);
       if (frame.id !== undefined && frame.id !== null) write({ jsonrpc: "2.0", id: frame.id, error: { code: -32603, message: message(error) } });
     });
     if (frame.method !== "shutdown") {
@@ -1183,4 +1031,4 @@ async function main(): Promise<void> {
   await Promise.all(active);
 }
 if (!isMainThread) void runVMWorker().catch((error) => parentPort!.postMessage({ type: "failed", error: located(error) }));
-else if (import.meta.main) void main().catch((error) => { process.stderr.write(`orchestrator: ${message(error)}\n`); process.exit(1); });
+else if (import.meta.main) void main().catch((error) => { process.stderr.write(`code-mode: ${message(error)}\n`); process.exit(1); });

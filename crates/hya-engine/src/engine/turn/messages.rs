@@ -257,8 +257,10 @@ mod tests {
         fields: &str,
     ) -> Result<crate::runtime_registry::TurnBinding, Box<dyn std::error::Error>> {
         use crate::{AgentCatalog, RuntimeRegistry};
-        use hya_bundle::{BundleCatalog, BundleSource, SourceFile, prepare_package};
+        use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
+        use hya_bundle_prepare::prepare_package;
 
+        hya_bundle_prepare::install_source_preparer();
         let prepared = prepare_package(BundleSource::new(
             "advertise",
             vec![SourceFile::new(

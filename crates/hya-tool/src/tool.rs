@@ -901,6 +901,15 @@ impl ToolRegistry {
             .cloned()
     }
 
+    /// Whether any registered tool declares `permission`.
+    #[must_use]
+    pub fn has_permission(&self, permission: ToolPermission) -> bool {
+        self.read()
+            .tools
+            .values()
+            .any(|tool| tool.permission == permission)
+    }
+
     /// Remove a canonical tool, every alias that pointed at it, and its name
     /// from the file-operations rules (a rule left naming no tool goes too).
     pub fn remove(&self, name: &str) {

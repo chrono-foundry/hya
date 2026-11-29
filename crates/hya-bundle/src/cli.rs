@@ -213,7 +213,7 @@ fn valid_name(name: &str) -> bool {
 ///
 /// # Errors
 /// [`BundleError::InvalidManifest`] on a malformed contribution.
-pub(crate) fn validate_cli(
+pub fn validate_cli(
     bundle_id: &str,
     commands: &[CliCommand],
     api_ids: &BTreeSet<&str>,

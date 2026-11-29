@@ -858,6 +858,7 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
 fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "HYA_TEST_MISSING_NATIVE_LIBRARY_CHILD";
     if std::env::var_os(CHILD).is_some() {
+        hya_bundle_prepare::install_source_preparer();
         // The host's startup load path (`hya-app` runtime) for an enabled bundle.
         let Err(error) = hya_tool_loader::load_native_bundles(
             &ToolRegistry::default(),
@@ -925,7 +926,7 @@ resources:
     - {{ id: {id}, path: tools/{id}.json }}
 "
     );
-    Ok(hya_bundle::prepare_package(BundleSource::new(
+    Ok(hya_bundle_prepare::prepare_package(BundleSource::new(
         "acme-probe",
         vec![
             SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),

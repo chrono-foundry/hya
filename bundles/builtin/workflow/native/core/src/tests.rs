@@ -6,9 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use hya_bundle::{
-    ApiMethod, ApiScope, Bundle, BundleSource, PreparedAgent, SourceFile, prepare_package,
-};
+use hya_bundle::{ApiMethod, ApiScope, Bundle, BundleSource, PreparedAgent, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, MemberId, ModelRef, OwnerRunId, Projection,
     SessionId, SessionKind,

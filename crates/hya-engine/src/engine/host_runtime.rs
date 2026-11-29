@@ -1457,7 +1457,7 @@ mod tests {
         // Deny rule rejects even read-only LanguageServer check.
         let (deny_plane, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::new(vec![hya_tool::Rule {
-                action: hya_tool::Action::LanguageServer,
+                action: hya_tool::Action::custom("lsp"),
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Deny,
             }]));
@@ -1472,7 +1472,7 @@ mod tests {
             .host_runtime()
             .catalog_reader()
             .authorize_permission(
-                hya_tool::Action::LanguageServer,
+                hya_tool::Action::custom("lsp"),
                 resource.clone(),
                 Some("lsp"),
                 true,
@@ -1487,7 +1487,7 @@ mod tests {
         // Ask rule without an interactive grant rejects non-interactive callers.
         let (ask_plane, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::new(vec![hya_tool::Rule {
-                action: hya_tool::Action::LanguageServer,
+                action: hya_tool::Action::custom("lsp"),
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Ask,
             }]));
@@ -1502,7 +1502,7 @@ mod tests {
             .host_runtime()
             .catalog_reader()
             .authorize_permission(
-                hya_tool::Action::LanguageServer,
+                hya_tool::Action::custom("lsp"),
                 resource.clone(),
                 Some("lsp"),
                 true,
@@ -1517,7 +1517,7 @@ mod tests {
         // Explicit Allow rule passes.
         let (allow_plane, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::new(vec![hya_tool::Rule {
-                action: hya_tool::Action::LanguageServer,
+                action: hya_tool::Action::custom("lsp"),
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Allow,
             }]));
@@ -1531,12 +1531,7 @@ mod tests {
         allow_engine
             .host_runtime()
             .catalog_reader()
-            .authorize_permission(
-                hya_tool::Action::LanguageServer,
-                resource,
-                Some("lsp"),
-                true,
-            )
+            .authorize_permission(hya_tool::Action::custom("lsp"), resource, Some("lsp"), true)
             .await
             .unwrap();
     }
@@ -1582,7 +1577,7 @@ mod tests {
 
         let err = MinimalCatalog
             .authorize_permission(
-                hya_tool::Action::LanguageServer,
+                hya_tool::Action::custom("lsp"),
                 hya_tool::Resource::Path("/tmp/workspace".into()),
                 Some("lsp"),
                 true,

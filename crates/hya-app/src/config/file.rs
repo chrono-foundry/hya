@@ -413,17 +413,11 @@ pub(super) fn parse_config(yaml: &str) -> anyhow::Result<FileConfig> {
             );
         }
     }
-    const REMOVED_V1_SECTIONS: [(&str, &str); 5] = [
-        ("compaction", "hya/compaction"),
-        ("formatter", "hya/coding-extras"),
-        ("goal", "hya/goal"),
-        ("lsp", "hya/coding-extras"),
-        ("subagents", "hya/multi-agent"),
-    ];
-    for (key, bundle_id) in REMOVED_V1_SECTIONS {
-        if map.contains_key(key) {
+    const REMOVED_V1_SECTIONS: &[&str] = &["compaction", "formatter", "goal", "lsp", "subagents"];
+    for key in REMOVED_V1_SECTIONS {
+        if map.contains_key(*key) {
             anyhow::bail!(
-                "config.yaml v1 top-level section `{key}` was moved to per-bundle config for `{bundle_id}`; run `hya-migration run` to migrate"
+                "config.yaml v1 top-level section `{key}` moved to per-bundle config.yml; run `hya-migration run` to migrate"
             );
         }
     }
@@ -431,7 +425,7 @@ pub(super) fn parse_config(yaml: &str) -> anyhow::Result<FileConfig> {
         for key in ["websearch", "webfetch"] {
             if tools.contains_key(key) {
                 anyhow::bail!(
-                    "config.yaml v1 section `tools.{key}` was moved to per-bundle config for `hya/network`; run `hya-migration run` to migrate"
+                    "config.yaml v1 section `tools.{key}` moved to per-bundle config.yml; run `hya-migration run` to migrate"
                 );
             }
         }

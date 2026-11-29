@@ -47,7 +47,7 @@ pub struct AppState {
     scratch_root: Option<PathBuf>,
     streams: StreamShutdown,
     pure_guidance: bool,
-    core_commands: bool,
+    bundle_commands: Option<Arc<[crate::BundleCommandTemplate]>>,
     runs: runs::RunRegistry,
     #[cfg(test)]
     turn_spawn_barrier: Option<(hya_proto::SessionId, Arc<tokio::sync::Barrier>)>,
@@ -161,7 +161,7 @@ impl AppState {
             scratch_root: hya_store::user_cache_dir().map(|dir| dir.join("scratch")),
             streams: StreamShutdown::default(),
             pure_guidance: false,
-            core_commands: true,
+            bundle_commands: None,
             runs: runs::RunRegistry::default(),
             #[cfg(test)]
             turn_spawn_barrier: None,
@@ -273,11 +273,18 @@ impl AppState {
         self.reconfigured()
     }
 
-    /// Control whether prompt-template commands from `hya/core-commands` are
+    /// Supply prompt-template commands discovered from active bundles.
+    #[must_use]
+    pub fn with_bundle_commands(mut self, commands: Vec<crate::BundleCommandTemplate>) -> Self {
+        self.bundle_commands = Some(Arc::from(commands));
+        self.reconfigured()
+    }
+
+    /// Control whether default first-party bundle prompt-template commands are
     /// loaded (disabled in bare mode so zero builtin bundles are touched).
     #[must_use]
     pub fn with_core_commands(mut self, enabled: bool) -> Self {
-        self.core_commands = enabled;
+        self.bundle_commands = if enabled { None } else { Some(Arc::from([])) };
         self.reconfigured()
     }
 
@@ -408,7 +415,7 @@ pub(crate) struct ServerState {
     pub(crate) scratch_root: Option<PathBuf>,
     pub(crate) streams: StreamShutdown,
     pub(crate) pure_guidance: bool,
-    pub(crate) core_commands: bool,
+    pub(crate) bundle_commands: Arc<[crate::BundleCommandTemplate]>,
     pub(crate) session_list: SessionListHub,
     pub(crate) relay: RelayHost,
     pub(crate) ephemeral_grace: crate::EphemeralGrace,
@@ -444,7 +451,9 @@ impl ServerState {
             scratch_root: app.scratch_root,
             streams: app.streams,
             pure_guidance: app.pure_guidance,
-            core_commands: app.core_commands,
+            bundle_commands: app.bundle_commands.unwrap_or_else(|| {
+                Arc::from(crate::support::command_catalog::default_bundle_commands().to_vec())
+            }),
             session_list: app.session_list,
             relay: app.relay,
             ephemeral_grace: app.ephemeral_grace,

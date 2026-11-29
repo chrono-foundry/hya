@@ -1,39 +1,51 @@
-mod decode;
+//! Offline/authoring bundle source preparation for hyabundle v2.
+//!
+//! Lives outside R1 (`bundle_tooling`) so R1 `hya-bundle` only decodes and
+//! verifies pre-prepared catalogs. Call [`install_source_preparer`] at process
+//! startup when dev-mode source directories or project `.hya/bundles` hot-reload
+//! need on-the-fly preparation.
+
 mod extensions;
 mod parse;
 mod resources;
+mod source;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use hya_bundle::validation::{
+    PREPARED_FORMAT_VERSION, digest_bytes, normalize_source_path, set_bundle_digest, validate_apis,
+    validate_cli, validate_identity, validate_overrides, validate_permission_modes,
+    validate_relations, validate_resource_views, validate_schemas, validate_tui,
+};
+use hya_bundle::{
+    Bundle, BundleError, BundleSource, PreparedApi, PreparedCatalog, PreparedCheck,
+    PreparedPermissionMode, PreparedResource, PreparedRuntimeKind, PreparedSchema,
+    PreparedTuiExtension, SourceFile, closure_paths,
+};
 use hya_proto::AgentName;
 
-use self::decode::{digest_bytes, set_bundle_digest};
-use self::extensions::{
-    ResolvedRuntime, is_bundle_identity, resolve_runtime, validate_declared_apis,
-    validate_declared_permission_modes, validate_declared_schemas, validate_overrides,
-};
-use self::parse::{parse_source, resolve_namespace, split_markdown, validate_identity};
+use self::extensions::{ResolvedRuntime, resolve_runtime};
+use self::parse::{parse_source, resolve_namespace, split_markdown};
 use self::resources::{
     PreparedResourceSets, prepare_agent, prepare_resource_sets, resolve_catalog_references,
-    resolve_source_agent_entry, validate_resource_views,
+    resolve_source_agent_entry,
 };
-use crate::error::BundleError;
-use crate::model::{
-    AgentRole, Bundle, PreparedAgent, PreparedCatalog, PreparedCheck, PreparedResource,
-    PreparedTuiExtension, SPAWN_ANY_AGENT,
-};
-use crate::source::{BundleSource, ParsedSource, SourceTuiExtension};
-pub(crate) use extensions::validate_hook_local_id;
-pub(crate) use parse::normalize_source_path;
+use self::source::{ParsedSource, SourceCheck, SourceResource};
 
-const PREPARED_FORMAT_VERSION: u32 = 5;
+pub use self::source::SourceTuiExtension;
+
+/// Register [`prepare_package`] and [`read_bundle_identity`] with `hya-bundle`
+/// so dev-mode source directories and project hot-reload can prepare raw trees.
+pub fn install_source_preparer() {
+    hya_bundle::register_source_preparer(prepare_package, read_bundle_identity);
+}
 
 fn reject_removed_exposure(
     bundle_id: &str,
-    files: &std::collections::BTreeMap<String, Vec<u8>>,
-    assets: &[crate::source::SourceResource],
+    files: &BTreeMap<String, Vec<u8>>,
+    assets: &[SourceResource],
 ) -> Result<(), BundleError> {
     if let Some(path) = files
         .keys()
@@ -85,8 +97,6 @@ pub fn read_bundle_identity(root: &std::path::Path) -> Result<(String, String), 
     } else {
         &text
     };
-    // Shadowing depends only on identity claims. Invalid declarations in an
-    // ignored source must neither start a provider nor produce a refresh error.
     let invalid = |detail: String| BundleError::InvalidManifest {
         source_name: path.display().to_string(),
         detail,
@@ -113,7 +123,8 @@ pub fn read_bundle_identity(root: &std::path::Path) -> Result<(String, String), 
     let namespace = resolve_namespace(id, id, &namespace)?;
     Ok((id.to_string(), namespace))
 }
-fn prepared_check(check: &crate::source::SourceCheck) -> PreparedCheck {
+
+fn prepared_check(check: &SourceCheck) -> PreparedCheck {
     PreparedCheck {
         command: check.command.clone(),
         timeout_secs: check.timeout_secs,
@@ -122,16 +133,71 @@ fn prepared_check(check: &crate::source::SourceCheck) -> PreparedCheck {
 
 /// Validate and deterministically prepare one installable package source.
 ///
-/// Source parsing is a build/install-time operation. Runtime callers should
-/// decode the returned immutable prepared bytes instead of reading source
-/// directories.
-///
 /// # Errors
 ///
 /// Returns a typed error when the source, Agents, resources, or canonical
 /// prepared representation is invalid.
 pub fn prepare_package(source: BundleSource) -> Result<PreparedCatalog, BundleError> {
-    let source = parse_source(source)?;
+    let parsed = parse_source(source)?;
+    prepare_parsed(parsed)
+}
+
+/// Prepare `source` once and return both the [`PreparedCatalog`] and its
+/// declared source closure (normalized paths, sorted by path), avoiding
+/// redundant source cloning and double preparation.
+///
+/// # Errors
+///
+/// Returns a typed error when the source does not prepare, repeats a normalized
+/// path, or lacks a referenced file.
+pub fn package_closure_with_prepared(
+    source: &BundleSource,
+) -> Result<(PreparedCatalog, Vec<SourceFile>), BundleError> {
+    let mut by_path = BTreeMap::new();
+    for file in source.files() {
+        let path = normalize_source_path("public-package", file.path())?;
+        if by_path.insert(path.clone(), file.bytes()).is_some() {
+            return Err(BundleError::DuplicateSourcePath {
+                source_name: "public-package".to_string(),
+                path,
+            });
+        }
+    }
+    let manifest = if by_path.contains_key("bundle.yaml") {
+        "bundle.yaml"
+    } else {
+        "bundle.hya.md"
+    };
+    let prepared = prepare_package(source.clone())?;
+    let files = closure_paths(&prepared, manifest)
+        .into_iter()
+        .map(|path| {
+            let bytes =
+                by_path
+                    .remove(path.as_str())
+                    .ok_or_else(|| BundleError::MissingReference {
+                        bundle_id: "public-package".to_string(),
+                        path: path.clone(),
+                    })?;
+            Ok(SourceFile::new(path, bytes.to_vec()))
+        })
+        .collect::<Result<Vec<_>, BundleError>>()?;
+    Ok((prepared, files))
+}
+
+/// The declared closure of `source`: its manifest plus every file the
+/// prepared payload references (agent prompts and resource sources), with
+/// normalized paths, sorted by path.
+///
+/// # Errors
+///
+/// The source does not prepare, repeats a normalized path, or lacks a
+/// referenced file.
+pub fn package_closure(source: &BundleSource) -> Result<Vec<SourceFile>, BundleError> {
+    package_closure_with_prepared(source).map(|(_, files)| files)
+}
+
+fn prepare_parsed(source: ParsedSource) -> Result<PreparedCatalog, BundleError> {
     let mut bundle = prepare_bundle(source, &mut BTreeSet::new())?;
     resolve_catalog_references(std::slice::from_mut(&mut bundle))?;
     let bytes = serde_json::to_vec(&bundle).map_err(|error| BundleError::PreparedEncode {
@@ -194,21 +260,48 @@ fn prepare_bundle(
     )?;
     validate_overrides(&bundle_id, manifest.overrides.as_deref(), &tools)?;
     let tui = prepare_tui(&bundle_id, manifest.tui.as_ref(), &extensions)?;
-    let schemas = validate_declared_schemas(&bundle_id, &manifest.schemas, &tools)?;
-    let apis = validate_declared_apis(&bundle_id, &manifest.apis, process.as_ref(), &extensions)?;
-    let permission_modes = validate_declared_permission_modes(
-        &bundle_id,
-        &manifest.permission_modes,
-        process.as_ref(),
-        &hooks,
-    )?;
-    crate::cli::validate_cli(
+    let raw_schemas: Vec<PreparedSchema> = manifest
+        .schemas
+        .into_iter()
+        .map(|schema| PreparedSchema {
+            scheme: schema.scheme,
+            tool: schema.tool,
+            writable: schema.writable,
+        })
+        .collect();
+    let schemas = validate_schemas(&bundle_id, &raw_schemas, &tools)?;
+    let raw_apis: Vec<PreparedApi> = manifest
+        .apis
+        .into_iter()
+        .map(|api| PreparedApi {
+            id: api.id,
+            method: api.method,
+            scope: api.scope,
+            path: api.path,
+            description: api.description,
+            request_schema: api.request_schema,
+            response_schema: api.response_schema,
+        })
+        .collect();
+    let apis = validate_apis(&bundle_id, &raw_apis, process.as_ref(), &extensions)?;
+    let raw_modes: Vec<PreparedPermissionMode> = manifest
+        .permission_modes
+        .into_iter()
+        .map(|mode| PreparedPermissionMode {
+            id: mode.id,
+            title: mode.title,
+            description: mode.description,
+        })
+        .collect();
+    let permission_modes =
+        validate_permission_modes(&bundle_id, &raw_modes, process.as_ref(), &hooks)?;
+    validate_cli(
         &bundle_id,
         &manifest.cli,
         &apis.iter().map(|api| api.id.as_str()).collect(),
         runtime
             .as_ref()
-            .is_some_and(|rt| rt.kind == crate::PreparedRuntimeKind::Native),
+            .is_some_and(|rt| rt.kind == PreparedRuntimeKind::Native),
     )?;
     let mut source_agents = manifest
         .agents
@@ -269,6 +362,7 @@ fn prepare_bundle(
         overrides: manifest.overrides,
         requires,
         default_agent,
+        tool_plane: manifest.tool_plane,
         digest: String::new(),
         tui,
         agents,
@@ -278,62 +372,15 @@ fn prepare_bundle(
         mcp,
         hooks,
         extensions,
-        schemas: schemas.clone(),
-        process: process.clone(),
+        schemas,
+        process,
         runtime,
-        apis: apis.clone(),
-        permission_modes: permission_modes.clone(),
+        apis,
+        permission_modes,
         cli: manifest.cli,
     };
     set_bundle_digest(&mut bundle)?;
     Ok(bundle)
-}
-
-/// Validate `requires`, `default_agent`, and `can_spawn: ["*"]`; shared by
-/// preparation and installed-package decoding.
-pub(super) fn validate_relations(
-    bundle_id: &str,
-    requires: &[String],
-    default_agent: Option<&AgentName>,
-    agents: &[PreparedAgent],
-) -> Result<(), BundleError> {
-    let invalid = |detail: String| BundleError::InvalidManifest {
-        source_name: bundle_id.to_string(),
-        detail,
-    };
-    if let Some(required) = requires
-        .iter()
-        .find(|required| !is_bundle_identity(required) || *required == bundle_id)
-    {
-        return Err(invalid(format!(
-            "requires entry `{required}` must be the `<publisher>/<name>` id of another bundle"
-        )));
-    }
-    if let Some(name) = default_agent
-        && !agents
-            .iter()
-            .any(|agent| agent.id == *name && agent.role == AgentRole::Main && !agent.private)
-    {
-        return Err(invalid(format!(
-            "default_agent `{name}` must name a non-private `role: main` Agent of this bundle"
-        )));
-    }
-    for agent in agents {
-        if !agent
-            .can_spawn
-            .iter()
-            .any(|target| target.as_str() == SPAWN_ANY_AGENT)
-        {
-            continue;
-        }
-        if agent.can_spawn.len() > 1 {
-            return Err(invalid(format!(
-                "agent `{}`: can_spawn `*` cannot be combined with agent ids",
-                agent.id
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn prepare_tui(
@@ -356,65 +403,4 @@ fn prepare_tui(
     })?;
     tui.permissions.sort();
     Ok(Some(tui))
-}
-
-fn validate_tui(tui: &PreparedTuiExtension, extensions: &[PreparedResource]) -> Result<(), String> {
-    if tui.api_version != 2 {
-        return Err("tui.api_version must be 2".to_string());
-    }
-    let parts = tui.sdk.split('.').collect::<Vec<_>>();
-    if !(2..=3).contains(&parts.len())
-        || parts[0] != "2"
-        || parts.iter().any(|part| {
-            part.is_empty()
-                || !part.bytes().all(|byte| byte.is_ascii_digit())
-                || (part.len() > 1 && part.starts_with('0'))
-        })
-    {
-        return Err("tui.sdk must be major.minor[.patch] with major 2".to_string());
-    }
-    if normalize_source_path("tui", &tui.entry).as_deref() != Ok(tui.entry.as_str())
-        || tui.entry.contains(':')
-        || ![".ts", ".js", ".mjs"]
-            .iter()
-            .any(|suffix| tui.entry.ends_with(suffix))
-        || !extensions
-            .iter()
-            .any(|resource| resource.source_path == tui.entry && resource.binary_base64.is_none())
-    {
-        return Err("tui.entry must name a canonical TS/JS extension resource".to_string());
-    }
-    const PERMISSIONS: &[&str] = &[
-        "fs.read",
-        "tui.panel",
-        "tui.render",
-        "tui.status_item",
-        "tui.session.read",
-        "tui.transcript.read",
-        "tui.transcript.embed",
-        "tui.workspace.read",
-        "workspace.git.read",
-        "tui.action",
-        "tui.sessions.read",
-        "tui.projects.read",
-        "tui.todos.read",
-        "tui.status.read",
-        "tui.keys",
-        "tui.session.control",
-        "tui.project.control",
-        "tui.bundle_api",
-        "tui.extension_state.read",
-    ];
-    let mut seen = BTreeSet::new();
-    for permission in &tui.permissions {
-        if permission.len() > 64
-            || !PERMISSIONS.contains(&permission.as_str())
-            || !seen.insert(permission)
-        {
-            return Err(format!(
-                "tui.permissions: unknown or duplicate permission `{permission}`"
-            ));
-        }
-    }
-    Ok(())
 }

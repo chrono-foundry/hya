@@ -15,13 +15,13 @@ use hya_proto::{
     OwnerRunId, PartId, Projection, ProjectionReducerRegistry, Role, SessionId, SessionKind,
 };
 use hya_runtime_abi::{
-    AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
-    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
-    ExtensionEventContext, ExtensionKind, HostBundleStorage, HostCatalogReader, HostError,
-    HostEventBus, HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore,
-    HostTurnRunner, ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo,
-    ProjectionReducer as _, SESSION_FENCE_CLAIMS, SessionListFilter, SessionSummaryMeta,
-    TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
+    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
+    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionEventContext,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo, ProjectionReducer as _,
+    SESSION_FENCE_CLAIMS, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
+    TurnStartRequest, TurnStatus,
 };
 use hya_tool::AgentDef;
 use serde_json::{Value, json};
@@ -790,6 +790,20 @@ impl HostModelCaller for FakeHost {
     async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
         Ok(None)
     }
+
+    async fn model_catalog(&self) -> Result<hya_runtime_abi::ModelCatalogSnapshot, HostError> {
+        Ok(hya_runtime_abi::ModelCatalogSnapshot {
+            default_model: ModelRef::new("fake/model"),
+            providers: vec!["fake".into()],
+            models: vec![hya_runtime_abi::ModelCatalogEntry {
+                provider_id: "fake".into(),
+                model_id: "model".into(),
+                servable: true,
+                reasoning_variants: Vec::new(),
+            }],
+            categories: std::collections::BTreeMap::new(),
+        })
+    }
 }
 
 #[async_trait]
@@ -850,10 +864,6 @@ impl HostCatalogReader for FakeHost {
 
     async fn global_config(&self) -> Result<Value, HostError> {
         Ok(Value::Null)
-    }
-
-    async fn resolve_agent_model(&self, request: AgentModelRequest) -> Result<ModelRef, HostError> {
-        Ok(request.model.unwrap_or_else(|| ModelRef::new("fake/model")))
     }
 
     async fn authorize_agent_run(

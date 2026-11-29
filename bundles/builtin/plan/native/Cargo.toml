@@ -26,6 +26,7 @@ tokio = { workspace = true }
 # loop, loading the cdylib Cargo builds in the same invocation.
 [dev-dependencies]
 hya-bundle = { workspace = true }
+hya-bundle-prepare = { workspace = true }
 hya-engine = { workspace = true }
 hya-provider = { workspace = true, features = ["test-support"] }
 hya-store = { workspace = true }

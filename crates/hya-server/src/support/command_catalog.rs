@@ -2,9 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::support::catalog_place::CatalogPlace;
 
-/// Identity of the trusted bundle that owns the prompt-template commands.
-const CORE_COMMANDS_BUNDLE: &str = "hya/core-commands";
-
 /// Reserved command-name prefix of the skill namespace: the skill `reviewer`
 /// runs as `/skill:reviewer`, so a skill never collides with a command.
 pub(crate) const SKILL_COMMAND_PREFIX: &str = "skill:";
@@ -12,21 +9,37 @@ pub(crate) const SKILL_COMMAND_PREFIX: &str = "skill:";
 /// Argument hint of every `/skill:<name>` row: the request is optional.
 const SKILL_ARGUMENT_HINT: &str = "[request]";
 
-/// The `commands.yaml` asset of `hya/core-commands`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CoreCommands {
-    schema_version: u32,
-    commands: Vec<CoreCommand>,
+/// One prompt-template command discovered from an active bundle's `commands`
+/// asset (`commands.yaml` + referenced template files).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleCommandTemplate {
+    /// Slash command name (without leading `/`).
+    pub name: String,
+    /// Human-readable description shown in command listings.
+    pub description: String,
+    /// Prompt template body (`${path}`, `$1`, `$ARGUMENTS` placeholders).
+    pub template: String,
+    /// Argument placeholder hints.
+    pub hints: Vec<String>,
+    /// Whether this command prefers subtask execution.
+    pub subtask: Option<bool>,
 }
 
-/// One prompt-template command declared by `hya/core-commands`.
+/// The `commands.yaml` asset of a bundle that declares prompt-template commands.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CoreCommand {
+struct BundleCommandsManifest {
+    schema_version: u32,
+    commands: Vec<BundleCommandEntry>,
+}
+
+/// One prompt-template command declared inside a bundle's `commands.yaml` asset.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleCommandEntry {
     name: String,
     description: String,
-    /// `extensions.files` id of the template body.
+    /// `extensions` asset id of the template body.
     template: String,
     #[serde(default)]
     hints: Vec<String>,
@@ -34,47 +47,74 @@ struct CoreCommand {
     subtask: Option<bool>,
 }
 
-/// Prompt-template commands from `hya/core-commands`, loaded once per process.
-fn core_commands() -> &'static [(CoreCommand, String)] {
-    static COMMANDS: std::sync::OnceLock<Vec<(CoreCommand, String)>> = std::sync::OnceLock::new();
-    COMMANDS.get_or_init(|| {
-        load_core_commands().unwrap_or_else(|error| panic!("load {CORE_COMMANDS_BUNDLE}: {error}"))
-    })
-}
-
-fn load_core_commands() -> Result<Vec<(CoreCommand, String)>, String> {
-    let Some(catalog) = hya_bundle::first_party_bundle_optional(CORE_COMMANDS_BUNDLE)
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(Vec::new());
-    };
-    let [bundle] = catalog.bundles() else {
-        return Err("expected one bundle".to_string());
-    };
-    let asset = |id: &str| {
-        bundle
+/// Extract prompt-template commands from any active bundle declaring a
+/// `commands` extension asset (`schema_version: 1`).
+///
+/// # Errors
+/// Returns an error if a declared `commands` asset is malformed or references
+/// a missing template asset.
+pub fn commands_from_bundles<'a>(
+    bundles: impl IntoIterator<Item = &'a hya_bundle::Bundle>,
+) -> Result<Vec<BundleCommandTemplate>, String> {
+    let mut out = Vec::new();
+    for bundle in bundles {
+        let Some(commands_asset) = bundle
             .extensions()
             .iter()
-            .find(|asset| asset.local_id == id)
-            .map(|asset| asset.content.clone())
-            .ok_or_else(|| format!("missing `{id}` file"))
-    };
-    let declared: CoreCommands =
-        serde_norway::from_str(&asset("commands")?).map_err(|error| error.to_string())?;
-    if declared.schema_version != 1 {
-        return Err(format!(
-            "unsupported commands schema {}",
-            declared.schema_version
-        ));
+            .find(|asset| asset.local_id == "commands")
+        else {
+            continue;
+        };
+        let declared: BundleCommandsManifest = serde_norway::from_str(&commands_asset.content)
+            .map_err(|error| format!("{} commands asset: {error}", bundle.identity().id))?;
+        if declared.schema_version != 1 {
+            return Err(format!(
+                "{}: unsupported commands schema {}",
+                bundle.identity().id,
+                declared.schema_version
+            ));
+        }
+        for command in declared.commands {
+            let template = bundle
+                .extensions()
+                .iter()
+                .find(|asset| asset.local_id == command.template)
+                .map(|asset| asset.content.clone())
+                .ok_or_else(|| {
+                    format!(
+                        "{}: missing `{}` template asset",
+                        bundle.identity().id,
+                        command.template
+                    )
+                })?;
+            out.push(BundleCommandTemplate {
+                name: command.name,
+                description: command.description,
+                template,
+                hints: command.hints,
+                subtask: command.subtask,
+            });
+        }
     }
-    declared
-        .commands
-        .into_iter()
-        .map(|command| {
-            let template = asset(&command.template)?;
-            Ok((command, template))
-        })
-        .collect()
+    Ok(out)
+}
+
+/// Prompt-template commands discovered generically from available first-party
+/// bundles declaring a `commands` asset, loaded once per process.
+pub(crate) fn default_bundle_commands() -> &'static [BundleCommandTemplate] {
+    static COMMANDS: std::sync::OnceLock<Vec<BundleCommandTemplate>> = std::sync::OnceLock::new();
+    COMMANDS.get_or_init(|| {
+        let bundles = hya_bundle::FIRST_PARTY_BUNDLES
+            .iter()
+            .filter_map(|identity| {
+                hya_bundle::first_party_bundle_optional(identity)
+                    .ok()
+                    .flatten()
+            })
+            .flat_map(|catalog| catalog.bundles().iter());
+        commands_from_bundles(bundles)
+            .unwrap_or_else(|error| panic!("load bundle command templates: {error}"))
+    })
 }
 
 #[derive(Serialize)]
@@ -122,10 +162,10 @@ pub(crate) fn list(st: &crate::ServerState, place: &CatalogPlace) -> Vec<Command
 
 /// [`list`] with the diagnostics of the command files it skipped.
 pub(crate) fn listing(st: &crate::ServerState, place: &CatalogPlace) -> CommandListing {
-    listing_with_skills_and_builtins(
+    listing_with_skills_and_templates(
         place,
         crate::support::skill_catalog::list(st, place),
-        st.core_commands,
+        &st.bundle_commands,
     )
 }
 
@@ -136,37 +176,35 @@ pub(crate) fn listing_with_skills(
     place: &CatalogPlace,
     skills: Vec<crate::support::skill_catalog::SkillInfo>,
 ) -> CommandListing {
-    listing_with_skills_and_builtins(place, skills, true)
+    listing_with_skills_and_templates(place, skills, default_bundle_commands())
 }
 
-/// [`listing`] with caller-supplied `skills` and optional `hya/core-commands`
-/// prompt templates (omitted in bare mode).
-pub(crate) fn listing_with_skills_and_builtins(
+/// [`listing`] with caller-supplied `skills` and active bundle prompt-template
+/// commands (empty in bare mode).
+pub(crate) fn listing_with_skills_and_templates(
     place: &CatalogPlace,
     skills: Vec<crate::support::skill_catalog::SkillInfo>,
-    include_core_commands: bool,
+    templates: &[BundleCommandTemplate],
 ) -> CommandListing {
     let workdir = place.workdir();
-    let mut commands = if include_core_commands {
-        core_commands()
-            .iter()
-            .map(|(command, template)| CommandInfo {
-                hints: command.hints.clone(),
-                ..command_info(
-                    command.name.clone(),
-                    command.description.clone(),
-                    match workdir {
-                        Some(workdir) => template.replace("${path}", &workdir.to_string_lossy()),
-                        None => template.clone(),
-                    },
-                    Vec::new(),
-                    command.subtask,
-                )
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    let mut commands = templates
+        .iter()
+        .map(|command| CommandInfo {
+            hints: command.hints.clone(),
+            ..command_info(
+                command.name.clone(),
+                command.description.clone(),
+                match workdir {
+                    Some(workdir) => command
+                        .template
+                        .replace("${path}", &workdir.to_string_lossy()),
+                    None => command.template.clone(),
+                },
+                Vec::new(),
+                command.subtask,
+            )
+        })
+        .collect::<Vec<_>>();
     commands.extend([
         command_info(
             "help",
@@ -264,7 +302,7 @@ pub(crate) async fn expand_session_prompt(
         .await
         .skills;
     expand_in(
-        listing_with_skills_and_builtins(place, skills, st.core_commands).commands,
+        listing_with_skills_and_templates(place, skills, &st.bundle_commands).commands,
         command,
         arguments,
     )
@@ -628,6 +666,7 @@ mod tests {
 
     #[test]
     fn init_and_review_templates_come_from_the_core_commands_bundle() {
+        hya_bundle_prepare::install_source_preparer();
         let catalog = hya_bundle::first_party_bundle("hya/core-commands")
             .unwrap_or_else(|error| panic!("{error}"));
         let asset = |id: &str| {

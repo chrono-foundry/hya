@@ -40,6 +40,8 @@ pub mod model;
 pub mod service;
 /// Member spawning and the `task` tool.
 pub mod spawn;
+/// Spawn target authorization and model/category/effort precedence.
+pub mod spawn_policy;
 /// Batched durable writes of the supervisor.
 pub mod store;
 /// Mail-woken team supervisor over the public ABI.

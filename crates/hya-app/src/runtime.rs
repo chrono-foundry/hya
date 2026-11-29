@@ -541,6 +541,7 @@ pub struct BuiltSessionEngine {
     host_runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
     pub(crate) app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
     native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]>,
+    bundle_commands: Vec<hya_server::BundleCommandTemplate>,
     lifecycle: RuntimeTaskOwner,
     runtime_owner: Option<OwnerRunId>,
 }
@@ -841,6 +842,8 @@ fn is_engine_native_bundle(bundle: &hya_bundle::Bundle) -> bool {
 /// engine time, in first-party order. Provider-only bundles are left out:
 /// their kinds are registered once, at config time ([`crate::provider_kinds`]).
 fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec<&'static str> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     hya_bundle::FIRST_PARTY_BUNDLES
         .iter()
         .copied()
@@ -1040,21 +1043,31 @@ async fn build_session_engine_with_mcp_defer(
         catalog.bundles().as_ref(),
         &schema_rows,
     )?;
-    let use_core_skills = builtins.is_enabled("hya/core-skills")
-        && hya_bundle::first_party_bundle_optional("hya/core-skills")
-            .ok()
-            .flatten()
-            .is_some();
-    let spawns = registry.get("task").is_some();
-    let runtime_registry = RuntimeRegistry::new(registry, catalog);
-    let runtime_registry = if use_core_skills {
-        runtime_registry.with_skill_discovery(
-            hya_engine::skill_catalog::discover,
-            hya_engine::skill_catalog::builtin_skills,
-        )
-    } else {
-        runtime_registry.with_skill_discovery(hya_engine::skill_catalog::discover_native, Vec::new)
-    };
+    let static_skill_bundles = active
+        .first_party
+        .iter()
+        .flat_map(|(_, catalog)| catalog.bundles().iter())
+        .filter(|bundle| {
+            !crate::installed_bundle_refresh::composes_into_catalog(bundle)
+                && !bundle.skills().is_empty()
+        });
+    let builtin_bundle_skills =
+        hya_engine::skill_catalog::skills_from_bundles(static_skill_bundles);
+    let command_bundles = active
+        .first_party
+        .iter()
+        .flat_map(|(_, catalog)| catalog.bundles().iter())
+        .chain(
+            active
+                .installed
+                .iter()
+                .flat_map(|catalog| catalog.bundles().iter()),
+        );
+    let bundle_commands = hya_server::commands_from_bundles(command_bundles)
+        .map_err(|error| anyhow::anyhow!("load bundle command templates: {error}"))?;
+    let child_agents = registry.has_permission(hya_tool::ToolPermission::Task);
+    let runtime_registry =
+        RuntimeRegistry::new(registry, catalog).with_bundle_skills(builtin_bundle_skills);
     let runtime = Arc::new(runtime_registry.with_pure_skills(options.pure));
     runtime.set_known_bundle_tools(known_bundle_tools);
     if !static_sources.is_empty() {
@@ -1071,7 +1084,7 @@ async fn build_session_engine_with_mcp_defer(
         crate::code_mode::plugin_spec_for_mode(
             settings.code_mode(),
             &crate::config::active_config_path(),
-            spawns,
+            child_agents,
         )
         .context("prepare core code-mode runtime specification")?
     };
@@ -1231,6 +1244,7 @@ async fn build_session_engine_with_mcp_defer(
         host_runtime,
         app_host_runtime,
         native_services,
+        bundle_commands,
         lifecycle,
         agent_model_control,
         runtime_owner: owner_guard.disarm(),
@@ -1284,7 +1298,6 @@ pub struct ServerEngine {
     agent: Arc<AgentSpec>,
     default_agent: Option<String>,
     pure: bool,
-    use_core_commands: bool,
     pending_discovery: Vec<config::PendingCatalogDiscovery>,
     kinds: Arc<ProviderKinds>,
 }
@@ -1294,11 +1307,6 @@ impl ServerEngine {
     pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
         // The server retains the base. Per-turn guidance is resolved by the harness.
         let builtin_selection = runtime.settings.builtin_bundles().clone();
-        let use_core_commands = builtin_selection.is_enabled("hya/core-commands")
-            && hya_bundle::first_party_bundle_optional("hya/core-commands")
-                .ok()
-                .flatten()
-                .is_some();
         let catalog = builtin_agent_catalog_for(&builtin_selection)?;
         let agent = Arc::new(AgentSpec {
             name: AgentName::new(catalog.default_agent_id()),
@@ -1324,7 +1332,6 @@ impl ServerEngine {
             agent,
             default_agent: runtime.default_agent,
             pure: runtime.pure,
-            use_core_commands,
             pending_discovery: runtime.pending_discovery,
             kinds: runtime.kinds,
         })
@@ -1339,6 +1346,7 @@ impl ServerEngine {
             .context("questions receiver missing")?;
         let engine = self.built.engine();
         let provider_manager = crate::ProviderManager::new(Arc::clone(&engine), self.kinds);
+        let bundle_commands = self.built.bundle_commands.clone();
         let state = hya_server::AppState::new(engine, self.agent)
             .with_provider_control(Arc::new(provider_manager.clone()))
             .with_question_requests(questions)
@@ -1346,7 +1354,7 @@ impl ServerEngine {
             .with_agent_model_control(Arc::new(self.built.agent_model_control()))
             .with_default_agent(self.default_agent)
             .with_pure_guidance(self.pure)
-            .with_core_commands(self.use_core_commands)
+            .with_bundle_commands(bundle_commands)
             .with_allowed_hosts(hosts)
             .with_permission_requests(asks);
         Ok(ServerRuntime {

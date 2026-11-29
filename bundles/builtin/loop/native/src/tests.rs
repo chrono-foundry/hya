@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_bundle::{Bundle, BundleSource, PreparedAgent, SourceFile, prepare_package};
+use hya_bundle::{Bundle, BundleSource, PreparedAgent, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     PartId, Projection, Role, SessionId,

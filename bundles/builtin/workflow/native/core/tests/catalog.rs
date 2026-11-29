@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_bundle::{
-    Bundle, BundleCatalog, BundleSource, PreparedCatalog, SourceFile, prepare_package,
-};
+use hya_bundle::{Bundle, BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_workflow_core::{
     WorkflowCatalog, WorkflowCatalogOwner, WorkflowCatalogRoots, WorkflowControlError,
 };
@@ -78,6 +77,7 @@ fn asset_bundle(
 /// The bundles of `installed` over the first-party `hya/workflow`, in
 /// catalog order.
 fn bundles(installed: &PreparedCatalog) -> Vec<Bundle> {
+    hya_bundle_prepare::install_source_preparer();
     let first_party = hya_bundle::first_party_bundle("hya/workflow").unwrap();
     BundleCatalog::from_verified_catalogs(&[installed, first_party])
         .unwrap()

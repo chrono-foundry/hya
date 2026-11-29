@@ -64,6 +64,7 @@ pub async fn fixture_engine(
 /// The standard tools over the first-party `hya/core-agents` and
 /// `hya/multi-agent` rosters.
 pub fn builtin_test_runtime() -> Arc<RuntimeRegistry> {
+    hya_bundle_prepare::install_source_preparer();
     let catalogs = ["hya/core-agents", "hya/multi-agent"]
         .map(|id| hya_bundle::first_party_bundle(id).expect("first-party roster"));
     let bundles = BundleCatalog::from_verified_catalogs(&catalogs).expect("roster catalog");

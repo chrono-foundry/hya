@@ -11,6 +11,7 @@ use hya_bundle::BuiltinBundleSelection;
 use serde_json::{Value, json};
 
 fn describe(selection: &BuiltinBundleSelection) -> Value {
+    hya_bundle_prepare::install_source_preparer();
     let registry = hya_app::compose_builtin_tool_registry(selection).unwrap();
     let snapshot = registry.snapshot();
     // Only the builder's schemas list advertised (public) aliases.

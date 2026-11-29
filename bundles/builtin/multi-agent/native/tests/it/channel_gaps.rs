@@ -48,7 +48,7 @@ fn package(id: &str, manifest: &str, assets: &[(&str, &str)]) -> hya_bundle::Pre
             .iter()
             .map(|(path, content)| hya_bundle::SourceFile::new(*path, *content)),
     );
-    hya_bundle::prepare_package(hya_bundle::BundleSource::new(id, files)).unwrap()
+    hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(id, files)).unwrap()
 }
 
 /// The policy snapshot published when a member's turn is admitted holds

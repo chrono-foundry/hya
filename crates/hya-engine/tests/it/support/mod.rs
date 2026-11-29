@@ -51,6 +51,7 @@ pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> Skill
 
 /// The first-party `hya/core-agents` package (`hya-main`, `hya-title`).
 pub fn core_agents() -> &'static hya_bundle::PreparedCatalog {
+    hya_bundle_prepare::install_source_preparer();
     hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents")
 }
 
@@ -126,6 +127,7 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
             requires: Vec::new(),
             default_agent: None,
             overrides: None,
+            tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
         })
         .collect::<Vec<_>>();
     let fixture_ids: std::collections::BTreeSet<&str> =

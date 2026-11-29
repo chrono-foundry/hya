@@ -375,7 +375,7 @@ impl Harness {
             if !can_spawn.is_empty() {
                 manifest.push_str(&format!("    can_spawn: [{}]\n", can_spawn.join(", ")));
             }
-            let package = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+            let package = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
                 format!("hya/multi-agent-tests-{id}"),
                 vec![
                     hya_bundle::SourceFile::new(
@@ -833,7 +833,7 @@ pub async fn install_sidecar_bundle() {
     let control =
         PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()).join("m4-sidecar-control.json");
     let control = serde_json::to_string(&control.to_string_lossy()).unwrap();
-    let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+    let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
         "m4-sidecar",
         vec![
             hya_bundle::SourceFile::new(
@@ -1098,7 +1098,7 @@ pub async fn crashed_team_in(module: &str, test: &str) -> Harness {
 pub async fn install_sidecar_probe_bundle() {
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
     let data = serde_json::to_string(&data.to_string_lossy()).unwrap();
-    let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+    let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
         "m4-sidecar-probe",
         vec![
             hya_bundle::SourceFile::new(

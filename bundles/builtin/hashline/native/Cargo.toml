@@ -34,5 +34,6 @@ xxhash-rust = { workspace = true }
 # `tests/composition.rs` loads this bundle's cdylib, which Cargo builds in the
 # same invocation, and composes it over the standard tools.
 [dev-dependencies]
+hya-bundle-prepare = { workspace = true }
 hya-engine = { workspace = true }
 hya-tool-loader = { workspace = true }

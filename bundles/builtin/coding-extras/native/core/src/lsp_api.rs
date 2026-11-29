@@ -54,7 +54,7 @@ impl LspApi {
     }
 
     /// Serve symbol search from `state`'s language servers with `runtime`
-    /// enforcing [`ProjectScope`] containment and [`Action::LanguageServer`]
+    /// enforcing [`ProjectScope`] containment and `Action::custom("lsp")`
     /// permissions.
     #[must_use]
     pub fn with_runtime(state: Arc<CodingExtrasState>, runtime: Arc<dyn HostRuntime>) -> Self {
@@ -136,11 +136,11 @@ impl NativeBundleApiHandler for LspApi {
             )));
         }
 
-        // Enforce Action::LanguageServer permission policy.
+        // Enforce custom "lsp" permission policy.
         if let Err(error) = runtime
             .catalog_reader()
             .authorize_permission(
-                Action::LanguageServer,
+                Action::custom("lsp"),
                 Resource::Path(display_path(&canonical_root)),
                 Some("lsp"),
                 true,
@@ -522,7 +522,7 @@ mod tests {
             _tool: Option<&str>,
             _read_only: bool,
         ) -> Result<(), HostError> {
-            if self.deny_lsp && action == Action::LanguageServer {
+            if self.deny_lsp && action == Action::custom("lsp") {
                 return Err(HostError::PermissionDenied("lsp denied by policy".into()));
             }
             Ok(())
@@ -741,7 +741,7 @@ mod tests {
         assert_eq!(file_reply.status, 400);
         assert_eq!(file_reply.body["error"]["code"], "invalid_argument");
 
-        // Action::LanguageServer denial rejected with 403 and NEVER invokes LSP.
+        // Custom "lsp" action denial rejected with 403 and NEVER invokes LSP.
         let denied_api = make_api(true);
         let denied_reply = denied_api
             .handle(get(&[("directory", dir.0.to_str().unwrap())]))

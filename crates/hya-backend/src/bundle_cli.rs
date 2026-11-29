@@ -629,6 +629,7 @@ mod tests {
     }
 
     fn first_party(ids: &[&str]) -> Vec<CliContribution> {
+        hya_bundle_tooling::install_source_preparer();
         ids.iter()
             .flat_map(|id| {
                 let catalog = hya_bundle::first_party_bundle(id).unwrap();

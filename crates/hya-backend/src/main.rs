@@ -676,6 +676,7 @@ async fn cmd_tail_session(id: String, db: String) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    hya_bundle_tooling::install_source_preparer();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

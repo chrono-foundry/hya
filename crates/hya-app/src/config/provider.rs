@@ -105,8 +105,8 @@ impl<'de> Deserialize<'de> for ModelConfig {
         struct ModelVisitor;
         impl<'de> serde::de::Visitor<'de> for ModelVisitor {
             type Value = ModelConfig;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a model id string or model mapping")
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a model id string or model mapping")
             }
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
                 Ok(ModelConfig::Id(value.to_string()))

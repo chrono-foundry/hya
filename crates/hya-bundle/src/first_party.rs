@@ -8,13 +8,15 @@
 //! shadow them.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Bundle, BundleError, BundleSource, PreparedCatalog, inspect_public_package, prepare_package,
+    Bundle, BundleError, BundleSource, PUBLIC_PACKAGE_MAX_BYTES, PreparedCatalog,
+    inspect_public_package, prepare_source_via_hook,
 };
 
 /// Identities of every trusted first-party bundle, in load order.
@@ -42,10 +44,21 @@ pub const FIRST_PARTY_BUNDLES: &[&str] = &[
     "hya/direct-shell",
 ];
 
-/// First-party bundles whose agents run on the full Harness plane
-/// (ADR-0012): they see project skills, Harness MCP, and plugin tools. Every
-/// other bundle's agents are clamped to the internal-public plane.
-pub const FULL_PLANE_BUNDLES: &[&str] = &["hya/core-agents", "hya/multi-agent", "hya/plan"];
+/// Whether `identity` is a trusted first-party bundle identity.
+#[must_use]
+pub fn is_trusted_first_party(identity: &str) -> bool {
+    FIRST_PARTY_BUNDLES.contains(&identity)
+}
+
+/// Whether `bundle` is granted the full Harness tool plane (ADR-0012): it must
+/// explicitly declare `tool_plane: full` in its manifest AND carry a trusted
+/// first-party identity. Third-party bundles are always clamped to the
+/// internal-public plane even if their manifest sets `tool_plane: full`.
+#[must_use]
+pub fn grants_full_tool_plane(bundle: &Bundle) -> bool {
+    bundle.tool_plane() == crate::BundleToolPlane::Full
+        && is_trusted_first_party(&bundle.identity().id)
+}
 
 /// First-party bundles that are immutable trusted presets: an installed or
 /// project bundle cannot take their id, and they cannot be removed or
@@ -162,13 +175,35 @@ pub fn load_first_party(
 ) -> Result<PreparedCatalog, BundleError> {
     let catalog = match source {
         FirstPartySource::Directory(directory) => {
-            prepare_package(BundleSource::read_directory(directory)?)?
+            prepare_source_via_hook(BundleSource::read_directory(directory)?)?
         }
         FirstPartySource::Package(package) => {
-            let bytes = std::fs::read(package).map_err(|error| BundleError::Io {
+            let max_bytes = u64::try_from(PUBLIC_PACKAGE_MAX_BYTES).unwrap_or(u64::MAX);
+            let metadata = std::fs::metadata(package).map_err(|error| BundleError::Io {
                 path: package.display().to_string(),
                 detail: error.to_string(),
             })?;
+            if metadata.len() > max_bytes {
+                return Err(BundleError::PackageLimitExceeded {
+                    limit: "archive bytes",
+                });
+            }
+            let file = std::fs::File::open(package).map_err(|error| BundleError::Io {
+                path: package.display().to_string(),
+                detail: error.to_string(),
+            })?;
+            let mut bytes = Vec::new();
+            file.take(max_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|error| BundleError::Io {
+                    path: package.display().to_string(),
+                    detail: error.to_string(),
+                })?;
+            if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
+                return Err(BundleError::PackageLimitExceeded {
+                    limit: "archive bytes",
+                });
+            }
             inspect_public_package(&bytes)?
         }
     };

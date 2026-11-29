@@ -100,11 +100,11 @@ pub enum ScopeKey {
 }
 
 impl std::fmt::Display for ScopeKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Global => formatter.write_str("global"),
-            Self::Directory(path) => write!(formatter, "directory:{}", path.display()),
-            Self::Project(id) => write!(formatter, "project:{id}"),
+            Self::Global => f.write_str("global"),
+            Self::Directory(path) => write!(f, "directory:{}", path.display()),
+            Self::Project(id) => write!(f, "project:{id}"),
         }
     }
 }

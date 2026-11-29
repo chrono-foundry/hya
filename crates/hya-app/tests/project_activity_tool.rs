@@ -29,6 +29,7 @@ struct Runtime {
 
 impl Runtime {
     async fn start(dir: &Path, turns: Vec<Vec<FakeStep>>) -> Self {
+        hya_bundle_prepare::install_source_preparer();
         let store = SessionStore::connect(dir.join("events.db").to_str().unwrap())
             .await
             .unwrap();

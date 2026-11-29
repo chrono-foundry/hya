@@ -458,8 +458,8 @@ async fn selective_builtin_bundle_disable_matrix() {
             "expected tools.read to succeed and typeof agent === undefined: {followups}"
         );
         assert!(
-            followups.contains("hya/multi-agent"),
-            "expected blocked agent() script to mention hya/multi-agent: {followups}"
+            followups.contains("child agent execution is not enabled"),
+            "expected blocked agent() script to report disabled child agent execution: {followups}"
         );
     }
 
@@ -884,6 +884,7 @@ fn composition_cells_cover_every_first_party_bundle() {
 }
 
 fn first_party_bundle(id: &str) -> &'static hya_bundle::Bundle {
+    hya_bundle_tooling::install_source_preparer();
     let catalog = hya_bundle::first_party_bundle_optional(id)
         .unwrap()
         .unwrap_or_else(|| panic!("first-party bundle `{id}` is not on disk"));

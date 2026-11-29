@@ -150,6 +150,8 @@ fn register_installed(
 /// The present first-party bundles whose native runtime declares `providers`,
 /// in first-party order.
 pub(crate) fn provider_bundles() -> impl Iterator<Item = &'static str> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     hya_bundle::FIRST_PARTY_BUNDLES
         .iter()
         .copied()
@@ -215,7 +217,7 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 2\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
         );
-        hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
             "provider-demo",
             vec![
                 hya_bundle::SourceFile::new("bundle.yaml", manifest.into_bytes()),
@@ -249,7 +251,7 @@ mod tests {
 
         // Same-ID replacement without `providers` capability suppresses first-party
         // `hya/provider-anthropic` without loading it or marking it disabled.
-        let same_id = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+        let same_id = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
             "anthropic-replacement",
             vec![hya_bundle::SourceFile::new(
                 "bundle.yaml",
@@ -280,7 +282,7 @@ mod tests {
 
         // Replacement with a different id declaring `overrides: hya/provider-anthropic`
         // also shadows first-party `hya/provider-anthropic`.
-        let via_override = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+        let via_override = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
             "anthropic-override",
             vec![hya_bundle::SourceFile::new(
                 "bundle.yaml",

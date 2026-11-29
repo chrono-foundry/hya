@@ -355,7 +355,7 @@ async fn install_prepared_native(
     stripped_library: &Path,
     salt: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+    let prepared = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
         slug,
         vec![
             hya_bundle::SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),

@@ -1111,7 +1111,17 @@ fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
     for file in ["tools/task.json", "tui/main.ts"] {
         std::fs::copy(example.join(file), src.join(file)).unwrap();
     }
-    std::fs::copy(library, src.join("native").join(MINI_AGENTS_LIB)).unwrap();
+    let staged_lib = src.join("native").join(MINI_AGENTS_LIB);
+    std::fs::copy(library, &staged_lib).unwrap();
+    // Unstripped debug cdylibs carry >100 MiB of DWARF info, exceeding the
+    // 64 MiB per-entry / 128 MiB archive limit; strip debug sections from the
+    // temporary copy while preserving all exported symbols.
+    if std::fs::metadata(&staged_lib).map_or(0, |meta| meta.len()) > 32 * 1024 * 1024 {
+        let _ = std::process::Command::new("strip")
+            .args(["--strip-debug"])
+            .arg(&staged_lib)
+            .status();
+    }
     let package = dir.join("mini-agents.hyabundle");
     let pack = std::process::Command::new(default_backend_bin())
         .args(["bundle", "pack"])
@@ -1226,4 +1236,82 @@ async fn example_mini_agents_replaces_builtin_task() {
         .unwrap();
     assert_eq!(info["parent"], session.to_string(), "{info}");
     assert_eq!(child_result["child_session_id"], child.id, "{child_result}");
+}
+
+/// Code Mode `agent({ agent: "hya-bare", prompt: "..." })` works end to end
+/// with `hya/multi-agent` disabled (`--bare`) and `example/mini-agents`
+/// installed, using the host's generic `agent.run` contract.
+#[tokio::test]
+async fn example_mini_agents_works_with_code_mode_agent_call() {
+    let tmp = TempDir::new("mini-agents-code-mode");
+    let mut env = None;
+    for (index, library) in mini_agents_libraries().into_iter().enumerate() {
+        let package = pack_mini_agents(&tmp.path().join(index.to_string()), &library);
+        let built = E2eEnvBuilder::new()
+            .bare(true)
+            .agent("hya-bare")
+            .code_mode("with_tools")
+            .preinstall_bundle(package)
+            .scripts(vec![
+                tool_step(
+                    "code-mode__run",
+                    json!({
+                        "script": "const r = await agent({ agent: 'hya-bare', prompt: 'Reply CODE_MODE_CHILD_OK.' }); return { status: r.status, report: r.report, session: r.session };"
+                    }),
+                ),
+                text_step("CODE_MODE_CHILD_OK"),
+                text_step("CODE_MODE_PARENT_DONE"),
+            ])
+            .build()
+            .await;
+        match built {
+            Ok(built) => {
+                env = Some(built);
+                break;
+            }
+            Err(error) if error.to_string().contains("different hya-runtime-abi") => {}
+            Err(error) => panic!("bare code-mode with mini-agents: {error}"),
+        }
+    }
+    let env = env.expect(
+        "no hya-mini-agents-example cdylib matches this hya build; build both in one Cargo \
+         invocation (`cargo build-hya -p hya-mini-agents-example`)",
+    );
+
+    let session = env.create_session().await.unwrap();
+    let turn = env
+        .prompt(session, "delegate via code-mode agent()")
+        .await
+        .unwrap();
+    assert!(
+        turn.error_message.is_empty(),
+        "turn error: {}",
+        turn.error_message
+    );
+    let requests = env.fake.requests().unwrap();
+    assert_eq!(requests.len(), 3, "{}", fake_requests_from(&requests, 0));
+    let tools = offered_tools(&requests[0]);
+    assert!(
+        tools.contains(&"code-mode__run".to_string()) && tools.contains(&"task".to_string()),
+        "bare+code-mode+mini-agents tools: {tools:?}"
+    );
+    let child_messages = requests[1]["messages"].as_array().unwrap();
+    let child_prompt = child_messages.last().unwrap();
+    assert!(
+        child_prompt["role"] == "user" && child_prompt["content"] == "Reply CODE_MODE_CHILD_OK.",
+        "child request: {}",
+        requests[1]
+    );
+    let tool_content = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        tool_content.contains("\"report\":\"CODE_MODE_CHILD_OK\"")
+            && tool_content.contains("\"status\":\"done\""),
+        "code-mode agent() result must reach parent turn: {tool_content}"
+    );
 }

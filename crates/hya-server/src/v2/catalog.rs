@@ -707,10 +707,10 @@ async fn list_commands(
             let skills = crate::support::skill_catalog::session_listing(&st, session, &place)
                 .await
                 .skills;
-            crate::support::command_catalog::listing_with_skills_and_builtins(
+            crate::support::command_catalog::listing_with_skills_and_templates(
                 &place,
                 skills,
-                st.core_commands,
+                &st.bundle_commands,
             )
         }
         None => {

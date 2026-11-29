@@ -244,7 +244,7 @@ fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
     ]
     .into_iter()
     .map(|(id, role, extra)| {
-        hya_bundle::prepare_package(BundleSource::new(
+        hya_bundle_tooling::prepare_package(BundleSource::new(
             format!("hya/{id}"),
             vec![
                 SourceFile::new(
@@ -316,6 +316,7 @@ impl Observer {
 }
 
 async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
+    hya_bundle_tooling::install_source_preparer();
     std::fs::write(dir.join("input.txt"), "benchmark input\n")?;
     let store =
         SessionStore::connect(dir.join("events.db").to_str().context("database path")?).await?;

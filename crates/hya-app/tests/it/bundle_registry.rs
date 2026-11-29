@@ -9,7 +9,8 @@ use hya_app::bundle_registry::{
     BundleInstallAction, BundleInstallCandidate, BundleInstallOutcome, BundleRegistry,
     BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
 };
-use hya_bundle::{BundleError, BundleSource, SourceFile, prepare_package};
+use hya_bundle::{BundleError, BundleSource, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use sqlx::{Connection, SqliteConnection};
 
 fn temp_db() -> String {

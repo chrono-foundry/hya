@@ -152,6 +152,7 @@ namespace: my-bundle            # Optional: defaults to <name>; reserved: mcp, h
 overrides: hya/bare             # Optional: declare bundle-level override of another bundle (e.g. hya/bare)
 requires: [hya/agent-channels]  # Optional: bundles that must be enabled with this one (see "Prerequisites and default agent")
 default_agent: my-lead          # Optional: this bundle's `role: main` Agent that becomes the default primary agent
+tool_plane: internal_public     # Optional: internal_public (default) | full (honored only for trusted first-party bundles)
 
 # Unified runtime declaration: static (default) | js | native
 runtime:
@@ -559,7 +560,9 @@ For the full `HostRuntime` sub-trait reference, `ExtensionPlanes`/`ErasedPlane` 
 ### 6.1 Deterministic Archive Specification
 
 - **Container:** Deterministic 7z archive (`PUBLIC_MAGIC = 0x37 0x7a 0xbc 0xaf 0x27 0x1c`), entries sorted lexicographically with normalized timestamps and permissions so identical inputs yield byte-for-byte identical SHA-256 digests.
-- **Safety bounds:** Archive ≤ 128 MiB; uncompressed total ≤ 256 MiB; compression ratio ≤ 1000×; rejects symlinks, absolute paths, `..` traversal segments, special device nodes, and unreferenced/orphan files outside the manifest closure.
+- **Pre-prepared metadata (`.hya-prepared.json`):** `hya bundle pack` (via `hya-bundle-tooling`) pre-emits `.hya-prepared.json` inside every `.hyabundle` archive alongside the declared source closure. At runtime, R1 `crates/hya-bundle` decodes `.hya-prepared.json` directly and verifies the archive's raw file closure and digests without parsing YAML or invoking authoring preparation (`crates/hya-bundle-prepare`).
+- **Safety bounds:** Archive ≤ 128 MiB (checked before reading into memory); uncompressed total ≤ 256 MiB; compression ratio ≤ 1000×; rejects symlinks, absolute paths, `..` traversal segments, special device nodes, and unreferenced/orphan files outside the manifest closure.
+- **Self-check execution safety:** When installing interactively (without `-y`), `hya bundle install` prompts for user confirmation *before* executing any package-declared `check.command`. Self-checks run inside `0o700` temporary directories with `0o600` files and bounded rolling stdout/stderr capture.
 - **Artifact naming:**
   - Platform-independent bundles (Static / JS / TUI): `<publisher>-<name>-<version>.hyabundle` (installed built-ins use `hya-<name>.hyabundle`).
   - Platform-specific Native bundles: `<publisher>-<name>-<version>-<target-triple>.hyabundle` (installed built-ins use `hya-<name>.hyabundle`).

@@ -161,22 +161,44 @@ pub fn discover_skills_for_roots_with_builtins(
     merge_skill_catalog(discover_skills_from_dirs(&skill_dirs_for(workdir, roots)))
 }
 
-/// Merge the builtin `hya/core-skills` catalog after native entries.
-///
-/// Native discovery owns precedence: a project/user skill with a builtin's
-/// name remains the effective entry and the builtin is not duplicated.
+/// Discover project, user, and supplied bundle skills with diagnostics for
+/// skipped skill files.
 #[must_use]
-pub fn merge_skill_catalog(mut native: Vec<SkillCatalogEntry>) -> Vec<SkillCatalogEntry> {
+pub fn discover_with_builtins(
+    workdir: Option<&Path>,
+    roots: &[PathBuf],
+    builtins: &[SkillCatalogEntry],
+) -> SkillDiscovery {
+    let mut discovery = discover_native(workdir, roots);
+    discovery.skills = merge_skills(discovery.skills, builtins.iter().cloned());
+    discovery
+}
+
+/// Merge additional bundle-provided skills after native entries (first name wins).
+#[must_use]
+pub fn merge_skills(
+    mut native: Vec<SkillCatalogEntry>,
+    extra: impl IntoIterator<Item = SkillCatalogEntry>,
+) -> Vec<SkillCatalogEntry> {
     let mut names = native
         .iter()
         .map(|skill| skill.name.clone())
         .collect::<HashSet<_>>();
-    for builtin in builtin_skills() {
-        if names.insert(builtin.name.clone()) {
-            native.push(builtin);
+    for skill in extra {
+        if names.insert(skill.name.clone()) {
+            native.push(skill);
         }
     }
     native
+}
+
+/// Merge the default first-party static skill catalog after native entries.
+///
+/// Native discovery owns precedence: a project/user skill with a builtin's
+/// name remains the effective entry and the builtin is not duplicated.
+#[must_use]
+pub fn merge_skill_catalog(native: Vec<SkillCatalogEntry>) -> Vec<SkillCatalogEntry> {
+    merge_skills(native, builtin_skills())
 }
 
 #[derive(Deserialize)]
@@ -186,33 +208,92 @@ struct CoreSkillFrontmatter {
     description: String,
 }
 
-/// One builtin Skill row: name, description, and body.
-type CoreSkillRow = (String, String, String);
+/// One builtin Skill row: owning bundle id, name, description, and body.
+type CoreSkillRow = (String, String, String, String);
 
-fn core_skills_catalog() -> &'static hya_bundle::PreparedCatalog {
-    hya_bundle::first_party_bundle("hya/core-skills")
-        .unwrap_or_else(|error| panic!("load builtin Skills: {error}"))
+fn is_static_skill_bundle(bundle: &hya_bundle::Bundle) -> bool {
+    bundle.agents().is_empty()
+        && bundle.tools().is_empty()
+        && bundle.mcp().is_empty()
+        && bundle.hooks().is_empty()
+        && bundle.runtime().is_none()
+        && bundle.process.is_none()
+        && bundle.tui().is_none()
+        && bundle.cli().is_empty()
+        && !bundle.skills().is_empty()
+}
+
+fn first_party_static_skill_catalogs() -> Vec<&'static hya_bundle::PreparedCatalog> {
+    hya_bundle::FIRST_PARTY_BUNDLES
+        .iter()
+        .filter_map(|identity| {
+            hya_bundle::first_party_bundle_optional(identity)
+                .ok()
+                .flatten()
+        })
+        .filter(|catalog| catalog.bundles().iter().any(is_static_skill_bundle))
+        .collect()
+}
+
+/// Extract embedded [`SkillCatalogEntry`] items from any prepared bundles that
+/// declare `resources.skills`.
+///
+/// # Panics
+///
+/// Panics if a declared skill resource has invalid frontmatter.
+#[must_use]
+pub fn skills_from_bundles<'a>(
+    bundles: impl IntoIterator<Item = &'a hya_bundle::Bundle>,
+) -> Vec<SkillCatalogEntry> {
+    let mut entries = Vec::new();
+    for bundle in bundles {
+        let bundle_id = &bundle.identity().id;
+        for resource in bundle.skills() {
+            let (name, description, content) =
+                parse_core_skill(&resource.local_id, &resource.content).unwrap_or_else(|error| {
+                    panic!("{bundle_id} Skill `{}`: {error}", resource.local_id)
+                });
+            entries.push(SkillCatalogEntry {
+                path: PathBuf::from(format!("embedded:{bundle_id}/skill/{name}/SKILL.md")),
+                name,
+                description,
+                content,
+                allowed_tools: Vec::new(),
+                model: None,
+                dir: PathBuf::new(),
+                origin: SkillCatalogOrigin::Embedded,
+                disable_model_invocation: false,
+            });
+        }
+    }
+    entries
 }
 
 fn core_skill_rows() -> &'static [CoreSkillRow] {
     static ROWS: std::sync::OnceLock<Vec<CoreSkillRow>> = std::sync::OnceLock::new();
     ROWS.get_or_init(|| {
-        let [bundle] = core_skills_catalog().bundles() else {
-            panic!("hya/core-skills must prepare one bundle")
-        };
-        bundle
-            .skills()
-            .iter()
-            .map(|resource| {
-                parse_core_skill(&resource.local_id, &resource.content).unwrap_or_else(|error| {
-                    panic!("hya/core-skills Skill `{}`: {error}", resource.local_id)
-                })
-            })
-            .collect()
+        let mut rows = Vec::new();
+        for catalog in first_party_static_skill_catalogs() {
+            for bundle in catalog
+                .bundles()
+                .iter()
+                .filter(|b| is_static_skill_bundle(b))
+            {
+                let bundle_id = bundle.identity().id.clone();
+                for resource in bundle.skills() {
+                    let (name, description, body) =
+                        parse_core_skill(&resource.local_id, &resource.content).unwrap_or_else(
+                            |error| panic!("{bundle_id} Skill `{}`: {error}", resource.local_id),
+                        );
+                    rows.push((bundle_id.clone(), name, description, body));
+                }
+            }
+        }
+        rows
     })
 }
 
-fn parse_core_skill(local_id: &str, content: &str) -> Result<CoreSkillRow, String> {
+fn parse_core_skill(local_id: &str, content: &str) -> Result<(String, String, String), String> {
     let (frontmatter, body) = content
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
@@ -225,36 +306,43 @@ fn parse_core_skill(local_id: &str, content: &str) -> Result<CoreSkillRow, Strin
     Ok((parsed.name, parsed.description, body.to_string()))
 }
 
-/// Exact prepared bytes of the runtime-loaded trusted `hya/core-skills` Plugin.
+/// Exact prepared bytes of the first-party static skill preset bundle.
 ///
 /// # Panics
 ///
-/// Panics when the trusted bundle is missing or invalid.
+/// Panics when no trusted static skill bundle is available.
 #[must_use]
 pub fn core_skills_preset_bytes() -> &'static [u8] {
-    core_skills_catalog().bytes()
+    first_party_static_skill_catalogs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no trusted static skill bundle available"))
+        .bytes()
 }
 
-/// Return the authoritative builtin Skill entries from `hya/core-skills`.
+/// Return the authoritative builtin Skill entries discovered from trusted
+/// static skill bundles.
 ///
 /// # Panics
 ///
-/// Panics when the trusted bundle is missing or one of its Skills is invalid.
+/// Panics when a trusted static skill bundle contains an invalid Skill.
 #[must_use]
 pub fn builtin_skills() -> Vec<SkillCatalogEntry> {
     core_skill_rows()
         .iter()
-        .map(|(name, description, content)| SkillCatalogEntry {
-            name: name.clone(),
-            description: description.clone(),
-            content: content.clone(),
-            allowed_tools: Vec::new(),
-            model: None,
-            path: PathBuf::from(format!("embedded:hya/core-skills/skill/{name}/SKILL.md")),
-            dir: PathBuf::new(),
-            origin: SkillCatalogOrigin::Embedded,
-            disable_model_invocation: false,
-        })
+        .map(
+            |(bundle_id, name, description, content)| SkillCatalogEntry {
+                name: name.clone(),
+                description: description.clone(),
+                content: content.clone(),
+                allowed_tools: Vec::new(),
+                model: None,
+                path: PathBuf::from(format!("embedded:{bundle_id}/skill/{name}/SKILL.md")),
+                dir: PathBuf::new(),
+                origin: SkillCatalogOrigin::Embedded,
+                disable_model_invocation: false,
+            },
+        )
         .collect()
 }
 
@@ -422,6 +510,7 @@ mod tests {
 
     #[test]
     fn frontmatter_parsing_naming_and_model_invocation_visibility() {
+        hya_bundle_prepare::install_source_preparer();
         let full = parse_skill("---\nname: reviewer\ndescription: reviews code\nallowed-tools: [read, grep]\nmodel: anthropic/claude-sonnet-4-6\nlicense: MIT\n---\nBODY TEXT\n").unwrap();
         assert_eq!(
             (

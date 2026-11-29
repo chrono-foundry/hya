@@ -69,22 +69,32 @@ everyone else, and if the core has no second code path for them.
   table);
 - core source names a bundle domain word in an identifier. The denylist is
   `subagent`, `resident`, `episode`, `team`, `mailbox`, `channel`,
-  `workflow`, `goal`, `loop_driver`, `lsp`, and `formatter`. Words are matched
-  on `snake_case` and `camelCase` boundaries in Rust, TypeScript, and
-  protobuf identifiers; comments, string literals, tests, and generated code
-  do not count. A short exemption list covers generic vocabulary that shares
-  a word, such as `std::fmt::Formatter` and async `mpsc::channel` queues;
-- a crate depends (normal or build dependency) on a crate of an outer ring, a
-  client, or tooling. The `[rings]` map places every directory under
-  `crates/` and `packages/` in exactly one group: R0, R1, R2, the `hya`
+  `workflow`, `goal`, `loop_driver`, `lsp`, `formatter`, `task_agent`, and
+  `spawn_model`. Words are matched on `snake_case` and `camelCase` boundaries
+  in Rust, TypeScript, and protobuf identifiers across core crates plus
+  `packages/hya-code-mode` and `packages/hya-tui-sdk/src`; comments, string
+  literals, tests, and generated code do not count. A short exemption list
+  covers generic vocabulary that shares a word, such as qualified
+  `fmt::Formatter` (never bare `Formatter`/`formatter`/`formatters`), async
+  `mpsc::channel` queues, and path-scoped `@hya/tui-sdk` v2 text-formatter wire
+  symbols;
+- a crate or workspace package depends (normal, build, or `[target.*]` Cargo
+  dependency, or `packages/*/package.json` workspace dependency) on a crate or
+  package of an outer ring, a client, or tooling. The `[rings]` map places
+  every existing directory under `crates/` and `packages/` in exactly one group
+  (missing mapped directories fail the guard): R0, R1, R2, the `hya`
   executable (which composes R2 with bundle tooling and the client library,
-  and on which nothing depends), clients, bundle tooling, or repository
+  and on which nothing depends), clients, bundle tooling (including
+  `crates/hya-bundle-prepare` and `crates/hya-bundle-tooling`), or repository
   tooling. `cargo run -p xtask -- ring-report` counts production lines per
-  ring from the same map, with the five standard tools on their own row.
+  ring from the same map using `proc_macro2` token analysis for Rust (skipping
+  all `#[cfg(test)]` items and doc comments) and excluding test/E2E trees
+  (`e2e/`, `tui-exp/`, `*.spec.ts`), with the five standard tools on their own
+  row.
 
 The guard started with an allowlist of the violations on `8a7d52dc`. An entry
 that no longer matches a violation also fails the guard, so the allowlist
-only shrinks. The core is sealed when the allowlist is empty.
+only shrinks. The core is sealed with ZERO `[allow.*]` entries.
 
 ### Workflow resources are validated by their bundle
 
@@ -138,15 +148,31 @@ would add a conversion layer that nothing consumes (decision 7).
 ### First-party bundles are data in the core
 
 The core knows the first-party bundles only as data in `hya-bundle`:
-`FIRST_PARTY_BUNDLES` (the identities of the trusted first-party bundles, in load order),
-`FULL_PLANE_BUNDLES` (the bundles whose agents get the full Harness tool
-plane, ADR-0012's provenance rule), and `PRESET_BUNDLES` (the immutable
-trusted presets: no installed or project bundle can take their id, and the
-bundle registry cannot remove or disable them; an installed bundle can
-replace any other first-party bundle by taking its id). No other core code
-branches on a bundle id. Two reads by id remain, `hya/core-skills` and `hya/core-commands`: making
-them generic needs a contribution point for prompt-template commands and
-Harness-scope skills, which is left to a follow-up.
+`FIRST_PARTY_BUNDLES` (the identities of the trusted first-party bundles, in
+load order) and `PRESET_BUNDLES` (the immutable trusted presets: no installed
+or project bundle can take their id, and the bundle registry cannot remove or
+disable them; an installed bundle can replace any other first-party bundle by
+taking its id). Full Harness tool-plane eligibility (ADR-0012's provenance
+rule) is declared explicitly in the manifest (`tool_plane: full`) and honored
+only for trusted first-party bundles (`grants_full_tool_plane`); untrusted
+installed or project bundles declaring `tool_plane: full` are ignored or
+clamped to the internal public plane. No core code branches on a bundle id:
+skill and slash-command catalogs discover bundle-contributed skills and
+commands generically across all active bundles rather than reading
+`hya/core-skills` or `hya/core-commands` by ID.
+
+### Prepared-only runtime bundle loader
+
+R1 `crates/hya-bundle` holds only the prepared bundle model, manifest/closure
+verification, and `.hyabundle` decoding. Bundle authoring preparation
+(manifest/frontmatter parsing, descriptor/schema validation, version-ref
+resolution, and `package_closure` generation) lives in `crates/hya-bundle-prepare`
+under `[rings].bundle_tooling` alongside `crates/hya-bundle-tooling`.
+`write_public_package` pre-emits `.hya-prepared.json` inside every `.hyabundle`
+archive so runtime decoding verifies the raw closure and digests without
+parsing YAML or preparing authoring trees. Source-directory preparation (used
+for dev-checkout first-party loading and `.hya/bundles` hot-reload) is injected
+via a process-level hook registered by `hya-bundle-tooling`.
 
 A `resource_view.deny` of `harness:tool/<id>` that no Harness tool answers is
 satisfied when a known bundle declares `<id>` under `resources.tools`. Known

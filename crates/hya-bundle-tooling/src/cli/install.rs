@@ -252,6 +252,17 @@ fn confirm_from(
     }
 }
 
+async fn confirm_and_run_self_check(
+    public: &crate::PublicPackageInspection,
+    summary: &str,
+    yes: bool,
+    reader: impl std::io::BufRead,
+    writer: impl std::io::Write,
+) -> anyhow::Result<SelfCheck> {
+    confirm_from(summary, "install", yes, reader, writer)?;
+    Ok(bundle_admin::run_self_check(public).await?)
+}
+
 async fn install(
     package: &Path,
     policy: NamespaceInstallPolicy,
@@ -261,16 +272,15 @@ async fn install(
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
     let public = bundle_admin::inspect_installable(package)?;
-    report_self_check(bundle_admin::run_self_check(&public).await?);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");
     };
     let identity = bundle.identity().clone();
     let digest = bundle.digest().to_string();
-    // One registry handle for plan and install: connecting again right after
-    // dropping a handle can race the old pool's close and find the DB locked.
-    let registry = match scope {
-        Scope::User => Some(bundle_admin::open_registry().await?),
+    // Preview against an existing registry without creating `registry.sqlite3`
+    // before confirmation and self-check succeed.
+    let mut registry = match scope {
+        Scope::User => bundle_admin::existing_registry().await?,
         Scope::Project => None,
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
@@ -300,11 +310,28 @@ async fn install(
     if !agents.is_empty() {
         summary.push_str(&format!("  agents: {}\n", agents.join(",")));
     }
+    if let Some(check) = bundle.check() {
+        summary.push_str(&format!("  check: {}\n", check.command.join(" ")));
+    }
     for displaced in &preview.displaced {
         summary.push_str(&format!("  removes: {displaced} (namespace takeover)\n"));
     }
-    confirm(&summary, "install", yes)?;
+    // Prompt BEFORE executing any package-declared check binary so declining
+    // never runs untrusted package code.
+    report_self_check(
+        confirm_and_run_self_check(
+            &public,
+            &summary,
+            yes,
+            std::io::stdin().lock(),
+            std::io::stderr().lock(),
+        )
+        .await?,
+    );
 
+    if scope == Scope::User && registry.is_none() {
+        registry = Some(bundle_admin::open_registry().await?);
+    }
     let project = match scope {
         Scope::User => None,
         Scope::Project => Some(project_dir()?),

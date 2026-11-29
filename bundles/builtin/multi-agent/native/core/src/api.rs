@@ -301,15 +301,17 @@ impl SupervisorApiHandler {
                 let model = match body.route.as_ref().and_then(|route| route.selected()) {
                     Some(candidate) => candidate.model.clone(),
                     None => {
-                        host.catalog_reader()
-                            .resolve_agent_model(hya_runtime_abi::AgentModelRequest {
-                                parent: session,
-                                agent: body.agent.clone(),
+                        crate::spawn_policy::resolve_authorized_spawn_model_for_host(
+                            host.as_ref(),
+                            session,
+                            crate::spawn_policy::SpawnModelRequest {
+                                agent: body.agent.as_str().to_owned(),
                                 model: None,
                                 category: None,
                                 effort: None,
-                            })
-                            .await?
+                            },
+                        )
+                        .await?
                     }
                 };
                 let spawned = supervisor

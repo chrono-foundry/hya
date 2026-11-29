@@ -3,7 +3,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import type { TranslatedSkill, Translation } from "./translate"
-import type { ClaudeHookGroup, HookName } from "./hooks"
+import type { ClaudeHookGroup } from "./hooks"
 
 /** Minimal text sink for stdout/stderr writes. */
 export type { TextSink } from "./stdio"
@@ -38,11 +38,12 @@ export type RequestContext = {
   readonly env: RuntimeEnv
   readonly stderr: TextSink
   /** Translation populated by initialize. */
-  translation?: Pick<Translation, "skills" | "hookGroups">
+  translation?: Pick<Translation, "skills" | "hookGroups" | "hookEventNames">
   /** Preloaded translation from an installed bundle snapshot. */
   readonly bundledTranslation?: {
     readonly skills: readonly TranslatedSkill[]
-    readonly hookGroups: Readonly<Record<HookName, readonly ClaudeHookGroup[]>>
+    readonly hookGroups: Readonly<Record<string, readonly ClaudeHookGroup[]>>
+    readonly hookEventNames?: Readonly<Record<string, string>>
   }
   /** Private materialized bundle root used for hook cwd and placeholders. */
   readonly bundleRoot?: string
@@ -72,6 +73,10 @@ function loadBundleRuntime(filePath: string): RequestContext["bundledTranslation
   }
   return {
     skills: document["skills"] as readonly TranslatedSkill[],
-    hookGroups: document["hookGroups"] as Readonly<Record<HookName, readonly ClaudeHookGroup[]>>,
+    hookGroups: document["hookGroups"] as Readonly<Record<string, readonly ClaudeHookGroup[]>>,
+    hookEventNames:
+      typeof document["hookEventNames"] === "object" && document["hookEventNames"] !== null
+        ? (document["hookEventNames"] as Readonly<Record<string, string>>)
+        : undefined,
   }
 }

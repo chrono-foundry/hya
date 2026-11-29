@@ -16,11 +16,6 @@ pub const BARE_AGENT_ID: &str = "hya-bare";
 /// Default primary agent of the `hya/core-agents` bundle.
 pub const MAIN_AGENT_ID: &str = "hya-main";
 
-/// General-purpose worker: the `task` target when `subagent_type` is empty, and
-/// the agent a stored session continues as when its recorded agent no longer
-/// exists in the catalog.
-pub const TASK_AGENT_ID: &str = "hya-task";
-
 /// The compiled-in `hya-bare` agent.
 #[must_use]
 pub(crate) fn core_agent() -> &'static PreparedAgent {

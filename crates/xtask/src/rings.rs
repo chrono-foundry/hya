@@ -6,8 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
+use std::str::FromStr as _;
 
 use anyhow::{Context as _, bail};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::Deserialize;
 
 /// Where each core directory sits. Entries are directories relative to the
@@ -88,9 +90,11 @@ impl Rings {
     }
 }
 
-/// Ring-direction violations: crate directory → workspace crates it may not
-/// depend on (normal and build dependencies). Every directory under `crates/`
-/// and `packages/` must be mapped, once.
+/// Ring-direction violations: directory → workspace crates/packages it may not
+/// depend on (top-level and `[target.*]` Cargo `dependencies`/`build-dependencies`,
+/// plus `packages/*/package.json` workspace dependencies). Every directory under
+/// `crates/` and `packages/` must be mapped once, and every mapped directory
+/// must exist on disk.
 pub fn violations(
     root: &Path,
     rings: &Rings,
@@ -111,11 +115,21 @@ pub fn violations(
     if mapped != places.len() {
         bail!("a directory is mapped to more than one ring in [rings]");
     }
+    let missing: Vec<&str> = places
+        .keys()
+        .copied()
+        .filter(|dir| !root.join(dir).is_dir())
+        .collect();
+    if !missing.is_empty() {
+        bail!("mapped [rings] directories do not exist on disk: {missing:?}");
+    }
     let mut dirs = Vec::new();
     for parent in ["crates", "packages"] {
-        for entry in
-            std::fs::read_dir(root.join(parent)).with_context(|| format!("read {parent}/"))?
-        {
+        let parent_dir = root.join(parent);
+        if !parent_dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&parent_dir).with_context(|| format!("read {parent}/"))? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 dirs.push(format!("{parent}/{}", entry.file_name().to_string_lossy()));
@@ -129,8 +143,9 @@ pub fn violations(
     if !unmapped.is_empty() {
         bail!("not in any [rings] group: {unmapped:?}");
     }
-    // Package name → its directory's place.
-    let mut by_name = BTreeMap::new();
+
+    // 1. Cargo crates under `crates/` (top-level and `[target.*]` tables).
+    let mut by_crate_name = BTreeMap::new();
     let mut manifests = Vec::new();
     for dir in dirs.iter().filter(|d| d.starts_with("crates/")) {
         let manifest = root.join(dir).join("Cargo.toml");
@@ -144,24 +159,32 @@ pub fn violations(
             .and_then(|p| p.get("name"))
             .and_then(toml::Value::as_str)
         {
-            by_name.insert(name.to_owned(), places[dir.as_str()]);
+            by_crate_name.insert(name.to_owned(), places[dir.as_str()]);
         }
         manifests.push((dir.clone(), value));
     }
-    let mut found = BTreeMap::new();
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (dir, value) in manifests {
         let own = places[dir.as_str()];
         let mut bad = BTreeSet::new();
-        for table in ["dependencies", "build-dependencies"]
-            .iter()
-            .filter_map(|key| value.get(key).and_then(toml::Value::as_table))
-        {
+        let mut tables = Vec::new();
+        for key in ["dependencies", "build-dependencies"] {
+            tables.extend(value.get(key).and_then(toml::Value::as_table));
+        }
+        if let Some(targets) = value.get("target").and_then(toml::Value::as_table) {
+            for target in targets.values() {
+                for key in ["dependencies", "build-dependencies"] {
+                    tables.extend(target.get(key).and_then(toml::Value::as_table));
+                }
+            }
+        }
+        for table in tables {
             for (key, spec) in table {
                 let name = spec
                     .get("package")
                     .and_then(toml::Value::as_str)
                     .unwrap_or(key);
-                if let Some(&dep) = by_name.get(name)
+                if let Some(&dep) = by_crate_name.get(name)
                     && !own.may_depend_on(dep)
                 {
                     bad.insert(name.to_owned());
@@ -172,14 +195,80 @@ pub fn violations(
             found.insert(dir, bad);
         }
     }
+
+    // 2. Workspace JS/TS packages under `packages/*/package.json`.
+    let mut by_pkg_name = BTreeMap::new();
+    let mut pkg_manifests = Vec::new();
+    for dir in dirs.iter().filter(|d| d.starts_with("packages/")) {
+        let manifest = root.join(dir).join("package.json");
+        if !manifest.is_file() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest)?)
+            .with_context(|| format!("parse {}", manifest.display()))?;
+        if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
+            by_pkg_name.insert(name.to_owned(), places[dir.as_str()]);
+        }
+        pkg_manifests.push((dir.clone(), value));
+    }
+    for (dir, value) in pkg_manifests {
+        let own = places[dir.as_str()];
+        let mut bad = BTreeSet::new();
+        for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            if let Some(deps) = value.get(section).and_then(serde_json::Value::as_object) {
+                for (dep_name, dep_spec) in deps {
+                    let target_place = by_pkg_name.get(dep_name).copied().or_else(|| {
+                        dep_spec
+                            .as_str()
+                            .and_then(|spec| resolve_file_dep_place(root, &dir, spec, &places))
+                    });
+                    if let Some(dep_place) = target_place
+                        && !own.may_depend_on(dep_place)
+                    {
+                        bad.insert(dep_name.clone());
+                    }
+                }
+            }
+        }
+        if !bad.is_empty() {
+            found.entry(dir).or_default().extend(bad);
+        }
+    }
+
     Ok(found)
+}
+
+fn resolve_file_dep_place(
+    root: &Path,
+    from_dir: &str,
+    spec: &str,
+    places: &BTreeMap<&str, Place>,
+) -> Option<Place> {
+    let rel = spec.strip_prefix("file:")?;
+    let resolved = root.join(from_dir).join(rel);
+    let canonical = std::fs::canonicalize(&resolved).ok()?;
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let rel_from_root = canonical
+        .strip_prefix(&canonical_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    places.get(rel_from_root.as_str()).copied()
 }
 
 /// `cargo run -p xtask -- ring-report`: production lines per ring.
 pub fn report(root: &Path, rings: &Rings) -> anyhow::Result<String> {
     let places = rings.places();
     let files = Command::new("git")
-        .args(["ls-files", "crates", "packages", "proto"])
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "crates",
+            "packages",
+            "proto",
+        ])
         .current_dir(root)
         .output()
         .context("git ls-files")?;
@@ -189,6 +278,7 @@ pub fn report(root: &Path, rings: &Rings) -> anyhow::Result<String> {
             .iter()
             .any(|ext| path.ends_with(&format!(".{ext}")));
         if !source
+            || !root.join(path).is_file()
             || rings.exclude.iter().any(|e| path.starts_with(e.as_str()))
             || crate::boundary::is_test_or_generated(Path::new(path))
         {
@@ -232,12 +322,108 @@ pub fn report(root: &Path, rings: &Rings) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// Non-blank, non-comment lines outside `#[cfg(test)]` modules.
+/// Non-blank, non-comment production lines.
+///
+/// For Rust files, tokenizes with `proc_macro2` (`span-locations`) so comments,
+/// braces inside string literals, and ALL `#[cfg(test)]` / `#[test]` /
+/// `#[tokio::test]` items (modules, functions, structs, impls, consts, uses)
+/// are excluded accurately.
 fn production_lines(text: &str, rust: bool) -> usize {
+    if rust && let Ok(stream) = TokenStream::from_str(text) {
+        let source_lines: Vec<&str> = text.lines().collect();
+        let mut lines = BTreeSet::new();
+        collect_rust_production_lines(stream, &source_lines, &mut lines);
+        return lines.len();
+    }
+    non_rust_production_lines(text)
+}
+
+fn collect_rust_production_lines(
+    stream: TokenStream,
+    source_lines: &[&str],
+    out: &mut BTreeSet<usize>,
+) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    let mut skip_next_item = false;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                // Inner attribute `#![...]` vs outer attribute `#[...]`.
+                let (attr_idx, is_inner) = match tokens.get(i + 1) {
+                    Some(TokenTree::Punct(bang)) if bang.as_char() == '!' => (i + 2, true),
+                    _ => (i + 1, false),
+                };
+                if let Some(TokenTree::Group(attr)) = tokens.get(attr_idx)
+                    && attr.delimiter() == Delimiter::Bracket
+                {
+                    let attr_str = attr.stream().to_string().replace(' ', "");
+                    let is_test_attr = !is_inner
+                        && (attr_str.starts_with("cfg(test")
+                            || attr_str == "test"
+                            || attr_str.starts_with("tokio::test"));
+                    let is_doc_comment = attr_str.starts_with("doc=")
+                        && source_lines
+                            .get(tokens[i].span().start().line.saturating_sub(1))
+                            .is_some_and(|line| {
+                                let trimmed = line.trim_start();
+                                trimmed.starts_with("///")
+                                    || trimmed.starts_with("//!")
+                                    || trimmed.starts_with("/**")
+                                    || trimmed.starts_with("/*!")
+                            });
+                    if is_test_attr {
+                        skip_next_item = true;
+                    } else if !skip_next_item && !is_doc_comment {
+                        record_span_lines(tokens[i].span(), source_lines, out);
+                        record_span_lines(attr.span(), source_lines, out);
+                    }
+                    i = attr_idx + 1;
+                    continue;
+                }
+                if !skip_next_item {
+                    record_span_lines(tokens[i].span(), source_lines, out);
+                }
+            }
+            TokenTree::Group(group) => {
+                if skip_next_item {
+                    if group.delimiter() == Delimiter::Brace {
+                        skip_next_item = false;
+                    }
+                } else {
+                    record_span_lines(group.span_open(), source_lines, out);
+                    collect_rust_production_lines(group.stream(), source_lines, out);
+                    record_span_lines(group.span_close(), source_lines, out);
+                }
+            }
+            TokenTree::Punct(p) if skip_next_item && p.as_char() == ';' => {
+                skip_next_item = false;
+            }
+            other => {
+                if !skip_next_item {
+                    record_span_lines(other.span(), source_lines, out);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn record_span_lines(span: proc_macro2::Span, source_lines: &[&str], out: &mut BTreeSet<usize>) {
+    let start = span.start().line;
+    let end = span.end().line;
+    for line in start..=end {
+        if let Some(text) = source_lines.get(line.saturating_sub(1))
+            && !text.trim().is_empty()
+        {
+            out.insert(line);
+        }
+    }
+}
+
+fn non_rust_production_lines(text: &str) -> usize {
     let mut count = 0;
     let mut in_block_comment = false;
-    let mut cfg_test = false;
-    let mut test_depth: Option<i64> = None;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -254,52 +440,70 @@ fn production_lines(text: &str, rust: bool) -> usize {
         if line.starts_with("//") {
             continue;
         }
-        if let Some(depth) = test_depth.as_mut() {
-            *depth += braces(line);
-            if *depth <= 0 {
-                test_depth = None;
-            }
-            continue;
-        }
-        if rust && line.starts_with("#[cfg(test)]") {
-            cfg_test = true;
-            continue;
-        }
-        if cfg_test {
-            if line.starts_with("#[") {
-                continue;
-            }
-            cfg_test = false;
-            let module = line
-                .trim_start_matches("pub(crate) ")
-                .trim_start_matches("pub ");
-            if module.starts_with("mod ") {
-                let depth = braces(line);
-                if depth > 0 {
-                    test_depth = Some(depth);
-                }
-                continue;
-            }
-        }
         count += 1;
     }
     count
 }
 
-fn braces(line: &str) -> i64 {
-    let opens = line.matches('{').count();
-    let closes = line.matches('}').count();
-    i64::try_from(opens).unwrap_or(0) - i64::try_from(closes).unwrap_or(0)
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn counts_code_but_not_comments_blanks_or_any_cfg_test_items() {
+        let src = r#"
+//! Module doc comment should not be counted.
+// comment with { brace
+/// Item doc comment should not be counted.
+/* block
+   comment */
+fn a() -> &'static str {
+    "string with { unmatched brace"
+}
+
+#[cfg(test)]
+use std::collections::HashMap;
+
+#[cfg(test)]
+struct TestHelper {
+    x: usize,
+}
+
+#[cfg(test)]
+fn test_only_helper() {
+    let s = "still skipped }";
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn t() { let _ = "{"; }
+}
 
-    #[test]
-    fn counts_code_but_not_comments_blanks_or_test_modules() {
-        let src = "// c\n/* a\n b */\nfn a() {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn b() {}\n";
-        assert_eq!(production_lines(src, true), 4);
+struct Real;
+impl Real {
+    fn prod(&self) -> usize {
+        1
+    }
+
+    #[cfg(test)]
+    fn test_method(&self) -> usize {
+        2
+    }
+}
+"#;
+        // Production lines:
+        // 1: fn a() -> &'static str {
+        // 2: "string with { unmatched brace"
+        // 3: }
+        // 4: struct Real;
+        // 5: impl Real {
+        // 6: fn prod(&self) -> usize {
+        // 7: 1
+        // 8: }
+        // 9: }
+        assert_eq!(production_lines(src, true), 9);
     }
 
     #[test]
@@ -310,5 +514,63 @@ mod tests {
         assert!(!Place::Ring(1).may_depend_on(Place::BundleTooling));
         assert!(Place::Entry.may_depend_on(Place::BundleTooling));
         assert!(!Place::Ring(2).may_depend_on(Place::Entry));
+    }
+
+    #[test]
+    fn rejects_missing_mapped_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let rings = Rings {
+            r0: vec!["crates/does-not-exist".to_owned()],
+            ..Rings::default()
+        };
+        let err = violations(dir.path(), &rings).unwrap_err().to_string();
+        assert!(
+            err.contains("do not exist on disk"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn catches_illegal_target_cargo_and_package_json_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "crates/inner/Cargo.toml",
+            r#"[package]
+name = "inner"
+[target.'cfg(unix)'.dependencies]
+outer = { path = "../outer" }
+"#,
+        );
+        write("crates/outer/Cargo.toml", "[package]\nname = \"outer\"\n");
+        write(
+            "packages/core-js/package.json",
+            r#"{ "name": "@demo/core-js", "dependencies": { "@demo/client-ui": "workspace:*" } }"#,
+        );
+        write(
+            "packages/client-ui/package.json",
+            r#"{ "name": "@demo/client-ui" }"#,
+        );
+
+        let rings = Rings {
+            r0: vec!["crates/inner".to_owned()],
+            r1: vec!["crates/outer".to_owned(), "packages/core-js".to_owned()],
+            clients: vec!["packages/client-ui".to_owned()],
+            ..Rings::default()
+        };
+        let found = violations(root, &rings).expect("scan violations");
+        assert_eq!(
+            found.get("crates/inner"),
+            Some(&BTreeSet::from(["outer".to_owned()]))
+        );
+        assert_eq!(
+            found.get("packages/core-js"),
+            Some(&BTreeSet::from(["@demo/client-ui".to_owned()]))
+        );
     }
 }

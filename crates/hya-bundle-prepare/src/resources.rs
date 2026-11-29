@@ -1,17 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use hya_proto::AgentName;
-
-use super::decode::{digest_bytes, resource_order, set_bundle_digest};
-use super::extensions::{
-    RESERVED_OVERRIDE_TOOLS, validate_hook_local_id, validate_override_target,
+use hya_bundle::validation::{
+    RESERVED_OVERRIDE_TOOLS, digest_bytes, normalize_source_path, resource_order,
+    set_bundle_digest, validate_hook_local_id, validate_override_target,
 };
-use super::parse::{normalize_source_path, read_text_reference, split_markdown};
-use crate::error::BundleError;
-use crate::model::{
-    AgentRole, Bundle, PreparedAgent, PreparedJsRuntimeMode, PreparedNativeCapability,
+use hya_bundle::{
+    AgentRole, Bundle, BundleError, PreparedAgent, PreparedJsRuntimeMode, PreparedNativeCapability,
     PreparedProcessExtension, PreparedResource, PreparedRuntime, PreparedRuntimeKind,
 };
+use hya_proto::AgentName;
+
+use crate::parse::{read_text_reference, split_markdown};
 use crate::source::{
     SourceAgent, SourceAgentEntry, SourceAgentFile, SourceHookCommand, SourceHookFailureMode,
     SourceHookHandler, SourceHooksDescriptor, SourceMcpServer, SourceResource, SourceResources,
@@ -951,15 +950,15 @@ pub(super) fn resolve_source_agent_entry(
             || entry.role.is_some()
             || entry.color.is_some()
             || entry.prompt.is_some()
-            || entry.model_policy != crate::model::ModelPolicy::default()
+            || entry.model_policy != hya_bundle::ModelPolicy::default()
             || entry.workdir.is_some()
             || entry.spawn_lifecycle.is_some()
             || entry.resource_profile.is_some()
-            || entry.resource_view != crate::model::ResourceView::default()
+            || entry.resource_view != hya_bundle::ResourceView::default()
             || !entry.can_spawn.is_empty()
             || entry.private
             || !entry.advertise.is_empty()
-            || entry.handoff != crate::model::HandoffPolicy::Model
+            || entry.handoff != hya_bundle::HandoffPolicy::Model
             || !entry.hook_refs.is_empty()
             || entry.harness_access.is_some();
         if has_inline_fields {
@@ -1070,34 +1069,6 @@ pub(super) fn resolve_source_agent_entry(
         },
         None,
     ))
-}
-
-pub(super) fn validate_resource_views(
-    bundle_id: &str,
-    agent: &PreparedAgent,
-    tools: &[PreparedResource],
-    skills: &[PreparedResource],
-) -> Result<(), BundleError> {
-    let occupied = tools
-        .iter()
-        .chain(skills)
-        .flat_map(|resource| {
-            std::iter::once(resource.local_id.as_str())
-                .chain(resource.aliases.iter().map(String::as_str))
-        })
-        .collect::<BTreeSet<_>>();
-    if let Some(alias) = agent
-        .resource_view
-        .aliases
-        .keys()
-        .find(|alias| occupied.contains(alias.as_str()))
-    {
-        return Err(BundleError::AliasCollision {
-            bundle_id: bundle_id.to_string(),
-            name: alias.clone(),
-        });
-    }
-    Ok(())
 }
 
 pub(super) fn prepare_agent(

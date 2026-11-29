@@ -12,8 +12,7 @@ use hya_engine::{
     AgentSpec, BundleApiCall, BundleApiError, CatalogScope, CategoryRegistry, CoreError,
     CreateSession, DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
     ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
-    SpawnModelContext, SpawnModelRequest, StoreHostAdapter, TurnBinding,
-    apply_agent_model_preference, resolve_configured_agent_model, resolve_spawn_model,
+    StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
 };
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
@@ -22,14 +21,14 @@ use hya_proto::{
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_runtime_abi::{
-    AgentCallOptions, AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation,
-    BundleApiResult, BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry,
-    ExtensionEntry, ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
+    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
     HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    ModelCallRequest, ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall,
-    ModelWindowInfo, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
-    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
-    TurnStart, TurnStartRequest, TurnStatus,
+    ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry,
+    ModelStreamChunk, ModelToolCall, ModelWindowInfo, NativeDriver, ResolvedModelRoute,
+    ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
+    TurnOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
 };
 use hya_store::SessionStore;
 use hya_tool::{AgentDef, SkillCatalogEntry};
@@ -1354,6 +1353,45 @@ impl HostModelCaller for AppHostRuntime {
             selected_index,
         })
     }
+
+    async fn model_catalog(&self) -> Result<ModelCatalogSnapshot, HostError> {
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let providers = engine.provider_snapshot();
+            let catalog = providers.catalog();
+            let router = providers.router();
+            let models = catalog
+                .models()
+                .iter()
+                .map(|row| {
+                    let full_ref = ModelRef::new(format!("{}/{}", row.provider_id, row.model_id));
+                    ModelCatalogEntry {
+                        provider_id: row.provider_id.clone(),
+                        model_id: row.model_id.clone(),
+                        servable: router.resolve(&full_ref).is_some(),
+                        reasoning_variants: row.reasoning_variants.clone(),
+                    }
+                })
+                .collect();
+            let provider_ids = catalog
+                .providers()
+                .iter()
+                .map(|state| state.provider_id.clone())
+                .collect();
+            let categories = self
+                .categories
+                .resolution_candidates()
+                .into_iter()
+                .collect();
+            Ok(ModelCatalogSnapshot {
+                default_model: self.default_agent.model.clone(),
+                providers: provider_ids,
+                models,
+                categories,
+            })
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1562,54 +1600,6 @@ impl HostCatalogReader for AppHostRuntime {
                 runtime_fingerprint,
                 diagnostics,
             })
-        })
-        .await
-    }
-
-    async fn resolve_agent_model(&self, request: AgentModelRequest) -> Result<ModelRef, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let workdir = self.session_workdir_strict(request.parent).await?;
-            let binding = engine
-                .bind_session_runtime(request.parent, &workdir)
-                .await
-                .map_err(map_core_error)?;
-            let caller = self
-                .read_projection(request.parent)
-                .await?
-                .session
-                .agent
-                .clone()
-                .unwrap_or_else(|| self.default_agent.name.clone());
-            let allowed = engine
-                .agent_roster_for_binding(&binding, caller.as_str())
-                .map_err(map_core_error)?;
-            let environment = engine.sidecar_environment().ok_or_else(|| {
-                HostError::Unavailable("sidecar environment is not attached".into())
-            })?;
-            let mut base = self.default_agent.clone();
-            base.workdir = workdir;
-            let providers = engine.provider_snapshot();
-            let is_servable = |model: &ModelRef| providers.router().resolve(model).is_some();
-            resolve_spawn_model(
-                &SpawnModelContext {
-                    engine: &engine,
-                    binding: &binding,
-                    base: &base,
-                    caller: caller.as_str(),
-                    allowed_agents: &allowed,
-                    categories: &self.categories,
-                    is_servable: &is_servable,
-                    sidecar_environment: environment.as_ref(),
-                },
-                SpawnModelRequest {
-                    agent: request.agent.as_str().to_string(),
-                    model: request.model.map(|model| model.to_string()),
-                    category: request.category,
-                    effort: request.effort,
-                },
-            )
-            .map_err(|error| HostError::InvalidInput(error.to_string()))
         })
         .await
     }

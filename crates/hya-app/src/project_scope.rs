@@ -205,7 +205,7 @@ impl ProjectScopeRefresh {
                 error: None,
             });
             let identity = if scan_bundles {
-                hya_bundle::read_bundle_identity(dir).ok()
+                hya_bundle::read_bundle_identity_via_hook(dir).ok()
             } else {
                 record.published.as_ref().map(|published| {
                     let bundle = &published.catalog.bundles()[0];
@@ -435,7 +435,7 @@ fn prepare_bundle_catalog(
                 dir.display()
             ))
         })?;
-    let catalog = hya_bundle::prepare_package(source)
+    let catalog = hya_bundle::prepare_source_via_hook(source)
         .map_err(|error| CoreError::Invalid(error.to_string()))?;
     if catalog.bundles().len() != 1 {
         return Err(CoreError::Invalid(
@@ -701,7 +701,7 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: acme }}\n{body}"
         );
-        hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
             id,
             vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)],
         ))

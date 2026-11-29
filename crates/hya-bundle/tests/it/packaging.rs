@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hya_bundle::{
     BundleError, BundleSource, PackageFormat, SourceFile, detect_package_format,
-    inspect_public_package, package_closure, prepare_package, read_public_package,
+    inspect_public_package, read_public_package,
 };
+use hya_bundle_prepare::{package_closure, prepare_package};
 use sevenz_rust2::{
     ArchiveEntry, ArchiveReader, ArchiveReaderOptions, ArchiveWriter, EncoderConfiguration,
     EncoderMethod, Password,
@@ -189,6 +190,7 @@ fn package_format_detection_and_size_header_limits() {
 
 #[test]
 fn public_archive_valid_fixtures_and_exact_referenced_closure() {
+    hya_bundle_prepare::install_source_preparer();
     assert!(
         inspect_public_package(include_bytes!(
             "../fixtures/packages/valid_public_bundle_copy.7z"
@@ -219,6 +221,7 @@ fn public_archive_valid_fixtures_and_exact_referenced_closure() {
 
 #[test]
 fn public_archive_matches_directory_source_and_ignores_undeclared_helper() {
+    hya_bundle_prepare::install_source_preparer();
     let archive_bytes = public_copy_archive(&[
         ("bundle.hya.md", PUBLIC_ARCHIVE_MANIFEST),
         ("extensions/runtime.js", b"export const runtime = true;\n"),
@@ -266,6 +269,7 @@ fn public_archive_matches_directory_source_and_ignores_undeclared_helper() {
 
 #[test]
 fn public_archive_rejects_unsafe_layouts_and_missing_files() {
+    hya_bundle_prepare::install_source_preparer();
     // Non-bundle root copy fixture and upstream extra-entry fixture.
     let non_bundle = include_bytes!("../fixtures/packages/non_bundle_root_copy.7z");
     assert_eq!(
@@ -524,6 +528,7 @@ fn strict_reader_profile_accepts_copy_lzma2_and_rejects_malformed_headers() {
 
 #[test]
 fn package_closure_is_exactly_what_the_reader_accepts() {
+    hya_bundle_prepare::install_source_preparer();
     let manifest = b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/closure, version: 1.0.0, publisher: hya }\nagents: [{ id: closure-lead, role: main, prompt: prompts/lead.md }]\n";
     let undeclared: (&str, &[u8]) = ("notes/undeclared.txt", b"not packaged\n");
     let source = BundleSource::new(

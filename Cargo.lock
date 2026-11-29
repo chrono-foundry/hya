@@ -1292,6 +1292,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1328,6 +1329,7 @@ dependencies = [
  "http-body-util",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-child-io",
  "hya-core",
  "hya-engine",
@@ -1408,6 +1410,7 @@ name = "hya-bundle"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-version",
  "serde",
@@ -1437,6 +1440,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-bundle-prepare"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hya-bundle",
+ "hya-proto",
+ "hya-version",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+]
+
+[[package]]
 name = "hya-bundle-tooling"
 version = "0.0.0"
 dependencies = [
@@ -1447,6 +1464,7 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-plugin-claude",
  "hya-proto",
@@ -1519,6 +1537,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-context",
  "hya-engine",
  "hya-proto",
@@ -1615,6 +1634,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-context",
  "hya-core",
  "hya-proto",
@@ -1642,6 +1662,7 @@ dependencies = [
  "async-trait",
  "hya-bundle",
  "hya-bundle-iteration-driver",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1659,6 +1680,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "hya-bundle-file-diff",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-proto",
  "hya-runtime-abi",
@@ -1683,6 +1705,7 @@ dependencies = [
  "async-trait",
  "hya-bundle",
  "hya-bundle-iteration-driver",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1721,6 +1744,7 @@ dependencies = [
  "clap",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-store",
  "hya-version",
@@ -1758,6 +1782,7 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-coding-extras",
  "hya-engine",
  "hya-hashline",
@@ -1821,6 +1846,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-proto",
  "hya-provider",
@@ -2055,6 +2081,7 @@ dependencies = [
  "http-body-util",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-mcp",
  "hya-proto",
@@ -2152,6 +2179,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-context",
  "hya-proto",
  "hya-provider",
@@ -2195,6 +2223,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",

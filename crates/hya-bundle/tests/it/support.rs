@@ -5,7 +5,8 @@
 
 use std::io::Cursor;
 
-use hya_bundle::{BundleSource, package_closure};
+use hya_bundle::{BundleSource, PREPARED_ARCHIVE_ENTRY};
+use hya_bundle_prepare::package_closure_with_prepared;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 
 pub fn build_archive(methods: Vec<EncoderConfiguration>, entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -27,12 +28,13 @@ pub fn public_copy_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     )
 }
 
-/// The public package of `source`: its [`package_closure`] in the COPY encoding.
+/// The public package of `source`: its pre-prepared catalog entry plus declared
+/// closure in deterministic sorted order with the COPY encoding.
 pub fn closure_archive(source: &BundleSource) -> Vec<u8> {
-    let closure = package_closure(source).expect("package closure");
-    let entries: Vec<(&str, &[u8])> = closure
-        .iter()
-        .map(|file| (file.path(), file.bytes()))
-        .collect();
+    let (prepared, closure) = package_closure_with_prepared(source).expect("package closure");
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(closure.len() + 1);
+    entries.push((PREPARED_ARCHIVE_ENTRY, prepared.bytes()));
+    entries.extend(closure.iter().map(|file| (file.path(), file.bytes())));
+    entries.sort_by_key(|(path, _)| *path);
     public_copy_archive(&entries)
 }

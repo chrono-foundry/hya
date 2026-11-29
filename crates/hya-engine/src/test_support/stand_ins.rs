@@ -65,6 +65,7 @@ impl Tool for StandIn {
 /// The standard registry plus a stand-in for every tool the first-party
 /// bundles `ids` declare that it does not already hold.
 pub fn standard_with_stand_ins(ids: &[&'static str]) -> ToolRegistry {
+    hya_bundle_prepare::install_source_preparer();
     let registry = hya_core::kernel::tools::standard_registry();
     for id in ids {
         let catalog = hya_bundle::first_party_bundle(id)

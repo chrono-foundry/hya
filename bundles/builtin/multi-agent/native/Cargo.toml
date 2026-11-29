@@ -33,6 +33,7 @@ hya-api = { workspace = true }
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
 hya-engine = { workspace = true }
+hya-bundle-prepare = { workspace = true }
 hya-hashline = { workspace = true }
 hya-plugin = { workspace = true }
 hya-proto = { workspace = true }

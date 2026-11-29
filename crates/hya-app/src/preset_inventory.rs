@@ -55,6 +55,8 @@ pub fn trusted_preset_inventory() -> Result<Vec<TrustedPresetDescriptor>, Bundle
 pub fn trusted_preset_inventory_for(
     selection: &BuiltinBundleSelection,
 ) -> Result<Vec<TrustedPresetDescriptor>, BundleError> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     let mut presets = Vec::new();
     for &identity in FIRST_PARTY_BUNDLES {
         if !PRESET_BUNDLES.contains(&identity) || !selection.is_enabled(identity) {

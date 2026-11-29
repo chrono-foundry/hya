@@ -4,8 +4,9 @@
 
 use hya_bundle::{
     ApiMethod, ApiScope, BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog,
-    PreparedResource, SourceFile, prepare_package,
+    PreparedResource, SourceFile,
 };
+use hya_bundle_prepare::prepare_package;
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"integer"}}}"#;

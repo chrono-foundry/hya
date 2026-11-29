@@ -883,6 +883,14 @@ mod tests {
         async fn model_window(&self, _: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
             Ok(None)
         }
+        async fn model_catalog(&self) -> Result<crate::host::ModelCatalogSnapshot, HostError> {
+            Ok(crate::host::ModelCatalogSnapshot {
+                default_model: ModelRef::new("hya/offline"),
+                providers: vec!["hya".into()],
+                models: Vec::new(),
+                categories: std::collections::BTreeMap::new(),
+            })
+        }
     }
 
     #[async_trait]
@@ -1437,13 +1445,22 @@ mod tests {
             scoped
                 .catalog_reader()
                 .authorize_permission(
-                    hya_tool::Action::LanguageServer,
+                    hya_tool::Action::custom("lsp"),
                     hya_tool::Resource::Path("/workspace/alpha".into()),
                     Some("lsp"),
                     true,
                 )
                 .await
                 .is_ok()
+        );
+        assert_eq!(
+            scoped
+                .model_caller()
+                .model_catalog()
+                .await
+                .unwrap()
+                .default_model,
+            ModelRef::new("hya/offline")
         );
     }
 }

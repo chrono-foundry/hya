@@ -26,8 +26,9 @@ use futures::stream;
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleError, BundleIdentity, BundleSource, ExportKind,
     HandoffPolicy, ModelPolicy, PreparedAgent, PreparedCatalog, PreparedResource, ResourceView,
-    SourceFile, prepare_package,
+    SourceFile,
 };
+use hya_bundle_prepare::prepare_package;
 use hya_engine::hooks::{
     NativeChatParamsInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome,
@@ -114,6 +115,7 @@ fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResour
         requires: Vec::new(),
         default_agent: None,
         overrides: None,
+        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
     }
 }
 
@@ -1015,7 +1017,13 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
     );
     assert!(provider.requests().is_empty());
 
-    // Continuing both original and forked sessions falls back durably to hya-task.
+    // Continuing both original and forked sessions falls back durably to the catalog default agent.
+    let expected_fallback = engine
+        .bind_runtime(dir.path())
+        .unwrap()
+        .agent_catalog()
+        .default_agent_id()
+        .to_string();
     engine
         .admit_user_prompt(forked, "fork continue".into())
         .await
@@ -1036,10 +1044,10 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
                 .agent
                 .as_ref()
                 .map(AgentName::as_str),
-            Some(hya_engine::TASK_AGENT_ID)
+            Some(expected_fallback.as_str())
         );
         let events = engine.replay(sess).await.unwrap();
-        assert!(events.iter().any(|e| matches!(&e.event, Event::AgentSwitched { agent, .. } if agent.as_str() == hya_engine::TASK_AGENT_ID)));
+        assert!(events.iter().any(|e| matches!(&e.event, Event::AgentSwitched { agent, .. } if agent.as_str() == expected_fallback)));
         assert!(events.iter().any(|e| matches!(&e.event, Event::SessionCreated { agent, .. } if agent.as_str() == HISTORICAL)));
     }
 }
@@ -4052,7 +4060,7 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
     )
     .await;
 
-    // 1. Missing definition continues as hya-task.
+    // 1. Missing definition continues as the catalog's default agent (`hya-main`).
     let ghost = create_root_session(&engine, "ghost", "session-model", dir.path()).await;
     prompt_turn(
         &engine,
@@ -4071,14 +4079,14 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
             .agent
             .as_ref()
             .map(AgentName::as_str),
-        Some("hya-task")
+        Some("hya-main")
     );
     assert!(
         provider.requests()[0]
             .system
             .as_deref()
             .unwrap()
-            .contains("You are hya-task")
+            .contains("You are hya-main")
     );
 
     // 2. prompt=None preserves composed base + AGENTS marker and uses session-model.

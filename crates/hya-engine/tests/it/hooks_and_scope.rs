@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile, prepare_package};
+use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
     NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,

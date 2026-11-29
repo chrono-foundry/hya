@@ -703,12 +703,12 @@ impl SessionEngine {
     }
 
     /// Continue a stored session whose recorded agent left the catalog (for
-    /// example a renamed built-in) as the general-purpose task agent.
+    /// example a renamed built-in) as the catalog's default agent.
     ///
     /// Records the switch as `AgentSwitched` so the projection and every client
     /// show the agent that actually runs. Returns whether it switched; a
-    /// catalog without the task agent keeps the recorded id, and the turn then
-    /// fails with `AgentDefinitionMissing` naming it.
+    /// catalog without a distinct default agent keeps the recorded id, and the
+    /// turn then fails with `AgentDefinitionMissing` naming it.
     pub(crate) async fn fall_back_from_missing_agent(
         &self,
         session: SessionId,
@@ -721,15 +721,10 @@ impl SessionEngine {
         if binding.resolve_agent(recorded.as_str()).is_some() {
             return Ok(false);
         }
-        let fallback = if binding.resolve_agent(crate::TASK_AGENT_ID).is_some() {
-            crate::TASK_AGENT_ID
-        } else {
-            let default_id = binding.agent_catalog().default_agent_id();
-            if default_id == recorded.as_str() || binding.resolve_agent(default_id).is_none() {
-                return Ok(false);
-            }
-            default_id
-        };
+        let fallback = binding.agent_catalog().default_agent_id();
+        if fallback == recorded.as_str() || binding.resolve_agent(fallback).is_none() {
+            return Ok(false);
+        }
         tracing::warn!(
             %session,
             recorded_agent = %recorded,

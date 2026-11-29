@@ -796,7 +796,7 @@ mod disabled_tests {
             ("test/original", "1.0.0", 4),
             ("test/replacement", "1.0.0", 3),
         ] {
-            let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+            let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
                 id,
                 vec![hya_bundle::SourceFile::new(
                     "bundle.yaml",

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use hya_bundle::{
     AgentRole, BundleError, BundleSource, FIRST_PARTY_BUNDLES, FirstPartySource,
     PreparedBundleKind, PreparedCatalog, SourceFile, first_party_bundle, first_party_source,
-    first_party_source_root, inspect_public_package, load_first_party, prepare_package,
+    first_party_source_root, inspect_public_package, load_first_party,
 };
+use hya_bundle_prepare::prepare_package;
 
 use crate::support::closure_archive;
 
@@ -190,6 +191,7 @@ fn package_with_another_identity_is_rejected() {
 
 #[test]
 fn process_catalog_is_loaded_once_and_shared_concurrently() {
+    hya_bundle_prepare::install_source_preparer();
     let first = first_party_bundle("hya/core-skills").expect("load core skills");
     let second = first_party_bundle("hya/core-skills").expect("reuse core skills");
     assert!(std::ptr::eq(first, second));
@@ -267,6 +269,7 @@ fn no_crate_compiles_first_party_bundle_content_into_the_binary() {
 
 #[test]
 fn first_party_identity_versions_follow_the_hya_version() {
+    hya_bundle_prepare::install_source_preparer();
     for identity in FIRST_PARTY_BUNDLES {
         let catalog = first_party_bundle(identity).expect("load first-party bundle");
         assert_eq!(
@@ -278,12 +281,21 @@ fn first_party_identity_versions_follow_the_hya_version() {
 }
 
 #[test]
-fn orchestrator_runtime_is_a_copy_of_the_code_mode_runtime() {
+fn code_mode_runtime_is_decoupled_from_orchestrator_bundle() {
     let root = repository_root();
-    let read = |path: &str| std::fs::read(root.join(path)).expect("runtime source");
+    let code_mode = std::fs::read_to_string(root.join("packages/hya-code-mode/runtime.ts"))
+        .expect("code-mode runtime source");
+    for forbidden in ["orchestrator-scout", "hya/multi-agent", "WORKER_AGENTS"] {
+        assert!(
+            !code_mode.contains(forbidden),
+            "R1 packages/hya-code-mode/runtime.ts must not contain `{forbidden}`"
+        );
+    }
+    let orchestrator = std::fs::read_to_string(root.join("bundles/extra/orchestrator/runtime.ts"))
+        .expect("orchestrator runtime source");
     assert!(
-        read("packages/hya-code-mode/runtime.ts") == read("bundles/extra/orchestrator/runtime.ts"),
-        "copy packages/hya-code-mode/runtime.ts to bundles/extra/orchestrator/runtime.ts"
+        orchestrator.contains("orchestrator-scout"),
+        "bundles/extra/orchestrator/runtime.ts keeps its bundle-owned workflow personality"
     );
 }
 

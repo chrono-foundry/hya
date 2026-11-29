@@ -7,6 +7,7 @@
 
 #[test]
 fn hashline_replaces_the_standard_file_tools_and_bash_stays_bare() {
+    hya_bundle_prepare::install_source_preparer();
     let registry = hya_engine::kernel::tools::standard_registry();
     hya_tool_loader::load_native_bundles(
         &registry,

@@ -46,6 +46,7 @@ fn tool_ctx(workdir: &Path) -> ToolCtx {
 #[tokio::test]
 async fn toggling_bundles_builtin_disable_hashline_switches_between_hashline_and_hya_bare_standard()
 {
+    hya_bundle_prepare::install_source_preparer();
     let dir = ScratchDir::new("toggle");
     let ctx = tool_ctx(&dir.0);
     let sample = dir.0.join("sample.txt");

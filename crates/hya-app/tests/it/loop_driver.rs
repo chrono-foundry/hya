@@ -25,6 +25,7 @@ fn router_with_turns(turns: Vec<Vec<FakeStep>>) -> ProviderRouter {
 
 #[tokio::test]
 async fn hya_loop_native_driver_runs_verifier_planner_and_predicate_through_host_runtime() {
+    hya_bundle_prepare::install_source_preparer();
     let store = open_store("").await.unwrap();
     // Worker and judge share one router; calls interleave worker, verifier,
     // planner, worker, verifier.
@@ -136,6 +137,7 @@ async fn hya_loop_native_driver_runs_verifier_planner_and_predicate_through_host
 
 #[tokio::test]
 async fn loop_driver_is_absent_with_an_actionable_error_when_bare_or_disabled() {
+    hya_bundle_prepare::install_source_preparer();
     for (label, selection) in [
         ("bare", BuiltinBundleSelection::bare()),
         (

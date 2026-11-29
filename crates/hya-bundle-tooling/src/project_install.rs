@@ -14,8 +14,9 @@ use hya_app::bundle_registry::{
     BundleInstallAction, BundleRegistryError, InstallScope, NamespaceInstallPolicy,
     check_reserved_agents, plan_install, validate_install_catalog,
 };
-use hya_app::project_bundles::{ProjectBundleError, directory_source};
+use hya_app::project_bundles::{ProjectBundleError, directory_source, list_project_bundle_dirs};
 use hya_bundle::{Bundle, BundleError, BundleSource, PreparedCatalog, SourceFile};
+use hya_bundle_prepare::prepare_package;
 
 /// One valid project bundle source directory.
 #[derive(Clone, Debug)]
@@ -62,7 +63,7 @@ fn prepare_project_bundle(
     dir: PathBuf,
     source: BundleSource,
 ) -> Result<ProjectBundle, ProjectBundleError> {
-    let prepared = hya_bundle::prepare_package(source)?;
+    let prepared = prepare_package(source)?;
     let [bundle] = prepared.bundles() else {
         return Err(BundleRegistryError::BundleRegistryData(
             "a project bundle must prepare to exactly one bundle".to_string(),
@@ -86,18 +87,20 @@ pub struct UnreadableProjectBundle {
     pub error: ProjectBundleError,
 }
 
-/// Project bundles under `dir`, including unreadable manifest directories.
+/// Enumerate and prepare project bundles under `dir`, propagating root-directory
+/// I/O errors instead of swallowing them (`NotFound` returns an empty vector).
+///
 /// Directories without a manifest are skipped. Readable entries sort by bundle
 /// id; unreadable entries sort by directory.
-#[must_use]
-pub fn project_bundles(dir: &Path) -> Vec<Result<ProjectBundle, UnreadableProjectBundle>> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut bundles = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+///
+/// # Errors
+/// Propagates [`list_project_bundle_dirs`] failures (I/O error or top-level symlink).
+pub fn try_project_bundles(
+    dir: &Path,
+) -> Result<Vec<Result<ProjectBundle, UnreadableProjectBundle>>, ProjectBundleError> {
+    let bundle_dirs = list_project_bundle_dirs(dir)?;
+    let mut bundles = bundle_dirs
+        .into_iter()
         .filter_map(|path| {
             let result = match directory_source(&path) {
                 Ok(Some(source)) => prepare_project_bundle(path.clone(), source),
@@ -115,7 +118,21 @@ pub fn project_bundles(dir: &Path) -> Vec<Result<ProjectBundle, UnreadableProjec
         (Err(_), Ok(_)) => std::cmp::Ordering::Less,
         (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
     });
-    bundles
+    Ok(bundles)
+}
+
+/// Project bundles under `dir`, including unreadable manifest directories.
+/// If reading `dir` itself fails (other than `NotFound`), surfaces that failure
+/// as an unreadable entry for `dir` rather than silently returning empty.
+#[must_use]
+pub fn project_bundles(dir: &Path) -> Vec<Result<ProjectBundle, UnreadableProjectBundle>> {
+    match try_project_bundles(dir) {
+        Ok(bundles) => bundles,
+        Err(error) => vec![Err(UnreadableProjectBundle {
+            dir: dir.to_path_buf(),
+            error,
+        })],
+    }
 }
 
 /// Directory name a fresh install uses for `bundle_id` (`acme/tools` ->
@@ -138,6 +155,9 @@ pub struct ProjectInstallPlan {
     /// Project bundles removed because the incoming bundle takes over their
     /// namespace.
     pub displaced: Vec<ProjectBundle>,
+    /// Non-fatal post-publication scratch cleanup warnings (the install itself
+    /// has already committed cleanly).
+    pub cleanup_warnings: Vec<String>,
 }
 
 /// Reject any source path that could escape the bundle directory.
@@ -181,9 +201,7 @@ fn without_config_entries(files: &[SourceFile]) -> Vec<SourceFile> {
 /// Returns the same policy errors the user registry reports
 /// ([`BundleRegistryError::NamespaceConflict`], [`BundleRegistryError::BundleDowngradeRequired`],
 /// [`BundleRegistryError::BundleContentConflict`], [`BundleRegistryError::BundleAgentIdReserved`]),
-/// a prepare failure, or [`ProjectBundleError::DirectoryOccupied`]. Under
-/// [`NamespaceInstallPolicy::OverwriteConflicts`] a same-version content
-/// change replaces the directory instead of failing.
+/// a prepare failure, an I/O failure reading `dir`, or [`ProjectBundleError::DirectoryOccupied`].
 pub fn plan_project_install(
     dir: &Path,
     files: &[SourceFile],
@@ -198,7 +216,7 @@ pub fn plan_project_install(
     let bundle_id = incoming.bundle_id().to_string();
     check_reserved_agents(incoming.bundle(), reserved_agent_ids)?;
 
-    let installed = project_bundles(dir)
+    let installed = try_project_bundles(dir)?
         .into_iter()
         .filter_map(Result::ok)
         .collect::<Vec<_>>();
@@ -246,6 +264,7 @@ pub fn plan_project_install(
         target,
         action: plan.action,
         displaced,
+        cleanup_warnings: Vec::new(),
     })
 }
 
@@ -276,24 +295,40 @@ fn write_files(root: &Path, files: &[SourceFile]) -> Result<(), ProjectBundleErr
     Ok(())
 }
 
+/// Restore moved-aside directories back to their original paths, returning any
+/// rollback failures for diagnostic reporting.
+fn rollback_moved_dirs(moved: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (original, backup) in moved.iter().rev() {
+        if let Err(error) = std::fs::rename(backup, original) {
+            failures.push(format!(
+                "restore {} from {}: {error}",
+                original.display(),
+                backup.display()
+            ));
+        }
+    }
+    failures
+}
+
 /// Install `files` as a project bundle under `dir` (usually `.hya/bundles`).
 ///
-/// The sources are written to a staging directory beside `dir` and renamed
-/// into place, so the runtime loader never sees a half-written bundle; a
-/// replaced directory is restored if the final rename fails. Returns the
-/// executed plan; an [`BundleInstallAction::Unchanged`] plan writes nothing.
-/// A replaced bundle keeps its existing `config.yml`; incoming sources never
-/// write one.
+/// The sources are written to a staging directory beside `dir`, any displaced
+/// and replaced directories are moved aside into scratch backups before the
+/// final rename so any pre-publication failure rolls back cleanly, and
+/// post-publication scratch removal failures are reported as
+/// [`ProjectInstallPlan::cleanup_warnings`] without failing the committed
+/// install.
 ///
 /// # Errors
-/// Everything [`plan_project_install`] reports, plus filesystem failures.
+/// Everything [`plan_project_install`] reports, plus pre-publication filesystem failures.
 pub fn install_project_bundle(
     dir: &Path,
     files: Vec<SourceFile>,
     reserved_agent_ids: &[&str],
     policy: NamespaceInstallPolicy,
 ) -> Result<ProjectInstallPlan, ProjectBundleError> {
-    let plan = plan_project_install(dir, &files, reserved_agent_ids, policy)?;
+    let mut plan = plan_project_install(dir, &files, reserved_agent_ids, policy)?;
     if plan.action == BundleInstallAction::Unchanged {
         return Ok(plan);
     }
@@ -317,42 +352,86 @@ pub fn install_project_bundle(
         return Err(error);
     }
 
-    let backup = plan
-        .target
-        .exists()
-        .then(|| scratch_path(scratch_parent, "replaced"));
-    if let Some(backup) = &backup
-        && let Err(error) = std::fs::rename(&plan.target, backup)
-    {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(ProjectBundleError::io(&plan.target, &error));
-    }
-    if let Err(error) = std::fs::rename(&staging, &plan.target) {
-        if let Some(backup) = &backup {
-            let _ = std::fs::rename(backup, &plan.target);
-        }
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(ProjectBundleError::io(&plan.target, &error));
-    }
-    if let Some(backup) = &backup {
-        std::fs::remove_dir_all(backup).map_err(|error| ProjectBundleError::io(backup, &error))?;
-    }
+    // Move displaced directories and any existing target aside BEFORE renaming
+    // `staging` into `plan.target`, so any failure rolls back completely.
+    let mut moved_aside: Vec<(PathBuf, PathBuf)> = Vec::new();
     for loser in &plan.displaced {
-        std::fs::remove_dir_all(loser.dir())
-            .map_err(|error| ProjectBundleError::io(loser.dir(), &error))?;
+        let scratch = scratch_path(scratch_parent, "displaced");
+        if let Err(error) = std::fs::rename(loser.dir(), &scratch) {
+            let rollback_errs = rollback_moved_dirs(&moved_aside);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(io_with_rollback_detail(loser.dir(), &error, &rollback_errs));
+        }
+        moved_aside.push((loser.dir().to_path_buf(), scratch));
+    }
+
+    if plan.target.exists() {
+        let backup = scratch_path(scratch_parent, "replaced");
+        if let Err(error) = std::fs::rename(&plan.target, &backup) {
+            let rollback_errs = rollback_moved_dirs(&moved_aside);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(io_with_rollback_detail(
+                &plan.target,
+                &error,
+                &rollback_errs,
+            ));
+        }
+        moved_aside.push((plan.target.clone(), backup));
+    }
+
+    if let Err(error) = std::fs::rename(&staging, &plan.target) {
+        let rollback_errs = rollback_moved_dirs(&moved_aside);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(io_with_rollback_detail(
+            &plan.target,
+            &error,
+            &rollback_errs,
+        ));
+    }
+
+    // Publication succeeded: `plan.target` is live and displaced dirs are out of
+    // `.hya/bundles`. Post-publication scratch deletion errors must NOT fail the
+    // already-committed install.
+    for (_, scratch) in &moved_aside {
+        if let Err(error) = std::fs::remove_dir_all(scratch) {
+            plan.cleanup_warnings.push(format!(
+                "remove scratch backup {} after install commit: {error}",
+                scratch.display()
+            ));
+        }
     }
     Ok(plan)
+}
+
+fn io_with_rollback_detail(
+    path: &Path,
+    error: &std::io::Error,
+    rollback_errs: &[String],
+) -> ProjectBundleError {
+    let detail = if rollback_errs.is_empty() {
+        error.to_string()
+    } else {
+        format!(
+            "{error} (rollback incomplete: {})",
+            rollback_errs.join("; ")
+        )
+    };
+    ProjectBundleError::Io {
+        path: path.to_path_buf(),
+        detail,
+    }
 }
 
 /// Find the project bundle with `bundle_id` under `dir` without removing it.
 ///
 /// # Errors
-/// [`BundleRegistryError::BundleNotFound`] when no valid project bundle has that id.
+/// [`BundleRegistryError::BundleNotFound`] when no valid project bundle has that id,
+/// or a filesystem error reading `dir`.
 pub fn find_project_bundle(
     dir: &Path,
     bundle_id: &str,
 ) -> Result<ProjectBundle, ProjectBundleError> {
-    project_bundles(dir)
+    try_project_bundles(dir)?
         .into_iter()
         .filter_map(Result::ok)
         .find(|bundle| bundle.bundle_id() == bundle_id)
@@ -377,4 +456,79 @@ pub fn remove_project_bundle(
     std::fs::remove_dir_all(bundle.dir())
         .map_err(|error| ProjectBundleError::io(bundle.dir(), &error))?;
     Ok(bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    fn skill_bundle(id: &str, namespace: &str, version: &str) -> Vec<SourceFile> {
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity:\n  id: {id}\n  version: {version}\n  publisher: acme\nnamespace: {namespace}\nresources:\n  skills:\n    - id: helper\n      path: skills/helper/SKILL.md\n"
+                )
+                .into_bytes(),
+            ),
+            SourceFile::new(
+                "skills/helper/SKILL.md",
+                format!("---\nname: helper\ndescription: {id} {version}\n---\nBody {version}.\n")
+                    .into_bytes(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn try_project_bundles_propagates_non_not_found_io_errors() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let not_a_dir = tmp.path().join("file-not-dir");
+        std::fs::write(&not_a_dir, b"not a directory").expect("write file");
+        let err = try_project_bundles(&not_a_dir).expect_err("non-directory must error");
+        assert!(matches!(err, ProjectBundleError::Io { .. }));
+        // `project_bundles` surfaces the root error instead of silently returning empty.
+        let list = project_bundles(&not_a_dir);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].is_err());
+    }
+
+    #[test]
+    fn install_replaces_and_displaces_atomically_with_clean_scratch_removal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bundles_dir = tmp.path().join(".hya/bundles");
+
+        // Install v1 under namespace `ns`.
+        let first = install_project_bundle(
+            &bundles_dir,
+            skill_bundle("acme/old", "ns", "1.0.0"),
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+        )
+        .expect("install old");
+        assert!(first.target.is_dir());
+        assert!(first.cleanup_warnings.is_empty());
+
+        // Overwrite with `acme/new` taking over namespace `ns`.
+        let second = install_project_bundle(
+            &bundles_dir,
+            skill_bundle("acme/new", "ns", "1.0.0"),
+            &[],
+            NamespaceInstallPolicy::OverwriteConflicts,
+        )
+        .expect("take over namespace");
+        assert!(second.target.is_dir());
+        assert!(!first.target.exists(), "displaced bundle must be gone");
+        assert!(second.cleanup_warnings.is_empty());
+        assert_eq!(second.displaced.len(), 1);
+
+        // No orphaned `.bundle-*` scratch directories remain beside `.hya/bundles`.
+        let scratch_leftovers: Vec<_> = std::fs::read_dir(tmp.path().join(".hya"))
+            .expect("read .hya")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".bundle-"))
+            .collect();
+        assert!(scratch_leftovers.is_empty());
+    }
 }

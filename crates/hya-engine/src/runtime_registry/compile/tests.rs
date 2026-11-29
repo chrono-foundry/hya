@@ -4,8 +4,9 @@ use super::*;
 use async_trait::async_trait;
 use hya_bundle::{
     AgentRole, Bundle, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent, PreparedResource,
-    SourceFile, prepare_package,
+    SourceFile,
 };
+use hya_bundle_prepare::prepare_package;
 use hya_proto::{AgentName, ToolName};
 use hya_tool::{
     Action, InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionPlane,
@@ -332,6 +333,7 @@ fn bundle_with_agent(id: &str, ag: PreparedAgent, skills: Vec<PreparedResource>)
         requires: Vec::new(),
         default_agent: None,
         overrides: None,
+        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
     }
 }
 

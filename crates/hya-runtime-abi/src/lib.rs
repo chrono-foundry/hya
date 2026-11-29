@@ -45,12 +45,12 @@ pub use extensions::{
     UriSchemaHandleAdapter, UriSchemaHandler, adapt_uri_schema_handler, is_declared_hook_point,
 };
 pub use host::{
-    AgentCallOptions, AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation,
-    BundleApiResult, BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry,
-    ExtensionEntry, ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus,
-    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    ModelCallRequest, ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall,
-    ModelWindowInfo, ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST,
+    AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
+    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry, ModelStreamChunk,
+    ModelToolCall, ModelWindowInfo, ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST,
     ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome,
     TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest,
     TurnStatus,

@@ -261,7 +261,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
         .get("lsp")
         .unwrap();
     let ctx = ctx_in_session(
-        vec![allow(Action::LanguageServer, "*")],
+        vec![allow(Action::custom("lsp"), "*")],
         dir.clone(),
         SessionId::new(),
     );
@@ -277,7 +277,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
     assert_eq!((calls[0].line, calls[0].character), (2, 4));
 
     // Disconnected plane reports no server.
-    let no_lsp = ctx_with(vec![allow(Action::LanguageServer, "*")], dir.clone());
+    let no_lsp = ctx_with(vec![allow(Action::custom("lsp"), "*")], dir.clone());
     assert!(matches!(
         unconfigured.execute(&no_lsp, json!({ "operation": "hover", "filePath": "src/main.rs", "line": 1, "character": 1 })).await,
         Err(ToolError::Other(m)) if m == "No LSP server available for this file type."
@@ -296,7 +296,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
     .get("lsp")
     .unwrap();
     let denied_ctx = ctx_in_session(
-        vec![deny(Action::LanguageServer, "*")],
+        vec![deny(Action::custom("lsp"), "*")],
         dir,
         SessionId::new(),
     );
@@ -356,7 +356,7 @@ async fn lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir() {
         .unwrap();
     let ctx = ctx_in_session(
         vec![
-            allow(Action::LanguageServer, "*"),
+            allow(Action::custom("lsp"), "*"),
             allow(Action::ExternalDirectory, "*"),
         ],
         dot.clone(),

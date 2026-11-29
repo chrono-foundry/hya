@@ -20,6 +20,7 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 clap = { workspace = true }
 hya-bundle = { workspace = true }
+hya-bundle-prepare = { workspace = true }
 hya-proto = { workspace = true }
 hya-store = { workspace = true }
 hya-version = { workspace = true }

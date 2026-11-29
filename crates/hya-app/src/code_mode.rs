@@ -3,8 +3,9 @@
 //! Launches `packages/hya-code-mode/runtime.ts` (or `<prefix>/lib/hya/code-mode/runtime.ts`
 //! in an installed release) as a capability-bearing Bun process exposing
 //! `code-mode__run`. `tools.*` and `workspace.state` are always available;
-//! `agent()` / `agents.run` are dynamically gated on whether `hya/multi-agent`
-//! is loaded.
+//! `agent()` / `agents.run` are dynamically gated on whether a bundle with
+//! child-agent task capability (`ToolPermission::Task`) is loaded, and route
+//! through the host's generic `agent.run` capability.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,11 +32,10 @@ pub const TOOL_NAME: &str = CodeMode::TOOL;
 /// Environment override pointing to the directory containing `runtime.ts`.
 pub const CODE_MODE_DIR_ENV: &str = "HYA_CODE_MODE_DIR";
 
-/// Environment flag forwarded to `runtime.ts` (`"1"` or `"0"`).
-pub const CODE_MODE_MULTI_AGENT_ENV: &str = "HYA_CODE_MODE_MULTI_AGENT";
+/// Environment flag forwarded to `runtime.ts` (`"1"` or `"0"`) to enable `agent()` / `agents.run`.
+pub const CODE_MODE_AGENT_RUN_ENV: &str = "HYA_CODE_MODE_AGENT_RUN";
 
-/// Per-call timeout for a Code Mode script invocation (1 hour, matching the
-/// former `hya/code-mode` bundle manifest).
+/// Per-call timeout for a Code Mode script invocation (1 hour).
 pub const DEFAULT_TIMEOUT_MS: u64 = 3_600_000;
 
 /// Resolve the directory containing `runtime.ts` in override, installed-adjacent,
@@ -81,7 +81,7 @@ pub fn runtime_entrypoint() -> PathBuf {
     code_mode_dir().join("runtime.ts")
 }
 
-/// Directory storing Code Mode traces, memos, saved scripts, and optional `config.yml`.
+/// Directory storing Code Mode traces, saved scripts, and optional `config.yml`.
 #[must_use]
 pub fn config_dir(config_file: &Path) -> PathBuf {
     config_file
@@ -109,7 +109,7 @@ pub fn config_file_path(config_file: &Path) -> Option<PathBuf> {
 ///
 /// # Errors
 /// Returns [`CoreError::Invalid`] if Bun or `runtime.ts` cannot be located.
-pub fn plugin_spec(config_file: &Path, multi_agent: bool) -> Result<PluginSpec, CoreError> {
+pub fn plugin_spec(config_file: &Path, agent_run: bool) -> Result<PluginSpec, CoreError> {
     let bun = crate::plugins::find_bun()
         .ok_or_else(|| CoreError::Invalid("Bun is required for core code-mode runtime".into()))?;
     let dir = code_mode_dir();
@@ -133,8 +133,8 @@ pub fn plugin_spec(config_file: &Path, multi_agent: bool) -> Result<PluginSpec, 
         );
     }
     env.insert(
-        CODE_MODE_MULTI_AGENT_ENV.into(),
-        if multi_agent { "1" } else { "0" }.into(),
+        CODE_MODE_AGENT_RUN_ENV.into(),
+        if agent_run { "1" } else { "0" }.into(),
     );
     if let Ok(path) = std::env::var("PATH") {
         env.insert("PATH".into(), path);
@@ -143,7 +143,6 @@ pub fn plugin_spec(config_file: &Path, multi_agent: bool) -> Result<PluginSpec, 
         bun.to_string_lossy().into_owned(),
         "run".into(),
         entry.to_string_lossy().into_owned(),
-        "run".into(),
     ];
     Ok(PluginSpec {
         id: PLUGIN_ID.into(),
@@ -158,19 +157,19 @@ pub fn plugin_spec(config_file: &Path, multi_agent: bool) -> Result<PluginSpec, 
 }
 
 /// Build the core Code Mode [`PluginSpec`] for `mode`, returning `Ok(None)` when
-/// `mode == CodeMode::Normal`. `spawns`: a `task` tool is registered, so
-/// `agent()` / `agents.run` are exposed inside the VM.
+/// `mode == CodeMode::Normal`. `agent_run`: a child-agent task capability is
+/// registered, so `agent()` / `agents.run` are exposed inside the VM.
 ///
 /// # Errors
 /// Propagates [`plugin_spec`] errors when Code Mode is enabled.
 pub fn plugin_spec_for_mode(
     mode: CodeMode,
     config_file: &Path,
-    spawns: bool,
+    agent_run: bool,
 ) -> Result<Option<PluginSpec>, CoreError> {
     match mode {
         CodeMode::Normal => Ok(None),
-        CodeMode::WithTools | CodeMode::Only => plugin_spec(config_file, spawns).map(Some),
+        CodeMode::WithTools | CodeMode::Only => plugin_spec(config_file, agent_run).map(Some),
     }
 }
 
@@ -182,10 +181,10 @@ pub fn plugin_spec_for_mode(
 /// declare the expected `run` tool.
 pub async fn prepare_runtime_source(
     config_file: &Path,
-    multi_agent: bool,
+    agent_run: bool,
     reads: Option<Arc<dyn HostSessionReads>>,
 ) -> Result<RuntimeSource, CoreError> {
-    let spec = plugin_spec(config_file, multi_agent)?;
+    let spec = plugin_spec(config_file, agent_run)?;
     let host = Arc::new(
         PluginHost::connect(spec, crate::host_info(), reads.map(session_usage_reader))
             .await
@@ -239,8 +238,8 @@ mod tests {
     use async_trait::async_trait;
     use hya_proto::{SessionId, ToolName, ToolSchema};
     use hya_tool::{
-        NestedToolPlane, NestedTools, PermissionModel, PermissionPlane, PermissionRules, ToolCtx,
-        ToolError,
+        NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools,
+        PermissionModel, PermissionPlane, PermissionRules, ToolCtx, ToolError,
     };
     use serde_json::{Value, json};
     use std::sync::Mutex;
@@ -248,17 +247,23 @@ mod tests {
 
     struct MockNested {
         calls: Mutex<Vec<(String, Value)>>,
+        agent_runs: Mutex<Vec<NestedAgentRunRequest>>,
     }
 
     impl MockNested {
         fn new() -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                agent_runs: Mutex::new(Vec::new()),
             }
         }
 
         fn calls(&self) -> Vec<(String, Value)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn agent_runs(&self) -> Vec<NestedAgentRunRequest> {
+            self.agent_runs.lock().unwrap().clone()
         }
     }
 
@@ -282,23 +287,24 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((name.to_string(), input.clone()));
-            if name == "task" {
-                return Ok(json!({
-                    "metadata": {
-                        "members": [{
-                            "member": "main/worker",
-                            "session": "hysec_child",
-                            "status": "done",
-                            "summary": "worker finished",
-                        }]
-                    }
-                }));
-            }
             Ok(json!({ "echoed": input }))
         }
 
         async fn workspace_state(&self) -> Result<Option<String>, ToolError> {
             Ok(Some("rev-test".into()))
+        }
+
+        async fn run_agent(
+            &self,
+            request: NestedAgentRunRequest,
+        ) -> Result<NestedAgentRunOutcome, ToolError> {
+            self.agent_runs.lock().unwrap().push(request);
+            Ok(NestedAgentRunOutcome {
+                handle: "hysec_child".into(),
+                session: "hysec_child".into(),
+                status: "done".into(),
+                report: "worker finished".into(),
+            })
         }
     }
 
@@ -325,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_spec_for_mode_respects_normal_with_tools_only_and_multi_agent_env() {
+    fn plugin_spec_for_mode_respects_normal_with_tools_only_and_agent_run_env() {
         let root = tempdir("spec");
         let cfg = root.join("config.yaml");
         assert!(
@@ -339,12 +345,12 @@ mod tests {
         }
         let bare_spec = plugin_spec_for_mode(CodeMode::WithTools, &cfg, false)
             .unwrap()
-            .expect("with_tools enables code-mode without `task`");
+            .expect("with_tools enables code-mode without agent_run");
         assert_eq!(bare_spec.id, PLUGIN_ID);
         assert_eq!(
             bare_spec
                 .env
-                .get(CODE_MODE_MULTI_AGENT_ENV)
+                .get(CODE_MODE_AGENT_RUN_ENV)
                 .map(String::as_str),
             Some("0")
         );
@@ -355,7 +361,7 @@ mod tests {
         assert_eq!(
             full_spec
                 .env
-                .get(CODE_MODE_MULTI_AGENT_ENV)
+                .get(CODE_MODE_AGENT_RUN_ENV)
                 .map(String::as_str),
             Some("1")
         );
@@ -363,14 +369,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_runtime_executes_with_and_without_multi_agent() {
+    async fn code_mode_runtime_executes_with_and_without_agent_run() {
         if crate::plugins::find_bun().is_none() {
             return;
         }
         let root = tempdir("runtime");
         let cfg = root.join("config.yaml");
 
-        // 1. Without multi-agent (`hya/multi-agent` not loaded): tools.* works, agent()/agents are hidden & rejected.
+        // 1. Without child-agent capability: tools.* works, agent()/agents are hidden & rejected.
         let source_bare = prepare_runtime_source(&cfg, false, None)
             .await
             .expect("connect bare code-mode");
@@ -415,20 +421,28 @@ mod tests {
             .execute(
                 &ctx_bare,
                 json!({
-                    "script": "return await agent({ agent: 'hya-scout', prompt: 'blocked' });"
+                    "script": "return await agent({ agent: 'hya-bare', prompt: 'blocked' });"
                 }),
             )
             .await
             .expect_err("blocked agent() fails pre-run check");
         let blocked_out = blocked_bare.to_string();
-        assert!(blocked_out.contains("hya/multi-agent"), "{blocked_out}");
         assert!(
-            nested_bare.calls().iter().all(|(name, _)| name != "task"),
-            "blocked agent() must not invoke task"
+            blocked_out.contains("child agent execution is not enabled"),
+            "{blocked_out}"
+        );
+        assert!(
+            nested_bare.agent_runs().is_empty(),
+            "blocked agent() must not invoke agent.run"
+        );
+        assert_eq!(
+            nested_bare.calls().len(),
+            1,
+            "blocked agent() must not invoke any additional nested tool"
         );
         runtime_bare.shutdown_sources().await;
 
-        // 2. With multi-agent (`hya/multi-agent` loaded): tools.* and agent() both execute.
+        // 2. With child-agent capability: tools.* and generic agent.run both execute.
         let source_full = prepare_runtime_source(&cfg, true, None)
             .await
             .expect("connect full code-mode");
@@ -459,7 +473,7 @@ mod tests {
             .execute(
                 &ctx_full,
                 json!({
-                    "script": "const t = await tools.echo({ value: 'full' }); const a = await agent({ agent: 'hya-scout', prompt: 'go' }); return { t, status: a.status, report: a.report };"
+                    "script": "const t = await tools.echo({ value: 'full' }); const a = await agent({ agent: 'hya-bare', prompt: 'go' }); return { t, status: a.status, report: a.report };"
                 }),
             )
             .await
@@ -470,9 +484,13 @@ mod tests {
             out_full.contains("\"report\":\"worker finished\""),
             "{out_full}"
         );
+        let runs = nested_full.agent_runs();
+        assert_eq!(runs.len(), 1, "enabled agent() must invoke agent.run");
+        assert_eq!(runs[0].agent, "hya-bare");
+        assert_eq!(runs[0].prompt, "go");
         assert!(
-            nested_full.calls().iter().any(|(name, _)| name == "task"),
-            "enabled agent() must invoke task"
+            nested_full.calls().iter().all(|(name, _)| name == "echo"),
+            "agent() must not call bundle-private tools"
         );
         runtime_full.shutdown_sources().await;
 

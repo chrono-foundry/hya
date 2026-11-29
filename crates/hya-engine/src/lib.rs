@@ -54,7 +54,7 @@ pub use hya_context::tokens;
 mod test_support;
 
 pub use agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
-pub use builtin_agents::{BARE_AGENT_ID, MAIN_AGENT_ID, TASK_AGENT_ID};
+pub use builtin_agents::{BARE_AGENT_ID, MAIN_AGENT_ID};
 pub use bundle_apis::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiError, BundleApiOutcome,
     BundleApiProvider, BundleApiReply, BundleApiRequest, HostSessionReads,
@@ -64,9 +64,8 @@ pub use bundle_apis::{
 pub use bus::EventBus;
 pub use catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay};
 pub use category::{
-    CategoryEntry, CategoryRegistry, ResolvedCategory, SpawnModelContext, SpawnModelError,
-    SpawnModelRequest, apply_agent_model_preference, eligible_agent_model_preference,
-    resolve_configured_agent_model, resolve_dispatch_model, resolve_spawn_model,
+    CategoryEntry, CategoryRegistry, ResolvedCategory, apply_agent_model_preference,
+    eligible_agent_model_preference, resolve_configured_agent_model,
 };
 pub use effort::{AgentEffortSource, EffectiveEffort, EffortSource, agent_effort, resolve_effort};
 pub use engine::{

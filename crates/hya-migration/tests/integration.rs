@@ -9,7 +9,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hya_app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
-use hya_bundle::{BundleSource, PreparedCatalog, SourceFile, prepare_package};
+use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_migration::backup::{file_sha256, sha256_hex, verify_backup_manifest};
 use hya_migration::bundle_ids::user_bundle_config_path;
 use hya_migration::bundle_v1_to_v2::{BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus};

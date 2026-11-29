@@ -12,12 +12,12 @@ use crate::test_env::{EnvGuard, StableEnvGuard};
 use async_trait::async_trait;
 use hya_bundle::{
     AgentRole, Bundle, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent, PreparedResource,
-    ResourceView, SourceFile, prepare_package,
+    ResourceView, SourceFile,
 };
+use hya_bundle_prepare::prepare_package;
 use hya_engine::CategoryEntry;
 use hya_engine::CreateSession;
 use hya_engine::{SidecarEnvironment, SidecarLifecycle, SidecarStart};
-use hya_engine::{SpawnModelContext, SpawnModelError, SpawnModelRequest, resolve_spawn_model};
 use hya_plugin::PluginContributionSet;
 use hya_plugin::config::ProcessLaunch;
 use hya_plugin::messages::{
@@ -31,8 +31,8 @@ use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
 };
 use hya_tool::{
-    AgentDef, InteractionPlane, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule,
-    Tool, ToolCtx, ToolError, ToolOperation, ToolPermission,
+    InteractionPlane, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx,
+    ToolError, ToolOperation, ToolPermission,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -300,6 +300,7 @@ fn catalog_with_agents(stable_ids: &[&str]) -> Arc<AgentCatalog> {
             },
             namespace: None,
             overrides: None,
+            tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
             digest: format!("test-only-{stable_id}"),
             agents: vec![PreparedAgent {
                 private: false,
@@ -337,71 +338,6 @@ fn catalog_with_agents(stable_ids: &[&str]) -> Arc<AgentCatalog> {
     Arc::new(to_agent_catalog(
         BundleCatalog::from_prepared(&bundles).expect("valid recovery catalog"),
     ))
-}
-
-fn catalog_with_worker_policy(model_policy: ModelPolicy) -> Arc<AgentCatalog> {
-    let agent = PreparedAgent {
-        private: false,
-        id: AgentName::new("worker"),
-        description: None,
-        role: AgentRole::Child,
-        color: None,
-        prompt: Some("worker prompt".to_string()),
-        prompt_source: None,
-        prompt_digest: None,
-        model_policy,
-        workdir: None,
-        resource_view: ResourceView::default(),
-        can_spawn: Vec::new(),
-        hook_refs: Vec::new(),
-        advertise: Vec::new(),
-        handoff: hya_bundle::HandoffPolicy::Model,
-    };
-    let bundle = Bundle {
-        check: None,
-        tui: None,
-        format_version: 5,
-        identity: BundleIdentity {
-            id: "hya/spawn-model-precedence-worker".to_string(),
-            version: "0.0.0".to_string(),
-            publisher: "hya-tests".to_string(),
-        },
-        namespace: None,
-        overrides: None,
-        digest: "test-only-worker".to_string(),
-        agents: vec![agent],
-        tools: Vec::new(),
-        skills: Vec::new(),
-        mcp: Vec::new(),
-        hooks: Vec::new(),
-        extensions: Vec::new(),
-        schemas: vec![],
-        process: None,
-        apis: vec![],
-        commands: Vec::new(),
-        runtime: None,
-        permission_modes: vec![],
-        cli: Vec::new(),
-        requires: Vec::new(),
-        default_agent: None,
-    };
-    Arc::new(to_agent_catalog(
-        BundleCatalog::from_prepared(&[bundle]).expect("valid precedence bundle catalog"),
-    ))
-}
-
-fn precedence_categories() -> CategoryRegistry {
-    let mut entries = HashMap::new();
-    for (name, candidate) in [
-        ("bundle-cat", "cat/bundle-model"),
-        ("spawn-cat", "cat/spawn-model"),
-    ] {
-        entries.insert(
-            name.to_string(),
-            CategoryEntry::from_candidates(&[candidate.to_string()]).unwrap(),
-        );
-    }
-    CategoryRegistry::from_entries(entries)
 }
 
 fn activation_sidecar_fixture(hooks: &str) -> String {
@@ -478,6 +414,7 @@ fn materialized_bundle(marker: &str) -> Bundle {
         },
         namespace: None,
         overrides: None,
+        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
         digest: format!("{marker}-bundle-digest"),
         agents: vec![PreparedAgent {
             private: false,
@@ -555,6 +492,7 @@ fn disjoint_materialized_bundle(marker: &str) -> Bundle {
         },
         namespace: None,
         overrides: None,
+        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
         digest: format!("{marker}-disjoint-bundle-digest"),
         agents: vec![PreparedAgent {
             private: false,
@@ -2052,170 +1990,13 @@ async fn initial_context_backfills_and_survives_runtime_restart() {
 }
 
 #[tokio::test]
-async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
+async fn category_fallback_chains_and_sidecar_factory_resolution() {
     let _env = StableEnvGuard::new();
     let workdir = tempdir();
-    let categories = precedence_categories();
-    let is_servable = |_: &ModelRef| true;
-    let allowed = [AgentDef {
-        name: "worker".into(),
-        description: None,
-        category: None,
-        mode: "subagent".into(),
-        effort: None,
-        effort_source: None,
-    }];
-    let base = AgentSpec {
-        name: AgentName::new("build"),
-        model: ModelRef::new("base/model"),
-        system_prompt: "lead base".into(),
-        workdir: workdir.clone(),
-        reasoning: None,
-    };
     let sidecar_environment =
         BundleSidecarEnvironment::from_command(vec!["bun".into(), "sidecar.js".into()], tempdir());
-    let request =
-        |model: Option<&str>, category: Option<&str>, effort: Option<&str>| SpawnModelRequest {
-            agent: "worker".into(),
-            model: model.map(str::to_string),
-            category: category.map(str::to_string),
-            effort: effort.map(str::to_string),
-        };
 
-    // 1. Precedence ladder (lowest -> highest): base, bundle category, bundle
-    // model, request category, request model.
-    let cases = [
-        ("base", None, None, None, None, "base/model"),
-        (
-            "bundle-cat",
-            None,
-            Some("bundle-cat"),
-            None,
-            None,
-            "cat/bundle-model",
-        ),
-        (
-            "bundle-model",
-            Some("bundle/model"),
-            Some("bundle-cat"),
-            None,
-            None,
-            "bundle/model",
-        ),
-        (
-            "spawn-cat",
-            Some("bundle/model"),
-            Some("bundle-cat"),
-            None,
-            Some("spawn-cat"),
-            "cat/spawn-model",
-        ),
-        (
-            "unresolvable-model-defers",
-            Some("bundle/model"),
-            Some("bundle-cat"),
-            Some("inline/model"),
-            Some("spawn-cat"),
-            "cat/spawn-model",
-        ),
-        (
-            "spawn-model",
-            Some("bundle/model"),
-            Some("bundle-cat"),
-            Some("offline"),
-            Some("spawn-cat"),
-            "hya/offline",
-        ),
-    ];
-    for (label, b_mod, b_cat, s_mod, s_cat, expected) in cases {
-        let engine = engine_with_catalog(catalog_with_worker_policy(ModelPolicy {
-            model: b_mod.map(str::to_string),
-            category: b_cat.map(str::to_string),
-            reasoning: None,
-        }))
-        .await;
-        let binding = engine.bind_runtime(&workdir).unwrap();
-        let model = resolve_spawn_model(
-            &SpawnModelContext {
-                engine: &engine,
-                binding: &binding,
-                base: &base,
-                caller: "build",
-                allowed_agents: &allowed,
-                categories: &categories,
-                is_servable: &is_servable,
-                sidecar_environment: &sidecar_environment,
-            },
-            request(s_mod, s_cat, None),
-        )
-        .unwrap_or_else(|e| panic!("{label}: {e}"));
-        assert_eq!(model.as_str(), expected, "{label}");
-    }
-
-    // 2. Remembered preference + effort suffix + invalid effort rejection.
-    let engine = engine_with_catalog(catalog_with_worker_policy(ModelPolicy::default())).await;
-    engine.runtime_registry().publish_agent_model_preferences(
-        [("worker".into(), ModelRef::new("remembered/model"))]
-            .into_iter()
-            .collect(),
-    );
-    let binding = engine.bind_runtime(&workdir).unwrap();
-    let no_categories = CategoryRegistry::default();
-    let resolve = |model: Option<&str>, effort: Option<&str>| {
-        resolve_spawn_model(
-            &SpawnModelContext {
-                engine: &engine,
-                binding: &binding,
-                base: &base,
-                caller: "build",
-                allowed_agents: &allowed,
-                categories: &no_categories,
-                is_servable: &is_servable,
-                sidecar_environment: &sidecar_environment,
-            },
-            request(model, None, effort),
-        )
-        .map(|model| model.to_string())
-    };
-    assert_eq!(resolve(None, None).unwrap(), "remembered/model");
-    assert_eq!(
-        resolve(Some("explicit/model"), None).unwrap(),
-        "remembered/model"
-    );
-    assert_eq!(
-        resolve(None, Some("high")).unwrap(),
-        "remembered/model#high"
-    );
-    assert_eq!(
-        resolve(Some("offline#low"), None).unwrap(),
-        "hya/offline#low"
-    );
-    assert_eq!(
-        resolve(Some("offline#low"), Some("high")).unwrap(),
-        "hya/offline#high"
-    );
-    assert!(matches!(
-        resolve(None, Some("ludicrous")),
-        Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "ludicrous"
-    ));
-    assert!(matches!(
-        resolve_spawn_model(
-            &SpawnModelContext {
-                engine: &engine,
-                binding: &binding,
-                base: &base,
-                caller: "build",
-                allowed_agents: &[],
-                categories: &no_categories,
-                is_servable: &is_servable,
-                sidecar_environment: &sidecar_environment,
-            },
-            request(None, None, None),
-        ),
-        Err(SpawnModelError::AgentSpawnNotAllowed { .. })
-    ));
-
-    // 3. Category fallback suffix chains.
+    // 1. Category fallback suffix chains.
     let mut fb_entries = HashMap::new();
     fb_entries.insert(
         "deep".into(),
@@ -2242,7 +2023,7 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
     );
     assert!(!fallbacks.contains_key(&ModelRef::new("provider/only")));
 
-    // 4. An executable agent's sidecar resolves before the child exists.
+    // 2. An executable agent's sidecar resolves before the child exists.
     let exec_engine = engine_with_catalog(Arc::new(to_agent_catalog(
         BundleCatalog::from_prepared(&agent_bundles([materialized_bundle("exec")])).unwrap(),
     )))
@@ -2254,20 +2035,6 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
             .unwrap()
             .is_some()
     );
-    resolve_spawn_model(
-        &SpawnModelContext {
-            engine: &exec_engine,
-            binding: &exec_binding,
-            base: &base,
-            caller: "build",
-            allowed_agents: &allowed,
-            categories: &no_categories,
-            is_servable: &is_servable,
-            sidecar_environment: &sidecar_environment,
-        },
-        request(None, None, None),
-    )
-    .unwrap();
 }
 
 #[test]

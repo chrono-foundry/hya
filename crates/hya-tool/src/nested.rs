@@ -11,9 +11,46 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_proto::ToolSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tool::ToolError;
+
+/// Generic request to execute one child agent turn via the host's
+/// child-execution capability (`agent.run`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedAgentRunRequest {
+    /// Target agent identifier.
+    pub agent: String,
+    /// Prompt delivered to the child session.
+    pub prompt: String,
+    /// Optional short task description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional model override.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort override.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Optional execution timeout in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Terminal outcome of one [`NestedAgentRunRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NestedAgentRunOutcome {
+    /// Handle identifying the child run.
+    pub handle: String,
+    /// Child session identifier.
+    pub session: String,
+    /// Terminal status: `"done"`, `"failed"`, `"cancelled"`, or `"timeout"`.
+    pub status: String,
+    /// Final assistant report text (or error summary on failure).
+    pub report: String,
+}
 
 /// Host side of [`NestedToolPlane`], implemented by the engine.
 #[async_trait]
@@ -25,6 +62,16 @@ pub trait NestedTools: Send + Sync {
     /// Reconcile the calling session's workspace record and return its
     /// session-scoped revision; `None` when the record cannot see new files.
     async fn workspace_state(&self) -> Result<Option<String>, ToolError>;
+    /// Run one child agent turn through the host's generic child-execution
+    /// contract.
+    async fn run_agent(
+        &self,
+        _request: NestedAgentRunRequest,
+    ) -> Result<NestedAgentRunOutcome, ToolError> {
+        Err(ToolError::Other(
+            "child agent execution is unavailable".to_string(),
+        ))
+    }
 }
 
 /// Call-scoped access to the calling agent's other tools.
@@ -84,6 +131,24 @@ impl NestedToolPlane {
             Some(tools) => tools.workspace_state().await,
             None => Ok(None),
         }
+    }
+
+    /// Run one child agent turn through the host's generic child-execution
+    /// contract.
+    ///
+    /// # Errors
+    ///
+    /// [`ToolError::Other`] when disconnected or disabled; otherwise the child
+    /// execution error.
+    pub async fn run_agent(
+        &self,
+        request: NestedAgentRunRequest,
+    ) -> Result<NestedAgentRunOutcome, ToolError> {
+        let tools = self
+            .tools
+            .as_ref()
+            .ok_or_else(|| ToolError::Other("nested tool calls are unavailable".to_string()))?;
+        tools.run_agent(request).await
     }
 }
 

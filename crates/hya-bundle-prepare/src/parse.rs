@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::error::BundleError;
-use crate::source::{BundleSource, ParsedSource, SourceFile, SourceManifest};
+use hya_bundle::validation::normalize_source_path;
+use hya_bundle::{BundleError, BundleSource, SourceFile};
+
+use crate::source::{ParsedSource, SourceManifest};
 
 fn resolve_version_reference(
     manifest: &mut SourceManifest,
@@ -146,35 +148,6 @@ fn collect_files(
     Ok(sorted)
 }
 
-pub(crate) fn normalize_source_path(source_name: &str, path: &str) -> Result<String, BundleError> {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
-        return Err(BundleError::InvalidSourcePath {
-            source_name: source_name.to_string(),
-            path: path.to_string(),
-        });
-    }
-    let mut normalized = Vec::new();
-    for component in path.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                return Err(BundleError::InvalidSourcePath {
-                    source_name: source_name.to_string(),
-                    path: path.to_string(),
-                });
-            }
-            value => normalized.push(value),
-        }
-    }
-    if normalized.is_empty() {
-        return Err(BundleError::InvalidSourcePath {
-            source_name: source_name.to_string(),
-            path: path.to_string(),
-        });
-    }
-    Ok(normalized.join("/"))
-}
-
 pub(super) fn split_markdown(content: &str) -> Option<(&str, &str)> {
     let rest = content
         .strip_prefix("---\n")
@@ -252,26 +225,6 @@ pub(super) fn resolve_namespace(
         return invalid(&namespace, guidance);
     }
     Ok(namespace)
-}
-
-pub(super) fn validate_identity(bundle_id: &str, version: &str) -> Result<(), BundleError> {
-    let valid_id = bundle_id.contains('/')
-        && bundle_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.'));
-    if !valid_id {
-        return Err(BundleError::InvalidIdentity {
-            bundle_id: bundle_id.to_string(),
-            value: bundle_id.to_string(),
-        });
-    }
-    if version.trim().is_empty() {
-        return Err(BundleError::InvalidIdentity {
-            bundle_id: bundle_id.to_string(),
-            value: version.to_string(),
-        });
-    }
-    Ok(())
 }
 
 pub(super) fn read_text_reference(

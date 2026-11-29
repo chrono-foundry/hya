@@ -11,14 +11,14 @@
  * | `PreToolUse`      | `tool.execute.before`   |
  * | `PostToolUse`     | `tool.execute.after`    |
  * | `UserPromptSubmit`| `message.user.before`   |
- * | `SessionStart`, `SessionEnd`, `Stop`, `SubagentStop`,
- *   `PreCompact`      | `compaction.before`                      |
- *   `SessionStart`    | `session.start`                          |
- *   `SessionEnd`      | `session.end`                            |
- *   `SubagentStart`   | `hya/multi-agent:spawn` (declared point) |
+ * | `PreCompact`      | `compaction.before`     |
+ * | `SessionStart`    | `session.start`         |
+ * | `SessionEnd`      | `session.end`           |
  *
- * `Stop`, `SubagentStop`, and `Notification` have no exact native hya
- * lifecycle point and are rejected by bundle translation.
+ * Bundle-declared hook points (`<publisher>/<name>:<point>`) are mapped
+ * generically via manifest-declared `hook_aliases` (e.g.
+ * `{ "SubagentStart": "acme/runner:spawn" }`), without hardcoding any bundle
+ * identity in the adapter.
  */
 
 import { isRecord } from "./validate"
@@ -27,11 +27,11 @@ import type { HookName as WireHookName } from "./wire.gen"
 export type { HookRegistration } from "./wire.gen"
 import type { HookRegistration } from "./wire.gen"
 
-/** The point `hya/multi-agent` dispatches once per created member. */
-export const SPAWN_POINT = "hya/multi-agent:spawn"
+/** Bundle-declared hook point (`<publisher>/<name>:<point>`). */
+export type DeclaredHookPoint = `${string}/${string}:${string}`
 
-/** The subset translated from Claude Code lifecycle points. */
-export type HookName = Extract<WireHookName,
+/** Core hook points translated from Claude Code lifecycle events. */
+export type CoreHookName = Extract<WireHookName,
   | "event"
   | "command.execute.before"
   | "message.user.before"
@@ -40,7 +40,13 @@ export type HookName = Extract<WireHookName,
   | "compaction.before"
   | "session.start"
   | "session.end"
-> | typeof SPAWN_POINT
+>
+
+/** Any hya hook name handled by the adapter (core or manifest-aliased declared point). */
+export type HookName = CoreHookName | DeclaredHookPoint
+
+/** Manifest-declared mapping from a Claude Code event name to a bundle hook point. */
+export type HookAliases = Readonly<Record<string, DeclaredHookPoint>>
 
 /** One CC hook command: the `hooks: [{type: "command", command}]` entry. */
 export type ClaudeHookCommand = {
@@ -59,26 +65,55 @@ export type ClaudeHookGroup = {
 
 /** The parsed `hooks/hooks.json` surface. */
 export type ClaudeHooks = {
-  readonly groups: Readonly<Record<HookName, readonly ClaudeHookGroup[]>>
+  readonly groups: Readonly<Record<string, readonly ClaudeHookGroup[]>>
+  /** Reverse map from declared hook point → source Claude Code event name. */
+  readonly eventNames?: Readonly<Record<string, string>>
 }
 
-const CC_EVENT_TO_HYA: Readonly<Record<string, HookName>> = {
+const CC_EVENT_TO_HYA: Readonly<Record<string, CoreHookName>> = {
   "PreToolUse": "tool.execute.before",
   "PostToolUse": "tool.execute.after",
   "UserPromptSubmit": "message.user.before",
   "PreCompact": "compaction.before",
   "SessionStart": "session.start",
   "SessionEnd": "session.end",
-  "SubagentStart": SPAWN_POINT,
+}
+
+/** Check whether `value` has valid `<publisher>/<name>:<point>` declared-point syntax. */
+export function isDeclaredHookPoint(value: unknown): value is DeclaredHookPoint {
+  if (typeof value !== "string") {
+    return false
+  }
+  const colon = value.indexOf(":")
+  if (colon <= 0 || colon === value.length - 1) {
+    return false
+  }
+  const bundle = value.slice(0, colon)
+  const point = value.slice(colon + 1)
+  return bundle.includes("/") && !bundle.startsWith("/") && !bundle.endsWith("/") && point.length > 0
+}
+
+/** Extract validated manifest-declared `hook_aliases` from a `hooks.json` document. */
+export function readHookAliases(document: unknown): Record<string, DeclaredHookPoint> {
+  const aliases: Record<string, DeclaredHookPoint> = {}
+  if (!isRecord(document) || !isRecord(document["hook_aliases"])) {
+    return aliases
+  }
+  for (const [ccEvent, point] of Object.entries(document["hook_aliases"])) {
+    if (ccEvent.length > 0 && isDeclaredHookPoint(point)) {
+      aliases[ccEvent] = point
+    }
+  }
+  return aliases
 }
 
 /**
- * Parse a `hooks.json` document. Unknown CC event names are dropped; groups
- * without `type: "command"` entries are dropped (v1 has no prompt/device
- * hook transport).
+ * Parse a `hooks.json` document. Unknown CC event names (not in the core map
+ * and not declared in `hook_aliases`) are dropped; groups without
+ * `type: "command"` entries are dropped (v1 has no prompt/device transport).
  */
-export function parseClaudeHooks(document: unknown): ClaudeHooks {
-  const groups: Record<HookName, ClaudeHookGroup[]> = {
+export function parseClaudeHooks(document: unknown, aliases?: HookAliases): ClaudeHooks {
+  const groups: Record<string, ClaudeHookGroup[]> = {
     event: [],
     "command.execute.before": [],
     "message.user.before": [],
@@ -87,17 +122,28 @@ export function parseClaudeHooks(document: unknown): ClaudeHooks {
     "compaction.before": [],
     "session.start": [],
     "session.end": [],
-    [SPAWN_POINT]: [],
   }
+  const eventNames: Record<string, string> = {}
   if (!isRecord(document)) {
-    return { groups }
+    return { groups, eventNames }
+  }
+  const resolvedAliases: Record<string, DeclaredHookPoint> = {
+    ...readHookAliases(document),
+    ...(aliases ?? {}),
   }
   const eventDocument = isRecord(document["hooks"]) ? document["hooks"] : document
   for (const [ccEvent, rawValue] of Object.entries(eventDocument)) {
-    const hyaName = CC_EVENT_TO_HYA[ccEvent]
+    if (ccEvent === "hook_aliases") {
+      continue
+    }
+    const hyaName: HookName | undefined = CC_EVENT_TO_HYA[ccEvent] ?? resolvedAliases[ccEvent]
     if (hyaName === undefined || !Array.isArray(rawValue)) {
       continue
     }
+    if (CC_EVENT_TO_HYA[ccEvent] === undefined) {
+      eventNames[hyaName] = ccEvent
+    }
+    const bucket = groups[hyaName] ?? (groups[hyaName] = [])
     for (const rawGroup of rawValue) {
       if (!isRecord(rawGroup)) {
         continue
@@ -121,19 +167,19 @@ export function parseClaudeHooks(document: unknown): ClaudeHooks {
         commands.push({ command: rawCommand["command"], timeoutSeconds: timeout })
       }
       if (commands.length > 0) {
-        groups[hyaName].push({ matcher, commands })
+        bucket.push({ matcher, commands })
       }
     }
   }
-  return { groups }
+  return { groups, eventNames }
 }
 
 /** Distinct hook registrations declared by the parsed hooks document. */
 export function hookRegistrationsFrom(hooks: ClaudeHooks): readonly HookRegistration[] {
-  return (Object.keys(hooks.groups) as HookName[])
-    .filter((name) => hooks.groups[name].length > 0)
+  return Object.keys(hooks.groups)
+    .filter((name) => (hooks.groups[name]?.length ?? 0) > 0)
     .sort()
-    .map((name) => ({ name }))
+    .map((name) => ({ name: name as WireHookName }))
 }
 
 /** CC matcher matching: `""`/`*` match everything, else `|`-separated names. */
@@ -163,20 +209,21 @@ export function claudeToolName(nativeName: string): string {
 
 /** Build the CC stdin payload for one dispatched hya hook call. */
 export function claudeHookPayload(
-  hookName: HookName,
+  hookName: HookName | string,
   params: {
     readonly session?: string
     readonly cwd?: string
     readonly tool?: string
     readonly input?: unknown
     readonly result?: unknown
+    readonly eventName?: string
   },
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     session_id: params.session ?? "",
     transcript_path: "",
     cwd: params.cwd ?? process.cwd(),
-    hook_event_name: reverseEventName(hookName),
+    hook_event_name: params.eventName ?? reverseEventName(hookName),
   }
   if (hookName === "tool.execute.before" || hookName === "tool.execute.after") {
     payload["tool_name"] = params.tool ?? ""
@@ -295,7 +342,7 @@ export function firstJsonObject(stdout: string): Record<string, unknown> | undef
   return undefined
 }
 
-function reverseEventName(hookName: HookName): string {
+function reverseEventName(hookName: string): string {
   switch (hookName) {
     case "tool.execute.before":
       return "PreToolUse"
@@ -309,9 +356,7 @@ function reverseEventName(hookName: HookName): string {
       return "SessionStart"
     case "session.end":
       return "SessionEnd"
-    case SPAWN_POINT:
-      return "SubagentStart"
     default:
-      return "SessionStart"
+      return hookName
   }
 }

@@ -63,6 +63,7 @@ fn write_project_workflow(root: &Path, name: &str, directive: &str) {
 }
 
 async fn offline_built() -> (hya_app::BuiltSessionEngine, hya_engine::AgentSpec) {
+    hya_bundle_prepare::install_source_preparer();
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
     let built = build_session_engine(
@@ -234,6 +235,7 @@ async fn list_info_select_state_stale_revision_and_source_substitution() {
 
 #[tokio::test]
 async fn run_is_idempotent_by_tool_operation_and_rejects_changed_inputs() {
+    hya_bundle_prepare::install_source_preparer();
     let _env = crate::support::env_read_lock().await;
     let root = temp_dir("idempotent");
     write_project_workflow(&root, "deliver", "DELIVER");

@@ -209,7 +209,7 @@ impl HookChain {
         resource: &Resource,
     ) -> Option<Decision> {
         for hook in self.matching(HookPoint::PermissionAsk) {
-            match hook.permission_ask(session, action, resource).await {
+            match hook.permission_ask(session, action.clone(), resource).await {
                 Ok(Some(decision)) => return Some(decision),
                 Ok(None) => {}
                 Err(error) => warn(hook.as_ref(), "permission.ask", &error),

@@ -33,6 +33,7 @@ time = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+hya-bundle-prepare = { workspace = true }
 hya-provider = { workspace = true, features = ["test-support"] }
 hya-store = { workspace = true, features = ["lifecycle-bench"] }
 libc = { workspace = true }

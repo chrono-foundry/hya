@@ -89,27 +89,6 @@ fn host_target(root: &Path) -> Result<String> {
         .context("rustc -vV did not report a host target")
 }
 const BINARY_NAME: &str = "hya";
-/// Crates whose release `cdylib` the native bundles (tool families and
-/// internal bundles) package.
-const NATIVE_BUNDLE_CRATES: [&str; 17] = [
-    "hya-hashline",
-    "hya-coding-extras",
-    "hya-multi-agent",
-    "hya-network",
-    "hya-agent-channels",
-    "hya-compaction",
-    "hya-plan",
-    "hya-goal",
-    "hya-loop",
-    "hya-workflow",
-    "hya-workspace-files",
-    "hya-session-title",
-    "hya-provider-anthropic",
-    "hya-provider-google",
-    "hya-provider-openai",
-    "hya-provider-grok",
-    "hya-direct-shell",
-];
 
 /// Production dependencies the staged TUI must contain (besides its native package).
 const TUI_DEPENDENCIES: [&str; 3] = ["@opentui/core", "@opentui/solid", "solid-js"];
@@ -504,8 +483,8 @@ fn prepare_and_build(root: &Path, target: &str) -> Result<()> {
     run_checked(OsStr::new("cargo"), &args, root, &[], &[])
         .context("run locked release build for hya-backend and hya-migration")?;
     let mut libraries = arg_list(&["build", "--release", "--locked"]);
-    for library in NATIVE_BUNDLE_CRATES {
-        libraries.extend(["-p".to_owned(), library.to_owned()]);
+    for library in crate::first_party_release::first_party_native_bundle_crates(root)? {
+        libraries.extend(["-p".to_owned(), library]);
     }
     libraries.extend(["--lib".to_owned(), "--target".to_owned(), target.to_owned()]);
     run_checked(OsStr::new("cargo"), &libraries, root, &[], &[])

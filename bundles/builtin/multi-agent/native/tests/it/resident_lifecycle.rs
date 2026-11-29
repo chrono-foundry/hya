@@ -354,7 +354,7 @@ async fn sidecar_failed_episode_revives_with_new_mail_and_preserved_tools() {
 async fn promptless_catalog_agent_keeps_host_base_after_revive() {
     const BASE: &str = "HOST_BASE_PROMPT_MUST_SURVIVE_REVIVE";
     let mut h = Harness::with_base_prompt(BASE).await;
-    let package = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+    let package = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
         "review-promptless",
         vec![hya_bundle::SourceFile::new(
             "bundle.yaml",

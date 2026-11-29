@@ -328,6 +328,7 @@ async fn shutdown(built: &mut BuiltSessionEngine) -> anyhow::Result<()> {
 mod tests {
     #[tokio::test]
     async fn headless_command_errors_still_stop_the_responder_and_runtime() -> anyhow::Result<()> {
+        hya_bundle_tooling::install_source_preparer();
         if std::env::var_os("HYA_TEST_SHUTDOWN_CHILD").is_none() {
             let root =
                 std::env::temp_dir().join(format!("hya-headless-shutdown-{}", std::process::id()));
@@ -386,6 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn o1_headless_start_recovers_crashed_members_without_root_turns() -> anyhow::Result<()> {
+        hya_bundle_tooling::install_source_preparer();
         use hya_proto::{Role, SessionId};
         let test = "startup::tests::o1_headless_start_recovers_crashed_members_without_root_turns";
         let mode = std::env::var("HYA_TEST_RECOVERY_CHILD").unwrap_or_default();

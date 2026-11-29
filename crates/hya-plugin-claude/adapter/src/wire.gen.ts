@@ -68,20 +68,7 @@ export type HookReplies = {
   readonly "model.fallback": ModelFallbackOutcomeWire
 }
 
-export type Action = ("tool") |
-("read") |
-("edit") |
-("glob") |
-("grep") |
-("bash") |
-("task") |
-("mcp") |
-("webfetch") |
-("websearch") |
-("todowrite") |
-("skill") |
-("lsp") |
-("externaldirectory")
+export type Action = string
 
 export type AgentName = string
 
@@ -744,22 +731,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-export function isAction(value: unknown): value is Action {
-  return (value === "tool") ||
-    (value === "read") ||
-    (value === "edit") ||
-    (value === "glob") ||
-    (value === "grep") ||
-    (value === "bash") ||
-    (value === "task") ||
-    (value === "mcp") ||
-    (value === "webfetch") ||
-    (value === "websearch") ||
-    (value === "todowrite") ||
-    (value === "skill") ||
-    (value === "lsp") ||
-    (value === "externaldirectory")
-}
+export function isAction(value: unknown): value is Action { return typeof value === "string" }
 
 export function isAgentName(value: unknown): value is AgentName { return typeof value === "string" }
 

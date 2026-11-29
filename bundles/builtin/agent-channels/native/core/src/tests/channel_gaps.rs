@@ -1,7 +1,8 @@
 //! Behaviour the deleted core mailbox and channel-policy tests pinned, on
 //! this bundle's own policy, `/send`, channel read and steer paths (CHR-43).
 
-use hya_bundle::{BundleSource, SourceFile, prepare_package};
+use hya_bundle::{BundleSource, SourceFile};
+use hya_bundle_prepare::prepare_package;
 
 use super::*;
 use crate::send::{SendRequest, send};

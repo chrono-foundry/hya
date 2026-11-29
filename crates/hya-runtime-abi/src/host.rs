@@ -700,6 +700,33 @@ pub struct ModelWindowInfo {
     pub sends_tool_images: bool,
 }
 
+/// One model entry in [`ModelCatalogSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogEntry {
+    /// Owning provider identifier.
+    pub provider_id: String,
+    /// Provider-local model identifier.
+    pub model_id: String,
+    /// Whether the exact `provider_id/model_id` is currently servable.
+    pub servable: bool,
+    /// Advertised reasoning effort variant labels (empty when unadvertised).
+    pub reasoning_variants: Vec<String>,
+}
+
+/// Read-only snapshot of configured models, providers, and logical model
+/// categories for bundle-owned model selection policies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogSnapshot {
+    /// Process default model reference.
+    pub default_model: ModelRef,
+    /// Configured provider (vendor) identifiers.
+    pub providers: Vec<String>,
+    /// Catalog models in stable order.
+    pub models: Vec<ModelCatalogEntry>,
+    /// Configured model categories mapped to ordered failover candidate lists.
+    pub categories: BTreeMap<String, Vec<ModelRef>>,
+}
+
 /// Direct and streaming model invocation routed through the host.
 #[async_trait]
 pub trait HostModelCaller: Send + Sync {
@@ -735,6 +762,14 @@ pub trait HostModelCaller: Send + Sync {
     ) -> Result<ResolvedModelRoute, HostError> {
         Err(HostError::Unavailable(
             "explicit model route resolution is unavailable in this runtime".into(),
+        ))
+    }
+
+    /// Snapshot the live provider model catalog, default model, and configured
+    /// model-category failover chains.
+    async fn model_catalog(&self) -> Result<ModelCatalogSnapshot, HostError> {
+        Err(HostError::Unavailable(
+            "model catalog snapshot is unavailable in this runtime".into(),
         ))
     }
 }
@@ -793,21 +828,6 @@ pub struct ScopeCatalogSnapshot {
     pub diagnostics: Vec<String>,
 }
 
-/// Inputs of [`HostCatalogReader::resolve_agent_model`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentModelRequest {
-    /// Session whose binding (and agent model preferences) the child inherits.
-    pub parent: SessionId,
-    /// Agent the child session runs.
-    pub agent: AgentName,
-    /// Model the caller named, if any.
-    pub model: Option<ModelRef>,
-    /// Model category the caller named, if any.
-    pub category: Option<String>,
-    /// Reasoning effort the caller named, if any.
-    pub effort: Option<String>,
-}
-
 /// Call options of an agent for a one-off model call made in a session
 /// ([`HostCatalogReader::agent_call_options`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -864,21 +884,6 @@ pub trait HostCatalogReader: Send + Sync {
         ))
     }
 
-    /// Resolve the model (with any `#effort` suffix) a child of
-    /// `request.parent` running `request.agent` uses, with the spawn
-    /// precedence of `task`: from lowest to highest, the base model, the
-    /// agent's remembered preference, its category, its model, the request's
-    /// category, and the request's model matched against the provider catalog.
-    /// The parent's agent must be allowed to spawn `request.agent`.
-    async fn resolve_agent_model(
-        &self,
-        _request: AgentModelRequest,
-    ) -> Result<ModelRef, HostError> {
-        Err(HostError::Unavailable(
-            "agent model resolution is unavailable in this runtime".into(),
-        ))
-    }
-
     /// Resolve the prompt, effective model, and reasoning of `agent` for a
     /// one-off model call billed to `session`. Answers for any agent the
     /// session's binding resolves, private agents included; it neither spawns
@@ -904,7 +909,7 @@ pub trait HostCatalogReader: Send + Sync {
     }
 
     /// Authorize a non-interactive resource action against the host's active
-    /// permission policy (for example `Action::LanguageServer` in a `BundleApi`
+    /// permission policy (for example `Action::custom("lsp")` in a `BundleApi`
     /// handler).
     ///
     /// Fails closed by default (`HostError::PermissionDenied`) when a host

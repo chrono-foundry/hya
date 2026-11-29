@@ -196,7 +196,12 @@ pub fn scan(root: &Path, config: &Config) -> anyhow::Result<Findings> {
         };
         let mut hits = BTreeSet::new();
         for (qualifier, ident) in identifiers {
-            if exempt(&config.identifiers.exempt, qualifier.as_deref(), &ident) {
+            if exempt(
+                &config.identifiers.exempt,
+                &path,
+                qualifier.as_deref(),
+                &ident,
+            ) {
                 continue;
             }
             let ident_words = words(&ident);
@@ -216,8 +221,11 @@ pub fn scan(root: &Path, config: &Config) -> anyhow::Result<Findings> {
     Ok(findings)
 }
 
-fn exempt(exempt: &[String], qualifier: Option<&str>, ident: &str) -> bool {
+fn exempt(exempt: &[String], file_path: &str, qualifier: Option<&str>, ident: &str) -> bool {
     exempt.iter().any(|entry| match entry.rsplit_once("::") {
+        Some((scope, name)) if scope.contains('/') => {
+            name == ident && (file_path == scope || file_path.starts_with(scope))
+        }
         Some((path, name)) => name == ident && qualifier == Some(path),
         None => entry == ident,
     })
@@ -321,7 +329,15 @@ pub(crate) fn is_test_or_generated(path: &Path) -> bool {
     if components.iter().any(|c| {
         matches!(
             c.as_str(),
-            "tests" | "test" | "benches" | "examples" | "fixtures" | "gen" | "target"
+            "tests"
+                | "test"
+                | "benches"
+                | "examples"
+                | "fixtures"
+                | "gen"
+                | "target"
+                | "e2e"
+                | "tui-exp"
         )
     }) {
         return true;
@@ -331,6 +347,8 @@ pub(crate) fn is_test_or_generated(path: &Path) -> bool {
         || name.ends_with("_tests.rs")
         || name.ends_with(".test.ts")
         || name.ends_with(".test.tsx")
+        || name.ends_with(".spec.ts")
+        || name.ends_with(".spec.tsx")
         || name.ends_with(".gen.ts")
         || name.ends_with(".generated.ts")
 }
@@ -607,7 +625,7 @@ mod tests {
     }
 
     fn exempt_check(exempt: &[String], q: &Option<String>, i: &str) -> bool {
-        super::exempt(exempt, q.as_deref(), i)
+        super::exempt(exempt, "crates/demo/src/lib.rs", q.as_deref(), i)
     }
 
     #[test]

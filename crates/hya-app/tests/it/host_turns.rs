@@ -1,5 +1,5 @@
 //! Bundle-driven turns (`HostTurnRunner::run_turn`), declarative user-tool
-//! shell turns (`!cmd`), agent model resolution (`HostCatalogReader::resolve_agent_model`),
+//! shell turns (`!cmd`), model catalog snapshots (`HostModelCaller::model_catalog`),
 //! and agent lookup (`get_agent`) on the app host.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -15,8 +15,7 @@ use hya_engine::CreateSession;
 use hya_proto::{ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId, SessionKind};
 use hya_provider::{DevProvider, ProviderRouter};
 use hya_runtime_abi::{
-    AgentModelRequest, BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnStart,
-    TurnStartRequest,
+    BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnStart, TurnStartRequest,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +27,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    hya_bundle_prepare::install_source_preparer();
     let mut agent = agent_with_model("hya/offline", None);
     agent.workdir = std::env::temp_dir();
     let built = build_session_engine_pure(
@@ -181,41 +181,17 @@ async fn if_idle_on_a_busy_session_is_a_conflict_that_admits_nothing() {
 }
 
 #[tokio::test]
-async fn resolve_agent_model_follows_the_task_spawn_precedence() {
+async fn model_catalog_reports_default_model_and_servable_entries() {
     let mut fx = fixture().await;
-    let resolve = |agent: &str, model: Option<&str>, effort: Option<&str>| {
-        fx.host
-            .catalog_reader()
-            .resolve_agent_model(AgentModelRequest {
-                parent: fx.root,
-                agent: AgentName::new(agent),
-                model: model.map(ModelRef::new),
-                category: None,
-                effort: effort.map(str::to_string),
-            })
-    };
-    // Base model, then the request's model matched against the catalog,
-    // then the request's effort over a model's `#effort` suffix.
-    assert_eq!(
-        resolve("hya-scout", None, None).await.unwrap(),
-        ModelRef::new("hya/offline")
+    let catalog = fx.host.model_caller().model_catalog().await.unwrap();
+    assert_eq!(catalog.default_model, ModelRef::new("hya/offline"));
+    assert!(
+        catalog
+            .models
+            .iter()
+            .any(|row| row.provider_id == "hya" && row.model_id == "offline" && row.servable),
+        "{catalog:?}"
     );
-    assert_eq!(
-        resolve("hya-scout", Some("offline#low"), None)
-            .await
-            .unwrap(),
-        ModelRef::new("hya/offline#low")
-    );
-    assert_eq!(
-        resolve("hya-scout", Some("offline#low"), Some("high"))
-            .await
-            .unwrap(),
-        ModelRef::new("hya/offline#high")
-    );
-    assert!(matches!(
-        resolve("no-such-agent", None, None).await,
-        Err(HostError::InvalidInput(_))
-    ));
     fx.built.shutdown().await.unwrap();
 }
 
@@ -391,6 +367,7 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
 
 #[tokio::test]
 async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
+    hya_bundle_prepare::install_source_preparer();
     // 1. HostExtensionRegistry::invoke_tool cannot execute `bash` directly, and
     // a bundle-driven HostTurnRunner::run_turn calling `bash` MUST hit the
     // permission Ask channel (never `approving_own_call()`).
