@@ -1260,7 +1260,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
             .tools
             .iter()
             .filter(|s| s.name.as_str() == "read")
-            .all(|s| s.description.starts_with("Read team mail"))
+            .all(|s| s.description.starts_with("Read a URI resource"))
     );
     let sys0 = first[0].system.as_deref().unwrap_or("");
     assert!(
@@ -1350,7 +1350,7 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
         req0.tools
             .iter()
             .filter(|s| s.name.as_str() == "read")
-            .all(|s| s.description.starts_with("Read team mail"))
+            .all(|s| s.description.starts_with("Read a URI resource"))
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 

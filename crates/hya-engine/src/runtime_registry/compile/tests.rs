@@ -95,6 +95,8 @@ fn reg_with(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegistry 
             })
         })
         .collect();
+    // `hya/agent-channels` registers `channel://` together with its tools.
+    let channels = tools.get("list_channel").is_some();
     let reg = RuntimeRegistry::new(tools, catalog).with_skill_discovery(
         crate::skill_catalog::discover,
         crate::skill_catalog::builtin_skills,
@@ -102,6 +104,12 @@ fn reg_with(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegistry 
     if !sources.is_empty() {
         reg.refresh(|c| c.replace_sources_of_kind(RuntimeSourceKind::Bundle, sources))
             .unwrap();
+    }
+    if channels {
+        reg.set_uri_schemes(BTreeMap::from([(
+            "channel".to_owned(),
+            "team mail history.".to_owned(),
+        )]));
     }
     reg
 }
@@ -392,15 +400,7 @@ fn compile_bundle_agent(
     if let Ok(multi_agent) = hya_bundle::first_party_bundle("hya/multi-agent") {
         bundles.extend(multi_agent.bundles().iter().cloned());
     }
-    // `hya/agent-channels` registers `channel://` with its tools.
-    let channels = tools.get("list_channel").is_some();
     let reg = reg_with(tools, catalog_from(&bundles));
-    if channels {
-        reg.set_uri_schemes(BTreeMap::from([(
-            "channel".to_owned(),
-            "team mail history.".to_owned(),
-        )]));
-    }
     compile_on(&bind(&reg), &id, None)
 }
 
@@ -421,9 +421,9 @@ fn is_coord(name: &str) -> bool {
     INJECTED_TOOLS.contains(&name.strip_prefix("harness:tool/").unwrap_or(name))
 }
 
-fn has_mail_only_read(c: &CompiledResourceView) -> bool {
+fn has_uri_only_read(c: &CompiledResourceView) -> bool {
     c.resolve_tool("read")
-        .is_some_and(|r| r.tool.schema().description.starts_with("Read team mail"))
+        .is_some_and(|r| r.tool.schema().description.starts_with("Read a URI resource"))
 }
 
 fn schema_names(c: &CompiledResourceView) -> BTreeSet<String> {
@@ -434,7 +434,7 @@ fn schema_names(c: &CompiledResourceView) -> BTreeSet<String> {
 }
 
 fn domain_tool_names(c: &CompiledResourceView) -> BTreeSet<String> {
-    let mail = has_mail_only_read(c);
+    let mail = has_uri_only_read(c);
     c.tools
         .keys()
         .filter(|n| !is_coord(n) && (!mail || *n != "read"))
@@ -443,7 +443,7 @@ fn domain_tool_names(c: &CompiledResourceView) -> BTreeSet<String> {
 }
 
 fn domain_schema_names(c: &CompiledResourceView) -> BTreeSet<String> {
-    let mail = has_mail_only_read(c);
+    let mail = has_uri_only_read(c);
     schema_names(c)
         .into_iter()
         .filter(|n| !is_coord(n) && (!mail || n != "read"))
@@ -1759,7 +1759,7 @@ fn bundle_local_skill_inlining_and_prompt_spelling_dedup() {
     assert_eq!(pol.selected_bundle_skill_ids(), &[stable.to_string()]);
 
     let c = b.compile_agent_resources(&pol).unwrap();
-    assert!(domain_tool_names(&c).is_empty() && has_mail_only_read(&c));
+    assert!(domain_tool_names(&c).is_empty() && has_uri_only_read(&c));
     for absent in ["skill", "dynamic_marker", "bash"] {
         assert!(c.resolve_tool(absent).is_none(), "`{absent}` leaked");
     }
