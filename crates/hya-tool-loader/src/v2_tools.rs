@@ -437,6 +437,15 @@ mod tests {
         let error = load(&none, "acme/other", None).unwrap_err();
         assert!(error.contains("exactly one must declare"), "{error}");
 
+        // An `overrides:` naming a third bundle settles nothing, in either order.
+        for order in [["acme/base", "acme/better"], ["acme/better", "acme/base"]] {
+            let wrong = ToolRegistry::default();
+            let overrides = |identity| (identity == "acme/better").then_some("acme/third");
+            load(&wrong, order[0], overrides(order[0])).unwrap();
+            let error = load(&wrong, order[1], overrides(order[1])).unwrap_err();
+            assert!(error.contains("exactly one must declare"), "{error}");
+        }
+
         let both = ToolRegistry::default();
         load(&both, "acme/base", Some("acme/better")).unwrap();
         let error = load(&both, "acme/better", Some("acme/base")).unwrap_err();
