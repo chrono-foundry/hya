@@ -125,33 +125,14 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     );
     assert_eq!(net_json["websearch"]["enabled"], false);
 
-    assert_eq!(
-        settings.token_accounting().unwrap(),
-        TokenAccountingMode::Estimate
-    );
+    assert_eq!(settings.token_accounting(), TokenAccountingMode::Estimate);
     assert_eq!(resolve_token_accounting(None), TokenAccountingMode::Auto);
 
     env.set("HYA_TOKEN_ACCOUNTING", "provider");
-    assert_eq!(
-        settings.token_accounting().unwrap(),
-        TokenAccountingMode::Provider
-    );
+    assert_eq!(settings.token_accounting(), TokenAccountingMode::Provider);
     env.set("HYA_TOKEN_ACCOUNTING", "banana");
-    assert_eq!(
-        settings.token_accounting().unwrap(),
-        TokenAccountingMode::Estimate
-    );
+    assert_eq!(settings.token_accounting(), TokenAccountingMode::Estimate);
 
-    // The key moved out of the compaction bundle's file; leaving it there fails startup.
-    write_bundle_cfg(
-        "hya/compaction",
-        "compaction:\n  token_accounting: estimate\n",
-    );
-    let moved = settings.token_accounting().unwrap_err().to_string();
-    assert!(
-        moved.contains("config.yaml `context.token_accounting`"),
-        "{moved}"
-    );
     assert!(parse_config("schema_version: 2\ncontext:\n  token_accounting: banana\n").is_err());
 
     // Bare without hya/network disables the network bundle cleanly.

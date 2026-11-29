@@ -37,12 +37,16 @@ impl Config {
         if value.is_null() {
             return Ok(Self::default());
         }
-        if let Some(nested) = value.get("compaction")
-            && !nested.is_null()
-        {
-            return Ok(Self::deserialize(nested)?);
+        let section = match value.get("compaction") {
+            Some(nested) if !nested.is_null() => nested,
+            _ => value,
+        };
+        if section.get("token_accounting").is_some() {
+            return Err(ToolError::Input(
+                "`token_accounting` in the `hya/compaction` bundle config.yml moved to config.yaml `context.token_accounting`; move the value there".to_owned(),
+            ));
         }
-        Ok(Self::deserialize(value)?)
+        Ok(Self::deserialize(section)?)
     }
 
     /// Apply the `HYA_COMPACTION_KEEP_RECENT` value; an unparseable one keeps
@@ -73,6 +77,16 @@ mod tests {
 
         assert_eq!(Config::from_value(&Value::Null).unwrap(), Config::default());
         assert!(Config::from_value(&serde_json::json!({ "keep_recent": "many" })).is_err());
+        for moved in [
+            serde_json::json!({ "compaction": { "token_accounting": "estimate" } }),
+            serde_json::json!({ "token_accounting": "estimate" }),
+        ] {
+            let error = Config::from_value(&moved).unwrap_err().to_string();
+            assert!(
+                error.contains("config.yaml `context.token_accounting`"),
+                "{error}"
+            );
+        }
 
         assert_eq!(nested.apply_env(Some(" 9 ")).keep_recent, 9);
         assert_eq!(nested.apply_env(Some("banana")).keep_recent, 4);

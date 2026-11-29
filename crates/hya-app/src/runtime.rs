@@ -1009,7 +1009,7 @@ async fn build_session_engine_with_mcp_defer(
     let sidecar_environment = Arc::new(BundleSidecarEnvironment::production(
         lifecycle.io_tasks.clone(),
     ));
-    let token_accounting = settings.token_accounting()?;
+    let token_accounting = settings.token_accounting();
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
         .with_rewriters(std::mem::take(&mut native.registrations.rewriters));
     let engine_builder = engine
