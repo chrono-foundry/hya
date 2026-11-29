@@ -43,7 +43,15 @@ fn inventory_lists_every_enabled_first_party_bundle_generically() {
     // Resource ids are every declared resource and asset local id, sorted.
     assert_eq!(
         preset("hya/agent-channels").resource_ids,
-        ["list_channel", "send", "tui-main", "tui-renderers", "tui-status"]
+        [
+            "list_channel",
+            "parent-dm-default",
+            "send",
+            "tui-main",
+            "tui-renderers",
+            "tui-status",
+            "unit-default",
+        ]
     );
     assert_eq!(
         preset("hya/core-commands").resource_ids,

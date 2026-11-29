@@ -1,12 +1,11 @@
 //! Source preparation, digesting, rehashing, markdown bundles, agent sets,
-//! channel templates, manifest fields, process resources, TUI manifests, and version references.
+//! the removed `channels` key, manifest fields, process resources, TUI manifests, and version references.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use hya_bundle::{
-    BundleCatalog, BundleError, BundleSource, ChannelCapability, ChannelParticipantRole,
-    ChannelScope, ChannelTemplateKind, HandoffPolicy, PreparedCatalog, PreparedChannelParticipant,
-    SourceFile, inspect_public_package, prepare_package, write_public_package,
+    BundleCatalog, BundleError, BundleSource, HandoffPolicy, PreparedCatalog, SourceFile,
+    inspect_public_package, prepare_package, write_public_package,
 };
 use hya_version::VERSION;
 use sha2::{Digest, Sha256};
@@ -801,113 +800,74 @@ fn agent_set_determinism_private_flag_and_rejections() {
     }
 }
 
+/// A top-level `channels:` is rejected by name, in a source and in a
+/// prepared document an older build wrote; templates are plain
+/// `channels/<id>.yaml` assets.
 #[test]
-fn agent_channels_prepare_validate_reject_forged_and_first_party_preset() {
-    let ch_src = |channels: &str, agents: &str| {
-        BundleSource::new(
-            "channels",
-            vec![SourceFile::new(
-                "bundle.yaml",
-                format!(
-                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: hya/agent-channels, version: 1.0.0, publisher: hya }}\nagents: {agents}\nchannels:\n{channels}\n"
-                ),
-            )],
-        )
-    };
-
-    let channels = "  - { id: unit-default, kind: unit, participants: [{ kind: role, role: direct_reports }, { kind: role, role: unit_leader }], capabilities: [steer, send, resident_mail, follow_up], scope: unit, retention: team_session }\n  - { id: parent-dm-default, kind: parent_dm, participants: [{ kind: role, role: child }, { kind: role, role: parent }], capabilities: [steer, send, report, resident_mail, follow_up], scope: vertical, retention: team_session }";
-    let prepared = prepare_package(ch_src(channels, "[]")).expect("channels");
-    let bundle = &prepared.bundles()[0];
-    assert!(bundle.agents.is_empty() && bundle.channels.len() == 2);
-    assert_eq!(bundle.channels[0].kind, ChannelTemplateKind::ParentDm);
-    assert_eq!(bundle.channels[0].scope, ChannelScope::Vertical);
-    assert_eq!(bundle.channels[0].capabilities[0], ChannelCapability::Send);
-    assert_eq!(
-        bundle.channels[0].participants[0],
-        PreparedChannelParticipant::Role {
-            role: ChannelParticipantRole::Parent
-        }
+fn removed_channels_key_is_rejected_and_templates_are_assets() {
+    let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nchannels:\n  - { id: unit, kind: unit, participants: [{ kind: role, role: unit_leader }], capabilities: [send], scope: unit, retention: team_session }\n";
+    let removed = prepare_package(BundleSource::new(
+        "channels",
+        vec![SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec())],
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(&removed, BundleError::RemovedManifestKey { key, .. } if key == "channels"),
+        "{removed:?}"
     );
-    let decoded = PreparedCatalog::decode(prepared.bytes(), prepared.digest()).expect("decode");
-    let catalog = BundleCatalog::from_prepared(decoded.bundles()).expect("catalog");
-    assert_eq!(catalog.channels_for_bundle("hya/agent-channels").len(), 2);
+    assert!(
+        removed.to_string().contains("channels/<id>.yaml"),
+        "{removed}"
+    );
 
-    // Empty bundle without agents or channels prepares.
-    assert!(prepare_package(BundleSource::new(
-        "empty",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/empty, version: 1.0.0, publisher: acme }\nagents: []\n".as_slice(),
-        )],
+    let assets = prepare_package(BundleSource::new(
+        "channels",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nassets: [{ id: unit, path: channels/unit.yaml }]\n".as_slice(),
+            ),
+            SourceFile::new("channels/unit.yaml", b"id: unit\nkind: unit\n".as_slice()),
+        ],
     ))
-    .is_ok());
+    .expect("a template is an ordinary asset");
+    let mut doc: serde_json::Value = serde_json::from_slice(assets.bytes()).expect("JSON");
+    assert_eq!(doc["extensions"][0]["source_path"], "channels/unit.yaml");
+    assert!(doc.get("channels").is_none());
 
-    // Invalid channel declarations rejected.
-    for (ch, agents) in [
-        (
-            "  - { id: same, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session }\n  - { id: same, kind: unit, participants: [{kind: role, role: direct_reports}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: one, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session }\n  - { id: two, kind: unit, participants: [{kind: role, role: direct_reports}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: broadcast, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: parent}], capabilities: [], scope: unit, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: parent_dm, participants: [{kind: role, role: parent}], capabilities: [send, send], scope: vertical, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: parent_dm, participants: [{kind: agent, agent: missing}], capabilities: [], scope: vertical, retention: team_session }",
-            "[{id: actual, role: main}]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: vertical, retention: team_session }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: forever }",
-            "[]",
-        ),
-        (
-            "  - { id: bad, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [], scope: unit, retention: team_session, surprise: true }",
-            "[]",
-        ),
-    ] {
-        assert!(
-            prepare_package(ch_src(ch, agents)).is_err(),
-            "accepted {ch}"
-        );
-    }
+    // A prepared document written before the move carries `channels`.
+    doc["channels"] = serde_json::json!([{ "id": "unit", "kind": "unit" }]);
+    let old = rehash_bundle(&mut doc);
+    let stale = PreparedCatalog::decode(&old, &sha256_hex(&old)).unwrap_err();
+    assert!(
+        matches!(&stale, BundleError::RemovedManifestKey { key, source_name, .. }
+            if key == "channels" && source_name == "acme/team"),
+        "{stale:?}"
+    );
+    assert!(stale.to_string().contains("reinstall"), "{stale}");
 
-    // Forged noncanonical capabilities rejected on decode.
-    let single = prepare_package(ch_src(
-        "  - { id: unit, kind: unit, participants: [{kind: role, role: unit_leader}], capabilities: [send], scope: unit, retention: team_session }",
-        "[]",
-    ))
-    .expect("single");
-    let mut doc: serde_json::Value = serde_json::from_slice(single.bytes()).expect("JSON");
-    doc["channels"][0]["capabilities"] = serde_json::json!(["send", "send"]);
-    let forged = serde_json::to_vec(&doc).expect("encode");
-    assert!(PreparedCatalog::decode(&forged, &sha256_hex(&forged)).is_err());
-
-    // First-party agent-channels preset check.
-    let preset_src = BundleSource::read_directory(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/builtin/agent-channels"),
+    // The first-party agent-channels bundle ships its two templates as assets.
+    let preset = prepare_package(
+        BundleSource::read_directory(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bundles/builtin/agent-channels"),
+        )
+        .expect("read preset"),
     )
-    .expect("read preset");
-    let preset = prepare_package(preset_src).expect("prepare preset");
-    assert_eq!(preset.bundles()[0].identity.id, "hya/agent-channels");
-    assert!(preset.bundles()[0].agents.is_empty());
-    assert_eq!(preset.bundles()[0].channels.len(), 2);
+    .expect("prepare preset");
+    let templates: Vec<&str> = preset.bundles()[0]
+        .extensions()
+        .iter()
+        .map(|asset| asset.source_path.as_str())
+        .filter(|path| path.starts_with("channels/"))
+        .collect();
+    assert_eq!(
+        templates,
+        [
+            "channels/parent-dm-default.yaml",
+            "channels/unit-default.yaml"
+        ]
+    );
 }
 
 #[test]

@@ -92,7 +92,7 @@ pub fn policy(
 /// Compute and publish `session`'s policy snapshot for `agent`.
 ///
 /// # Errors
-/// Catalog resolution or a malformed first-party preset.
+/// Catalog resolution or a malformed channel template.
 pub async fn publish_policy(
     host: &dyn HostRuntime,
     session: SessionId,
@@ -105,7 +105,7 @@ pub async fn publish_policy(
     let catalog = BundleCatalog::from_prepared(&scope.bundles)
         .map_err(|error| HostError::Internal(error.to_string()))?;
     let snapshot = ChannelPolicy::from_bundle_catalog(&catalog)
-        .map_err(|error| HostError::Internal(error.to_string()))?
+        .map_err(HostError::Internal)?
         .snapshot_for(agent.as_str());
     host.bundle_storage().set_transient_state(
         AGENT_CHANNELS_BUNDLE_ID,

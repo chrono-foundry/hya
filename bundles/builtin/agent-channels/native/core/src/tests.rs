@@ -5,10 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_bundle::{
-    ApiMethod, ApiScope, Bundle, BundleCatalog, ChannelCapability, ChannelParticipantRole,
-    PreparedAgent,
-};
+use hya_bundle::{ApiMethod, ApiScope, Bundle, BundleCatalog, PreparedAgent};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, Projection, SessionId,
     ToolCallId,
@@ -36,8 +33,9 @@ use crate::mail::{ChannelKind, ChannelPolicySnapshot, MailEndpoint, MailKind};
 use crate::model::{BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, team_projection};
 use crate::team_reducer::ChannelsTeamReducer;
 use crate::{
-    AgentChannelsBundleApiHandler, AgentChannelsService, ChannelPolicy, ChannelUriSchemaHandler,
-    ListChannelTool, SendTool, UnreadMailSteerHook, append_steer_notice, parse_channel_uri,
+    AgentChannelsBundleApiHandler, AgentChannelsService, ChannelCapability, ChannelParticipantRole,
+    ChannelPolicy, ChannelUriSchemaHandler, ListChannelTool, SendTool, UnreadMailSteerHook,
+    append_steer_notice, parse_channel_uri,
 };
 
 /// One `stage_extension_event` call; the test plays the host's commit.
@@ -1297,8 +1295,14 @@ fn channel_read_tool_uri_parser_and_policy_helpers() {
         ChannelParticipantRole::UnitLeader
     ));
 
-    // Verify default policy from empty catalog (loads first-party defaults if available).
-    let _ = ChannelPolicy::from_bundle_catalog(&BundleCatalog::from_prepared(&[]).unwrap());
+    // The trusted defaults come from this bundle's own templates.
+    let defaults =
+        ChannelPolicy::from_bundle_catalog(&BundleCatalog::from_prepared(&[]).unwrap()).unwrap();
+    assert!(defaults.allows_unit(
+        ChannelCapability::Send,
+        "build",
+        ChannelParticipantRole::UnitLeader
+    ));
 }
 
 /// A registered root and child with no channels yet.

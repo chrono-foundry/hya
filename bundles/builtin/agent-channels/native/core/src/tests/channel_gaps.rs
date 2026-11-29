@@ -6,6 +6,7 @@ use hya_bundle::{BundleSource, SourceFile, prepare_package};
 use super::*;
 use crate::send::{SendRequest, send};
 use crate::service::AgentChannelsService as Service;
+use crate::{ChannelParticipant, ChannelRetention, ChannelScope};
 
 fn mail(to: &str, body: &str) -> SendRequest {
     SendRequest {
@@ -17,15 +18,28 @@ fn mail(to: &str, body: &str) -> SendRequest {
     }
 }
 
-fn restriction_catalog(identity: &str, channels: &str) -> BundleCatalog {
-    let prepared = prepare_package(BundleSource::new(
-        "restriction",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            format!("schema_version: 2\nkind: Bundle\nidentity: {{ id: {identity}, version: 1.0.0, publisher: acme }}\nagents: [{{id: reviewer, role: subagent}}]\nchannels:\n{channels}\n"),
-        )],
-    ))
-    .unwrap();
+/// A catalog of one bundle `identity` with agent `reviewer` and one
+/// `channels/<id>.yaml` asset per `(id, template)`, the template's own `id`
+/// being `id`.
+fn restriction_catalog(identity: &str, templates: &[(&str, &str)]) -> BundleCatalog {
+    let assets = templates
+        .iter()
+        .map(|(id, _)| format!("{{ id: {id}, path: channels/{id}.yaml }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut files = vec![SourceFile::new(
+        "bundle.yaml",
+        format!(
+            "schema_version: 2\nkind: Bundle\nidentity: {{ id: {identity}, version: 1.0.0, publisher: acme }}\nagents: [{{id: reviewer, role: subagent}}]\nassets: [{assets}]\n"
+        ),
+    )];
+    files.extend(templates.iter().map(|(id, template)| {
+        SourceFile::new(
+            format!("channels/{id}.yaml"),
+            format!("id: {id}\n{template}\n"),
+        )
+    }));
+    let prepared = prepare_package(BundleSource::new("restriction", files)).unwrap();
     BundleCatalog::from_prepared(prepared.bundles()).unwrap()
 }
 
@@ -50,7 +64,10 @@ fn installed_channel_declarations_only_narrow_the_trusted_defaults() {
 
     let restricted = ChannelPolicy::from_bundle_catalog(&restriction_catalog(
         "acme/restrict",
-        "  - { id: unit, kind: unit, participants: [{kind: agent, agent: reviewer}], capabilities: [send], scope: unit, retention: team_session }\n  - { id: dm, kind: parent_dm, participants: [{kind: role, role: child}], capabilities: [], scope: vertical, retention: team_session }",
+        &[
+            ("unit", "kind: unit\nparticipants: [{kind: agent, agent: reviewer}]\ncapabilities: [send]\nscope: unit\nretention: team_session"),
+            ("dm", "kind: parent_dm\nparticipants: [{kind: role, role: child}]\ncapabilities: []\nscope: vertical\nretention: team_session"),
+        ],
     ))
     .unwrap();
     assert!(restricted.allows_unit(
@@ -81,7 +98,7 @@ fn installed_channel_declarations_only_narrow_the_trusted_defaults() {
 
     let spoofed = ChannelPolicy::from_bundle_catalog(&restriction_catalog(
         crate::policy::AGENT_CHANNELS_PRESET_ID,
-        "  - { id: dm, kind: parent_dm, participants: [{kind: role, role: child}], capabilities: [], scope: vertical, retention: team_session }",
+        &[("dm", "kind: parent_dm\nparticipants: [{kind: role, role: child}]\ncapabilities: []\nscope: vertical\nretention: team_session")],
     ))
     .unwrap();
     assert!(!spoofed.allows_parent_dm(
@@ -89,6 +106,90 @@ fn installed_channel_declarations_only_narrow_the_trusted_defaults() {
         "reviewer",
         ChannelParticipantRole::Child
     ));
+}
+
+/// A catalog bundle's templates get the checks preparation used to make:
+/// participants and capabilities sorted, and an invalid template fails the
+/// policy instead of being skipped (skipping would widen what it narrows).
+#[test]
+fn catalog_channel_templates_are_canonicalized_and_validated() {
+    let catalog = restriction_catalog(
+        "acme/ok",
+        &[(
+            "dm",
+            "kind: parent_dm\nparticipants: [{kind: role, role: child}, {kind: role, role: parent}]\ncapabilities: [steer, send]\nscope: vertical\nretention: team_session",
+        )],
+    );
+    let templates = crate::template::bundle_templates(&catalog.bundles()[0]).unwrap();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(
+        templates[0].participants,
+        [
+            ChannelParticipant::Role {
+                role: ChannelParticipantRole::Parent
+            },
+            ChannelParticipant::Role {
+                role: ChannelParticipantRole::Child
+            },
+        ]
+    );
+    assert_eq!(
+        templates[0].capabilities,
+        [ChannelCapability::Send, ChannelCapability::Steer]
+    );
+    assert_eq!(templates[0].scope, ChannelScope::Vertical);
+    assert_eq!(templates[0].retention, ChannelRetention::TeamSession);
+
+    let unit = |rest: &str| {
+        format!(
+            "kind: unit\nparticipants: [{{kind: role, role: unit_leader}}]\nscope: unit\nretention: team_session\n{rest}"
+        )
+    };
+    for templates in [
+        vec![("one", unit("")), ("two", unit(""))],
+        vec![("bad", unit("").replace("kind: unit", "kind: broadcast"))],
+        vec![("bad", unit("").replace("unit_leader", "parent"))],
+        vec![("bad", unit("").replace("scope: unit", "scope: vertical"))],
+        vec![("bad", unit("").replace("team_session", "forever"))],
+        vec![("bad", unit("capabilities: [send, send]"))],
+        vec![("bad", unit("surprise: true"))],
+        vec![(
+            "bad",
+            unit("").replace("[{kind: role, role: unit_leader}]", "[]"),
+        )],
+        vec![(
+            "bad",
+            unit("").replace(
+                "{kind: role, role: unit_leader}",
+                "{kind: agent, agent: missing}",
+            ),
+        )],
+        vec![("Bad", unit(""))],
+    ] {
+        let templates: Vec<(&str, &str)> = templates
+            .iter()
+            .map(|(id, template)| (*id, template.as_str()))
+            .collect();
+        let error =
+            ChannelPolicy::from_bundle_catalog(&restriction_catalog("acme/bad", &templates))
+                .unwrap_err();
+        assert!(error.contains("acme/bad"), "{templates:?}: {error}");
+    }
+
+    // A template's id is its file name.
+    let renamed = prepare_package(BundleSource::new(
+        "renamed",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "schema_version: 2\nkind: Bundle\nidentity: { id: acme/renamed, version: 1.0.0, publisher: acme }\nassets: [{ id: unit, path: channels/unit.yaml }]\n",
+            ),
+            SourceFile::new("channels/unit.yaml", format!("id: other\n{}", unit(""))),
+        ],
+    ))
+    .unwrap();
+    let error = crate::template::bundle_templates(&renamed.bundles()[0]).unwrap_err();
+    assert!(error.contains("file name"), "{error}");
 }
 
 /// A long multibyte mail is previewed on a character boundary with its

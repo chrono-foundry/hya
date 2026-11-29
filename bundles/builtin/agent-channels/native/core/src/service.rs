@@ -12,7 +12,6 @@ use crate::model::{
     scope, team_projection,
 };
 use async_trait::async_trait;
-use hya_bundle::ChannelTemplateKind;
 use hya_proto::{ActorClaim, AgentName, Event, SessionId};
 use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
 
@@ -20,6 +19,7 @@ use crate::mail::{
     ChannelHistoryRead, ChannelRow, MAIN_HANDLE, MemberStatusRow, SteeredMail, mail_preview,
 };
 use crate::policy::{BIT_SEND, allows_steer_message, channel_topology};
+use crate::template::ChannelTemplateKind;
 
 /// Canonical bundle id for `hya/agent-channels`.
 pub const AGENT_CHANNELS_BUNDLE_ID: &str = BUNDLE_CHANNELS;

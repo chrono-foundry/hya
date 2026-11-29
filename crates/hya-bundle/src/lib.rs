@@ -31,14 +31,12 @@ pub use first_party::{
     resolve_first_party_bundles, resolve_first_party_bundles_with,
 };
 pub use model::{
-    AgentRole, Bundle, BundleIdentity, ChannelCapability, ChannelParticipantRole, ChannelRetention,
-    ChannelScope, ChannelTemplateKind, HandoffPolicy, ModelPolicy, PreparedAgent, PreparedApi,
+    AgentRole, Bundle, BundleIdentity, HandoffPolicy, ModelPolicy, PreparedAgent, PreparedApi,
     PreparedBundleApis, PreparedBundleIndex, PreparedBundleKind, PreparedBundlePermissionModes,
-    PreparedBundleProcess, PreparedBundleSchemas, PreparedCatalog, PreparedChannelParticipant,
-    PreparedChannelTemplate, PreparedCheck, PreparedJsRuntimeMode, PreparedNativeCapability,
-    PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind, PreparedResource,
-    PreparedRuntime, PreparedRuntimeKind, PreparedSchema, PreparedTuiExtension, ResourceView,
-    SPAWN_ANY_AGENT,
+    PreparedBundleProcess, PreparedBundleSchemas, PreparedCatalog, PreparedCheck,
+    PreparedJsRuntimeMode, PreparedNativeCapability, PreparedPermissionMode,
+    PreparedProcessExtension, PreparedProcessKind, PreparedResource, PreparedRuntime,
+    PreparedRuntimeKind, PreparedSchema, PreparedTuiExtension, ResourceView, SPAWN_ANY_AGENT,
 };
 pub use package::{
     PackageFormat, PublicPackageInspection, StagedPackage, cleanup_orphaned_staging,

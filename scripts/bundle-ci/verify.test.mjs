@@ -219,11 +219,14 @@ identity:
   publisher: acme
 namespace: mcp
 unknown_field: 123
+channels: []
 `,
       });
       const res = validateBundleStatic(dir);
       expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("unknown top-level key"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("unknown top-level key `unknown_field`"))).toBe(true);
+      // Channel templates are `channels/<id>.yaml` assets now.
+      expect(res.errors.some((e) => e.includes("unknown top-level key `channels`"))).toBe(true);
       expect(res.errors.some((e) => e.includes("version_ref requires identity.version"))).toBe(true);
       expect(res.errors.some((e) => e.includes("invalid or reserved namespace"))).toBe(true);
     });
