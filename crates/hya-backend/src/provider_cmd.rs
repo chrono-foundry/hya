@@ -66,10 +66,16 @@ pub(crate) struct AddArgs {
 }
 
 /// Run one `hya provider` subcommand; `db` names the backend to keep in sync.
-pub(crate) async fn run(command: ProviderCommand, db: String) -> anyhow::Result<()> {
+pub(crate) async fn run(
+    command: ProviderCommand,
+    db: String,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<()> {
     match command {
-        ProviderCommand::Add(args) => add(args, &db).await,
-        ProviderCommand::List { refresh } => list(refresh, &db).await,
+        ProviderCommand::Add(args) => add(args, &db, bare, bundles, pure).await,
+        ProviderCommand::List { refresh } => list(refresh, &db, bare, bundles, pure).await,
         ProviderCommand::Remove { id, yes } => remove(&id, yes, &db).await,
         ProviderCommand::Logout { id } => logout(&id, &db).await,
     }
@@ -249,7 +255,13 @@ fn confirm_replace(id: &str, yes: bool) -> anyhow::Result<()> {
     anyhow::bail!("provider `{id}` left unchanged")
 }
 
-async fn add(args: AddArgs, db: &str) -> anyhow::Result<()> {
+async fn add(
+    args: AddArgs,
+    db: &str,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<()> {
     // A given id is checked first, so a refused replacement asks nothing else.
     let named = match &args.name {
         Some(name) => {
@@ -259,7 +271,7 @@ async fn add(args: AddArgs, db: &str) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let kinds = hya_app::provider_kinds::configured().await?;
+    let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
     // A given `--protocol` is checked before any prompt and saved as its
     // canonical kind label, so an alias never reaches `config.yaml`.
     let given = match &args.protocol {
@@ -380,7 +392,13 @@ fn source_note(source: ModelCatalogSource) -> &'static str {
     }
 }
 
-async fn list(refresh: bool, db: &str) -> anyhow::Result<()> {
+async fn list(
+    refresh: bool,
+    db: &str,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<()> {
     let declared = config::provider_declarations()?;
     let orphans: Vec<String> = auth::list_tokens()
         .context("list saved keys")?
@@ -394,9 +412,13 @@ async fn list(refresh: bool, db: &str) -> anyhow::Result<()> {
     let mut models: BTreeMap<String, Vec<(String, ModelCatalogSource)>> = BTreeMap::new();
     if !declared.is_empty() {
         // The backend writes the model cache that `resolve` then reads.
-        let refreshed = refresh && refresh_through_backend(db, None).await?.is_some();
+        let refreshed = refresh
+            && !bare
+            && bundles.is_none()
+            && !pure
+            && refresh_through_backend(db, None).await?.is_some();
         let parsed = config::parse()?.context("config.yaml is missing")?;
-        let kinds = hya_app::provider_kinds::load(parsed.builtin_bundles(), false).await?;
+        let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
         let resolved = config::resolve(parsed, &kinds).await?;
         let catalog = if refresh && !refreshed {
             config::rebuild_providers(

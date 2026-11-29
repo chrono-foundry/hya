@@ -277,8 +277,48 @@ pub struct RuntimeConfig {
     pub settings: config::EngineSettings,
 }
 
+/// Opt-in developer environment variable allowing startup to skip missing
+/// first-party native bundle libraries (`AbiError::DisabledOrMissing`) with a
+/// warning instead of failing closed.
+///
+/// Only honored in non-installed (Cargo dev) layouts (never when the running
+/// executable resides in `<prefix>/bin/`) and only when set to `1` or `true`.
+pub const DEV_SKIP_MISSING_BUNDLES_ENV: &str = "HYA_DEV_SKIP_MISSING_BUNDLES";
+
+/// Read a non-empty [`hya_bundle::BUILTIN_BUNDLES_ENV`] value from the process
+/// environment.
+pub(crate) fn env_builtin_bundles() -> Option<String> {
+    std::env::var(hya_bundle::BUILTIN_BUNDLES_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether `HYA_DEV_SKIP_MISSING_BUNDLES` is active for `exe_path` and `env_val`.
+pub(crate) fn dev_skip_missing_bundles_enabled(
+    exe_path: Option<&Path>,
+    env_val: Option<&str>,
+) -> bool {
+    let Some(value) = env_val.map(str::trim) else {
+        return false;
+    };
+    if !(value == "1" || value.eq_ignore_ascii_case("true")) {
+        return false;
+    }
+    let Some(parent) = exe_path.and_then(Path::parent) else {
+        return false;
+    };
+    parent.file_name().and_then(std::ffi::OsStr::to_str) != Some("bin")
+}
+
+fn dev_skip_missing_bundles() -> bool {
+    let env_val = std::env::var(DEV_SKIP_MISSING_BUNDLES_ENV).ok();
+    let exe_path = std::env::current_exe().ok();
+    dev_skip_missing_bundles_enabled(exe_path.as_deref(), env_val.as_deref())
+}
+
 /// Startup flags that change what [`resolve_runtime`] composes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeFlags {
     /// `--bare` (`BuiltinBundleProfile::Bare`): disable all built-in
     /// first-party bundles (their provider kinds included), use the 8
@@ -288,6 +328,11 @@ pub struct RuntimeFlags {
     /// filesystem skills, MCP, and user/project bundles and plugins active
     /// (unless `pure` is also set).
     pub bare: bool,
+    /// `--bundles <SPEC>`: explicit built-in bundle selection specification
+    /// parsed by [`hya_bundle::BuiltinBundleSelection::parse_spec`]. Takes
+    /// precedence over `HYA_BUILTIN_BUNDLES` and `config.yaml`
+    /// `bundles.builtin`; conflicts with `bare`.
+    pub bundles: Option<String>,
     /// `--pure`: load no external MCP servers or plugins (config is
     /// cleared), and mark the runtime so engine builds and per-turn guidance
     /// skip external context. Websearch keeps its own configuration; builtin
@@ -305,14 +350,24 @@ impl RuntimeConfig {
         self
     }
 
-    /// Apply `--bare` and `--pure` ([`RuntimeFlags`]) to a resolved runtime.
-    /// The provider kinds must already come from the matching selection.
+    /// Apply `--bare`, `--bundles`, and `--pure` ([`RuntimeFlags`]) to a
+    /// resolved runtime. The provider kinds must already come from the
+    /// matching selection.
     #[must_use]
     pub fn with_flags(mut self, flags: RuntimeFlags) -> Self {
         if flags.bare {
             self.settings
                 .set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
             self.default_agent = None;
+        } else if let Some(spec) = flags.bundles.as_deref()
+            && let Ok(selection) = hya_bundle::BuiltinBundleSelection::parse_spec(spec)
+        {
+            if !selection.is_enabled("hya/core-agents")
+                && self.default_agent.as_deref() == Some(BUILTIN_DEFAULT_AGENT_ID)
+            {
+                self.default_agent = None;
+            }
+            self.settings.set_builtin_bundles(selection);
         }
         if flags.pure {
             self.mcp.clear();
@@ -323,18 +378,46 @@ impl RuntimeConfig {
     }
 }
 
-/// The built-in bundle selection of a CLI invocation: the empty set under
-/// `--bare`, else `config.yaml` `bundles.builtin`.
+/// The built-in bundle selection of a CLI invocation: `--bare` or
+/// `--bundles <SPEC>` take highest precedence, then
+/// [`hya_bundle::BUILTIN_BUNDLES_ENV`] (`HYA_BUILTIN_BUNDLES`), then
+/// `config.yaml` `bundles.builtin`.
 ///
 /// # Errors
-/// Returns an error when `bare` is false and an existing `config.yaml` cannot
-/// be read or parsed.
-pub fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
-    if bare {
-        Ok(hya_bundle::BuiltinBundleSelection::bare())
-    } else {
-        config::configured_builtin_bundles()
+/// Returns an error when both `bare` and `bundles` are specified, when a
+/// `--bundles` or `HYA_BUILTIN_BUNDLES` specification is invalid, or when
+/// neither override is set and an existing `config.yaml` cannot be read or
+/// parsed.
+pub fn builtin_selection_for(
+    bare: bool,
+    bundles: Option<&str>,
+) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
+    if bare && bundles.is_some() {
+        anyhow::bail!(
+            "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
+        );
     }
+    if bare {
+        return Ok(hya_bundle::BuiltinBundleSelection::bare());
+    }
+    if let Some(spec) = bundles {
+        return hya_bundle::BuiltinBundleSelection::parse_spec(spec).map_err(Into::into);
+    }
+    if let Some(spec) = env_builtin_bundles() {
+        return hya_bundle::BuiltinBundleSelection::parse_spec(&spec)
+            .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV));
+    }
+    config::configured_builtin_bundles()
+}
+
+/// The built-in bundle selection of a CLI invocation without an explicit
+/// `--bundles` flag: `--bare`, else `HYA_BUILTIN_BUNDLES`, else `config.yaml`
+/// `bundles.builtin`.
+///
+/// # Errors
+/// Same as [`builtin_selection_for`].
+pub fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
+    builtin_selection_for(bare, None)
 }
 
 /// The offline-provider runtime, built without reading `config.yaml`: no
@@ -392,14 +475,26 @@ pub async fn resolve_runtime(
     model_override: Option<String>,
     flags: RuntimeFlags,
 ) -> anyhow::Result<RuntimeConfig> {
+    if flags.bare && flags.bundles.is_some() {
+        anyhow::bail!(
+            "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
+        );
+    }
     let parsed = config::parse();
-    let selection = if flags.bare {
-        hya_bundle::BuiltinBundleSelection::bare()
+    let (selection, overridden) = if flags.bare {
+        (hya_bundle::BuiltinBundleSelection::bare(), true)
+    } else if let Some(spec) = flags.bundles.as_deref() {
+        (hya_bundle::BuiltinBundleSelection::parse_spec(spec)?, true)
+    } else if let Some(spec) = env_builtin_bundles() {
+        let parsed_env = hya_bundle::BuiltinBundleSelection::parse_spec(&spec)
+            .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV))?;
+        (parsed_env, true)
     } else {
-        match &parsed {
+        let from_config = match &parsed {
             Ok(Some(parsed)) => parsed.builtin_bundles().clone(),
             Ok(None) | Err(_) => hya_bundle::BuiltinBundleSelection::default(),
-        }
+        };
+        (from_config, false)
     };
     let kinds = crate::provider_kinds::load(&selection, flags.pure).await?;
     let configured = match parsed {
@@ -409,7 +504,7 @@ pub async fn resolve_runtime(
             .map(Some),
         Err(error) => Err(error),
     };
-    let runtime = match configured {
+    let mut runtime = match configured {
         Ok(Some(runtime)) => runtime,
         Ok(None) => offline_runtime(model_override, false, kinds),
         Err(error) => {
@@ -417,6 +512,14 @@ pub async fn resolve_runtime(
             offline_runtime(model_override, true, kinds)
         }
     };
+    if overridden {
+        if !selection.is_enabled("hya/core-agents")
+            && runtime.default_agent.as_deref() == Some(BUILTIN_DEFAULT_AGENT_ID)
+        {
+            runtime.default_agent = None;
+        }
+        runtime.settings.set_builtin_bundles(selection);
+    }
     Ok(runtime.with_flags(flags))
 }
 
@@ -892,6 +995,44 @@ impl Drop for RuntimeOwnerGuard {
     }
 }
 
+/// Load enabled first-party engine native bundles.
+///
+/// By default this is strictly fail-closed: any missing or incompatible native
+/// library fails startup. When [`DEV_SKIP_MISSING_BUNDLES_ENV`] is explicitly
+/// set to `1`/`true` in a non-installed (Cargo dev) layout, missing libraries
+/// (`AbiError::DisabledOrMissing`) are skipped individually with a warning
+/// while all other load/ABI errors still fail hard.
+fn load_engine_native_bundles(
+    registry: &ToolRegistry,
+    native_ids: &[&str],
+    host_runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
+) -> anyhow::Result<Vec<(String, hya_runtime_abi::NativeRegistrations)>> {
+    if !dev_skip_missing_bundles() {
+        return hya_tool_loader::load_native_bundles(registry, native_ids, host_runtime)
+            .map_err(|error| anyhow::anyhow!("load native bundles: {error}"));
+    }
+    let mut loaded = Vec::with_capacity(native_ids.len());
+    for &id in native_ids {
+        match hya_tool_loader::load_native_bundles(registry, &[id], Arc::clone(&host_runtime)) {
+            Ok(regs) => loaded.extend(regs),
+            Err(hya_tool_loader::LoadError::Library {
+                error: hya_runtime_abi::AbiError::DisabledOrMissing { detail, .. },
+                ..
+            }) => {
+                tracing::warn!(
+                    bundle_id = %id,
+                    detail = %detail,
+                    "HYA_DEV_SKIP_MISSING_BUNDLES=1: skipping missing native bundle library in dev layout"
+                );
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!("load native bundle `{id}`: {error}"));
+            }
+        }
+    }
+    Ok(loaded)
+}
+
 /// Compose the built-in [`ToolRegistry`] for `selection` (`config.yaml` -> `bundles.builtin`).
 ///
 /// The non-kernel-exclusive `hya/bare` standard primitives (`read`, `write`,
@@ -981,8 +1122,7 @@ async fn build_session_engine_with_mcp_defer(
         .collect::<Vec<_>>();
     let registry = hya_core::kernel::tools::standard_registry();
     let native_regs =
-        hya_tool_loader::load_native_bundles(&registry, &native_ids, Arc::clone(&host_runtime))
-            .map_err(|error| anyhow::anyhow!("load native bundles: {error}"))?;
+        load_engine_native_bundles(&registry, &native_ids, Arc::clone(&host_runtime))?;
     let mut native = crate::native_bundles::NativeInstall::default();
     for (bundle_id, regs) in native_regs {
         native.add(&app_host_runtime, &bundle_id, regs);

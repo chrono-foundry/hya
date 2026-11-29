@@ -12,6 +12,7 @@ pub(crate) async fn cmd_serve(
     model_override: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     relay: RelayFlags,
     allow_hosts: Vec<String>,
@@ -20,8 +21,18 @@ pub(crate) async fn cmd_serve(
     let hosts = crate::cli_args::serve_host_policy(&bind, &allow_hosts)?;
     // Restored turns can run tools during bootstrap, so catch stop signals already.
     let terminate = install_termination_signals().context("install termination handlers")?;
-    let prepared =
-        prepare_server(&bind, db, model_override, yolo, bare, pure, &relay, &hosts).await?;
+    let prepared = prepare_server(
+        &bind,
+        db,
+        model_override,
+        yolo,
+        bare,
+        bundles,
+        pure,
+        &relay,
+        &hosts,
+    )
+    .await?;
     let link = match relay_settings {
         Some(settings) => match prepared.relay.connect(settings).await {
             Ok(link) => Some(link),
@@ -54,6 +65,7 @@ pub(crate) async fn cmd_serve_action(
     model: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     parent_relay: RelayFlags,
     allow_hosts: Vec<String>,
@@ -95,11 +107,13 @@ pub(crate) async fn cmd_serve_action(
     };
     use crate::daemon;
     let spec = |allow_hosts: Vec<String>| -> anyhow::Result<daemon::DaemonSpec> {
+        let _ = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
         Ok(daemon::DaemonSpec {
             db: db.clone(),
             model: model.clone(),
             yolo,
             bare,
+            bundles: bundles.clone(),
             pure,
             allow_hosts,
             exe: std::env::current_exe().context("find the hya binary")?,
@@ -349,6 +363,7 @@ pub(crate) async fn prepare_server(
     model_override: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     relay_flags: &RelayFlags,
     hosts: &hya_server::HostPolicy,
@@ -374,6 +389,7 @@ pub(crate) async fn prepare_server(
         model_override,
         yolo,
         bare,
+        bundles,
         pure,
         relay_flags,
         hosts,
@@ -398,6 +414,7 @@ async fn prepare_server_with_store(
     model_override: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     relay_flags: &RelayFlags,
     hosts: &hya_server::HostPolicy,
@@ -405,9 +422,16 @@ async fn prepare_server_with_store(
     let has_file_store = store.paths().is_some();
     emit_startup_mark("store_open", None);
     crate::first_run_config_bootstrap(false)?;
-    let config = hya_app::resolve_runtime(model_override, hya_app::RuntimeFlags { bare, pure })
-        .await?
-        .with_yolo(yolo);
+    let config = hya_app::resolve_runtime(
+        model_override,
+        hya_app::RuntimeFlags {
+            bare,
+            bundles,
+            pure,
+        },
+    )
+    .await?
+    .with_yolo(yolo);
     emit_startup_mark("runtime_resolved", None);
     let selection = config.settings.builtin_bundles().clone();
     let engine = hya_app::ServerEngine::build(store, config).await?;
@@ -556,6 +580,7 @@ mod tests {
             Some("hya/offline".into()),
             false,
             false,
+            None,
             true,
             &RelayFlags::default(),
             &hosts,
