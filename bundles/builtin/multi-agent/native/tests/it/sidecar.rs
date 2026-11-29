@@ -158,7 +158,13 @@ async fn sidecar_loss_inside_each_hook_fails_the_member_and_mail_revives_it() {
     }
     install_sidecar_probe_bundle().await;
     let mut control = SidecarControl::new().await;
-    for (stage, executed, model_calls) in [("before", 0, 1), ("after", 1, 1), ("event", 0, 0)] {
+    // Events reach the sidecar as fire-and-forget notifications, so a loss
+    // inside the `event` hook lands before or after the first model call.
+    for (stage, executed, model_calls) in [
+        ("before", 0, 1..=1),
+        ("after", 1, 1..=1),
+        ("event", 0, 0..=1),
+    ] {
         set_probe(&json!({"die": stage}));
         let mut h = Harness::new().await;
         let (child, handle) = h
@@ -176,7 +182,8 @@ async fn sidecar_loss_inside_each_hook_fails_the_member_and_mail_revives_it() {
         let log = take_probe_log();
         assert_eq!(entries(&log, "died"), [&json!(stage)], "{stage}: {log:?}");
         assert_eq!(entries(&log, "execute").len(), executed, "{stage}: {log:?}");
-        assert_eq!(requests(&h, child).len(), model_calls, "{stage}");
+        let calls = requests(&h, child).len();
+        assert!(model_calls.contains(&calls), "{stage}: {calls} model calls");
         let root = h.engine.replay(h.root).await.unwrap();
         let reports = reported(&root, child);
         assert_eq!(reports.len(), 1, "{stage}: {reports:?}");
