@@ -41,7 +41,7 @@ fn catalog_from(bundles: &[Bundle]) -> Arc<AgentCatalog> {
 /// `catalogs` over the first-party `hya/core-agents` (the `hya-main` roster).
 fn verified_catalog(catalogs: &[&hya_bundle::PreparedCatalog]) -> Arc<AgentCatalog> {
     let mut all = catalogs.to_vec();
-    all.push(hya_bundle::first_party_bundle("hya/core-agents").unwrap());
+    all.push(crate::test_support::first_party_catalog("hya/core-agents"));
     Arc::new(
         AgentCatalog::new(Arc::new(
             BundleCatalog::from_verified_catalogs(&all).unwrap(),
@@ -115,7 +115,10 @@ fn reg_with(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegistry 
 }
 
 fn reg_for(bundles: &[Bundle]) -> RuntimeRegistry {
-    reg_with(hya_tool_loader::builtins(), catalog_from(bundles))
+    reg_with(
+        crate::test_support::stand_in_registry(),
+        catalog_from(bundles),
+    )
 }
 
 fn bind(reg: &RuntimeRegistry) -> TurnBinding {
@@ -397,9 +400,7 @@ fn compile_bundle_agent(
         ag,
         Vec::new(),
     )];
-    if let Ok(multi_agent) = hya_bundle::first_party_bundle("hya/multi-agent") {
-        bundles.extend(multi_agent.bundles().iter().cloned());
-    }
+    bundles.extend(crate::test_support::first_party(&["hya/multi-agent"]));
     let reg = reg_with(tools, catalog_from(&bundles));
     compile_on(&bind(&reg), &id, None)
 }
@@ -473,7 +474,8 @@ fn fp_of(snapshot: Arc<RuntimeSnapshot>, workdir: &str, perm: &PermissionPlane) 
 
 #[test]
 fn skill_discovery_is_unlocked_and_pure_mode_excludes_filesystem_skills() {
-    let unlocked = RuntimeRegistry::new(hya_tool_loader::builtins(), catalog_from(&[]));
+    let unlocked =
+        RuntimeRegistry::new(crate::test_support::stand_in_registry(), catalog_from(&[]));
     let p = Path::new("/skill-discovery-lock-test");
     unlocked
         .bind_scoped_with_skills(&CatalogScope::Directory(p.to_path_buf()), p, || {
@@ -631,7 +633,7 @@ fn bundle_owner_scoping_for_plugin_skills_and_process_tools() {
     .unwrap();
 
     let reg = reg_with(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         verified_catalog(&[&plugin, &private, &process]),
     );
     let mut unknown = reg.active().sources[&RuntimeSourceId::bundle("acme/shared")].clone();
@@ -704,7 +706,7 @@ fn bundled_mcp_partitioning_and_owner_server_expansion() {
     ))
     .unwrap();
     let reg = reg_with(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         verified_catalog(&[&shared_mcp, &private_mcp]),
     );
     reg.refresh(|c| {
@@ -899,7 +901,7 @@ fn dispatch_identity_and_base_semantic_fingerprint_invariants() {
             )],
         ))
         .unwrap();
-        let tr = hya_tool_loader::builtins();
+        let tr = crate::test_support::stand_in_registry();
         let mut custom: Vec<(Arc<dyn Tool>, [u8; 32])> = vec![
             (Arc::new(StubTool::marked("custom_one", sch)), did),
             (Arc::new(StubTool::marked("custom_two", "stable")), [2; 32]),
@@ -1017,7 +1019,7 @@ fn semantic_fingerprint_tracks_selected_workdir_skills() {
     ))
     .unwrap();
     let fp_for = |sel: Vec<SkillCatalogEntry>, unrelated: Vec<SkillCatalogEntry>| {
-        let tools = hya_tool_loader::builtins().snapshot();
+        let tools = crate::test_support::stand_in_registry().snapshot();
         let mut skills = BTreeMap::from([(PathBuf::from("/tmp/rf-sk"), Arc::new(sel))]);
         if !unrelated.is_empty() {
             skills.insert(PathBuf::from("/tmp/rf-other"), Arc::new(unrelated));
@@ -1116,7 +1118,10 @@ fn semantic_fingerprint_tracks_plugin_and_mcp_sources() {
         rev: bool,
     }
     let fp_for = |c: C| {
-        let reg = reg_with(hya_tool_loader::builtins(), verified_catalog(&[&pkg]));
+        let reg = reg_with(
+            crate::test_support::stand_in_registry(),
+            verified_catalog(&[&pkg]),
+        );
         let probe = match c.kind {
             RuntimeSourceKind::Mcp => format!("mcp__{}__probe", c.pid),
             _ => format!("plugin__{}__probe", c.pid),
@@ -1499,14 +1504,13 @@ fn explicit_aliases_namespace_and_candidate_alias_suppression() {
 
 #[test]
 fn both_planes_keep_builtin_aliases_out_of_model_schemas() {
-    let mut expected: BTreeSet<String> = hya_tool_loader::builtins()
+    let mut expected: BTreeSet<String> = crate::test_support::stand_in_registry()
         .schemas()
         .into_iter()
         .map(|s| s.name.as_str().into())
         .collect();
-    assert_eq!(expected.len(), 23);
-    expected.insert(crate::kernel::tools::SKILL.to_string());
-    expected.insert(crate::kernel::tools::BASH.to_string());
+    // The six standard tools plus the nineteen first-party bundle tools.
+    assert_eq!(expected.len(), 25);
     for name in SPAWN_RIGHTS_TOOLS {
         expected.remove(name);
     }
@@ -1852,7 +1856,7 @@ fn bundle_sidecar_collision_requires_provider_safe_names_for_both_targets() {
         "export default {}".into(),
         &[],
     ));
-    let tools = hya_tool_loader::builtins();
+    let tools = crate::test_support::stand_in_registry();
     tools
         .register_with_permission(Arc::new(StubTool::noop("echo")), ToolPermission::Tool)
         .unwrap();
@@ -2117,7 +2121,7 @@ fn bundle_agent_view_with_sidecar_owner_reads_registered_scheme() {
 
 #[test]
 fn bundle_descriptors_flag_the_injected_tools() {
-    let tools = hya_tool_loader::builtins().snapshot();
+    let tools = crate::test_support::stand_in_registry().snapshot();
     let flagged: BTreeSet<String> = tools
         .canonical_tools()
         .into_iter()
@@ -2141,7 +2145,7 @@ fn bundle_descriptors_flag_the_injected_tools() {
 fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
     let narrow = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             agent("narrow-scout", view(&["harness:tool/grep"], &[])),
         )
         .unwrap(),
@@ -2155,7 +2159,7 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
 
     let lead = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             PreparedAgent {
                 can_spawn: vec![AgentName::new("hya-scout")],
                 ..agent("narrow-lead", view(&["harness:tool/grep"], &[]))
@@ -2167,7 +2171,7 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
 
     let leaf = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             agent("leaf-worker", ResourceView::default()),
         )
         .unwrap(),
@@ -2181,7 +2185,7 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
 
     let quiet = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::from_tool_families(&WITHOUT_CHANNEL_TOOLS),
+            crate::test_support::standard_with_stand_ins(&WITHOUT_CHANNEL_TOOLS),
             agent("quiet-scout", view(&["harness:tool/grep"], &[])),
         )
         .unwrap(),
@@ -2192,7 +2196,7 @@ fn coordination_injection_matrix_for_views_spawn_rights_and_tool_families() {
     );
 
     let explicit = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent(
             "explicit-scout",
             view(
@@ -2227,7 +2231,7 @@ fn coordination_read_injection_and_deny_rules() {
             .description
     };
     let mail_only = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("mail-reader", view(&["harness:tool/grep"], &[])),
     )
     .unwrap();
@@ -2243,14 +2247,14 @@ fn coordination_read_injection_and_deny_rules() {
     );
 
     let full_read = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("file-reader", view(&["harness:tool/read"], &[])),
     )
     .unwrap();
-    assert!(read_desc(&full_read).starts_with("Read a file"));
+    assert!(!has_uri_only_read(&full_read), "{}", read_desc(&full_read));
 
     let denied_read = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("no-files", view(&[], &["harness:tool/read"])),
     )
     .unwrap();
@@ -2258,7 +2262,7 @@ fn coordination_read_injection_and_deny_rules() {
 
     let reduced = schema_names(
         &compile_bundle_agent(
-            hya_tool_loader::builtins(),
+            crate::test_support::stand_in_registry(),
             PreparedAgent {
                 can_spawn: vec![AgentName::new("hya-scout")],
                 ..agent(
@@ -2277,7 +2281,7 @@ fn coordination_read_injection_and_deny_rules() {
     );
 
     let report_err = compile_bundle_agent(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         agent("stuck-scout", view(&[], &["harness:tool/report"])),
     )
     .err()
@@ -2289,10 +2293,10 @@ fn coordination_read_injection_and_deny_rules() {
 
 #[test]
 fn builtin_agent_views_enforce_read_only_and_coordination_sets() {
-    let plan_bundle = hya_bundle::first_party_bundle("hya/plan").unwrap();
-    let multi_agent_bundle = hya_bundle::first_party_bundle("hya/multi-agent").unwrap();
+    let plan_bundle = crate::test_support::first_party_catalog("hya/plan");
+    let multi_agent_bundle = crate::test_support::first_party_catalog("hya/multi-agent");
     let b = bind(&reg_with(
-        hya_tool_loader::builtins(),
+        crate::test_support::stand_in_registry(),
         verified_catalog(&[plan_bundle, multi_agent_bundle]),
     ));
     let names = |id: &str| schema_names(&basic(&b, id));
@@ -2338,8 +2342,7 @@ fn builtin_agent_views_enforce_read_only_and_coordination_sets() {
 #[test]
 fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
     let without_patch = || {
-        hya_tool_loader::from_tool_families(&[
-            "hya/hashline",
+        crate::test_support::standard_with_stand_ins(&[
             "hya/multi-agent",
             "hya/agent-channels",
             "hya/plan",
@@ -2348,8 +2351,8 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
     let b = bind(&reg_with(
         without_patch(),
         verified_catalog(&[
-            hya_bundle::first_party_bundle("hya/plan").unwrap(),
-            hya_bundle::first_party_bundle("hya/multi-agent").unwrap(),
+            crate::test_support::first_party_catalog("hya/plan"),
+            crate::test_support::first_party_catalog("hya/multi-agent"),
         ]),
     ));
     for id in ["hya-plan", "hya-scout", "hya-reviewer"] {

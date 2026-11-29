@@ -276,10 +276,19 @@ mod tests {
                 hya_bundle::first_party_bundle("hya/core-agents")?,
             ])?,
         ))?;
-        let registry =
-            RuntimeRegistry::new(hya_tool_loader::builtins(), std::sync::Arc::new(catalog));
+        let tools = crate::test_support::stand_in_registry();
+        tools.add_file_operations_rule(
+            ["ls", "glob", "find"].map(str::to_owned).to_vec(),
+            FILE_OPERATIONS_RULE,
+        );
+        let registry = RuntimeRegistry::new(tools, std::sync::Arc::new(catalog));
         Ok(registry.bind_turn(std::path::Path::new("/tmp/hya-advertise"))?)
     }
+
+    /// The rule a loaded bundle with `ls`, `glob`, and `find` records in
+    /// place of the kernel's "use bash for file operations" rule.
+    const FILE_OPERATIONS_RULE: &str =
+        "Use the file tools, not shell commands, to list, find, and search files";
 
     /// The system prompt of a round of `agent` on `model`.
     fn round_prompt(agent: &str, model: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -311,7 +320,7 @@ mod tests {
     #[test]
     fn system_prompt_is_the_kernel_prompt_for_the_offered_tools_then_the_agents()
     -> Result<(), Box<dyn std::error::Error>> {
-        let rule = "Use the file tools, not shell commands, to list, find, and search files";
+        let rule = FILE_OPERATIONS_RULE;
         let main = round_prompt("hya-main", "anthropic/claude-opus-5-5")?;
         let kernel_end = main.find("</cwd>").ok_or("kernel prompt")?;
         assert!(main.starts_with("You are a coding assistant running inside hya"));
@@ -538,12 +547,13 @@ mod tests {
             None
         );
 
-        let builtins: BTreeSet<_> = hya_tool_loader::builtins()
+        let builtins: BTreeSet<_> = crate::test_support::stand_in_registry()
             .schemas()
             .into_iter()
             .map(|s| s.name.to_string())
             .collect();
-        assert_eq!(builtins.len(), 23);
+        // The six standard tools plus the nineteen first-party bundle tools.
+        assert_eq!(builtins.len(), 25);
         for (model, gpt) in [
             ("openai/gpt-5.5", true),
             ("x/y/gpt-6.2-sol#high", true),

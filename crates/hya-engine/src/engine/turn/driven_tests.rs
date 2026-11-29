@@ -100,7 +100,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::test_support::runtime(hya_tool_loader::builtins()),
+        crate::test_support::runtime(crate::test_support::stand_in_registry()),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     )

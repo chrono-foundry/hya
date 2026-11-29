@@ -46,13 +46,13 @@ use hya_engine::{
     resolve_configured_agent_model,
 };
 use hya_proto::{
-    AgentName, CompactionStrategy, ConfigGeneration, Envelope, Event, FinishReason, MessageId,
-    ModelRef, PartId, PartProjection, ProjectId, Role, SessionId, SessionKind, TokenUsage,
-    ToolName, ToolPartState, ToolSchema, UsagePurpose,
+    AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
+    PartProjection, ProjectId, Role, SessionId, SessionKind, TokenUsage, ToolName, ToolPartState,
+    ToolSchema, UsagePurpose,
 };
 use hya_provider::{
-    Capabilities, CompactedWindow, CompletionRequest, EventStream, FakeProvider, FakeStep,
-    Provider, ProviderError, ProviderRouter, ReasoningEffort,
+    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
+    ProviderRouter, ReasoningEffort,
 };
 use hya_store::{OwnerRunId, SessionStore, StoreError, StoreHealth};
 use hya_tool::{
@@ -264,14 +264,8 @@ async fn prompt_turn(
     engine.run_turn(sess, spec, CancellationToken::new()).await
 }
 
-struct CompactCall {
-    model: String,
-    system: Option<String>,
-}
-
 struct RecordingProvider {
     requests: Mutex<Vec<CompletionRequest>>,
-    compact_calls: Mutex<Vec<CompactCall>>,
     turn: AtomicUsize,
     seen_sessions: Mutex<HashSet<SessionId>>,
     per_session_tools: bool,
@@ -279,7 +273,6 @@ struct RecordingProvider {
     finish: FinishReason,
     usage: Option<TokenUsage>,
     max_context: u32,
-    native_compact: Option<Value>,
     only_model: Option<&'static str>,
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
@@ -288,7 +281,6 @@ impl RecordingProvider {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             requests: Mutex::new(Vec::new()),
-            compact_calls: Mutex::new(Vec::new()),
             turn: AtomicUsize::new(0),
             seen_sessions: Mutex::new(HashSet::new()),
             per_session_tools: false,
@@ -296,7 +288,6 @@ impl RecordingProvider {
             finish: FinishReason::Stop,
             usage: None,
             max_context: 200_000,
-            native_compact: None,
             only_model: None,
             gate: None,
         })
@@ -307,12 +298,6 @@ impl RecordingProvider {
     }
     fn with_usage(mut self: Arc<Self>, usage: TokenUsage) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().usage = Some(usage);
-        self
-    }
-    fn with_native_compact(mut self: Arc<Self>, max_context: u32, payload: Value) -> Arc<Self> {
-        let m = Arc::get_mut(&mut self).unwrap();
-        m.max_context = max_context;
-        m.native_compact = Some(payload);
         self
     }
     fn with_first_tools(
@@ -421,23 +406,6 @@ impl Provider for RecordingProvider {
                 cause: None,
             }),
         ])))
-    }
-    async fn compact_responses(
-        &self,
-        model: &ModelRef,
-        _: &[hya_proto::Message],
-        system: Option<&str>,
-    ) -> Result<Option<CompactedWindow>, ProviderError> {
-        let Some(payload) = &self.native_compact else {
-            return Ok(None);
-        };
-        self.compact_calls.lock().unwrap().push(CompactCall {
-            model: model.to_string(),
-            system: system.map(str::to_string),
-        });
-        Ok(Some(CompactedWindow {
-            items: vec![payload.clone()],
-        }))
     }
 }
 
@@ -1034,59 +1002,13 @@ async fn fixed_system_title_prompt_model_guidance_and_usage() {
 }
 
 #[tokio::test]
-async fn fixed_system_native_compact_and_manual_compaction_turn_lease() {
-    let dir = TestDir::new("fixed-compact");
-    let provider = RecordingProvider::new().with_native_compact(
-        30_000,
-        json!({ "role": "user", "content": "native-compacted-window" }),
-    );
+async fn manual_compaction_waits_for_the_turn_lease() {
+    let dir = TestDir::new("manual-compact-lease");
+    let provider = RecordingProvider::new();
     let router = Arc::new(ProviderRouter::new().with(provider.clone()));
-    let engine = engine_with_router_and_runtime(router, builtin_test_runtime(), allow_all())
-        .await
-        .with_rewriters(support::compaction_rewriters(1));
-
-    let sess = create_root_session(&engine, "hya-main", "session-model", dir.path()).await;
-    let tok = hya_engine::tokens::TokenAccounting::default();
-    let unit = "lorem ipsum dolor sit amet ".repeat(100);
-    let filler = unit.repeat(5_000 / tok.tokenizer().count_text(&unit) + 1);
-    for i in 0..4 {
-        engine
-            .admit_user_prompt(sess, format!("detail {i} {filler}"))
-            .await
-            .unwrap();
-    }
-    let mut spec = agent_spec("hya-main", "session-model", dir.path());
-    spec.system_prompt = "ROOT_PROMPT".into();
-    assert_eq!(
-        engine
-            .run_turn(sess, &spec, CancellationToken::new())
-            .await
-            .unwrap(),
-        FinishReason::Stop
-    );
-    {
-        let calls = provider.compact_calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            (calls[0].model.as_str(), calls[0].system.as_deref()),
-            ("session-model", None)
-        );
-    }
-    let strategies: Vec<_> = engine
-        .replay(sess)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| match e.event {
-            Event::ContextCompacted { strategy, .. } => Some(strategy),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(strategies, [CompactionStrategy::Native]);
-    assert!(format!("{:?}", provider.requests()[0].messages).contains("native-compacted-window"));
+    let engine = engine_with_router_and_runtime(router, builtin_test_runtime(), allow_all()).await;
 
     // Manual compaction waits while a turn lease is held, then runs after drop.
-    provider.requests.lock().unwrap().clear();
     let empty = create_root_session(&engine, "hya-main", "session-model", dir.path()).await;
     let lease = engine.try_begin_turn(empty).unwrap();
     let summary = engine.summarize_session(empty);
@@ -1224,7 +1146,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     ]);
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let runtime = Arc::new(local_runtime(hya_tool_loader::builtins(), catalog));
+    let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
     runtime
         .refresh(|c| c.register_tool(Arc::new(CountingTool("dynamic_marker", calls.clone()))))
         .unwrap();
@@ -1283,7 +1205,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
         a.prompt = Some("plane refusal".into());
         a.resource_view.allow = vec![reference.into()];
         let rt = local_runtime(
-            hya_tool_loader::builtins(),
+            support::stand_in_registry(),
             catalog_from_bundles(&[make_bundle(&format!("hya/plane-{slug}"), a, vec![])]),
         );
         let err = rt
@@ -1302,7 +1224,7 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
 
     // Part A: allow + deny + alias share schema and dispatch.
     let calls = Arc::new(AtomicUsize::new(0));
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     tools
         .register(Arc::new(CountingTool("dynamic_marker", calls.clone())))
         .unwrap();
@@ -1351,7 +1273,7 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
     // Part B: selected MCP public name dispatches once with canonical MCP permission.
     let mcp_calls = Arc::new(AtomicUsize::new(0));
     let mcp_rt = Arc::new(local_runtime(
-        hya_tool_loader::builtins(),
+        support::stand_in_registry(),
         builtin_only_catalog(),
     ));
     mcp_rt
@@ -1427,7 +1349,7 @@ fn effort_engine(
     provider: Arc<RecordingProvider>,
     hook: BetweenRoundsTool,
 ) -> SessionEngine {
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     tools.register(Arc::new(hook)).unwrap();
     let (perm, _asks) = PermissionPlane::new(allow_all());
     SessionEngine::new(
@@ -1770,7 +1692,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
     let m = |v: &str| ModelRef::new(format!("fake/{v}"));
 
     // Empty layers preserve semantic binding identity.
-    let rt = local_runtime(hya_tool_loader::builtins(), builtin_only_catalog());
+    let rt = local_runtime(support::stand_in_registry(), builtin_only_catalog());
     let baseline = rt.bind_turn(dir.path()).unwrap();
     let empty = baseline
         .clone()
@@ -1973,7 +1895,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
 #[test]
 fn agent_model_preferences_snapshot_and_resolution_precedence() {
     let dir = TestDir::new("agent-model-prefs");
-    let reg = local_runtime(hya_tool_loader::builtins(), builtin_only_catalog());
+    let reg = local_runtime(support::stand_in_registry(), builtin_only_catalog());
     let before = reg.bind_turn(dir.path()).unwrap();
     reg.publish_agent_model_preferences(BTreeMap::from([(
         "general".into(),
@@ -2216,7 +2138,7 @@ fn probe_hooks() -> Arc<dyn NativeHook> {
 #[test]
 fn catalog_scope_isolation_lazy_rebuild_and_generations() {
     let (root_a, root_b) = (TestDir::new("scope-iso-a"), TestDir::new("scope-iso-b"));
-    let registry = RuntimeRegistry::new(hya_tool_loader::builtins(), builtin_only_catalog());
+    let registry = RuntimeRegistry::new(support::stand_in_registry(), builtin_only_catalog());
     let (scope_a, scope_b) = (scope_project(&[&root_a]), scope_project(&[&root_b]));
 
     let base_gen = registry.bind_turn(root_a.path()).unwrap().generation();
@@ -2296,7 +2218,7 @@ fn catalog_scope_failures_drop_hooks_and_model_shadowing() {
     impl RuntimeSourceOwner for Owner {}
 
     let (root_a, root_b) = (TestDir::new("scope-ops-a"), TestDir::new("scope-ops-b"));
-    let registry = RuntimeRegistry::new(hya_tool_loader::builtins(), builtin_only_catalog());
+    let registry = RuntimeRegistry::new(support::stand_in_registry(), builtin_only_catalog());
     let (scope_a, scope_b) = (scope_project(&[&root_a]), scope_project(&[&root_b]));
 
     // Failing publish leaves base and prior scope intact.
@@ -2876,7 +2798,7 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
 fn runtime_registry_atomic_refresh_noop_and_concurrency() {
     let dir = TestDir::new("rt-atomic");
     dir.write_skill("stable_skill");
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     let stable = MarkerTool::new("stable_tool");
     tools.register(stable.clone()).unwrap();
     let reg = local_runtime(tools, test_catalog(&[("general", AgentRole::Main, &[])]));
@@ -2917,7 +2839,7 @@ fn runtime_registry_atomic_refresh_noop_and_concurrency() {
     const N: usize = 8;
     let cdir = Arc::new(TestDir::new("rt-concurrent"));
     let creg = Arc::new(local_runtime(
-        hya_tool_loader::builtins(),
+        support::stand_in_registry(),
         test_catalog(&[("general", AgentRole::Main, &[])]),
     ));
     let first = creg.bind_turn(cdir.path()).unwrap().generation();
@@ -2985,7 +2907,7 @@ fn runtime_registry_source_naming_masks_and_alias_rejection() {
     };
     let mut a = prep_agent("name-registry");
     a.prompt = Some("prompt".into());
-    let reg = local_runtime(hya_tool_loader::builtins(), catalog_from_agents(vec![a]));
+    let reg = local_runtime(support::stand_in_registry(), catalog_from_agents(vec![a]));
     type CandidateMutator =
         Box<dyn FnOnce(&mut RuntimeCandidate) -> Result<(), RuntimeRefreshError>>;
     let check_err = |f: CandidateMutator, needles: &[&str]| {
@@ -3079,7 +3001,7 @@ fn runtime_registry_source_naming_masks_and_alias_rejection() {
     let mut deny_a = prep_agent("deny-alias");
     deny_a.resource_view.deny = vec!["patch".into()];
     let alias_bind = local_runtime(
-        hya_tool_loader::builtins(),
+        support::stand_in_registry(),
         catalog_from_bundles(&[
             make_bundle("hya/allow-alias", allow_a, vec![]),
             make_bundle("hya/deny-alias", deny_a, vec![]),
@@ -3122,7 +3044,7 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
         Some(("hook.json", "{}")),
     );
     let hreg = local_runtime(
-        hya_tool_loader::builtins(),
+        support::stand_in_registry(),
         catalog_from_verified(&[&pb_pkg, &ow_pkg, &pa_pkg]),
     );
     hreg.refresh(|c| {
@@ -3197,7 +3119,7 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
         RuntimeSource::new(RuntimeSourceId::plugin(id), [0; 32], Arc::new(()), exports)
             .with_schemas(schemas)
     };
-    let sreg = local_runtime(hya_tool_loader::builtins(), builtin_only_catalog());
+    let sreg = local_runtime(support::stand_in_registry(), builtin_only_catalog());
     sreg.refresh(|c| {
         c.upsert_sources(vec![
             ssrc(
@@ -3278,7 +3200,7 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
 
     // Part D: Bundle source schema claim pointing to view-scoped stable-id tool publishes without registry exports.
     let breg = local_runtime(
-        hya_tool_loader::builtins(),
+        support::stand_in_registry(),
         catalog_from_bundles(&[make_bundle("hya/vecdb", prep_agent("vecdb-lead"), vec![])]),
     );
     breg.refresh(|c| {
@@ -3319,7 +3241,7 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
 fn runtime_generation_pinning_and_cross_generation_isolation() {
     let dir = TestDir::new("rt-gen-pin");
     dir.write_skill("skill_n");
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     tools.register(MarkerTool::new("tool_n")).unwrap();
     tools
         .register_with_permission(MarkerTool::new("mcp__n__lookup"), ToolPermission::Mcp)
@@ -3587,7 +3509,7 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
 async fn round_rebind_tools_failure_and_prompt_updates() {
     let dir = TestDir::new("round-rebind-main");
     let mk_rt = |cat| {
-        let t = hya_tool_loader::builtins();
+        let t = support::stand_in_registry();
         t.register(MarkerTool::new("marker")).unwrap();
         Arc::new(local_runtime(t, cat))
     };
@@ -3772,7 +3694,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     let agents_md = dir.path().join("AGENTS.md");
     std::fs::write(&agents_md, "INITIAL_PROJECT_INSTRUCTIONS").unwrap();
     let (old_c, new_c) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     tools
         .register_with_permission(
             Arc::new(CountingTool("generation_n", old_c.clone())),
@@ -3884,7 +3806,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     );
 
     // Part B: a fenced child's rounds on its resolved runtime trigger no refresh.
-    let tools_m = hya_tool_loader::builtins();
+    let tools_m = support::stand_in_registry();
     tools_m.register(MarkerTool::new("marker")).unwrap();
     let (pm, cm) = (
         RecordingProvider::new().with_first_tools(false, &[("marker", json!({}))]),
@@ -3922,7 +3844,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
         )],
     ))
     .unwrap();
-    let tools_h = hya_tool_loader::builtins();
+    let tools_h = support::stand_in_registry();
     tools_h.register(MarkerTool::new("marker")).unwrap();
     let ph = RecordingProvider::new().with_first_tools(false, &[("marker", json!({}))]);
     let eh = engine_with_router_and_runtime(

@@ -26,6 +26,10 @@ use hya_tool::{
 };
 use serde_json::{Value, json};
 
+#[path = "../../../src/test_support/stand_ins.rs"]
+mod stand_ins;
+pub use stand_ins::stand_in_registry;
+
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
 /// Zero-delay retry schedule matching [`hya_engine::kernel::ROUND_RETRY_WAITS`] length
@@ -179,7 +183,7 @@ pub fn builtin_test_runtime() -> Arc<RuntimeRegistry> {
 
 /// [`test_runtime_with_catalog`] over every builtin tool bundle.
 pub fn builtin_test_runtime_with_catalog(catalog: Arc<AgentCatalog>) -> Arc<RuntimeRegistry> {
-    test_runtime_with_catalog(Arc::new(hya_tool_loader::builtins()), catalog)
+    test_runtime_with_catalog(Arc::new(stand_in_registry()), catalog)
 }
 
 /// Runtime backed by a custom agent catalog and workdir/root-only skill discovery.
@@ -227,8 +231,7 @@ pub fn kernel_engine_with_registry(
         .with_pure_context(true)
 }
 
-/// The engine with the `hya/compaction` rewriters and reducers, the native
-/// extension the generic turn fixtures exercise.
+/// The engine the generic turn fixtures run on.
 pub async fn fixture_engine(
     store: SessionStore,
     router: Arc<ProviderRouter>,
@@ -236,34 +239,7 @@ pub async fn fixture_engine(
     permission: PermissionPlane,
     bus: EventBus,
 ) -> SessionEngine {
-    let regs = hya_tool_loader::load_v2(
-        "hya/compaction",
-        Arc::new(hya_tool_loader::MinimalHostRuntime::empty()),
-    )
-    .expect("load native rewriters");
-    let engine =
-        SessionEngine::new(store, router, runtime, permission, bus).with_rewriters(regs.rewriters);
-    engine.register_native_projection_reducers(regs.projection_reducers);
-    engine
-}
-
-/// The `hya/compaction` rewriters with `keep_recent` set through the bundle's
-/// own config (each load binds its own runtime, so tests do not share it).
-pub fn compaction_rewriters(keep_recent: usize) -> Vec<Arc<dyn hya_context::rewrite::Rewriter>> {
-    hya_tool_loader::load_v2(
-        "hya/compaction",
-        Arc::new(hya_tool_loader::MinimalHostRuntime::with_bundle_config(
-            move |id| {
-                if id == "hya/compaction" {
-                    json!({ "keep_recent": keep_recent })
-                } else {
-                    Value::Null
-                }
-            },
-        )),
-    )
-    .expect("load native rewriters")
-    .rewriters
+    SessionEngine::new(store, router, runtime, permission, bus)
 }
 
 /// Compact `SessionEngine` with in-memory SQLite, builtin tools, and zero retry backoff.

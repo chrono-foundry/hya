@@ -1,4 +1,4 @@
-//! Core turn loop, streaming delta/snapshot parity, context reduction/eviction,
+//! Core turn loop, streaming delta/snapshot parity, kernel context rewrite,
 //! single-active-turn serialization, and event-sourced todo projection.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -36,33 +36,13 @@ fn rewrite_count(envelopes: &[Envelope]) -> usize {
         .count()
 }
 
-/// Payloads of the `hya/compaction` records of `kind`.
-fn compaction_records<'a>(
-    envelopes: &'a [Envelope],
-    kind: &'a str,
-) -> impl Iterator<Item = &'a serde_json::Value> {
-    envelopes.iter().filter_map(move |e| match &e.event {
-        Event::Extension {
-            bundle,
-            kind: k,
-            payload,
-            ..
-        } if bundle == "hya/compaction" && k == kind => Some(payload),
-        _ => None,
-    })
-}
-
-fn eviction_count(envelopes: &[Envelope]) -> usize {
-    compaction_records(envelopes, "context_evicted").count()
-}
-
 #[tokio::test]
 async fn text_tool_result_text_round_trip_and_order() {
     let dir = support::TestDir::new("turn-roundtrip");
     let file = dir.path().join("foo.txt");
     tokio::fs::write(&file, "42 lines").await.unwrap();
     let path = file.to_string_lossy().into_owned();
-    let read_input = json!({ "filePath": path, "path": path, "offset": 0, "limit": 2000 });
+    let read_input = json!({ "path": path });
 
     let provider = FakeProvider::scripted_turns(vec![
         vec![
@@ -129,7 +109,7 @@ async fn text_tool_result_text_round_trip_and_order() {
                 name,
                 state: ToolPartState::Completed { output, .. },
                 ..
-            } if name.as_str() == "read" && output["content"] == "42 lines" => Some("<read>"),
+            } if name.as_str() == "read" && output["output"] == "42 lines" => Some("<read>"),
             _ => None,
         })
         .collect();
@@ -374,114 +354,6 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     }
 }
 
-#[tokio::test]
-async fn tool_output_eviction_avoids_rewrite_sticks_and_matches_after_restart() {
-    let dir = support::TestDir::new("turn-evict-restart");
-    let big_file = dir.path().join("big.txt");
-    tokio::fs::write(&big_file, format!("{}\n", "R".repeat(100)).repeat(200))
-        .await
-        .unwrap();
-    let provider = Arc::new(
-        FakeProvider::scripted_turns(vec![
-            vec![
-                FakeStep::ToolCall {
-                    name: "read".into(),
-                    input: json!({ "path": big_file.to_string_lossy() }),
-                },
-                FakeStep::Finish(FinishReason::ToolCalls),
-            ],
-            vec![
-                FakeStep::Text("read it".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![FakeStep::Finish(FinishReason::Stop)],
-            vec![
-                FakeStep::Text("restarted".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("third turn".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-        ])
-        .with_max_context(26_000),
-    );
-    let db = dir.path().join("hya.db").to_string_lossy().into_owned();
-    let build_engine = |store: SessionStore| {
-        let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
-            Action::Read,
-            "/**",
-            Mode::Allow,
-        )]));
-        let provider = provider.clone();
-        async move {
-            support::fixture_engine(
-                store,
-                Arc::new(ProviderRouter::new().with(provider)),
-                support::builtin_test_runtime(),
-                perm,
-                EventBus::default(),
-            )
-            .await
-            .with_rewriters(support::compaction_rewriters(1))
-        }
-    };
-    let agent = support::agent_spec("build", "fake", dir.path());
-
-    let engine = build_engine(SessionStore::connect(&db).await.unwrap()).await;
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    for prompt in ["read big".to_string(), "now summarize ".repeat(3_000)] {
-        engine.admit_user_prompt(session, prompt).await.unwrap();
-        engine
-            .run_turn(session, &agent, CancellationToken::new())
-            .await
-            .unwrap();
-    }
-    let envelopes = engine.replay(session).await.unwrap();
-    assert_eq!(eviction_count(&envelopes), 1);
-    assert_eq!(rewrite_count(&envelopes), 0);
-    // Log keeps full fidelity even though the request evicted the stale output.
-    let proj = Projection::from_events(&envelopes);
-    assert!(
-        proj.session
-            .messages
-            .iter()
-            .any(|m| m.parts.iter().any(|p| matches!(
-                p,
-                PartProjection::Tool { state: ToolPartState::Completed { output, .. }, .. }
-                    if output.to_string().contains("RRRRRRRRRR")
-            )))
-    );
-    drop(engine);
-
-    // Reopened engine sends the identical evicted request without re-evicting,
-    // and a follow-up prompt stays sticky without escalating to rewrite.
-    let engine = build_engine(SessionStore::connect(&db).await.unwrap()).await;
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    let requests = provider.requests();
-    let [.., before, after] = requests.as_slice() else {
-        panic!("expected requests before and after restart");
-    };
-    let before = format!("{before:?}");
-    assert!(before.contains("artifact://"));
-    assert_eq!(before, format!("{after:?}"));
-
-    engine
-        .admit_user_prompt(session, "and once more".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    let after_envelopes = engine.replay(session).await.unwrap();
-    assert_eq!(eviction_count(&after_envelopes), 1);
-    assert_eq!(rewrite_count(&after_envelopes), 0);
-}
-
 /// A reducer's tool-output overrides become the tool part's eviction notice,
 /// whichever bundle registered the reducer.
 #[tokio::test]
@@ -579,48 +451,6 @@ async fn reducer_tool_output_overrides_replace_the_tool_output() {
     assert_eq!(notice.as_deref(), Some("[noted]"));
 }
 
-#[tokio::test]
-async fn context_status_reports_round_occupancy_and_accounting_mode() {
-    let dir = support::TestDir::new("turn-ctx-status");
-    let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted_turns(vec![vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ]])),
-        PermissionRules::default(),
-    )
-    .await;
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "hello".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-
-    let envelopes = engine.store().replay(session).await.unwrap();
-    let statuses: Vec<_> = compaction_records(&envelopes, "context_status").collect();
-    assert_eq!(statuses.len(), 1);
-    let status = statuses[0];
-    assert!(status["tokens"].as_u64().is_some_and(|tokens| tokens > 0));
-    assert_eq!(
-        (&status["mode"], &status["source"], &status["threshold"]),
-        (&json!("auto"), &json!("estimate"), &json!(160_000))
-    );
-    // The bundle's reducer folds the record into its extension state.
-    let projection = engine.read_projection(session).await.unwrap();
-    assert_eq!(
-        &projection.extensions["hya/compaction"]["context_status"],
-        status
-    );
-}
-
 struct OpaqueReasoningRoute {
     inner: FakeProvider,
     blob: String,
@@ -674,129 +504,6 @@ impl Provider for OpaqueReasoningRoute {
             other => other,
         })))
     }
-}
-
-#[tokio::test]
-async fn stale_tool_outputs_spill_mid_turn_and_escalate_to_rewrite_when_needed() {
-    let dir = support::TestDir::new("turn-spill");
-    let big_file = dir.path().join("big.txt");
-    tokio::fs::write(&big_file, format!("{}\n", "R".repeat(100)).repeat(200))
-        .await
-        .unwrap();
-    let path = big_file.to_string_lossy().into_owned();
-    let read = || FakeStep::ToolCall {
-        name: "read".into(),
-        input: json!({ "path": path }),
-    };
-    let read_rules = || PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]);
-
-    // 1. Mid-turn spilling inside one assistant message keeps rewrites at 0.
-    let provider = FakeProvider::scripted_turns(vec![
-        vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-        vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-        vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
-    ])
-    .with_max_context(30_000);
-    let engine = support::engine_with_provider(Arc::new(provider), read_rules())
-        .await
-        .with_rewriters(support::compaction_rewriters(1));
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    engine
-        .admit_user_prompt(session, "read three times".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(
-            session,
-            &support::agent_spec("build", "fake", dir.path()),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let envelopes = engine.replay(session).await.unwrap();
-    assert_eq!(
-        Projection::from_events(&envelopes)
-            .session
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::Assistant)
-            .count(),
-        1
-    );
-    assert!(eviction_count(&envelopes) > 0 && rewrite_count(&envelopes) == 0);
-
-    // 2. When spilling alone is insufficient, kernel rewrites before sending the round.
-    let tokenizer = hya_engine::tokens::TokenAccounting::default();
-    let unit = "earlier context ".repeat(100);
-    let prompt = unit.repeat(40_000 / tokenizer.tokenizer().count_text(&unit) + 1);
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let window = Arc::new(AtomicU32::new(10_000_000));
-    let route = OpaqueReasoningRoute {
-        inner: FakeProvider::scripted_turns(vec![
-            vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-            vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-            vec![read(), FakeStep::Finish(FinishReason::ToolCalls)],
-            vec![
-                FakeStep::Text("read".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-            vec![
-                FakeStep::Text("done".into()),
-                FakeStep::Finish(FinishReason::Stop),
-            ],
-        ]),
-        blob: String::new(),
-        max_context: Arc::clone(&window),
-        requests: Arc::clone(&requests),
-    };
-    let engine = support::engine_with_provider(Arc::new(route), read_rules())
-        .await
-        .with_rewriters(support::compaction_rewriters(2));
-    let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
-    let agent = support::agent_spec("build", "fake", dir.path());
-    engine.admit_user_prompt(session, prompt).await.unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    window.store(80_000, Ordering::SeqCst);
-    engine
-        .admit_user_prompt(session, "go on".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    let reductions: Vec<_> = engine
-        .replay(session)
-        .await
-        .unwrap()
-        .iter()
-        .filter_map(|e| {
-            if eviction_count(std::slice::from_ref(e)) == 1 {
-                return Some("spill");
-            }
-            match e.event {
-                Event::ContextCompacted {
-                    strategy: hya_proto::CompactionStrategy::Rewrite,
-                    ..
-                } => Some("rewrite"),
-                Event::StepStarted { .. } => Some("step"),
-                _ => None,
-            }
-        })
-        .collect();
-    assert_eq!(
-        reductions,
-        ["step", "step", "step", "step", "spill", "rewrite", "step"]
-    );
-    let last = format!("{:?}", requests.lock().unwrap().last().unwrap());
-    assert!(!last.contains(&"R".repeat(100)) && last.contains("HYA_COMPACTED_CONTEXT"));
 }
 
 #[tokio::test]
@@ -892,8 +599,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
         Arc::new(route),
         PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
     )
-    .await
-    .with_rewriters(support::compaction_rewriters(1));
+    .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "work".into())
@@ -981,7 +687,7 @@ async fn invalid_tool_argument_json_fails_without_running() {
             FakeStep::Finish(FinishReason::Stop),
         ],
     ]));
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     let optional = Arc::new(Optional::default());
     tools.register(optional.clone()).unwrap();
     let engine = support::engine_with_router_and_runtime(
