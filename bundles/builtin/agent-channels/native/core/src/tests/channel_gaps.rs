@@ -6,7 +6,7 @@ use hya_bundle::{BundleSource, SourceFile, prepare_package};
 use super::*;
 use crate::send::{SendRequest, send};
 use crate::service::AgentChannelsService as Service;
-use crate::{ChannelParticipant, ChannelRetention, ChannelScope};
+use crate::{ChannelParticipant, ChannelRetention, ChannelScope, ChannelTemplateKind};
 
 fn mail(to: &str, body: &str) -> SendRequest {
     SendRequest {
@@ -109,8 +109,10 @@ fn installed_channel_declarations_only_narrow_the_trusted_defaults() {
 }
 
 /// A catalog bundle's templates get the checks preparation used to make:
-/// participants and capabilities sorted, and an invalid template fails the
-/// policy instead of being skipped (skipping would widen what it narrows).
+/// participants and capabilities sorted, and an invalid template is refused.
+/// A refused template closes its kind instead of being skipped (skipping
+/// would widen what it narrows), and the policy still compiles, so turns are
+/// still admitted.
 #[test]
 fn catalog_channel_templates_are_canonicalized_and_validated() {
     let catalog = restriction_catalog(
@@ -120,7 +122,8 @@ fn catalog_channel_templates_are_canonicalized_and_validated() {
             "kind: parent_dm\nparticipants: [{kind: role, role: child}, {kind: role, role: parent}]\ncapabilities: [steer, send]\nscope: vertical\nretention: team_session",
         )],
     );
-    let templates = crate::template::bundle_templates(&catalog.bundles()[0]).unwrap();
+    let (templates, refused) = crate::template::bundle_templates(&catalog.bundles()[0]);
+    assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(templates.len(), 1);
     assert_eq!(
         templates[0].participants,
@@ -145,9 +148,34 @@ fn catalog_channel_templates_are_canonicalized_and_validated() {
             "kind: unit\nparticipants: [{{kind: role, role: unit_leader}}]\nscope: unit\nretention: team_session\n{rest}"
         )
     };
+    let unit_send = |policy: &ChannelPolicy| {
+        policy.allows_unit(
+            ChannelCapability::Send,
+            "reviewer",
+            ChannelParticipantRole::UnitLeader,
+        )
+    };
+    let dm_report = |policy: &ChannelPolicy| {
+        policy.allows_parent_dm(
+            ChannelCapability::Report,
+            "reviewer",
+            ChannelParticipantRole::Child,
+        )
+    };
+    // Neither the kind nor the template parses: both kinds close.
+    for source in [
+        unit("").replace("kind: unit", "kind: broadcast"),
+        "not: [a, template".to_string(),
+    ] {
+        let policy = ChannelPolicy::from_bundle_catalog(&restriction_catalog(
+            "acme/bad",
+            &[("bad", source.as_str())],
+        ))
+        .unwrap();
+        assert!(!unit_send(&policy) && !dm_report(&policy), "{source}");
+    }
     for templates in [
         vec![("one", unit("")), ("two", unit(""))],
-        vec![("bad", unit("").replace("kind: unit", "kind: broadcast"))],
         vec![("bad", unit("").replace("unit_leader", "parent"))],
         vec![("bad", unit("").replace("scope: unit", "scope: vertical"))],
         vec![("bad", unit("").replace("team_session", "forever"))],
@@ -170,10 +198,20 @@ fn catalog_channel_templates_are_canonicalized_and_validated() {
             .iter()
             .map(|(id, template)| (*id, template.as_str()))
             .collect();
-        let error =
-            ChannelPolicy::from_bundle_catalog(&restriction_catalog("acme/bad", &templates))
-                .unwrap_err();
-        assert!(error.contains("acme/bad"), "{templates:?}: {error}");
+        let catalog = restriction_catalog("acme/bad", &templates);
+        let (valid, refused) = crate::template::bundle_templates(&catalog.bundles()[0]);
+        assert!(valid.is_empty(), "{templates:?}");
+        assert!(
+            !refused.is_empty()
+                && refused
+                    .iter()
+                    .all(|refused| refused.error.contains("acme/bad")
+                        && refused.kind == Some(ChannelTemplateKind::Unit)),
+            "{templates:?}: {refused:?}"
+        );
+        // Only the refused template's kind closes.
+        let policy = ChannelPolicy::from_bundle_catalog(&catalog).unwrap();
+        assert!(!unit_send(&policy) && dm_report(&policy), "{templates:?}");
     }
 
     // A template's id is its file name.
@@ -188,8 +226,9 @@ fn catalog_channel_templates_are_canonicalized_and_validated() {
         ],
     ))
     .unwrap();
-    let error = crate::template::bundle_templates(&renamed.bundles()[0]).unwrap_err();
-    assert!(error.contains("file name"), "{error}");
+    let (valid, refused) = crate::template::bundle_templates(&renamed.bundles()[0]);
+    assert!(valid.is_empty());
+    assert!(refused[0].error.contains("file name"), "{refused:?}");
 }
 
 /// A long multibyte mail is previewed on a character boundary with its

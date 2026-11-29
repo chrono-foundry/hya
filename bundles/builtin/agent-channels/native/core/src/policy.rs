@@ -30,6 +30,9 @@ pub struct ChannelPolicy {
     unit_defaults: BTreeSet<ChannelCapability>,
     parent_dm_defaults: BTreeSet<ChannelCapability>,
     restrictions: Vec<ChannelTemplate>,
+    /// Kinds a refused catalog template would have restricted: they grant no
+    /// optional capability, since skipping the template would widen the policy.
+    closed: BTreeSet<ChannelTemplateKind>,
 }
 
 impl ChannelPolicy {
@@ -40,25 +43,44 @@ impl ChannelPolicy {
             unit_defaults: BTreeSet::new(),
             parent_dm_defaults: BTreeSet::new(),
             restrictions: Vec::new(),
+            closed: BTreeSet::new(),
         }
     }
 
     /// Compile policy from this bundle's own templates (the trusted
     /// defaults) and every catalog bundle's `channels/*.yaml` templates (the
-    /// restrictions).
+    /// restrictions). A refused catalog template is logged and closes its
+    /// kind (both kinds when its kind is unreadable); it does not fail the policy.
     ///
     /// # Errors
-    /// A malformed or invalid template, naming its bundle and path.
+    /// A malformed or invalid template among this bundle's own.
     pub fn from_bundle_catalog(catalog: &BundleCatalog) -> Result<Self, String> {
         let defaults = own_templates()?;
         let mut restrictions = Vec::new();
+        let mut closed = BTreeSet::new();
         for bundle in catalog.bundles() {
-            restrictions.extend(bundle_templates(bundle)?);
+            let (templates, refused) = bundle_templates(bundle);
+            restrictions.extend(templates);
+            for refused in refused {
+                tracing::warn!(
+                    error = %refused.error,
+                    "refused a channel template: its kind grants no optional capability"
+                );
+                match refused.kind {
+                    Some(kind) => {
+                        closed.insert(kind);
+                    }
+                    None => {
+                        closed.extend([ChannelTemplateKind::Unit, ChannelTemplateKind::ParentDm])
+                    }
+                }
+            }
         }
         Ok(Self {
             unit_defaults: default_capabilities(&defaults, ChannelTemplateKind::Unit)?,
             parent_dm_defaults: default_capabilities(&defaults, ChannelTemplateKind::ParentDm)?,
             restrictions,
+            closed,
         })
     }
 
@@ -146,7 +168,8 @@ impl ChannelPolicy {
             ChannelTemplateKind::Unit => &self.unit_defaults,
             ChannelTemplateKind::ParentDm => &self.parent_dm_defaults,
         };
-        defaults.contains(&capability)
+        !self.closed.contains(&kind)
+            && defaults.contains(&capability)
             && self
                 .restrictions
                 .iter()

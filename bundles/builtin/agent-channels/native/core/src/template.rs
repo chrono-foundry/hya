@@ -112,24 +112,37 @@ const OWN_TEMPLATES: [(&str, &str); 2] = [
     ),
 ];
 
+/// A `channels/*.yaml` asset that is malformed or invalid, and the template
+/// kind it would have restricted (`None` when even its `kind` is unreadable).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefusedTemplate {
+    /// The kind the refused template names, if it names a known one.
+    pub kind: Option<ChannelTemplateKind>,
+    /// What is wrong, naming the bundle and the path.
+    pub error: String,
+}
+
 /// Parse and validate this bundle's own templates, which grant the trusted
 /// default capabilities.
 ///
 /// # Errors
 /// A malformed or invalid template, naming its path.
 pub fn own_templates() -> Result<Vec<ChannelTemplate>, String> {
-    templates(
+    let (templates, refused) = templates(
         crate::service::AGENT_CHANNELS_BUNDLE_ID,
         OWN_TEMPLATES,
         &BTreeSet::new(),
-    )
+    );
+    match refused.into_iter().next() {
+        Some(refused) => Err(refused.error),
+        None => Ok(templates),
+    }
 }
 
-/// Parse and validate the `channels/*.yaml` assets of `bundle`.
-///
-/// # Errors
-/// A malformed or invalid template, naming the bundle and the path.
-pub fn bundle_templates(bundle: &Bundle) -> Result<Vec<ChannelTemplate>, String> {
+/// Parse and validate the `channels/*.yaml` assets of `bundle`: the valid
+/// templates, and the refused ones.
+#[must_use]
+pub fn bundle_templates(bundle: &Bundle) -> (Vec<ChannelTemplate>, Vec<RefusedTemplate>) {
     let agents = bundle
         .agents()
         .iter()
@@ -152,45 +165,73 @@ fn is_template_path(path: &str) -> bool {
         .is_some_and(|stem| !stem.contains('/'))
 }
 
+/// The `kind` of a template that does not parse as a whole.
+#[derive(Deserialize)]
+struct KindOnly {
+    kind: ChannelTemplateKind,
+}
+
 /// Parse every `(path, source)` of `bundle_id` into one canonical template
-/// list: sorted by id, at most one template per kind, each valid against
-/// `local_agents`.
+/// list, sorted by id, and the refused templates: malformed ones, ones whose
+/// id is not their file name, ones invalid against `local_agents`, and every
+/// template of a kind declared more than once.
 fn templates<'a>(
     bundle_id: &str,
     sources: impl IntoIterator<Item = (&'a str, &'a str)>,
     local_agents: &BTreeSet<&str>,
-) -> Result<Vec<ChannelTemplate>, String> {
+) -> (Vec<ChannelTemplate>, Vec<RefusedTemplate>) {
     let mut templates = Vec::new();
+    let mut refused = Vec::new();
     for (path, source) in sources {
-        let mut template: ChannelTemplate = serde_norway::from_str(source)
-            .map_err(|error| format!("{bundle_id} `{path}`: {error}"))?;
-        if path != format!("channels/{}.yaml", template.id) {
-            return Err(format!(
-                "{bundle_id} `{path}`: the template id `{}` must be the file name",
-                template.id
-            ));
-        }
+        let mut template: ChannelTemplate = match serde_norway::from_str(source) {
+            Ok(template) => template,
+            Err(error) => {
+                refused.push(RefusedTemplate {
+                    kind: serde_norway::from_str::<KindOnly>(source)
+                        .ok()
+                        .map(|only| only.kind),
+                    error: format!("{bundle_id} `{path}`: {error}"),
+                });
+                continue;
+            }
+        };
         template.participants.sort();
         template.capabilities.sort();
-        templates.push(template);
-    }
-    templates.sort_by(|left, right| left.id.cmp(&right.id));
-    let mut kinds = BTreeSet::new();
-    for template in &templates {
-        if !kinds.insert(template.kind) {
-            return Err(format!(
-                "{bundle_id}: more than one {:?} channel template",
-                template.kind
-            ));
-        }
-        if !is_valid(template, local_agents) {
-            return Err(format!(
-                "{bundle_id} `channels/{}.yaml`: invalid, duplicate, or unsupported channel template policy",
+        let error = if path != format!("channels/{}.yaml", template.id) {
+            Some(format!(
+                "{bundle_id} `{path}`: the template id `{}` must be the file name",
                 template.id
-            ));
+            ))
+        } else if !is_valid(&template, local_agents) {
+            Some(format!(
+                "{bundle_id} `{path}`: invalid, duplicate, or unsupported channel template policy"
+            ))
+        } else {
+            None
+        };
+        match error {
+            Some(error) => refused.push(RefusedTemplate {
+                kind: Some(template.kind),
+                error,
+            }),
+            None => templates.push(template),
         }
     }
-    Ok(templates)
+    let mut seen = BTreeSet::new();
+    let repeated: BTreeSet<_> = templates
+        .iter()
+        .filter(|template| !seen.insert(template.kind))
+        .map(|template| template.kind)
+        .collect();
+    for kind in &repeated {
+        refused.push(RefusedTemplate {
+            kind: Some(*kind),
+            error: format!("{bundle_id}: more than one {kind:?} channel template"),
+        });
+    }
+    templates.retain(|template| !repeated.contains(&template.kind));
+    templates.sort_by(|left, right| left.id.cmp(&right.id));
+    (templates, refused)
 }
 
 /// Whether a template with sorted participants and capabilities is valid:
