@@ -280,6 +280,8 @@ The block may return `()` or `Result<(), E>` (where `E: Display`, via `IntoRegis
 
 **Lockstep digest coverage (`abi_digest_v2()`):** Covers the domain separator (`"hya.runtime.native-bundle-abi/v2"`), `ABI_VERSION_V2`, `hya_version::VERSION`, `hya_version::BACKEND_VERSION`, `hya_version::RUSTC`, `std::env::consts::{OS, ARCH}`, `hya_tool::native_bundle::abi_digest_v1()`, `size_of`/`align_of` of every ABI-crossing struct and trait object (`NativePluginContext`, `NativeRegistrations`, `HostError`, `AbiError`, `Arc<dyn HostRuntime>`, `Arc<dyn Tool>`, `Arc<dyn Rewriter>`, `Arc<dyn NativeService>`, `Arc<dyn NativeHook>`, `Arc<dyn NativeBundleApiHandler>`, `Arc<dyn ProjectionReducer>`, `Arc<dyn UriSchemaHandler>`, `Arc<dyn NativeDriver>`, `ToolCtx`, `ToolError`, `tokio::runtime::Handle`, `Option<String>`), plus raw source bytes of every `hya-runtime-abi`, `hya-tool-error`, and `hya-context` ABI file.
 
+**One Tokio feature set, without `parking_lot`:** the host and every bundle library link their own copy of `tokio`, and tokio objects cross the boundary (`HostEventBus::subscribe` receivers, `subscribe_transient_state` watch channels, `CancellationToken`s). With tokio's `parking_lot` feature a thread parks in a table global to its `parking_lot` copy, so one copy cannot wake a thread the other parked, and a contended channel hangs. The workspace therefore enables tokio's `full` set minus `parking_lot` (root `Cargo.toml`); a bundle built in the same Cargo invocation inherits that set and must not add `parking_lot`.
+
 ### 3.2 `NativePluginContext` & `NativeRegistrations`
 
 ```rust,ignore
