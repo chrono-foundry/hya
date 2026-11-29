@@ -118,7 +118,9 @@ pub fn live_subagents_line(
 pub struct MultiAgentHooks {
     supervisor: Arc<Supervisor>,
     declared: OnceLock<Vec<String>>,
-    headless: std::sync::Mutex<std::collections::HashMap<SessionId, RootDriverActivity>>,
+    /// Root-driver holds of headless runs, one per unmatched `Start`: the
+    /// session-wide run and each lead run nest on the same session.
+    headless: std::sync::Mutex<std::collections::HashMap<SessionId, Vec<RootDriverActivity>>>,
     /// Error text of a team lead's failing turn, until its finish arrives.
     failures: std::sync::Mutex<std::collections::HashMap<SessionId, String>>,
 }
@@ -257,11 +259,22 @@ impl NativeHook for MultiAgentHooks {
         match input.phase {
             HeadlessRunPhase::Start => {
                 let driver = self.supervisor.root_driver_activity(input.session).await?;
-                crate::supervisor::lock(&self.headless).insert(input.session, driver);
+                crate::supervisor::lock(&self.headless)
+                    .entry(input.session)
+                    .or_default()
+                    .push(driver);
                 Ok(None)
             }
             HeadlessRunPhase::End => {
-                crate::supervisor::lock(&self.headless).remove(&input.session);
+                let mut headless = crate::supervisor::lock(&self.headless);
+                let driver = headless
+                    .get_mut(&input.session)
+                    .and_then(Vec::pop);
+                if headless.get(&input.session).is_some_and(Vec::is_empty) {
+                    headless.remove(&input.session);
+                }
+                drop(headless);
+                drop(driver);
                 Ok(None)
             }
             HeadlessRunPhase::TurnEnded { .. } => {

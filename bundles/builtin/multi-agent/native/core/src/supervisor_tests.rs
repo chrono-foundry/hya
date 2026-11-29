@@ -565,8 +565,16 @@ async fn headless_runs_hold_the_root_and_list_live_subagents() {
         session: root,
         phase,
     };
+    // The session-wide run and the lead run nest on one session; the lead
+    // run's end leaves the session-wide hold.
+    for _ in 0..2 {
+        hooks
+            .headless_run(phase(HeadlessRunPhase::Start))
+            .await
+            .unwrap();
+    }
     hooks
-        .headless_run(phase(HeadlessRunPhase::Start))
+        .headless_run(phase(HeadlessRunPhase::End))
         .await
         .unwrap();
     assert!(supervisor.root_driver_active(root));
