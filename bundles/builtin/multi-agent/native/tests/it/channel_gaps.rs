@@ -94,7 +94,7 @@ fn report_call(result: &str) -> Round {
 /// reaches the lead. (`narrow_bundle_member_gets_coordination_tools_reads_dm_and_reports`.)
 #[tokio::test]
 async fn a_narrow_bundle_member_reads_its_dm_and_reports() {
-    let mut h = Harness::new().await;
+    let mut h = Harness::with_bundles(&["hya/coding-extras"]).await;
     h.publish_packages(&[package(
         "coordination",
         "schema_version: 2\nkind: Bundle\nidentity: { id: acme/coordination, version: 1.0.0, publisher: acme }\nagents:\n  - id: scout\n    role: subagent\n    resource_view: { allow: [harness:tool/grep, harness:tool/glob] }\n",

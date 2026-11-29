@@ -677,7 +677,8 @@ async fn start_recovered_preserves_actor_ended_during_restore() {
 
 #[tokio::test]
 async fn workflow_stage_loop_worker_and_verifier_are_residents() {
-    let mut h = Harness::new().await;
+    // The verifier `hya-reviewer` reads with `hya/coding-extras` tools.
+    let mut h = Harness::with_bundles(&["hya/workflow", "hya/coding-extras"]).await;
     let stage = h
         .provider
         .script(vec![Round::text("stage settled without report")]);

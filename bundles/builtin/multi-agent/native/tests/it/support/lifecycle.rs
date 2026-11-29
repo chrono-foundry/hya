@@ -290,25 +290,33 @@ impl Harness {
         Self::open(dir, None, Vec::new()).await
     }
 
+    /// [`Harness::new`] that also composes the built-in bundles `extra`.
+    pub async fn with_bundles(extra: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!("hya-m4-{}", SessionId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        Self::compose(dir, None, Vec::new(), String::new(), extra).await
+    }
+
     pub async fn open(
         dir: PathBuf,
         root: Option<SessionId>,
         plugins: Vec<hya_plugin::config::PluginSpec>,
     ) -> Self {
-        Self::open_with_base_prompt(dir, root, plugins, String::new()).await
+        Self::compose(dir, root, plugins, String::new(), &[]).await
     }
 
     pub async fn with_base_prompt(prompt: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("hya-m4-{}", SessionId::new()));
         std::fs::create_dir(&dir).unwrap();
-        Self::open_with_base_prompt(dir, None, Vec::new(), prompt.into()).await
+        Self::compose(dir, None, Vec::new(), prompt.into(), &[]).await
     }
 
-    async fn open_with_base_prompt(
+    async fn compose(
         dir: PathBuf,
         root: Option<SessionId>,
         plugins: Vec<hya_plugin::config::PluginSpec>,
         system_prompt: String,
+        extra: &[&str],
     ) -> Self {
         let store = SessionStore::connect(dir.join("events.db").to_str().unwrap())
             .await
@@ -329,7 +337,7 @@ impl Harness {
             plugins,
             (
                 InvocationPolicy::default().with_model(PermissionModel::Danger),
-                hya_app::config::EngineSettings::default(),
+                super::settings(extra),
             ),
         )
         .await

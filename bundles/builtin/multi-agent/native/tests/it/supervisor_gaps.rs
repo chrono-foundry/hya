@@ -129,7 +129,8 @@ async fn a_refused_shutdown_archive_leaves_the_member_live() {
 /// (`revive_rejects_non_parent_and_claim_conflict_leaves_child_unchanged`, part 1.)
 #[tokio::test]
 async fn a_send_from_a_non_parent_is_refused_without_reviving_or_writing() {
-    let mut h = Harness::new().await;
+    // `hya-scout` reads with `hya/coding-extras` tools.
+    let mut h = Harness::with_bundles(&["hya/coding-extras"]).await;
     let grandchild = h.provider.script(vec![Round::text("grandchild report")]);
     let (lead, lead_h) = h
         .spawn(vec![
