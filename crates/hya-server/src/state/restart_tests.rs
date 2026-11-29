@@ -220,7 +220,7 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
         SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new().with(provider.clone())),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+            support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
             permission,
             EventBus::default(),
         )

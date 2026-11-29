@@ -726,7 +726,7 @@ mod fanout_tests {
     async fn state() -> crate::AppState {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
-            hya_tool_loader::from_tool_families(&[]).snapshot(),
+            hya_tool::ToolRegistry::default().snapshot(),
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         );
         let (permission, _asks) = PermissionPlane::new(PermissionRules::default());

@@ -85,7 +85,7 @@ async fn nothing_reads_the_server_process_working_directory() {
         FakeStep::Finish(FinishReason::Stop),
     ]]);
     let providers = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
-    let tools = Arc::new(hya_tool_loader::builtins());
+    let tools = Arc::new(hya_tool::ToolRegistry::default());
     let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
     let store = SessionStore::connect_memory().await.unwrap();
     let engine = SessionEngine::new(

@@ -899,7 +899,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
         SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(EffortProvider(Arc::clone(&requests))))),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+            support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
             perm,
             EventBus::default(),
         )
@@ -1007,7 +1007,7 @@ impl Provider for EchoAttributionProvider {
 
 #[tokio::test]
 async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_override() {
-    let runtime = support::test_runtime(Arc::new(hya_tool_loader::builtins()));
+    let runtime = support::test_runtime(Arc::new(hya_tool::ToolRegistry::default()));
     runtime.publish_agent_model_configuration(AgentModelConfiguration {
         bundles: [(
             "hya/server-tests-build".into(),

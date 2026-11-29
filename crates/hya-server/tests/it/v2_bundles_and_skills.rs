@@ -81,7 +81,7 @@ fn api(id: &str, method: ApiMethod, scope: ApiScope, path: &str) -> SourceApi {
 
 async fn bundle_api_state() -> AppState {
     let runtime = support::runtime_with_catalog(
-        Arc::new(hya_tool_loader::builtins()),
+        Arc::new(hya_tool::ToolRegistry::default()),
         &[
             AgentFixture::main("build"),
             AgentFixture::subagent("api-user"),
@@ -506,7 +506,7 @@ async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
         ],
     });
     let runtime = support::runtime_with_catalog(
-        Arc::new(hya_tool_loader::builtins()),
+        Arc::new(hya_tool::ToolRegistry::default()),
         &[
             AgentFixture::main("build"),
             AgentFixture::subagent("native-api-test"),
@@ -587,7 +587,7 @@ async fn skill_app() -> axum::Router {
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
-        support::runtime_with_catalog(Arc::new(hya_tool_loader::builtins()), &agents),
+        support::runtime_with_catalog(Arc::new(hya_tool::ToolRegistry::default()), &agents),
         perm,
         EventBus::default(),
     ));

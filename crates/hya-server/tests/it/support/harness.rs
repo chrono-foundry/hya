@@ -173,7 +173,7 @@ pub fn engine_on<P: Provider + 'static>(
     let engine = Arc::new(SessionEngine::new(
         store,
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+        support::test_runtime(support::hashline_tools()),
         perm,
         EventBus::default(),
     ));

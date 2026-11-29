@@ -58,7 +58,7 @@ pub(super) fn next_engine(
     SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new().with(provider)),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+        support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
         permission,
         EventBus::default(),
     )
