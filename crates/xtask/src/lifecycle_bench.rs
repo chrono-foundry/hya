@@ -53,9 +53,9 @@ use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
 use hya_engine::{AgentSpec, ApiMethod, BundleApiCall, CreateSession, SessionEngine};
 use hya_proto::{AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-    ProviderRouter,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::{
     SessionStore,
     bench::{Counts, snapshot},
@@ -323,6 +323,7 @@ impl Observer {
 }
 
 async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
+    let _bench = hya_store::bench::enable();
     hya_bundle_tooling::install_source_preparer();
     std::fs::write(dir.join("input.txt"), "benchmark input\n")?;
     let store =

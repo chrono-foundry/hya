@@ -36,7 +36,7 @@ fn request(model: &str, max: Option<u32>, reasoning: Option<ReasoningEffort>) ->
     CompletionRequest {
         max_output_tokens: max,
         reasoning,
-        ..hya_provider::test_support::request(model)
+        ..hya_provider_test_support::request(model)
     }
 }
 

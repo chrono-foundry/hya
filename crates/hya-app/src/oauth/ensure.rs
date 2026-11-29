@@ -735,7 +735,7 @@ mod tests {
                 .register(
                     "test",
                     hya_provider::ProviderKindEntry {
-                        protocol: hya_provider::test_support::stub_protocol(oauth_type),
+                        protocol: hya_provider_test_support::stub_protocol(oauth_type),
                         auth_flow: Some(flow),
                     },
                 )

@@ -4,8 +4,7 @@
 //! a newtype per id. This crate is dependency-light (serde / uuid / time) so the
 //! TUI can share types without pulling sqlx/tokio into its build graph.
 
-/// Opt-in lifecycle copy counters; absent from product builds.
-#[cfg(feature = "lifecycle-bench")]
+/// Runtime-gated lifecycle copy counters (disabled by default).
 pub mod bench;
 /// Reasoning replay and compacted-context markers shared by token accounting
 /// and the request encoders.

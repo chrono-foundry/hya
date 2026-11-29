@@ -37,9 +37,10 @@ hya-bundle-prepare = { workspace = true }
 hya-hashline = { workspace = true }
 hya-plugin = { workspace = true }
 hya-proto = { workspace = true }
-hya-provider = { workspace = true, features = ["test-support"] }
+hya-provider = { workspace = true }
+hya-provider-test-support = { workspace = true }
 hya-server = { workspace = true }
-hya-store = { workspace = true, features = ["lifecycle-bench"] }
+hya-store = { workspace = true }
 hya-tool = { workspace = true }
 hya-workflow = { workspace = true }
 serde_json = { workspace = true }

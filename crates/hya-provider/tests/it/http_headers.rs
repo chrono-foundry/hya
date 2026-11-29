@@ -16,13 +16,13 @@ use futures::StreamExt as _;
 use hya_proto::{
     Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName, ToolSchema,
 };
-use hya_provider::test_support::{
-    captured_request, catalog_headers, credential, fast_retry, json_ok, request as req, sse_ok,
-    start_scripted_server, start_sse_server,
-};
 use hya_provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
     Provider as _, ProviderError, ReasoningEffort, RetryConfig, discover_models,
+};
+use hya_provider_test_support::{
+    captured_request, catalog_headers, credential, fast_retry, json_ok, request as req, sse_ok,
+    start_scripted_server, start_sse_server,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

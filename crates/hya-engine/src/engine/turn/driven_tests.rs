@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use hya_proto::{ActorClaim, ActorEpoch, AgentName, FinishReason, ModelRef, OwnerRunId, SessionId};
-use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_runtime_abi::BundleClaimRequest;
 use hya_tool::{PermissionPlane, PermissionRules};
 use tokio_util::sync::CancellationToken;

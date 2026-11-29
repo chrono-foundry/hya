@@ -24,9 +24,8 @@ use hya_engine::{
 use hya_proto::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
-use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-};
+use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::{AppState, EphemeralGrace, router};
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionRules, Rule};

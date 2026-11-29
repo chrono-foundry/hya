@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use hya_proto::{Event, FinishReason, MessageId, ModelRef, SessionId};
-use hya_provider::test_support::{
-    catalog_headers, credential, request as req, sse_ok, start_scripted_server, start_sse_server,
-};
 use hya_provider::{
     CatalogDiscoveryRequest, HttpProvider, Provider as _, ProviderError, ReasoningEffort,
     discover_models,
 };
 use hya_provider_grok::GrokBuildProtocol;
+use hya_provider_test_support::{
+    catalog_headers, credential, request as req, sse_ok, start_scripted_server, start_sse_server,
+};
 use serde_json::{Value, json};
 
 fn grok(base_url: &str, token: Option<&str>, model: &str) -> HttpProvider {

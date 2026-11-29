@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use hya_proto::{Event, Message, MessageId, Part, PartId, SessionId};
-use hya_provider::test_support::{
-    captured_request, catalog_headers, credential, request as req, start_scripted_server,
-    start_sse_server,
-};
 use hya_provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, ModelLimitOverride, Provider as _,
     ProviderError, ReasoningEffort, discover_models,
 };
 use hya_provider_google::GoogleProtocol;
+use hya_provider_test_support::{
+    captured_request, catalog_headers, credential, request as req, start_scripted_server,
+    start_sse_server,
+};
 use serde_json::{Value, json};
 
 fn route(

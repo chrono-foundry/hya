@@ -427,7 +427,7 @@ mod tests {
     use hya_bundle_prepare::prepare_package;
     use hya_proto::{ToolName, ToolSchema};
     use hya_provider::ProviderKindEntry;
-    use hya_provider::test_support::stub_protocol;
+    use hya_provider_test_support::stub_protocol;
     use hya_tool::{ToolCtx, ToolError};
 
     struct Named(&'static str);

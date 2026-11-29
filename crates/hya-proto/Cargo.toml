@@ -10,10 +10,8 @@ version-reference = "hya"
 [lints]
 workspace = true
 
-[features]
-lifecycle-bench = []
-
 [dependencies]
+indexmap = { workspace = true }
 rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

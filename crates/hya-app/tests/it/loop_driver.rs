@@ -14,7 +14,8 @@ use hya_app::{
 use hya_bundle::BuiltinBundleSelection;
 use hya_engine::CreateSession;
 use hya_proto::{FinishReason, SessionKind};
-use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_runtime_abi::DriverRequest;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;

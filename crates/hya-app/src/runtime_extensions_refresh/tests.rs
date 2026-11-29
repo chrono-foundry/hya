@@ -383,10 +383,9 @@ for line in sys.stdin:
     let engine = Arc::new(
         SessionEngine::new(
             hya_store::SessionStore::connect_memory().await?,
-            Arc::new(
-                hya_provider::ProviderRouter::new()
-                    .with(Arc::new(hya_provider::FakeProvider::scripted(Vec::new()))),
-            ),
+            Arc::new(hya_provider::ProviderRouter::new().with(Arc::new(
+                hya_provider_test_support::FakeProvider::scripted(Vec::new()),
+            ))),
             runtime,
             permission,
             hya_engine::EventBus::default(),

@@ -128,6 +128,7 @@ pub(crate) async fn start_headless_with_signals(
     model_override: Option<String>,
     yolo: bool,
     bare: bool,
+    bundles: Option<String>,
     pure: bool,
     session: Option<SessionId>,
 ) -> anyhow::Result<crate::startup::HeadlessSession> {
@@ -137,6 +138,7 @@ pub(crate) async fn start_headless_with_signals(
             model_override,
             yolo,
             bare,
+            bundles,
             pure,
             session,
         ) => return res,

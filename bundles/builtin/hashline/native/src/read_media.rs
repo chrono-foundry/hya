@@ -1,10 +1,13 @@
+use std::io::Cursor;
 use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hya_tool::media::{max_image_attachment_bytes, sniff_image_mime, validate_image_decode};
+use hya_tool::media::{max_image_attachment_bytes, sniff_image_mime};
 use hya_tool::path::display_path;
+use image::{ImageFormat, ImageReader, ImageResult};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
+use tokio::task::JoinError;
 
 const SAMPLE_BYTES: usize = 4096;
 
@@ -109,7 +112,7 @@ async fn read_sample(path: &Path) -> Result<Vec<u8>, std::io::Error> {
 }
 
 fn sniff_attachment_mime<'a>(bytes: &[u8], fallback: &'a str) -> &'a str {
-    if let Some((mime, _)) = sniff_image_mime(bytes) {
+    if let Some(mime) = sniff_image_mime(bytes) {
         return mime;
     }
     // Full read also reports a decode error for a partial GIF header.
@@ -205,4 +208,17 @@ fn is_binary_file(path: &Path, bytes: &[u8]) -> bool {
 fn relative_title(path: &Path, workdir: &Path) -> String {
     path.strip_prefix(workdir)
         .map_or_else(|_| display_path(path), display_path)
+}
+
+async fn validate_image_decode(
+    bytes: Vec<u8>,
+    format: ImageFormat,
+) -> Result<(Vec<u8>, ImageResult<()>), JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let decoded = ImageReader::with_format(Cursor::new(&bytes), format)
+            .decode()
+            .map(drop);
+        (bytes, decoded)
+    })
+    .await
 }

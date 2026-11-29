@@ -10,7 +10,7 @@
 //! Run in release mode (co-selecting the provider cdylibs so the lockstep ABI
 //! digest matches):
 //! ```sh
-//! cargo test --release -p hya-app --test provider_router_bench \
+//! cargo test --release -p hya-app --test it provider_router_bench \
 //!   -p hya-provider-anthropic -p hya-provider-google \
 //!   -p hya-provider-openai -p hya-provider-grok \
 //!   -- --ignored --nocapture
@@ -24,9 +24,8 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use hya_bundle::BuiltinBundleSelection;
 use hya_proto::{Event, MessageId, SessionId};
-use hya_provider::{
-    HttpProvider, OpenAiChatProtocol, Protocol, ProviderRouter, RouteCredential, test_support,
-};
+use hya_provider::{HttpProvider, OpenAiChatProtocol, Protocol, ProviderRouter, RouteCredential};
+use hya_provider_test_support as test_support;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 

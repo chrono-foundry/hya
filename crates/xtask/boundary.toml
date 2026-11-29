@@ -53,7 +53,7 @@ r2 = ["crates/hya-server", "crates/hya-api", "crates/hya-app", "crates/hya-relay
 entry = ["crates/hya-backend"]
 clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
 bundle_tooling = ["crates/hya-bundle-prepare", "crates/hya-bundle-tooling"]
-repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration"]
+repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration", "crates/hya-provider-test-support"]
 # The five standard tools are counted on their own row.
 rows = { "standard tools" = ["crates/hya-core/src/kernel/tools/read.rs", "crates/hya-core/src/kernel/tools/write.rs", "crates/hya-core/src/kernel/tools/edit.rs", "crates/hya-core/src/kernel/tools/bash.rs", "crates/hya-core/src/kernel/tools/grep.rs"] }
 # The TUI's copy of `proto/`.

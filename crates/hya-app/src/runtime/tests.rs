@@ -27,9 +27,8 @@ use hya_plugin::messages::{
 use hya_plugin::protocol::Frame;
 use hya_plugin::{PluginHost, PreparedPlugin};
 use hya_proto::{Event, FinishReason, MessageId, OwnerRunId, ToolName, ToolSchema};
-use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-};
+use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::{
     InteractionPlane, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx,
     ToolError, ToolOperation, ToolPermission,
@@ -1465,6 +1464,7 @@ async fn pure_and_bare_flags_shape_the_resolved_runtime() {
         None,
         RuntimeFlags {
             bare: false,
+            bundles: None,
             pure: true,
         },
     )
@@ -1478,6 +1478,7 @@ async fn pure_and_bare_flags_shape_the_resolved_runtime() {
         None,
         RuntimeFlags {
             bare: true,
+            bundles: None,
             pure: false,
         },
     )
@@ -3155,6 +3156,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
         None,
         RuntimeFlags {
             bare: true,
+            bundles: None,
             pure: false,
         },
     )
@@ -3523,4 +3525,99 @@ async fn installed_bundle_missing_a_prerequisite_is_left_out_of_the_catalog() {
     assert!(binding.resolve_agent("plain-agent").is_some());
     assert!(binding.resolve_agent("needs-agent").is_none());
     built.shutdown().await.unwrap();
+}
+
+#[test]
+fn dev_skip_missing_bundles_only_activates_in_non_installed_layouts() {
+    let dev_exe = Path::new("/workspace/target/debug/hya");
+    let test_exe = Path::new("/workspace/target/debug/deps/hya_app-1234");
+    let installed_exe = Path::new("/usr/local/bin/hya");
+
+    // Default (unset) or non-truthy values stay strictly fail-closed.
+    for val in [None, Some(""), Some("0"), Some("false"), Some("yes")] {
+        assert!(!super::dev_skip_missing_bundles_enabled(Some(dev_exe), val));
+    }
+
+    // Truthy values activate ONLY in non-`bin/` Cargo dev layouts.
+    for val in [Some("1"), Some("true"), Some("TRUE"), Some(" 1 ")] {
+        assert!(super::dev_skip_missing_bundles_enabled(Some(dev_exe), val));
+        assert!(super::dev_skip_missing_bundles_enabled(Some(test_exe), val));
+        assert!(
+            !super::dev_skip_missing_bundles_enabled(Some(installed_exe), val),
+            "installed `<prefix>/bin/hya` must never honor HYA_DEV_SKIP_MISSING_BUNDLES"
+        );
+    }
+    assert!(!super::dev_skip_missing_bundles_enabled(None, Some("1")));
+}
+
+#[tokio::test]
+async fn builtin_selection_precedence_and_bundles_flag() {
+    let home = tempdir();
+    let mut env = EnvGuard::with_home(&home, &home);
+    env.remove(hya_bundle::BUILTIN_BUNDLES_ENV);
+    std::fs::create_dir_all(home.join("hya")).unwrap();
+    std::fs::write(
+        home.join("hya/config.yaml"),
+        "schema_version: 2\ndefault_agent: hya-main\nbundles:\n  builtin:\n    profile: bare\n    enable: [hya/network]\n",
+    )
+    .unwrap();
+
+    // 1. config.yaml applies when neither CLI flag nor env var is set.
+    let from_cfg = builtin_selection_for(false, None).unwrap();
+    assert_eq!(from_cfg.enabled_identities(), vec!["hya/network"]);
+
+    // 2. HYA_BUILTIN_BUNDLES overrides config.yaml.
+    env.set(hya_bundle::BUILTIN_BUNDLES_ENV, "workflow,tui");
+    let from_env = builtin_selection_for(false, None).unwrap();
+    assert_eq!(
+        from_env.enabled_identities(),
+        vec![
+            "hya/core-skills",
+            "hya/core-commands",
+            "hya/core-agents",
+            "hya/workflow",
+            "hya/basic-tui-components",
+        ]
+    );
+
+    // 3. Explicit `--bundles` overrides HYA_BUILTIN_BUNDLES.
+    let from_flag = builtin_selection_for(false, Some("workflow")).unwrap();
+    assert_eq!(from_flag.enabled_identities(), vec!["hya/workflow"]);
+
+    // 4. `--bare` overrides HYA_BUILTIN_BUNDLES.
+    let from_bare = builtin_selection_for(true, None).unwrap();
+    assert!(from_bare.enabled_identities().is_empty());
+
+    // 5. `--bare` + `--bundles` is rejected.
+    assert!(builtin_selection_for(true, Some("workflow")).is_err());
+
+    // 6. `resolve_runtime` with `--bundles workflow` drops `default_agent: hya-main`
+    //    because `hya/core-agents` is not enabled, and keeps `hya-main` when `tui` is included.
+    let wf_only = resolve_runtime(
+        None,
+        RuntimeFlags {
+            bare: false,
+            bundles: Some("workflow".into()),
+            pure: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wf_only.settings.builtin_bundles().enabled_identities(),
+        vec!["hya/workflow"]
+    );
+    assert_eq!(wf_only.default_agent, None);
+
+    let wf_tui = resolve_runtime(
+        None,
+        RuntimeFlags {
+            bare: false,
+            bundles: Some("workflow,tui".into()),
+            pure: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(wf_tui.default_agent.as_deref(), Some("hya-main"));
 }

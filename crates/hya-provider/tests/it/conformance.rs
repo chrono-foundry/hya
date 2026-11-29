@@ -15,9 +15,10 @@ use hya_proto::{
     TokenUsage, ToolCallId, ToolName, ToolPartState, ToolSchema,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, OpenAiChatProtocol,
-    Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort, preflight,
+    Capabilities, CompletionRequest, EventStream, OpenAiChatProtocol, Protocol, Provider,
+    ProviderError, ProviderRouter, ReasoningEffort, preflight,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use serde_json::{Value, json};
 
 fn req(model: &str) -> CompletionRequest {
@@ -365,7 +366,7 @@ async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover
 
 #[test]
 fn openai_chat_meets_the_canonical_decoding_contract() {
-    hya_provider::test_support::assert_canonical_text_tool_usage(
+    hya_provider_test_support::assert_canonical_text_tool_usage(
         &OpenAiChatProtocol,
         &[
             r#"{"choices":[{"delta":{"content":"Hello "},"finish_reason":null}]}"#,

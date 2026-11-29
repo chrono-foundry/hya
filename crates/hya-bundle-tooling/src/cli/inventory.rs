@@ -55,12 +55,16 @@ fn format_info_file(package: &Path) -> anyhow::Result<String> {
 /// user-installed ones by id or namespace, and first-party bundles hide
 /// behind any active user or project bundle). Shared by `list` and `search`
 /// so both always cover the same bundles.
-async fn catalog_entries() -> anyhow::Result<Vec<SearchEntry>> {
-    let mut rows = bundle_admin::listings(project_bundles_dir().as_deref())
-        .await?
-        .into_iter()
-        .map(search_entry)
-        .collect::<Vec<_>>();
+async fn catalog_entries(
+    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+) -> anyhow::Result<Vec<SearchEntry>> {
+    let raw = match selection {
+        Some(selection) => {
+            bundle_admin::listings_for(project_bundles_dir().as_deref(), selection).await?
+        }
+        None => bundle_admin::listings(project_bundles_dir().as_deref()).await?,
+    };
+    let mut rows = raw.into_iter().map(search_entry).collect::<Vec<_>>();
     rows.sort_by(|left, right| {
         (left.row.name.as_bytes(), left.row.scope)
             .cmp(&(right.row.name.as_bytes(), right.row.scope))
@@ -69,14 +73,20 @@ async fn catalog_entries() -> anyhow::Result<Vec<SearchEntry>> {
 }
 
 /// Catalog entries narrowed to one scope, or all of them.
-async fn scoped_entries(filter: Option<Scope>) -> anyhow::Result<Vec<SearchEntry>> {
-    let mut entries = catalog_entries().await?;
+async fn scoped_entries(
+    filter: Option<Scope>,
+    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+) -> anyhow::Result<Vec<SearchEntry>> {
+    let mut entries = catalog_entries(selection).await?;
     entries.retain(|entry| filter.is_none_or(|scope| entry.row.scope == scope.as_str()));
     Ok(entries)
 }
 
-pub(super) async fn list(filter: Option<Scope>) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter).await?;
+pub(super) async fn list(
+    filter: Option<Scope>,
+    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+) -> anyhow::Result<()> {
+    let entries = scoped_entries(filter, selection).await?;
     print_list_rows(entries.iter().map(|entry| &entry.row));
     Ok(())
 }
@@ -192,8 +202,12 @@ fn filter_search_entries<'a>(
 /// state `list` reports. When no metadata matches — a query naming a
 /// subcommand like `schema` rather than bundle metadata — every bundle in the
 /// searched scope prints instead and the fallback is explained on stderr.
-pub(super) async fn search(query: &str, filter: Option<Scope>) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter).await?;
+pub(super) async fn search(
+    query: &str,
+    filter: Option<Scope>,
+    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+) -> anyhow::Result<()> {
+    let entries = scoped_entries(filter, selection).await?;
     let (rows, fallback) = filter_search_entries(&entries, query)?;
     if fallback {
         eprintln!("hya: no bundle metadata matched `{query}`; listing every bundle instead");

@@ -2,11 +2,11 @@
 //! on the request right after their call, within 2 MiB.
 
 use hya_provider::Protocol;
-use hya_provider::test_support::tool_images::{
+use hya_provider_anthropic::AnthropicMessagesProtocol;
+use hya_provider_test_support::tool_images::{
     NOT_SHOWN, READ_TEXT, assert_images_follow_latest_tool_round, assert_not_sent_again,
     assert_tool_result_image_budget, continuing, read_image, text, tool,
 };
-use hya_provider_anthropic::AnthropicMessagesProtocol;
 use serde_json::json;
 
 #[test]

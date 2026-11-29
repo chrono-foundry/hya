@@ -900,3 +900,196 @@ async fn host_runtime_subtraits_and_extension_traits_dispatch_cleanly()
     .to_string();
     Ok(())
 }
+
+/// Map a Rust `std::any::type_name::<T>()` in `hya_proto` or `hya_bundle` to
+/// the `(crate_label, rel_src_path)` expected in `UPSTREAM_ABI_SOURCES`.
+fn module_source_for_type<T>(crate_root: &Path) -> (String, String) {
+    let full = std::any::type_name::<T>();
+    // Strip any generic parameter list before splitting module segments.
+    let base = full.split('<').next().unwrap_or(full);
+    let segments: Vec<&str> = base.split("::").collect();
+    assert!(
+        segments.len() >= 3,
+        "expected crate::module::Type path, got `{full}`"
+    );
+    let crate_label = segments[0].replace('_', "-");
+    let mod_segments = &segments[1..segments.len() - 1];
+    let direct = format!("{}.rs", mod_segments.join("/"));
+    let mod_rs = format!("{}/mod.rs", mod_segments.join("/"));
+    let src_dir = crate_root.join(&crate_label).join("src");
+    let rel = if src_dir.join(&direct).is_file() {
+        direct
+    } else if src_dir.join(&mod_rs).is_file() {
+        mod_rs
+    } else {
+        panic!(
+            "could not locate source file for `{full}` under {}",
+            src_dir.display()
+        );
+    };
+    (crate_label, rel)
+}
+
+#[test]
+fn upstream_abi_sources_cover_every_abi_boundary_type() {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or_else(|| panic!("CARGO_MANIFEST_DIR has no parent"));
+    let tracked: std::collections::BTreeSet<(&str, &str)> = hya_runtime_abi::UPSTREAM_ABI_SOURCES
+        .iter()
+        .copied()
+        .collect();
+
+    // Every `hya-proto` and `hya-bundle` type crossing Native ABI v2 (directly
+    // or transitively inside `Event`, `Envelope`, `Projection`, `Bundle`,
+    // `ToolCtx`, or `RewriteCtx`).
+    let required = [
+        module_source_for_type::<hya_proto::context::ReasoningReplayPolicy>(crates_dir),
+        module_source_for_type::<hya_proto::Event>(crates_dir),
+        module_source_for_type::<hya_proto::Envelope>(crates_dir),
+        module_source_for_type::<hya_proto::SessionId>(crates_dir),
+        module_source_for_type::<hya_proto::ActorClaim>(crates_dir),
+        module_source_for_type::<hya_proto::EventSeq>(crates_dir),
+        module_source_for_type::<hya_proto::Message>(crates_dir),
+        module_source_for_type::<hya_proto::Part>(crates_dir),
+        module_source_for_type::<hya_proto::FinishReason>(crates_dir),
+        module_source_for_type::<hya_proto::FinishCause>(crates_dir),
+        module_source_for_type::<hya_proto::TokenUsage>(crates_dir),
+        module_source_for_type::<hya_proto::ToolPartState>(crates_dir),
+        module_source_for_type::<hya_proto::UsagePurpose>(crates_dir),
+        module_source_for_type::<hya_proto::AgentName>(crates_dir),
+        module_source_for_type::<hya_proto::ModelRef>(crates_dir),
+        module_source_for_type::<hya_proto::ToolName>(crates_dir),
+        module_source_for_type::<hya_proto::ToolSchema>(crates_dir),
+        module_source_for_type::<hya_proto::ProjectChanges>(crates_dir),
+        module_source_for_type::<hya_proto::Projection>(crates_dir),
+        module_source_for_type::<hya_proto::SessionProjection>(crates_dir),
+        module_source_for_type::<hya_proto::MessageProjection>(crates_dir),
+        module_source_for_type::<hya_proto::PartProjection>(crates_dir),
+        module_source_for_type::<hya_proto::FileChange>(crates_dir),
+        module_source_for_type::<hya_proto::RevertProjection>(crates_dir),
+        module_source_for_type::<hya_proto::TodoItem>(crates_dir),
+        module_source_for_type::<hya_proto::tokens::TokenAccountingMode>(crates_dir),
+        module_source_for_type::<hya_proto::tokens::TokenSource>(crates_dir),
+        module_source_for_type::<hya_proto::SessionUsage>(crates_dir),
+        module_source_for_type::<hya_proto::MessageUsage>(crates_dir),
+        module_source_for_type::<hya_bundle::ApiMethod>(crates_dir),
+        module_source_for_type::<hya_bundle::ApiScope>(crates_dir),
+        module_source_for_type::<hya_bundle::CliCommand>(crates_dir),
+        module_source_for_type::<hya_bundle::Bundle>(crates_dir),
+        module_source_for_type::<hya_bundle::BundleIdentity>(crates_dir),
+        module_source_for_type::<hya_bundle::PreparedAgent>(crates_dir),
+    ];
+
+    for (krate, rel) in required {
+        assert!(
+            tracked.contains(&(krate.as_str(), rel.as_str())),
+            "ABI-crossing module ({krate}, {rel}) is missing from hya-runtime-abi/build.rs"
+        );
+    }
+}
+
+#[test]
+fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn collect_rel_rs(
+        root: &Path,
+        dir: &Path,
+        out: &mut Vec<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                collect_rel_rs(root, &path, out)?;
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let rel = path
+                    .strip_prefix(root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("CARGO_MANIFEST_DIR has no parent")?;
+    let tracked: std::collections::BTreeSet<(&str, &str)> = hya_runtime_abi::UPSTREAM_ABI_SOURCES
+        .iter()
+        .copied()
+        .collect();
+
+    // Documented host-only / non-ABI files excluded so edits to them do not
+    // invalidate `abi_digest_v2()` or trigger rebuilds of native bundles.
+    let non_abi_exclusions: std::collections::BTreeSet<(&str, &str)> = [
+        ("hya-proto", "bench.rs"),
+        ("hya-proto", "lib.rs"),
+        ("hya-proto", "projection/compaction.rs"),
+        ("hya-proto", "projection/extension.rs"),
+        ("hya-proto", "projection/helpers.rs"),
+        ("hya-proto", "projection/snapshot.rs"),
+        ("hya-proto", "projection/tests.rs"),
+        ("hya-proto", "title.rs"),
+        ("hya-proto", "workspace.rs"),
+        ("hya-bundle", "catalog.rs"),
+        ("hya-bundle", "error.rs"),
+        ("hya-bundle", "first_party.rs"),
+        ("hya-bundle", "hook.rs"),
+        ("hya-bundle", "lib.rs"),
+        ("hya-bundle", "package.rs"),
+        ("hya-bundle", "prepared.rs"),
+        ("hya-bundle", "prerequisites.rs"),
+        ("hya-bundle", "source.rs"),
+    ]
+    .into_iter()
+    .collect();
+
+    // Verify tracked and excluded sets are strictly disjoint.
+    for entry in &non_abi_exclusions {
+        assert!(
+            !tracked.contains(entry),
+            "file {entry:?} is both tracked in UPSTREAM_ABI_SOURCES and listed as non-ABI"
+        );
+    }
+
+    // Verify every tracked file exists on disk.
+    for (krate, rel) in &tracked {
+        let full = crates_dir.join(krate).join("src").join(rel);
+        assert!(
+            full.is_file(),
+            "tracked ABI source missing on disk: {}",
+            full.display()
+        );
+    }
+
+    // Verify every `.rs` file in `hya-proto/src` and `hya-bundle/src` is
+    // explicitly classified as either ABI-crossing or non-ABI, so a newly added
+    // file cannot silently escape ABI digest review.
+    for krate in ["hya-proto", "hya-bundle"] {
+        let src_dir = crates_dir.join(krate).join("src");
+        let mut files = Vec::new();
+        collect_rel_rs(&src_dir, &src_dir, &mut files)?;
+        files.sort();
+        for rel in files {
+            let key = (krate, rel.as_str());
+            assert!(
+                tracked.contains(&key) || non_abi_exclusions.contains(&key),
+                "unclassified source file {key:?}: add to hya-runtime-abi/build.rs if it defines ABI-crossing types, or document it in non_abi_exclusions"
+            );
+        }
+    }
+
+    // Sanity-check key non-ABI exclusions that frequently change on the host.
+    for excluded in [
+        ("hya-proto", "bench.rs"),
+        ("hya-proto", "projection/tests.rs"),
+        ("hya-bundle", "first_party.rs"),
+        ("hya-bundle", "package.rs"),
+        ("hya-bundle", "prepared.rs"),
+    ] {
+        assert!(!tracked.contains(&excluded));
+    }
+
+    Ok(())
+}

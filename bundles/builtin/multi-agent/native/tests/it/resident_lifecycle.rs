@@ -808,9 +808,9 @@ async fn actor_stream_deltas_execute_no_sql() {
     use hya_engine::{AgentSpec, CreateSession};
     use hya_proto::{AgentName, MessageId, ModelRef, SessionId, SessionKind};
     use hya_provider::{
-        Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider,
-        ProviderError, ProviderRouter,
+        Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     };
+    use hya_provider_test_support::{FakeProvider, FakeStep};
     use hya_store::{SessionStore, bench};
     use hya_tool::PermissionModel;
     use std::collections::BTreeMap;
@@ -953,6 +953,7 @@ async fn actor_stream_deltas_execute_no_sql() {
         }
     }
 
+    let _bench = bench::enable();
     let dir = std::env::temp_dir().join(format!("hya-m4-sql-{}", SessionId::new()));
     std::fs::create_dir(&dir).unwrap();
     let store = SessionStore::connect(dir.join("events.db").to_str().unwrap())

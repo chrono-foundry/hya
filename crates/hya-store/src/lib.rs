@@ -7,7 +7,7 @@
 //! NOTE: PRAGMAs (WAL etc.) are set via connect options, NOT a migration — `WAL`
 //! cannot run inside the transaction sqlx wraps migrations in.
 
-#[cfg(feature = "lifecycle-bench")]
+/// Runtime-gated lifecycle benchmark instrumentation (disabled by default).
 pub mod bench;
 
 mod bundle_claim;

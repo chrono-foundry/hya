@@ -88,7 +88,7 @@ fn listing(
 pub async fn listings(
     project_dir: Option<&Path>,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
-    let selection = hya_app::config::configured_builtin_bundles().map_err(failure)?;
+    let selection = hya_app::builtin_selection_for(false, None).map_err(failure)?;
     listings_for(project_dir, &selection).await
 }
 

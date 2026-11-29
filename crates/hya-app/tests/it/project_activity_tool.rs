@@ -16,7 +16,8 @@ use hya_proto::{
     AgentName, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId, SessionKind,
     ToolPartState,
 };
-use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::PermissionModel;
 use serde_json::{Value, json};

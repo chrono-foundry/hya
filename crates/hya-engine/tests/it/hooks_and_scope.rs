@@ -29,7 +29,8 @@ use hya_proto::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
     SessionKind, ToolName, ToolPartState, ToolSchema,
 };
-use hya_provider::{DevProvider, FakeProvider, FakeStep, ProviderRouter};
+use hya_provider::{DevProvider, ProviderRouter};
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::{
     Action, Decision, ExactSubject, GrantScope, InvocationPolicy, InvocationRule, Mode,

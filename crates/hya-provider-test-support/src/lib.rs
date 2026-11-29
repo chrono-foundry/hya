@@ -1,6 +1,6 @@
-//! Fixtures for protocol tests: local HTTP servers that capture requests,
-//! a stub protocol with any kind label, and the canonical decoding check
-//! every protocol must pass.
+//! Fixtures for provider and protocol tests: scripted providers, local HTTP
+//! servers that capture requests, stub protocols, and canonical decoding
+//! assertions.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -12,16 +12,21 @@ use hya_proto::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId,
     TokenUsage, ToolCallId, ToolName, ToolPartState,
 };
+use hya_provider::{
+    CompletionRequest, Decoder, OpenAiChatProtocol, Protocol, ProviderError, ProviderKindEntry,
+    ProviderKinds, ReasoningEffort, RetryConfig, RouteCredential,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
+/// Scripted provider fixtures ([`FakeProvider`], [`FakeStep`]).
+pub mod fake;
+/// Shared assertions for tool-result image replay and byte budgets.
 pub mod tool_images;
 
-use crate::{
-    CompletionRequest, Decoder, OpenAiChatProtocol, Protocol, ProviderError, ReasoningEffort,
-};
+pub use fake::{FakeProvider, FakeStep};
 
 /// One HTTP request a test server received.
 #[derive(Debug)]
@@ -164,13 +169,13 @@ pub fn stub_protocol(label: &str) -> Arc<dyn Protocol> {
 /// The core kinds plus a [`stub_protocol`] under each of `labels`, for tests
 /// that need kind labels whose bundles they cannot load.
 #[must_use]
-pub fn stub_kinds(labels: &[&str]) -> crate::ProviderKinds {
-    let mut kinds = crate::ProviderKinds::core();
+pub fn stub_kinds(labels: &[&str]) -> ProviderKinds {
+    let mut kinds = ProviderKinds::core();
     for label in labels {
         kinds
             .register(
                 "test",
-                crate::ProviderKindEntry {
+                ProviderKindEntry {
                     protocol: stub_protocol(label),
                     auth_flow: None,
                 },
@@ -377,17 +382,14 @@ pub fn json_ok(body: &str) -> String {
 
 /// A route credential with `token` and an optional account id.
 #[must_use]
-pub fn credential(token: &str, account_id: Option<&str>) -> Option<crate::RouteCredential> {
-    Some(crate::RouteCredential::new(
-        token,
-        account_id.map(str::to_string),
-    ))
+pub fn credential(token: &str, account_id: Option<&str>) -> Option<RouteCredential> {
+    Some(RouteCredential::new(token, account_id.map(str::to_string)))
 }
 
 /// A retry policy of `max_attempts` with millisecond backoff.
 #[must_use]
-pub fn fast_retry(max_attempts: usize) -> crate::RetryConfig {
-    crate::RetryConfig {
+pub fn fast_retry(max_attempts: usize) -> RetryConfig {
+    RetryConfig {
         max_attempts,
         backoff_base: Duration::from_millis(1),
         backoff_max: Duration::from_millis(5),

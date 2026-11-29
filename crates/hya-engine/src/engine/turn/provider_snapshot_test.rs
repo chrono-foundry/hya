@@ -2,9 +2,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use hya_proto::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider,
-    ProviderCatalogSnapshot, ProviderError, ProviderRouter,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderCatalogSnapshot, ProviderError,
+    ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};
 

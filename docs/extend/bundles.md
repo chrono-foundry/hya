@@ -308,3 +308,60 @@ Because Code Mode's `agent({ agent, prompt, title? })` routes through the core
 such as `task`), Code Mode scripts calling `agent({ agent: "hya-bare", prompt: "..." })`
 work identically with `example/mini-agents` installed under `hya --bare` as
 they do with `hya/multi-agent`.
+
+---
+
+## 7. Composable `hya-bare + bundles` Development Workflow
+
+When authoring or iterating on a bundle (first-party native ABI v2 or third-party `.hyabundle`), you do **not** need to compile all 17 first-party native bundle libraries every time you rebuild `hya`.
+
+### Introduction
+
+`hya-bare` (`cargo build-core`) compiles only `hya-backend --bin hya` with zero native bundle `.so` dependencies. Combined with `./scripts/hya-build` and `--bundles <SPEC>` / `HYA_BUILTIN_BUNDLES`, you can compose any minimal runtime shape — from pure `hya-bare`, to `hya-bare` + your custom installed bundle, to `hya-bare` + one or two first-party bundles (such as `workflow`, `tui`, and `provider-openai`).
+
+### Usage & worked examples
+
+**1. Developing a third-party or project bundle against `hya-bare`:**
+
+```sh
+# Compile only the core binary (0 native .so bundles)
+cargo build-core
+
+# Pack and install your bundle, then run on bare + your bundle
+./target/debug/hya bundle pack ./my-bundle /tmp/my-bundle.hyabundle
+./target/debug/hya bundle install -y /tmp/my-bundle.hyabundle
+./target/debug/hya --bare --model hya/offline exec "test my bundle"
+
+# Or add zero-compile static/TUI presets (`tui` = core-agents/skills/commands + basic-tui-components)
+./target/debug/hya --bundles tui
+```
+
+**2. Iterating on a first-party native bundle (e.g. `hya/workflow`):**
+
+```sh
+# Compiles ONLY hya + libhya_workflow.so (skips the other 16 native bundles)
+./scripts/hya-build workflow,tui
+
+# Run against that exact composed set (or pass --run directly to hya-build)
+./target/debug/hya --bundles workflow,tui workflow list
+./scripts/hya-build workflow,tui --run -- --model hya/offline exec "run workflow"
+```
+
+**3. Reusing same-ABI prebuilt libraries across worktrees:**
+
+If another checkout built all 17 native libraries on the same ABI v2 digest, point `HYA_PREBUILT_BUNDLES_DIR` at its `target/debug` directory while compiling only the single bundle you edited locally. Fresh local Cargo outputs always win over `HYA_PREBUILT_BUNDLES_DIR`, and `dlopen` enforces `abi_digest_v2()` parity on every loaded library:
+
+```sh
+./scripts/hya-build workflow
+HYA_PREBUILT_BUNDLES_DIR=/path/to/main/target/debug ./target/debug/hya --bundles full
+```
+
+### Interface summary
+
+| Mechanism | Purpose |
+| --- | --- |
+| `cargo build-core` | Compiles `hya-backend --bin hya` alone (`0` native `.so`s). |
+| `./scripts/hya-build <SPEC>` | Compiles `hya-backend --bin hya` plus only the native crates selected by `<SPEC>`, and prints/runs the matching `--bundles <SPEC>` invocation (`--bare`, `--all`, `--bundles`, `--profile`, `--release`, `--dry-run`, `--print-env`, `--run -- ...`). |
+| `hya --bundles <SPEC>` / `HYA_BUILTIN_BUNDLES` | Composes the runtime from `bare`, `full`, bundle names/IDs, presets (`static`/`presets`, `tui`, `providers`), and negations (`-<name>`), with automatic prerequisite closure. See **[CLI Reference](../reference/cli.md#built-in-bundle-selection---bundles)**. |
+| `HYA_PREBUILT_BUNDLES_DIR` | `:`-separated fallback directories for same-ABI prebuilt native libraries (checked after local Cargo outputs, before staged `.hyabundle` packages). |
+| `HYA_DEV_SKIP_MISSING_BUNDLES=1` | Dev-only opt-in (ignored in installed `<prefix>/bin/` layouts) to warn and skip unbuilt native engine bundles instead of failing closed. |

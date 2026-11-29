@@ -19,9 +19,10 @@ use hya_proto::{
     Projection, Role, SessionId, ToolPartState,
 };
 use hya_provider::{
-    Capabilities, CompactedWindow, CompletionRequest, EventStream, FakeProvider, FakeStep,
-    Provider, ProviderError, ProviderRouter,
+    Capabilities, CompactedWindow, CompletionRequest, EventStream, Provider, ProviderError,
+    ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::{Value, json};

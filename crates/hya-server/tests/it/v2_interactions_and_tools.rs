@@ -17,9 +17,9 @@ use hya_proto::{
     PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-    ProviderRouter,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::router;
 use hya_store::{SavedPermission, SessionStore};
 use hya_tool::interaction::{

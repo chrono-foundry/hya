@@ -51,9 +51,10 @@ use hya_proto::{
     PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-    ProviderRouter, ReasoningEffort,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    ReasoningEffort,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::{OwnerRunId, SessionStore, StoreError, StoreHealth};
 use hya_tool::{
     Action, AgentDef, Mode, PermissionPlane, PermissionRules, ResolvedTool, Rule,

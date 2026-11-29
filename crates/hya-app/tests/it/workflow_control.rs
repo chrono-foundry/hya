@@ -250,9 +250,9 @@ async fn run_is_idempotent_by_tool_operation_and_rejects_changed_inputs() {
     )
     .unwrap();
 
-    let provider = hya_provider::FakeProvider::scripted(vec![hya_provider::FakeStep::Text(
-        "DELIVERED".into(),
-    )]);
+    let provider = hya_provider_test_support::FakeProvider::scripted(vec![
+        hya_provider_test_support::FakeStep::Text("DELIVERED".into()),
+    ]);
     let live_router = hya_provider::ProviderRouter::new().with(Arc::new(provider));
     let agent = agent_with_model("fake/model", None);
     let mut built = build_session_engine(

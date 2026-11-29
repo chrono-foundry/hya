@@ -26,9 +26,6 @@ pub mod catalog_discovery;
 pub mod compact;
 /// Offline echo provider for local/dev runs without API keys.
 pub mod dev;
-/// Scripted provider fixtures, available with the Cargo feature test-support.
-#[cfg(any(test, feature = "test-support", feature = "legacy-fake-provider"))]
-pub mod fake;
 /// Generic HTTP+SSE driver shared by every protocol.
 pub mod http;
 /// Registered provider kinds by config label.
@@ -43,9 +40,6 @@ pub mod openai;
 pub mod router;
 /// Classification of in-stream error frames.
 pub mod stream_error;
-/// Test servers and fixtures for protocol tests (feature `test-support`).
-#[cfg(feature = "test-support")]
-pub mod test_support;
 /// Helpers for encoding stored tool parts into provider wire formats.
 pub mod wire;
 
@@ -67,9 +61,6 @@ pub use compact::{
     parse_responses_compact_items,
 };
 pub use dev::DevProvider;
-#[cfg(any(test, feature = "test-support", feature = "legacy-fake-provider"))]
-#[allow(deprecated)]
-pub use fake::{FakeProvider, FakeStep};
 pub use http::{AuthRefresher, BearerResolver, HttpProvider, ModelLimitOverride, RetryConfig};
 pub use kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds};
 pub use oauth::{

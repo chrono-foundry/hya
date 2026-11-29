@@ -16,7 +16,7 @@ use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
 use hya_engine::TurnBinding;
 use hya_proto::{FinishReason, ModelRef};
-use hya_provider::{FakeProvider, FakeStep};
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::{
     AgentModelControl, AgentModelControlError, AgentModelControlFuture, AgentModelIdentity,
     AgentModelState, AppState, BundleControl, BundleControlFuture, BundleListing, ProviderChange,

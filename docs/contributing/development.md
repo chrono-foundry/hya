@@ -26,6 +26,76 @@ cargo build-hya
 
 ---
 
+## 1a. Composable Dev Builds (`hya-bare` + On-Demand Bundles)
+
+Hya ships 17 first-party native ABI v2 `cdylib` bundles plus 4 static/TUI-only bundles under `bundles/builtin/`. Compiling all 17 native libraries with `cargo build-hya` is only necessary when you want the complete `hya-full` surface. During day-to-day development you can build **`hya-bare` alone** or compose **`hya-bare` + only the bundle(s) you are working on** — keeping incremental link times and disk usage small.
+
+### Usage & worked examples
+
+- **Core binary only (`0` native `.so` libraries):**
+  ```sh
+  cargo build-core
+  # or: ./scripts/hya-build --bare
+  ./target/debug/hya --bare --model hya/offline exec "hello"
+  ```
+- **Compose `hya-bare` + specific native & static bundles:**
+  ```sh
+  # Build only hya + libhya_workflow.so + libhya_provider_openai.so
+  # (static/TUI-only bundles like `tui` need zero Rust compilation)
+  ./scripts/hya-build --bundles workflow,tui,provider-openai
+
+  # Run with the exact matching bundle selection:
+  ./target/debug/hya --bundles workflow,tui,provider-openai
+
+  # Or build and launch in one step (arguments after `--` go to `hya`):
+  ./scripts/hya-build workflow,tui --run -- --model hya/offline exec "hello"
+
+  # Or export HYA_BUILTIN_BUNDLES into your shell:
+  eval "$(./scripts/hya-build --print-env workflow,tui)"
+  ./target/debug/hya workflow list
+  ```
+- **Build everything (all 17 native bundles):**
+  ```sh
+  ./scripts/hya-build --all
+  # Equivalent to: cargo build-hya
+  ```
+- **Inspect the resolved Cargo command without compiling (`--dry-run`):**
+  ```sh
+  ./scripts/hya-build --dry-run full,-network,-multi-agent
+  ```
+- **Reuse prebuilt same-ABI libraries from another worktree or directory (`HYA_PREBUILT_BUNDLES_DIR`):**
+  ```sh
+  # Fresh local Cargo outputs in `target/debug/` still take priority;
+  # unbuilt bundles fall back to the `:`-separated directories below.
+  # Every loaded library still passes `hya_native_abi_v2` digest checks.
+  HYA_PREBUILT_BUNDLES_DIR=/path/to/main-worktree/target/debug \
+    ./target/debug/hya --bundles full
+  ```
+- **Dev-only opt-in to skip missing native libraries (`HYA_DEV_SKIP_MISSING_BUNDLES=1`):**
+  Default startup is **strictly fail-closed** when an enabled native bundle library is missing. In non-installed Cargo dev layouts (never honored when running from `<prefix>/bin/hya`), setting `HYA_DEV_SKIP_MISSING_BUNDLES=1` logs a warning and skips unbuilt native bundles individually while still failing hard on ABI mismatches or registration errors:
+  ```sh
+  HYA_DEV_SKIP_MISSING_BUNDLES=1 ./target/debug/hya --model hya/offline exec "hello"
+  ```
+- **Dev build profiles (`[profile.dev]` vs `--profile dev-full`):**
+  The workspace `[profile.dev]` uses slim debuginfo (`debug = "line-tables-only"`, `split-debuginfo = "unpacked"`, `debug = 0` for third-party dependencies and build-overrides) for fast links and small `target/` footprints while preserving full Rust backtraces. When you need full DWARF variable inspection in `gdb`/`lldb`, pass `--profile dev-full`:
+  ```sh
+  ./scripts/hya-build --profile dev-full workflow
+  cargo build --profile dev-full -p hya-backend --bin hya
+  ```
+
+### Interface reference
+
+| Surface | Contract |
+| --- | --- |
+| Cargo alias `cargo build-core` | `cargo build -p hya-backend --bin hya` (defined in `.cargo/config.toml`; leaves `cargo build-hya` untouched). |
+| Script `./scripts/hya-build` | Python 3 stdlib executable: `[BUNDLES...] [--bare \| --all \| --bundles <SPEC>] [--release \| --profile <NAME>] [--dry-run] [--print-env] [--run -- <HYA_ARGS...>]`. Dynamically reads `bundles/builtin/*/bundle.yaml` and `native/Cargo.toml`. |
+| Global flag `--bundles <SPEC>` | Supported across all `hya` commands and daemon auto-start. Grammar, presets (`static`, `presets`, `tui`, `providers`), negation (`-<name>`), prerequisite closure, and precedence are specified in **[CLI Reference](../reference/cli.md#global-options)**. |
+| `HYA_BUILTIN_BUNDLES` | Same `<SPEC>` grammar as `--bundles`. Precedence: `--bare` / `--bundles` > `HYA_BUILTIN_BUNDLES` > `config.yaml` `bundles.builtin`. |
+| `HYA_PREBUILT_BUNDLES_DIR` | `:`-separated directories searched after fresh local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and before staged `.hyabundle` packages. Subject to lockstep `abi_digest_v2()` verification. |
+| `HYA_DEV_SKIP_MISSING_BUNDLES` | `1` or `true` (non-installed Cargo dev layouts only; ignored in `<prefix>/bin/`). Skips `AbiError::DisabledOrMissing` per engine native bundle with a `WARN` log. |
+
+---
+
 ## 2. Core codebase rules
 
 1. **No panics in library crates (`unwrap_used` / `expect_used` denied):** Workspace Clippy lints forbid `.unwrap()` and `.expect()` in library code. Return typed errors (`StoreError`, `CoreError`, `ToolError`, `ProviderError`) instead of crashing the daemon. Binaries and tests may allow them locally where appropriate.

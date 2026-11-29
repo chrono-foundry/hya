@@ -49,8 +49,8 @@ semver = "1"
 hya-bundle-prepare = { workspace = true }
 uuid = { workspace = true }
 hya-api = { workspace = true }
-hya-provider = { workspace = true, features = ["test-support"] }
-libsqlite3-sys = "=0.30.1"
+hya-provider-test-support = { workspace = true }
+libsqlite3-sys = { version = "=0.30.1", default-features = false }
 tonic = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }

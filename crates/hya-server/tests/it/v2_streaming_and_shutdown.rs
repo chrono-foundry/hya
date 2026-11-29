@@ -15,9 +15,9 @@ use hya_api::v2 as pb;
 use hya_engine::{EventBus, SessionEngine};
 use hya_proto::{Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage};
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-    ProviderRouter,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::{AppState, ShutdownReason, V2Grpc, build, router};
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};

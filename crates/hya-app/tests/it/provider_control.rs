@@ -252,7 +252,7 @@ async fn provider_list_carries_registered_kinds_without_aliases() {
             .register(
                 "test/bundle",
                 hya_provider::ProviderKindEntry {
-                    protocol: hya_provider::test_support::stub_protocol(label),
+                    protocol: hya_provider_test_support::stub_protocol(label),
                     auth_flow,
                 },
             )

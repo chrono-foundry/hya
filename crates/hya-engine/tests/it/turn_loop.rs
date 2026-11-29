@@ -20,9 +20,9 @@ use hya_proto::{
     TodoStatus, TokenUsage, ToolPartState,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-    ProviderRouter,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::json;

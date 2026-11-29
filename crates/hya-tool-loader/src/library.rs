@@ -301,18 +301,71 @@ fn build_unit_libraries(
     libraries.into_iter().map(|(_, library)| library).collect()
 }
 
+/// Environment variable listing one or more `:`-separated directories of
+/// prebuilt native bundle shared libraries to search as a fallback after fresh
+/// local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and before
+/// staged `.hyabundle` packages.
+///
+/// Every candidate library still passes `hya_native_abi_v2` lockstep ABI digest
+/// verification during `dlopen`, so stale or mismatched libraries are rejected.
+pub const PREBUILT_BUNDLES_DIR_ENV: &str = "HYA_PREBUILT_BUNDLES_DIR";
+
+/// Search `dirs` (from [`PREBUILT_BUNDLES_DIR_ENV`]) for `filename`, accepting
+/// either a flat library directory or a Cargo profile directory (`deps/` or
+/// `build/<pkg>/<unit>/out/`).
+#[cfg(unix)]
+fn prebuilt_libraries(
+    dirs: &[std::path::PathBuf],
+    filename: &str,
+    stem: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for candidate in [dir.join(filename), dir.join("deps").join(filename)]
+            .into_iter()
+            .filter(|path| path.is_file())
+            .chain(build_unit_libraries(dir, filename, stem))
+        {
+            if !found.contains(&candidate) {
+                found.push(candidate);
+            }
+        }
+    }
+    found
+}
+
 /// Choose the lockstep library to load for one bundle.
 ///
 /// A Cargo build leaves the library it just linked in `deps/` or in a build
 /// unit (and may uplift a copy beside the executable). That library matches
 /// the running host, while a package staged under `bundles/` can be stale and
-/// is costly to verify in unoptimized builds. Installed layouts carry no
-/// adjacent library, so they load the verified package beside `bin/`.
+/// is costly to verify in unoptimized builds. When no fresh local library is
+/// present, [`PREBUILT_BUNDLES_DIR_ENV`] (one or more `:`-separated
+/// directories) is searched next; `dlopen` still verifies the lockstep ABI
+/// digest. Installed layouts carry no adjacent library, so they load the
+/// verified package beside `bin/`.
 #[cfg(unix)]
 pub(crate) fn library_source(
     parent: &std::path::Path,
     filename: &str,
     stem: &str,
+) -> Option<LibrarySource> {
+    let prebuilt_dirs = std::env::var_os(PREBUILT_BUNDLES_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+        .unwrap_or_default();
+    library_source_with_prebuilt(parent, filename, stem, &prebuilt_dirs)
+}
+
+#[cfg(unix)]
+fn library_source_with_prebuilt(
+    parent: &std::path::Path,
+    filename: &str,
+    stem: &str,
+    prebuilt_dirs: &[std::path::PathBuf],
 ) -> Option<LibrarySource> {
     let mut local = [parent.join("deps").join(filename), parent.join(filename)]
         .into_iter()
@@ -322,6 +375,10 @@ pub(crate) fn library_source(
     local.extend(build_unit_libraries(parent, filename, stem));
     if !local.is_empty() {
         return Some(LibrarySource::Local(local));
+    }
+    let prebuilt = prebuilt_libraries(prebuilt_dirs, filename, stem);
+    if !prebuilt.is_empty() {
+        return Some(LibrarySource::Local(prebuilt));
     }
     let package =
         native_package_directory(parent).join(format!("{}.hyabundle", stem.replace('_', "-")));
@@ -623,6 +680,88 @@ mod tests {
                 parent.display()
             );
         }
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn prebuilt_bundles_dir_falls_back_after_local_and_before_staged_package() -> std::io::Result<()>
+    {
+        let root = std::env::temp_dir().join(format!(
+            "hya-native-library-prebuilt-{}",
+            std::process::id()
+        ));
+        let debug = root.join("target/debug");
+        let bundles = debug.join("bundles");
+        let prebuilt_first = root.join("prebuilt-1");
+        let prebuilt_second = root.join("prebuilt-2/deps");
+        std::fs::create_dir_all(debug.join("deps"))?;
+        std::fs::create_dir_all(&bundles)?;
+        std::fs::create_dir_all(&prebuilt_first)?;
+        std::fs::create_dir_all(&prebuilt_second)?;
+
+        let staged = bundles.join("hya-demo-tools.hyabundle");
+        std::fs::write(&staged, b"staged")?;
+        let prebuilt_a = prebuilt_first.join("libhya_demo_tools.so");
+        let prebuilt_b = prebuilt_second.join("libhya_demo_tools.so");
+        std::fs::write(&prebuilt_a, b"prebuilt-a")?;
+        std::fs::write(&prebuilt_b, b"prebuilt-b")?;
+
+        // No fresh local build: falls back to prebuilt directories in order,
+        // taking precedence over the staged `.hyabundle` package.
+        let dirs = vec![prebuilt_first.clone(), root.join("prebuilt-2")];
+        assert_eq!(
+            super::library_source_with_prebuilt(
+                &debug,
+                "libhya_demo_tools.so",
+                "hya_demo_tools",
+                &dirs,
+            ),
+            Some(super::LibrarySource::Local(vec![
+                prebuilt_a.clone(),
+                prebuilt_b.clone(),
+            ]))
+        );
+
+        // When only the second directory has the library, it is still found
+        // (including Cargo `deps/` layout inside the prebuilt dir).
+        std::fs::remove_file(&prebuilt_a)?;
+        assert_eq!(
+            super::library_source_with_prebuilt(
+                &debug,
+                "libhya_demo_tools.so",
+                "hya_demo_tools",
+                &dirs,
+            ),
+            Some(super::LibrarySource::Local(vec![prebuilt_b]))
+        );
+
+        // Fresh local Cargo build always wins over prebuilt fallback.
+        let fresh = debug.join("deps/libhya_demo_tools.so");
+        std::fs::write(&fresh, b"fresh")?;
+        assert_eq!(
+            super::library_source_with_prebuilt(
+                &debug,
+                "libhya_demo_tools.so",
+                "hya_demo_tools",
+                &dirs,
+            ),
+            Some(super::LibrarySource::Local(vec![fresh]))
+        );
+
+        // Without local or prebuilt libraries, falls back to staged package.
+        let empty = root.join("prebuilt-empty");
+        std::fs::create_dir_all(&empty)?;
+        std::fs::remove_file(debug.join("deps/libhya_demo_tools.so"))?;
+        assert_eq!(
+            super::library_source_with_prebuilt(
+                &debug,
+                "libhya_demo_tools.so",
+                "hya_demo_tools",
+                &[empty],
+            ),
+            Some(super::LibrarySource::Package(staged))
+        );
+
         std::fs::remove_dir_all(root)
     }
 }

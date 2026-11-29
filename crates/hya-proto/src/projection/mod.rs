@@ -27,10 +27,11 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-#[cfg(feature = "lifecycle-bench")]
 impl Clone for Projection {
     fn clone(&self) -> Self {
-        crate::bench::projection_clone(self);
+        if crate::bench::is_enabled() {
+            crate::bench::projection_clone(self);
+        }
         Self {
             session: self.session.clone(),
             extensions: self.extensions.clone(),
@@ -40,7 +41,6 @@ impl Clone for Projection {
 }
 
 /// Full folded view: one session transcript plus per-bundle extension state.
-#[cfg_attr(not(feature = "lifecycle-bench"), derive(Clone))]
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Projection {
     /// Session transcript and metadata.

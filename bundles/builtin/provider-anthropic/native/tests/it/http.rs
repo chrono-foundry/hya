@@ -10,14 +10,14 @@ use hya_proto::{
     AgentName, Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolCallId, ToolName,
     ToolPartState, ToolSchema,
 };
-use hya_provider::test_support::{
-    catalog_headers, credential, fast_retry, request as req, sse_ok, start_scripted_server,
-};
 use hya_provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, Protocol, Provider as _,
     ProviderError, ReasoningEffort, discover_models,
 };
 use hya_provider_anthropic::AnthropicMessagesProtocol;
+use hya_provider_test_support::{
+    catalog_headers, credential, fast_retry, request as req, sse_ok, start_scripted_server,
+};
 use serde_json::{Value, json};
 
 fn route(
