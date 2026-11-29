@@ -1,4 +1,4 @@
-//! Release staging of the twenty trusted first-party bundle packages.
+//! Release staging of the twenty-one trusted first-party bundle packages.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
