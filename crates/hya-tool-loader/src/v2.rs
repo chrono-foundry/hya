@@ -354,6 +354,10 @@ impl UriSchemaHandler for UriSchemaHandlerAdapter {
         self.inner.scheme()
     }
 
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
     fn writable(&self) -> bool {
         self.inner.writable()
     }

@@ -302,6 +302,10 @@ impl UriSchemaHandler for TestV2UriHandler {
         "channel"
     }
 
+    fn description(&self) -> &str {
+        "fixture channels"
+    }
+
     fn writable(&self) -> bool {
         true
     }

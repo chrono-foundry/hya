@@ -950,6 +950,10 @@ pub trait UriSchemaHandler: Send + Sync {
     /// URI scheme token before `://` (e.g. `"channel"`).
     fn scheme(&self) -> &str;
 
+    /// Model-facing description of this scheme's URIs: what they name and
+    /// their forms. The host lists it in a `read` that serves only URIs.
+    fn description(&self) -> &str;
+
     /// Whether writes through [`UriSchemaHandler::write`] are permitted.
     fn writable(&self) -> bool {
         false

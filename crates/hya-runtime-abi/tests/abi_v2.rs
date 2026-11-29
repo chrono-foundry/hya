@@ -664,6 +664,10 @@ impl UriSchemaHandler for MacroUri {
         "macro"
     }
 
+    fn description(&self) -> &str {
+        "macro test resources"
+    }
+
     async fn read(&self, _ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError> {
         Ok(UriContent {
             body: uri.to_string(),

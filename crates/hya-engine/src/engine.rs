@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -487,17 +487,26 @@ impl SessionEngine {
         runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
     ) -> Self {
         let mut schemas = self.schemas.clear_uri_handlers();
+        let mut described = BTreeMap::new();
         for handler in handlers {
+            let scheme = (
+                handler.scheme().to_owned(),
+                handler.description().to_owned(),
+            );
             let adapted =
                 hya_runtime_abi::adapt_uri_schema_handler(handler, Some(Arc::clone(&runtime)));
             match schemas.clone().with_uri_handler(adapted) {
-                Ok(updated) => schemas = updated,
+                Ok(updated) => {
+                    schemas = updated;
+                    described.insert(scheme.0, scheme.1);
+                }
                 Err(error) => {
                     tracing::warn!(%error, "skipping duplicate or protected ABI v2 URI handler");
                 }
             }
         }
         self.schemas = schemas;
+        self.runtime.set_uri_schemes(described);
         self
     }
 

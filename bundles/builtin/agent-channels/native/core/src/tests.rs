@@ -36,8 +36,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AgentChannelsBundleApiHandler, AgentChannelsProjectionReducer, AgentChannelsService,
-    ChannelPolicy, ChannelReadTool, ChannelUriSchemaHandler, ListChannelTool, SendTool,
-    UnreadMailSteerHook, append_steer_notice, decode_channels_projection, parse_channel_uri,
+    ChannelPolicy, ChannelUriSchemaHandler, ListChannelTool, SendTool, UnreadMailSteerHook,
+    append_steer_notice, decode_channels_projection, parse_channel_uri,
 };
 
 /// One `stage_extension_event` call; the test plays the host's commit.
@@ -1278,37 +1278,6 @@ fn channel_read_tool_uri_parser_and_policy_helpers() {
 
     // Verify default policy from empty catalog (loads first-party defaults if available).
     let _ = ChannelPolicy::from_bundle_catalog(&BundleCatalog::from_prepared(&[]).unwrap());
-
-    // Verify ChannelReadTool accepts `#` and `channel://` and rejects file paths.
-    struct Echo;
-    #[async_trait]
-    impl Tool for Echo {
-        fn name(&self) -> &str {
-            "read"
-        }
-        fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: ToolName::new("read"),
-                description: String::new(),
-                input_schema: json!({}),
-                output_schema: None,
-            }
-        }
-        async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            Ok(input["path"].clone())
-        }
-    }
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let tool = ChannelReadTool::new(Arc::new(Echo));
-    let ctx = tool_ctx(SessionId::new());
-    let out = rt
-        .block_on(tool.execute(&ctx, json!({"path": "#DM-12345678"})))
-        .unwrap();
-    assert_eq!(out, "channel://#DM-12345678");
-    assert!(
-        rt.block_on(tool.execute(&ctx, json!({"path": "src/lib.rs"})))
-            .is_err()
-    );
 }
 
 /// A registered root and child with no channels yet.

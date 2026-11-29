@@ -205,7 +205,7 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 - **Usage & configuration:**
   - Loaded by default in `profile: full`; disable with `bundles.builtin.disable: [hya/agent-channels]` or `--bare` to omit team channels, `channel://` resolution, and unread-mail steering.
-  - Agents read channel history through the standard `read` tool (`read channel://<id>` or `read channel://<id>?last=N`, or `read channel://<member-handle>` for a DM alias). Because `ChannelUriSchemaHandler` registers directly on `HandleRouter`, `channel://` reads work identically whether `hya/hashline` `read` or standard `hya-bare` `read` is active.
+  - Agents read channel history through the standard `read` tool (`read channel://<id>` or `read channel://<id>?last=N`, or `read channel://<member-handle>` for a DM alias). Because `ChannelUriSchemaHandler` registers directly on `HandleRouter`, `channel://` reads work identically whether `hya/hashline` `read` or standard `hya-bare` `read` is active. An agent whose view has no `read` still gets one that serves only the registered URI schemes (no file access); its description lists each scheme with the handler's own description.
   - Example:
     ```json
     { "tool": "send", "input": { "channel": "main/scout-1", "body": "check crates/hya-engine" } }

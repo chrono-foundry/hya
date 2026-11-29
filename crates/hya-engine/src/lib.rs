@@ -40,7 +40,6 @@ pub mod category;
 /// Trusted defaults and restrictive bundle policy for runtime channels.
 pub mod channel_policy;
 /// Mail-only `read` for views without file reading while `hya/agent-channels` is loaded.
-pub(crate) use hya_agent_channels_core::coordination;
 /// Effective reasoning effort resolution shared by request and display layers.
 pub mod effort;
 /// Session engine, agent specs, and turn admission.

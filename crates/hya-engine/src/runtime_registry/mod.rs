@@ -109,6 +109,8 @@ pub struct RuntimeRegistry {
     session_sources: Mutex<HashMap<hya_proto::SessionId, SessionSources>>,
     source_owners: Mutex<Vec<Weak<dyn RuntimeSourceOwner>>>,
     native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
+    /// Native URI schemes the engine's `read` resolves (scheme → description).
+    uri_schemes: RwLock<Arc<BTreeMap<String, String>>>,
 }
 
 struct SessionSources {
@@ -331,6 +333,7 @@ impl RuntimeRegistry {
             session_sources: Default::default(),
             source_owners: Mutex::new(Vec::new()),
             native_bundle_apis,
+            uri_schemes: RwLock::default(),
         }
     }
 
@@ -479,6 +482,12 @@ impl RuntimeRegistry {
                 scope: scope.clone(),
                 project_bundle_dirs,
                 bundle_efforts,
+                uri_schemes: Arc::clone(
+                    &self
+                        .uri_schemes
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
                 resource_selections: Default::default(),
             }),
         })
@@ -700,6 +709,15 @@ impl RuntimeRegistry {
     /// Model-facing tool schemas from this snapshot or view.
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.active().tools.schemas()
+    }
+
+    /// Replace the native URI schemes (scheme → model-facing description)
+    /// that bindings made from now on see.
+    pub fn set_uri_schemes(&self, schemes: BTreeMap<String, String>) {
+        *self
+            .uri_schemes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(schemes);
     }
 
     /// Register ABI v2 native [`NativeBundleApiHandler`](hya_runtime_abi::NativeBundleApiHandler)

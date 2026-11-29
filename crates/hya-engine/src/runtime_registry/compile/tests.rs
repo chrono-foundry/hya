@@ -392,7 +392,15 @@ fn compile_bundle_agent(
     if let Ok(multi_agent) = hya_bundle::first_party_bundle("hya/multi-agent") {
         bundles.extend(multi_agent.bundles().iter().cloned());
     }
+    // `hya/agent-channels` registers `channel://` with its tools.
+    let channels = tools.get("list_channel").is_some();
     let reg = reg_with(tools, catalog_from(&bundles));
+    if channels {
+        reg.set_uri_schemes(BTreeMap::from([(
+            "channel".to_owned(),
+            "team mail history.".to_owned(),
+        )]));
+    }
     compile_on(&bind(&reg), &id, None)
 }
 

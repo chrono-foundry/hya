@@ -513,6 +513,10 @@ impl UriSchemaHandler for MemorySchemeHandler {
         &self.scheme
     }
 
+    fn description(&self) -> &str {
+        "in-memory test resources"
+    }
+
     fn writable(&self) -> bool {
         self.writable
     }

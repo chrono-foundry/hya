@@ -2,6 +2,7 @@ use super::*;
 
 mod candidates;
 mod names;
+mod uri_read;
 
 use super::super::prompt::*;
 use candidates::*;
@@ -653,26 +654,24 @@ impl TurnBinding {
 
         let mut tools = self.with_scheme_dispatch(tools);
         let mut schemas = schemas;
-        // Coordination: with the channel family loaded, every agent can read
-        // its mail. A view without its own `read` gets a mail-only `read`
-        // (never file access); injected after scheme dispatch so no external
+        // A view without its own `read` still reads the registered native URI
+        // schemes (never files); injected after scheme dispatch so no tool
         // scheme can reach through it.
-        if partitions.tool.contains_key(&harness_id(
-            "tool",
-            crate::coordination::CHANNEL_MARKER_TOOL,
-        )) && !selected.tool.contains(&harness_id("tool", "read"))
+        if !self.place.uri_schemes.is_empty()
+            && !selected.tool.contains(&harness_id("tool", "read"))
             && !tools.contains_key("read")
             && let Some(ResourceCandidate::HarnessTool { resolved, .. }) =
                 partitions.tool.get(&harness_id("tool", "read"))
         {
-            let channel_read: Arc<dyn Tool> = Arc::new(crate::coordination::ChannelReadTool::new(
+            let uri_read: Arc<dyn Tool> = Arc::new(uri_read::UriReadTool::new(
                 Arc::clone(&resolved.tool),
+                Arc::clone(&self.place.uri_schemes),
             ));
-            schemas.push(channel_read.schema());
+            schemas.push(uri_read.schema());
             tools.insert(
                 "read".to_string(),
                 ResolvedTool {
-                    tool: channel_read,
+                    tool: uri_read,
                     permission: resolved.permission,
                 },
             );

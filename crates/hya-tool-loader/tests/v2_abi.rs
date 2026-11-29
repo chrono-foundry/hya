@@ -709,6 +709,10 @@ async fn cdylib_v2_registration_runtime_bridge_and_host_dispatch()
     assert_eq!(ext_state, json!({"count": 1, "kinds": ["started"]}));
 
     // UriSchemaHandler
+    assert_eq!(
+        regs.uri_schema_handlers[0].description(),
+        "fixture channels"
+    );
     let uri_ctx = UriResolveCtx {
         session: Some(session),
         actor_claim: None,

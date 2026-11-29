@@ -142,6 +142,10 @@ mod tests {
             self.scheme
         }
 
+        fn description(&self) -> &str {
+            "test resources"
+        }
+
         fn writable(&self) -> bool {
             self.writable
         }
