@@ -25,8 +25,9 @@
 //! | revive | 7031 -> 6252 | 642 -> 450 | 1474 -> 1474 | the mail that wakes a member commits in its revival's batch, plus the wake batching of `spawn` |
 //!
 //! Statements are the median of five runs. Transactions and events must match exactly;
-//! statements may drift by `2 + N/16`, and by 2·N on the rows that end while woken members still
-//! read (`revive`, and `spawn` merged into the following `work`); bytes by `3·(N+1)`.
+//! statements may drift by `2 + N/16`, and by `4 + N/2` on the rows that end while woken members
+//! still read (`revive`, and `spawn` merged into the following `work`; 27 runs drifted at most 1, 9,
+//! and 21 at N=1, 16, 64), which stays under one statement per member; bytes by `3·(N+1)`.
 use anyhow::{Context, bail};
 use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
@@ -524,7 +525,7 @@ fn merge_spawn_statements(rows: &mut [Row]) -> Vec<bool> {
 
 /// `racing` rows (`revive`, and `spawn` merged into the following `work`) end while woken
 /// members still read: how many of those reads land inside varies run to run, so their
-/// statements may drift by 2·N.
+/// statements may drift by `4 + N/2`, below the N of one more statement per member.
 fn check_row(actual: &Row, expected: &Row, racing: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         (actual.n, &actual.scenario, &actual.phase)
@@ -538,7 +539,7 @@ fn check_row(actual: &Row, expected: &Row, racing: bool) -> anyhow::Result<()> {
             .with_context(|| format!("missing metric {metric}"))?;
         let n = actual.n as u64;
         let tolerance = match metric.as_str() {
-            "statements" if racing => 2 * n,
+            "statements" if racing => 4 + n / 2,
             "statements" => 2 + n / 16,
             "bytes" => 3 * (n + 1),
             _ => 0,
@@ -637,9 +638,9 @@ mod tests {
             (1, false, 2),
             (16, false, 3),
             (64, false, 6),
-            (1, true, 2),
-            (16, true, 32),
-            (64, true, 128),
+            (1, true, 4),
+            (16, true, 12),
+            (64, true, 36),
         ] {
             let expected = Row {
                 scenario: "B".into(),
@@ -677,9 +678,9 @@ mod tests {
             },
         ];
         let expected = rows.clone();
-        rows[0].counts.insert("statements".into(), 870);
+        rows[0].counts.insert("statements".into(), 888);
         check(&rows, expected.clone())?;
-        rows[0].counts.insert("statements".into(), 867);
+        rows[0].counts.insert("statements".into(), 887);
         assert!(check(&rows, expected).is_err());
         Ok(())
     }
