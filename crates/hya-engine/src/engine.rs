@@ -47,6 +47,7 @@ use agent_binding::{agent_roster, agent_with_bound_skills};
 pub(crate) use agent_binding::{
     agent_with_guidance_layer, effective_agent_for_binding_with_sidecar_tools,
 };
+pub use host_runtime::StoreHostAdapter;
 pub use model_probe::{MODEL_PROBE_PROMPT, ModelProbeReply};
 pub use models::ProviderSnapshot;
 use models::{ProviderSnapshots, TurnEffortFallback};
@@ -54,6 +55,7 @@ pub use scope_binding::RuntimeCatalogRefresh;
 pub use session_state::CreateSession;
 pub(crate) use session_state::projection_workdir;
 use session_state::session_workdir;
+pub use shell::{ClaimedUserTool, ShellTurnOutcome};
 pub use side_call::SideCallOptions;
 pub use turn::{
     DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
@@ -144,6 +146,8 @@ pub struct SessionEngine {
     turn_gate: Arc<turn_gate::TurnGate>,
     /// Per-retry backoff schedule for transient/interrupted provider rounds.
     round_retry_waits: &'static [Duration],
+    /// Off-thread FIFO dispatcher for `HookPoint::EventObserve` hooks.
+    event_observers: Arc<events::EventObserverDispatcher>,
 }
 
 impl Clone for SessionEngine {
@@ -178,6 +182,7 @@ impl Clone for SessionEngine {
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
             round_retry_waits: self.round_retry_waits,
+            event_observers: Arc::clone(&self.event_observers),
         }
     }
 }
@@ -235,6 +240,7 @@ impl SessionEngine {
             runtime_owner,
             turn_gate,
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
+            event_observers: Arc::default(),
         }
     }
 
@@ -435,21 +441,18 @@ impl SessionEngine {
         )
     }
 
-    /// Accept staged events for `session`'s tool result, dropping stale ones.
-    pub(crate) fn open_staged_events(&self, session: SessionId) {
+    /// Accept staged events for `session`'s tool result, returning an RAII
+    /// guard that clears the slot on drop if not explicitly taken.
+    pub(crate) fn open_staged_events(&self, session: SessionId) -> StagedEventsGuard<'_> {
         self.staged_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session, Vec::new());
-    }
-
-    /// Stop accepting staged events for `session` and return them in order.
-    pub(crate) fn take_staged_events(&self, session: SessionId) -> Vec<host_runtime::StagedEvent> {
-        self.staged_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&session)
-            .unwrap_or_default()
+        StagedEventsGuard {
+            staged_events: &self.staged_events,
+            session,
+            taken: false,
+        }
     }
 
     /// Build a lightweight [`hya_runtime_abi::HostRuntime`] backed by this
@@ -457,9 +460,9 @@ impl SessionEngine {
     #[must_use]
     pub fn host_runtime(&self) -> Arc<dyn hya_runtime_abi::HostRuntime> {
         Arc::new(host_runtime::EngineHostRuntime {
-            store: self.store.clone(),
+            engine: self.clone(),
+            adapter: StoreHostAdapter::new(self.store.clone(), self.runtime_owner),
             bus: self.bus.clone(),
-            runtime_owner: self.runtime_owner,
             transient_state: Arc::clone(&self.transient_state),
             staged_events: Arc::clone(&self.staged_events),
             turn_gate: Arc::clone(&self.turn_gate),
@@ -518,14 +521,35 @@ impl SessionEngine {
     /// A reducer's [`observed_bundles`](hya_runtime_abi::ProjectionReducer::observed_bundles)
     /// also receive those bundles' events, after the owner folds them. Calls
     /// accumulate: a reducer and its observers may arrive in separate calls.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Invalid`] if two reducers claim the same owning
+    /// `bundle_id`.
     pub fn register_native_projection_reducers(
         &self,
         reducers: Vec<Arc<dyn hya_runtime_abi::ProjectionReducer>>,
-    ) {
+    ) -> Result<(), CoreError> {
         let mut all = self
             .native_reducers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen: std::collections::BTreeSet<String> = all
+            .iter()
+            .map(|reducer| reducer.bundle_id().to_string())
+            .collect();
+        for reducer in &reducers {
+            let bundle = reducer.bundle_id();
+            if bundle.trim().is_empty() {
+                return Err(CoreError::Invalid(
+                    "projection reducer bundle_id must not be empty".to_string(),
+                ));
+            }
+            if !seen.insert(bundle.to_string()) {
+                return Err(CoreError::Invalid(format!(
+                    "duplicate projection reducer owner for bundle `{bundle}`"
+                )));
+            }
+        }
         all.extend(reducers);
         let mut adapters: std::collections::BTreeMap<String, NativeReducerAdapter> =
             std::collections::BTreeMap::new();
@@ -545,9 +569,15 @@ impl SessionEngine {
                     .push(Arc::clone(reducer));
             }
         }
-        for adapter in adapters.into_values() {
-            self.store.register_projection_reducer(Arc::new(adapter));
+        let mut registry = hya_proto::ProjectionReducerRegistry::new();
+        for mut adapter in adapters.into_values() {
+            adapter
+                .observers
+                .sort_by(|a, b| a.bundle_id().cmp(b.bundle_id()));
+            registry.register(Arc::new(adapter));
         }
+        self.store.set_projection_reducers(registry);
+        Ok(())
     }
 
     /// Return `true` if any registered native service owns active background work on `session`.
@@ -634,6 +664,39 @@ impl SessionEngine {
     }
 }
 
+/// RAII guard for a session's staged-event slot during `tool.execute.after`.
+///
+/// Dropping the guard without calling [`Self::take`] (e.g. when a turn future
+/// is cancelled mid-hook) automatically removes the slot and drops staged
+/// events and their `on_commit` callbacks.
+pub(crate) struct StagedEventsGuard<'a> {
+    staged_events: &'a host_runtime::StagedEvents,
+    session: SessionId,
+    taken: bool,
+}
+
+impl StagedEventsGuard<'_> {
+    pub(crate) fn take(mut self) -> Vec<host_runtime::StagedEvent> {
+        self.taken = true;
+        self.staged_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.session)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for StagedEventsGuard<'_> {
+    fn drop(&mut self) {
+        if !self.taken {
+            self.staged_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.session);
+        }
+    }
+}
+
 /// Bridges an ABI v2 native bundle [`hya_runtime_abi::ProjectionReducer`] onto
 /// the host's [`hya_proto::ProjectionReducer`] pipeline for one bundle's
 /// events: its owner (when loaded) folds them, then each observer folds them
@@ -666,19 +729,47 @@ impl NativeReducerAdapter {
             return;
         }
         // A reducer's tool-output overrides become the parts' eviction notices,
-        // which the kernel sends in place of the outputs.
-        for replaced in inner.tool_output_overrides(ctx) {
-            if let Some(hya_proto::PartProjection::Tool {
-                eviction_notice, ..
-            }) = projection
-                .session
-                .messages
-                .iter_mut()
-                .rev()
-                .flat_map(|row| row.parts.iter_mut())
-                .find(|part| part.id() == replaced.part)
+        // which the kernel sends in place of the outputs. Index multiple
+        // overrides into a map so application is O(K + P) instead of O(K * P).
+        let overrides = inner.tool_output_overrides(ctx);
+        if overrides.is_empty() {
+            return;
+        }
+        if overrides.len() == 1 {
+            if let Some(replaced) = overrides.into_iter().next()
+                && let Some(hya_proto::PartProjection::Tool {
+                    eviction_notice, ..
+                }) = projection
+                    .session
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .flat_map(|row| row.parts.iter_mut())
+                    .find(|part| part.id() == replaced.part)
             {
                 *eviction_notice = Some(replaced.output);
+            }
+            return;
+        }
+        let mut by_part: HashMap<hya_proto::PartId, String> =
+            HashMap::with_capacity(overrides.len());
+        for replaced in overrides {
+            by_part.insert(replaced.part, replaced.output);
+        }
+        for row in projection.session.messages.iter_mut().rev() {
+            for part in &mut row.parts {
+                if let hya_proto::PartProjection::Tool {
+                    id,
+                    eviction_notice,
+                    ..
+                } = part
+                    && let Some(output) = by_part.remove(id)
+                {
+                    *eviction_notice = Some(output);
+                    if by_part.is_empty() {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -690,12 +781,43 @@ impl hya_proto::ProjectionReducer for NativeReducerAdapter {
     }
 
     fn version(&self) -> u32 {
-        // Observers change the fold, so they are part of the snapshot signature.
-        self.observers.iter().fold(1u32, |hash, observer| {
-            observer.bundle_id().bytes().fold(hash, |hash, byte| {
-                hash.wrapping_mul(31).wrapping_add(u32::from(byte))
-            })
-        })
+        let mut hash = 1u32;
+        let mix = |h: &mut u32, bytes: &[u8]| {
+            for &b in bytes {
+                *h = h.wrapping_mul(31).wrapping_add(u32::from(b));
+            }
+        };
+        mix(&mut hash, self.bundle.as_bytes());
+        match &self.inner {
+            Some(inner) => {
+                mix(&mut hash, &[1]);
+                mix(&mut hash, &inner.schema_version().to_be_bytes());
+            }
+            None => mix(&mut hash, &[0]),
+        }
+        for observer in &self.observers {
+            mix(&mut hash, observer.bundle_id().as_bytes());
+            mix(&mut hash, &observer.schema_version().to_be_bytes());
+        }
+        hash
+    }
+
+    fn snapshot_key(&self) -> String {
+        use std::fmt::Write as _;
+        let (owner_present, owner_version) = match &self.inner {
+            Some(inner) => (1u8, inner.schema_version()),
+            None => (0u8, 0u32),
+        };
+        let mut key = format!("{}:owner={owner_present}@v{owner_version}", self.bundle);
+        for observer in &self.observers {
+            let _ = write!(
+                key,
+                ",obs={}@v{}",
+                observer.bundle_id(),
+                observer.schema_version()
+            );
+        }
+        key
     }
 
     fn fold_extension(
@@ -705,10 +827,29 @@ impl hya_proto::ProjectionReducer for NativeReducerAdapter {
         kind: &str,
         payload: &Value,
     ) {
+        self.fold_extension_with_meta(
+            projection,
+            session,
+            hya_proto::EventSeq(projection.last_seq),
+            0,
+            kind,
+            payload,
+        );
+    }
+
+    fn fold_extension_with_meta(
+        &self,
+        projection: &mut hya_proto::Projection,
+        session: SessionId,
+        seq: hya_proto::EventSeq,
+        ts_millis: i64,
+        kind: &str,
+        payload: &Value,
+    ) {
         let ctx = hya_runtime_abi::ExtensionEventContext {
             session,
-            seq: hya_proto::EventSeq(projection.last_seq),
-            ts_millis: 0,
+            seq,
+            ts_millis,
             bundle: self.bundle.clone(),
             kind: kind.to_string(),
             payload: payload.clone(),

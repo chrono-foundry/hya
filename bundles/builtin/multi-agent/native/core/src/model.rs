@@ -442,7 +442,8 @@ impl MailFact {
         }
     }
 
-    /// Decode an observed `hya/agent-channels` extension event.
+    /// Decode an observed `hya/agent-channels` extension event (or a
+    /// `hya/multi-agent`-emitted `mail_consumed` acknowledgement).
     #[must_use]
     pub fn from_event(event: &Event) -> Option<(SessionId, Self)> {
         match event {
@@ -451,7 +452,9 @@ impl MailFact {
                 bundle,
                 kind,
                 payload,
-            } if bundle == CHANNELS_BUNDLE_ID => {
+            } if bundle == CHANNELS_BUNDLE_ID
+                || (bundle == BUNDLE_ID && kind == "mail_consumed") =>
+            {
                 Self::decode(kind, payload).map(|fact| (*session, fact))
             }
             _ => None,

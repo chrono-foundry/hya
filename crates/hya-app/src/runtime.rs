@@ -539,7 +539,7 @@ pub struct BuiltSessionEngine {
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
     mcp_control: Arc<dyn hya_server::McpControl>,
     host_runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
-    app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
+    pub(crate) app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
     native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]>,
     lifecycle: RuntimeTaskOwner,
     runtime_owner: Option<OwnerRunId>,

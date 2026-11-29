@@ -584,12 +584,28 @@ pub(crate) async fn append_extension(
     event: ExtensionEvent,
     actor_claim: Option<ActorClaim>,
 ) -> Result<hya_proto::Envelope, HostError> {
+    let raw = event.into_event();
+    if let Some(claim) = actor_claim
+        && claim.actor_id != session
+    {
+        let mut batch = runtime
+            .session_store()
+            .append_batch(hya_runtime_abi::AppendBatch {
+                fence: Some(claim),
+                events: vec![(session, raw)],
+                ..Default::default()
+            })
+            .await?;
+        return batch.envelopes.pop().ok_or_else(|| {
+            HostError::Internal("append_extension produced no envelope".to_string())
+        });
+    }
     let hya_proto::Event::Extension {
         bundle,
         kind,
         payload,
         ..
-    } = event.into_event()
+    } = raw
     else {
         return Err(HostError::Internal(
             "expected Event::Extension from ExtensionEvent".to_string(),

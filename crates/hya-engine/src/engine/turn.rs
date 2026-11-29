@@ -774,6 +774,10 @@ impl SessionEngine {
         // Uncomposed base spec, captured before the prepared agent shadows it
         // below; round-boundary rebinds re-materialize from this.
         let base_agent = agent;
+        let is_user_call = user_call.is_some();
+        let user_agent_override = user_call
+            .as_ref()
+            .and_then(|call| call.agent_override.clone());
         let (binding, resolved, root_sidecar_tools, mut sidecar_handle, apply_default_overlays) =
             match activation {
                 TurnActivation::Root => {
@@ -782,29 +786,33 @@ impl SessionEngine {
                         () = cancel.cancelled() => return Ok(FinishReason::Cancelled),
                         binding = self.bind_session_runtime_with_router(session, &workdir, &router) => binding?,
                     };
-                    if self
-                        .fall_back_from_missing_agent(
-                            session,
-                            projection.session.agent.as_ref(),
-                            &binding,
-                        )
-                        .await?
+                    if user_agent_override.is_none()
+                        && self
+                            .fall_back_from_missing_agent(
+                                session,
+                                projection.session.agent.as_ref(),
+                                &binding,
+                            )
+                            .await?
                     {
                         projection = self.store.read_projection_shared(session).await?;
                     }
-                    let stable_id = projection
-                        .session
-                        .agent
+                    let stable_id = user_agent_override
                         .as_ref()
+                        .or(projection.session.agent.as_ref())
                         .unwrap_or(&agent.name)
                         .as_str();
-                    let (sidecar_handle, sidecar_tools) = start_root_sidecar(
-                        self.sidecar_environment.as_ref(),
-                        &binding,
-                        stable_id,
-                        &cancel,
-                    )
-                    .await?;
+                    let (sidecar_handle, sidecar_tools) = if is_user_call {
+                        (None, Arc::from([]))
+                    } else {
+                        start_root_sidecar(
+                            self.sidecar_environment.as_ref(),
+                            &binding,
+                            stable_id,
+                            &cancel,
+                        )
+                        .await?
+                    };
                     (binding, None, sidecar_tools, sidecar_handle, true)
                 }
                 TurnActivation::Bound(binding) => (binding, None, Arc::from([]), None, false),
@@ -830,10 +838,9 @@ impl SessionEngine {
             .as_ref()
             .and_then(|handle| handle.hook_dispatcher())
             .map(crate::bundle_hooks::restricted_sidecar_hooks);
-        let stable_id = projection
-            .session
-            .agent
+        let stable_id = user_agent_override
             .as_ref()
+            .or(projection.session.agent.as_ref())
             .unwrap_or(&agent.name)
             .as_str();
         self.capture_session_bundle_hooks(session, &binding, stable_id)
@@ -859,16 +866,21 @@ impl SessionEngine {
             .as_ref()
             .and_then(|handle| handle.loss_token());
         let post_ack = async {
-            let bound_agent = projection
-                .session
-                .agent
+            let bound_agent = user_agent_override
                 .as_ref()
+                .or(projection.session.agent.as_ref())
                 .unwrap_or(&agent.name)
                 .clone();
-            self.apply_turn_admission_hooks(session, bound_agent, actor_claim, &cancel)
-                .await?;
+            if !is_user_call {
+                self.apply_turn_admission_hooks(session, bound_agent.clone(), actor_claim, &cancel)
+                    .await?;
+            }
             // The next model round projects any steering committed by the admission hooks.
-            let guidance_text = guidance.as_deref();
+            let guidance_text = if is_user_call {
+                None
+            } else {
+                guidance.as_deref()
+            };
             let prepared: Result<_, CoreError> = match resolved {
                 Some((agents, policy, sidecar_tools)) => {
                     binding
@@ -886,12 +898,7 @@ impl SessionEngine {
                         })
                 }
                 None => {
-                    let stable_id = projection
-                        .session
-                        .agent
-                        .as_ref()
-                        .unwrap_or(&agent.name)
-                        .as_str();
+                    let stable_id = bound_agent.as_str();
                     effective_agent_for_binding_with_sidecar_tools(
                         agent,
                         stable_id,
@@ -907,32 +914,31 @@ impl SessionEngine {
             let (agent, agents, resources) = prepared?;
             let mut effort_fallback = super::TurnEffortFallback::default();
             // `list_agents` shows the user's runtime/configured Agent efforts.
-            let agents = self
-                .annotate_agent_efforts_with(
+            let agents = if is_user_call {
+                agents
+            } else {
+                self.annotate_agent_efforts_with(
                     agents,
                     Some(&binding),
                     Some((session, &mut effort_fallback)),
                 )
-                .await?;
-            let stable_id = projection
-                .session
-                .agent
-                .as_ref()
-                .unwrap_or(&agent.name)
-                .clone();
-            let requested_model = self.requested_turn_model(
-                &router,
-                apply_default_overlays.then_some(&binding),
-                stable_id.as_str(),
-                explicit_model.as_ref(),
-                &projection,
-                &agent,
-            );
-            drop(projection);
+                .await?
+            };
+            let stable_id = bound_agent;
             // No agent or model authored the user's own call.
-            let (agent_attribution, model_attribution) = if user_call.is_some() {
+            let (agent_attribution, model_attribution) = if is_user_call {
+                drop(projection);
                 (None, None)
             } else {
+                let requested_model = self.requested_turn_model(
+                    &router,
+                    apply_default_overlays.then_some(&binding),
+                    stable_id.as_str(),
+                    explicit_model.as_ref(),
+                    &projection,
+                    &agent,
+                );
+                drop(projection);
                 (Some(stable_id), Some(requested_model))
             };
             let message_guard = self.turn_gate.message_guard(session).await;

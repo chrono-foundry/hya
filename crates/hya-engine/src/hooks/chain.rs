@@ -278,7 +278,9 @@ impl HookChain {
         for hook in self.matching(HookPoint::CommandExecuteBefore) {
             match hook.command_execute_before(input.clone()).await {
                 Ok(NativeCommandBeforeOutcome::Continue { text }) => input.text = text,
-                Ok(handled @ NativeCommandBeforeOutcome::Handled { .. }) => return handled,
+                Ok(claimed @ NativeCommandBeforeOutcome::ExecuteUserTool { .. }) => {
+                    return claimed;
+                }
                 Err(error) => warn(hook.as_ref(), "command.execute.before", &error),
             }
         }

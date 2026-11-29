@@ -197,6 +197,319 @@ async fn shell_turn_without_a_bang_runner_names_direct_shell() {
     assert_eq!(state.engine.replay(id).await.unwrap().len(), before);
 }
 
+#[tokio::test]
+async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
+    let base = state_with_provider(FakeProvider::scripted(vec![])).await;
+    let dir = std::env::temp_dir();
+    let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
+    let state = state_of(engine, &dir);
+    let app = router(state.clone());
+    let session = create_session(&app, &dir).await;
+    let id: SessionId = session.parse().unwrap();
+
+    let _ = ok_patch(
+        &app,
+        &format!("/v2/sessions/{session}"),
+        json!({"archived": true}),
+    )
+    .await;
+    let before_proj = state.engine.read_projection(id).await.unwrap();
+    let before_len = state.engine.replay(id).await.unwrap().len();
+    assert!(before_proj.session.archived.is_some());
+
+    let (status, body) = post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({
+            "shell": {
+                "command": "true",
+                "model": { "provider": "other", "model": "changed" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("invalid_argument"));
+
+    let after_proj = state.engine.read_projection(id).await.unwrap();
+    assert!(
+        after_proj.session.archived.is_some(),
+        "refused shell turn must leave archived session archived"
+    );
+    assert_eq!(
+        after_proj.session.model, before_proj.session.model,
+        "refused shell turn must not switch session model"
+    );
+    assert_eq!(state.engine.replay(id).await.unwrap().len(), before_len);
+}
+
+#[tokio::test]
+async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id() {
+    use hya_runtime_abi::{HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome};
+
+    struct VetoHook {
+        veto_prefix: &'static str,
+    }
+
+    #[async_trait]
+    impl hya_engine::NativeHook for VetoHook {
+        fn id(&self) -> &str {
+            "veto-hook"
+        }
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::ToolExecuteBefore]
+        }
+        async fn tool_execute_before(
+            &self,
+            input: NativeToolBeforeInput,
+        ) -> Result<NativeToolBeforeOutcome, hya_runtime_abi::HostError> {
+            if input.input["command"].as_str() == Some("bad-input") {
+                return Ok(NativeToolBeforeOutcome::Continue { input: json!({}) });
+            }
+            if input.input["command"]
+                .as_str()
+                .is_some_and(|cmd| cmd.starts_with(self.veto_prefix))
+            {
+                return Ok(NativeToolBeforeOutcome::Veto {
+                    reason: "vetoed by hook".into(),
+                });
+            }
+            Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+        }
+    }
+
+    let dir = support::tempdir("shell-fidelity");
+    let rules = PermissionRules::new(vec![
+        Rule::new(Action::Bash, "**", Mode::Allow),
+        Rule::new(Action::Bash, "denied-cmd*", Mode::Deny),
+    ]);
+    let (base_engine, _asks) = engine_on(
+        SessionStore::connect_memory().await.unwrap(),
+        FakeProvider::scripted(vec![]),
+        rules,
+    );
+    let engine = Arc::new((*base_engine).clone().with_hooks(Arc::new(VetoHook {
+        veto_prefix: "veto-me",
+    })));
+    engine
+        .runtime_registry()
+        .set_known_bundle_tools(std::collections::BTreeSet::from([
+            "apply_patch".to_owned(),
+            "task".to_owned(),
+            "archive".to_owned(),
+        ]));
+    let state = state_of(Arc::clone(&engine), &dir);
+    let app = router(state.clone());
+    let session = create_session(&app, &dir).await;
+    let sid: SessionId = session.parse().unwrap();
+
+    // 0. ShellTurn.agent is honored: default session agent allows `bash`, while
+    // `hya-scout` denies `harness:tool/bash` in its resource view.
+    let ok_default = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "true"}}),
+    )
+    .await;
+    assert_eq!(
+        ok_default["turn"]["state"],
+        json!("TURN_STATE_FINISHED"),
+        "{ok_default}"
+    );
+    assert_eq!(
+        ok_default["turn"]["finish"],
+        json!("FINISH_REASON_STOP"),
+        "{ok_default}"
+    );
+    let scout_denied = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "true", "agent": "hya-scout"}}),
+    )
+    .await;
+    assert_eq!(
+        scout_denied["turn"]["state"],
+        json!("TURN_STATE_FAILED"),
+        "ShellTurn.agent=hya-scout must apply hya-scout resource policy: {scout_denied}"
+    );
+    assert_eq!(
+        scout_denied["turn"]["finish"],
+        json!("FINISH_REASON_ERROR"),
+        "{scout_denied}"
+    );
+
+    // 1. Tool execution error (hook drops required `command` field -> bash ToolError::Input) ->
+    // TURN_STATE_FAILED / FINISH_REASON_ERROR (never hardcoded Stop).
+    let failed = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "bad-input"}}),
+    )
+    .await;
+    assert_eq!(
+        failed["turn"]["state"],
+        json!("TURN_STATE_FAILED"),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["turn"]["finish"],
+        json!("FINISH_REASON_ERROR"),
+        "{failed}"
+    );
+
+    // 2. Denied command -> TURN_STATE_FAILED / FINISH_REASON_ERROR.
+    let denied = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "denied-cmd arg"}}),
+    )
+    .await;
+    assert_eq!(
+        denied["turn"]["state"],
+        json!("TURN_STATE_FAILED"),
+        "{denied}"
+    );
+    assert_eq!(
+        denied["turn"]["finish"],
+        json!("FINISH_REASON_ERROR"),
+        "{denied}"
+    );
+
+    // 3. Vetoed command -> TURN_STATE_FAILED / FINISH_REASON_ERROR.
+    let vetoed = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "veto-me now"}}),
+    )
+    .await;
+    assert_eq!(
+        vetoed["turn"]["state"],
+        json!("TURN_STATE_FAILED"),
+        "{vetoed}"
+    );
+    assert_eq!(
+        vetoed["turn"]["finish"],
+        json!("FINISH_REASON_ERROR"),
+        "{vetoed}"
+    );
+
+    // 4. Active shell turn cancelled by CancelTurn { onlyIfCurrent: true } via run.admitted + run.token().
+    let mut bus_rx = engine.bus().subscribe();
+    let app_for_shell = app.clone();
+    let session_for_shell = session.clone();
+    let shell_task = tokio::spawn(async move {
+        ok_post(
+            &app_for_shell,
+            &format!("/v2/sessions/{session_for_shell}/turns"),
+            json!({"shell": {"command": "sleep 30"}}),
+        )
+        .await
+    });
+    let admitted_msg = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(env) = bus_rx.recv().await
+                && let Event::MessageStarted {
+                    session: s,
+                    message,
+                    role: Role::Assistant,
+                    ..
+                } = env.event
+                && s == sid
+            {
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("shell turn started");
+    let cancel_reply = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns/{admitted_msg}/cancel"),
+        json!({"onlyIfCurrent": true}),
+    )
+    .await;
+    assert_eq!(
+        cancel_reply["state"],
+        json!("TURN_STATE_CANCELLED"),
+        "CancelTurn(only_if_current=true) must match active shell turn: {cancel_reply}"
+    );
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), shell_task)
+        .await
+        .expect("cancelled shell turn exits promptly")
+        .unwrap();
+    assert_eq!(cancelled["turn"]["id"], json!(admitted_msg.to_string()));
+    assert_eq!(
+        cancelled["turn"]["state"],
+        json!("TURN_STATE_CANCELLED"),
+        "{cancelled}"
+    );
+    assert_eq!(
+        cancelled["turn"]["finish"],
+        json!("FINISH_REASON_CANCELLED"),
+        "{cancelled}"
+    );
+
+    // 5. Concurrent engine-side assistant append right after shell MessageFinished:
+    // HTTP response MUST still return the shell turn's exact MessageId and finish.
+    let mut bus_rx = engine.bus().subscribe();
+    let engine_racer = Arc::clone(&engine);
+    let racer = tokio::spawn(async move {
+        let shell_msg = loop {
+            if let Ok(env) = bus_rx.recv().await
+                && let Event::MessageFinished {
+                    session: s,
+                    message,
+                    role: Role::Assistant,
+                    ..
+                } = env.event
+                && s == sid
+            {
+                break message;
+            }
+        };
+        let extra = MessageId::new();
+        engine_racer
+            .store()
+            .append_events(
+                sid,
+                vec![
+                    Event::MessageStarted {
+                        session: sid,
+                        message: extra,
+                        role: Role::Assistant,
+                        agent: None,
+                        model: None,
+                    },
+                    Event::MessageFinished {
+                        session: sid,
+                        message: extra,
+                        role: Role::Assistant,
+                        finish: FinishReason::Stop,
+                        tokens: None,
+                        cause: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        (shell_msg, extra)
+    });
+    let raced = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"shell": {"command": "denied-cmd race"}}),
+    )
+    .await;
+    let (shell_msg, extra_msg) = tokio::time::timeout(Duration::from_secs(5), racer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raced["turn"]["id"], json!(shell_msg.to_string()));
+    assert_ne!(raced["turn"]["id"], json!(extra_msg.to_string()));
+    assert_eq!(raced["turn"]["state"], json!("TURN_STATE_FAILED"));
+    assert_eq!(raced["turn"]["finish"], json!("FINISH_REASON_ERROR"));
+}
+
 // ---- RefreshSessionContext ----
 
 struct RecordingSystemProvider(Arc<Mutex<Vec<String>>>);

@@ -401,7 +401,9 @@ async fn reducer_tool_output_overrides_replace_the_tool_output() {
         PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
     )
     .await;
-    engine.register_native_projection_reducers(vec![Arc::new(NoteReducer)]);
+    engine
+        .register_native_projection_reducers(vec![Arc::new(NoteReducer)])
+        .unwrap();
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "read the note".into())
@@ -1518,4 +1520,259 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn enabling_observed_reducer_or_bumping_schema_invalidates_snapshots_with_real_seq_and_ts() {
+    use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer};
+    use serde_json::Value;
+
+    struct ObserverOnly;
+    impl ProjectionReducer for ObserverOnly {
+        fn bundle_id(&self) -> &str {
+            "acme/observer"
+        }
+        fn observed_bundles(&self) -> &[&str] {
+            &["acme/observed"]
+        }
+        fn initial_state(&self) -> Value {
+            json!({ "seen": [] })
+        }
+        fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
+            state["seen"].as_array_mut().unwrap().push(json!({
+                "bundle": event.bundle,
+                "seq": event.seq.0,
+                "ts_positive": event.ts_millis > 0,
+            }));
+            Ok(())
+        }
+    }
+
+    struct ObservedOwner {
+        version: u32,
+    }
+    impl ProjectionReducer for ObservedOwner {
+        fn bundle_id(&self) -> &str {
+            "acme/observed"
+        }
+        fn schema_version(&self) -> u32 {
+            self.version
+        }
+        fn initial_state(&self) -> Value {
+            json!({ "schema": self.version, "events": [] })
+        }
+        fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
+            state["events"].as_array_mut().unwrap().push(json!({
+                "seq": event.seq.0,
+                "ts_positive": event.ts_millis > 0,
+                "n": event.payload["n"],
+            }));
+            Ok(())
+        }
+    }
+
+    let db_path = std::env::temp_dir()
+        .join(format!("hya-snap-invalidation-{}.db", SessionId::new()))
+        .to_string_lossy()
+        .into_owned();
+    let make_engine = |store: SessionStore| {
+        let (perm, _asks) = PermissionPlane::new(PermissionRules::default());
+        SessionEngine::new(
+            store,
+            Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![])))),
+            support::builtin_test_runtime(),
+            perm,
+            EventBus::default(),
+        )
+    };
+
+    // 1. Engine #1: observer enabled, observed owner ABSENT -> writes durable snapshot.
+    let store1 = SessionStore::connect(&db_path).await.unwrap();
+    let engine1 = make_engine(store1);
+    engine1
+        .register_native_projection_reducers(vec![Arc::new(ObserverOnly)])
+        .unwrap();
+    let session = support::create_root_session(&engine1, "hya-main", "fake", Path::new(".")).await;
+    let committed = engine1
+        .host_runtime()
+        .session_store()
+        .append_extension_event(session, "acme/observed", "tick", json!({ "n": 42 }), None)
+        .await
+        .unwrap();
+    let warm1 = engine1.read_projection(session).await.unwrap();
+    assert!(!warm1.extensions.contains_key("acme/observed"));
+    assert_eq!(
+        warm1.extensions["acme/observer"],
+        json!({ "seen": [{ "bundle": "acme/observed", "seq": committed.seq.0, "ts_positive": true }] })
+    );
+    drop(engine1);
+
+    // 2. Engine #2 on SAME DB: enable owner (v1). Stale snapshot MUST invalidate so warm == cold.
+    let store2 = SessionStore::connect(&db_path).await.unwrap();
+    let engine2 = make_engine(store2);
+    engine2
+        .register_native_projection_reducers(vec![
+            Arc::new(ObserverOnly),
+            Arc::new(ObservedOwner { version: 1 }),
+        ])
+        .unwrap();
+    let warm2 = engine2.read_projection(session).await.unwrap();
+    assert_eq!(
+        warm2.extensions["acme/observed"],
+        json!({ "schema": 1, "events": [{ "seq": committed.seq.0, "ts_positive": true, "n": 42 }] })
+    );
+    let cold_store = SessionStore::connect(&db_path).await.unwrap();
+    let cold_engine = make_engine(cold_store);
+    cold_engine
+        .register_native_projection_reducers(vec![
+            Arc::new(ObserverOnly),
+            Arc::new(ObservedOwner { version: 1 }),
+        ])
+        .unwrap();
+    let cold_envelopes = cold_engine.replay(session).await.unwrap();
+    let cold_proj = cold_engine.read_projection(session).await.unwrap();
+    assert_eq!(warm2.last_seq, cold_envelopes.last().unwrap().seq.0);
+    assert_eq!(
+        serde_json::to_value(&warm2).unwrap(),
+        serde_json::to_value(&cold_proj).unwrap(),
+        "warm snapshot read and cold replay must match bit-for-bit"
+    );
+    drop(cold_engine);
+    drop(engine2);
+
+    // 3. Engine #3 on SAME DB: bump schema_version to 2 -> invalidates v1 snapshot.
+    let store3 = SessionStore::connect(&db_path).await.unwrap();
+    let engine3 = make_engine(store3);
+    engine3
+        .register_native_projection_reducers(vec![
+            Arc::new(ObserverOnly),
+            Arc::new(ObservedOwner { version: 2 }),
+        ])
+        .unwrap();
+    let warm3 = engine3.read_projection(session).await.unwrap();
+    assert_eq!(
+        warm3.extensions["acme/observed"],
+        json!({ "schema": 2, "events": [{ "seq": committed.seq.0, "ts_positive": true, "n": 42 }] })
+    );
+    drop(engine3);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{db_path}{suffix}"));
+    }
+}
+
+#[tokio::test]
+async fn duplicate_projection_reducer_owner_is_rejected() {
+    use hya_runtime_abi::{ExtensionEventContext, HostError, ProjectionReducer};
+    use serde_json::Value;
+
+    struct DupReducer;
+    impl ProjectionReducer for DupReducer {
+        fn bundle_id(&self) -> &str {
+            "acme/dup"
+        }
+        fn initial_state(&self) -> Value {
+            json!({})
+        }
+        fn apply(&self, _: &mut Value, _: &ExtensionEventContext) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    let engine = support::engine_with_provider(
+        Arc::new(FakeProvider::scripted(vec![])),
+        PermissionRules::default(),
+    )
+    .await;
+    engine
+        .register_native_projection_reducers(vec![Arc::new(DupReducer)])
+        .unwrap();
+    let err = engine
+        .register_native_projection_reducers(vec![Arc::new(DupReducer)])
+        .expect_err("duplicate ProjectionReducer owner must fail");
+    assert!(
+        err.to_string().contains("acme/dup"),
+        "expected duplicate owner diagnostic: {err}"
+    );
+}
+
+#[tokio::test]
+async fn slow_event_observer_does_not_block_append_events() {
+    use std::sync::mpsc;
+
+    struct BlockingObserver {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<mpsc::Receiver<()>>,
+    }
+
+    #[async_trait]
+    impl hya_engine::NativeHook for BlockingObserver {
+        fn id(&self) -> &str {
+            "blocking-observer"
+        }
+        fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
+            &[hya_runtime_abi::HookPoint::EventObserve]
+        }
+        fn on_event(&self, envelope: &hya_proto::Envelope) {
+            if matches!(envelope.event, Event::Extension { .. })
+                && let Some(tx) = self.entered_tx.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+                let _ = self.release_rx.lock().unwrap().recv();
+            }
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let engine = support::engine_with_provider(
+        Arc::new(FakeProvider::scripted(vec![])),
+        PermissionRules::default(),
+    )
+    .await
+    .with_hooks(Arc::new(BlockingObserver {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(release_rx),
+    }));
+    let session = support::create_root_session(&engine, "hya-main", "fake", Path::new(".")).await;
+
+    // First append triggers the blocking observer; it must still return promptly.
+    let store = engine.host_runtime();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        store.session_store().append_extension_event(
+            session,
+            "acme/slow",
+            "first",
+            json!({}),
+            None,
+        ),
+    )
+    .await
+    .expect("first append must not wait on slow observer")
+    .unwrap();
+
+    // Wait until the observer is actively blocked inside `on_event`.
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+        .await
+        .unwrap()
+        .expect("observer entered");
+
+    // Second append while observer is blocked MUST still complete immediately.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        store.session_store().append_extension_event(
+            session,
+            "acme/slow",
+            "second",
+            json!({}),
+            None,
+        ),
+    )
+    .await
+    .expect("second append must not block behind stuck observer")
+    .unwrap();
+
+    let _ = release_tx.send(());
+    engine.flush_event_observers().await;
 }

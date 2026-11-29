@@ -19,6 +19,7 @@ mod abi;
 mod error;
 mod extensions;
 mod host;
+mod scoped;
 mod state;
 
 pub use abi::{
@@ -61,4 +62,5 @@ pub use hya_proto;
 pub use hya_proto::SESSION_FENCE_CLAIMS;
 pub use hya_tool;
 pub use hya_tool_error;
+pub use scoped::ScopedHostRuntime;
 pub use state::StateEdit;

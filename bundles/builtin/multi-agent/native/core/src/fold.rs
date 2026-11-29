@@ -49,7 +49,7 @@ impl ProjectionReducer for TeamReducer {
 
     fn apply(&self, state: &mut Value, event: &ExtensionEventContext) -> Result<(), HostError> {
         let mut team = StateEdit::new(state)?;
-        if event.bundle == CHANNELS_BUNDLE_ID {
+        if event.bundle == CHANNELS_BUNDLE_ID || event.kind == "mail_consumed" {
             if let Some(fact) = MailFact::decode(&event.kind, &event.payload) {
                 fold_mail(&mut team, fact)?;
             }

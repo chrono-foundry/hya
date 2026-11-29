@@ -55,7 +55,9 @@ pub async fn fixture_engine(
     let regs = compaction(Value::Null);
     let engine =
         SessionEngine::new(store, router, runtime, permission, bus).with_rewriters(regs.rewriters);
-    engine.register_native_projection_reducers(regs.projection_reducers);
+    engine
+        .register_native_projection_reducers(regs.projection_reducers)
+        .expect("register compaction reducers");
     engine
 }
 

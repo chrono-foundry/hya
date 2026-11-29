@@ -303,7 +303,7 @@ async fn proj_sess(
     dir: &Path,
     project: ProjectId,
 ) -> SessionId {
-    create_sess(
+    let session = create_sess(
         engine,
         None,
         agent,
@@ -311,7 +311,9 @@ async fn proj_sess(
         Some(project),
         SessionKind::Project,
     )
-    .await
+    .await;
+    engine.flush_event_observers().await;
+    session
 }
 
 async fn child_sess(
@@ -881,6 +883,7 @@ async fn admit_hi(engine: &SessionEngine, session: SessionId) {
         .admit_user_prompt(session, "hi".into())
         .await
         .unwrap();
+    engine.flush_event_observers().await;
 }
 
 #[tokio::test]

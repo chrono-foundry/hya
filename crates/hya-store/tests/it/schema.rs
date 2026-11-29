@@ -221,7 +221,7 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(versions, vec![1, 2, 3]);
+    assert_eq!(versions, vec![1, 2, 3, 4]);
     let claim_columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('bundle_claim')")
             .fetch_all(&pool)
@@ -246,7 +246,10 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(state_columns, vec!["bundle", "key", "value", "updated_at"]);
+    assert_eq!(
+        state_columns,
+        vec!["bundle", "scope", "key", "value", "version", "updated_at"]
+    );
     pool.close().await;
 }
 
@@ -326,4 +329,187 @@ async fn unknown_migration_is_rejected() {
         .err()
         .expect("unknown migrations must not be ignored");
     assert!(matches!(error, StoreError::Migrate(_)));
+}
+
+#[tokio::test]
+async fn fence_migrations_preserve_non_fence_multi_agent_claims_and_avoid_collisions() {
+    let db = TempDb::new();
+    drop(SessionStore::connect(&db.0).await.unwrap());
+    let pool = db.pool().await;
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (2, 3)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // 1. A real fence row under hya/multi-agent (has root_session_id).
+    // 2. An unrelated non-fence claim under hya/multi-agent (no root_session_id).
+    // 3. A colliding destination row already under hya/session-fence with an explicit holder.
+    sqlx::query(
+        "INSERT INTO bundle_claim (bundle, claim_key, owner, epoch, metadata, acquired_at, updated_at, state)
+         VALUES
+           ('hya/multi-agent', 'fence-ok', 'o1', 2, '{\"root_session_id\":\"r1\"}', 0, 0, 'active'),
+           ('hya/multi-agent', 'custom-lock', 'o2', 1, '{\"kind\":\"lock\"}', 0, 0, 'active'),
+           ('hya/multi-agent', 'colliding', 'o3', 1, '{\"root_session_id\":\"r2\"}', 0, 0, 'active'),
+           ('hya/session-fence', 'colliding', 'o4', 5, '{\"root_session_id\":\"r2\",\"holder\":\"acme/other\"}', 0, 0, 'active')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    drop(SessionStore::connect(&db.0).await.unwrap());
+    let pool = db.pool().await;
+    let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT bundle, claim_key, epoch, metadata FROM bundle_claim ORDER BY bundle, claim_key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "hya/multi-agent".into(),
+                "colliding".into(),
+                1,
+                r#"{"root_session_id":"r2"}"#.into(),
+            ),
+            (
+                "hya/multi-agent".into(),
+                "custom-lock".into(),
+                1,
+                r#"{"kind":"lock"}"#.into(),
+            ),
+            (
+                hya_proto::SESSION_FENCE_CLAIMS.into(),
+                "colliding".into(),
+                5,
+                r#"{"root_session_id":"r2","holder":"acme/other"}"#.into(),
+            ),
+            (
+                hya_proto::SESSION_FENCE_CLAIMS.into(),
+                "fence-ok".into(),
+                2,
+                r#"{"root_session_id":"r1","holder":"hya/multi-agent"}"#.into(),
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn bundle_state_enforces_injective_scope_key_and_concurrent_version_cas() {
+    let store = std::sync::Arc::new(SessionStore::connect_memory().await.unwrap());
+
+    // 1. Injective (bundle, scope, key) separation (no colon-concatenation collision).
+    store
+        .put_scoped_bundle_state("acme/b", "a", "b:c", br#"{"slot":1}"#, Some(0))
+        .await
+        .unwrap();
+    store
+        .put_scoped_bundle_state("acme/b", "a:b", "c", br#"{"slot":2}"#, Some(0))
+        .await
+        .unwrap();
+    store
+        .put_scoped_bundle_state("acme/b", "", "a:b:c", br#"{"slot":3}"#, Some(0))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .get_scoped_bundle_state_entry("acme/b", "a", "b:c")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        br#"{"slot":1}"#
+    );
+    assert_eq!(
+        store
+            .get_scoped_bundle_state_entry("acme/b", "a:b", "c")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        br#"{"slot":2}"#
+    );
+    let unscoped = store
+        .list_scoped_bundle_state("acme/b", "", None)
+        .await
+        .unwrap();
+    assert_eq!(unscoped.len(), 1);
+    assert_eq!(unscoped[0].key, "a:b:c");
+
+    // 2. Concurrent insert-only CAS (expected_version = Some(0)): one wins, one gets conflict.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for winner_tag in [1u8, 2u8] {
+        let store = std::sync::Arc::clone(&store);
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store
+                .put_scoped_bundle_state(
+                    "acme/cas",
+                    "room",
+                    "counter",
+                    format!(r#"{{"tag":{winner_tag}}}"#).as_bytes(),
+                    Some(0),
+                )
+                .await
+        }));
+    }
+    let mut wins = 0usize;
+    let mut conflicts = 0usize;
+    for handle in handles {
+        match handle.await.unwrap() {
+            Ok(entry) => {
+                assert_eq!(entry.version, 1);
+                wins += 1;
+            }
+            Err(StoreError::BundleStateConflict { .. }) => conflicts += 1,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert_eq!((wins, conflicts), (1, 1));
+
+    // 3. Concurrent update CAS (expected_version = Some(1)): one reaches v2, loser conflicts.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for winner_tag in [10u8, 20u8] {
+        let store = std::sync::Arc::clone(&store);
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store
+                .put_scoped_bundle_state(
+                    "acme/cas",
+                    "room",
+                    "counter",
+                    format!(r#"{{"tag":{winner_tag}}}"#).as_bytes(),
+                    Some(1),
+                )
+                .await
+        }));
+    }
+    let mut winning_value = None;
+    let mut conflicts = 0usize;
+    for handle in handles {
+        match handle.await.unwrap() {
+            Ok(entry) => {
+                assert_eq!(entry.version, 2);
+                winning_value = Some(entry.value);
+            }
+            Err(StoreError::BundleStateConflict { .. }) => conflicts += 1,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert_eq!(conflicts, 1);
+    let stored = store
+        .get_scoped_bundle_state_entry("acme/cas", "room", "counter")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.version, 2);
+    assert_eq!(Some(stored.value), winning_value);
 }

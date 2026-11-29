@@ -3311,7 +3311,7 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
     );
     assert_eq!(c_a.load(Ordering::SeqCst), 1);
 
-    // Part B: run_turn and run_user_tool_call each refresh once at entry.
+    // Part B: run_turn and run_claimed_shell each refresh once at entry.
     let c_turn = Arc::new(AtomicUsize::new(0));
     let eng_t = eng_with(
         builtin_only_catalog(),
@@ -4524,6 +4524,7 @@ async fn root_sidecar_activation_hooks_observe_events_and_fence_transport_loss()
         ),
         (1, 1, 0)
     );
+    eng_ok.flush_event_observers().await;
     let seq: Vec<&str> = observed
         .lock()
         .unwrap()

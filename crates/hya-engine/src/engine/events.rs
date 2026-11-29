@@ -1,11 +1,105 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use hya_proto::{ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 
 use super::SessionEngine;
 use crate::error::CoreError;
-use crate::hooks::activation_hook_for;
+use crate::hooks::{HookChain, HookPoint, activation_hook_for};
 use crate::store_bridge::SessionStoreExt as _;
+
+enum ObserverTask {
+    Deliver {
+        chains: Vec<Arc<HookChain>>,
+        envelope: Box<Envelope>,
+        runtime: Option<tokio::runtime::Handle>,
+    },
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Off-thread sequential dispatcher for `HookPoint::EventObserve` observers.
+///
+/// Writers publish to the broadcast bus immediately and enqueue observer
+/// delivery onto this FIFO worker so a slow or blocking `on_event` hook never
+/// stalls `append_events` / `append_batch` or starves Tokio worker threads.
+#[derive(Default)]
+pub(super) struct EventObserverDispatcher {
+    sender: Mutex<Option<mpsc::Sender<ObserverTask>>>,
+}
+
+impl EventObserverDispatcher {
+    fn ensure_sender(&self) -> Option<mpsc::Sender<ObserverTask>> {
+        let mut guard = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = guard.as_ref() {
+            return Some(tx.clone());
+        }
+        let (tx, rx) = mpsc::channel::<ObserverTask>();
+        let spawn = std::thread::Builder::new()
+            .name("hya-event-observers".to_string())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    match task {
+                        ObserverTask::Deliver {
+                            chains,
+                            envelope,
+                            runtime,
+                        } => {
+                            let _guard = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                            for chain in chains {
+                                chain.dispatch_event(&envelope);
+                            }
+                        }
+                        ObserverTask::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        match spawn {
+            Ok(_handle) => {
+                *guard = Some(tx.clone());
+                Some(tx)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to spawn event observer thread; dispatching inline");
+                None
+            }
+        }
+    }
+
+    fn dispatch(&self, chains: Vec<Arc<HookChain>>, envelope: Envelope) {
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        if let Some(tx) = self.ensure_sender()
+            && tx
+                .send(ObserverTask::Deliver {
+                    chains,
+                    envelope: Box::new(envelope),
+                    runtime,
+                })
+                .is_ok()
+        {
+            return;
+        }
+        tracing::warn!("event observer channel closed; dropping event observer delivery");
+    }
+
+    /// Block until every previously queued observer delivery has finished.
+    pub(super) fn flush(&self) {
+        let tx = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(tx) = tx {
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            if tx.send(ObserverTask::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv();
+            }
+        }
+    }
+}
 
 impl SessionEngine {
     /// Replay the full ordered event log for `session`.
@@ -79,11 +173,18 @@ impl SessionEngine {
         Ok(())
     }
 
-    /// Publish appended envelopes through every event hook chain, then the bus.
+    /// Publish appended envelopes onto the live bus immediately and dispatch
+    /// `event` hook observers asynchronously in commit order.
     pub fn publish_envelopes(&self, envelopes: Vec<Envelope>) {
         for envelope in envelopes {
             self.publish_envelope(envelope);
         }
+    }
+
+    /// Wait until all previously published `event` observer deliveries complete.
+    pub async fn flush_event_observers(&self) {
+        let dispatcher = Arc::clone(&self.event_observers);
+        let _ = tokio::task::spawn_blocking(move || dispatcher.flush()).await;
     }
 
     /// Append and publish one event under an optional actor claim fence.
@@ -124,16 +225,31 @@ impl SessionEngine {
     }
 
     pub(crate) fn publish_envelope(&self, envelope: Envelope) {
-        self.hooks.dispatch_event(&envelope);
-        crate::HookChain::new(self.runtime.global_plugin_hooks()).dispatch_event(&envelope);
-        let session = envelope.event.session();
-        let active = session.and_then(activation_hook_for);
-        if let Some(hooks) = active {
-            hooks.dispatch_event(&envelope);
-        } else if let Some(hooks) = session.and_then(|session| self.captured_session_hooks(session))
-        {
-            hooks.dispatch_event(&envelope);
+        let mut observer_chains: Vec<Arc<HookChain>> = Vec::new();
+        if self.hooks.handles(HookPoint::EventObserve) {
+            observer_chains.push(Arc::clone(&self.hooks));
         }
-        self.bus.publish(envelope);
+        let global_plugins = self.runtime.global_plugin_hooks();
+        if !global_plugins.is_empty() {
+            let chain = HookChain::new(global_plugins);
+            if chain.handles(HookPoint::EventObserve) {
+                observer_chains.push(Arc::new(chain));
+            }
+        }
+        let session = envelope.event.session();
+        let session_chain = session
+            .and_then(activation_hook_for)
+            .or_else(|| session.and_then(|s| self.captured_session_hooks(s)));
+        if let Some(hooks) = session_chain
+            && hooks.handles(HookPoint::EventObserve)
+        {
+            observer_chains.push(hooks);
+        }
+        if observer_chains.is_empty() {
+            self.bus.publish(envelope);
+        } else {
+            self.bus.publish(envelope.clone());
+            self.event_observers.dispatch(observer_chains, envelope);
+        }
     }
 }

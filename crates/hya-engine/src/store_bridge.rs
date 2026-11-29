@@ -107,6 +107,12 @@ impl SessionStoreExt for SessionStore {
         session: SessionId,
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, CoreError> {
+        if claim.actor_id != session {
+            return Err(CoreError::Store(StoreError::BundleClaimData(format!(
+                "fenced append claim actor `{}` does not match target session `{session}`",
+                claim.actor_id
+            ))));
+        }
         if events.iter().any(|event| event.session() != Some(session)) {
             return Err(CoreError::Store(StoreError::BundleClaimData(
                 "fenced append event session mismatch".to_string(),

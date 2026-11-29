@@ -11,14 +11,14 @@ use hya_bundle::{Bundle, PreparedAgent};
 use hya_engine::{
     AgentSpec, BundleApiCall, BundleApiError, CatalogScope, CategoryRegistry, CoreError,
     CreateSession, DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
-    ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SessionStoreExt as _,
-    SidecarEnvironment as _, SpawnModelContext, SpawnModelRequest, TurnBinding,
+    ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
+    SpawnModelContext, SpawnModelRequest, StoreHostAdapter, TurnBinding,
     apply_agent_model_preference, resolve_configured_agent_model, resolve_spawn_model,
 };
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    OwnerRunId, PartProjection, ProjectChanges, ProjectId, ProjectSessionChange, Projection, Role,
-    SessionId, SessionKind, TokenUsage,
+    OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role, SessionId,
+    SessionKind, TokenUsage,
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_runtime_abi::{
@@ -43,8 +43,7 @@ use crate::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 /// [`HostRuntime`] backed by `hya-app`'s [`SessionStore`], [`ProviderRouter`],
 /// active `config.yaml` path, and late-attached [`SessionEngine`] + native drivers.
 pub(crate) struct AppHostRuntime {
-    store: SessionStore,
-    owner_run_id: OwnerRunId,
+    storage: StoreHostAdapter,
     config_file: PathBuf,
     router: Arc<ProviderRouter>,
     default_agent: AgentSpec,
@@ -71,8 +70,7 @@ impl AppHostRuntime {
         categories: Arc<CategoryRegistry>,
     ) -> Self {
         Self {
-            store,
-            owner_run_id,
+            storage: StoreHostAdapter::new(store, owner_run_id),
             config_file,
             router,
             default_agent,
@@ -612,14 +610,8 @@ pub(crate) async fn stream_with_router(
 #[async_trait]
 impl HostSessionStore for AppHostRuntime {
     async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
-        self.on_host(async move {
-            self.store
-                .read_projection_shared(session)
-                .await
-                .map(|projection| projection.last_seq > 0)
-                .map_err(|error| HostError::Storage(error.to_string()))
-        })
-        .await
+        self.on_host(async move { self.storage.session_exists(session).await })
+            .await
     }
 
     async fn read_events(
@@ -628,21 +620,8 @@ impl HostSessionStore for AppHostRuntime {
         after_seq: Option<EventSeq>,
         limit: Option<usize>,
     ) -> Result<Vec<Envelope>, HostError> {
-        self.on_host(async move {
-            let mut envelopes = self
-                .store
-                .replay(session)
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            if let Some(seq) = after_seq {
-                envelopes.retain(|env| env.seq > seq);
-            }
-            if let Some(max) = limit {
-                envelopes.truncate(max);
-            }
-            Ok(envelopes)
-        })
-        .await
+        self.on_host(async move { self.storage.read_events(session, after_seq, limit).await })
+            .await
     }
 
     async fn append_events(
@@ -652,17 +631,7 @@ impl HostSessionStore for AppHostRuntime {
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, HostError> {
         self.on_host(async move {
-            let appended = if let Some(claim) = claim {
-                self.store
-                    .commit_fenced(&claim, session, events)
-                    .await
-                    .map_err(map_core_error)?
-            } else {
-                self.store
-                    .append_events(session, events)
-                    .await
-                    .map_err(|error| HostError::Storage(error.to_string()))?
-            };
+            let appended = self.storage.append_events(session, claim, events).await?;
             if let Ok(engine) = self.engine() {
                 engine.publish_envelopes(appended.clone());
             }
@@ -705,13 +674,8 @@ impl HostSessionStore for AppHostRuntime {
     }
 
     async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
-        self.on_host(async move {
-            self.store
-                .read_projection_shared(session)
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))
-        })
-        .await
+        self.on_host(async move { self.storage.read_projection(session).await })
+            .await
     }
 
     async fn read_extension_state(
@@ -719,30 +683,17 @@ impl HostSessionStore for AppHostRuntime {
         session: SessionId,
         bundle: &str,
     ) -> Result<Option<Value>, HostError> {
-        let projection = self.read_projection(session).await?;
-        Ok(projection.extensions.get(bundle).cloned())
+        let bundle = bundle.to_owned();
+        self.on_host(async move { self.storage.read_extension_state(session, &bundle).await })
+            .await
     }
 
     async fn session_metadata(
         &self,
         session: SessionId,
     ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        let projection = self.read_projection(session).await?;
-        if projection.last_seq == 0 {
-            return Ok(None);
-        }
-        Ok(Some(SessionSummaryMeta {
-            session,
-            parent: projection.session.parent,
-            agent: projection.session.agent.clone(),
-            model: projection.session.model.clone(),
-            workdir: projection.session.workdir.clone(),
-            title: projection.session.title.clone(),
-            project: projection.session.project,
-            archived: projection.session.archived.is_some(),
-            metadata: Value::Null,
-            event_count: projection.last_seq,
-        }))
+        self.on_host(async move { self.storage.session_metadata(session).await })
+            .await
     }
 
     async fn project_changes(
@@ -753,24 +704,9 @@ impl HostSessionStore for AppHostRuntime {
         exclude: Option<SessionId>,
     ) -> Result<ProjectChanges, HostError> {
         self.on_host(async move {
-            let storage = |error: hya_store::StoreError| HostError::Storage(error.to_string());
-            let sessions = self
-                .store
-                .list_sessions_in_since(project, since_ms, limit, exclude)
+            self.storage
+                .project_changes(project, since_ms, limit, exclude)
                 .await
-                .map_err(storage)?
-                .into_iter()
-                .map(|row| ProjectSessionChange {
-                    session: row.session,
-                    updated_ms: row.updated_millis,
-                })
-                .collect();
-            let files = self
-                .store
-                .project_file_changes(project, since_ms, limit, exclude)
-                .await
-                .map_err(storage)?;
-            Ok(ProjectChanges { sessions, files })
         })
         .await
     }
@@ -785,19 +721,16 @@ impl HostSessionStore for AppHostRuntime {
     }
 
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
-        Some(self.owner_run_id)
+        Some(self.storage.runtime_owner())
     }
 
     async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
         self.on_host(async move {
             let fences: Vec<ActorClaim> = batch.release.iter().filter_map(lease_fence).collect();
-            let engine = self.engine()?;
-            let appended = engine
-                .host_runtime()
-                .session_store()
-                .append_batch(batch)
-                .await?;
-            engine.publish_envelopes(appended.envelopes.clone());
+            let appended = self.storage.append_batch(batch).await?;
+            if let Ok(engine) = self.engine() {
+                engine.publish_envelopes(appended.envelopes.clone());
+            }
             // A released session fence ends the sidecar its fenced turns kept.
             for fence in &fences {
                 self.fenced_sidecars.release(fence).await;
@@ -815,88 +748,16 @@ impl HostSessionStore for AppHostRuntime {
         let bundle = bundle.to_owned();
         let kind = kind.to_owned();
         self.on_host(async move {
-            let mut tx = self
-                .store
-                .begin_transaction()
+            self.storage
+                .find_sessions_with_extension(&bundle, &kind)
                 .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            let sessions =
-                SessionStore::find_sessions_with_extension_event(&mut tx, &bundle, &kind)
-                    .await
-                    .map_err(|error| HostError::Storage(error.to_string()))?;
-            tx.commit()
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            Ok(sessions)
         })
         .await
     }
 
     async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
-        self.on_host(async move {
-            let mut roots = BTreeSet::new();
-            let projects = self
-                .store
-                .list_projects()
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            for summary in projects {
-                for root in summary.project.roots {
-                    let path = PathBuf::from(root);
-                    if path.is_absolute() {
-                        roots.insert(path);
-                    }
-                }
-            }
-            let sessions = self
-                .store
-                .list_sessions()
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            for info in sessions {
-                let Ok(projection) = self.store.read_projection_shared(info.session).await else {
-                    continue;
-                };
-                if projection.session.is_archived() {
-                    continue;
-                }
-                if let Some(workdir) = projection.session.workdir.as_deref() {
-                    let path = PathBuf::from(workdir);
-                    if path.is_absolute() {
-                        roots.insert(path);
-                    }
-                }
-            }
-            Ok(roots.into_iter().collect())
-        })
-        .await
-    }
-}
-
-fn scoped_state_key(scope: &str, key: &str) -> String {
-    if scope.is_empty() {
-        key.to_string()
-    } else {
-        format!("{scope}:{key}")
-    }
-}
-
-fn strip_scope_prefix<'a>(scope: &str, stored_key: &'a str) -> Option<&'a str> {
-    if scope.is_empty() {
-        Some(stored_key)
-    } else {
-        stored_key.strip_prefix(&format!("{scope}:"))
-    }
-}
-
-fn store_claim_to_lease(row: hya_store::BundleClaim) -> BundleClaimLease {
-    BundleClaimLease {
-        bundle: row.bundle,
-        resource_key: row.claim_key,
-        owner_id: row.owner,
-        epoch: row.epoch,
-        expires_at_millis: row.expires_at.unwrap_or(i64::MAX),
-        metadata: row.metadata,
+        self.on_host(async move { self.storage.allowed_workspace_roots().await })
+            .await
     }
 }
 
@@ -911,19 +772,6 @@ fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
         epoch: hya_proto::ActorEpoch::from_storage(lease.epoch),
         owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
     })
-}
-
-fn lease_to_store_claim(lease: &BundleClaimLease) -> hya_store::BundleClaim {
-    hya_store::BundleClaim {
-        bundle: lease.bundle.clone(),
-        claim_key: lease.resource_key.clone(),
-        owner: lease.owner_id.clone(),
-        epoch: lease.epoch,
-        expires_at: (lease.expires_at_millis != i64::MAX).then_some(lease.expires_at_millis),
-        metadata: lease.metadata.clone(),
-        acquired_at: 0,
-        updated_at: 0,
-    }
 }
 
 #[async_trait]
@@ -969,28 +817,8 @@ impl HostBundleStorage for AppHostRuntime {
         let bundle = bundle.to_owned();
         let scope = scope.to_owned();
         let key = key.to_owned();
-        self.on_host(async move {
-            let stored_key = scoped_state_key(&scope, &key);
-            let row = self
-                .store
-                .get_bundle_state_entry(&bundle, &stored_key)
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            row.map(|row| {
-                let value = serde_json::from_slice(&row.value)
-                    .map_err(|error| HostError::Storage(error.to_string()))?;
-                Ok(BundleStateEntry {
-                    bundle: row.bundle,
-                    scope,
-                    key,
-                    value,
-                    version: 1,
-                    updated_at_millis: row.updated_at,
-                })
-            })
-            .transpose()
-        })
-        .await
+        self.on_host(async move { self.storage.get_state(&bundle, &scope, &key).await })
+            .await
     }
 
     async fn put_state(
@@ -999,39 +827,25 @@ impl HostBundleStorage for AppHostRuntime {
         scope: &str,
         key: &str,
         value: Value,
-        _expected_version: Option<u64>,
+        expected_version: Option<u64>,
     ) -> Result<BundleStateEntry, HostError> {
         let bundle = bundle.to_owned();
         let scope = scope.to_owned();
         let key = key.to_owned();
         self.on_host(async move {
-            let stored_key = scoped_state_key(&scope, &key);
-            self.store
-                .set_bundle_state_json(&bundle, &stored_key, &value)
+            self.storage
+                .put_state(&bundle, &scope, &key, value, expected_version)
                 .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            Ok(BundleStateEntry {
-                bundle,
-                scope,
-                key,
-                value,
-                version: 1,
-                updated_at_millis: hya_proto::now_millis(),
-            })
         })
         .await
     }
 
     async fn delete_state(&self, bundle: &str, scope: &str, key: &str) -> Result<bool, HostError> {
         let bundle = bundle.to_owned();
-        let stored_key = scoped_state_key(scope, key);
-        self.on_host(async move {
-            self.store
-                .delete_bundle_state(&bundle, &stored_key)
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))
-        })
-        .await
+        let scope = scope.to_owned();
+        let key = key.to_owned();
+        self.on_host(async move { self.storage.delete_state(&bundle, &scope, &key).await })
+            .await
     }
 
     async fn list_state(
@@ -1042,34 +856,11 @@ impl HostBundleStorage for AppHostRuntime {
     ) -> Result<Vec<BundleStateEntry>, HostError> {
         let bundle = bundle.to_owned();
         let scope = scope.to_owned();
-        let full_prefix = match (scope.is_empty(), prefix) {
-            (true, p) => p.map(str::to_owned),
-            (false, Some(p)) => Some(format!("{scope}:{p}")),
-            (false, None) => Some(format!("{scope}:")),
-        };
+        let prefix = prefix.map(str::to_owned);
         self.on_host(async move {
-            let rows = self
-                .store
-                .list_bundle_state(&bundle, full_prefix.as_deref())
+            self.storage
+                .list_state(&bundle, &scope, prefix.as_deref())
                 .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let Some(unscoped_key) = strip_scope_prefix(&scope, &row.key) else {
-                    continue;
-                };
-                let value = serde_json::from_slice(&row.value)
-                    .map_err(|error| HostError::Storage(error.to_string()))?;
-                out.push(BundleStateEntry {
-                    bundle: row.bundle,
-                    scope: scope.clone(),
-                    key: unscoped_key.to_string(),
-                    value,
-                    version: 1,
-                    updated_at_millis: row.updated_at,
-                });
-            }
-            Ok(out)
         })
         .await
     }
@@ -1078,22 +869,8 @@ impl HostBundleStorage for AppHostRuntime {
         &self,
         request: BundleClaimRequest,
     ) -> Result<BundleClaimLease, HostError> {
-        self.on_host(async move {
-            let ttl = (request.ttl_millis > 0).then_some(request.ttl_millis);
-            let row = self
-                .store
-                .acquire_bundle_claim(
-                    &request.bundle,
-                    &request.resource_key,
-                    &request.owner_id,
-                    ttl,
-                    Some(&request.metadata),
-                )
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            Ok(store_claim_to_lease(row))
-        })
-        .await
+        self.on_host(async move { self.storage.acquire_claim(request).await })
+            .await
     }
 
     async fn renew_claim(
@@ -1101,28 +878,17 @@ impl HostBundleStorage for AppHostRuntime {
         lease: &BundleClaimLease,
         ttl_millis: u64,
     ) -> Result<BundleClaimLease, HostError> {
-        let claim = lease_to_store_claim(lease);
-        self.on_host(async move {
-            let ttl = (ttl_millis > 0).then_some(ttl_millis);
-            let row = self
-                .store
-                .renew_bundle_claim(&claim, ttl, None)
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            Ok(store_claim_to_lease(row))
-        })
-        .await
+        let lease = lease.clone();
+        self.on_host(async move { self.storage.renew_claim(&lease, ttl_millis).await })
+            .await
     }
 
     async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
-        let claim = lease_to_store_claim(lease);
+        let lease = lease.clone();
         self.on_host(async move {
-            self.store
-                .release_bundle_claim(&claim)
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
+            self.storage.release_claim(&lease).await?;
             // A released session fence ends the sidecar its fenced turns kept.
-            if let Some(fence) = lease_fence(lease) {
+            if let Some(fence) = lease_fence(&lease) {
                 self.fenced_sidecars.release(&fence).await;
             }
             Ok(())
@@ -1137,28 +903,14 @@ impl HostBundleStorage for AppHostRuntime {
     ) -> Result<Option<BundleClaimLease>, HostError> {
         let bundle = bundle.to_owned();
         let resource_key = resource_key.to_owned();
-        self.on_host(async move {
-            let row = self
-                .store
-                .get_bundle_claim_at(&bundle, &resource_key, hya_proto::now_millis())
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            Ok(row.map(store_claim_to_lease))
-        })
-        .await
+        self.on_host(async move { self.storage.read_claim(&bundle, &resource_key).await })
+            .await
     }
 
     async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
         let bundle = bundle.to_owned();
-        self.on_host(async move {
-            let rows = self
-                .store
-                .list_active_bundle_claims_at(&bundle, hya_proto::now_millis())
-                .await
-                .map_err(|error| HostError::Storage(error.to_string()))?;
-            Ok(rows.into_iter().map(store_claim_to_lease).collect())
-        })
-        .await
+        self.on_host(async move { self.storage.list_claims(&bundle).await })
+            .await
     }
 }
 
@@ -1200,14 +952,8 @@ impl HostTurnRunner for AppHostRuntime {
     }
 
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        self.on_host(async move {
-            self.engine()?
-                .host_runtime()
-                .turn_runner()
-                .list_child_sessions(parent)
-                .await
-        })
-        .await
+        self.on_host(async move { self.storage.list_child_sessions(parent).await })
+            .await
     }
 
     async fn run_turn(
@@ -1367,54 +1113,6 @@ impl HostTurnRunner for AppHostRuntime {
                 .as_ref()
                 .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
             Ok(outcome)
-        })
-        .await
-    }
-
-    async fn run_user_tool_call(
-        &self,
-        session: SessionId,
-        tool: String,
-        input: Value,
-    ) -> Result<TurnOutcome, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let meta = self
-                .session_metadata(session)
-                .await?
-                .ok_or_else(|| HostError::NotFound(format!("session `{session}` was not found")))?;
-            let agent = AgentSpec {
-                name: meta
-                    .agent
-                    .unwrap_or_else(|| self.default_agent.name.clone()),
-                model: meta
-                    .model
-                    .unwrap_or_else(|| self.default_agent.model.clone()),
-                system_prompt: self.default_agent.system_prompt.clone(),
-                workdir: meta
-                    .workdir
-                    .filter(|workdir| !workdir.is_empty())
-                    .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from),
-                reasoning: self.default_agent.reasoning,
-            };
-            engine
-                .run_user_tool_call(
-                    session,
-                    &agent,
-                    hya_proto::ToolName::new(tool),
-                    input,
-                    CancellationToken::new(),
-                )
-                .await
-                .map_err(|error| match error {
-                    CoreError::TurnAlreadyActive { .. } => HostError::Conflict(error.to_string()),
-                    other => map_turn_error(other),
-                })?;
-            let projection = engine
-                .read_projection_shared(session)
-                .await
-                .map_err(map_core_error)?;
-            Ok(extract_turn_outcome(session, &projection))
         })
         .await
     }

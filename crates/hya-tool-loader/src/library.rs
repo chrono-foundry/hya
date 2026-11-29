@@ -29,22 +29,81 @@ pub(crate) type RuntimeEntry = unsafe extern "C" fn(
 
 type NativeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ToolError>> + Send + 'a>>;
 
-struct NativePollState<T> {
-    // The callback runs synchronously before the poll releases these values.
-    future: *mut NativeFuture<'static, T>,
-    context: *mut Context<'static>,
-    result: Option<Poll<Result<T, ToolError>>>,
+pub(crate) fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
 }
 
-unsafe extern "C" fn poll_native_future<T>(state: *mut libc::c_void) {
+enum PollOutcome<R> {
+    Polled(Poll<R>),
+    Panicked(String),
+    NotPolled,
+}
+
+struct GenericPollState<R> {
+    // The callback runs synchronously before the poll releases these values.
+    future: *mut Pin<Box<dyn Future<Output = R> + Send + 'static>>,
+    context: *mut Context<'static>,
+    outcome: PollOutcome<R>,
+}
+
+unsafe extern "C" fn poll_generic_future<R>(state: *mut libc::c_void) {
     // SAFETY: `with_runtime_v2` invokes this callback synchronously while the
     // caller's future, context, and state are live. Their erased lifetimes are
     // never retained beyond this call.
-    let state = unsafe { &mut *state.cast::<NativePollState<T>>() };
-    // SAFETY: the synchronous callback owns exclusive access for this poll.
-    let future = unsafe { &mut *state.future };
-    let context = unsafe { &mut *state.context };
-    state.result = Some(future.as_mut().poll(context));
+    let state = unsafe { &mut *state.cast::<GenericPollState<R>>() };
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the synchronous callback owns exclusive access for this poll.
+        let future = unsafe { &mut *state.future };
+        let context = unsafe { &mut *state.context };
+        future.as_mut().poll(context)
+    }));
+    state.outcome = match caught {
+        Ok(poll) => PollOutcome::Polled(poll),
+        Err(payload) => PollOutcome::Panicked(panic_payload_message(payload)),
+    };
+}
+
+/// Poll any native bundle future inside its library's Tokio runtime via one
+/// shared, panic-safe FFI trampoline.
+pub(crate) async fn poll_future_with_runtime<R>(
+    mut future: Pin<Box<dyn Future<Output = R> + Send + '_>>,
+    with_runtime: RuntimeEntry,
+    handle: &tokio::runtime::Handle,
+    bridge_error: impl Fn(String) -> R,
+) -> R {
+    std::future::poll_fn(|context| {
+        let mut state = GenericPollState {
+            future: (&mut future as *mut Pin<Box<dyn Future<Output = R> + Send + '_>>)
+                .cast::<Pin<Box<dyn Future<Output = R> + Send + 'static>>>(),
+            context: (context as *mut Context<'_>).cast::<Context<'static>>(),
+            outcome: PollOutcome::NotPolled,
+        };
+        // SAFETY: `with_runtime` belongs to the checked lockstep library and
+        // polls synchronously before these locals drop.
+        unsafe {
+            (with_runtime)(
+                (handle as *const tokio::runtime::Handle).cast(),
+                poll_generic_future::<R>,
+                (&mut state as *mut GenericPollState<R>).cast(),
+            );
+        }
+        match state.outcome {
+            PollOutcome::Polled(poll) => poll,
+            PollOutcome::Panicked(message) => {
+                Poll::Ready(bridge_error(format!("native bundle panicked: {message}")))
+            }
+            PollOutcome::NotPolled => Poll::Ready(bridge_error(
+                "native runtime bridge did not poll the future".to_string(),
+            )),
+        }
+    })
+    .await
 }
 
 pub(crate) struct NativeTool {
@@ -155,30 +214,12 @@ async fn execute_with_handle(
 }
 
 async fn poll_with_runtime<T>(
-    mut future: NativeFuture<'_, T>,
+    future: NativeFuture<'_, T>,
     with_runtime: RuntimeEntry,
     handle: &tokio::runtime::Handle,
 ) -> Result<T, ToolError> {
-    std::future::poll_fn(|context| {
-        let mut state = NativePollState {
-            future: (&mut future as *mut NativeFuture<'_, T>).cast::<NativeFuture<'static, T>>(),
-            context: (context as *mut Context<'_>).cast::<Context<'static>>(),
-            result: None,
-        };
-        // SAFETY: `with_runtime` belongs to the checked lockstep library and
-        // polls synchronously before these locals drop.
-        unsafe {
-            (with_runtime)(
-                (handle as *const tokio::runtime::Handle).cast(),
-                poll_native_future::<T>,
-                (&mut state as *mut NativePollState<T>).cast(),
-            );
-        }
-        state.result.unwrap_or_else(|| {
-            Poll::Ready(Err(ToolError::Other(
-                "native tool runtime bridge did not poll the future".to_string(),
-            )))
-        })
+    poll_future_with_runtime(future, with_runtime, handle, |message| {
+        Err(ToolError::Other(message))
     })
     .await
 }

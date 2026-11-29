@@ -6,8 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hya_context::rewrite::RewriteCtx;
 use hya_proto::{
-    ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Projection,
-    SessionId, TokenUsage, ToolCallId, ToolSchema,
+    ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, PartId, PartProjection,
+    Projection, SessionId, TokenUsage, ToolSchema,
 };
 use hya_provider::{CompletionRequest, EventStream, ProviderRetryClass, ProviderRouter};
 use hya_tool::AgentDef;
@@ -78,7 +78,8 @@ impl SessionEngine {
             user_call,
         } = execution;
         let projection = self.store.read_projection_shared(session).await?;
-        let depth = match projection.session.parent {
+        let parent_session = projection.session.parent;
+        let depth = match parent_session {
             Some(parent) => self
                 .session_lineage(parent)
                 .await
@@ -86,6 +87,104 @@ impl SessionEngine {
                 .unwrap_or(0),
             None => 0,
         };
+        if let Some(user_call) = user_call {
+            drop(projection);
+            let part = PartId::new();
+            self.emit_batch_for_actor(
+                actor_claim,
+                session,
+                vec![
+                    Event::TurnBindingRecorded {
+                        session,
+                        message,
+                        generation: binding.generation(),
+                        system_sha256: String::new(),
+                        tools_sha256: String::new(),
+                    },
+                    Event::StepStarted {
+                        session,
+                        message,
+                        step: 0,
+                        view: None,
+                    },
+                    Event::ToolInputStart {
+                        session,
+                        message,
+                        part,
+                        call: user_call.call,
+                        name: user_call.name.clone(),
+                    },
+                ],
+            )
+            .await?;
+            let mut tool_state = ToolState::default();
+            let mut nested_engine = None;
+            let mut gate = TurnToolGate {
+                engine: self,
+                session,
+                message,
+                binding: &binding,
+                resources: &resources,
+                agents: &agents,
+                agent,
+                external_dirs,
+                workspace: &workspace,
+                actor_claim,
+                guidance: &guidance,
+                cancel,
+                state: &mut tool_state,
+                nested_engine: &mut nested_engine,
+                parent_session,
+                offered: &[],
+                depth,
+                own_call: true,
+            };
+            let (succeeded, error_text) = gate
+                .call(ToolCall {
+                    part,
+                    call: user_call.call,
+                    name: user_call.name.as_str().to_string(),
+                    input: user_call.input,
+                })
+                .await?;
+            let finish = if cancel.is_cancelled() {
+                FinishReason::Cancelled
+            } else if !succeeded {
+                if let Some(err) = error_text {
+                    *user_call
+                        .error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
+                }
+                FinishReason::Error
+            } else {
+                FinishReason::Stop
+            };
+            self.emit_for_actor(
+                actor_claim,
+                session,
+                Event::StepFinished {
+                    session,
+                    message,
+                    step: 0,
+                    finish,
+                    error: None,
+                },
+            )
+            .await?;
+            if finish != FinishReason::Cancelled {
+                self.close_turn_message_with_tokens(
+                    actor_claim,
+                    session,
+                    message,
+                    finish,
+                    None,
+                    None,
+                )
+                .await?;
+            }
+            return Ok(finish);
+        }
         let mut events = Vec::with_capacity(2);
         let workdir = session_workdir(agent, &projection);
         let initial_context = match &projection.session.initial_context {
@@ -155,7 +254,6 @@ impl SessionEngine {
             engine: self,
             actor_claim,
         };
-        let own_call = user_call.as_ref().map(|call| call.call);
         let provider = Arc::clone(&router);
         let scope = kernel::Scope {
             watches: &self.workspace_watches,
@@ -178,17 +276,7 @@ impl SessionEngine {
             rebind,
             apply_default_overlays,
             explicit_model,
-            entries: turn_hooks::entries(
-                self,
-                session,
-                actor_claim,
-                explicit_route,
-                user_call,
-                cancel,
-                depth,
-            ),
-            own_call,
-            own_call_failed: false,
+            entries: turn_hooks::entries(self, session, actor_claim, explicit_route, cancel, depth),
             ran_known_tool,
             guidance,
             external_dirs,
@@ -216,11 +304,7 @@ impl SessionEngine {
             total_tokens: None,
             effort_fallback,
         };
-        let finish = match kernel::drive(&scope, &mut harness, cancel).await? {
-            // The user's own call is the turn's outcome.
-            FinishReason::Stop if harness.own_call_failed => FinishReason::Error,
-            finish => finish,
-        };
+        let finish = kernel::drive(&scope, &mut harness, cancel).await?;
         if finish != FinishReason::Cancelled {
             self.close_turn_message_with_tokens(
                 actor_claim,
@@ -254,9 +338,6 @@ struct EngineHarness<'a> {
     apply_default_overlays: bool,
     explicit_model: Option<&'a ModelRef>,
     entries: Vec<Box<dyn TurnHook + 'a>>,
-    /// The call the user issued themself, approved as their own.
-    own_call: Option<ToolCallId>,
-    own_call_failed: bool,
     guidance: Option<Arc<str>>,
     external_dirs: &'a [PathBuf],
     workspace: Arc<SessionWorkspace>,
@@ -392,7 +473,6 @@ impl EngineHarness<'_> {
 #[async_trait]
 impl ToolGate for EngineHarness<'_> {
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {
-        let own_call = self.own_call == Some(call.call);
         let mut gate = TurnToolGate {
             engine: self.engine,
             session: self.session,
@@ -411,10 +491,9 @@ impl ToolGate for EngineHarness<'_> {
             parent_session: self.parent_session,
             offered: &self.offered,
             depth: self.depth,
-            own_call,
+            own_call: false,
         };
-        let succeeded = gate.call(call).await?;
-        self.own_call_failed |= own_call && !succeeded;
+        let _ = gate.call(call).await?;
         Ok(())
     }
 }
@@ -794,7 +873,7 @@ impl Harness for EngineHarness<'_> {
     }
 
     fn done(&self) -> bool {
-        self.tool_state.done || self.entries.iter().any(|entry| entry.done())
+        self.tool_state.done
     }
 
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError> {

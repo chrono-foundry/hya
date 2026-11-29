@@ -1013,3 +1013,56 @@ fn library_tools_must_equal_the_declared_tools() -> Result<(), Box<dyn std::erro
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn dlopen_cache_reloads_when_library_is_replaced_in_place() -> Result<(), Box<dyn std::error::Error>>
+{
+    let good = std::fs::read(find_example_cdylib("test_v2_bundle")?)?;
+    let bad = std::fs::read(find_example_cdylib("wrong_abi_v2_bundle")?)?;
+    let dir = std::env::temp_dir().join(format!("hya-dlopen-cache-{}", SessionId::new()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("libreplaceable.so");
+
+    let write_atomic = |bytes: &[u8]| -> std::io::Result<()> {
+        let tmp = dir.join(format!("tmp-{}", SessionId::new()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)
+    };
+
+    // 1. Load valid library at `path`.
+    write_atomic(&good)?;
+    let regs = load_v2_from_path(
+        "acme/replaceable",
+        &path,
+        Arc::new(MockHostRuntime::default()),
+    )?;
+    assert!(!regs.tools.is_empty());
+
+    // 2. Replace the file at the exact same canonical path with a wrong-ABI library:
+    // the `(canonical_path, content_digest)` cache must NOT serve the stale handle.
+    write_atomic(&bad)?;
+    let err = load_v2_from_path(
+        "acme/replaceable",
+        &path,
+        Arc::new(MockHostRuntime::default()),
+    )
+    .err()
+    .ok_or("replacing library with mismatched ABI must fail")?;
+    assert!(
+        matches!(err, AbiError::DigestMismatch { .. }),
+        "expected DigestMismatch after in-place replacement, got {err:?}"
+    );
+
+    // 3. Replace back with valid bytes: loads cleanly again.
+    write_atomic(&good)?;
+    let regs2 = load_v2_from_path(
+        "acme/replaceable",
+        &path,
+        Arc::new(MockHostRuntime::default()),
+    )?;
+    assert!(!regs2.tools.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

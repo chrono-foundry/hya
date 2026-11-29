@@ -12,7 +12,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use hya_bundle::{FirstPartySource, first_party_bundle, first_party_source, load_first_party};
@@ -34,62 +33,19 @@ use hya_runtime_abi::{
     NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome, NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput,
     RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2, SYMBOL_SHARE_DEADLINE_V2,
-    SYMBOL_WITH_RUNTIME_V2, ServiceHealth, ShareDeadlineFn, ToolVisibilityInput,
+    SYMBOL_WITH_RUNTIME_V2, ScopedHostRuntime, ServiceHealth, ShareDeadlineFn, ToolVisibilityInput,
     ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler, abi_digest_v2,
     deadline_cell_v2,
 };
 use hya_tool::{Action, Decision, Resource, Tool};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::library::{
-    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, library_source, remove_staged_temp,
-    stage_library, symbol,
+    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, library_source,
+    poll_future_with_runtime, remove_staged_temp, stage_library, symbol,
 };
-
-struct GenericPollState<R> {
-    future: *mut Pin<Box<dyn Future<Output = R> + Send + 'static>>,
-    context: *mut Context<'static>,
-    result: Option<Poll<R>>,
-}
-
-unsafe extern "C" fn poll_generic_future<R>(state: *mut libc::c_void) {
-    // SAFETY: `with_runtime` invokes this callback synchronously while the
-    // caller's future, context, and state are live. Their erased lifetimes are
-    // never retained beyond this call.
-    let state = unsafe { &mut *state.cast::<GenericPollState<R>>() };
-    // SAFETY: the synchronous callback owns exclusive access for this poll.
-    let future = unsafe { &mut *state.future };
-    let context = unsafe { &mut *state.context };
-    state.result = Some(future.as_mut().poll(context));
-}
-
-async fn poll_future_with_runtime<R>(
-    mut future: Pin<Box<dyn Future<Output = R> + Send + '_>>,
-    with_runtime: RuntimeEntry,
-    handle: &tokio::runtime::Handle,
-    bridge_error: impl Fn() -> R,
-) -> R {
-    std::future::poll_fn(|context| {
-        let mut state = GenericPollState {
-            future: (&mut future as *mut Pin<Box<dyn Future<Output = R> + Send + '_>>)
-                .cast::<Pin<Box<dyn Future<Output = R> + Send + 'static>>>(),
-            context: (context as *mut Context<'_>).cast::<Context<'static>>(),
-            result: None,
-        };
-        // SAFETY: `with_runtime` belongs to the checked lockstep library and
-        // polls synchronously before these locals drop.
-        unsafe {
-            (with_runtime)(
-                (handle as *const tokio::runtime::Handle).cast(),
-                poll_generic_future::<R>,
-                (&mut state as *mut GenericPollState<R>).cast(),
-            );
-        }
-        state.result.unwrap_or_else(|| Poll::Ready(bridge_error()))
-    })
-    .await
-}
 
 async fn poll_host_result<T>(
     future: Pin<Box<dyn Future<Output = Result<T, HostError>> + Send + '_>>,
@@ -100,10 +56,8 @@ async fn poll_host_result<T>(
             "native bundle extension needs a Tokio runtime: {error}"
         ))
     })?;
-    poll_future_with_runtime(future, with_runtime, &handle, || {
-        Err(HostError::Internal(
-            "native runtime bridge did not poll the future".to_string(),
-        ))
+    poll_future_with_runtime(future, with_runtime, &handle, |message| {
+        Err(HostError::Internal(message))
     })
     .await
 }
@@ -117,10 +71,8 @@ async fn poll_oauth_result<T>(
             "native bundle auth flow needs a Tokio runtime: {error}"
         ))
     })?;
-    poll_future_with_runtime(future, with_runtime, &handle, || {
-        Err(OAuthError::Protocol(
-            "native runtime bridge did not poll the future".to_string(),
-        ))
+    poll_future_with_runtime(future, with_runtime, &handle, |message| {
+        Err(OAuthError::Protocol(message))
     })
     .await
 }
@@ -130,6 +82,7 @@ async fn poll_oauth_result<T>(
 // ---------------------------------------------------------------------------
 
 struct NativeServiceAdapter {
+    bundle_id: String,
     inner: Arc<dyn NativeService>,
     with_runtime: RuntimeEntry,
 }
@@ -141,7 +94,8 @@ impl NativeService for NativeServiceAdapter {
     }
 
     async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-        poll_host_result(self.inner.start(runtime), self.with_runtime).await
+        let scoped = ScopedHostRuntime::for_bundle(&self.bundle_id, runtime);
+        poll_host_result(self.inner.start(scoped), self.with_runtime).await
     }
 
     async fn stop(&self) -> Result<(), HostError> {
@@ -152,8 +106,8 @@ impl NativeService for NativeServiceAdapter {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return ServiceHealth::unhealthy("no active Tokio runtime for service health check");
         };
-        poll_future_with_runtime(self.inner.health(), self.with_runtime, &handle, || {
-            ServiceHealth::unhealthy("native runtime bridge did not poll service health")
+        poll_future_with_runtime(self.inner.health(), self.with_runtime, &handle, |message| {
+            ServiceHealth::unhealthy(message)
         })
         .await
     }
@@ -185,7 +139,9 @@ unsafe extern "C" fn deliver_event(state: *mut libc::c_void) {
     // SAFETY: `with_runtime` invokes this callback synchronously while the
     // caller's `EventCall` is live.
     let call = unsafe { &*state.cast::<EventCall<'_>>() };
-    call.hook.on_event(call.envelope);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call.hook.on_event(call.envelope);
+    }));
 }
 
 #[async_trait]
@@ -423,6 +379,7 @@ impl UriSchemaHandler for UriSchemaHandlerAdapter {
 }
 
 struct NativeDriverAdapter {
+    bundle_id: String,
     inner: Arc<dyn NativeDriver>,
     with_runtime: RuntimeEntry,
 }
@@ -439,7 +396,8 @@ impl NativeDriver for NativeDriverAdapter {
         request: DriverRequest,
         cancel: CancellationToken,
     ) -> Result<DriverReport, HostError> {
-        poll_host_result(self.inner.run(runtime, request, cancel), self.with_runtime).await
+        let scoped = ScopedHostRuntime::for_bundle(&self.bundle_id, runtime);
+        poll_host_result(self.inner.run(scoped, request, cancel), self.with_runtime).await
     }
 }
 
@@ -501,11 +459,9 @@ impl hya_tool::PostWriteNormalizer for NativePostWriteNormalizerAdapter {
             self.inner.normalize(workdir, path),
             self.with_runtime,
             &handle,
-            || hya_tool::PostWriteOutcome {
+            |message| hya_tool::PostWriteOutcome {
                 modified: false,
-                warnings: vec![
-                    "native runtime bridge did not poll post-write normalizer".to_string(),
-                ],
+                warnings: vec![message],
             },
         )
         .await
@@ -513,6 +469,7 @@ impl hya_tool::PostWriteNormalizer for NativePostWriteNormalizerAdapter {
 }
 
 fn wrap_registrations_with_runtime(
+    bundle_id: &str,
     regs: NativeRegistrations,
     with_runtime: RuntimeEntry,
 ) -> NativeRegistrations {
@@ -543,6 +500,7 @@ fn wrap_registrations_with_runtime(
             .into_iter()
             .map(|inner| {
                 Arc::new(NativeServiceAdapter {
+                    bundle_id: bundle_id.to_string(),
                     inner,
                     with_runtime,
                 }) as Arc<dyn NativeService>
@@ -584,6 +542,7 @@ fn wrap_registrations_with_runtime(
             .into_iter()
             .map(|inner| {
                 Arc::new(NativeDriverAdapter {
+                    bundle_id: bundle_id.to_string(),
                     inner,
                     with_runtime,
                 }) as Arc<dyn NativeDriver>
@@ -620,7 +579,91 @@ fn wrap_registrations_with_runtime(
 // Dynamic library open and ABI v2 digest check
 // ---------------------------------------------------------------------------
 
-static LIBRARIES_V2: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    /// True when the file's mtime and ctime are safely in the past (>= 1s),
+    /// guaranteeing any subsequent write (atomic rename or in-place overwrite)
+    /// must change at least one fingerprint field.
+    fn is_racy_clean(self) -> bool {
+        let now = std::time::SystemTime::now();
+        let Some(modified) = self.modified else {
+            return false;
+        };
+        if !now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= std::time::Duration::from_secs(1))
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let Ok(since_epoch) = now.duration_since(std::time::UNIX_EPOCH) else {
+                return false;
+            };
+            let Ok(ctime_secs) = u64::try_from(self.ctime) else {
+                return false;
+            };
+            let Ok(ctime_nanos) = u32::try_from(self.ctime_nsec) else {
+                return false;
+            };
+            let ctime_dur = std::time::Duration::new(ctime_secs, ctime_nanos);
+            if since_epoch
+                .checked_sub(ctime_dur)
+                .is_none_or(|age| age < std::time::Duration::from_secs(1))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct LibraryCacheV2 {
+    /// Latest verified load per canonical path: `(fingerprint, racy_clean_at_load, handle)`.
+    by_path: HashMap<PathBuf, (FileFingerprint, bool, usize)>,
+    /// Reloaded / racy-window loads keyed by `(canonical_path, sha256_digest)`.
+    by_digest: HashMap<(PathBuf, [u8; 32]), usize>,
+}
+
+impl LibraryCacheV2 {
+    fn contains_handle(&self, handle: usize) -> bool {
+        self.by_path.values().any(|&(_, _, h)| h == handle)
+            || self.by_digest.values().any(|&h| h == handle)
+    }
+}
+
+static LIBRARIES_V2: OnceLock<Mutex<LibraryCacheV2>> = OnceLock::new();
 static DEADLINE_SHARED_V2: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
@@ -648,16 +691,6 @@ pub fn load_v2(
         std::env::consts::DLL_SUFFIX
     );
 
-    if let Some(&cached_handle) = LIBRARIES_V2
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&stem)
-    {
-        let checked = resolve_v2_symbols(identity, cached_handle)?;
-        return invoke_register_v2(identity, checked, runtime);
-    }
-
     let checked = open_discovered_v2(identity, &stem, &filename)?;
     invoke_register_v2(identity, checked, runtime)
 }
@@ -681,12 +714,7 @@ pub fn load_v2_from_path(
             detail: format!("library does not exist at {}", path.display()),
         });
     }
-    let cache_key = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
-    let checked = open_or_cached_v2(identity, &cache_key, path)?;
+    let checked = open_or_cached_v2(identity, path)?;
     invoke_register_v2(identity, checked, runtime)
 }
 
@@ -698,25 +726,86 @@ fn bundle_stem(identity: &str) -> Result<String, AbiError> {
     Ok(format!("hya_{}", name.replace('-', "_")))
 }
 
-fn open_or_cached_v2(
-    identity: &str,
-    cache_key: &str,
-    path: &Path,
-) -> Result<CheckedLibraryV2, AbiError> {
-    let libraries = LIBRARIES_V2.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&handle) = libraries
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(cache_key)
-    {
-        return resolve_v2_symbols(identity, handle);
+fn open_or_cached_v2(identity: &str, path: &Path) -> Result<CheckedLibraryV2, AbiError> {
+    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let meta = std::fs::metadata(&canonical_path).map_err(|error| AbiError::LoadFailed {
+        bundle: identity.to_string(),
+        detail: format!("stat native library {}: {error}", canonical_path.display()),
+    })?;
+    let fp = FileFingerprint::from_metadata(&meta);
+    let trusted_fp = fp.is_racy_clean();
+
+    let libraries = LIBRARIES_V2.get_or_init(|| Mutex::new(LibraryCacheV2::default()));
+    let previously_loaded = {
+        let guard = libraries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.by_path.get(&canonical_path) {
+            Some(&(cached_fp, cached_trusted, handle)) if cached_fp == fp && cached_trusted => {
+                return resolve_v2_symbols(identity, handle);
+            }
+            Some(_) => true,
+            None => false,
+        }
+    };
+
+    if !previously_loaded {
+        let checked = load_checked_v2(identity, &canonical_path)?;
+        ensure_deadline_shared_v2(checked.handle, checked.share_deadline);
+        let mut guard = libraries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .by_path
+            .entry(canonical_path)
+            .or_insert((fp, trusted_fp, checked.handle));
+        return Ok(checked);
     }
-    let checked = load_checked_v2(identity, path)?;
+
+    // A library was previously dlopen'd at this canonical path and its
+    // fingerprint either changed or was inside the 1s racy window. Hash its
+    // bytes and stage to a content-addressed path before dlopen so the OS
+    // dynamic linker loads any updated image instead of returning the stale
+    // soname/path handle.
+    let bytes = std::fs::read(&canonical_path).map_err(|error| AbiError::LoadFailed {
+        bundle: identity.to_string(),
+        detail: format!(
+            "read replaced library {}: {error}",
+            canonical_path.display()
+        ),
+    })?;
+    let content_digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let digest_key = (canonical_path.clone(), content_digest);
+    {
+        let guard = libraries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&handle) = guard.by_digest.get(&digest_key) {
+            return resolve_v2_symbols(identity, handle);
+        }
+    }
+    let filename = canonical_path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("library.so");
+    let staged = stage_library(&bytes, filename).map_err(|detail| AbiError::LoadFailed {
+        bundle: identity.to_string(),
+        detail,
+    })?;
+    let loaded = load_checked_v2(identity, &staged);
+    remove_staged_temp(&staged);
+    let checked = loaded?;
     ensure_deadline_shared_v2(checked.handle, checked.share_deadline);
-    libraries
+    let mut guard = libraries
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(cache_key.to_string(), checked.handle);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&existing) = guard.by_digest.get(&digest_key) {
+        return resolve_v2_symbols(identity, existing);
+    }
+    guard.by_digest.insert(digest_key, checked.handle);
+    guard
+        .by_path
+        .insert(canonical_path, (fp, trusted_fp, checked.handle));
     Ok(checked)
 }
 
@@ -750,16 +839,8 @@ fn open_discovered_v2(
         Some(LibrarySource::Local(libraries)) => {
             let mut failures = Vec::new();
             for library in &libraries {
-                match load_checked_v2(identity, library) {
-                    Ok(checked) => {
-                        ensure_deadline_shared_v2(checked.handle, checked.share_deadline);
-                        LIBRARIES_V2
-                            .get_or_init(|| Mutex::new(HashMap::new()))
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(stem.to_string(), checked.handle);
-                        return Ok(checked);
-                    }
+                match open_or_cached_v2(identity, library) {
+                    Ok(checked) => return Ok(checked),
                     Err(error) => failures.push(error),
                 }
             }
@@ -779,16 +860,9 @@ fn open_discovered_v2(
         }
         Some(LibrarySource::Package(package)) => {
             let extracted = extract_packaged_library_v2(parent, &package, identity, filename)?;
-            let checked = load_checked_v2(identity, &extracted);
+            let checked = open_or_cached_v2(identity, &extracted);
             remove_staged_temp(&extracted);
-            let checked = checked?;
-            ensure_deadline_shared_v2(checked.handle, checked.share_deadline);
-            LIBRARIES_V2
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(stem.to_string(), checked.handle);
-            Ok(checked)
+            checked
         }
         None => Err(AbiError::DisabledOrMissing {
             bundle: identity.to_string(),
@@ -902,11 +976,10 @@ fn load_checked_v2(identity: &str, library: &Path) -> Result<CheckedLibraryV2, A
 
     if verify_result.is_err() {
         let already_cached = LIBRARIES_V2
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(LibraryCacheV2::default()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .any(|&cached| cached == handle);
+            .contains_handle(handle);
         if !already_cached {
             // SAFETY: `raw_handle` was opened in this call and is not retained.
             unsafe { libc::dlclose(raw_handle) };
@@ -957,7 +1030,8 @@ fn invoke_register_v2(
     checked: CheckedLibraryV2,
     runtime: Arc<dyn HostRuntime>,
 ) -> Result<NativeRegistrations, AbiError> {
-    let ctx = NativePluginContext::new(identity, runtime);
+    let scoped = ScopedHostRuntime::for_bundle(identity, runtime);
+    let ctx = NativePluginContext::new(identity, scoped);
     let mut regs = NativeRegistrations::new();
     let mut error_out: Option<String> = None;
     // SAFETY: `checked.register` was resolved from a library whose ABI v2 digest
@@ -982,7 +1056,11 @@ fn invoke_register_v2(
             ),
         });
     }
-    Ok(wrap_registrations_with_runtime(regs, checked.with_runtime))
+    Ok(wrap_registrations_with_runtime(
+        identity,
+        regs,
+        checked.with_runtime,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,4 +1447,108 @@ impl HostRuntime for MinimalHostRuntime {
 pub fn noop_host_runtime() -> Arc<dyn HostRuntime> {
     static NOOP: std::sync::OnceLock<Arc<dyn HostRuntime>> = std::sync::OnceLock::new();
     Arc::clone(NOOP.get_or_init(|| Arc::new(MinimalHostRuntime::empty())))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    unsafe extern "C" fn passthrough_runtime(
+        _handle: *const libc::c_void,
+        callback: unsafe extern "C" fn(*mut libc::c_void),
+        state: *mut libc::c_void,
+    ) {
+        // SAFETY: test trampoline runs in-process on the current Tokio runtime.
+        unsafe { callback(state) };
+    }
+
+    struct ForeignWritingService;
+
+    #[async_trait]
+    impl NativeService for ForeignWritingService {
+        fn id(&self) -> &str {
+            "foreign-writer-service"
+        }
+
+        async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError> {
+            runtime
+                .bundle_storage()
+                .put_state("acme/other", "s", "k", json!(1), None)
+                .await?;
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        async fn health(&self) -> ServiceHealth {
+            ServiceHealth::healthy("ok")
+        }
+    }
+
+    struct ForeignWritingDriver;
+
+    #[async_trait]
+    impl NativeDriver for ForeignWritingDriver {
+        fn name(&self) -> &str {
+            "foreign-writer-driver"
+        }
+
+        async fn run(
+            &self,
+            runtime: Arc<dyn HostRuntime>,
+            _request: DriverRequest,
+            _cancel: CancellationToken,
+        ) -> Result<DriverReport, HostError> {
+            runtime
+                .bundle_storage()
+                .put_state("acme/other", "s", "k", json!(1), None)
+                .await?;
+            Ok(DriverReport {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn service_and_driver_adapters_enforce_scoped_host_runtime() {
+        let mut regs = NativeRegistrations::new();
+        regs.services.push(Arc::new(ForeignWritingService));
+        regs.drivers.push(Arc::new(ForeignWritingDriver));
+        let wrapped = wrap_registrations_with_runtime("acme/owner", regs, passthrough_runtime);
+        let raw_runtime = noop_host_runtime();
+
+        let service_err = wrapped.services[0]
+            .start(Arc::clone(&raw_runtime))
+            .await
+            .expect_err("service adapter must block cross-bundle write");
+        assert!(
+            matches!(service_err, HostError::PermissionDenied(_)),
+            "{service_err:?}"
+        );
+
+        let driver_err = wrapped.drivers[0]
+            .run(
+                raw_runtime,
+                DriverRequest {
+                    session: SessionId::new(),
+                    agent: Some(hya_proto::AgentName::new("hya-main")),
+                    model: Some(ModelRef::new("fake")),
+                    workdir: PathBuf::from("."),
+                    args: json!({}),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("driver adapter must block cross-bundle write");
+        assert!(
+            matches!(driver_err, HostError::PermissionDenied(_)),
+            "{driver_err:?}"
+        );
+    }
 }

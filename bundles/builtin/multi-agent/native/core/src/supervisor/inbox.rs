@@ -268,12 +268,13 @@ impl Team {
     }
 }
 
-/// The `hya/agent-channels` acknowledgement event (same kind and JSON the
-/// core supervisor wrote).
+/// The inbox acknowledgement event emitted under `hya/multi-agent`'s own
+/// namespace (both `hya/multi-agent` and `hya/agent-channels` reducers fold
+/// `mail_consumed` from either bundle for backward compatibility).
 pub fn mail_consumed(root: SessionId, handle: &str, through: u64) -> hya_proto::Event {
     hya_proto::Event::Extension {
         session: root,
-        bundle: CHANNELS_BUNDLE_ID.to_owned(),
+        bundle: crate::model::BUNDLE_ID.to_owned(),
         kind: "mail_consumed".to_owned(),
         payload: serde_json::json!({ "handle": handle, "through": through }),
     }

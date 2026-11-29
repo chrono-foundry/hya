@@ -21,7 +21,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::HostError;
-use crate::host::{HostRuntime, TurnOutcome};
+use crate::host::HostRuntime;
 
 // ---------------------------------------------------------------------------
 // NativeService
@@ -416,13 +416,16 @@ pub enum NativeCommandBeforeOutcome {
         /// Command text for later hooks and admission.
         text: String,
     },
-    /// The hook ran the command itself as a turn of the session: later hooks
-    /// are skipped and the host admits nothing. The host accepts a claim only
-    /// for [`SHELL_COMMAND`], which has no other runner; a claimed slash
-    /// command fails its admission.
-    Handled {
-        /// The turn the hook ran, or why it could not run.
-        turn: Result<TurnOutcome, HostError>,
+    /// Claim the command and ask the host to execute one user-issued tool call
+    /// on the session: later hooks are skipped and the host binds user
+    /// approval strictly to the authentic inbound `/v2` shell request.
+    /// Accepted only for [`SHELL_COMMAND`]; a claimed slash command fails its
+    /// admission.
+    ExecuteUserTool {
+        /// Canonical tool name to invoke (e.g. `"bash"`).
+        tool: String,
+        /// Tool input arguments JSON payload.
+        input: Value,
     },
 }
 
@@ -895,6 +898,14 @@ pub struct ToolOutputOverride {
 pub trait ProjectionReducer: Send + Sync {
     /// Owning bundle identity (key under `Projection::extensions`).
     fn bundle_id(&self) -> &str;
+
+    /// Monotonic schema/fold version for this reducer's state.
+    ///
+    /// Included in projection snapshot signatures alongside `(owner_id,
+    /// owner_present)` so changing fold semantics invalidates cached snapshots.
+    fn schema_version(&self) -> u32 {
+        1
+    }
 
     /// Initial JSON state before any extension events are applied.
     fn initial_state(&self) -> Value {

@@ -297,14 +297,20 @@ pub async fn user_bash(
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(hya_proto::MessageId, hya_proto::FinishReason), hya_engine::CoreError> {
     engine
-        .run_user_tool_call(
+        .run_claimed_shell(
             session,
+            hya_proto::MessageId::new(),
             agent,
-            ToolName::new("bash"),
-            json!({ "command": command }),
+            None,
+            hya_engine::ClaimedUserTool {
+                tool: ToolName::new("bash"),
+                input: json!({ "command": command }),
+            },
             cancel,
+            None,
         )
         .await
+        .map(|outcome| (outcome.message, outcome.finish))
 }
 
 /// Run one fenced turn of `agent` on a new child of `parent` resolved under

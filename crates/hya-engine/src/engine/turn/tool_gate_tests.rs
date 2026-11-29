@@ -272,12 +272,17 @@ async fn shell_tool_after_hooks_see_no_notices() {
     }));
     let (session, agent) = root_session(&engine, "hya-main").await;
     engine
-        .run_user_tool_call(
+        .run_claimed_shell(
             session,
+            hya_proto::MessageId::new(),
             &agent,
-            ToolName::new("bash"),
-            json!({ "command": "true" }),
+            None,
+            crate::ClaimedUserTool {
+                tool: ToolName::new("bash"),
+                input: json!({ "command": "true" }),
+            },
             CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();

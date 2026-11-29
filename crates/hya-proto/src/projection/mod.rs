@@ -81,19 +81,25 @@ impl Projection {
     /// Apply one envelope using `reducers` for [`Event::Extension`].
     pub fn apply_with(&mut self, env: &Envelope, reducers: &ProjectionReducerRegistry) {
         if env.seq.0 == 0 {
-            self.apply_event(&env.event, reducers);
+            self.apply_event(&env.event, env.seq, env.ts_millis, reducers);
             self.stamp_message_time(&env.event, env.ts_millis);
             return;
         }
         if env.seq.0 <= self.last_seq {
             return;
         }
-        self.apply_event(&env.event, reducers);
-        self.stamp_message_time(&env.event, env.ts_millis);
         self.last_seq = env.seq.0;
+        self.apply_event(&env.event, env.seq, env.ts_millis, reducers);
+        self.stamp_message_time(&env.event, env.ts_millis);
     }
 
-    fn apply_event(&mut self, e: &Event, reducers: &ProjectionReducerRegistry) {
+    fn apply_event(
+        &mut self,
+        e: &Event,
+        seq: crate::EventSeq,
+        ts_millis: i64,
+        reducers: &ProjectionReducerRegistry,
+    ) {
         match e {
             Event::SessionCreated {
                 session,
@@ -314,7 +320,7 @@ impl Projection {
                 payload,
             } => {
                 if let Some(reducer) = reducers.get(bundle) {
-                    reducer.fold_extension(self, *session, kind, payload);
+                    reducer.fold_extension_with_meta(self, *session, seq, ts_millis, kind, payload);
                 } else {
                     self.record_raw_extension(bundle, kind, payload);
                 }

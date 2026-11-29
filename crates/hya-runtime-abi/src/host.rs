@@ -583,26 +583,6 @@ pub trait HostTurnRunner: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError>;
 
-    /// Run one call of `tool` with `input` that the user issued themself
-    /// (for example `!cmd` as `bash`) as a turn of `session` under the
-    /// session's agent, and await its [`TurnOutcome`]. The turn runs on the
-    /// host's one turn path: its one round carries the call, which goes
-    /// through the same tool gate as a model's. An ask about the command or
-    /// tool is answered as the user's own (allow once); Deny rules, a
-    /// `tool.execute.before` veto, and an outside directory's ask still
-    /// apply. A failed call finishes the turn with `Error`. Returns
-    /// [`HostError::Conflict`] when the session has an active turn.
-    async fn run_user_tool_call(
-        &self,
-        _session: SessionId,
-        _tool: String,
-        _input: Value,
-    ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable(
-            "user tool calls are unavailable".into(),
-        ))
-    }
-
     /// Spawn a new session and execute its initial turn.
     async fn spawn_session_and_run(
         &self,

@@ -402,31 +402,71 @@ async fn create_turn(
             Ok(Json(running_turn(session, &message.to_string())))
         }
         Some(Kind::Shell(shell)) => {
-            crate::support::session_turn::keep_shell_model(&st, session, &shell).await?;
+            // Verify a hook claims `!` BEFORE mutating model or archive state.
+            let claimed = st
+                .engine
+                .claim_shell_command(session, shell.command.clone())
+                .await?;
+            let mut agent = crate::support::session_turn::session_agent(&st, session, None).await?;
+            let explicit_agent = shell.agent.trim();
+            let agent_override = if explicit_agent.is_empty() {
+                None
+            } else {
+                let name = hya_proto::AgentName::new(explicit_agent);
+                agent.name = name.clone();
+                Some(name)
+            };
             let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
-            // The task owns the shell turn from its note's admission to its
-            // closing pair; the handler only waits for the outcome. The bundle
-            // claiming the `!` command runs the turn; cancelling the run
-            // cancels it through the engine's turn lease.
+            let message = MessageId::new();
+            run.admitted(message);
+            // The task owns the shell turn from its lease acquisition to its
+            // closing pair; the handler waits for the exact outcome returned
+            // directly from the engine (no post-lease projection read race).
             let task = st.clone();
-            let message = tokio::spawn(async move {
+            let outcome = tokio::spawn(async move {
                 refuse_if_stopping(&task)?;
+                let lease = task.engine.try_begin_turn(session)?;
+                crate::support::session_turn::keep_shell_model(&task, session, &shell).await?;
                 // A new turn brings an archived session back.
                 super::session::unarchive_for_turn(&task, session).await?;
-                let outcome = task.engine.run_shell(session, shell.command).await;
+                let cancel = run.token();
+                let outcome = task
+                    .engine
+                    .run_claimed_shell(
+                        session,
+                        message,
+                        &agent,
+                        agent_override,
+                        claimed,
+                        cancel,
+                        Some(lease),
+                    )
+                    .await;
                 drop(run);
                 Ok::<_, V2Error>(outcome?)
             })
             .await
             .map_err(|error| V2Error::internal(format!("shell turn task failed: {error}")))??;
+            let finish = super::convert::finish_reason(outcome.finish);
+            let state = match outcome.finish {
+                hya_proto::FinishReason::Error => pb::TurnState::Failed as i32,
+                hya_proto::FinishReason::Cancelled => pb::TurnState::Cancelled as i32,
+                _ => pb::TurnState::Finished as i32,
+            };
+            let (error_code, error_message) = match outcome.error {
+                Some(msg) if outcome.finish == hya_proto::FinishReason::Error => {
+                    ("shell_error".to_owned(), msg)
+                }
+                _ => (String::new(), String::new()),
+            };
             Ok(Json(pb::CreateTurnResponse {
                 turn: Some(pb::TurnInfo {
-                    id: message.to_string(),
+                    id: outcome.message.to_string(),
                     session: session.to_string(),
-                    state: pb::TurnState::Finished as i32,
-                    finish: pb::FinishReason::Stop as i32,
-                    error_code: String::new(),
-                    error_message: String::new(),
+                    state,
+                    finish,
+                    error_code,
+                    error_message,
                 }),
             }))
         }

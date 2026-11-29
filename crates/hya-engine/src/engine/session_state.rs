@@ -339,13 +339,16 @@ impl SessionEngine {
             .map_err(|error| CoreError::Invalid(error.to_string()))
     }
 
-    /// Delete a session log from the store.
+    /// Delete a session log from the store and sweep transient/staged state for
+    /// the deleted session tree.
     ///
     /// # Errors
     /// Returns store failures.
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
         self.before_session_close(session).await?;
-        let deleted = self.store.delete_session(session).await?;
+        let (deleted, removed_sessions) = self.store.delete_session_tree(session).await?;
+        super::host_runtime::sweep_transient(&self.transient_state, &removed_sessions);
+        super::host_runtime::sweep_staged(&self.staged_events, &removed_sessions);
         if deleted {
             self.notify_session_lifecycle(session, false).await;
         }

@@ -291,7 +291,7 @@ pub async fn begin_work(
             .into_event(root),
             None => Event::Extension {
                 session: root,
-                bundle: crate::model::CHANNELS_BUNDLE_ID.to_owned(),
+                bundle: crate::model::BUNDLE_ID.to_owned(),
                 kind: "mail_consumed".to_owned(),
                 payload: json!({ "handle": handle, "through": inbox_through }),
             },

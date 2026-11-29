@@ -47,6 +47,16 @@ pub enum StoreError {
     /// Corrupt or invalid `bundle_state` input or row data.
     #[error("bundle state: {0}")]
     BundleStateData(String),
+    /// Optimistic-concurrency version mismatch on `bundle_state`.
+    #[error("bundle state `{bundle}` ({scope}/{key}) version conflict")]
+    BundleStateConflict {
+        /// Owning bundle identifier.
+        bundle: String,
+        /// Logical scope within the bundle.
+        scope: String,
+        /// Entry key within `(bundle, scope)`.
+        key: String,
+    },
     /// Bundle claim could not be acquired because an active non-expired lease already exists.
     #[error("bundle claim `{claim_key}` for bundle `{bundle}` is already held")]
     BundleClaimConflict {
