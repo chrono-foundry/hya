@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::support::lifecycle::{
-    Gate, Harness, Round, ScriptedProvider, isolated_config_in, output, request_for,
+    BOUND, Gate, Harness, Round, ScriptedProvider, isolated_config_in, output, request_for,
 };
 use crate::support::{active_members, facts, members, send, team};
 
@@ -379,6 +379,29 @@ async fn the_restart_stop_cancels_a_members_running_tool() {
     );
 }
 
+/// Mail `body` from `child` to its parent and wait for the supervisor to
+/// count it in the lead's published mail mark: a read taken before that
+/// cannot acknowledge it.
+async fn mail_counted(h: &Harness, child: SessionId, body: &str) {
+    let mark = || {
+        h.built
+            .host_runtime()
+            .bundle_storage()
+            .get_transient_state("hya/multi-agent", h.root, "mail_mark")
+            .unwrap()
+            .and_then(|mark| mark.as_u64())
+    };
+    let before = mark();
+    send(&h.engine, child, "^parent", body).await.unwrap();
+    tokio::time::timeout(BOUND, async {
+        while mark() <= before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the supervisor never counted the mail");
+}
+
 /// Mail the lead read in its turn (through `wait` or a channel read) owes no
 /// synthesis once the team rests; mail that arrived after the read does.
 /// (`consumed_results_suppress_redundant_synthesis_while_unseen_mail_wakes`.)
@@ -407,15 +430,11 @@ async fn mail_the_lead_read_in_turn_owes_no_synthesis_while_later_mail_does() {
         )
         .await;
         gates[0].arrived().await;
-        send(&h.engine, child, "^parent", "FINDINGS_READY")
-            .await
-            .unwrap();
+        mail_counted(&h, child, "FINDINGS_READY").await;
         gates[0].release();
         gates[1].arrived().await;
         if case == "late" {
-            send(&h.engine, child, "^parent", "LATE_FINDINGS")
-                .await
-                .unwrap();
+            mail_counted(&h, child, "LATE_FINDINGS").await;
         }
         let before = rounds(&h.provider, h.root);
         let mut requests = h.provider.requests.subscribe();
@@ -437,7 +456,14 @@ async fn mail_the_lead_read_in_turn_owes_no_synthesis_while_later_mail_does() {
             let encoded = serde_json::to_string(&next.messages).unwrap();
             assert!(encoded.contains("LATE_FINDINGS"), "{case}: {encoded}");
         } else {
-            assert!(next.is_err(), "{case}: the read mail woke the lead again");
+            assert!(
+                next.is_err(),
+                "{case}: the read mail woke the lead again: {:?}",
+                next.map(|next| serde_json::to_string(
+                    &next.messages[next.messages.len().saturating_sub(3)..]
+                )
+                .unwrap())
+            );
             assert_eq!(after, before, "{case}");
         }
     }
