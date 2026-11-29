@@ -142,26 +142,31 @@ async fn first_model_turn_titles_the_root_through_the_host_runtime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_appended_events_reach_event_hooks() {
     let mut fx = fixture().await;
-    let root = fx.root_with_prompt("Appended through the host").await;
+    let appended = fx.root_with_prompt("Appended through the host").await;
+    let batched = fx.root_with_prompt("Batched through the host").await;
+    let started = |session| Event::MessageStarted {
+        session,
+        message: MessageId::new(),
+        role: Role::Assistant,
+        agent: Some(fx.agent.name.clone()),
+        model: Some(fx.agent.model.clone()),
+    };
+    let host = fx.built.host_runtime();
 
-    fx.built
-        .host_runtime()
-        .session_store()
-        .append_events(
-            root,
-            None,
-            vec![Event::MessageStarted {
-                session: root,
-                message: MessageId::new(),
-                role: Role::Assistant,
-                agent: Some(fx.agent.name.clone()),
-                model: Some(fx.agent.model.clone()),
-            }],
-        )
+    host.session_store()
+        .append_events(appended, None, vec![started(appended)])
+        .await
+        .unwrap();
+    host.session_store()
+        .append_batch(hya_runtime_abi::AppendBatch {
+            events: vec![(batched, started(batched))],
+            ..Default::default()
+        })
         .await
         .unwrap();
 
-    assert_eq!(fx.title(root).await, "Appended through the host");
+    assert_eq!(fx.title(appended).await, "Appended through the host");
+    assert_eq!(fx.title(batched).await, "Batched through the host");
     fx.built.shutdown().await.unwrap();
 }
 

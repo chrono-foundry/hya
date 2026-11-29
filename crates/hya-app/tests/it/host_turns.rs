@@ -279,8 +279,22 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     fx.built.shutdown().await.unwrap();
 }
 
-/// Records every live envelope the `event` hook chain delivers.
-struct EventProbe(Arc<std::sync::Mutex<Vec<hya_proto::Envelope>>>);
+type ProbeLog = Arc<std::sync::Mutex<Vec<(&'static str, hya_proto::Envelope)>>>;
+type ProbeBus = Arc<std::sync::Mutex<tokio::sync::broadcast::Receiver<hya_proto::Envelope>>>;
+
+/// Logs, in order, every live envelope the `event` hook chain delivers and,
+/// before each, the envelopes the bus delivered since the last entry.
+struct EventProbe {
+    log: ProbeLog,
+    bus: ProbeBus,
+}
+
+fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_proto::Envelope)>) {
+    let mut bus = bus.lock().unwrap();
+    while let Ok(envelope) = bus.try_recv() {
+        log.push(("bus", envelope));
+    }
+}
 
 #[async_trait::async_trait]
 impl hya_engine::NativeHook for EventProbe {
@@ -291,54 +305,73 @@ impl hya_engine::NativeHook for EventProbe {
         &[hya_engine::HookPoint::EventObserve]
     }
     fn on_event(&self, envelope: &hya_proto::Envelope) {
-        self.0.lock().unwrap().push(envelope.clone());
+        let mut log = self.log.lock().unwrap();
+        drain_bus(&self.bus, &mut log);
+        log.push(("hook", envelope.clone()));
     }
 }
 
+/// Both bundle write methods publish each committed envelope once, with its
+/// committed seq, to the `event` hooks and then to the bus, in commit order.
 #[tokio::test]
 async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
     let mut fx = fixture().await;
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = ProbeLog::default();
+    let bus: ProbeBus = Arc::new(std::sync::Mutex::new(fx.built.engine().bus().subscribe()));
     let probe = hya_engine::RuntimeSource::new(
         hya_engine::RuntimeSourceId::plugin("event-probe"),
         [7; 32],
         Arc::new(()),
         Vec::new(),
     )
-    .with_hooks(Arc::new(EventProbe(Arc::clone(&seen))));
+    .with_hooks(Arc::new(EventProbe {
+        log: Arc::clone(&log),
+        bus: Arc::clone(&bus),
+    }));
     fx.built
         .engine()
         .runtime_registry()
         .refresh(|candidate| candidate.upsert_sources(vec![probe]))
         .unwrap();
-    let fact = |n: u32| hya_proto::Event::Extension {
-        session: fx.root,
+    let fact = |session: SessionId, n: u32| hya_proto::Event::Extension {
+        session,
         bundle: "acme/probe".to_owned(),
         kind: "fact".to_owned(),
         payload: serde_json::json!({ "n": n }),
     };
+    let store = fx.host.session_store();
 
-    let appended = fx
-        .host
-        .session_store()
-        .append_events(fx.root, None, vec![fact(1), fact(2)])
+    let mut appended = store
+        .append_events(fx.root, None, vec![fact(fx.root, 1), fact(fx.root, 2)])
         .await
         .unwrap();
+    appended.extend(
+        store
+            .append_batch(hya_runtime_abi::AppendBatch {
+                events: vec![(fx.child, fact(fx.child, 3)), (fx.root, fact(fx.root, 4))],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .envelopes,
+    );
 
-    let delivered: Vec<_> = seen
-        .lock()
-        .unwrap()
+    let mut log = std::mem::take(&mut *log.lock().unwrap());
+    drain_bus(&bus, &mut log);
+    let delivered: Vec<_> = log
         .iter()
-        .filter(|envelope| envelope.event.session() == Some(fx.root))
-        .map(|envelope| envelope.seq)
+        .filter(|(_, envelope)| {
+            matches!(envelope.event.session(), Some(s) if s == fx.root || s == fx.child)
+        })
+        .map(|(to, envelope)| (*to, envelope.seq))
         .collect();
-    assert_eq!(appended.len(), 2);
+    assert_eq!(appended.len(), 4);
     assert!(appended.iter().all(|envelope| envelope.seq.0 > 0));
     assert_eq!(
         delivered,
         appended
             .iter()
-            .map(|envelope| envelope.seq)
+            .flat_map(|envelope| [("hook", envelope.seq), ("bus", envelope.seq)])
             .collect::<Vec<_>>()
     );
     fx.built.shutdown().await.unwrap();

@@ -2,7 +2,9 @@
 //! store, bus, and turn-gate handles.
 //!
 //! [`SessionEngine::host_runtime`] hands it to engine fixtures and to the
-//! `hya-app` host runtime, which delegates its session-tree calls here.
+//! `hya-app` host runtime, which delegates its session-tree calls here. Its
+//! appends commit without publishing: the `hya-app` host publishes what a
+//! bundle commits through [`SessionEngine::publish_envelopes`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -355,9 +357,6 @@ impl HostSessionStore for EngineHostRuntime {
                 .map_err(claim_err)?;
         }
         tx.commit().await.map_err(store_err)?;
-        for envelope in &envelopes {
-            self.bus.publish(envelope.clone());
-        }
         Ok(AppendedBatch {
             envelopes,
             acquired,
@@ -1022,7 +1021,6 @@ mod tests {
             "{refused:?}"
         );
 
-        let mut live = engine.bus().subscribe();
         let appended = store
             .append_batch(AppendBatch {
                 fence: Some(fence),
@@ -1038,8 +1036,6 @@ mod tests {
         assert_eq!(appended.acquired[0].resource_key, c.to_string());
         assert_eq!(store.read_events(a, None, None).await.unwrap().len(), 2);
         assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 1);
-        assert_eq!(live.recv().await.unwrap().seq, appended.envelopes[0].seq);
-        assert_eq!(live.recv().await.unwrap().seq, appended.envelopes[1].seq);
         let held = |session: SessionId| async move {
             claims
                 .read_claim(hya_proto::SESSION_FENCE_CLAIMS, &session.to_string())

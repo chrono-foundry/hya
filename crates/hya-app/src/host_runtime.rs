@@ -656,12 +656,13 @@ impl HostSessionStore for AppHostRuntime {
     async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
         self.on_host(async move {
             let fences: Vec<ActorClaim> = batch.release.iter().filter_map(lease_fence).collect();
-            let appended = self
-                .engine()?
+            let engine = self.engine()?;
+            let appended = engine
                 .host_runtime()
                 .session_store()
                 .append_batch(batch)
                 .await?;
+            engine.publish_envelopes(appended.envelopes.clone());
             // A released session fence ends the sidecar its fenced turns kept.
             for fence in &fences {
                 self.fenced_sidecars.release(fence).await;
