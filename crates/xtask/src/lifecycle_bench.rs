@@ -4,39 +4,42 @@
 //! as in a product build, and are reached only through public surfaces: the lead's `task` tool
 //! call, the members' `read` and `report` tool calls (an offline scripted provider makes them),
 //! and `POST /send` of `hya/agent-channels` through the host's BundleApi invoke path, as a client
-//! sends. Each phase measures the same work as the core-supervisor bench it replaces (main at
-//! 8a7d52dc), so its wall time compares with that bench's row:
+//! sends. `spawn` and `revive` measure the same work as the core-supervisor bench they replace
+//! (main at 8a7d52dc), so their wall times compare with its rows. `work` and `report+archive`
+//! split a member's chain at a different point than main's did, so only their sum compares:
 //!
 //! - `spawn`: from the lead's turn start until every member asked for its first model round and
 //!   the lead's `task` returned.
-//! - `work`: release the members' first rounds and wait until each finished its turn. Main's
-//!   member ended with a final answer and went idle; here it ends with its `report` call, because
-//!   reporting is only a member's own tool call: no BundleApi endpoint of `hya/multi-agent`
-//!   submits a report (its `/archive` ends a member without one, a different archive). The phase
-//!   ends when every member's archive asks for its model-written handoff, which the bench holds.
-//! - `report+archive`: from the committed reports (every archive held at its handoff) to each
-//!   `agent_archived`, releasing one handoff at a time, as main submitted one report at a time
-//!   (concurrent archives race on the root log's compare-and-swap).
+//! - `work`: release the members' first rounds and wait until each asks for its second round,
+//!   which calls `report`. Main's member answered in that round and went idle within this phase.
+//! - `report+archive`: release one member's `report` round at a time and wait for its
+//!   `agent_archived`, as main submitted one report at a time (concurrent archives race on the
+//!   root log's compare-and-swap). Reporting is only a member's own tool call (no BundleApi
+//!   endpoint of `hya/multi-agent` submits a report), so this phase runs the second model round,
+//!   the `report` tool's checks, the turn's end, and the archive with its model-written handoff,
+//!   in series, where main ran the second round concurrently in `work`; that move counts against
+//!   this bench in the sum.
 //! - `revive`: `POST /send` to each archived member, until each revived member asks for its first
 //!   model round. Each send waits for its member's wake: `/send` decides on the root log under
 //!   compare-and-swap and a wake writes the root log, so overlapping them retries a varying number
 //!   of times (5 runs at N=64: 5468 to 5696 statements; serialized, 5441 in each). Main overlapped
-//!   the wakes with later sends, so this row's wall time also counts each wake's latency in turn.
+//!   the wakes with later sends, so its row also paid those retries, where this row pays each
+//!   wake's latency in turn; which way that moves the wall time is not measured.
 //!
 //! Counts at N=64, main -> now:
 //!
 //! | phase | statements | transactions | events | why |
 //! | --- | --- | --- | --- | --- |
 //! | spawn | 4094 -> 5398 | 395 -> 265 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
-//! | work | 4485 -> 6345 | 832 -> 896 | 1152 -> 1344 | the second round is a `report` tool call where main's was a final answer |
-//! | report+archive | 1344 -> 1280 | 64 -> 64 | 320 -> 320 | one archive batch per member, with its model-written handoff |
+//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which main's phase ran as its final answer |
+//! | report+archive | 1344 -> 4480 | 64 -> 512 | 320 -> 896 | the member's `report` round, the report checks, and the archive batch with its model-written handoff; main called the supervisor's `submit_report` |
 //! | revive | 5121 -> 5441 | 448 -> 256 | 1280 -> 1216 | the mail that wakes a member commits in its revival's batch |
 //!
 //! Statements are the median of seven runs. Transactions and events must match exactly;
 //! statements may drift by `2 + N/16`, and by `4 + N/2` on `work` rows, which stays under one
 //! statement per member; bytes by `3·(N+1)`. A `work` row's statements vary with its members'
-//! concurrent turns, and `spawn`'s are merged into it (seven runs at N=64 drifted up to 13 from
-//! the median, and up to 23 with `spawn`'s).
+//! concurrent turns, and `spawn`'s are merged into it (seven runs at N=64 drifted up to 6 from
+//! the median with `spawn`'s; earlier splits of the phase drifted up to 23).
 use anyhow::{Context, bail};
 use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
@@ -71,9 +74,8 @@ enum Signal {
     Lead,
     /// A member's work round (`read` plus a streamed answer), held by `work`.
     Work,
-    /// A member's model-written handoff, requested once its `report` turn committed; held by
-    /// `handoff`.
-    Handoff,
+    /// A member's second round, which calls `report`; held by `report`.
+    Report,
 }
 
 struct Script {
@@ -81,7 +83,7 @@ struct Script {
     root: OnceLock<SessionId>,
     calls: Mutex<HashMap<SessionId, usize>>,
     work: Semaphore,
-    handoff: Semaphore,
+    report: Semaphore,
     signals: mpsc::UnboundedSender<Signal>,
 }
 
@@ -133,6 +135,7 @@ impl Script {
             steps.extend(tool_round([("read", json!({"path": "input.txt"}))]));
             steps
         } else {
+            self.gate(Signal::Report, &self.report).await?;
             tool_round([("report", json!({"result": "Measured answer."}))])
         })
     }
@@ -156,7 +159,6 @@ impl Provider for Script {
         message: MessageId,
     ) -> Result<EventStream, ProviderError> {
         let steps = if request.tools.is_empty() {
-            self.gate(Signal::Handoff, &self.handoff).await?;
             vec![
                 FakeStep::Text(HANDOFF.into()),
                 FakeStep::Finish(FinishReason::Stop),
@@ -277,7 +279,7 @@ fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
 struct Tally {
     lead: usize,
     work: usize,
-    handoff: usize,
+    report: usize,
     text_chunks: usize,
     archived: BTreeSet<String>,
 }
@@ -297,7 +299,7 @@ impl Observer {
                 signal = self.signals.recv() => match signal.context("provider dropped")? {
                     Signal::Lead => tally.lead += 1,
                     Signal::Work => tally.work += 1,
-                    Signal::Handoff => tally.handoff += 1,
+                    Signal::Report => tally.report += 1,
                 },
                 envelope = self.events.recv() => match envelope?.event {
                     Event::TextDelta { session, .. } if session != self.root => tally.text_chunks += 1,
@@ -326,7 +328,7 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
         root: OnceLock::new(),
         calls: Mutex::new(HashMap::new()),
         work: Semaphore::new(0),
-        handoff: Semaphore::new(0),
+        report: Semaphore::new(0),
         signals,
     });
     let agent = AgentSpec {
@@ -411,7 +413,7 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
             let before = snapshot();
             let start = Instant::now();
             provider.work.add_permits(n);
-            let tally = observer.until(|t| t.handoff == n).await?;
+            let tally = observer.until(|t| t.report == n).await?;
             rows.push(row(scenario, n, "work", start, before));
             anyhow::ensure!(
                 tally.text_chunks == 2 * n,
@@ -420,11 +422,11 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
             );
             let before = snapshot();
             let start = Instant::now();
-            // One archive at a time, as main's bench reported: concurrent archives race on the
+            // One member at a time, as main's bench reported: concurrent archives race on the
             // root log's compare-and-swap.
             handles.clear();
             for _ in 0..n {
-                provider.handoff.add_permits(1);
+                provider.report.add_permits(1);
                 handles.append(&mut observer.until(|t| t.archived.len() == 1).await?.archived);
             }
             rows.push(row(scenario, n, "report+archive", start, before));
