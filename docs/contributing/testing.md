@@ -34,6 +34,19 @@ cargo test -p hya-engine -p hya-server                   # full crate tests befo
 
 > **Integration test binary rule:** Each crate keeps one `tests/it/main.rs` binary with submodules (`tests/it/<area>.rs`) so Cargo links one test binary per crate instead of dozens. Keep PR tests event-driven—never add `sleep`s over 1 second (heavy OS fault/soak tests carry `#[ignore = "nightly OS fault/soak"]` for `.github/workflows/nightly.yml`).
 
+### Core tests load no first-party bundle
+
+Bundles are not Cargo dependencies of the core ([ADR-0040](../adr/0040-context-kernel-is-the-only-core.md)), and a native bundle library loads only when Cargo built it in the same invocation as the test that loads it (the ABI digest is lockstep).
+
+- **R0/R1 crates** (`hya-core`, `hya-tool`, `hya-tool-loader`, `hya-engine`) never load a first-party bundle library. Use `hya_core::kernel::tools::standard_registry()`, `ToolRegistry::default()`, an in-test `Tool`, or an in-crate cdylib fixture. A test of a bundle's own behaviour belongs in that bundle's crate (for example `bundles/builtin/multi-agent/native/tests`) or in Track P. These tests pass in a fresh `CARGO_TARGET_DIR` that holds no bundle library.
+- **R2 crates** (`hya-app`, `hya-server`, `hya-sdk`) may load first-party libraries through the production path. Build them with `cargo build-hya` and name every bundle package in the same `cargo test` invocation:
+
+```sh
+BUNDLES="-p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow"
+cargo build-hya
+cargo test -p hya-app $BUNDLES
+```
+
 ---
 
 ## 3. Running Process E2E tests (`crates/hya-e2e` — Track P)
@@ -44,6 +57,15 @@ Run Track P when touching `crates/hya-e2e` or cross-process seams (MCP, skills, 
 cargo build-hya
 cargo test -p hya-e2e --test it p04_subagents_and_mailbox:: -- --test-threads=4
 cargo test -p hya-e2e --test it p38_relay:: -- --test-threads=4
+```
+
+### Replaceability example (`T2.61`)
+
+`example_mini_agents_replaces_builtin_task` in `p06_bundle_lifecycle_and_runtime.rs` packs [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) with its library, installs it, and runs `hya --bare` with FakeLlm. It asserts that the model is offered exactly the bare tools plus `task`, that the child turn's answer comes back in the parent's `task` result, and that `GET /v2/sessions/{child}` names the calling session as `parent`. The example's library must come from the same Cargo invocation as `hya`:
+
+```sh
+cargo build-hya -p hya-mini-agents-example
+cargo test -p hya-e2e --test it p06_bundle_lifecycle_and_runtime:: -- --test-threads=4
 ```
 
 ### Bundle composition matrix (`T1.27`)
@@ -114,14 +136,14 @@ HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- \
 | **`public/**` & `docs/**`** (GitHub Pages landing page + non-generated Starlight docs) | `docs` (`.github/scripts/check_web.py` fast-fail on `public/` JS/CSS/anchors + Astro tests, typecheck, assembled `dist-pages` build & link check) |
 | **Pure Bun/TUI frontend** (`packages/**` excluding manifests/generated contract) | `frontend`, `build-bin`, `tui` (skips Rust `lint`, `test`, `e2e`) |
 | **Pure Rust internals** (`crates/**`, `bundles/builtin/**`, etc.) | `lint`, `test`, `build-bin`, `e2e`, `tui` (keeps real backend ↔ TUI integration) |
+| **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, `hya-proto`, `hya-runtime-abi`, `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
+| **Repo meta-docs** (`README.md`, `AGENTS.md`, `.agents/**`) | `changes` → `ci-gate` only |
 
 Bundle verification runs in two additional independent workflows (see **[`hyabundle` Specification](../extend/hyabundle-spec.md#8-independent-bundle-ci-architecture)** and **[ADR-0038](../adr/0038-hyabundle-standard-and-independent-ci.md)**):
 
 - **`.github/workflows/builtin-bundles.yml` (`builtin-bundles`):** Dedicated to `bundles/builtin/**` (static validation, per-crate native tests + `cdylib` ABI checks, JS/static matrix + JSON-RPC smoke, and bare-vs-full smoke).
 - **`.github/workflows/bundles.yml` (`bundles`):** Dedicated to `bundles/extra/**` and `bundles/examples/**` (backed by `scripts/bundle-ci/` with zero dependency on Hya's core Rust/E2E/TUI suites).
-| **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, `hya-proto`, `hya-runtime-abi`, `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
-| **Repo meta-docs** (`README.md`, `AGENTS.md`, `.agents/**`) | `changes` → `ci-gate` only |
 
 Manual runs via `workflow_dispatch` accept a `scope` input (`all`, `auto`, `rust`, `frontend`, `docs`, defaulting to `all`).
 
-When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the ten lockstep native ABI v2 bundle `cdylib`s, and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.
+When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the ten lockstep native ABI v2 bundle `cdylib`s, the two native example `cdylib`s (`hya-cli-driver-example`, `hya-mini-agents-example`), and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.
