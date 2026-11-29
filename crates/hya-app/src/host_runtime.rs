@@ -1192,7 +1192,7 @@ impl HostTurnRunner for AppHostRuntime {
                 .await
                 .map_err(map_turn_error)?;
             if end == DrivenTurnEnd::SidecarLost {
-                return Err(HostError::Unavailable("sidecar lost".into()));
+                return Err(HostError::Unavailable(hya_runtime_abi::SIDECAR_LOST.into()));
             }
             let projection = engine
                 .read_projection_shared(session)

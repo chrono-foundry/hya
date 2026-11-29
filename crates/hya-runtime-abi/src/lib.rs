@@ -50,7 +50,8 @@ pub use host::{
     ManagedMemberActivationOutcome, ManagedMemberActivationStatus, ManagedMemberHandle,
     ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest, ModelCallResponse,
     ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, ResolvedModelRoute,
-    ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
+    ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot, SessionListFilter,
+    SessionSummaryMeta,
     SessionTreeArchive, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest,
     TurnStart, TurnStartRequest, TurnStatus,
 };

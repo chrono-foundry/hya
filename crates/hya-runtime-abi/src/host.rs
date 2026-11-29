@@ -338,8 +338,8 @@ pub trait HostBundleStorage: Send + Sync {
 /// and before opening each stream, fences every append, and keeps one
 /// sidecar for the session from its first fenced turn until the fence is
 /// released or the process stops. A lost sidecar fails the running turn with
-/// [`HostError::Unavailable`]. An unfenced turn binds the session itself and
-/// starts a sidecar per turn.
+/// [`HostError::Unavailable`]`(`[`SIDECAR_LOST`]`)`. An unfenced turn binds
+/// the session itself and starts a sidecar per turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnStartRequest {
     /// Target session id.
@@ -364,6 +364,9 @@ pub struct TurnStartRequest {
     /// Whether the turn queues behind an active turn or starts only when idle.
     pub start: TurnStart,
 }
+
+/// The [`HostError::Unavailable`] message of a fenced turn whose sidecar was lost.
+pub const SIDECAR_LOST: &str = "sidecar lost";
 
 /// How [`HostTurnRunner::run_turn`] takes the session's single turn lease.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

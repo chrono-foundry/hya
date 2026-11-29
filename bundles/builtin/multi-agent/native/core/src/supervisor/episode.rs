@@ -296,13 +296,15 @@ pub(crate) async fn episode_task(
                         }
                         Err(error) => {
                             let Some(claim) = claim else { return };
-                            finish_episode(
-                                &team,
-                                claim,
-                                Ending::Failed(format!("turn error: {error}")),
-                                None,
-                            )
-                            .await;
+                            let note = match error {
+                                HostError::Unavailable(message)
+                                    if message == hya_runtime_abi::SIDECAR_LOST =>
+                                {
+                                    "activation sidecar lost".to_owned()
+                                }
+                                error => format!("turn error: {error}"),
+                            };
+                            finish_episode(&team, claim, Ending::Failed(note), None).await;
                             return;
                         }
                     }
