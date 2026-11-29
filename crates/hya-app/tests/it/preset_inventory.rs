@@ -25,14 +25,26 @@ fn builtin_skill_catalog_comes_from_prepared_core_skills_bundle() {
 }
 
 #[test]
-fn inventory_lists_every_enabled_first_party_bundle_generically() {
+fn inventory_lists_the_enabled_presets_generically() {
     let inventory = hya_app::trusted_preset_inventory().expect("trusted preset inventory");
+    // `hya/goal`, `hya/loop`, `hya/workflow`, `hya/plan`, and
+    // `hya/basic-tui-components` are not presets: an installed bundle may override them.
     assert_eq!(
         inventory
             .iter()
             .map(|item| item.id.as_str())
             .collect::<Vec<_>>(),
-        hya_bundle::FIRST_PARTY_BUNDLES
+        [
+            "hya/hashline",
+            "hya/coding-extras",
+            "hya/multi-agent",
+            "hya/network",
+            "hya/core-skills",
+            "hya/core-commands",
+            "hya/core-agents",
+            "hya/agent-channels",
+            "hya/compaction",
+        ]
     );
     let preset = |id: &str| {
         inventory

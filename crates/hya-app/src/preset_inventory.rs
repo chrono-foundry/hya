@@ -1,7 +1,8 @@
 //! Read-only inventory of the trusted first-party presets loaded at runtime.
 
 use hya_bundle::{
-    BuiltinBundleSelection, BundleError, FIRST_PARTY_BUNDLES, first_party_bundle_optional,
+    BuiltinBundleSelection, BundleError, FIRST_PARTY_BUNDLES, PRESET_BUNDLES,
+    first_party_bundle_optional,
 };
 
 /// Display metadata for one immutable trusted preset.
@@ -37,7 +38,7 @@ pub fn trusted_preset_inventory() -> Result<Vec<TrustedPresetDescriptor>, Bundle
     trusted_preset_inventory_for(&crate::config::configured_builtin_bundles())
 }
 
-/// Return the first-party bundles `selection` enables, in
+/// Return the [`PRESET_BUNDLES`] `selection` enables, in
 /// [`FIRST_PARTY_BUNDLES`] order.
 ///
 /// Disabled or missing built-in bundles are omitted cleanly without panicking.
@@ -50,7 +51,7 @@ pub fn trusted_preset_inventory_for(
 ) -> Result<Vec<TrustedPresetDescriptor>, BundleError> {
     let mut presets = Vec::new();
     for &identity in FIRST_PARTY_BUNDLES {
-        if !selection.is_enabled(identity) {
+        if !PRESET_BUNDLES.contains(&identity) || !selection.is_enabled(identity) {
             continue;
         }
         let Some(catalog) = first_party_bundle_optional(identity)? else {
