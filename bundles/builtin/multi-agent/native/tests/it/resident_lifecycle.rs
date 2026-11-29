@@ -26,7 +26,7 @@ use hya_multi_agent::model::{
 use hya_proto::{Event, FinishReason, Role, ToolPartState};
 use serde_json::json;
 
-use crate::support::lifecycle::{Gate, Harness, Round, output, request_for};
+use crate::support::lifecycle::{BOUND, Gate, Harness, Round, output, request_for};
 use crate::support::{self, active_members, facts, members, team};
 
 #[tokio::test]
@@ -214,7 +214,19 @@ async fn running_sidecar_loss_removes_episode_before_archive_publication() {
     let epoch = h.claim_epoch(child).await;
     control.die().await;
     h.archived(&handle).await;
-    let active = active_members(h.engine.store()).await;
+    // The claim is released right after the archive commits (the store has
+    // no archive-and-release write), before the episode ends.
+    let active = tokio::time::timeout(BOUND, async {
+        loop {
+            let active = active_members(h.engine.store()).await;
+            if !active.contains(&child) {
+                break active;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the archived member's claim was never released");
     let after = h.claim_epoch(child).await;
     let root = h.engine.replay(h.root).await.unwrap();
     let events = h.engine.replay(child).await.unwrap();
