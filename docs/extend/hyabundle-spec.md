@@ -41,6 +41,7 @@ The repository organizes all bundles into **three top-level directories** (conso
 ```text
 bundles/
 ├── builtin/        # 21 trusted first-party bundles upgrading hya --bare to full mode
+├── shared/         # Pure helper crates shared only among first-party native bundles (file-diff, iteration-driver, team-contract)
 ├── extra/          # 6 optional official extension bundles (Marketplace-ready)
 └── examples/       # Developer starter & workflow examples
 ```
@@ -649,11 +650,11 @@ scripts/bundle-ci/
 
 Scoped strictly to `bundles/builtin/**` (plus the bundle core, loader, and tooling crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
 
-1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (15 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
+1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (17 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
 2. **`validate`** — runs `scripts/bundle-ci/verify.mjs` static schema and descriptor validation across all 21 built-in bundles.
-3. **`test-native`** *(15-way matrix)* — runs per-crate `cargo clippy` and `cargo test`, compiles the `cdylib`, verifies the zero-linkage red line and all four required ABI v2 exported symbols (`hya_native_abi_v2`, `hya_native_with_runtime_v2`, `hya_native_share_deadline_v2`, `hya_native_register_v2`), and packs/verifies `.hyabundle`.
+3. **`test-native`** *(17-way matrix)* — runs per-crate `cargo clippy` and `cargo test`, compiles the `cdylib`, verifies the zero-linkage red line and all four required ABI v2 exported symbols (`hya_native_abi_v2`, `hya_native_with_runtime_v2`, `hya_native_share_deadline_v2`, `hya_native_register_v2`), and packs/verifies `.hyabundle`.
 4. **`test-js-static`** *(4-way matrix)* — requires only Bun (no Rust build); executes `check.command` and black-box JSON-RPC / TUI checks via `scripts/bundle-ci/verify.mjs`, plus `.hyabundle` pack/verify.
-5. **`bare-vs-full-smoke`** — confirms `hya exec --bare` runs without `bundles/builtin/` and that all 20 staged `.hyabundle` packages load cleanly.
+5. **`bare-vs-full-smoke`** — confirms `hya exec --bare` runs without `bundles/builtin/` and that all 21 staged `.hyabundle` packages load cleanly.
 6. **`builtin-bundles-gate`** — single summary status check for branch protection.
 
 ### 8.2 `bundles` Workflow (`.github/workflows/bundles.yml` — Marketplace-Portable)

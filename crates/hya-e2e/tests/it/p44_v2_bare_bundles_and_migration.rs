@@ -911,9 +911,115 @@ fn composition_set(composition: Composition) -> BTreeSet<&'static str> {
     set
 }
 
-/// T1.27 — boot `serve` on one composition, run one turn, and check that only
-/// the set's tools, native services and hooks, bundles, APIs, and agents exist.
+/// Exact provider protocol kinds registered by each first-party bundle.
+fn expected_bundle_provider_kinds(bundle_id: &str) -> &'static [&'static str] {
+    match bundle_id {
+        "hya/provider-anthropic" => &["anthropic"],
+        "hya/provider-google" => &["google"],
+        "hya/provider-openai" => &["openai-response", "openai-codex"],
+        "hya/provider-grok" => &["grok-build"],
+        _ => &[],
+    }
+}
+
+/// Exact `BundleApi` endpoints `(api, method, scope, path)` served by each
+/// first-party bundle.
+fn expected_bundle_apis(
+    bundle_id: &str,
+) -> &'static [(&'static str, &'static str, &'static str, &'static str)] {
+    match bundle_id {
+        "hya/agent-channels" => &[
+            ("channels.list", "GET", "session", "/channels"),
+            (
+                "channels.messages",
+                "GET",
+                "session",
+                "/channels/{channel}/messages",
+            ),
+            ("channels.inbox", "GET", "session", "/inbox"),
+            ("channels.team_status", "GET", "session", "/team-status"),
+            ("channels.send", "POST", "session", "/send"),
+            ("channels.send.prepare", "POST", "session", "/send/prepare"),
+        ],
+        "hya/coding-extras" => &[("search_symbols", "GET", "global", "/lsp/symbols")],
+        "hya/multi-agent" => &[
+            ("members_preflight", "POST", "session", "/members/preflight"),
+            (
+                "members_root_activity",
+                "POST",
+                "session",
+                "/members/root-activity",
+            ),
+            (
+                "members_root_activity_end",
+                "DELETE",
+                "session",
+                "/members/root-activity/{id}",
+            ),
+            ("members_spawn", "POST", "session", "/members/spawn"),
+            (
+                "members_activate",
+                "POST",
+                "session",
+                "/members/{member}/activate",
+            ),
+            ("members_end", "DELETE", "session", "/members/{member}"),
+            ("members_revive", "POST", "session", "/members/revive"),
+            (
+                "members_release",
+                "POST",
+                "session",
+                "/members/{member}/release",
+            ),
+            ("list_members", "GET", "session", "/members"),
+            ("archive_subagent", "POST", "session", "/archive"),
+            ("steer_subagent", "POST", "session", "/steer"),
+            ("list_members_global", "GET", "global", "/members"),
+            ("archive_subagent_global", "POST", "global", "/archive"),
+            ("steer_subagent_global", "POST", "global", "/steer"),
+        ],
+        "hya/workflow" => &[
+            ("list_workflows", "GET", "global", "/workflows"),
+            ("get_workflow_state", "GET", "session", "/state"),
+            ("submit_workflow_command", "POST", "session", "/command"),
+            ("cli_list", "POST", "global", "/cli/list"),
+            ("cli_info", "POST", "global", "/cli/info"),
+            ("cli_use", "POST", "session", "/cli/use"),
+            ("cli_run", "POST", "session", "/cli/run"),
+            ("cli_state", "POST", "session", "/cli/state"),
+        ],
+        "hya/workspace-files" => &[
+            ("read-file", "GET", "global", "/fs/read"),
+            ("list-directory", "GET", "global", "/fs/list"),
+            ("find-files", "GET", "global", "/fs/find"),
+            ("search-text", "GET", "global", "/fs/search"),
+            ("list-worktrees", "GET", "global", "/worktrees"),
+            ("create-worktree", "POST", "global", "/worktrees"),
+            (
+                "delete-worktree",
+                "DELETE",
+                "global",
+                "/worktrees/{worktree}",
+            ),
+            (
+                "reset-worktree",
+                "POST",
+                "global",
+                "/worktrees/{worktree}/reset",
+            ),
+        ],
+        _ => &[],
+    }
+}
+
+/// T1.27 — boot `serve` on one composition, run one turn, and assert exact
+/// bidirectional equality (`BTreeSet` `assert_eq!`) on offered tools,
+/// registered agents, BundleApi endpoints, registered provider kinds, skills,
+/// TUI extensions, URI schemes, and native installation marks, plus real
+/// hook/contribution execution for each enabled bundle.
 async fn run_composition_cell(composition: Composition) {
+    use base64::Engine as _;
+
     let set = composition_set(composition);
     let bundles: Vec<&hya_bundle::Bundle> = set.iter().map(|id| first_party_bundle(id)).collect();
     let mut builder = E2eEnvBuilder::new()
@@ -921,6 +1027,7 @@ async fn run_composition_cell(composition: Composition) {
         .project_file("composition.txt", b"COMPOSITION_NEEDLE\n".to_vec())
         .scripts(vec![
             tool_step("read", json!({"path": "composition.txt"})),
+            tool_step("read", json!({"path": "channel://main?last=5"})),
             text_step("COMPOSITION_OK"),
         ]);
     if let Composition::Enable(_) = composition {
@@ -956,28 +1063,147 @@ async fn run_composition_cell(composition: Composition) {
     );
     assert_eq!(turn.state, pb::TurnState::Finished as i32, "{set:?}");
     let reqs = env.fake.requests().unwrap();
+    let follow_up = all_requests_json(&reqs, 1);
     assert!(
-        all_requests_json(&reqs, 1).contains("COMPOSITION_NEEDLE"),
+        follow_up.contains("COMPOSITION_NEEDLE"),
         "{set:?}: `read` result missing from the follow-up request"
     );
 
-    // Tools: the core's plus the ones the set's manifests declare.
+    // 1. Registered tools (`/v2/tools`) and model-offered tools (`reqs[0]`) —
+    //    exact bidirectional equality on both.
     let declared_tools: BTreeSet<&str> = bundles
         .iter()
         .flat_map(|bundle| bundle.tools())
         .map(|tool| tool.local_id.as_str())
         .chain(CORE_TOOLS)
         .collect();
-    let offered = offered_tool_names(&reqs[0]);
-    for tool in &offered {
+    // `todo` and `rewrite` are kernel-intrinsic primitives offered in every turn
+    // rather than entries in `ToolRegistry`, so `/v2/tools` lists every other
+    // declared tool (including `apply_patch` and `report` when their bundles are enabled).
+    let mut expected_registered_tools = declared_tools.clone();
+    expected_registered_tools.remove("todo");
+    expected_registered_tools.remove("rewrite");
+    let registered_tools_resp = env.get_json("/v2/tools").await.unwrap();
+    let registered_tools: BTreeSet<&str> = registered_tools_resp["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        registered_tools, expected_registered_tools,
+        "{set:?}: exact bidirectional registered tools (/v2/tools) mismatch"
+    );
+
+    // On a non-GPT model (`fake/model`) at root depth == 0:
+    // - `hya/multi-agent`'s `tool.visibility` hook hides `report` at depth 0
+    //   (proving the hook actually executed);
+    // - `apply_patch` (`hya/coding-extras`) is offered only to GPT-family models.
+    let mut expected_offered_tools = declared_tools.clone();
+    if set.contains("hya/multi-agent") {
         assert!(
-            declared_tools.contains(tool.as_str()),
-            "{set:?} offers `{tool}`, which no enabled bundle declares: {offered:?}"
+            expected_offered_tools.remove("report"),
+            "hya/multi-agent manifest must declare `report`"
         );
     }
+    if set.contains("hya/coding-extras") {
+        assert!(
+            expected_offered_tools.remove("apply_patch"),
+            "hya/coding-extras manifest must declare `apply_patch`"
+        );
+    }
+    let offered_vec = offered_tool_names(&reqs[0]);
+    let offered_set: BTreeSet<&str> = offered_vec.iter().map(String::as_str).collect();
+    assert_eq!(
+        offered_vec.len(),
+        offered_set.len(),
+        "{set:?}: duplicate offered tool names: {offered_vec:?}"
+    );
+    assert_eq!(
+        offered_set, expected_offered_tools,
+        "{set:?}: exact bidirectional offered tools mismatch"
+    );
 
-    // Services and hooks: exactly the set's native bundles installed theirs.
-    let marked: Vec<String> = env
+    // 2. Registered agents — exact bidirectional equality.
+    let agents = env.list_agents().await.unwrap();
+    let actual_agents: BTreeSet<&str> = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["name"].as_str().unwrap())
+        .collect();
+    let mut expected_agents: BTreeSet<&str> = bundles
+        .iter()
+        .flat_map(|bundle| bundle.agents())
+        .map(|agent| agent.id.as_str())
+        .collect();
+    if !with_core_agents {
+        expected_agents.insert("hya-bare");
+    }
+    assert_eq!(
+        actual_agents, expected_agents,
+        "{set:?}: exact bidirectional registered agents mismatch"
+    );
+
+    // 3. BundleApi endpoints — exact bidirectional equality on (bundle, api, method, scope, path).
+    let apis = env
+        .get_json(&format!("/v2/bundle-apis?session={session}"))
+        .await
+        .unwrap();
+    let actual_apis: BTreeSet<(String, String, String, String, String)> = apis["apis"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|api| {
+            (
+                api["bundle"].as_str().unwrap().to_owned(),
+                api["api"].as_str().unwrap().to_owned(),
+                api["method"].as_str().unwrap().to_owned(),
+                api["scope"].as_str().unwrap().to_owned(),
+                api["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected_apis: BTreeSet<(String, String, String, String, String)> = set
+        .iter()
+        .flat_map(|bundle_id| {
+            expected_bundle_apis(bundle_id)
+                .iter()
+                .map(move |(api, method, scope, path)| {
+                    (
+                        (*bundle_id).to_owned(),
+                        (*api).to_owned(),
+                        (*method).to_owned(),
+                        (*scope).to_owned(),
+                        (*path).to_owned(),
+                    )
+                })
+        })
+        .collect();
+    assert_eq!(
+        actual_apis, expected_apis,
+        "{set:?}: exact bidirectional BundleApi endpoints mismatch"
+    );
+
+    // 4. Registered provider kinds — exact bidirectional equality.
+    let providers = env.get_json("/v2/providers").await.unwrap();
+    let actual_provider_kinds: BTreeSet<&str> = providers["protocols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|protocol| protocol["kind"].as_str().unwrap())
+        .collect();
+    let mut expected_provider_kinds: BTreeSet<&str> = BTreeSet::from(["openai"]);
+    for bundle_id in &set {
+        expected_provider_kinds.extend(expected_bundle_provider_kinds(bundle_id));
+    }
+    assert_eq!(
+        actual_provider_kinds, expected_provider_kinds,
+        "{set:?}: exact bidirectional registered provider kinds mismatch"
+    );
+
+    // 5. Native installation marks — exact bidirectional equality.
+    let marked_vec: Vec<String> = env
         .backend
         .startup_marks("native_bundle")
         .unwrap()
@@ -987,7 +1213,13 @@ async fn run_composition_cell(composition: Composition) {
             detail["bundle"].as_str().unwrap().to_owned()
         })
         .collect();
-    let native: Vec<&str> = bundles
+    let marked_set: BTreeSet<&str> = marked_vec.iter().map(String::as_str).collect();
+    assert_eq!(
+        marked_vec.len(),
+        marked_set.len(),
+        "{set:?}: duplicate native_bundle startup marks: {marked_vec:?}"
+    );
+    let expected_native: BTreeSet<&str> = bundles
         .iter()
         .filter(|bundle| {
             // Provider-only bundles register their kinds at config time, not
@@ -999,14 +1231,12 @@ async fn run_composition_cell(composition: Composition) {
         })
         .map(|bundle| bundle.identity().id.as_str())
         .collect();
-    let mut marked_sorted = marked.clone();
-    marked_sorted.sort();
     assert_eq!(
-        marked_sorted, native,
-        "{set:?}: native bundles that installed services and hooks"
+        marked_set, expected_native,
+        "{set:?}: exact bidirectional native_bundle startup marks mismatch"
     );
 
-    // Bundles: the first-party inventory is exactly the set, all active.
+    // 6. Active first-party bundle inventory, TUI extensions, skills, commands, and URI schemes.
     let listed = env.get_json("/v2/bundles").await.unwrap();
     let first_party: Vec<&Value> = listed["bundles"]
         .as_array()
@@ -1023,34 +1253,295 @@ async fn run_composition_cell(composition: Composition) {
         assert_eq!(row["state"], "active", "{set:?}: {row}");
     }
 
-    // BundleApis: only the set's bundles serve endpoints.
-    let apis = env
-        .get_json(&format!("/v2/bundle-apis?session={session}"))
+    let tui_exts = env.get_json("/v2/tui-extensions").await.unwrap();
+    let actual_tui: BTreeSet<&str> = tui_exts["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|ext| ext["bundleId"].as_str().unwrap())
+        .collect();
+    let expected_tui: BTreeSet<&str> = bundles
+        .iter()
+        .filter(|bundle| bundle.tui().is_some())
+        .map(|bundle| bundle.identity().id.as_str())
+        .collect();
+    assert_eq!(
+        actual_tui, expected_tui,
+        "{set:?}: exact bidirectional TUI extensions mismatch"
+    );
+
+    let skills = env.get_json("/v2/skills").await.unwrap();
+    let actual_builtin_skills: BTreeSet<&str> = skills["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|skill| skill["source"].as_str() == Some("builtin"))
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect();
+    let expected_builtin_skills: BTreeSet<&str> = if set.contains("hya/core-skills") {
+        BTreeSet::from(["agent-bundle-authoring", "secure-self-update"])
+    } else {
+        BTreeSet::new()
+    };
+    assert_eq!(
+        actual_builtin_skills, expected_builtin_skills,
+        "{set:?}: exact bidirectional builtin skills mismatch"
+    );
+
+    let session_skills = env
+        .get_json(&format!("/v2/skills?session={session}"))
         .await
         .unwrap();
-    for api in apis["apis"].as_array().into_iter().flatten() {
-        let bundle = api["bundle"].as_str().unwrap();
-        assert!(set.contains(bundle), "{set:?} serves an API of `{bundle}`");
-    }
+    let actual_loop_skills: BTreeSet<&str> = session_skills["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|skill| skill["bundleId"].as_str() == Some("hya/loop"))
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect();
+    let expected_loop_skills: BTreeSet<&str> = if set.contains("hya/loop") {
+        BTreeSet::from([
+            "bundle:hya/loop/skill/loop-planner-prompt",
+            "bundle:hya/loop/skill/loop-verifier-prompt",
+            "loop-planner-prompt",
+            "loop-verifier-prompt",
+        ])
+    } else {
+        BTreeSet::new()
+    };
+    assert_eq!(
+        actual_loop_skills, expected_loop_skills,
+        "{set:?}: exact bidirectional hya/loop session skills mismatch"
+    );
 
-    // Agents: `hya-bare` only without a bundle default, else the set's agents.
-    let agents = env.list_agents().await.unwrap();
-    let names: BTreeSet<&str> = agents["agents"]
+    let commands = env
+        .get_json(&format!("/v2/commands?session={session}"))
+        .await
+        .unwrap();
+    let actual_builtin_commands: BTreeSet<&str> = commands["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|cmd| {
+            cmd["scope"].as_str() == Some("builtin")
+                && !cmd["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("skill:")
+        })
+        .map(|cmd| cmd["name"].as_str().unwrap())
+        .collect();
+    let mut expected_builtin_commands: BTreeSet<&str> =
+        BTreeSet::from(["help", "model", "clear", "sessions"]);
+    if set.contains("hya/core-commands") {
+        expected_builtin_commands.extend(["init", "review"]);
+    }
+    assert_eq!(
+        actual_builtin_commands, expected_builtin_commands,
+        "{set:?}: exact bidirectional builtin commands mismatch"
+    );
+
+    // 7. Real hook & contribution execution probes (positive when enabled, absent/refused when disabled).
+    // 7a. `hya/hashline`: overrides `read` output with `1#<hash>:...` anchors and `edit` schema with `edits`.
+    let edit_schema = reqs[0]["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|agent| agent["name"].as_str().unwrap())
-        .collect();
-    let declared_agents: BTreeSet<&str> = bundles
-        .iter()
-        .flat_map(|bundle| bundle.agents())
-        .map(|agent| agent.id.as_str())
-        .collect();
-    assert_eq!(names.contains("hya-bare"), !with_core_agents, "{names:?}");
-    for name in &names {
+        .find(|t| t["function"]["name"] == "edit")
+        .expect("edit tool offered");
+    let edit_props = &edit_schema["function"]["parameters"]["properties"];
+    // Hashline `read` emits `1#<2-char-hash>:COMPOSITION_NEEDLE`; bare `read` emits `1: COMPOSITION_NEEDLE`.
+    let has_hashline_anchor = follow_up.contains(":COMPOSITION_NEEDLE");
+    if set.contains("hya/hashline") {
         assert!(
-            *name == "hya-bare" || declared_agents.contains(name),
-            "{set:?} lists agent `{name}`, which no enabled bundle declares"
+            edit_props.get("edits").is_some(),
+            "{set:?}: hya/hashline must override `edit` schema with `edits`: {edit_schema}"
+        );
+        assert!(
+            has_hashline_anchor,
+            "{set:?}: hya/hashline `read` output must carry `LINE#HASH:...` anchors: {follow_up}"
+        );
+    } else {
+        assert!(
+            edit_props.get("old").is_some()
+                && edit_props.get("new").is_some()
+                && edit_props.get("edits").is_none(),
+            "{set:?}: without hya/hashline, `edit` must use standard bare schema: {edit_schema}"
+        );
+        assert!(
+            !has_hashline_anchor,
+            "{set:?}: without hya/hashline, `read` must not emit hashline anchors: {follow_up}"
+        );
+    }
+
+    // 7b. `hya/workspace-files`: real `/fs/read` BundleApi invocation.
+    let workdir = env.backend.workdir_str();
+    let fs_read_url = format!(
+        "/v2/bundles/hya%2Fworkspace-files/api/fs/read?directory={workdir}&path=composition.txt"
+    );
+    if set.contains("hya/workspace-files") {
+        let reply = env
+            .get_json(&fs_read_url)
+            .await
+            .expect("hya/workspace-files /fs/read must succeed when enabled");
+        let encoded = reply["content"].as_str().expect("base64 content");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("valid base64");
+        assert_eq!(
+            String::from_utf8(decoded).unwrap(),
+            "COMPOSITION_NEEDLE\n",
+            "{set:?}: workspace-files /fs/read returned wrong file content"
+        );
+    } else {
+        let err = env
+            .get_json(&fs_read_url)
+            .await
+            .expect_err("workspace-files /fs/read must 404 when disabled");
+        assert!(err.to_string().contains("-> 404"), "{set:?}: {err}");
+    }
+
+    // 7c. `hya/coding-extras`: real `/lsp/symbols` BundleApi invocation.
+    let lsp_url =
+        format!("/v2/bundles/hya%2Fcoding-extras/api/lsp/symbols?directory={workdir}&query=test");
+    if set.contains("hya/coding-extras") {
+        let reply = env
+            .get_json(&lsp_url)
+            .await
+            .expect("hya/coding-extras /lsp/symbols must succeed when enabled");
+        assert!(
+            reply["symbols"].is_array(),
+            "{set:?}: expected `symbols` array from coding-extras /lsp/symbols: {reply}"
+        );
+    } else {
+        let err = env
+            .get_json(&lsp_url)
+            .await
+            .expect_err("coding-extras /lsp/symbols must 404 when disabled");
+        assert!(err.to_string().contains("-> 404"), "{set:?}: {err}");
+    }
+
+    // 7d. `hya/multi-agent`: real `/members` BundleApi invocation.
+    let members_url = format!("/v2/sessions/{session}/bundles/hya%2Fmulti-agent/members");
+    if set.contains("hya/multi-agent") {
+        let reply = env
+            .get_json(&members_url)
+            .await
+            .expect("hya/multi-agent /members must succeed when enabled");
+        assert!(
+            reply["members"].is_array(),
+            "{set:?}: expected `members` array from multi-agent /members: {reply}"
+        );
+    } else {
+        let err = env
+            .get_json(&members_url)
+            .await
+            .expect_err("multi-agent /members must 404 when disabled");
+        assert!(err.to_string().contains("-> 404"), "{set:?}: {err}");
+    }
+
+    // 7e. `hya/agent-channels`: real `/inbox` BundleApi invocation + live `channel://` URI scheme execution.
+    let inbox_url = format!("/v2/sessions/{session}/bundles/hya%2Fagent-channels/inbox");
+    if set.contains("hya/agent-channels") {
+        let reply = env
+            .get_json(&inbox_url)
+            .await
+            .expect("hya/agent-channels /inbox must succeed when enabled");
+        assert_eq!(
+            reply["handle"].as_str(),
+            Some("main"),
+            "{set:?}: expected `handle: main` from agent-channels /inbox: {reply}"
+        );
+        assert!(
+            reply["unread"].is_array(),
+            "{set:?}: expected `unread` array from agent-channels /inbox: {reply}"
+        );
+        assert!(
+            !follow_up.contains(UNKNOWN_CHANNEL_SCHEME),
+            "{set:?}: `channel://` URI handler must dispatch when hya/agent-channels is enabled: {follow_up}"
+        );
+    } else {
+        let err = env
+            .get_json(&inbox_url)
+            .await
+            .expect_err("agent-channels /inbox must 404 when disabled");
+        assert!(err.to_string().contains("-> 404"), "{set:?}: {err}");
+        assert!(
+            follow_up.contains(UNKNOWN_CHANNEL_SCHEME),
+            "{set:?}: `read channel://` must report unknown scheme when hya/agent-channels is disabled: {follow_up}"
+        );
+    }
+
+    // 7f. `hya/workflow`: real `/workflows` BundleApi invocation.
+    let workflows_url = format!("/v2/bundles/hya%2Fworkflow/api/workflows?directory={workdir}");
+    if set.contains("hya/workflow") {
+        let reply = env
+            .get_json(&workflows_url)
+            .await
+            .expect("hya/workflow /workflows must succeed when enabled");
+        assert!(
+            reply["workflows"].is_array(),
+            "{set:?}: expected `workflows` array from workflow /workflows: {reply}"
+        );
+    } else {
+        let err = env
+            .get_json(&workflows_url)
+            .await
+            .expect_err("workflow /workflows must 404 when disabled");
+        assert!(err.to_string().contains("-> 404"), "{set:?}: {err}");
+    }
+
+    // 7g. `hya/direct-shell`: real `ShellTurn` (`command.execute.before` hook execution).
+    let shell_probe =
+        json!({ "shell": { "command": "printf direct_ok > direct_shell_probe.txt" } });
+    if set.contains("hya/direct-shell") {
+        let reply = env
+            .post_json(&format!("/v2/sessions/{session}/turns"), &shell_probe)
+            .await
+            .expect("hya/direct-shell ShellTurn must succeed when enabled");
+        assert_eq!(
+            reply["turn"]["state"], "TURN_STATE_FINISHED",
+            "{set:?}: {reply}"
+        );
+        assert_eq!(
+            reply["turn"]["finish"], "FINISH_REASON_STOP",
+            "{set:?}: {reply}"
+        );
+        assert_eq!(
+            env.read_project_file("direct_shell_probe.txt").unwrap(),
+            "direct_ok",
+            "{set:?}: direct-shell command did not execute"
+        );
+    } else {
+        let err = env
+            .post_json(&format!("/v2/sessions/{session}/turns"), &shell_probe)
+            .await
+            .expect_err("ShellTurn must fail when hya/direct-shell is disabled");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("400") && msg.contains("hya/direct-shell"),
+            "{set:?}: expected 400 naming hya/direct-shell: {msg}"
+        );
+        assert!(
+            !env.project_path("direct_shell_probe.txt").exists(),
+            "{set:?}: refused ShellTurn must not execute command"
+        );
+    }
+
+    // 7h. `hya/session-title`: real event hook + background title service execution.
+    if set.contains("hya/session-title") {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while env.fake.title_requests().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{set:?}: hya/session-title did not emit a title request within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    } else {
+        assert!(
+            env.fake.title_requests().unwrap().is_empty(),
+            "{set:?}: title request fired while hya/session-title is disabled"
         );
     }
 }
