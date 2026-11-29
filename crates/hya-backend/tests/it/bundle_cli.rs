@@ -1,6 +1,6 @@
 //! Real-binary lifecycle integration tests for `hya bundle`.
 //! Pure formatting, suffix/envelope validation, search filtering, schema rows,
-//! and confirmation prompts live in `src/bundle_cmd.rs` unit tests.
+//! and confirmation prompts live in the `hya-bundle-tooling` `src/cli` unit tests.
 
 use std::ffi::OsStr;
 use std::fs;

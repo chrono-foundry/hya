@@ -36,7 +36,7 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
 
 1. **Run pre-tag verification:**
    ```sh
-   cargo test -p xtask -p hya-bundle
+   cargo test -p xtask -p hya-bundle -p hya-bundle-tooling
    actionlint .github/workflows/release.yml   # if installed
    bash tests/hya_install_script.sh
    cargo run -p xtask -- release-rehearsal \
