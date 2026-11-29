@@ -48,7 +48,7 @@ impl AgentFixture {
     pub fn subagent(stable_id: &'static str) -> Self {
         Self {
             stable_id,
-            role: AgentRole::Subagent,
+            role: AgentRole::Child,
             description: None,
             can_spawn: Vec::new(),
             prompt: None,
@@ -249,7 +249,6 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
             extensions: Vec::new(),
             tui: None,
 
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],

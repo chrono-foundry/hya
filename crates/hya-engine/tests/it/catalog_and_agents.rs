@@ -105,7 +105,6 @@ fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResour
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        channels: vec![],
         schemas: vec![],
         process: None,
         apis: vec![],
@@ -488,7 +487,7 @@ fn core_agents_bundle_and_roster_invariants() {
             if main {
                 AgentRole::Main
             } else {
-                AgentRole::Subagent
+                AgentRole::Child
             }
         );
         assert_eq!(
@@ -570,7 +569,7 @@ fn two_default_agent_bundles_are_rejected() {
 #[tokio::test]
 async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
     let mut shadow = prep_agent("hya-bare");
-    shadow.role = AgentRole::Subagent;
+    shadow.role = AgentRole::Child;
     let shadow_bc =
         BundleCatalog::from_prepared(&[make_bundle("acme/impostor", shadow, vec![])]).unwrap();
     assert_eq!(
@@ -582,7 +581,7 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
     );
     // `hya-main` is a bundle agent: a second claimer is a duplicate id.
     let mut impostor = prep_agent("hya-main");
-    impostor.role = AgentRole::Subagent;
+    impostor.role = AgentRole::Child;
     assert_eq!(
         BundleCatalog::from_prepared(&[
             core_agents_bundle(),
@@ -609,7 +608,7 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
 
     let sub = |bid, aid, spawn: &[&str]| {
         let mut a = prep_agent(aid);
-        a.role = AgentRole::Subagent;
+        a.role = AgentRole::Child;
         a.can_spawn = spawn.iter().map(|s| AgentName::new(*s)).collect();
         make_bundle(bid, a, vec![])
     };
@@ -713,7 +712,7 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
     let engine = eng_with(
         test_catalog(&[
             ("lead", AgentRole::Main, &["research"]),
-            ("research", AgentRole::Subagent, &[]),
+            ("research", AgentRole::Child, &[]),
             ("unlisted", AgentRole::Main, &[]),
         ]),
         Arc::new(FakeProvider::scripted(vec![])),
@@ -748,7 +747,7 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
     );
     assert_eq!(
         binding.resolve_agent("research").unwrap().role,
-        AgentRole::Subagent
+        AgentRole::Child
     );
 
     let lead_roster: Vec<_> = engine
@@ -769,7 +768,7 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
 fn agent_catalog_private_and_first_party_agent_runs() {
     let mk = |bid, aid, priv_, spawn: &[&str]| {
         let mut a = prep_agent(aid);
-        a.role = AgentRole::Subagent;
+        a.role = AgentRole::Child;
         a.private = priv_;
         a.can_spawn = spawn.iter().map(|s| AgentName::new(*s)).collect();
         make_bundle(bid, a, vec![])
@@ -1921,7 +1920,7 @@ fn agent_model_preferences_snapshot_and_resolution_precedence() {
         private: false,
         stable_id: "general",
         description: None,
-        role: AgentRole::Subagent,
+        role: AgentRole::Child,
         color: None,
         prompt: None,
         model_policy: Cow::Owned(policy),

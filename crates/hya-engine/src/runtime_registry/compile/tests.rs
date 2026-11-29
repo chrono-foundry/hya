@@ -322,7 +322,6 @@ fn bundle_with_agent(id: &str, ag: PreparedAgent, skills: Vec<PreparedResource>)
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        channels: Vec::new(),
         schemas: Vec::new(),
         process: None,
         apis: Vec::new(),

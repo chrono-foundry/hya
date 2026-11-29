@@ -116,7 +116,6 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
             extensions: Vec::new(),
             tui: None,
 
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],

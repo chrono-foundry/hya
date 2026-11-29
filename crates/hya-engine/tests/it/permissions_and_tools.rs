@@ -754,7 +754,6 @@ fn nested_catalog() -> Arc<AgentCatalog> {
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        channels: vec![],
         schemas: vec![],
         process: None,
         apis: vec![],

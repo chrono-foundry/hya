@@ -1363,7 +1363,6 @@ mod tests {
             mcp: Vec::new(),
             hooks: Vec::new(),
             extensions: Vec::new(),
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],

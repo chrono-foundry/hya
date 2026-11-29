@@ -52,7 +52,6 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
             extensions: Vec::new(),
             tui: None,
 
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],
