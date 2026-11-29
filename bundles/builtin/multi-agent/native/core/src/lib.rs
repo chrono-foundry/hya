@@ -100,6 +100,12 @@ pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) {
 }
 
 #[cfg(test)]
+mod channel_gap_tests;
+#[cfg(test)]
+mod sidecar_tests;
+#[cfg(test)]
+mod supervisor_gap_tests;
+#[cfg(test)]
 mod supervisor_tests;
 #[cfg(test)]
 mod testkit;

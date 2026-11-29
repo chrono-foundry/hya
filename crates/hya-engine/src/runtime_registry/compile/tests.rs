@@ -2329,6 +2329,108 @@ fn builtin_agent_views_enforce_read_only_and_coordination_sets() {
     }
 }
 
+/// A deny naming a Harness tool no enabled bundle registers has nothing to
+/// remove: without `hya/coding-extras` (`apply_patch`) the first-party agents
+/// that deny it still resolve and lack every tool they deny. An allow of the
+/// absent tool, a deny spelling a present tool answers to, and a deny no
+/// first-party manifest declares (a misspelt or wrong-case name, any skill or
+/// MCP name) still refuse.
+#[test]
+fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
+    let without_patch = || {
+        hya_tool_loader::from_tool_families(&[
+            "hya/hashline",
+            "hya/multi-agent",
+            "hya/agent-channels",
+            "hya/plan",
+        ])
+    };
+    let b = bind(&reg_with(
+        without_patch(),
+        verified_catalog(&[
+            hya_bundle::first_party_bundle("hya/plan").unwrap(),
+            hya_bundle::first_party_bundle("hya/multi-agent").unwrap(),
+        ]),
+    ));
+    for id in ["hya-plan", "hya-scout", "hya-reviewer"] {
+        let names = schema_names(&basic(&b, id));
+        assert!(
+            names.contains("read")
+                && ["write", "edit", "apply_patch"]
+                    .iter()
+                    .all(|denied| !names.contains(*denied)),
+            "{id}: {names:?}"
+        );
+    }
+
+    let allow_err = compile_bundle_agent(
+        without_patch(),
+        agent("needs-patch", view(&["harness:tool/apply_patch"], &[])),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&allow_err, BundleError::UnknownResourceReference { reference, .. } if reference == "harness:tool/apply_patch"),
+        "{allow_err:?}"
+    );
+    for denied in [
+        "harness:tool/patch",
+        "harness:tool/wirte",
+        "harness:tool/Write",
+        "harness:skill/read",
+        "harness:skill/no-such-skill",
+        "harness:mcp/no-such-server",
+        "harness:hook/apply_patch",
+    ] {
+        // The full plane admits Harness skills, so `harness:skill/read` reaches
+        // the reference lookup instead of `ResourceNotInPlane`.
+        let reg = reg_for(&[one(
+            "hya/misspelt-deny",
+            "misspelt-deny",
+            view(&[], &[denied]),
+            Vec::new(),
+        )]);
+        let err = compile_on(&bind(&reg), "misspelt-deny", Some(AgentToolPlane::Full))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, BundleError::UnknownResourceReference { reference, .. } if reference == denied),
+            "{denied}: {err:?}"
+        );
+    }
+
+    // A bundle-local `apply_patch` is not what `harness:tool/apply_patch`
+    // removes, so the deny of the absent Harness tool still has nothing to do.
+    let patcher = prepare_package(BundleSource::new(
+        "patcher",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "schema_version: 2\nkind: Bundle\nidentity: { id: acme/patcher, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [fixture] }\nresources:\n  tools: [{ id: apply_patch, path: apply_patch.json }]\nagents:\n  - { id: patcher, role: main, resource_view: { deny: [harness:tool/apply_patch] } }\n",
+            ),
+            SourceFile::new("apply_patch.json", "{}"),
+        ],
+    ))
+    .unwrap();
+    let reg = reg_with(without_patch(), verified_catalog(&[&patcher]));
+    reg.refresh(|c| {
+        c.upsert_sources(vec![RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/patcher"),
+            [3; 32],
+            Arc::new(()),
+            vec![export(
+                "apply_patch",
+                "patcher__apply_patch",
+                &[],
+                ToolPermission::Tool,
+            )],
+        )])
+    })
+    .unwrap();
+    let patcher_view = basic(&bind(&reg), "patcher");
+    assert!(patcher_view.resolve_tool("apply_patch").is_some());
+}
+
 struct PrivateProcessHook;
 
 impl crate::NativeHook for PrivateProcessHook {

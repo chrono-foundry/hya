@@ -112,7 +112,7 @@ flowchart TD
         Vec::new(),
         (
             InvocationPolicy::default(),
-            hya_app::config::EngineSettings::default(),
+            crate::support::settings(&["hya/workflow"]),
         ),
     )
     .await

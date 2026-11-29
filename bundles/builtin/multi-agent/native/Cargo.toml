@@ -18,24 +18,29 @@ workspace = true
 hya-multi-agent-core = { workspace = true }
 hya-runtime-abi = { workspace = true }
 
-# Integration tests in `tests/` compose the real app with this bundle (and
-# `hya/agent-channels`) loaded from the cdylibs built in the same invocation.
+# Integration tests in `tests/` compose the real app with this bundle and the
+# native bundles they exercise (`hya/agent-channels`, `hya/hashline`,
+# `hya/coding-extras`, `hya/workflow`), loaded from the cdylibs Cargo builds
+# for these dev-dependencies in the same invocation.
 [dev-dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
 hya-agent-channels = { workspace = true }
+hya-coding-extras = { workspace = true }
 http-body-util = { workspace = true }
 hya-api = { workspace = true }
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
 hya-engine = { workspace = true }
+hya-hashline = { workspace = true }
 hya-plugin = { workspace = true }
 hya-proto = { workspace = true }
 hya-provider = { workspace = true, features = ["test-support"] }
 hya-server = { workspace = true }
 hya-store = { workspace = true }
 hya-tool = { workspace = true }
+hya-workflow = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true }

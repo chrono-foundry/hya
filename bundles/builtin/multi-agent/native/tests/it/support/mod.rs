@@ -7,12 +7,37 @@ pub mod lifecycle;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use hya_bundle::BuiltinBundleSelection;
 use hya_engine::{ApiMethod, BundleApiCall, SessionEngine};
-use hya_multi_agent::model::{Fact, MemberProjection, TeamState};
+use hya_multi_agent::fold::{fold_fact, fold_mail};
+use hya_multi_agent::model::{Fact, MailFact, MailMessage, MemberProjection, TeamState};
 use hya_proto::{Envelope, Projection, SessionId};
 use hya_store::SessionStore;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, RwLockReadGuard};
+
+/// Engine settings that compose, on the bare kernel, this bundle, the
+/// `hya/agent-channels` its mail goes through, the `hya/hashline` `read` and
+/// `grep` members read `channel://` with in production, the `hya/core-agents`
+/// lead (`hya-main`), and `extra`. Each native one is a dev-dependency, so its
+/// cdylib comes from the same Cargo invocation.
+pub fn settings(extra: &[&str]) -> hya_app::config::EngineSettings {
+    let mut settings = hya_app::config::EngineSettings::default();
+    settings.set_builtin_bundles(BuiltinBundleSelection {
+        enable: [
+            "hya/multi-agent",
+            "hya/agent-channels",
+            "hya/hashline",
+            "hya/core-agents",
+        ]
+        .iter()
+        .chain(extra)
+        .map(|id| (*id).to_owned())
+        .collect(),
+        ..BuiltinBundleSelection::bare()
+    });
+    settings
+}
 
 /// The `hya/multi-agent` state of `projection` (roster, archive, members,
 /// handoff; channels and inboxes once the bundle reducer observes mail).
@@ -31,6 +56,27 @@ pub fn facts(events: &[Envelope]) -> Vec<Fact> {
         .iter()
         .filter_map(|envelope| Fact::from_event(&envelope.event).map(|(_, fact)| fact))
         .collect()
+}
+
+/// Mail a session's `events` delivered to `handle`, read or not: each message
+/// is taken as its send lands in the inbox, since the folded inbox drops mail
+/// once `handle` takes it in (a consumed cursor, a registration, or the end of
+/// a resident turn), which a woken reader may do before the test looks.
+pub fn delivered(events: &[Envelope], handle: &str) -> Vec<MailMessage> {
+    let mut team = TeamState::default();
+    let mut delivered = Vec::new();
+    for envelope in events {
+        if let Some((_, fact)) = Fact::from_event(&envelope.event) {
+            fold_fact(&mut team, fact);
+        } else if let Some((_, fact)) = MailFact::from_event(&envelope.event) {
+            let before = team.inbox_len(handle);
+            fold_mail(&mut team, fact);
+            if team.inbox_len(handle) > before {
+                delivered.push(team.inboxes[handle].mail.last().unwrap().clone());
+            }
+        }
+    }
+    delivered
 }
 
 /// Sessions holding a live member claim.

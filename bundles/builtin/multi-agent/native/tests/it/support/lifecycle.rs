@@ -286,25 +286,33 @@ impl Harness {
         Self::open(dir, None, Vec::new()).await
     }
 
+    /// [`Harness::new`] that also composes the built-in bundles `extra`.
+    pub async fn with_bundles(extra: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!("hya-m4-{}", SessionId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        Self::compose(dir, None, Vec::new(), String::new(), extra).await
+    }
+
     pub async fn open(
         dir: PathBuf,
         root: Option<SessionId>,
         plugins: Vec<hya_plugin::config::PluginSpec>,
     ) -> Self {
-        Self::open_with_base_prompt(dir, root, plugins, String::new()).await
+        Self::compose(dir, root, plugins, String::new(), &[]).await
     }
 
     pub async fn with_base_prompt(prompt: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("hya-m4-{}", SessionId::new()));
         std::fs::create_dir(&dir).unwrap();
-        Self::open_with_base_prompt(dir, None, Vec::new(), prompt.into()).await
+        Self::compose(dir, None, Vec::new(), prompt.into(), &[]).await
     }
 
-    async fn open_with_base_prompt(
+    async fn compose(
         dir: PathBuf,
         root: Option<SessionId>,
         plugins: Vec<hya_plugin::config::PluginSpec>,
         system_prompt: String,
+        extra: &[&str],
     ) -> Self {
         let store = SessionStore::connect(dir.join("events.db").to_str().unwrap())
             .await
@@ -317,12 +325,6 @@ impl Harness {
             workdir: dir.clone(),
             reasoning: None,
         };
-        // A title call would be one more provider request than the tests count.
-        let mut settings = hya_app::config::EngineSettings::default();
-        settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
-            disable: vec!["hya/session-title".into()],
-            ..hya_bundle::BuiltinBundleSelection::full()
-        });
         let built = build_session_engine_pure(
             store,
             ProviderRouter::new().with(provider.clone()),
@@ -331,7 +333,7 @@ impl Harness {
             plugins,
             (
                 InvocationPolicy::default().with_model(PermissionModel::Danger),
-                settings,
+                super::settings(extra),
             ),
         )
         .await
@@ -816,50 +818,7 @@ impl Drop for CrashChild {
 }
 
 pub async fn crashed_team(test: &str) -> Harness {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let dir = std::env::temp_dir().join(format!("hya-m4-crash-{}", SessionId::new()));
-    std::fs::create_dir(&dir).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let log = std::fs::File::create(dir.join("seed.log")).unwrap();
-    let mut child = CrashChild(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("resident_lifecycle::{test}"),
-                "--include-ignored",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env("HYA_M4_CRASH_SEED", test)
-            .env("HYA_M4_CRASH_DIR", &dir)
-            .env(
-                "HYA_M4_CRASH_READY",
-                listener.local_addr().unwrap().to_string(),
-            )
-            .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    );
-    std::fs::write(dir.join("seed.pid"), child.0.id().to_string()).unwrap();
-    let root = tokio::time::timeout(Duration::from_secs(20), async {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut line = String::new();
-        BufReader::new(socket).read_line(&mut line).await.unwrap();
-        line.trim().parse::<SessionId>().unwrap()
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "crash fixture did not become ready: {}",
-            std::fs::read_to_string(dir.join("seed.log")).unwrap()
-        )
-    });
-    child.0.kill().unwrap();
-    child.0.wait().unwrap();
-    drop(child);
-    Harness::open(dir, Some(root), Vec::new()).await
+    crashed_team_in("resident_lifecycle", test).await
 }
 
 /// The public installed-Bundle route supplies a real executable sidecar.
@@ -1072,4 +1031,196 @@ impl SidecarControl {
             }
         }
     }
+}
+
+/// [`crashed_team`] for a test of `module`.
+pub async fn crashed_team_in(module: &str, test: &str) -> Harness {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = std::env::temp_dir().join(format!("hya-m4-crash-{}", SessionId::new()));
+    std::fs::create_dir(&dir).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let log = std::fs::File::create(dir.join("seed.log")).unwrap();
+    let mut child = CrashChild(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::{test}"),
+                "--include-ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("HYA_M4_CRASH_SEED", test)
+            .env("HYA_M4_CRASH_DIR", &dir)
+            .env(
+                "HYA_M4_CRASH_READY",
+                listener.local_addr().unwrap().to_string(),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    std::fs::write(dir.join("seed.pid"), child.0.id().to_string()).unwrap();
+    let root = tokio::time::timeout(Duration::from_secs(20), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).await.unwrap();
+        line.trim().parse::<SessionId>().unwrap()
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "crash fixture did not become ready: {}",
+            std::fs::read_to_string(dir.join("seed.log")).unwrap()
+        )
+    });
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    drop(child);
+    Harness::open(dir, Some(root), Vec::new()).await
+}
+
+/// Installs `hya/m4-sidecar-probe`: agent `m4-sidecar-probe` with the
+/// sidecar tool `echo` and the sidecar hooks `event`,
+/// `tool.execute.before` (adds `hooked: true`), and `tool.execute.after`.
+/// Each process connects to [`SidecarControl`], appends what it does to
+/// [`take_probe_log`], and reads [`set_probe`] each time: `{"die": "event" |
+/// "before" | "after"}` exits inside that hook, `{"drift": true}` makes a
+/// starting process declare no tools or hooks.
+pub async fn install_sidecar_probe_bundle() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    let data = serde_json::to_string(&data.to_string_lossy()).unwrap();
+    let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+        "m4-sidecar-probe",
+        vec![
+            hya_bundle::SourceFile::new(
+                "bundle.hya.md",
+                br#"---
+kind: Bundle
+schema_version: 2
+identity: { id: hya/m4-sidecar-probe, version: 1.0.0, publisher: hya-tests }
+runtime:
+  kind: js
+  mode: managed
+  entry: extensions/runtime.js
+resources:
+  tools:
+    - { id: echo, path: extensions/runtime.js }
+  hooks:
+    - { id: event, path: extensions/runtime.js }
+    - { id: tool.execute.before, path: extensions/runtime.js }
+    - { id: tool.execute.after, path: extensions/runtime.js }
+agents:
+  - id: m4-sidecar-probe
+    role: subagent
+    resource_view:
+      allow:
+        - bundle:hya/m4-sidecar-probe/tool/echo
+        - harness:tool/report
+    hook_refs: [event, tool.execute.after, tool.execute.before]
+---
+You are the sidecar probe worker.
+"#,
+            ),
+            hya_bundle::SourceFile::new(
+                "extensions/runtime.js",
+                r#"import { connect } from "node:net";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+const data = DATA_DIR;
+const read = (name) =>
+  existsSync(`${data}/${name}`) ? JSON.parse(readFileSync(`${data}/${name}`, "utf8")) : {};
+const record = (entry) =>
+  appendFileSync(`${data}/m4-sidecar-probe.jsonl`, JSON.stringify({ pid: process.pid, ...entry }) + "\n");
+const dieIn = (stage) => {
+  if (read("m4-sidecar-probe.json").die !== stage) return;
+  record({ died: stage });
+  process.exit(17);
+};
+async function controlProcess() {
+  const config = read("m4-sidecar-control.json");
+  if (!config.port) return;
+  const socket = connect({ host: "127.0.0.1", port: config.port });
+  await new Promise((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+  socket.write(JSON.stringify({ role: "main", pid: process.pid, path: import.meta.url }) + "\n");
+  socket.on("data", () => process.exit(17));
+  socket.on("end", () => process.exit(0));
+}
+export default {
+  id: "runtime",
+  server: async () => {
+    await controlProcess();
+    const drift = read("m4-sidecar-probe.json").drift === true;
+    record({ started: { drift } });
+    if (drift) return { tool: {} };
+    return {
+      event: async (envelope) => {
+        record({ event: envelope.event.session ?? null });
+        dieIn("event");
+      },
+      "tool.execute.before": async (params) => {
+        record({ before: params.session });
+        dieIn("before");
+        return { input: { ...params.input, hooked: true } };
+      },
+      "tool.execute.after": async (params) => {
+        record({ after: params.session });
+        dieIn("after");
+      },
+      tool: { echo: {
+        description: "M4 probe echo",
+        args: { type: "object", properties: {} },
+        execute: async (input) => {
+          record({ execute: input });
+          return "probe echo";
+        },
+      } },
+    };
+  },
+};
+"#
+                .replace("DATA_DIR", &data)
+                .into_bytes(),
+            ),
+        ],
+    ))
+    .unwrap();
+    let path = hya_app::bundle_registry_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let registry = hya_app::bundle_registry::BundleRegistry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    registry
+        .install(
+            &[],
+            hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+            hya_app::bundle_registry::BundleInstallCandidate {
+                source_digest: [54; 32],
+                prepared_digest: prepared.digest().to_string(),
+                prepared_bytes: prepared.bytes().to_vec(),
+                installed_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Replace the probe's control (`{}` for a healthy probe).
+pub fn set_probe(config: &Value) {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    std::fs::write(data.join("m4-sidecar-probe.json"), config.to_string()).unwrap();
+}
+
+/// What the probe processes recorded, in order; the log is emptied.
+pub fn take_probe_log() -> Vec<Value> {
+    let path =
+        PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()).join("m4-sidecar-probe.jsonl");
+    let log = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    log.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }

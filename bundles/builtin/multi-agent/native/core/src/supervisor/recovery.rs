@@ -71,6 +71,7 @@ impl Supervisor {
         let staged = std::mem::take(&mut *lock(&self.recovered));
         let host = self.host()?;
         let mut count = 0;
+        let mut roots = Vec::new();
         for member in staged {
             let registration = self.team_for(member.root);
             let _write = self.writes.lock().await;
@@ -92,6 +93,14 @@ impl Supervisor {
                 member.pending || team.unread(&member.handle, slot.cursor).next().is_some();
             registration.install_episode(actor, slot);
             count += 1;
+            if !roots.contains(&member.root) {
+                roots.push(member.root);
+            }
+        }
+        // A restore turn admitted before its team existed went unwatched:
+        // watch it now, so its end re-wakes the lead as any other turn's does.
+        for root in roots {
+            self.track_root_turn(host.as_ref(), root).await?;
         }
         Ok(count)
     }

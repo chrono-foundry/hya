@@ -62,6 +62,7 @@ hya-goal = { path = "bundles/builtin/goal/native" }
 hya-loop = { path = "bundles/builtin/loop/native" }
 hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
 hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
+hya-workflow = { path = "bundles/builtin/workflow/native" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
 hya-engine = { path = "crates/hya-engine" }

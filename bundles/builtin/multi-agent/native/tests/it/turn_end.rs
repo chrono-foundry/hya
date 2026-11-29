@@ -17,8 +17,8 @@ use hya_proto::{Event, FinishCause, FinishReason, Role, SessionId};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::support::lifecycle::{Gate, Harness, Round, output};
-use crate::support::{active_members, api, team};
+use crate::support::lifecycle::{BOUND, Gate, Harness, Round, output};
+use crate::support::{active_members, api, delivered, team};
 
 fn requests(h: &Harness, session: SessionId) -> usize {
     h.provider
@@ -62,18 +62,11 @@ async fn finishes(h: &Harness, session: SessionId) -> Vec<(FinishReason, Option<
 }
 
 async fn leader_failed_mail(h: &Harness, handle: &str) -> Vec<String> {
-    team(&h.engine.read_projection(h.root).await.unwrap())
-        .inboxes
-        .get(handle)
-        .map(|inbox| {
-            inbox
-                .mail
-                .iter()
-                .filter(|mail| mail.body.contains("LEADER FAILED"))
-                .map(|mail| mail.body.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+    delivered(&h.engine.replay(h.root).await.unwrap(), handle)
+        .into_iter()
+        .filter(|mail| mail.body.contains("LEADER FAILED"))
+        .map(|mail| mail.body)
+        .collect()
 }
 
 /// A member whose turn streams until it is cancelled.
@@ -131,15 +124,14 @@ async fn user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does() {
         finishes(&h, h.root).await.last().copied(),
         Some((FinishReason::Error, Some(FinishCause::ProviderError)))
     );
-    h.until(h.root, |p| {
-        team(p).inboxes.get(&scout_h).is_some_and(|inbox| {
-            inbox
-                .mail
-                .iter()
-                .any(|mail| mail.body.contains("LEADER FAILED"))
-        })
+    let mut events = h.engine.bus().subscribe();
+    tokio::time::timeout(BOUND, async {
+        while leader_failed_mail(&h, &scout_h).await.is_empty() {
+            events.recv().await.unwrap();
+        }
     })
-    .await;
+    .await
+    .expect("the lead failure was never mailed to its member");
     assert!(
         team(&h.engine.read_projection(h.root).await.unwrap())
             .roster

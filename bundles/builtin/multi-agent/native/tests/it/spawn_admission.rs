@@ -15,7 +15,7 @@ use hya_proto::{Envelope, SessionId, ToolPartState};
 use serde_json::json;
 use sqlx::Connection as _;
 
-use crate::support::lifecycle::{Gate, Harness, Round, output};
+use crate::support::lifecycle::{Gate, Harness, Round, output, request_for};
 use crate::support::{self, active_members, facts, members, team};
 
 const QUICK_AGENTS: &[(&str, &str, &[&str])] =
@@ -341,4 +341,22 @@ async fn mid_batch_mail_failure_rolls_back_every_member_and_the_main_registratio
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert!(active.is_empty(), "{active:?}");
     assert_eq!(member_requests(&h), 0);
+}
+
+/// `hya-scout` and `hya-reviewer` deny `apply_patch`, which only
+/// `hya/coding-extras` registers. Without that bundle the deny has nothing to
+/// remove: both agents spawn, and their views still lack every tool they deny.
+#[tokio::test]
+async fn read_only_agents_spawn_when_a_denied_tool_is_not_composed() {
+    let h = Harness::new().await;
+    for agent in ["hya-scout", "hya-reviewer"] {
+        let mut rx = h.provider.requests.subscribe();
+        let (child, _) = h.spawn_agent(agent, vec![Round::unfinished("idle")]).await;
+        let request = request_for(&mut rx, child).await;
+        let tools: BTreeSet<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(tools.contains("read"), "{agent}: {tools:?}");
+        for denied in ["write", "edit", "apply_patch"] {
+            assert!(!tools.contains(denied), "{agent} sees {denied}: {tools:?}");
+        }
+    }
 }
