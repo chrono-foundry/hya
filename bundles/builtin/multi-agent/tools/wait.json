@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "name": "wait",
-  "description": "Block until your subagents finish.",
+  "description": "Block until your subagents finish or new mail arrives for you.",
   "permission": "read_only",
-  "prompt_hint": "block until your subagents finish",
+  "prompt_hint": "block until your subagents finish or new mail arrives",
   "view": { "inject": "always" },
   "parameters": {
     "type": "object",

@@ -320,9 +320,10 @@ async fn wait_override_selects_mail_aware_or_member_only_variant() {
         Some("hya/multi-agent")
     );
     assert!(!requested_mail_wake(&without_channels).await);
+    // One descriptor: without the channel tools no mail can arrive.
     assert_eq!(
         without_channels.snapshot().prompt_line("wait"),
-        Some("block until your subagents finish")
+        Some("block until your subagents finish or new mail arrives")
     );
 
     let channel_only = hya_tool_loader::from_tool_families(&["hya/agent-channels"]);
