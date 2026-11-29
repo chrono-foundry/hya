@@ -569,6 +569,11 @@ pub(crate) struct SourceToolDescriptor {
     #[allow(dead_code)]
     #[serde(default)]
     pub view: Option<SourceToolView>,
+    /// Replaces the kernel prompt's rule that sends file operations to the
+    /// shell in a round that offers this tool (read by the native loader).
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub file_operations_rule: Option<String>,
 }
 
 /// How the resource-view compiler places a tool in agent views.

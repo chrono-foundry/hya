@@ -13,12 +13,6 @@ use serde_json::Value;
 
 use crate::v2::{load_v2, load_v2_from_path};
 
-/// A bundle that declares all of these tools replaces the kernel prompt's
-/// rule that sends file operations to `bash` with [`FILE_OPERATIONS_RULE`].
-const FILE_TOOLS: [&str; 3] = ["ls", "glob", "find"];
-const FILE_OPERATIONS_RULE: &str =
-    "Use the file tools, not shell commands, to list, find, and search files";
-
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum DescriptorAlias {
@@ -55,6 +49,8 @@ struct ToolDescriptor {
     protected: bool,
     #[serde(default)]
     view: ToolViewFlags,
+    #[serde(default)]
+    file_operations_rule: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +69,9 @@ struct DeclaredTool {
     /// The bundle whose same-named tool this one replaces (descriptor,
     /// manifest resource, or bundle-level `overrides`).
     overrides: Option<String>,
+    /// Replaces the kernel prompt's rule that sends file operations to
+    /// `bash` in a round that offers this tool.
+    file_operations_rule: Option<String>,
 }
 
 fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
@@ -142,6 +141,7 @@ fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
                 .overrides
                 .clone()
                 .or_else(|| bundle.overrides().map(str::to_owned)),
+            file_operations_rule: descriptor.file_operations_rule,
         });
     }
     Ok(declared)
@@ -188,7 +188,17 @@ fn register_declared(
             tools.iter().map(|tool| tool.name()).collect::<Vec<_>>()
         ));
     }
-    let file_operations_rule = FILE_TOOLS.iter().all(|tool| names.contains(tool));
+    // One rule per text, naming every tool that declares it, in declaration order.
+    let mut file_operations_rules: Vec<(String, Vec<String>)> = Vec::new();
+    for tool in &declared {
+        let Some(text) = &tool.file_operations_rule else {
+            continue;
+        };
+        match file_operations_rules.iter_mut().find(|(known, _)| known == text) {
+            Some((_, tools)) => tools.push(tool.name.clone()),
+            None => file_operations_rules.push((text.clone(), vec![tool.name.clone()])),
+        }
+    }
 
     // Decide every entry before changing the registry.
     let mut replaced = BTreeSet::new();
@@ -268,11 +278,8 @@ fn register_declared(
             registry.set_overrides(&tool.name, target);
         }
     }
-    if file_operations_rule {
-        registry.add_file_operations_rule(
-            FILE_TOOLS.iter().map(ToString::to_string).collect(),
-            FILE_OPERATIONS_RULE,
-        );
+    for (text, tools) in file_operations_rules {
+        registry.add_file_operations_rule(tools, &text);
     }
     Ok(())
 }
@@ -395,6 +402,7 @@ mod tests {
             protected: descriptor.protected,
             view: descriptor.view,
             overrides: overrides.map(str::to_owned),
+            file_operations_rule: descriptor.file_operations_rule,
         }
     }
 
@@ -446,7 +454,10 @@ mod tests {
                          "view": { "inject": "always" } }"#,
                     Some("hya/bare"),
                 ),
-                declared(r#"{ "name": "ls" }"#, None),
+                declared(
+                    r#"{ "name": "ls", "file_operations_rule": "Use ls, not the shell" }"#,
+                    None,
+                ),
             ],
             vec![Arc::new(Named("peek")), Arc::new(Named("ls"))],
         )
@@ -461,8 +472,12 @@ mod tests {
             registry.declared_override("peek").as_deref(),
             Some("hya/bare")
         );
-        // Only a bundle with all three file tools replaces the file-operations rule.
-        assert_eq!(snapshot.file_operations_rule(|tool| tool == "ls"), None);
+        // A descriptor's rule applies to a round that offers its tool.
+        assert_eq!(
+            snapshot.file_operations_rule(|tool| tool == "ls"),
+            Some("Use ls, not the shell")
+        );
+        assert_eq!(snapshot.file_operations_rule(|tool| tool == "peek"), None);
 
         let error = register_declared(
             &ToolRegistry::default(),
