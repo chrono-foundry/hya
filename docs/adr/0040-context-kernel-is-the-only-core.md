@@ -131,10 +131,13 @@ would add a conversion layer that nothing consumes (decision 7).
 ### First-party bundles are data in the core
 
 The core knows the first-party bundles only as data in `hya-bundle`:
-`FIRST_PARTY_BUNDLES` (the identities of the trusted first-party bundles, in load order) and
+`FIRST_PARTY_BUNDLES` (the identities of the trusted first-party bundles, in load order),
 `FULL_PLANE_BUNDLES` (the bundles whose agents get the full Harness tool
-plane, ADR-0012's provenance rule). No other core code branches on a bundle
-id. Two reads by id remain, `hya/core-skills` and `hya/core-commands`: making
+plane, ADR-0012's provenance rule), and `PRESET_BUNDLES` (the immutable
+trusted presets: no installed or project bundle can take their id, and the
+bundle registry cannot remove or disable them; an installed bundle can
+replace any other first-party bundle by taking its id). No other core code
+branches on a bundle id. Two reads by id remain, `hya/core-skills` and `hya/core-commands`: making
 them generic needs a contribution point for prompt-template commands and
 Harness-scope skills, which is left to a follow-up.
 

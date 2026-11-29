@@ -56,8 +56,8 @@ kernel (event log, Projection, View, the three primitives, turn loop,
 providers), the standard tools, the tool registry and permission plane, MCP,
 Code Mode, the plugin host, skills, the extension host with its `HookChain`,
 the `RuntimeRegistry`, the Native ABI, and the bundle loader. It knows the
-first-party bundles as data (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES` in
-`hya-bundle`); two reads by id remain, `hya/core-skills` and
+first-party bundles as data (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES`, and
+`PRESET_BUNDLES`, the immutable presets, in `hya-bundle`); two reads by id remain, `hya/core-skills` and
 `hya/core-commands`, left to a follow-up (ADR-0040).
 _Avoid_: host (unqualified), base
 
