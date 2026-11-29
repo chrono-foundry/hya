@@ -147,10 +147,11 @@ pub async fn revive(
             .and_then(Value::as_str)
             .unwrap_or("revival refused")
             .to_owned();
-        return Err(if reply.status == 503 {
-            HostError::Unavailable(message)
-        } else {
-            HostError::InvalidInput(message)
+        return Err(match reply.status {
+            // A full team (`member capacity exceeded`) stays an overload.
+            409 => HostError::Conflict(message),
+            503 => HostError::Unavailable(message),
+            _ => HostError::InvalidInput(message),
         });
     }
     Ok(reply

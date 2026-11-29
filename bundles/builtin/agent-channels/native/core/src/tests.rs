@@ -60,6 +60,8 @@ struct MockHost {
     transient: Mutex<HashMap<(SessionId, String, String), Value>>,
     staged: Mutex<Vec<StagedMock>>,
     api_calls: Mutex<Vec<BundleApiInvocation>>,
+    /// The status and message `/members/revive` refuses with.
+    revive_refusal: Mutex<Option<(u16, String)>>,
     /// Events another writer appends just before the next `append_batch`.
     interleave: Mutex<Vec<(SessionId, ExtensionEvent)>>,
     bus_tx: broadcast::Sender<Envelope>,
@@ -80,6 +82,7 @@ impl MockHost {
             transient: Mutex::new(HashMap::new()),
             staged: Mutex::new(Vec::new()),
             api_calls: Mutex::new(Vec::new()),
+            revive_refusal: Mutex::new(None),
             interleave: Mutex::new(Vec::new()),
             bus_tx,
             next_seq: Mutex::new(1),
@@ -663,6 +666,15 @@ impl HostExtensionRegistry for MockHost {
         &self,
         invocation: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
+        if invocation.path == crate::contract::REVIVE_PATH
+            && let Some((status, message)) = self.revive_refusal.lock().unwrap().take()
+        {
+            self.api_calls.lock().unwrap().push(invocation);
+            return Ok(BundleApiResult {
+                status,
+                body: json!({ "error": { "code": "failed_precondition", "message": message } }),
+            });
+        }
         if invocation.path == crate::contract::REVIVE_PATH {
             // Play the supervisor's revival: the member is back on the roster.
             let root = invocation.session.unwrap();
@@ -1078,6 +1090,15 @@ async fn send_enforces_policy_user_stop_claim_and_revival() {
             reason: hya_tool::ArchiveReason::Reported,
         },
     );
+    // A full team refuses the revival: an overload, asked once.
+    *host.revive_refusal.lock().unwrap() =
+        Some((409, "member capacity exceeded: 1 requested, 2 of 2 live".into()));
+    let err = send
+        .execute(&tool_ctx(root), json!({ "channel": dm, "body": "full" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::Overloaded(_)), "{err:?}");
+    assert_eq!(std::mem::take(&mut *host.api_calls.lock().unwrap()).len(), 1);
     let out = send
         .execute(
             &tool_ctx(root),

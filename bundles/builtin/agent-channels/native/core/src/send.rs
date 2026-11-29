@@ -147,6 +147,7 @@ pub async fn send(
         match attempt(host, root, from_session, &from, &request, revived).await {
             Ok(Attempt::Sent(reply)) => return Ok(reply),
             Ok(Attempt::Revived) => revived = true,
+            Ok(Attempt::Refused(error)) => return Err(error),
             // The team's own writes (registrations, activity) move the root
             // log while members start; decide again on the new log.
             Err(HostError::Conflict(_)) if conflicts < MAX_CONFLICTS => conflicts += 1,
@@ -159,6 +160,8 @@ enum Attempt {
     Sent(Value),
     /// An archived direct child was revived; decide again on the new log.
     Revived,
+    /// `hya/multi-agent` refused the revival; not a moved log to retry.
+    Refused(HostError),
 }
 
 async fn attempt(
@@ -214,8 +217,12 @@ async fn attempt(
         {
             MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
             MailAuthOutcome::ReviveDirectChild { target } if !revived => {
-                team_contract::revive(host, from_session, &target, &channel).await?;
-                return Ok(Attempt::Revived);
+                return Ok(
+                    match team_contract::revive(host, from_session, &target, &channel).await {
+                        Ok(_) => Attempt::Revived,
+                        Err(error) => Attempt::Refused(error),
+                    },
+                );
             }
             MailAuthOutcome::ReviveDirectChild { target } => {
                 return Err(HostError::Internal(format!(
