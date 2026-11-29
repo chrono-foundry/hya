@@ -181,16 +181,19 @@ async fn attempt(
     let mut team = team_projection(&projection)?;
     // The commit would copy a projection still held here.
     drop(projection);
-    let Some(from) = team
+    let from = if let Some(entry) = team
         .roster
         .values()
         .find(|entry| entry.session == from_session)
-        .map(|entry| entry.handle.clone())
-    else {
-        // Registers the lead on first use (its mail is then decided on the
-        // log that has it) or refuses a session without a handle.
-        AgentChannelsService::resolve_handle(host, root, from_session).await?;
-        return Err(HostError::Conflict("the team lead was registered".into()));
+    {
+        entry.handle.clone()
+    } else if from_session == root {
+        crate::MAIN_HANDLE.to_owned()
+    } else {
+        return Err(HostError::InvalidInput(
+            "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
+                .to_string(),
+        ));
     };
     let (events, reply) = match decide(host, root, from_session, &from, &mut team, request, &[])
         .await?

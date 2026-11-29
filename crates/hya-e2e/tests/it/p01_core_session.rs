@@ -50,7 +50,7 @@ async fn core_session_tools_skills_context_and_compact() {
     let app = axum::Router::new().route("/doc", axum::routing::get(|| async { FETCH_BODY }));
     let fetch_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let env = E2eEnvBuilder::new()
+    let mut env = E2eEnvBuilder::new()
         .project_file(
             "AGENTS.md",
             format!("# Project agents\n\n{AGENTS_MARKER}\n").into_bytes(),
@@ -60,6 +60,19 @@ async fn core_session_tools_skills_context_and_compact() {
         .build()
         .await
         .expect("e2e env");
+    // T1.24 fetches a test-local 127.0.0.1 HTTP server; opt into private
+    // networks explicitly because `hya/network` fails closed on SSRF by default.
+    let net_cfg_dir = env
+        .backend
+        .xdg_config_home
+        .join("hya/bundles/hya%2Fnetwork");
+    std::fs::create_dir_all(&net_cfg_dir).expect("network config dir");
+    std::fs::write(
+        net_cfg_dir.join("config.yml"),
+        "webfetch:\n  allow_private_networks: true\n",
+    )
+    .expect("network config");
+    env.reopen().expect("reopen with network config");
     env.fake
         .set_title_reply("Widget audit")
         .expect("title reply");

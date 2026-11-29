@@ -257,6 +257,40 @@ channels: []
     });
   });
 
+  test("accepts valid tool_plane values and rejects invalid ones", () => {
+    for (const valid of ["internal_public", "full"]) {
+      withTempDir((dir) => {
+        writeFiles(dir, {
+          "bundle.yaml": `kind: Bundle
+schema_version: 2
+identity:
+  id: acme/plane
+  version: 1.0.0
+  publisher: acme
+tool_plane: ${valid}
+`,
+        });
+        const res = validateBundleStatic(dir);
+        expect(res.ok).toBe(true);
+      });
+    }
+    withTempDir((dir) => {
+      writeFiles(dir, {
+        "bundle.yaml": `kind: Bundle
+schema_version: 2
+identity:
+  id: acme/plane-bad
+  version: 1.0.0
+  publisher: acme
+tool_plane: privileged
+`,
+      });
+      const res = validateBundleStatic(dir);
+      expect(res.ok).toBe(false);
+      expect(res.errors.some((e) => e.includes("tool_plane must be one of"))).toBe(true);
+    });
+  });
+
   test("accepts requires and default_agent, and rejects invalid entries", () => {
     const manifest = (requires, defaultAgent) => `kind: Bundle
 schema_version: 2

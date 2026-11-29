@@ -146,9 +146,10 @@ impl AgentChannelsService {
         Ok(MAIN_HANDLE.to_string())
     }
 
-    /// Resolve `session` to `(root, handle, team)` with a single root-projection
-    /// read and deserialization (re-reading only when `main` had to be lazily
-    /// registered for the first time).
+    /// Resolve `session` to `(root, handle, team)` with a single read-only
+    /// root-projection lookup. The root session is always `main`, even before
+    /// `hya/multi-agent` registers any team member; read-only queries never
+    /// emit events into another bundle's namespace.
     pub(crate) async fn resolve_team_handle(
         runtime: &dyn HostRuntime,
         session: SessionId,
@@ -160,23 +161,6 @@ impl AgentChannelsService {
             return Ok((root, entry.handle.clone(), team));
         }
         if session == root {
-            let agent_type = projection
-                .session
-                .agent
-                .clone()
-                .unwrap_or_else(|| AgentName::new(MAIN_HANDLE));
-            drop(projection);
-            let event = ExtensionEvent::AgentRegistered {
-                session: root,
-                agent_session: root,
-                handle: MAIN_HANDLE.to_string(),
-                parent: None,
-                agent_type,
-                mode: SubagentMode::Transient,
-            };
-            append_extension(runtime, root, event, None).await?;
-            let refreshed = runtime.session_store().read_projection(root).await?;
-            let team = team_projection(&refreshed)?;
             return Ok((root, MAIN_HANDLE.to_string(), team));
         }
         Err(HostError::InvalidInput(
@@ -185,7 +169,7 @@ impl AgentChannelsService {
         ))
     }
 
-    /// Resolve `session` to its canonical team handle.
+    /// Resolve `session` to its canonical team handle (read-only).
     pub async fn resolve_handle(
         runtime: &dyn HostRuntime,
         root: SessionId,
@@ -200,7 +184,7 @@ impl AgentChannelsService {
             return Ok(entry.handle.clone());
         }
         if session == root {
-            return Self::ensure_root_registered(runtime, root, None).await;
+            return Ok(MAIN_HANDLE.to_string());
         }
         Err(HostError::InvalidInput(
             "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
