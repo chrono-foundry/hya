@@ -10,8 +10,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use hya_engine::ApiMethod;
+use hya_engine::{ApiMethod, CoreError};
 use hya_multi_agent::model::ArchiveReason;
 use hya_proto::{Event, FinishCause, FinishReason, Role, SessionId};
 use serde_json::json;
@@ -69,6 +70,44 @@ async fn leader_failed_mail(h: &Harness, handle: &str) -> Vec<String> {
         .collect()
 }
 
+/// Run `prompt` as the lead's turn under a lease taken before admission, as
+/// the server's restore path does. Admitting first races the team's
+/// quiescence synthesis wake of the lead: started first, it answers the
+/// prompt, and a queued `run_turn` then runs a turn of its own.
+async fn lead_turn(
+    h: &Harness,
+    prompt: String,
+) -> tokio::task::JoinHandle<Result<FinishReason, CoreError>> {
+    let lease = tokio::time::timeout(BOUND, async {
+        loop {
+            match h.engine.try_begin_turn(h.root) {
+                Ok(lease) => break lease,
+                Err(CoreError::TurnAlreadyActive { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .expect("the lead's synthesis turn never ended");
+    let prompt = h.engine.admit_user_prompt(h.root, prompt).await.unwrap();
+    let (engine, agent) = (h.engine.clone(), h.agent.clone());
+    tokio::spawn(async move {
+        engine
+            .run_admitted_turn(
+                lease,
+                &agent,
+                CancellationToken::new(),
+                &[],
+                None,
+                None,
+                prompt,
+            )
+            .await
+    })
+}
+
 /// A member whose turn streams until it is cancelled.
 async fn hanging(h: &Harness, after: Vec<Round>) -> (SessionId, String) {
     let gate = Arc::new(Gate::default());
@@ -93,15 +132,7 @@ async fn user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does() {
     let lead = h
         .provider
         .script(vec![Round::text("lead").stream_gated(gate.clone())]);
-    h.engine.admit_user_prompt(h.root, lead).await.unwrap();
-    let running = {
-        let (engine, agent, root) = (h.engine.clone(), h.agent.clone(), h.root);
-        tokio::spawn(async move {
-            engine
-                .run_turn(root, &agent, CancellationToken::new())
-                .await
-        })
-    };
+    let running = lead_turn(&h, lead).await;
     gate.arrived().await;
     assert!(h.engine.stop_user_turn(h.root).await);
     assert_eq!(running.await.unwrap().unwrap(), FinishReason::Cancelled);
@@ -113,13 +144,7 @@ async fn user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does() {
     assert!(!h.engine.cancel_turn(h.root, FinishCause::UserCancel));
 
     let failing = h.provider.script(vec![Round::fail("lead provider down")]);
-    h.engine.admit_user_prompt(h.root, failing).await.unwrap();
-    assert!(
-        h.engine
-            .run_turn(h.root, &h.agent, CancellationToken::new())
-            .await
-            .is_err()
-    );
+    assert!(lead_turn(&h, failing).await.await.unwrap().is_err());
     assert_eq!(
         finishes(&h, h.root).await.last().copied(),
         Some((FinishReason::Error, Some(FinishCause::ProviderError)))
@@ -138,12 +163,7 @@ async fn user_stop_sends_no_leader_failed_mail_while_a_lead_failure_does() {
             .contains_key("main")
     );
     let resume = h.provider.script(vec![Round::text("resumed")]);
-    h.engine.admit_user_prompt(h.root, resume).await.unwrap();
-    let resumed = h
-        .engine
-        .run_turn(h.root, &h.agent, CancellationToken::new())
-        .await
-        .unwrap();
+    let resumed = lead_turn(&h, resume).await.await.unwrap().unwrap();
     h.shutdown().await;
     assert_eq!(resumed, FinishReason::Stop);
 }
