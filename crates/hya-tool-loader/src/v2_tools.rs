@@ -106,16 +106,6 @@ fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
                 descriptor.name, resource.local_id
             ));
         }
-        if descriptor
-            .prompt_hint
-            .as_deref()
-            .is_some_and(|line| line.trim().is_empty() || line.contains('\n'))
-        {
-            return Err(format!(
-                "{identity}: the prompt_hint of `{}` must be one non-empty line",
-                descriptor.name
-            ));
-        }
         let mut seen = BTreeSet::new();
         let aliases = descriptor
             .aliases
