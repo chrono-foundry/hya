@@ -33,13 +33,16 @@ pub fn is_reserved_kernel_tool(name: &str) -> bool {
 const PROTECTED_STANDARD_TOOL: &str = "read";
 
 /// Source files of this crate whose types cross the Native ABI v2 boundary
-/// (every file a [`ToolCtx`] field type, or a type such a field holds, lives
-/// in); `hya-runtime-abi` hashes them into its lockstep digest.
+/// (every file a [`ToolCtx`] field type, or a type such a field holds or
+/// returns, lives in); `hya-runtime-abi` hashes them into its lockstep digest.
 #[doc(hidden)]
 pub const NATIVE_ABI_SOURCES: &[&[u8]] = &[
     include_bytes!("tool.rs"),
     include_bytes!("handle/plane.rs"),
     include_bytes!("handle/router.rs"),
+    // `HandleError` (`DynamicUriHandler`'s error) and the `HandleScheme` it holds.
+    include_bytes!("handle/mod.rs"),
+    include_bytes!("handle/reference.rs"),
     include_bytes!("deadline.rs"),
     include_bytes!("skill.rs"),
     include_bytes!("permission.rs"),

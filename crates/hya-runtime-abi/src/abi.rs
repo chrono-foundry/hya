@@ -186,8 +186,8 @@ impl<E: Display> IntoRegistrationResult for Result<(), E> {
 /// - `std::env::consts::OS` and `std::env::consts::ARCH`,
 /// - sizes and alignments of every ABI-crossing context, registration, and trait object type,
 /// - raw source bytes of every `hya-runtime-abi` ABI file (not `state.rs`: [`crate::StateEdit`]
-///   edits a bundle's own reducer state and crosses no boundary), of every `hya-tool` file a
-///   [`ToolCtx`] field type lives in ([`hya_tool::tool::NATIVE_ABI_SOURCES`]), and of the
+///   edits a bundle's own reducer state and crosses no boundary), of every `hya-tool` file whose
+///   types cross through [`ToolCtx`] ([`hya_tool::tool::NATIVE_ABI_SOURCES`]), and of the
 ///   `hya-tool-error` and `hya-context` ABI files.
 #[must_use]
 pub fn abi_digest_v2() -> [u8; 32] {
