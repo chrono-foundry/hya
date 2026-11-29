@@ -144,7 +144,7 @@ struct Harness {
 impl Harness {
     async fn new(state: &Path) -> Self {
         let runtime = Arc::new(RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
+            hya_tool::ToolRegistry::default(),
             hya_app::builtin_agent_catalog().unwrap(),
         ));
         let installed = Arc::new(hya_app::InstalledBundleRefresh::new(

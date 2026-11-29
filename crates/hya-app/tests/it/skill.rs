@@ -278,8 +278,11 @@ async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
 
 #[test]
 fn skill_tool_lives_in_core_not_multi_agent_and_registers_in_bare_runtime() {
-    assert!(
-        hya_tool_loader::builtins().get("skill").is_none(),
+    let full = hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+        .unwrap();
+    assert_eq!(
+        full.builtin_bundle_origin("skill"),
+        Some("hya/bare"),
         "skill must not remain in bundles/builtin/multi-agent"
     );
     assert!(
@@ -289,7 +292,7 @@ fn skill_tool_lives_in_core_not_multi_agent_and_registers_in_bare_runtime() {
         "skill must be part of hya-bare core tools"
     );
 
-    let bare_tools = hya_tool_loader::from_tool_families(&[]);
+    let bare_tools = hya_tool::ToolRegistry::default();
     let catalog = Arc::new(
         hya_engine::AgentCatalog::new(Arc::new(
             hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
