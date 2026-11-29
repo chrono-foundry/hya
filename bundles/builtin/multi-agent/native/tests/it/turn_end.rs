@@ -30,6 +30,19 @@ fn requests(h: &Harness, session: SessionId) -> usize {
         .count()
 }
 
+/// Wait for `session`'s `n`th model request, then for it to rest: a stopped
+/// member already rests on its cancelled message before it wakes.
+async fn rests_after(h: &Harness, session: SessionId, handle: &str, n: usize) {
+    tokio::time::timeout(crate::support::lifecycle::BOUND, async {
+        while requests(h, session) < n {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the member never woke");
+    h.idle(session, handle).await;
+}
+
 async fn finishes(h: &Harness, session: SessionId) -> Vec<(FinishReason, Option<FinishCause>)> {
     h.engine
         .replay(session)
@@ -247,8 +260,8 @@ async fn user_stop_holds_members_until_the_user_acts() {
         .run_turn(h.root, &h.agent, CancellationToken::new())
         .await
         .unwrap();
-    h.idle(first, &first_h).await;
-    h.idle(second, &second_h).await;
+    rests_after(&h, first, &first_h, 2).await;
+    rests_after(&h, second, &second_h, 2).await;
     assert_eq!((requests(&h, first), requests(&h, second)), (2, 2));
     h.shutdown().await;
 
@@ -273,7 +286,7 @@ async fn user_stop_holds_members_until_the_user_acts() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    h.idle(first, &first_h).await;
+    rests_after(&h, first, &first_h, 2).await;
     assert_eq!(requests(&h, first), 2);
     assert!(h.engine.cancel_turn(second, FinishCause::UserCancel));
     h.shutdown().await;
