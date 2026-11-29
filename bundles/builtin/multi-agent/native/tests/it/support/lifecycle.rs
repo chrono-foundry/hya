@@ -609,7 +609,7 @@ impl Harness {
         .await
         .unwrap();
         sqlx::query_scalar(
-            "SELECT epoch FROM bundle_claim WHERE bundle = 'hya/multi-agent' AND claim_key = ?",
+            "SELECT epoch FROM bundle_claim WHERE bundle = 'hya/session-fence' AND claim_key = ?",
         )
         .bind(child.to_string())
         .fetch_one(&mut db)

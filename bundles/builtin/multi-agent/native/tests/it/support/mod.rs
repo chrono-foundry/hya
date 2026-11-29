@@ -36,7 +36,7 @@ pub fn facts(events: &[Envelope]) -> Vec<Fact> {
 /// Sessions holding a live member claim.
 pub async fn active_members(store: &SessionStore) -> Vec<SessionId> {
     store
-        .list_active_bundle_claims(hya_multi_agent::model::BUNDLE_ID)
+        .list_active_bundle_claims(hya_proto::SESSION_FENCE_CLAIMS)
         .await
         .unwrap()
         .into_iter()
