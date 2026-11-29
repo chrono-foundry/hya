@@ -20,7 +20,11 @@ mod tests {
         // The host namespaces the declared point; without it `invoke_hook`
         // refuses the spawn point.
         assert_eq!(
-            format!("{}:{}", hya_multi_agent_core::model::BUNDLE_ID, regs.hook_points.join(",")),
+            format!(
+                "{}:{}",
+                hya_multi_agent_core::model::BUNDLE_ID,
+                regs.hook_points.join(",")
+            ),
             hya_multi_agent_core::contract::SPAWN_POINT
         );
     }

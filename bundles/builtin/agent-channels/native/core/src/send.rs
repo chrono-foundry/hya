@@ -263,8 +263,7 @@ async fn decide(
     }
     let policy = team_contract::policy(host, from_session)?;
     let (kind, recipients) =
-        match authorize_channel_mail(host, root, team, from, &channel, request.kind, policy)
-            .await?
+        match authorize_channel_mail(host, root, team, from, &channel, request.kind, policy).await?
         {
             MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
             MailAuthOutcome::ReviveDirectChild { target } => {
@@ -339,7 +338,9 @@ pub async fn prepare(
             ));
         }
         match decide(host, root, from_session, &from, &mut team, mail).await? {
-            Decision::Mail { events: decided, .. } => events.extend(decided),
+            Decision::Mail {
+                events: decided, ..
+            } => events.extend(decided),
             Decision::Revive { target, .. } => {
                 return Err(mail_rejected(
                     &from,

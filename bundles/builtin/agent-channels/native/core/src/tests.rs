@@ -1091,14 +1091,19 @@ async fn send_enforces_policy_user_stop_claim_and_revival() {
         },
     );
     // A full team refuses the revival: an overload, asked once.
-    *host.revive_refusal.lock().unwrap() =
-        Some((409, "member capacity exceeded: 1 requested, 2 of 2 live".into()));
+    *host.revive_refusal.lock().unwrap() = Some((
+        409,
+        "member capacity exceeded: 1 requested, 2 of 2 live".into(),
+    ));
     let err = send
         .execute(&tool_ctx(root), json!({ "channel": dm, "body": "full" }))
         .await
         .unwrap_err();
     assert!(matches!(err, ToolError::Overloaded(_)), "{err:?}");
-    assert_eq!(std::mem::take(&mut *host.api_calls.lock().unwrap()).len(), 1);
+    assert_eq!(
+        std::mem::take(&mut *host.api_calls.lock().unwrap()).len(),
+        1
+    );
     let out = send
         .execute(
             &tool_ctx(root),
@@ -1485,7 +1490,10 @@ async fn send_still_delivers_after_the_service_stopped() {
     ));
     service.stop().await.unwrap();
     SendTool::new(Arc::clone(&service))
-        .execute(&tool_ctx(root), json!({ "channel": dm, "body": "late report" }))
+        .execute(
+            &tool_ctx(root),
+            json!({ "channel": dm, "body": "late report" }),
+        )
         .await
         .unwrap();
     let team = team_projection(&host.fold(root));
@@ -1517,12 +1525,15 @@ async fn prepare_decides_mail_for_a_pending_member_without_writing() {
         .iter()
         .filter_map(ExtensionEvent::from_event)
         .collect();
-    assert!(matches!(
-        kinds.as_slice(),
-        [
-            ExtensionEvent::ChannelCreated { kind: ChannelKind::Dm, .. },
-            ExtensionEvent::ChannelCreated { kind: ChannelKind::Group, .. },
-            ExtensionEvent::MailSent { from, body, .. },
-        ] if from == "main" && body == "your task"
-    ), "{kinds:?}");
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                ExtensionEvent::ChannelCreated { kind: ChannelKind::Dm, .. },
+                ExtensionEvent::ChannelCreated { kind: ChannelKind::Group, .. },
+                ExtensionEvent::MailSent { from, body, .. },
+            ] if from == "main" && body == "your task"
+        ),
+        "{kinds:?}"
+    );
 }

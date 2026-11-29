@@ -51,9 +51,8 @@ pub use host::{
     ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest, ModelCallResponse,
     ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, ResolvedModelRoute,
     ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot, SessionListFilter,
-    SessionSummaryMeta,
-    SessionTreeArchive, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest,
-    TurnStart, TurnStartRequest, TurnStatus,
+    SessionSummaryMeta, SessionTreeArchive, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome,
+    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
 };
 /// HTTP method and mount scope of a [`NativeApiEndpoint`].
 pub use hya_bundle::{ApiMethod, ApiScope};

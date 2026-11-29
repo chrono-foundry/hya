@@ -302,7 +302,10 @@ impl NativeHook for LifecycleHook {
     async fn runtime_restored(&self) -> Result<(), HostError> {
         self.record("restored");
         if self.refuse {
-            return Err(HostError::Unavailable(format!("{} cannot restore", self.name)));
+            return Err(HostError::Unavailable(format!(
+                "{} cannot restore",
+                self.name
+            )));
         }
         Ok(())
     }
