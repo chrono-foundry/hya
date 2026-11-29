@@ -9,6 +9,7 @@ use hya_bundle::{
 };
 use hya_provider::ProviderKinds;
 use hya_runtime_abi::AbiError;
+use hya_tool_loader::LoadError;
 
 /// The core kinds plus the kinds of every enabled bundle that declares the
 /// `providers` capability: the first-party ones ([`first_party`]) and, unless
@@ -40,7 +41,8 @@ pub async fn load(
 }
 
 /// The core kinds plus the kinds of every enabled first-party bundle that
-/// declares the `providers` capability, loaded from its native library.
+/// declares the `providers` capability, loaded through the one native load
+/// path ([`hya_tool_loader::load_native_bundles`]).
 ///
 /// A disabled provider bundle, or an enabled one whose library is missing,
 /// registers nothing and is recorded with the reason on the result, so the
@@ -57,15 +59,22 @@ pub fn first_party(selection: &BuiltinBundleSelection) -> anyhow::Result<Provide
             kinds.mark_unavailable(id, "disabled");
             continue;
         }
-        let regs = match hya_tool_loader::load_v2(id, hya_tool_loader::noop_host_runtime()) {
-            Ok(regs) => regs,
-            Err(AbiError::DisabledOrMissing { detail, .. }) => {
+        let loaded = match hya_tool_loader::load_native_bundles(
+            &hya_tool::ToolRegistry::default(),
+            &[id],
+            hya_tool_loader::noop_host_runtime(),
+        ) {
+            Ok(loaded) => loaded,
+            Err(LoadError::Library {
+                error: AbiError::DisabledOrMissing { detail, .. },
+                ..
+            }) => {
                 kinds.mark_unavailable(id, detail);
                 continue;
             }
-            Err(error) => anyhow::bail!("load {id}: {error}"),
+            Err(error) => return Err(error.into()),
         };
-        for entry in regs.providers {
+        for entry in loaded.into_iter().flat_map(|(_, regs)| regs.providers) {
             kinds.register(id, entry)?;
         }
     }

@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hya_bundle::{Bundle, PreparedNativeCapability};
-use hya_runtime_abi::{HostRuntime, NativeRegistrations};
+use hya_runtime_abi::{AbiError, HostRuntime, NativeRegistrations};
 use hya_tool::{AliasVisibility, Tool, ToolPermission, ToolRegistry, ToolViewFlags};
 use serde::Deserialize;
 use serde_json::Value;
@@ -307,6 +307,33 @@ pub(crate) fn check_declared_providers(
     ))
 }
 
+/// Why a native bundle did not load.
+#[derive(Debug)]
+pub enum LoadError {
+    /// Its library is missing, or fails the ABI check or registration.
+    Library {
+        /// The bundle id.
+        bundle: String,
+        /// What loading the library reported.
+        error: AbiError,
+    },
+    /// The bundle breaks a loader rule: it is unknown, carries no library,
+    /// a descriptor is malformed, its exported tools or provider kinds differ
+    /// from what it declares, or a shared tool name is not settled.
+    Bundle(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Library { bundle, error } => write!(f, "load {bundle}: {error}"),
+            Self::Bundle(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
 /// Stage the library an installed package carries (`runtime.library`).
 fn packaged_library(bundle: &Bundle, library: &str) -> Result<std::path::PathBuf, String> {
     let identity = bundle.identity().id.as_str();
@@ -342,25 +369,28 @@ pub fn load_native_bundle(
     registry: &ToolRegistry,
     bundle: &Bundle,
     runtime: Arc<dyn HostRuntime>,
-) -> Result<NativeRegistrations, String> {
+) -> Result<NativeRegistrations, LoadError> {
     let identity = bundle.identity().id.as_str();
-    let declared = declared_tools(bundle)?;
+    let declared = declared_tools(bundle).map_err(LoadError::Bundle)?;
     let loaded = match bundle
         .runtime()
         .and_then(|runtime| runtime.library.as_deref())
     {
         Some(library) => {
-            let staged = packaged_library(bundle, library)?;
+            let staged = packaged_library(bundle, library).map_err(LoadError::Bundle)?;
             let loaded = load_v2_from_path(identity, &staged, runtime);
             crate::library::remove_staged_temp(&staged);
             loaded
         }
         None => load_v2(identity, runtime),
     };
-    let mut regs = loaded.map_err(|error| format!("load {identity}: {error}"))?;
-    check_declared_providers(bundle, &regs)?;
+    let mut regs = loaded.map_err(|error| LoadError::Library {
+        bundle: identity.to_string(),
+        error,
+    })?;
+    check_declared_providers(bundle, &regs).map_err(LoadError::Bundle)?;
     let tools = std::mem::take(&mut regs.tools);
-    register_declared(registry, identity, declared, tools)?;
+    register_declared(registry, identity, declared, tools).map_err(LoadError::Bundle)?;
     Ok(regs)
 }
 
@@ -373,16 +403,16 @@ pub fn load_installed_native_bundle(
     registry: &ToolRegistry,
     bundle: &Bundle,
     runtime: Arc<dyn HostRuntime>,
-) -> Result<NativeRegistrations, String> {
+) -> Result<NativeRegistrations, LoadError> {
     if bundle
         .runtime()
         .and_then(|runtime| runtime.library.as_deref())
         .is_none()
     {
-        return Err(format!(
+        return Err(LoadError::Bundle(format!(
             "{}: native runtime declares no `library`",
             bundle.identity().id
-        ));
+        )));
     }
     load_native_bundle(registry, bundle, runtime)
 }

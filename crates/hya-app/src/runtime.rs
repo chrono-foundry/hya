@@ -867,7 +867,8 @@ pub fn compose_builtin_tool_registry(
         &registry,
         &enabled_native_bundles(selection),
         hya_tool_loader::noop_host_runtime(),
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     Ok(registry)
 }
 

@@ -11,7 +11,7 @@ pub use hya_runtime_abi::{
     AbiError, HostRuntime, NativeAbiV2, NativePluginContext, NativeRegistrations,
 };
 pub use v2::{MinimalHostRuntime, load_v2, load_v2_from_path, noop_host_runtime};
-pub use v2_tools::{load_installed_native_bundle, load_native_bundle};
+pub use v2_tools::{LoadError, load_installed_native_bundle, load_native_bundle};
 
 use std::sync::Arc;
 
@@ -24,19 +24,20 @@ use hya_tool::ToolRegistry;
 ///
 /// # Errors
 ///
-/// Returns a diagnostic string when an identity is no first-party bundle or
-/// [`load_native_bundle`] fails for it.
+/// An identity is no first-party bundle, or [`load_native_bundle`] fails for it.
 pub fn load_native_bundles(
     registry: &ToolRegistry,
     identities: &[&str],
     runtime: Arc<dyn HostRuntime>,
-) -> Result<Vec<(String, NativeRegistrations)>, String> {
+) -> Result<Vec<(String, NativeRegistrations)>, LoadError> {
     let mut loaded = Vec::with_capacity(identities.len());
     for &identity in identities {
-        let catalog =
-            first_party_bundle(identity).map_err(|error| format!("load {identity}: {error}"))?;
+        let catalog = first_party_bundle(identity)
+            .map_err(|error| LoadError::Bundle(format!("load {identity}: {error}")))?;
         let [bundle] = catalog.bundles() else {
-            return Err(format!("load {identity}: expected one prepared bundle"));
+            return Err(LoadError::Bundle(format!(
+                "load {identity}: expected one prepared bundle"
+            )));
         };
         let regs = load_native_bundle(registry, bundle, Arc::clone(&runtime))?;
         loaded.push((identity.to_string(), regs));

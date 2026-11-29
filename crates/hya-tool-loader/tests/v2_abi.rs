@@ -27,7 +27,7 @@ use hya_runtime_abi::{
 use hya_tool::{
     AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx, ToolRegistry,
 };
-use hya_tool_loader::{load_native_bundles, load_v2, load_v2_from_path};
+use hya_tool_loader::{LoadError, load_native_bundles, load_v2, load_v2_from_path};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -842,7 +842,7 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
             .err()
             .ok_or("expected a load error for an unknown bundle")?;
     assert!(
-        unknown_err.contains("load hya/unknown-family"),
+        unknown_err.to_string().contains("load hya/unknown-family"),
         "{unknown_err}"
     );
     Ok(())
@@ -861,7 +861,15 @@ fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std:
         ) else {
             panic!("startup must return a bundle load error");
         };
-        assert!(error.contains("hya/compaction"), "{error}");
+        // A missing library is told apart from a library that fails to load.
+        assert!(
+            matches!(
+                &error,
+                LoadError::Library { bundle, error: AbiError::DisabledOrMissing { .. } }
+                    if bundle == "hya/compaction"
+            ),
+            "{error}"
+        );
         return Ok(());
     }
 
@@ -969,7 +977,10 @@ fn installed_bundle_registers_its_descriptor_metadata_through_the_one_path()
     let error = hya_tool_loader::load_installed_native_bundle(&registry, bundle, runtime)
         .err()
         .ok_or("a second load must fail")?;
-    assert!(error.contains("exactly one must declare"), "{error}");
+    assert!(
+        error.to_string().contains("exactly one must declare"),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -989,7 +1000,8 @@ fn library_tools_must_equal_the_declared_tools() -> Result<(), Box<dyn std::erro
         Arc::new(MockHostRuntime::default()),
     )
     .err()
-    .ok_or("a mismatched declaration must fail")?;
+    .ok_or("a mismatched declaration must fail")?
+    .to_string();
     assert!(
         error.contains("other_tool") && error.contains("v2_probe"),
         "{error}"
