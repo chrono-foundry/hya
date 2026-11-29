@@ -16,7 +16,7 @@ hya-runtime-abi = { workspace = true }
 hya-version = { workspace = true }
 hya-core = { workspace = true }
 hya-engine = { workspace = true }
-hya-provider = { workspace = true }
+hya-provider = { workspace = true, features = ["http-client"] }
 hya-tool = { workspace = true }
 hya-tool-loader = { workspace = true }
 hya-store = { workspace = true }

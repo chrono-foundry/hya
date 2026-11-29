@@ -110,7 +110,7 @@ impl ProjectionReducer for CompactionProjectionReducer {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_context::tokens::{TokenAccountingMode, TokenSource};
+    use hya_proto::context_tokens::{TokenAccountingMode, TokenSource};
     use hya_proto::{EventSeq, PartId, SessionId};
 
     use super::*;

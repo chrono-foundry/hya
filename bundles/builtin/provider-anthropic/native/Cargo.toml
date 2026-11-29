@@ -22,6 +22,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+hya-provider = { workspace = true, features = ["http-client"] }
 futures = { workspace = true }
 hya-provider-test-support = { workspace = true }
 tokio = { workspace = true }

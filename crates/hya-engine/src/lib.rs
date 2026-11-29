@@ -48,7 +48,7 @@ pub mod skill_catalog;
 /// Fenced session appends over `hya-store` v2 claims.
 pub mod store_bridge;
 /// Token accounting: local estimation and provider-usage reliability.
-pub use hya_context::tokens;
+pub use hya_proto::context_tokens as tokens;
 
 #[cfg(test)]
 mod test_support;

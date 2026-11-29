@@ -27,5 +27,6 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+hya-provider = { workspace = true, features = ["http-client"] }
 futures = { workspace = true }
 hya-provider-test-support = { workspace = true }

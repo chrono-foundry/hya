@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hya_context::rewrite::SessionLog;
 use hya_proto::context::{ReasoningReplayPolicy, ToolImageReplay, current_turn_start};
 use hya_proto::event::ViewRef;
 use hya_proto::{
@@ -31,6 +30,7 @@ use hya_proto::{
 use hya_provider::{CompletionRequest, EventStream, ProviderRouter, invalid_tool_arguments};
 use hya_store::SessionStore;
 use hya_tool::ToolError;
+use hya_tool::rewrite::SessionLog;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 

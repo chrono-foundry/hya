@@ -11,7 +11,7 @@ use hya_proto::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
 use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
 use hya_tool::{Action, Resource};
-use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy, cap_tool_output_with_policy};
+use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -105,8 +105,7 @@ impl Tool for WriteTool {
                         .unwrap_or_else(|| {
                             format!("Wrote {} bytes to {}.", content.len(), input.path)
                         });
-                    Ok(cap_tool_output_with_policy(
-                        json!({
+                    Ok(json!({
                             "ok": true,
                             "bytes": content.len(),
                             "title": input.path,
@@ -116,9 +115,7 @@ impl Tool for WriteTool {
                                 "bytes": content.len(),
                                 "diagnostics": {},
                             },
-                        }),
-                        ToolResultPolicy::Coding,
-                    ))
+                    }))
                 }
                 Ok(WriteHandleOutcome::LocalPath(_)) => unreachable!("checked non-internal scheme"),
                 Err(error) => Err(crate::map_handle_error(error)),

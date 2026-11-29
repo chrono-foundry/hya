@@ -18,8 +18,8 @@ mod reducer;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use hya_context::rewrite::{RewriteCtx, Rewriter, ToolError};
 use hya_runtime_abi::{HostError, HostRuntime, NativePluginContext, NativeRegistrations};
+use hya_tool::rewrite::{RewriteCtx, Rewriter, ToolError};
 use serde_json::Value;
 
 use crate::config::{Config, KEEP_RECENT_ENV};
@@ -103,8 +103,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use hya_bundle::{Bundle, PreparedAgent};
-    use hya_context::rewrite::{Pressure, RewriteCtx, SessionLog, ToolError, Transcript};
-    use hya_context::tokens::{TokenAccountingMode, TokenSource};
+    use hya_proto::context_tokens::{TokenAccountingMode, TokenSource};
     use hya_proto::{
         ActorClaim, AgentName, CompactionStrategy, Envelope, Event, EventSeq, Message, MessageId,
         ModelRef, Part, PartId, Projection, SessionId, ToolCallId, ToolName, ToolPartState,
@@ -118,6 +117,7 @@ mod tests {
         NativeRegistrations, ProjectionReducer, SessionListFilter, SessionSummaryMeta,
         ToolOutputOverride, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
     };
+    use hya_tool::rewrite::{Pressure, RewriteCtx, SessionLog, ToolError, Transcript};
     use serde_json::{Value, json};
     use tokio::sync::{broadcast, mpsc};
     use tokio_util::sync::CancellationToken;

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use hya_runtime_abi::hya_tool::git::run_async_timeout;
+use crate::git::run_async_timeout;
 use tokio::process::Command;
 use tokio::time::timeout;
 

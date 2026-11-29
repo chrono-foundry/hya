@@ -11,8 +11,6 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
-hya-version = { workspace = true }
-hya-tool-error = { workspace = true }
 hya-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

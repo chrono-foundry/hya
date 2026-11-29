@@ -130,7 +130,7 @@ pub struct SessionEngine {
     token_accounting: TokenAccounting,
     /// Context-reduction extensions the kernel runs before its own Rewrite,
     /// before each round and on `/summarize`.
-    rewriters: Arc<[Arc<dyn hya_context::rewrite::Rewriter>]>,
+    rewriters: Arc<[Arc<dyn hya_tool::rewrite::Rewriter>]>,
     /// Process-wide hook chain: entries from every enabled source, in
     /// registration order. Per-binding bundle and plugin entries follow it.
     hooks: Arc<crate::hooks::HookChain>,
@@ -246,10 +246,7 @@ impl SessionEngine {
 
     /// Install native context rewriters in registration order.
     #[must_use]
-    pub fn with_rewriters(
-        mut self,
-        rewriters: Vec<Arc<dyn hya_context::rewrite::Rewriter>>,
-    ) -> Self {
+    pub fn with_rewriters(mut self, rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>) -> Self {
         self.rewriters = rewriters.into();
         self
     }

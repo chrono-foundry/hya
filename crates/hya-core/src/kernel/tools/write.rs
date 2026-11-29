@@ -5,13 +5,12 @@
 //! Enforces [`hya_tool::PermissionPlane`], [`hya_tool::ProjectScope`], and
 //! coding output caps with zero hashline, `channel://`, LSP, or formatter logic.
 
+use crate::output_cap::cap_tool_output_with_policy;
 use async_trait::async_trait;
 use hya_proto::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
 use hya_tool::path::display_path;
-use hya_tool::{
-    Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy, cap_tool_output_with_policy,
-};
+use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

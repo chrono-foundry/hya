@@ -1046,10 +1046,10 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
     struct CountingRewriter(Arc<AtomicUsize>);
 
     #[async_trait]
-    impl hya_context::rewrite::Rewriter for CountingRewriter {
+    impl hya_tool::rewrite::Rewriter for CountingRewriter {
         async fn before_round(
             &self,
-            _cx: hya_context::rewrite::RewriteCtx<'_>,
+            _cx: hya_tool::rewrite::RewriteCtx<'_>,
         ) -> Result<bool, hya_tool::ToolError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(false)
@@ -1057,7 +1057,7 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
 
         async fn rewrite_now(
             &self,
-            _cx: hya_context::rewrite::RewriteCtx<'_>,
+            _cx: hya_tool::rewrite::RewriteCtx<'_>,
         ) -> Result<bool, hya_tool::ToolError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(false)

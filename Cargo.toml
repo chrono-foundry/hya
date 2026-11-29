@@ -48,14 +48,12 @@ hya-api = { path = "crates/hya-api" }
 hya-bundle = { path = "crates/hya-bundle" }
 hya-bundle-prepare = { path = "crates/hya-bundle-prepare" }
 hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
-hya-proto = { path = "crates/hya-proto" }
-hya-provider = { path = "crates/hya-provider" }
+hya-proto = { path = "crates/hya-proto", version = "=0.0.0" }
+hya-provider = { path = "crates/hya-provider", version = "=0.0.0", default-features = false }
 hya-provider-test-support = { path = "crates/hya-provider-test-support" }
-hya-tool = { path = "crates/hya-tool" }
+hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
 hya-runtime-abi = { path = "crates/hya-runtime-abi" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
-hya-context = { path = "crates/hya-context" }
-hya-tool-error = { path = "crates/hya-tool-error" }
 hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
 hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
 hya-bundle-team-contract = { path = "bundles/shared/team-contract" }

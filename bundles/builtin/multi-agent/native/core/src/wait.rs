@@ -863,7 +863,7 @@ mod tests {
             waited_ms: 0,
         };
         assert!(outcome.direct_mail_all_shown());
-        let result = hya_tool::cap_tool_output_spilling(
+        let result = hya_core::output_cap::cap_tool_output_spilling(
             outcome.to_tool_result(),
             hya_tool::ToolResultPolicy::SelfBudgeted,
             &hya_tool::handle::ArtifactStore::new(std::env::temp_dir()),
@@ -878,7 +878,10 @@ mod tests {
             json!([{"from": "harness", "chars": notice.chars().count()}])
         );
         assert!(output.chars().count() <= WAIT_OUTPUT_BUDGET_CHARS);
-        assert!(result["metadata"].to_string().chars().count() > hya_tool::MAX_TOOL_OUTPUT_CHARS);
+        assert!(
+            result["metadata"].to_string().chars().count()
+                > hya_core::output_cap::MAX_TOOL_OUTPUT_CHARS
+        );
         let rows = result["metadata"]["finished"].as_array().unwrap();
         assert_eq!(rows.len(), outcome.finished.len());
         for (row, member) in rows.iter().zip(&outcome.finished) {
@@ -906,7 +909,7 @@ mod tests {
                 more_mail: false,
                 waited_ms: 0,
             };
-            let result = hya_tool::cap_tool_output_spilling(
+            let result = hya_core::output_cap::cap_tool_output_spilling(
                 outcome.to_tool_result(),
                 hya_tool::ToolResultPolicy::SelfBudgeted,
                 &hya_tool::handle::ArtifactStore::new(std::env::temp_dir()),

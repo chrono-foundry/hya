@@ -3,10 +3,6 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Source input for the lockstep native bundle ABI digest.
-#[doc(hidden)]
-pub const NATIVE_ABI_SOURCE: &[u8] = include_bytes!("lib.rs");
-
 /// Resource operation category used by permission rules and user-facing asks.
 ///
 /// Serialized lowercase in saved-permission rows (`read`, `edit`, …). Bundle-

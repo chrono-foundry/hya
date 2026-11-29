@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use hya_proto::context::{
+use crate::context::{
     ReasoningReplayPolicy, ToolImageReplay, current_turn_start, tool_attachment_limit_notice,
     tool_result_text,
 };
-use hya_proto::{Message, Part, PartId, ToolPartState, ToolSchema};
+use crate::{Message, Part, PartId, ToolPartState, ToolSchema};
 use serde_json::Value;
 
 /// Counts tokens for a text fragment.
@@ -195,7 +195,7 @@ impl Tokenizer for CalibratedTokenizer {
 
 // The mode and provenance enums are wire types: events, projections, and
 // clients all spell them the same way, so hya-proto owns the single definition.
-pub use hya_proto::tokens::{TokenAccountingMode, TokenSource};
+pub use crate::tokens::{TokenAccountingMode, TokenSource};
 
 /// A window-occupancy measurement and how it was derived.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -521,7 +521,7 @@ fn last_reported_usage(messages: &[Message]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_proto::{MessageId, ToolCallId};
+    use crate::{MessageId, ToolCallId};
     use serde_json::json;
 
     /// Estimate one message; an assistant message's parts are its last step.

@@ -2,7 +2,7 @@
 //! (`HostCatalogReader::bundle_config("hya/compaction")`), then
 //! `HYA_COMPACTION_KEEP_RECENT`.
 
-use hya_context::rewrite::ToolError;
+use hya_tool::rewrite::ToolError;
 use serde::Deserialize;
 use serde_json::Value;
 

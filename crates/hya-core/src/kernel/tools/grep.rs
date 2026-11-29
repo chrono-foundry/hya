@@ -11,13 +11,11 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use crate::output_cap::{cap_tool_output_with_policy, serialized_string_len};
 use async_trait::async_trait;
 use hya_proto::ToolSchema;
 use hya_tool::path::{display_path, resolve_file};
-use hya_tool::{
-    Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy, cap_tool_output_with_policy,
-    serialized_string_len,
-};
+use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};

@@ -14,7 +14,6 @@ workspace = true
 hya-proto = { workspace = true }
 hya-provider = { workspace = true }
 hya-tool = { workspace = true }
-hya-context = { workspace = true }
 hya-store = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -31,6 +30,7 @@ tracing = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3"
 hya-runtime-abi = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

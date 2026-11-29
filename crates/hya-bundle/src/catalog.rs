@@ -2,42 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    Bundle, BundleError, PreparedAgent, PreparedCatalog, PreparedResource,
+    Bundle, BundleError, ExportKind, PreparedAgent, PreparedCatalog, PreparedResource,
     prepared::validate_hook_local_id,
 };
 
 const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identity/v1";
-
-/// Kind of resource export indexed in a [`BundleCatalog`].
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum ExportKind {
-    /// Bundle-local tool resource.
-    Tool,
-    /// Bundle-local skill resource.
-    Skill,
-    /// Bundle-local slash command resource.
-    Command,
-    /// Bundle-local MCP declaration (each entry's content is a validated
-    /// `McpServerConfig`-shaped JSON file; runtime spawning lands later).
-    Mcp,
-    /// Bundle-local hook resource.
-    Hook,
-    /// JS/Rust extension entrypoint resource.
-    Extension,
-}
-
-impl ExportKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Tool => "tool",
-            Self::Skill => "skill",
-            Self::Command => "command",
-            Self::Mcp => "mcp",
-            Self::Hook => "hook",
-            Self::Extension => "extension",
-        }
-    }
-}
 
 /// Pure immutable catalog built only from prepared installable bundle data.
 #[derive(Debug)]

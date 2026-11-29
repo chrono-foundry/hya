@@ -1,7 +1,7 @@
 //! `hya/compaction`'s `Event::Extension` records: `context_evicted` and
 //! `context_status`, with their wire payloads.
 
-use hya_context::tokens::{TokenAccountingMode, TokenSource};
+use hya_proto::context_tokens::{TokenAccountingMode, TokenSource};
 use hya_proto::{Event, PartId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

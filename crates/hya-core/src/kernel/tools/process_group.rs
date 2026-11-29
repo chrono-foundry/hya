@@ -12,8 +12,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::ToolError;
-use crate::deadline::{self, RunDeadline};
+use hya_tool::ToolError;
+use hya_tool::deadline::{self, RunDeadline};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 

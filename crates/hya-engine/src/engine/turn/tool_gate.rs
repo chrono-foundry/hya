@@ -372,9 +372,9 @@ impl TurnToolGate<'_> {
                 // immediately before durable Event publication. User-issued
                 // shell turns cap in-place without spilling to `.hya/tool-output/`.
                 let mut output = if own_call {
-                    hya_tool::cap_tool_output_with_policy(output, result_policy)
+                    hya_core::output_cap::cap_tool_output_with_policy(output, result_policy)
                 } else {
-                    hya_tool::cap_tool_output_spilling(
+                    hya_core::output_cap::cap_tool_output_spilling(
                         output,
                         result_policy,
                         &engine.artifacts.store(binding.workdir()),

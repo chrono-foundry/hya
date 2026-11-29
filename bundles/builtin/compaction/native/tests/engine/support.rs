@@ -40,7 +40,7 @@ fn compaction(config: Value) -> hya_runtime_abi::NativeRegistrations {
 
 /// The `hya/compaction` rewriters with `keep_recent` set through the bundle's
 /// own config (each load binds its own runtime, so tests do not share it).
-pub fn compaction_rewriters(keep_recent: usize) -> Vec<Arc<dyn hya_context::rewrite::Rewriter>> {
+pub fn compaction_rewriters(keep_recent: usize) -> Vec<Arc<dyn hya_tool::rewrite::Rewriter>> {
     compaction(json!({ "keep_recent": keep_recent })).rewriters
 }
 

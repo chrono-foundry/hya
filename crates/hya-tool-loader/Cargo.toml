@@ -14,9 +14,8 @@ workspace = true
 async-trait = { workspace = true }
 futures = { workspace = true }
 hya-bundle = { workspace = true }
-hya-context = { workspace = true }
 hya-proto = { workspace = true }
-hya-provider = { workspace = true }
+hya-provider = { workspace = true, features = ["http-client"] }
 hya-runtime-abi = { workspace = true }
 hya-tool = { workspace = true }
 libc = { workspace = true }
@@ -29,7 +28,6 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 hya-bundle-prepare = { workspace = true }
-hya-tool-error = { workspace = true }
 hya-provider-test-support = { workspace = true }
 
 [[example]]

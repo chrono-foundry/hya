@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_bundle::{Bundle, BundleIdentity, PreparedAgent};
+use hya_proto::bundle::{Bundle, BundleIdentity, PreparedAgent};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, ModelRef, ProjectId,
     Projection, SessionId, ToolName, ToolSchema,
@@ -973,18 +973,18 @@ fn upstream_abi_sources_cover_every_abi_boundary_type() {
         module_source_for_type::<hya_proto::tokens::TokenSource>(crates_dir),
         module_source_for_type::<hya_proto::SessionUsage>(crates_dir),
         module_source_for_type::<hya_proto::MessageUsage>(crates_dir),
-        module_source_for_type::<hya_bundle::ApiMethod>(crates_dir),
-        module_source_for_type::<hya_bundle::ApiScope>(crates_dir),
-        module_source_for_type::<hya_bundle::CliCommand>(crates_dir),
-        module_source_for_type::<hya_bundle::Bundle>(crates_dir),
-        module_source_for_type::<hya_bundle::BundleIdentity>(crates_dir),
-        module_source_for_type::<hya_bundle::PreparedAgent>(crates_dir),
+        module_source_for_type::<hya_proto::bundle::ApiMethod>(crates_dir),
+        module_source_for_type::<hya_proto::bundle::ApiScope>(crates_dir),
+        module_source_for_type::<hya_proto::bundle::CliCommand>(crates_dir),
+        module_source_for_type::<hya_proto::bundle::Bundle>(crates_dir),
+        module_source_for_type::<hya_proto::bundle::BundleIdentity>(crates_dir),
+        module_source_for_type::<hya_proto::bundle::PreparedAgent>(crates_dir),
     ];
 
     for (krate, rel) in required {
         assert!(
             tracked.contains(&(krate.as_str(), rel.as_str())),
-            "ABI-crossing module ({krate}, {rel}) is missing from hya-runtime-abi/build.rs"
+            "ABI-crossing module ({krate}, {rel}) is missing from hya-proto/build.rs"
         );
     }
 }
@@ -1025,6 +1025,7 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
     let non_abi_exclusions: std::collections::BTreeSet<(&str, &str)> = [
         ("hya-proto", "bench.rs"),
         ("hya-proto", "lib.rs"),
+        ("hya-proto", "bundle/mod.rs"),
         ("hya-proto", "projection/compaction.rs"),
         ("hya-proto", "projection/extension.rs"),
         ("hya-proto", "projection/helpers.rs"),
@@ -1033,6 +1034,8 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
         ("hya-proto", "title.rs"),
         ("hya-proto", "workspace.rs"),
         ("hya-bundle", "catalog.rs"),
+        ("hya-bundle", "catalog_document.rs"),
+        ("hya-bundle", "cli_validation.rs"),
         ("hya-bundle", "error.rs"),
         ("hya-bundle", "first_party.rs"),
         ("hya-bundle", "hook.rs"),
@@ -1075,7 +1078,7 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
             let key = (krate, rel.as_str());
             assert!(
                 tracked.contains(&key) || non_abi_exclusions.contains(&key),
-                "unclassified source file {key:?}: add to hya-runtime-abi/build.rs if it defines ABI-crossing types, or document it in non_abi_exclusions"
+                "unclassified source file {key:?}: add to hya-proto/build.rs if it defines ABI-crossing types, or document it in non_abi_exclusions"
             );
         }
     }

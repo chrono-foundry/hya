@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use hya_proto::context::ReasoningReplayPolicy;
 use hya_proto::{Event, Message, MessageId, ModelRef, Projection, SessionId};
 
-use crate::tokens::TokenAccountingMode;
+use hya_proto::context_tokens::TokenAccountingMode;
 
-pub use hya_tool_error::ToolError;
+pub use hya_proto::tool_error::ToolError;
 
 /// A session's event log: the projection and batch appends.
 #[async_trait]

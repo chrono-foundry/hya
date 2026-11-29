@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::MAX_CODING_ATTACHMENT_BYTES;
+use hya_tool::MAX_CODING_ATTACHMENT_BYTES;
 
 /// Identify a supported image by its file signature and return its MIME type.
 #[must_use]

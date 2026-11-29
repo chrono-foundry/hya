@@ -18,7 +18,6 @@ workspace = true
 hya-proto = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-tool = { workspace = true }
-hya-context = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

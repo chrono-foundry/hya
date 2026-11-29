@@ -4,26 +4,19 @@
 //! `hya-bundle-prepare` (`bundle_tooling`). Runtime callers decode immutable
 //! pre-prepared data via [`PreparedCatalog::decode`] or [`read_public_package`].
 
-mod api;
 mod catalog;
-mod cli;
+mod catalog_document;
+mod cli_validation;
 mod error;
 mod first_party;
 mod hook;
-mod model;
 mod package;
 mod prepared;
 mod prerequisites;
 mod source;
 
-pub use api::{
-    ApiMethod, ApiPathTemplate, ApiScope, ApiTemplateSegment, MAX_API_PARAM_NAME_BYTES,
-    MAX_API_PATH_BYTES, MAX_API_PATH_SEGMENTS, MAX_API_REQUEST_PATH_BYTES, split_request_path,
-};
-pub use catalog::{BundleCatalog, ExportKind};
-pub use cli::{
-    CliArg, CliCommand, CliCommandKind, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
-};
+pub use catalog::BundleCatalog;
+pub use catalog_document::{PreparedBundleIndex, PreparedCatalog};
 pub use error::BundleError;
 pub use first_party::{
     BUILTIN_BUNDLE_PRESETS, BUILTIN_BUNDLES_ENV, BuiltinBundleEntry, BuiltinBundleProfile,
@@ -38,14 +31,7 @@ pub use hook::{
     IdentityReaderFn, SourcePreparerFn, has_source_preparer, prepare_source_via_hook,
     read_bundle_identity_via_hook, register_source_preparer,
 };
-pub use model::{
-    AgentRole, Bundle, BundleIdentity, BundleToolPlane, HandoffPolicy, ModelPolicy, PreparedAgent,
-    PreparedApi, PreparedBundleApis, PreparedBundleIndex, PreparedBundleKind,
-    PreparedBundlePermissionModes, PreparedBundleProcess, PreparedBundleSchemas, PreparedCatalog,
-    PreparedCheck, PreparedJsRuntimeMode, PreparedNativeCapability, PreparedPermissionMode,
-    PreparedProcessExtension, PreparedProcessKind, PreparedResource, PreparedRuntime,
-    PreparedRuntimeKind, PreparedSchema, PreparedTuiExtension, ResourceView, SPAWN_ANY_AGENT,
-};
+pub use hya_proto::bundle::*;
 pub use package::{
     PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES, PackageFormat, closure_paths,
     detect_package_format, inspect_public_package, read_public_package,
@@ -57,7 +43,7 @@ pub use source::{BundleSource, SourceFile};
 /// and build-time preparation (`hya-bundle-prepare`).
 #[doc(hidden)]
 pub mod validation {
-    pub use crate::cli::validate_cli;
+    pub use crate::cli_validation::validate_cli;
     pub use crate::prepared::{
         PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, is_bundle_identity,
         is_strictly_sorted, normalize_js_entry, normalize_source_path, resource_order,

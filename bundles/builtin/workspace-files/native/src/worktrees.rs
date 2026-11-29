@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_runtime_abi::hya_tool::git::{is_inside_work_tree_async, run_async};
+use crate::git::{is_inside_work_tree_async, run_async};
 use hya_runtime_abi::{HostError, NativeBundleApiRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};

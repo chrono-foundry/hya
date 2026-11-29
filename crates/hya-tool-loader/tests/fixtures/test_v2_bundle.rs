@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_bundle::{ApiMethod, ApiScope};
-use hya_context::rewrite::{RewriteCtx, Rewriter};
 use hya_proto::{ToolName, ToolSchema};
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow, ProviderKindEntry,
@@ -22,6 +21,7 @@ use hya_runtime_abi::{
     ToolVisibilityOutcome, TurnStart, TurnStartRequest, UriContent, UriResolveCtx,
     UriSchemaHandler,
 };
+use hya_tool::rewrite::{RewriteCtx, Rewriter};
 use hya_tool::{Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;

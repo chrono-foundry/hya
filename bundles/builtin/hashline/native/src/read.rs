@@ -1168,14 +1168,11 @@ fn dynamic_handle_value(
         "truncated": truncated,
         "nextOffset": next_offset,
     });
-    Ok(hya_tool::cap_tool_output_with_policy(
-        json!({
+    Ok(json!({
             "title": uri,
             "output": bounded,
             "metadata": metadata,
-        }),
-        ToolResultPolicy::Coding,
-    ))
+    }))
 }
 
 #[cfg(test)]

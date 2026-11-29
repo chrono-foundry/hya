@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use hya_context::rewrite::{RewriteCtx, ToolError};
-use hya_context::tokens::{TokenAccounting, TokenSource};
 use hya_proto::context::{ReasoningReplayPolicy, marker_criteria};
+use hya_proto::context_tokens::{TokenAccounting, TokenSource};
 use hya_proto::{
     CompactionStrategy, Event, FinishReason, Message, MessageId, PartId, Role, SessionId,
 };
 use hya_runtime_abi::HostRuntime;
+use hya_tool::rewrite::{RewriteCtx, ToolError};
 
 use crate::config::Config;
 use crate::events::{CompactionEvent, ContextEvicted, ContextStatusProjection};

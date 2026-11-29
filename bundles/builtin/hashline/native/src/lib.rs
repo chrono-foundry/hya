@@ -483,3 +483,6 @@ mod tests {
         );
     }
 }
+
+mod literal_span;
+mod media;

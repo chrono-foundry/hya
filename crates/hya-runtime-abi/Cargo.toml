@@ -13,19 +13,12 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-hya-bundle = { workspace = true }
-hya-context = { workspace = true }
 hya-proto = { workspace = true }
-hya-provider = { workspace = true }
+hya-provider = { workspace = true, default-features = false }
 hya-tool = { workspace = true }
-hya-tool-error = { workspace = true }
-hya-version = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-
-[build-dependencies]
-sha2 = { workspace = true }

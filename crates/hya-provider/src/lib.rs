@@ -7,10 +7,10 @@
 //!    upstream JSON/SSE shape; override its auth headers, compaction wire, and
 //!    model-list adapter where they differ from OpenAI-compatible.
 //! 2. Implement [`Decoder`] as a stateful SSE frame consumer that emits batches of
-//!    `hya_proto::Event` (SSE framing itself is owned by [`HttpProvider`], not the decoder).
+//!    `hya_proto::Event` (SSE framing itself is owned by `HttpProvider`, not the decoder).
 //! 3. Register the protocol as a [`ProviderKindEntry`] in [`ProviderKinds`], so
 //!    config `kind:` labels resolve to it.
-//! 4. Configured providers of that kind become [`HttpProvider`] routes on a
+//! 4. Configured providers of that kind become `HttpProvider` routes on a
 //!    [`ProviderRouter`]; a non-HTTP backend implements [`Provider`] directly.
 //!
 //! Call order for a live turn: router [`ProviderRouter::resolve`] → [`preflight`] →
@@ -27,6 +27,7 @@ pub mod compact;
 /// Offline echo provider for local/dev runs without API keys.
 pub mod dev;
 /// Generic HTTP+SSE driver shared by every protocol.
+#[cfg(feature = "http-client")]
 pub mod http;
 /// Registered provider kinds by config label.
 pub mod kinds;
@@ -52,20 +53,25 @@ pub use catalog::{
     CatalogNotice, ModelCatalogSource, ProviderAuthState, ProviderCatalogResult,
     ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState,
 };
+#[cfg(feature = "http-client")]
+pub use catalog_discovery::discover_models;
 pub use catalog_discovery::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure, DiscoveredModel,
-    ProviderDiscoveryOutcome, discover_models, parse_catalog_payload,
+    ProviderDiscoveryOutcome, parse_catalog_payload,
 };
 pub use compact::{
     COMPACT_CONTEXT_MARKER, RESPONSES_COMPACT_ITEMS_MARKER, format_responses_compact_system,
     parse_responses_compact_items,
 };
 pub use dev::DevProvider;
+#[cfg(feature = "http-client")]
 pub use http::{AuthRefresher, BearerResolver, HttpProvider, ModelLimitOverride, RetryConfig};
 pub use kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds};
+#[cfg(feature = "http-client")]
+pub use oauth::ReqwestOAuthHttpClient;
 pub use oauth::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthHttpResponse, OAuthLoginRequest,
-    ProviderAuthFlow, ReqwestOAuthHttpClient,
+    ProviderAuthFlow,
 };
 pub use openai::{OpenAiChatDecoder, OpenAiChatProtocol};
 pub use router::ProviderRouter;
@@ -603,7 +609,7 @@ pub trait CompactWire: Send + Sync {
 /// with the headers and model-list adapter that go with it.
 ///
 /// [`Protocol::encode`] builds the request JSON. [`Protocol::decoder`] returns a
-/// fresh stateful decoder; the transport (e.g. [`HttpProvider`]) owns SSE framing
+/// fresh stateful decoder; the transport (e.g. `HttpProvider`) owns SSE framing
 /// and feeds frame data into [`Decoder::push`]. The catalog methods default to
 /// the OpenAI-compatible `GET <base>/models` list.
 pub trait Protocol: Send + Sync {

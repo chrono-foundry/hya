@@ -495,3 +495,51 @@ fn coding_policy_refits_escape_heavy_raw_read_with_complete_notice() {
     assert!(serialized_len(&capped["output"]) <= MAX_CODING_OUTPUT_BYTES);
     assert!(serialized_len(&capped) <= MAX_CODING_ENVELOPE_BYTES);
 }
+
+#[test]
+fn output_spill_bounds_default_leaves_small_and_coding_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let spill_dir = root.path().join("artifacts");
+    let store = ArtifactStore::new(&spill_dir);
+
+    // Under cap: untouched and writes nothing.
+    let small = json!({ "rows": [1, 2, 3] });
+    assert_eq!(
+        cap_tool_output_spilling(small.clone(), ToolResultPolicy::Default, &store, "grep"),
+        small
+    );
+    assert!(!spill_dir.exists());
+
+    // Coding envelope: never spills.
+    let envelope = json!({
+        "title": "src/main.rs",
+        "output": "y".repeat(MAX_TOOL_OUTPUT_CHARS * 2),
+        "metadata": {},
+    });
+    let capped_coding =
+        cap_tool_output_spilling(envelope, ToolResultPolicy::Coding, &store, "read");
+    assert!(capped_coding.get("title").is_some());
+    assert!(!spill_dir.exists());
+
+    // Oversized Default output: spills complete body and names its artifact handle.
+    let body = format!(
+        "HEAD_LINE\n{}\nTAIL_LINE",
+        "x".repeat(MAX_TOOL_OUTPUT_CHARS * 2)
+    );
+    let capped = cap_tool_output_spilling(
+        Value::String(body.clone()),
+        ToolResultPolicy::Default,
+        &store,
+        "bash",
+    );
+    let notice = capped.as_str().expect("oversized becomes text");
+    let start = notice.find("artifact://").unwrap() + "artifact://".len();
+    let rest = &notice[start..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(rest.len());
+    let id = &rest[..end];
+    assert_eq!(std::fs::read_to_string(spill_dir.join(id)).unwrap(), body);
+    assert!(notice.contains("\nHEAD_LINE\n") && notice.ends_with("\nTAIL_LINE"));
+    assert!(notice.chars().count() <= MAX_TOOL_OUTPUT_CHARS + 200);
+}

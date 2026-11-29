@@ -10,10 +10,8 @@
 //! - Lockstep ABI v2 digest verification, [`NativePluginContext`],
 //!   [`NativeRegistrations`], and [`export_native_bundle_v2!`].
 //!
-//! Native bundles link only this crate (and `hya-proto`, `hya-tool`,
-//! `hya-context`, `hya-bundle`, `hya-provider`, `hya-tool-error`,
-//! `hya-version`) and never depend on `hya-store`, `sqlx`, `hya-engine`,
-//! `hya-server`, `axum`, or `tonic`.
+//! The boundary consists of this crate, `hya-proto`, `hya-tool`, and
+//! `hya-provider` without its HTTP client.
 
 mod abi;
 mod error;
@@ -55,12 +53,13 @@ pub use host::{
     TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest,
     TurnStatus,
 };
-/// HTTP method and mount scope of a [`NativeApiEndpoint`].
-pub use hya_bundle::{ApiMethod, ApiScope};
 pub use hya_proto;
 /// Claim namespace of the fences `run_turn` and `append_batch` accept.
 pub use hya_proto::SESSION_FENCE_CLAIMS;
+/// Bundle data exchanged across Native ABI v2.
+pub use hya_proto::bundle::*;
+pub use hya_provider;
 pub use hya_tool;
-pub use hya_tool_error;
+pub use hya_tool::rewrite::*;
 pub use scoped::ScopedHostRuntime;
 pub use state::StateEdit;

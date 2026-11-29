@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use hya_bundle::{FirstPartySource, first_party_bundle, first_party_source, load_first_party};
-use hya_context::rewrite::Rewriter;
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow,
@@ -37,6 +36,7 @@ use hya_runtime_abi::{
     ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler, abi_digest_v2,
     deadline_cell_v2,
 };
+use hya_tool::rewrite::Rewriter;
 use hya_tool::{Action, Decision, Resource, Tool};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};

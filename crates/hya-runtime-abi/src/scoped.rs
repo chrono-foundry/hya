@@ -699,7 +699,7 @@ mod tests {
         ModelStreamChunk, ModelWindowInfo, ScopeCatalogSnapshot, SessionListFilter,
         SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
     };
-    use hya_bundle::{Bundle, PreparedAgent};
+    use hya_proto::bundle::{Bundle, PreparedAgent};
     use hya_proto::{AgentName, EventSeq, ModelRef};
     use hya_tool::{AgentDef, SkillCatalogEntry};
     use serde_json::json;
@@ -1397,7 +1397,7 @@ mod tests {
             .extension_registry()
             .invoke_bundle_api(BundleApiInvocation {
                 bundle: "acme/beta".into(),
-                method: hya_bundle::ApiMethod::Post,
+                method: hya_proto::bundle::ApiMethod::Post,
                 session: Some(session),
                 path: "/prepare".into(),
                 query: Default::default(),

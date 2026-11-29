@@ -11,7 +11,7 @@ use hya_proto::AgentName;
 use sha2::{Digest, Sha256};
 
 use crate::error::BundleError;
-use crate::model::{
+use crate::{
     AgentRole, Bundle, PreparedAgent, PreparedApi, PreparedBundleApis, PreparedBundleIndex,
     PreparedBundlePermissionModes, PreparedBundleProcess, PreparedBundleSchemas, PreparedCatalog,
     PreparedJsRuntimeMode, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
@@ -878,8 +878,7 @@ pub fn validate_apis(
     }
     let mut seen = BTreeSet::new();
     let mut prepared = Vec::with_capacity(apis.len());
-    let mut templates: Vec<(&PreparedApi, crate::api::ApiPathTemplate)> =
-        Vec::with_capacity(apis.len());
+    let mut templates: Vec<(&PreparedApi, crate::ApiPathTemplate)> = Vec::with_capacity(apis.len());
     for api in apis {
         if !is_valid_api_id(&api.id) {
             return Err(invalid(format!(
@@ -903,7 +902,7 @@ pub fn validate_apis(
                 api.id
             )));
         }
-        let template = crate::api::ApiPathTemplate::parse(&api.path).map_err(|reason| {
+        let template = crate::ApiPathTemplate::parse(&api.path).map_err(|reason| {
             invalid(format!(
                 "apis: path `{}` of `{}` {reason}",
                 api.path, api.id

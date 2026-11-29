@@ -10,7 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use hya_tool::literal_span::{UniqueSpanError, find_unique_span};
+use crate::literal_span::{UniqueSpanError, find_unique_span};
 use serde_json::{Map, Value};
 
 use super::HashlineError;

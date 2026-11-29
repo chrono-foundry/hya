@@ -14,8 +14,8 @@ mod read_views;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
 
-use crate::handle::ArtifactStore;
-use crate::tool::ToolResultPolicy;
+use hya_tool::handle::ArtifactStore;
+use hya_tool::{MAX_CODING_ATTACHMENT_BYTES, ToolResultPolicy};
 use serde_json::Value;
 
 use coding_envelope::cap_coding_result;
@@ -58,10 +58,6 @@ pub const MAX_CODING_TITLE_BYTES: usize = 512;
 pub const MAX_CODING_DISPLAY_BYTES: usize = 50 * 1024;
 /// Maximum raw UTF-8 bytes retained in one Edit diff or patch field.
 pub const MAX_CODING_DIFF_BYTES: usize = 50 * 1024;
-/// Maximum serialized bytes retained by one coding attachment or its container.
-/// Sized so an ordinary image or scanned page reaches a model that takes
-/// images; it is counted apart from [`MAX_CODING_ENVELOPE_BYTES`].
-pub const MAX_CODING_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum serialized bytes retained for an artifact path that must stay atomic.
 pub const MAX_CODING_OUTPUT_PATH_BYTES: usize = 32 * 1024;
 /// Maximum attachment entries retained after validation.

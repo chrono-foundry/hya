@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use hya_context::rewrite::{RewriteCtx, Rewriter};
+use hya_tool::rewrite::{RewriteCtx, Rewriter};
 
 use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
 

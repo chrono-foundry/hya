@@ -692,3 +692,5 @@ mod tests {
         assert!(defer.is_none());
     }
 }
+
+mod git;

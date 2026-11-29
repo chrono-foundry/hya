@@ -4,8 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
+use hya_core::output_cap::cap_tool_output_with_policy;
 use hya_proto::SessionId;
-use hya_tool::{Action, ToolError, ToolResultPolicy, cap_tool_output_with_policy};
+use hya_tool::{Action, ToolError, ToolResultPolicy};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
