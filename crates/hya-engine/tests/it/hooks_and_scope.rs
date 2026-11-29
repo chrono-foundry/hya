@@ -1,6 +1,6 @@
 //! Consolidated integration tests for `hya-engine`: hook seam, command/text
 //! hooks, bundle hook generations, scoped session hook lifecycle, grant scope,
-//! session project/kind inheritance, workspace roots, and project activity.
+//! session project/kind inheritance, and workspace roots.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -477,7 +477,7 @@ async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     assert_eq!(counts.tool_after.load(Ordering::SeqCst), 1);
     assert!(counts.event.load(Ordering::SeqCst) > 0);
     assert_eq!(
-        completed_tool_output(&engine, root, "read").await["content"],
+        completed_tool_output(&engine, root, "read").await["output"],
         "42 lines"
     );
 
@@ -1046,7 +1046,7 @@ async fn probe_harness(turns: usize) -> ProbeHarness {
         .flat_map(|_| tool_then_stop("context_probe", json!({}), None))
         .collect();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     tools
         .register(Arc::new(ContextProbe(Arc::clone(&seen))))
         .unwrap();
@@ -1326,80 +1326,4 @@ async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
         .await
         .unwrap();
     assert_eq!(run_probe(&h, root, &a).await.roots, vec![a, c]);
-}
-
-// ---------------------------------------------------------------------------
-// Section 6: Read-only project activity tool
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn project_activity_lists_project_peer_and_created_file_but_not_outsider_or_self() {
-    let root = TestDir::new("project-activity");
-    let outsider_root = TestDir::new("project-activity-outsider");
-    let mut turns = tool_then_stop(
-        "write",
-        json!({"path": root.path().join("created.txt"), "content": "created"}),
-        Some("write complete"),
-    );
-    turns.extend(tool_then_stop(
-        "project_activity",
-        json!({}),
-        Some("activity complete"),
-    ));
-    let engine = support::engine_with_provider(
-        Arc::new(FakeProvider::scripted_turns(turns)),
-        PermissionRules::new(vec![Rule::new(Action::Edit, "/**", Mode::Allow)]),
-    )
-    .await;
-    let project_p = make_project(&engine, "P", &[root.path()]).await;
-    let project_q = make_project(&engine, "Q", &[outsider_root.path()]).await;
-
-    let a = proj_sess(&engine, "build", root.path(), project_p).await;
-    let b = proj_sess(&engine, "build", root.path(), project_p).await;
-    let child = create_sess(
-        &engine,
-        Some(a),
-        "build",
-        root.path(),
-        Some(project_p),
-        SessionKind::Project,
-    )
-    .await;
-    let outsider = proj_sess(&engine, "build", outsider_root.path(), project_q).await;
-
-    for id in [b, a] {
-        run_prompt(&engine, id, "build", root.path(), "do the requested work").await;
-    }
-
-    let output = completed_tool_output(&engine, a, "project_activity").await;
-    let sessions = output["sessions"].as_array().expect("sessions");
-    let peer = sessions
-        .iter()
-        .find(|r| r["id"] == b.to_string())
-        .expect("peer B");
-    assert_eq!(peer["relation"], "unrelated");
-    assert_eq!(peer["status"], "idle");
-    assert_eq!(peer["lineage_root"], b.to_string());
-    assert!(!sessions.iter().any(|r| r["id"] == a.to_string()));
-    assert!(!sessions.iter().any(|r| r["id"] == outsider.to_string()));
-
-    let sub = sessions
-        .iter()
-        .find(|r| r["id"] == child.to_string())
-        .expect("subagent child of A");
-    assert_eq!(sub["relation"], "child");
-    assert_eq!(sub["parent"], a.to_string());
-    assert_eq!(sub["lineage_root"], a.to_string());
-
-    let files = output["files"].as_array().expect("files");
-    let file = files
-        .iter()
-        .find(|r| r["session"] == b.to_string())
-        .expect("created file");
-    assert_eq!(file["change_kind"], "created");
-    assert!(
-        file["path"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("created.txt"))
-    );
 }

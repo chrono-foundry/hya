@@ -1,20 +1,17 @@
-//! Lockstep dynamic-library loader for first-party native bundles: tool
-//! families and internal bundles.
+//! Locating, staging, and caching native bundle libraries, and the bridge
+//! that polls a library's tools and rewriters inside its own Tokio runtime.
 //!
 //! Rust trait objects do not have a stable cross-compiler ABI. These libraries
-//! are built from the same workspace and toolchain as the host. The loader
-//! checks an ABI digest before passing any Rust-owned object across the FFI
-//! boundary, then keeps the library mapped for the process lifetime.
+//! are built from the same workspace and toolchain as the host; [`crate::v2`]
+//! checks the ABI digest before any Rust-owned object crosses the boundary.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures::future::{AbortHandle, Abortable};
-use hya_bundle::{FirstPartySource, first_party_bundle, first_party_source, load_first_party};
 use hya_proto::ToolSchema;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -22,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 
 use hya_context::rewrite::{RewriteCtx, Rewriter};
 
-use hya_tool::native_bundle::{Registrations, abi_digest_v1, deadline_cell_v1};
 use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
 
 pub(crate) type RuntimeEntry = unsafe extern "C" fn(
@@ -41,7 +37,7 @@ struct NativePollState<T> {
 }
 
 unsafe extern "C" fn poll_native_future<T>(state: *mut libc::c_void) {
-    // SAFETY: `with_runtime_v1` invokes this callback synchronously while the
+    // SAFETY: `with_runtime_v2` invokes this callback synchronously while the
     // caller's future, context, and state are live. Their erased lifetimes are
     // never retained beyond this call.
     let state = unsafe { &mut *state.cast::<NativePollState<T>>() };
@@ -213,106 +209,6 @@ fn host_handle() -> Result<tokio::runtime::Handle, ToolError> {
     })
 }
 
-static LIBRARIES: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-static LIBRARY_SOURCES: OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> = OnceLock::new();
-
-pub(crate) fn record_library_source(stem: &str, source: &std::path::Path) {
-    LIBRARY_SOURCES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(stem.to_string(), source.to_path_buf());
-}
-
-/// Return the source paths selected for native libraries loaded by this process.
-#[must_use]
-pub fn loaded_library_sources() -> Vec<std::path::PathBuf> {
-    LIBRARY_SOURCES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect()
-}
-
-/// Load the native library of the first-party bundle `identity`
-/// (`hya/<name>`, library stem `hya_<name>`) and collect its registrations.
-///
-/// The library stays mapped for the process; later calls reuse it and
-/// register fresh objects.
-///
-/// # Errors
-///
-/// Returns why the library could not be found, verified, or loaded, or a
-/// missing required symbol.
-pub fn load(identity: &str) -> Result<Registrations, String> {
-    let name = identity
-        .strip_prefix("hya/")
-        .ok_or_else(|| format!("native bundle identity {identity} lacks hya/"))?;
-    let stem = format!("hya_{}", name.replace('-', "_"));
-    let libraries = LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
-    let handle = {
-        let mut libraries = libraries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match libraries.get(&stem) {
-            Some(handle) => *handle,
-            None => {
-                let loaded = open_library(&stem)?;
-                let share = symbol(loaded, b"hya_tool_bundle_share_deadline_v1\0")?;
-                // SAFETY: this checked bundle symbol takes the host's cell.
-                let share: unsafe extern "C" fn(*const libc::c_void) =
-                    unsafe { std::mem::transmute(share) };
-                // SAFETY: the cell is this host's 'static deadline cell.
-                unsafe { share(deadline_cell_v1()) };
-                libraries.insert(stem, loaded);
-                loaded
-            }
-        }
-    };
-    let register = symbol(handle, b"hya_tool_bundle_register_v1\0")?;
-    // SAFETY: the symbol is exported by a library whose ABI digest matched
-    // this host. The library remains mapped for the process lifetime.
-    let register: unsafe extern "C" fn(*mut Vec<Arc<dyn Tool>>) =
-        unsafe { std::mem::transmute(register) };
-    let with_runtime = symbol(handle, b"hya_tool_bundle_with_runtime_v1\0")?;
-    // SAFETY: this checked bundle symbol has the documented C callback ABI.
-    let with_runtime: RuntimeEntry = unsafe { std::mem::transmute(with_runtime) };
-    let mut tools = Vec::new();
-    // SAFETY: `tools` is a live Vec with the exact type expected by the
-    // matching, lockstep bundle library.
-    unsafe { register(&mut tools) };
-    let mut rewriters = Vec::new();
-    if let Some(register) = optional_symbol(handle, b"hya_tool_bundle_register_rewriters_v1\0") {
-        // SAFETY: as for the tool registration symbol above.
-        let register: unsafe extern "C" fn(*mut Vec<Arc<dyn Rewriter>>) =
-            unsafe { std::mem::transmute(register) };
-        // SAFETY: `rewriters` is a live Vec of the type the lockstep library expects.
-        unsafe { register(&mut rewriters) };
-    }
-    Ok(Registrations {
-        tools: tools
-            .into_iter()
-            .map(|inner| {
-                Arc::new(NativeTool {
-                    inner,
-                    with_runtime,
-                }) as Arc<dyn Tool>
-            })
-            .collect(),
-        rewriters: rewriters
-            .into_iter()
-            .map(|inner| {
-                Arc::new(NativeRewriter {
-                    inner,
-                    with_runtime,
-                }) as Arc<dyn Rewriter>
-            })
-            .collect(),
-    })
-}
-
 #[cfg(unix)]
 fn native_package_directory(parent: &std::path::Path) -> std::path::PathBuf {
     let root = match parent.file_name().and_then(std::ffi::OsStr::to_str) {
@@ -364,7 +260,7 @@ fn build_unit_libraries(
     libraries.into_iter().map(|(_, library)| library).collect()
 }
 
-/// Choose the lockstep library to load for one family.
+/// Choose the lockstep library to load for one bundle.
 ///
 /// A Cargo build leaves the library it just linked in `deps/` or in a build
 /// unit (and may uplift a copy beside the executable). That library matches
@@ -377,214 +273,21 @@ pub(crate) fn library_source(
     filename: &str,
     stem: &str,
 ) -> Option<LibrarySource> {
-    library_source_for_package(parent, filename, stem, stem)
-}
-
-#[cfg(unix)]
-pub(crate) fn library_source_for_package(
-    parent: &std::path::Path,
-    filename: &str,
-    lib_stem: &str,
-    package_stem: &str,
-) -> Option<LibrarySource> {
     let mut local = [parent.join("deps").join(filename), parent.join(filename)]
         .into_iter()
         .filter(|path| path.is_file())
         .take(1)
         .collect::<Vec<_>>();
-    local.extend(build_unit_libraries(parent, filename, lib_stem));
+    local.extend(build_unit_libraries(parent, filename, stem));
     if !local.is_empty() {
         return Some(LibrarySource::Local(local));
     }
-    let package = native_package_directory(parent)
-        .join(format!("{}.hyabundle", package_stem.replace('_', "-")));
+    let package =
+        native_package_directory(parent).join(format!("{}.hyabundle", stem.replace('_', "-")));
     package.is_file().then_some(LibrarySource::Package(package))
 }
 
-#[cfg(unix)]
-fn open_library(stem: &str) -> Result<usize, String> {
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let parent = executable
-        .parent()
-        .ok_or_else(|| "backend executable has no parent directory".to_string())?;
-    let filename = format!(
-        "{}{}{}",
-        std::env::consts::DLL_PREFIX,
-        stem,
-        std::env::consts::DLL_SUFFIX
-    );
-    let record = |source: &std::path::Path| {
-        LIBRARY_SOURCES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(stem.to_string(), source.to_path_buf());
-    };
-    match library_source(parent, &filename, stem) {
-        Some(LibrarySource::Local(libraries)) => {
-            // A stale library (another compiler or source revision, such as
-            // one an older Cargo left in `deps/`) fails the ABI check; the one
-            // built with this executable is among the rest.
-            let mut failures = Vec::new();
-            for library in &libraries {
-                match load_checked(stem, library) {
-                    Ok(handle) => {
-                        record(library);
-                        return Ok(handle);
-                    }
-                    Err(error) => failures.push(error),
-                }
-            }
-            Err(failures.join("; "))
-        }
-        Some(LibrarySource::Package(package)) => {
-            record(&package);
-            let extracted = extract_packaged_library(parent, &package, stem, &filename)?;
-            load_extracted(stem, &extracted)
-        }
-        None => Err(format!(
-            "native tool bundle `{stem}` is missing near {executable:?}"
-        )),
-    }
-}
-
-/// Load a library extracted from its package, retaining only verified cache copies.
-///
-/// The loaded image stays mapped after its file is unlinked, so nothing is
-/// left in the temporary directory once the process has the library.
-#[cfg(unix)]
-fn load_extracted(stem: &str, extracted: &std::path::Path) -> Result<usize, String> {
-    let loaded = load_checked(stem, extracted);
-    if let Some(directory) = extracted.parent().filter(|directory| {
-        directory
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.starts_with("hya-native-tool-"))
-    }) {
-        let _ = std::fs::remove_file(extracted);
-        let _ = std::fs::remove_dir(directory);
-    }
-    loaded
-}
-
-/// `dlopen` one lockstep library and verify its ABI digest.
-#[cfg(unix)]
-fn load_checked(stem: &str, library: &std::path::Path) -> Result<usize, String> {
-    use std::ffi::{CStr, CString};
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let path = CString::new(library.as_os_str().as_bytes())
-        .map_err(|_| "native tool bundle path contains a NUL byte".to_string())?;
-    // SAFETY: `path` is NUL terminated; RTLD_NOW resolves all symbols before
-    // any bundle registration code executes.
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        // SAFETY: dlerror returns a process-owned NUL-terminated diagnostic.
-        let detail = unsafe { libc::dlerror() };
-        let detail = if detail.is_null() {
-            "unknown loader failure".to_string()
-        } else {
-            // SAFETY: non-null `dlerror` points to its NUL-terminated message.
-            unsafe { CStr::from_ptr(detail) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        return Err(format!("load native tool bundle {stem}: {detail}"));
-    }
-    let handle = handle as usize;
-    let abi = symbol(handle, b"hya_tool_bundle_abi_v1\0")?;
-    // SAFETY: this symbol has a C ABI and writes exactly 32 bytes to `out`.
-    let abi: unsafe extern "C" fn(*mut u8) = unsafe { std::mem::transmute(abi) };
-    let mut actual = [0_u8; 32];
-    // SAFETY: `actual` is a writable 32-byte array.
-    unsafe { abi(actual.as_mut_ptr()) };
-    if actual != abi_digest_v1() {
-        return Err(format!(
-            "native tool bundle `{stem}` was built for a different hya-tool ABI"
-        ));
-    }
-    Ok(handle)
-}
-
-#[cfg(unix)]
-fn extract_packaged_library(
-    executable_dir: &std::path::Path,
-    package: &std::path::Path,
-    stem: &str,
-    filename: &str,
-) -> Result<std::path::PathBuf, String> {
-    let identity = format!(
-        "hya/{}",
-        stem.strip_prefix("hya_").unwrap_or(stem).replace('_', "-")
-    );
-    // Reuse the process catalog when the first-party loader resolved this same
-    // package (installed layout); otherwise verify the staged package directly.
-    let staged;
-    let catalog = match first_party_source(executable_dir, &identity) {
-        Some(FirstPartySource::Package(resolved)) if resolved == package => {
-            first_party_bundle(&identity).map_err(|error| error.to_string())?
-        }
-        _ => {
-            staged = load_first_party(&FirstPartySource::Package(package.to_path_buf()), &identity)
-                .map_err(|error| error.to_string())?;
-            &staged
-        }
-    };
-    let [bundle] = catalog.bundles() else {
-        return Err(format!(
-            "{} must contain exactly one bundle",
-            package.display()
-        ));
-    };
-    if !catalog.process_extensions().is_empty() {
-        return Err(format!(
-            "{} has an unexpected native tool identity or process",
-            package.display()
-        ));
-    }
-    let libraries = bundle
-        .extensions()
-        .iter()
-        .filter(|resource| resource.binary_base64.is_some())
-        .collect::<Vec<_>>();
-    let [library] = libraries.as_slice() else {
-        return Err(format!(
-            "{} must contain exactly one native library",
-            package.display()
-        ));
-    };
-    if library.local_id != "runtime" || !library.stable_id.contains("/library/") {
-        return Err(format!(
-            "{} has an unexpected native library",
-            package.display()
-        ));
-    }
-    // A tool family's package must declare exactly its preset's tools; an
-    // internal bundle is not a preset.
-    let declared = bundle
-        .tools()
-        .iter()
-        .map(|tool| tool.local_id.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let exposed = crate::base_tools::tool_bundle_presets()
-        .iter()
-        .find(|preset| preset.identity() == identity)
-        .map(|preset| {
-            preset
-                .tools()
-                .iter()
-                .map(|tool| tool.name())
-                .collect::<std::collections::BTreeSet<_>>()
-        });
-    if exposed.is_some_and(|exposed| declared != exposed) {
-        return Err(format!(
-            "{} declares a different tool set",
-            package.display()
-        ));
-    }
-    let payload = library.source_bytes().map_err(|error| error.to_string())?;
-    stage_library(&payload, filename)
-}
+const STAGED_TEMP_PREFIX: &str = "hya-native-tool-";
 
 /// Write verified library bytes where `dlopen` can load them: the private
 /// native cache, else a private per-process directory.
@@ -604,8 +307,10 @@ pub(crate) fn stage_library(payload: &[u8], filename: &str) -> Result<std::path:
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let directory =
-        std::env::temp_dir().join(format!("hya-native-tool-{}-{prefix}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "{STAGED_TEMP_PREFIX}{}-{prefix}",
+        std::process::id()
+    ));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&directory)
@@ -632,6 +337,27 @@ pub(crate) fn stage_library(payload: &[u8], filename: &str) -> Result<std::path:
         Err(error) => return Err(error.to_string()),
     }
     Ok(path)
+}
+
+/// Remove a library [`stage_library`] wrote to a private temporary directory,
+/// once it is loaded; a library in the native cache stays.
+pub(crate) fn remove_staged_temp(staged: &std::path::Path) {
+    if let Some(directory) = staged.parent().filter(|directory| {
+        directory
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with(STAGED_TEMP_PREFIX))
+    }) {
+        let _ = std::fs::remove_file(staged);
+        let _ = std::fs::remove_dir(directory);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stage_library(_payload: &[u8], filename: &str) -> Result<std::path::PathBuf, String> {
+    Err(format!(
+        "loading native library `{filename}` requires a Unix dynamic loader"
+    ))
 }
 
 #[cfg(unix)]
@@ -706,16 +432,9 @@ pub(crate) fn cache_library(
     result
 }
 
-#[cfg(not(unix))]
-fn open_library(stem: &str) -> Result<usize, String> {
-    Err(format!(
-        "native tool bundle `{stem}` requires a Unix dynamic loader"
-    ))
-}
-
 #[cfg(unix)]
 pub(crate) fn symbol(handle: usize, name: &[u8]) -> Result<usize, String> {
-    // SAFETY: `handle` is retained in `LIBRARIES`, and `name` is a static,
+    // SAFETY: `handle` stays open for the process (the v2 loader retains it), and `name` is a static,
     // NUL-terminated symbol name supplied by this module.
     let pointer = unsafe { libc::dlsym(handle as *mut libc::c_void, name.as_ptr().cast()) };
     if pointer.is_null() {
@@ -730,11 +449,6 @@ pub(crate) fn symbol(handle: usize, name: &[u8]) -> Result<usize, String> {
 #[cfg(not(unix))]
 fn symbol(_handle: usize, _name: &[u8]) -> Result<usize, String> {
     Err("native tool bundle symbol lookup requires Unix".to_string())
-}
-
-/// A symbol the library may leave out.
-fn optional_symbol(handle: usize, name: &[u8]) -> Option<usize> {
-    symbol(handle, name).ok()
 }
 
 #[cfg(all(test, unix))]
@@ -869,47 +583,5 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root)
-    }
-
-    #[test]
-    fn extracted_library_copy_is_removed_after_loading() -> Result<(), String> {
-        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-        let deps = executable.parent().ok_or("test binary has no parent")?;
-        let filename = format!(
-            "{}hya_hashline{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        );
-        let directory = std::env::temp_dir().join(format!(
-            "hya-native-tool-{}-removal-test",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        let extracted = directory.join(&filename);
-        let Some(super::LibrarySource::Local(built)) =
-            super::library_source(deps, &filename, "hya_hashline")
-        else {
-            return Err("cargo test builds the hashline library".into());
-        };
-        std::fs::copy(&built[0], &extracted).map_err(|error| error.to_string())?;
-
-        let _ = super::load_extracted("hya_hashline", &extracted);
-        assert!(
-            !extracted.exists(),
-            "extracted library must not outlive loading"
-        );
-        assert!(
-            !directory.exists(),
-            "private extraction directory must be removed"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn native_library_exposes_runtime_entry_for_async_tools() -> Result<(), String> {
-        let regs = crate::load_v2("hya/multi-agent", crate::noop_host_runtime())
-            .map_err(|error| error.to_string())?;
-        assert!(!regs.tools.is_empty());
-        Ok(())
     }
 }

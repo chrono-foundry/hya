@@ -117,7 +117,6 @@ pub struct SessionEngine {
     /// Every ABI v2 reducer registered so far; the store adapters are rebuilt
     /// from all of them, so owners and observers may register in any order.
     native_reducers: Arc<RwLock<Vec<Arc<dyn hya_runtime_abi::ProjectionReducer>>>>,
-    project_activity: hya_tool::ProjectActivityPlane,
     /// Spilled tool-output artifact store carried to every tool call.
     artifacts: ArtifactPlane,
     /// Dynamic URI scheme handlers carried to every tool call.
@@ -162,7 +161,6 @@ impl Clone for SessionEngine {
             interaction: self.interaction.clone(),
             native_services: Arc::clone(&self.native_services),
             native_reducers: Arc::clone(&self.native_reducers),
-            project_activity: self.project_activity.clone(),
             artifacts: self.artifacts,
             schemas: self.schemas.clone(),
             bus: self.bus.clone(),
@@ -199,11 +197,10 @@ impl SessionEngine {
         bus: EventBus,
     ) -> Self {
         let (interaction, _rx) = InteractionPlane::new();
-        let (project_activity, activity_rx) = hya_tool::ProjectActivityPlane::new();
         let runtime_owner = hya_proto::OwnerRunId::new();
         let turn_gate = Arc::new(turn_gate::TurnGate::default());
         let artifacts = ArtifactPlane;
-        let engine = Self {
+        Self {
             workspace_watches: Default::default(),
             store,
             providers: ProviderSnapshots::new(providers),
@@ -220,7 +217,6 @@ impl SessionEngine {
             interaction,
             native_services: Arc::new(RwLock::new(Vec::new())),
             native_reducers: Arc::new(RwLock::new(Vec::new())),
-            project_activity,
             artifacts,
             schemas: UriSchemaPlane::default(),
             bus,
@@ -234,18 +230,7 @@ impl SessionEngine {
             runtime_owner,
             turn_gate,
             round_retry_waits: &crate::kernel::ROUND_RETRY_WAITS,
-        };
-        let store_for_activity = engine.store.clone();
-        let gate_for_activity = Arc::clone(&engine.turn_gate);
-        let active = Arc::new(move |session| gate_for_activity.is_active(session));
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(crate::project_activity::serve(
-                store_for_activity,
-                active,
-                activity_rx,
-            ));
         }
-        engine
     }
 
     /// Install native context rewriters in registration order.
@@ -342,8 +327,7 @@ impl SessionEngine {
     /// Replace dynamic URI scheme handlers on this engine's [`UriSchemaPlane`]
     /// with the given ABI v2 [`hya_runtime_abi::UriSchemaHandler`] list.
     ///
-    /// Passing an empty list clears any default URI handlers (e.g. when
-    /// `hya/agent-channels` is explicitly disabled).
+    /// Passing an empty list clears any default URI handlers.
     #[must_use]
     pub fn with_uri_schema_handlers(
         mut self,
@@ -403,16 +387,6 @@ impl SessionEngine {
         key: &str,
     ) -> tokio::sync::watch::Receiver<Option<Value>> {
         host_runtime::subscribe_transient(&self.transient_state, bundle, session, key)
-    }
-
-    /// Suppress or re-enable in-turn unread-mail steering for `session`.
-    pub fn set_mail_steer_suppressed(&self, session: SessionId, suppressed: bool) {
-        self.set_transient_state(
-            host_runtime::STEER_STATE_BUNDLE,
-            session,
-            host_runtime::STEER_SUPPRESSION_KEY,
-            suppressed.then_some(Value::Bool(true)),
-        );
     }
 
     /// Stage an extension event with the tool result `during` is committing

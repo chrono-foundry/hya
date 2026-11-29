@@ -65,10 +65,49 @@ async fn install(
         .unwrap()
 }
 
+/// The runtime catalog composes every enabled first-party bundle in
+/// `FIRST_PARTY_BUNDLES` order, except a bundle of only skills and assets
+/// (`hya/core-skills`, `hya/core-commands`), whose content the host reads from
+/// its prepared document instead.
+#[test]
+fn first_party_catalog_set_is_every_enabled_bundle_with_runtime_content() {
+    let ids = |selection: &hya_bundle::BuiltinBundleSelection| {
+        hya_app::first_party_catalogs_for(selection)
+            .unwrap()
+            .iter()
+            .map(|catalog| catalog.bundles()[0].identity().id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&hya_bundle::BuiltinBundleSelection::full()),
+        [
+            "hya/hashline",
+            "hya/coding-extras",
+            "hya/multi-agent",
+            "hya/network",
+            "hya/core-agents",
+            "hya/agent-channels",
+            "hya/goal",
+            "hya/loop",
+            "hya/workflow",
+            "hya/plan",
+            "hya/basic-tui-components",
+            "hya/compaction",
+        ]
+    );
+    assert!(ids(&hya_bundle::BuiltinBundleSelection::bare()).is_empty());
+    let without_network = hya_bundle::BuiltinBundleSelection {
+        disable: vec!["hya/network".to_owned()],
+        ..hya_bundle::BuiltinBundleSelection::full()
+    };
+    assert!(!ids(&without_network).iter().any(|id| id == "hya/network"));
+}
+
 #[tokio::test]
 async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+            .unwrap(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let registry_path = temp_path("catalog-registry.db");
@@ -213,7 +252,8 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
 #[tokio::test]
 async fn installed_goal_loop_override_uninstall_restores_first_party_prompt() {
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+            .unwrap(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let registry_path = temp_path("goal-loop-registry.db");
@@ -278,7 +318,8 @@ async fn process_tools_and_retained_hooks_survive_uninstall() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+            .unwrap(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let refresh = hya_app::InstalledBundleRefresh::new(registry_path);
@@ -355,7 +396,8 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+            .unwrap(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let refresh = hya_app::InstalledBundleRefresh::new(registry_path.clone());
@@ -495,7 +537,8 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     conn.close().await.unwrap();
 
     let rt2 = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+            .unwrap(),
         hya_app::builtin_agent_catalog().unwrap(),
     );
     let rf2 = hya_app::InstalledBundleRefresh::new(old_reg_path);
@@ -519,7 +562,8 @@ async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+            .unwrap(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let config_file = root.join("config-home/hya/config.yaml");

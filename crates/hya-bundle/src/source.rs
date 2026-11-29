@@ -11,9 +11,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::BundleError;
-use crate::model::{
-    AgentRole, BundleIdentity, HandoffPolicy, ModelPolicy, PreparedChannelTemplate, ResourceView,
-};
+use crate::model::{AgentRole, BundleIdentity, HandoffPolicy, ModelPolicy, ResourceView};
 
 /// One logical file in a bundle source: relative path plus raw bytes.
 #[derive(Clone, Debug)]
@@ -228,9 +226,10 @@ pub(crate) struct SourceManifest {
     /// The complete Agent set this bundle defines (inline or standalone `.md` file references).
     #[serde(default)]
     pub agents: Vec<SourceAgentEntry>,
-    /// Channel policies/templates. Concrete channel ids are minted by the runtime.
-    #[serde(default)]
-    pub channels: Vec<PreparedChannelTemplate>,
+    /// Removed: templates are `channels/<id>.yaml` assets. Kept only to
+    /// reject the key by name.
+    #[serde(default, rename = "channels")]
+    pub removed_templates: Option<IgnoredAny>,
     /// `hya` CLI commands this bundle contributes.
     #[serde(default)]
     pub cli: Vec<crate::cli::CliCommand>,
@@ -571,6 +570,11 @@ pub(crate) struct SourceToolDescriptor {
     #[allow(dead_code)]
     #[serde(default)]
     pub view: Option<SourceToolView>,
+    /// Replaces the kernel prompt's rule that sends file operations to the
+    /// shell in a round that offers this tool (read by the native loader).
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub file_operations_rule: Option<String>,
 }
 
 /// How the resource-view compiler places a tool in agent views.

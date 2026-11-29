@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use hya_bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    OwnerRunId, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName, ToolSchema,
-    UsagePurpose,
+    OwnerRunId, ProjectChanges, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName,
+    ToolSchema, UsagePurpose,
 };
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde::{Deserialize, Serialize};
@@ -194,6 +194,23 @@ pub trait HostSessionStore: Send + Sync {
     /// A released session fence ends its kept sidecar, as `release_claim` does.
     async fn append_batch(&self, _batch: AppendBatch) -> Result<AppendedBatch, HostError> {
         Err(HostError::Unavailable("batch append is unavailable".into()))
+    }
+
+    /// The sessions of `project` whose latest event is at or after
+    /// `since_ms`, and the last `FilesChanged` entry per path since then,
+    /// each newest first and at most `limit` long (clamped to 1..=200).
+    /// `exclude` leaves one session out of both, before the last writer of a
+    /// path is picked.
+    async fn project_changes(
+        &self,
+        _project: ProjectId,
+        _since_ms: i64,
+        _limit: usize,
+        _exclude: Option<SessionId>,
+    ) -> Result<ProjectChanges, HostError> {
+        Err(HostError::Unavailable(
+            "project changes are unavailable".into(),
+        ))
     }
 }
 

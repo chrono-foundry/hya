@@ -52,10 +52,10 @@ All 21 bundles in `bundles/builtin/` (17 native ABI v2 bundles—4 of which are 
 | Path | Bundle ID | Runtime | Capabilities | `bare` vs `full` loading role |
 | --- | --- | --- | --- | --- |
 | `bundles/builtin/hashline` | `hya/hashline` | **Native ABI v2** (`cdylib`) | 4 tools (`overrides: hya/bare`): `read`, `write`, `edit`, `grep` + `HashlineRuntime` | **Full default** via `hya-tool-loader` (`load_v2`); disable via `bundles.builtin.disable: [hya/hashline]` or `--bare` to fall back to `hya-bare` standard file tools |
-| `bundles/builtin/coding-extras` | `hya/coding-extras` | **Native ABI v2** (`cdylib`) | 7 tools (`ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`), `lsp-formatter` `NativeService`, `tool.execute.after` + `tool.visibility` `NativeHook`s, and a `NativeBundleApiHandler` (`apis`: `GET /lsp/symbols`); the bundle owns its formatter and LSP state, the core has neither | **Full default** via `hya-tool-loader` (`load_v2`); disable via `bundles.builtin.disable: [hya/coding-extras]` or `--bare` |
+| `bundles/builtin/coding-extras` | `hya/coding-extras` | **Native ABI v2** (`cdylib`) | 7 tools (`ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`; `project_activity` reads the kernel's `HostSessionStore::project_changes`), `lsp-formatter` `NativeService`, `tool.execute.after` + `tool.visibility` `NativeHook`s, and a `NativeBundleApiHandler` (`apis`: `GET /lsp/symbols`); the bundle owns its formatter and LSP state, the core has neither | **Full default** via `hya-tool-loader` (`load_v2`); disable via `bundles.builtin.disable: [hya/coding-extras]` or `--bare` |
 | `bundles/builtin/multi-agent` | `hya/multi-agent` | **Native ABI v2** (`cdylib`) + **TUI v2** | 6 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`, `report`), 3 built-in subagents (`hya-task`, `hya-scout`, `hya-reviewer`), the team supervisor service (`services`) with session fences (`bundle_claim` under `hya/session-fence`) and `bundle_state` checkpoints, one lifecycle `NativeHook` (`hooks`) declaring `hya/multi-agent:spawn`, `ProjectionReducer` (`extensions["hya/multi-agent"]`, observing `hya/agent-channels` mail), `NativeBundleApiHandler` (`apis`: `/members`, `/archive`, `/steer`, the member endpoints), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command | **Full catalog + native ABI v2 + TUI v2** via `hya-tool-loader` & `hya-app`; skipped in `--bare` |
 | `bundles/builtin/network` | `hya/network` | **Native ABI v2** (`cdylib`) | 2 tools (`webfetch`, `websearch`) + `NetworkService` + `ToolVisibility` hook (`config.yml`) | **Full default** via `hya-tool-loader`; disableable for air-gapped operation & skipped in `--bare` |
-| `bundles/builtin/agent-channels` | `hya/agent-channels` | **Native ABI v2** (`cdylib`) + static `channels:` + **TUI v2** | 2 tools (`send`, `list_channel`), `AgentChannelsService` (`services`), `channel://` `UriSchemaHandler` (`schemas`), `unread-mail-steer` `NativeHook` (`hooks`), read-only `BundleApi` (`apis`), `ProjectionReducer`, 2 default channel templates (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 `send`/`list_channel`/`report` renderers + unread mail status badge | **Full default** via `hya-tool-loader` (`load_v2`); skipped in `--bare` |
+| `bundles/builtin/agent-channels` | `hya/agent-channels` | **Native ABI v2** (`cdylib`) + **TUI v2** | 2 tools (`send`, `list_channel`), `AgentChannelsService` (`services`), `channel://` `UriSchemaHandler` (`schemas`), `unread-mail-steer` `NativeHook` (`hooks`), read-only `BundleApi` (`apis`), `ProjectionReducer`, 2 default channel templates as assets (`channels/unit-default.yaml`, `channels/parent-dm-default.yaml`; see [Channel templates](#channel-templates-channelsidyaml-assets)), and `@hya/tui-sdk` v2 `send`/`list_channel`/`report` renderers + unread mail status badge | **Full default** via `hya-tool-loader` (`load_v2`); skipped in `--bare` |
 | `bundles/builtin/compaction` | `hya/compaction` | **Native ABI v2** (`cdylib`) | 1 `Rewriter` (`shake` + `remote`, reads `keep_recent` from its own `config.yml`) + 1 `ProjectionReducer` (`extensions["hya/compaction"]`; eviction notices through `tool_output_overrides`) | Loaded through native bundle registration when enabled; disabled by the bare profile |
 | `bundles/builtin/direct-shell` | `hya/direct-shell` | **Native ABI v2** (`cdylib`, `capabilities: [hooks]`) | the `!` command: a `command.execute.before` `NativeHook` claims a `/v2` shell turn (`command: "!"`) and runs its text as the user's own `bash` call through `HostTurnRunner::run_user_tool_call` | **Full default**; skipped in `--bare`; without it shell turns are refused with `invalid_argument`; bare plus `!` is `profile: bare` with `enable: [hya/direct-shell]` |
 | `bundles/builtin/workspace-files` | `hya/workspace-files` | **Native ABI v2** (`cdylib`) | [Filesystem and Git worktree endpoints](../protocol/README.md#workspace-files-and-worktrees) over `BundleApi` | **Full catalog + native ABI v2**, skipped in `--bare` |
@@ -91,6 +91,8 @@ Optional bundles installed on demand (`hya bundle pack` + `hya bundle install`).
 | Path | Bundle ID | Runtime | Purpose |
 | --- | --- | --- | --- |
 | `bundles/examples/argus-example` | `hya/argus-example` | **Static** | Multi-stage Workflow example with 10 subagents (also included in release archives as a runnable example). |
+| `bundles/examples/cli-driver-example` | `hya/cli-driver-example` | **Native ABI v2** (`cdylib`) | `hya` commands routed to a native driver and to native BundleApi endpoints (see [CLI commands](#cli-commands-cli)). |
+| `bundles/examples/mini-agents` | `example/mini-agents` | **Native ABI v2** (`cdylib`) + **TUI v2** | Replaceability example: a `task` tool and child session built only against `hya-runtime-abi` and `@hya/tui-sdk`; installed, it replaces `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)). |
 
 ---
 
@@ -208,7 +210,6 @@ agents:
   #   hook_refs: [tool.execute.before]
 
 # Advanced capabilities
-channels: []                    # Vertical/unit communication channel policies
 schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native UriSchemaHandler)
 apis: []                        # Custom HTTP/gRPC endpoints (JS process mode OR Native ABI v2 NativeBundleApiHandler)
 permission_modes: []            # Custom permission modes paired with hook/permission.approve
@@ -227,6 +228,10 @@ assets:
   - id: my-flow                 # A Workflow source: id = its `name`, path = workflows/<id>.hya.md
     path: workflows/my-flow.hya.md
 ```
+
+#### Channel templates (`channels/<id>.yaml` assets)
+
+Channel templates are ordinary assets at `channels/<id>.yaml`, declared under `assets:` like any other data file. `hya/agent-channels` reads them: its own templates when it registers, and the templates of the other bundles in a catalog when it compiles that scope's channel policy; it owns their schema and validation. Preparation checks only their paths and digests. A top-level `channels:` manifest key is rejected by name, with a message that points to `channels/<id>.yaml` assets.
 
 Workflow sources are ordinary assets: `hya bundle install` and preparation check only their paths and digests and never compile them. The `hya/workflow` bundle compiles them when it builds its catalog. A source whose `name` differs from its asset `id`, whose path is not `workflows/<id>.hya.md`, that does not compile, or whose stages (or the Agents they can spawn) name an Agent the same bundle does not define shows as an `INVALID:` row in `hya workflow list` and is refused by `info`, `use`, and `run`; the bundle's other Workflows stay usable. The `workflow:` manifest key of earlier releases is an unknown field now.
 
@@ -369,11 +374,12 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
   - `inject`: `always` adds the tool to every agent view whose tool plane offers it; `spawn_rights` adds it only for agents that may spawn someone (non-empty `can_spawn`), and agents without spawn rights never see it, not even through `allow`. A view that already gives the tool's bare name to one of its own resources or aliases keeps that resource.
   - `undeniable: true`: a `resource_view.deny` naming the tool fails bundle loading.
   - Example: `hya/multi-agent`'s `report` declares `"view": { "inject": "always", "undeniable": true }`; `hya/multi-agent`'s `task` declares `"view": { "inject": "spawn_rights" }`.
+- **`file_operations_rule`** (optional string, native tools): replaces the kernel prompt's rule that sends file operations to `bash` in any round that offers this tool. `hya/coding-extras` declares `"Use the file tools, not shell commands, to list, find, and search files"` on `ls`, `glob`, and `find`.
 - **`entrypoint`**:
   - JS (`managed`): `<module-path>#<exported-tool-name>`.
   - JS (`process`): tool name dispatched via JSON-RPC `tool/call`.
   - Native: matches `Tool::name()` registered into `NativeRegistrations::tools` by `hya_native_register_v2`; mismatches fail bundle loading.
-- **Namespacing & overrides:** Third-party and extra tools register under `<namespace>__<name>`. Trusted built-in bundles (`hya/*`) register under canonical unprefixed names (`read`, `grep`, etc.) and use explicit `overrides:` (such as `overrides: hya/bare` on `hya/hashline`). `rewrite` and `todo` remain permanently reserved for `hya-core` ([ADR-0035](../adr/0035-full-mode-follows-the-kernel.md), [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)).
+- **Names & overrides:** A native tool registers under its own name (`Tool::name()`), whatever the bundle's publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>` (`overrides: hya/bare` to replace a standard tool, as `hya/hashline` does for `read`, `write`, `edit`, and `grep`); otherwise the load fails, and load order never decides. Only tools served by a bundle's JS runtime (managed or process) and plugin tools are qualified, as `namespace__local` (the namespace must not be `mcp`, `harness`, or `builtin`), and MCP tools are `mcp__<server>__<local>`. `rewrite` and `todo` remain permanently reserved for `hya-core` ([ADR-0035](../adr/0035-full-mode-follows-the-kernel.md), [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)).
 
 ### 4.2 Hook Descriptor (`hooks/hooks.json` or `hooks/<id>.json`)
 
@@ -421,7 +427,10 @@ The declaring bundle registers the local point name in
 dispatches the point through `HostExtensionRegistry::invoke_hook`. The first
 implementer that answers wins (`null` defers), and a failing implementer is
 skipped. A JSON-RPC process registers the full name in `hooks:` and receives
-`hook/<bundle-id>:<point>`.
+`hook/<bundle-id>:<point>`. The core hook names of earlier releases for these
+points (`goal.evaluate`, `loop.verifier`, `loop.planner`, and
+`loop.should_stop`) are no longer accepted; use `hya/goal:evaluate`,
+`hya/loop:verifier`, `hya/loop:planner`, and `hya/loop:should_stop`.
 
 #### `handler.kind` Targets
 
@@ -492,7 +501,7 @@ resource_view:
 You are a read-only codebase scout. Return concise findings with `path:line` evidence.
 ```
 
-`resource_view.allow` and `advertise` entries must name a resource the agent's plane holds when the view is built; a missing one fails the agent. A `resource_view.deny` entry `harness:tool/<id>` whose `<id>` a first-party bundle manifest declares under `resources.tools`, but which the current composition does not register as a Harness tool (a bundle-local tool of the same name does not count), is satisfied as is, so a deny never requires the first-party bundle that registers its tool: `hya-scout` denies `harness:tool/apply_patch` and resolves with `hya/coding-extras` disabled. Any other deny that names nothing still fails: a misspelt or wrong-case tool name, an absent skill or MCP server, a present resource named by an alias or under the wrong kind, or a malformed reference.
+`resource_view.allow` and `advertise` entries must name a resource the agent's plane holds when the view is built; a missing one fails the agent. A `resource_view.deny` entry `harness:tool/<id>` that no Harness tool answers is satisfied as is when a known bundle declares `<id>` under `resources.tools` (a bundle-local tool of the same name does not count as a Harness tool). Known bundles are every first-party manifest, every installed bundle whether enabled or not, and every bundle in the bound scope's catalog. The agent's own bundle is one of them, so a `harness:` deny of a tool its own bundle declares is satisfied as is, also when that bundle's library registered nothing. So a deny never requires the bundle that registers its tool: `hya-scout` denies `harness:tool/apply_patch` and resolves with `hya/coding-extras` disabled. Any other deny that names nothing still fails: a misspelt or wrong-case tool name, an absent skill or MCP server, a present resource named by an alias or under the wrong kind, or a malformed reference.
 
 ### 4.5 Skill & Command Descriptors
 
@@ -532,7 +541,7 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 
 ### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
 
-All 17 first-party native bundles under `bundles/builtin/` target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` (`load_v2`, `NativeBundleLoader`) per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
+All 17 first-party native bundles under `bundles/builtin/` target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` through the one path every native bundle takes, first-party or installed (`load_native_bundle`), per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
 
 | Exported C symbol | Required | Purpose |
 | --- | --- | --- |
@@ -586,7 +595,7 @@ flowchart TD
     Bare["hya --bare / hya serve --bare / hya exec --bare"] --> BareProfile["Unified SessionEngine (empty built-in bundle set)<br/>8 bare tools + code-mode (no agent()) + hya-bare agent<br/>Zero bundles/builtin/ loaded (optional user/project tiers)"]
 
     Full["hya / hya serve / hya exec (Full Mode)"] --> L1["1. Native Rewriters (bundle registration)<br/>bundles/builtin/compaction"]
-    L1 --> L2["2. Native Tool Plane (hya-tool-loader)<br/>hashline, coding-extras, multi-agent, network, agent-channels"]
+    L1 --> L2["2. Native bundles (hya-tool-loader, one load path)<br/>every enabled first-party native bundle"]
     L2 --> L3["3. Built-in Presets (immutable)<br/>core-agents, core-skills, core-commands"]
     L3 --> L4["4. Built-in Catalogs (hya-app)<br/>multi-agent, agent-channels, plan, goal, loop, workflow, basic-tui-components"]
     L4 --> L5["5. Global Installed Registry<br/>$XDG_DATA_HOME/hya/bundles/registry.sqlite3"]

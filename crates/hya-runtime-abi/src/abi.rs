@@ -190,11 +190,12 @@ impl<E: Display> IntoRegistrationResult for Result<(), E> {
 /// - the ABI v2 domain separator,
 /// - `hya_version::VERSION`, `hya_version::BACKEND_VERSION`, and `hya_version::RUSTC`,
 /// - `std::env::consts::OS` and `std::env::consts::ARCH`,
-/// - `hya_tool::native_bundle::abi_digest_v1()`,
 /// - sizes and alignments of every ABI-crossing context, registration, and trait object type,
-/// - raw source bytes of every `hya-runtime-abi`, `hya-tool-error`, `hya-context`, and
-///   `hya-provider` ABI file (not `state.rs`: [`crate::StateEdit`] edits a bundle's own
-///   reducer state and crosses no boundary).
+/// - raw source bytes of every `hya-runtime-abi` ABI file (not `state.rs`: [`crate::StateEdit`]
+///   edits a bundle's own reducer state and crosses no boundary), of every `hya-tool` file whose
+///   types cross through [`ToolCtx`] ([`hya_tool::tool::NATIVE_ABI_SOURCES`]), and of the
+///   `hya-tool-error` and `hya-context` ABI files,
+/// - the build-time SHA-256 of the `hya-provider` ABI files ([`hya_provider::NATIVE_ABI_DIGEST`]).
 #[must_use]
 pub fn abi_digest_v2() -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -205,7 +206,6 @@ pub fn abi_digest_v2() -> [u8; 32] {
     hash.update(hya_version::RUSTC.as_bytes());
     hash.update(std::env::consts::OS.as_bytes());
     hash.update(std::env::consts::ARCH.as_bytes());
-    hash.update(hya_tool::native_bundle::abi_digest_v1());
 
     record_layout::<NativePluginContext>(&mut hash);
     record_layout::<NativeRegistrations>(&mut hash);
@@ -234,6 +234,9 @@ pub fn abi_digest_v2() -> [u8; 32] {
     hash.update(include_bytes!("host.rs"));
     hash.update(include_bytes!("extensions.rs"));
     hash.update(include_bytes!("abi.rs"));
+    for source in hya_tool::tool::NATIVE_ABI_SOURCES {
+        hash.update(source);
+    }
     hash.update(hya_tool_error::NATIVE_ABI_SOURCE);
     for source in hya_context::NATIVE_ABI_SOURCES {
         hash.update(source);
@@ -249,6 +252,10 @@ fn record_layout<T>(hash: &mut Sha256) {
 
 /// Enter the bundle's Tokio runtime while synchronously polling one native future.
 ///
+/// The callback must poll one future synchronously before returning. The host
+/// runtime and its task-local context remain active; the bundle runtime drives
+/// its own I/O. A failed bundle runtime build falls back to the host handle.
+///
 /// # Safety
 ///
 /// `handle` must point to a live `tokio::runtime::Handle` from the matching
@@ -259,19 +266,40 @@ pub unsafe fn with_runtime_v2(
     callback: unsafe extern "C" fn(*mut libc::c_void),
     state: *mut libc::c_void,
 ) {
-    // SAFETY: shares the exact lockstep Tokio bridge with `hya-tool`.
-    unsafe { hya_tool::native_bundle::with_runtime_v1(handle, callback, state) };
+    static BUNDLE_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let runtime = BUNDLE_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .ok()
+    });
+    if let Some(runtime) = runtime {
+        let _guard = runtime.enter();
+        // SAFETY: caller guarantees `state` is live for this synchronous call.
+        unsafe { callback(state) };
+    } else {
+        // SAFETY: the host passes a live Handle whose ABI was checked before
+        // invoking this export.
+        let handle = unsafe { &*handle.cast::<tokio::runtime::Handle>() };
+        let _guard = handle.enter();
+        // SAFETY: caller guarantees `state` is live for this synchronous call.
+        unsafe { callback(state) };
+    }
 }
 
-/// Adopt the host's process-lifetime deadline cell inside this native bundle.
+/// Adopt the host's run deadline and unbudgeted job registry inside this
+/// native bundle's copy of `hya-tool`; the host calls it once, right after
+/// loading the library.
 ///
 /// # Safety
 ///
 /// `cell` must point to the host's process deadline cell from the matching
-/// lockstep build.
+/// lockstep build; it lives for the process.
 pub unsafe fn share_deadline_v2(cell: *const libc::c_void) {
-    // SAFETY: shares the exact lockstep deadline cell with `hya-tool`.
-    unsafe { hya_tool::native_bundle::share_deadline_v1(cell) };
+    // SAFETY: the checked host passes its 'static cell of the same layout.
+    hya_tool::deadline::adopt(unsafe { &*cell.cast::<hya_tool::deadline::ProcessDeadline>() });
 }
 
 /// Return the host's process-lifetime deadline cell pointer for passing to
@@ -279,7 +307,7 @@ pub unsafe fn share_deadline_v2(cell: *const libc::c_void) {
 #[doc(hidden)]
 #[must_use]
 pub fn deadline_cell_v2() -> *const std::ffi::c_void {
-    hya_tool::native_bundle::deadline_cell_v1()
+    std::ptr::from_ref(hya_tool::deadline::cell()).cast()
 }
 
 /// Export the four unified Lockstep Native ABI v2 symbols for a native bundle.

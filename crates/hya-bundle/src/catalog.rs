@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    Bundle, BundleError, PreparedAgent, PreparedCatalog, PreparedChannelTemplate, PreparedResource,
+    Bundle, BundleError, PreparedAgent, PreparedCatalog, PreparedResource,
     prepare::validate_hook_local_id,
 };
 
@@ -191,15 +191,6 @@ impl BundleCatalog {
             bundle.identity().id.as_str(),
             bundle.agents().get(agent_index)?,
         ))
-    }
-
-    /// All channel templates declared by one bundle, or an empty slice when absent.
-    #[must_use]
-    pub fn channels_for_bundle(&self, bundle_id: &str) -> &[PreparedChannelTemplate] {
-        self.bundles
-            .iter()
-            .find(|bundle| bundle.identity().id == bundle_id)
-            .map_or(&[], |bundle| bundle.channels())
     }
 
     /// All prepared resources of `kind` for `bundle_id`, if that bundle exists.

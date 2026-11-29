@@ -282,6 +282,10 @@ pub struct NativeToolAfterInput {
     pub input: Value,
     /// Tool outcome prior to hook processing.
     pub result: NativeToolResult,
+    /// Whether the host lets an after-hook append notices to this result:
+    /// false for a turn-ending call and the rest of its round, a tool that
+    /// withholds notices, a paged or altered result, and a user shell command.
+    pub notices: bool,
 }
 
 /// Outcome returned by `tool.execute.after` native hooks.

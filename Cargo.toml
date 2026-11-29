@@ -27,6 +27,7 @@ members = [
     "bundles/builtin/provider-grok/native",
     "bundles/builtin/direct-shell/native",
     "bundles/examples/cli-driver-example/native",
+    "bundles/examples/mini-agents/native",
 ]
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 
@@ -52,14 +53,8 @@ hya-hashline = { path = "bundles/builtin/hashline/native" }
 hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
 hya-coding-extras = { path = "bundles/builtin/coding-extras/native" }
 hya-multi-agent-core = { path = "bundles/builtin/multi-agent/native/core" }
-hya-multi-agent = { path = "bundles/builtin/multi-agent/native" }
 hya-agent-channels-core = { path = "bundles/builtin/agent-channels/native/core" }
 hya-agent-channels = { path = "bundles/builtin/agent-channels/native" }
-hya-network = { path = "bundles/builtin/network/native" }
-hya-compaction = { path = "bundles/builtin/compaction/native" }
-hya-plan = { path = "bundles/builtin/plan/native" }
-hya-goal = { path = "bundles/builtin/goal/native" }
-hya-loop = { path = "bundles/builtin/loop/native" }
 hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
 hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
 hya-workflow = { path = "bundles/builtin/workflow/native" }

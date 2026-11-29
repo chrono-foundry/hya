@@ -709,7 +709,7 @@ async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> Ap
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+        support::test_runtime(support::hashline_tools()),
         perm,
         EventBus::default(),
     ));

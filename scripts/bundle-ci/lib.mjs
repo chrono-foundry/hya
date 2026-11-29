@@ -30,10 +30,6 @@ export const CANONICAL_HOOKS = new Set([
   "chat.params",
   "permission.ask",
   "permission.approve",
-  "goal.evaluate",
-  "loop.verifier",
-  "loop.planner",
-  "loop.should_stop",
   "compaction.before",
   "compaction.after",
   "session.start",
@@ -88,7 +84,6 @@ export const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "permission_modes",
   "tui",
   "agents",
-  "channels",
   "workflow",
   "cli",
 ]);

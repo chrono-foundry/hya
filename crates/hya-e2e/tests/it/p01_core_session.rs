@@ -5,7 +5,7 @@
 //! - daemon `serve stop`/`serve start` interrupted-turn & permission-cancel restore + DB URI rejection,
 //! - `hya exec --bare` todo, stdin `-`, `--json` JSONL stream, and `tail-session` parity,
 //! - a direct shell turn (`ShellTurn`) runs `bash` without asking and records its tool append,
-//! - T2.60: the `!` command is `hya/direct-shell`'s: refused when it is disabled or under
+//! - T2.62: the `!` command is `hya/direct-shell`'s: refused when it is disabled or under
 //!   `--bare`, run by a bare profile that enables only it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -819,7 +819,7 @@ async fn direct_shell_turn_runs_bash_without_asking_and_records_tool_append() {
     );
 }
 
-/// T2.60 — the `!` command belongs to `hya/direct-shell`. With the bundle
+/// T2.62 — the `!` command belongs to `hya/direct-shell`. With the bundle
 /// disabled or under `--bare`, a `ShellTurn` is refused with the bundle's name
 /// and runs and records nothing; a bare profile enabling only that bundle runs
 /// it.

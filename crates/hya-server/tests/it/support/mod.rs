@@ -48,7 +48,7 @@ impl AgentFixture {
     pub fn subagent(stable_id: &'static str) -> Self {
         Self {
             stable_id,
-            role: AgentRole::Subagent,
+            role: AgentRole::Child,
             description: None,
             can_spawn: Vec::new(),
             prompt: None,
@@ -249,7 +249,6 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
             extensions: Vec::new(),
             tui: None,
 
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],
@@ -332,6 +331,19 @@ fn bundle_skill_source(bundle: &Bundle) -> Option<RuntimeSource> {
 /// Compaction/title/summary are fixed system subagents (ordinarily unreachable).
 pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
     runtime_with_catalog(tools, &test_agents())
+}
+
+/// `hya/hashline`'s `read`/`write`/`edit`/`grep`, loaded through the production
+/// native path, for fixtures whose scripted turns call those tools.
+pub fn hashline_tools() -> Arc<ToolRegistry> {
+    let tools = ToolRegistry::default();
+    hya_tool_loader::load_native_bundles(
+        &tools,
+        &["hya/hashline"],
+        hya_tool_loader::noop_host_runtime(),
+    )
+    .unwrap();
+    Arc::new(tools)
 }
 
 pub fn tempdir(label: &str) -> PathBuf {

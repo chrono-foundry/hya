@@ -606,7 +606,7 @@ mod admission_tests {
     async fn fixture() -> (crate::AppState, ServerState, Arc<AgentSpec>, SessionId) {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
-            hya_tool_loader::from_tool_families(&[]).snapshot(),
+            hya_tool::ToolRegistry::default().snapshot(),
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         );
         let (permission, _) = PermissionPlane::new(PermissionRules::default());

@@ -207,6 +207,31 @@ assets:
     });
   });
 
+  test("rejects the removed goal.evaluate and loop.* core hook names", () => {
+    for (const id of ["goal.evaluate", "loop.verifier", "loop.planner", "loop.should_stop"]) {
+      withTempDir((dir) => {
+        writeFiles(dir, {
+          "bundle.yaml": `kind: Bundle
+schema_version: 2
+identity:
+  id: acme/legacy-hook
+  version: 1.0.0
+  publisher: acme
+runtime:
+  kind: static
+resources:
+  hooks:
+    - id: ${id}
+      path: hooks/hook.md
+`,
+          "hooks/hook.md": "legacy\n",
+        });
+        const res = validateBundleStatic(dir);
+        expect(res.errors).toContain(`bundle.yaml: unsupported hook id \`${id}\``);
+      });
+    }
+  });
+
   test("rejects reserved namespace, unknown top-level key, and bad version_ref", () => {
     withTempDir((dir) => {
       writeFiles(dir, {
@@ -219,11 +244,14 @@ identity:
   publisher: acme
 namespace: mcp
 unknown_field: 123
+channels: []
 `,
       });
       const res = validateBundleStatic(dir);
       expect(res.ok).toBe(false);
-      expect(res.errors.some((e) => e.includes("unknown top-level key"))).toBe(true);
+      expect(res.errors.some((e) => e.includes("unknown top-level key `unknown_field`"))).toBe(true);
+      // Channel templates are `channels/<id>.yaml` assets now.
+      expect(res.errors.some((e) => e.includes("unknown top-level key `channels`"))).toBe(true);
       expect(res.errors.some((e) => e.includes("version_ref requires identity.version"))).toBe(true);
       expect(res.errors.some((e) => e.includes("invalid or reserved namespace"))).toBe(true);
     });

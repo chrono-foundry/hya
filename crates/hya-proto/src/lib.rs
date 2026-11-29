@@ -19,6 +19,8 @@ pub mod ids;
 pub mod message;
 /// Agent, model, and tool name newtypes plus the model-facing tool schema.
 pub mod model;
+/// Recent activity of a Project's sessions (`ProjectChanges`).
+pub mod project;
 /// Idempotent event-log reducer: `Projection` and session/team view structs.
 pub mod projection;
 /// File snapshot and revert value types (`FilesChanged`, `SessionReverted`).
@@ -44,6 +46,7 @@ pub use message::{
     FinishCause, FinishReason, Message, Part, Role, TokenUsage, ToolPartState, UsagePurpose,
 };
 pub use model::{AgentName, ModelRef, ToolName, ToolSchema};
+pub use project::{ProjectChanges, ProjectFileChange, ProjectSessionChange};
 pub use projection::{
     MessageError, MessageProjection, PROJECTION_REDUCER_VERSION, PartProjection, Projection,
     ProjectionReducer, ProjectionReducerRegistry, SessionArchiveError, SessionProjection,

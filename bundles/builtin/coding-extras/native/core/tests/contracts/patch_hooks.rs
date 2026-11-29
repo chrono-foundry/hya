@@ -99,6 +99,41 @@ async fn apply_patch_add_update_move_delete_permission_and_missing_context() {
 }
 
 #[tokio::test]
+async fn apply_patch_accepts_a_second_root_and_rejects_outside_traversal_and_symlink_escape() {
+    let (one, two, outside) = (tempdir("root1"), tempdir("root2"), tempdir("outside"));
+    let _guards = [&one, &two, &outside].map(|dir| TempDirGuard::new(dir));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, one.join("escape")).unwrap();
+    let tool = crate::coding_extras_registry().get("apply_patch").unwrap();
+    let mut ctx = ctx_with(vec![allow(Action::Edit, "*")], one.clone());
+    ctx.roots = vec![one.clone(), two.clone()];
+    let patch_for = |path: &str| json!({ "patchText": format!("*** Begin Patch\n*** Add File: {path}\n+added\n*** End Patch") });
+
+    let in_two = two.join("added.txt");
+    tool.execute(&ctx, patch_for(&in_two.to_string_lossy()))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&in_two).unwrap(), "added\n");
+
+    let mut escapes = vec![
+        outside.join("added.txt").to_string_lossy().into_owned(),
+        one.join("../escaped.txt").to_string_lossy().into_owned(),
+    ];
+    if cfg!(unix) {
+        escapes.push("escape/added.txt".to_string());
+    }
+    for bad in escapes {
+        let result = tool.execute(&ctx, patch_for(&bad)).await;
+        assert!(
+            matches!(result, Err(ToolError::Input(_))),
+            "{bad}: {result:?}"
+        );
+    }
+    assert!(!outside.join("added.txt").exists());
+    assert!(!one.parent().unwrap().join("escaped.txt").exists());
+}
+
+#[tokio::test]
 async fn apply_patch_formats_before_lsp_and_preserves_bom() {
     let dir = tempdir("patch-fmt-lsp");
     let _guard = TempDirGuard::new(&dir);
@@ -223,7 +258,11 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
     let tool = crate::registry_with_planes(FormatterPlane::default(), lsp)
         .get("lsp")
         .unwrap();
-    let ctx = ctx_in_session(vec![allow(Action::Lsp, "*")], dir.clone(), SessionId::new());
+    let ctx = ctx_in_session(
+        vec![allow(Action::LanguageServer, "*")],
+        dir.clone(),
+        SessionId::new(),
+    );
     let out = tool
         .execute(&ctx, json!({ "operation": "goToDefinition", "filePath": "src/main.rs", "line": 3, "character": 5 }))
         .await
@@ -236,7 +275,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
     assert_eq!((calls[0].line, calls[0].character), (2, 4));
 
     // Disconnected plane reports no server.
-    let no_lsp = ctx_with(vec![allow(Action::Lsp, "*")], dir.clone());
+    let no_lsp = ctx_with(vec![allow(Action::LanguageServer, "*")], dir.clone());
     assert!(matches!(
         unconfigured.execute(&no_lsp, json!({ "operation": "hover", "filePath": "src/main.rs", "line": 1, "character": 1 })).await,
         Err(ToolError::Other(m)) if m == "No LSP server available for this file type."
@@ -254,7 +293,11 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
     )
     .get("lsp")
     .unwrap();
-    let denied_ctx = ctx_in_session(vec![deny(Action::Lsp, "*")], dir, SessionId::new());
+    let denied_ctx = ctx_in_session(
+        vec![deny(Action::LanguageServer, "*")],
+        dir,
+        SessionId::new(),
+    );
     assert!(matches!(
         denied_tool.execute(
             &denied_ctx,
@@ -311,7 +354,7 @@ async fn lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir() {
         .unwrap();
     let ctx = ctx_in_session(
         vec![
-            allow(Action::Lsp, "*"),
+            allow(Action::LanguageServer, "*"),
             allow(Action::ExternalDirectory, "*"),
         ],
         dot.clone(),

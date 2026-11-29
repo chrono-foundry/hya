@@ -11,21 +11,15 @@ use hya_runtime_abi::{
 };
 use serde_json::{Value, json};
 
-use crate::service::{AGENT_CHANNELS_BUNDLE_ID, AgentChannelsService};
+use crate::service::AgentChannelsService;
 
 /// Hook id registered by `hya/agent-channels`.
 pub const UNREAD_MAIL_STEER_HOOK_ID: &str = "unread-mail-steer";
 
-/// Transient-state key the host sets to `true` around after-hooks whose
-/// result takes no further notices: a turn-ending call and the rest of its
-/// round, a call whose tool withholds notices (`wait`) and, for a paged or
-/// altered one, the rest of its round, and user shell commands.
-pub(crate) const STEER_SUPPRESSED_KEY: &str = "steer_suppressed";
-
 /// In-turn unread-mail steer hook running on `HookPoint::ToolExecuteAfter`.
 ///
-/// For any successful tool call where the host has not set the
-/// `steer_suppressed` transient key, checks the session's durable
+/// For any successful tool call whose result the host lets take notices
+/// ([`NativeToolAfterInput::notices`]), checks the session's durable
 /// team inbox past its acknowledged cursor, splices any policy-permitted
 /// `[NEW MAIL]` notice into the tool result, and stages the `mail_consumed`
 /// event with the tool result so both commit in one store transaction. The
@@ -65,21 +59,16 @@ impl NativeHook for UnreadMailSteerHook {
                 result: input.result,
             });
         };
+        if !input.notices {
+            return Ok(NativeToolAfterOutcome::Continue {
+                result: NativeToolResult::Ok { output, time_ms },
+            });
+        }
         let Ok(runtime) = self.service.runtime() else {
             return Ok(NativeToolAfterOutcome::Continue {
                 result: NativeToolResult::Ok { output, time_ms },
             });
         };
-        let suppressed = runtime.bundle_storage().get_transient_state(
-            AGENT_CHANNELS_BUNDLE_ID,
-            input.session,
-            STEER_SUPPRESSED_KEY,
-        )?;
-        if suppressed == Some(Value::Bool(true)) {
-            return Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok { output, time_ms },
-            });
-        }
         if let Some(prepared) =
             AgentChannelsService::prepare_unread_steer(runtime.as_ref(), input.session).await?
         {

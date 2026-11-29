@@ -18,7 +18,7 @@ use tonic::{Response, Status, Streaming};
 use tower::ServiceBuilder;
 use tower::util::BoxCloneService;
 
-use super::connect::{ALPN_H2, ConnectFailed, Tls, connect};
+use super::connect::{ALPN_H2, ConnectFailed, Tls};
 use super::{ClientConfig, ProbeFailure, ProbeFailureKind};
 use crate::link::RelayAddress;
 use crate::proto::relay_client::RelayClient as GeneratedClient;
@@ -45,7 +45,7 @@ pub(crate) type GrpcClient = GeneratedClient<GrpcService>;
 struct CallAbort(CancellationToken);
 
 /// Connect the HTTP/2 channel (TCP, TLS with ALPN `h2`, then h2 or h2c).
-pub(crate) async fn channel(
+pub(crate) async fn connect(
     address: &RelayAddress,
     tls: Option<Tls>,
     config: &ClientConfig,
@@ -73,13 +73,13 @@ pub(crate) async fn channel(
         let target = target.clone();
         let tls = tls.clone();
         async move {
-            connect(&target, tls.as_ref(), ALPN_H2, connect_timeout)
+            super::connect::connect(&target, tls.as_ref(), ALPN_H2, connect_timeout)
                 .await
                 .map(TokioIo::new)
                 .map_err(ConnectFailed)
         }
     });
-    let channel = endpoint
+    let transport = endpoint
         .connect_with_connector(connector)
         .await
         .map_err(|error| connect_failure(&error))?;
@@ -87,7 +87,7 @@ pub(crate) async fn channel(
     let prefix = address.prefix().to_owned();
     let service = ServiceBuilder::new()
         .map_request(move |request: http::Request<tonic::body::Body>| prepare(request, &prefix))
-        .service(channel);
+        .service(transport);
     Ok(BoxCloneService::new(service))
 }
 

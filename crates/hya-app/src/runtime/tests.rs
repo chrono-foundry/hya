@@ -41,6 +41,13 @@ use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio_util::sync::CancellationToken;
 
+/// Every enabled first-party bundle's tools plus the bare tools, through the
+/// production composition path.
+fn full_tools() -> ToolRegistry {
+    compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
+        .expect("first-party tool registry")
+}
+
 fn to_agent_catalog(bundles: BundleCatalog) -> AgentCatalog {
     AgentCatalog::new(Arc::new(bundles)).expect("valid agent catalog")
 }
@@ -266,7 +273,7 @@ async fn review_runtime() -> (BuiltSessionEngine, AgentSpec, SessionId) {
 
 async fn engine_with_catalog(catalog: Arc<AgentCatalog>) -> SessionEngine {
     let runtime = Arc::new(RuntimeRegistry::from_snapshot(
-        hya_tool_loader::builtins().snapshot(),
+        full_tools().snapshot(),
         catalog,
     ));
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
@@ -316,7 +323,6 @@ fn catalog_with_agents(stable_ids: &[&str]) -> Arc<AgentCatalog> {
             mcp: Vec::new(),
             hooks: Vec::new(),
             extensions: Vec::new(),
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],
@@ -338,7 +344,7 @@ fn catalog_with_worker_policy(model_policy: ModelPolicy) -> Arc<AgentCatalog> {
         private: false,
         id: AgentName::new("worker"),
         description: None,
-        role: AgentRole::Subagent,
+        role: AgentRole::Child,
         color: None,
         prompt: Some("worker prompt".to_string()),
         prompt_source: None,
@@ -369,7 +375,6 @@ fn catalog_with_worker_policy(model_policy: ModelPolicy) -> Arc<AgentCatalog> {
         mcp: Vec::new(),
         hooks: Vec::new(),
         extensions: Vec::new(),
-        channels: vec![],
         schemas: vec![],
         process: None,
         apis: vec![],
@@ -478,7 +483,7 @@ fn materialized_bundle(marker: &str) -> Bundle {
             private: false,
             id: AgentName::new("worker"),
             description: None,
-            role: AgentRole::Subagent,
+            role: AgentRole::Child,
             color: None,
             prompt: Some(format!("{marker} worker prompt")),
             prompt_source: None,
@@ -511,7 +516,6 @@ fn materialized_bundle(marker: &str) -> Bundle {
             "runtime",
             "extensions/runtime.js",
         )],
-        channels: vec![],
         schemas: vec![],
         process: None,
         apis: vec![],
@@ -556,7 +560,7 @@ fn disjoint_materialized_bundle(marker: &str) -> Bundle {
             private: false,
             id: AgentName::new("alpha"),
             description: None,
-            role: AgentRole::Subagent,
+            role: AgentRole::Child,
             color: None,
             prompt: Some(format!("{marker} alpha prompt")),
             prompt_source: None,
@@ -577,7 +581,6 @@ fn disjoint_materialized_bundle(marker: &str) -> Bundle {
         mcp: Vec::new(),
         hooks: vec![alpha_hook, beta_hook],
         extensions: vec![alpha_extension, beta_extension],
-        channels: vec![],
         schemas: vec![],
         process: None,
         apis: vec![],
@@ -1644,7 +1647,7 @@ async fn built_engine_lazily_refreshes_installed_catalog_at_root_binding() {
 async fn engine_snapshot_rejects_builder_bypass_and_publishes_deferred_set_atomically() {
     let _env = StableEnvGuard::new();
     let (router, _model) = offline_router(None);
-    let builder = Arc::new(hya_tool_loader::builtins());
+    let builder = Arc::new(full_tools());
     let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
@@ -2272,7 +2275,7 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
     let _env = StableEnvGuard::new();
 
     // 1. Duplicate hook declaration is rejected.
-    let empty_rt = RuntimeRegistry::new(hya_tool_loader::builtins(), catalog_with_agents(&[]));
+    let empty_rt = RuntimeRegistry::new(full_tools(), catalog_with_agents(&[]));
     let empty_binding = empty_rt.bind_turn(&std::env::temp_dir()).unwrap();
     let dup = validate_bundle_sidecar_hooks(
         &empty_binding,
@@ -2306,7 +2309,7 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
     selector.hooks.clear();
     selector.extensions.clear();
     let cross_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[selector, owner]).unwrap(),
         )),
@@ -2326,7 +2329,7 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
     let new_cat = Arc::new(to_agent_catalog(
         BundleCatalog::from_prepared(&disjoint_materialized_bundles("new")).unwrap(),
     ));
-    let disjoint_rt = RuntimeRegistry::new(hya_tool_loader::builtins(), old_cat);
+    let disjoint_rt = RuntimeRegistry::new(full_tools(), old_cat);
     let old_binding = disjoint_rt.bind_turn(&cross_dir).unwrap();
     disjoint_rt.publish_catalog(new_cat).unwrap();
     let alpha_dir = tempdir();
@@ -2357,7 +2360,7 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
     ordered.extensions[1].local_id = "alpha".into();
     ordered.extensions[1].stable_id = "bundle:hya/materialized/extension/alpha".into();
     let ord_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[ordered]).unwrap(),
         )),
@@ -2386,7 +2389,7 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
     lead_bundle.agents[0].resource_view = ResourceView::default();
     lead_bundle.agents[0].hook_refs.clear();
     let scoped_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[lead_bundle, worker_bundle]).unwrap(),
         )),
@@ -2427,7 +2430,7 @@ fn sidecar_materialization_scoping_and_validation_invariants() {
         .push(selected.stable_id.clone());
     skill_bundle.skills = vec![selected.clone(), unselected.clone()];
     let skill_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[skill_bundle]).unwrap(),
         )),
@@ -2486,7 +2489,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let new_cat = Arc::new(to_agent_catalog(
         BundleCatalog::from_prepared(&[new_bundle]).unwrap(),
     ));
-    let rt = RuntimeRegistry::new(hya_tool_loader::builtins(), old_cat);
+    let rt = RuntimeRegistry::new(full_tools(), old_cat);
     let old_binding = rt.bind_turn(&turn_dir).unwrap();
     rt.publish_catalog(new_cat).unwrap();
     let echo = ToolInfo {
@@ -2506,7 +2509,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     let all_tools: Vec<_> = multi.tools.iter().map(|r| r.stable_id.clone()).collect();
     let all_hooks: Vec<_> = multi.hooks.iter().map(|r| r.stable_id.clone()).collect();
     let exact_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[multi.clone()]).unwrap(),
         )),
@@ -2538,7 +2541,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     multi.agents[0].resource_view.allow = all_tools;
     multi.agents[0].hook_refs = all_hooks;
     let ord_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[multi]).unwrap(),
         )),
@@ -2573,7 +2576,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
     hook_only.tools.clear();
     hook_only.agents[0].resource_view = ResourceView::default();
     let ho_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[hook_only]).unwrap(),
         )),
@@ -2595,7 +2598,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
 
     let staging = tempdir();
     let adapter_rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[materialized_tool_bundle("ws-adapter")]).unwrap(),
         )),
@@ -2630,7 +2633,7 @@ async fn bundle_sidecar_lifecycle_staging_cleanup_and_tool_cancellation() {
     let turn_dir = tempdir();
     let staging = tempdir();
     let rt = RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         Arc::new(to_agent_catalog(
             BundleCatalog::from_prepared(&[materialized_tool_bundle("lifecycle")]).unwrap(),
         )),
@@ -2870,7 +2873,7 @@ for line in sys.stdin:
     let catalog = Arc::new(to_agent_catalog(
         BundleCatalog::from_prepared(prepared.bundles()).unwrap(),
     ));
-    let runtime = Arc::new(RuntimeRegistry::new(hya_tool_loader::builtins(), catalog));
+    let runtime = Arc::new(RuntimeRegistry::new(full_tools(), catalog));
     let bundle = &prepared.bundles()[0];
     let process_extension = prepared.bundle_process("test/disjoint-turns");
     let cfg = crate::bundle_config::bundle_config_location(
@@ -3096,7 +3099,7 @@ export default {
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-            Arc::new(RuntimeRegistry::new(hya_tool_loader::builtins(), catalog)),
+            Arc::new(RuntimeRegistry::new(full_tools(), catalog)),
             permission,
             EventBus::default(),
         )
@@ -3211,7 +3214,7 @@ export default {
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        Arc::new(RuntimeRegistry::new(hya_tool_loader::builtins(), catalog)),
+        Arc::new(RuntimeRegistry::new(full_tools(), catalog)),
         permission,
         EventBus::default(),
     )
@@ -3310,7 +3313,7 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
     let (router, _model) = offline_router(None);
     let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        full_tools(),
         builtin_agent_catalog().unwrap(),
     ));
     let engine = Arc::new(

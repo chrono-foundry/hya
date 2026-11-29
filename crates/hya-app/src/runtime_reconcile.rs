@@ -902,7 +902,7 @@ mod tests {
     async fn cancelled_plan_and_ticket_fencing_protect_effective_snapshot() -> anyhow::Result<()> {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
+            hya_tool::ToolRegistry::default(),
             crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
@@ -1019,7 +1019,7 @@ mod tests {
     fn removal_partial_failure_retry_and_candidate_rejection() -> anyhow::Result<()> {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
+            hya_tool::ToolRegistry::default(),
             crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
@@ -1152,7 +1152,7 @@ mod tests {
     fn mixed_mcp_plugin_plan_publishes_complete_sources_and_tracks_digests() -> anyhow::Result<()> {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
+            hya_tool::ToolRegistry::default(),
             crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
@@ -1363,7 +1363,6 @@ mod tests {
             mcp: Vec::new(),
             hooks: Vec::new(),
             extensions: Vec::new(),
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],
@@ -1375,7 +1374,7 @@ mod tests {
             default_agent: None,
         };
         let registry = Arc::new(RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
+            hya_tool::ToolRegistry::default(),
             Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::from_prepared(
                 &[bundle],
             )?))?),

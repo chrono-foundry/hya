@@ -161,7 +161,7 @@ fn approver_runtime(seen: Arc<Mutex<Vec<NativePermissionApproveInput>>>) -> Arc<
     .unwrap();
     let bundles = BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap();
     let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
-    let registry = Arc::new(RuntimeRegistry::new(hya_tool_loader::builtins(), catalog));
+    let registry = Arc::new(RuntimeRegistry::new(support::stand_in_registry(), catalog));
     registry
         .refresh(|c| {
             c.upsert_sources(vec![
@@ -485,14 +485,14 @@ impl Provider for RequestCaptureProvider {
     }
 }
 
-/// Hides `ask_user` from a turn no human can answer, as a bundle's
-/// `tool.visibility` hook would.
-struct HideAskUserWhenAlone;
+/// Hides the human-answer tools (`ask_user`, `plan_exit`) from a turn no
+/// human can answer, as a bundle's `tool.visibility` hook would.
+struct HideHumanAnswerToolsWhenAlone;
 
 #[async_trait]
-impl NativeHook for HideAskUserWhenAlone {
+impl NativeHook for HideHumanAnswerToolsWhenAlone {
     fn id(&self) -> &str {
-        "test.hide-ask-user"
+        "test.hide-human-answer-tools"
     }
 
     fn hook_points(&self) -> &[hya_runtime_abi::HookPoint] {
@@ -507,7 +507,7 @@ impl NativeHook for HideAskUserWhenAlone {
             ToolVisibilityOutcome::Preserve
         } else {
             ToolVisibilityOutcome::Hide {
-                tools: vec!["ask_user".to_string()],
+                tools: vec!["ask_user".to_string(), "plan_exit".to_string()],
             }
         })
     }
@@ -525,12 +525,7 @@ async fn capture_request(
     if !interactive {
         drop(questions);
     }
-    let mut hooks: Vec<Arc<dyn NativeHook>> = vec![Arc::new(HideAskUserWhenAlone)];
-    hooks.extend(
-        hya_tool_loader::load_v2("hya/plan", hya_tool_loader::noop_host_runtime())
-            .unwrap()
-            .hooks,
-    );
+    let hooks: Vec<Arc<dyn NativeHook>> = vec![Arc::new(HideHumanAnswerToolsWhenAlone)];
     let engine = support::engine_with_provider(
         Arc::new(RequestCaptureProvider {
             id: provider_id,
@@ -557,15 +552,14 @@ async fn capture_request(
 
 #[tokio::test]
 async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
-    // 1. Native bundles replace kernel file tools; `bash` stays in `hya/bare`,
-    //    and `rewrite` / `todo` remain kernel-exclusive.
-    let registry = hya_tool_loader::builtins();
+    // 1. The standard registry holds the registry-backed kernel tools as
+    //    `hya/bare`; `rewrite` / `todo` remain kernel-exclusive.
+    let registry = hya_engine::kernel::tools::standard_registry();
     for tool in hya_engine::kernel::tools::builtin() {
         let name = tool.name();
         if [
             hya_engine::kernel::tools::REWRITE,
             hya_engine::kernel::tools::TODO,
-            hya_engine::kernel::tools::BASH,
         ]
         .contains(&name)
         {
@@ -573,7 +567,7 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
         } else {
             assert_eq!(
                 registry.builtin_bundle_origin(name),
-                Some("hya/hashline"),
+                Some("hya/bare"),
                 "{name}"
             );
         }
@@ -760,7 +754,6 @@ fn nested_catalog() -> Arc<AgentCatalog> {
         hooks: Vec::new(),
         extensions: Vec::new(),
         tui: None,
-        channels: vec![],
         schemas: vec![],
         process: None,
         apis: vec![],
@@ -777,7 +770,7 @@ fn nested_catalog() -> Arc<AgentCatalog> {
 }
 
 fn nested_tools() -> ToolRegistry {
-    let tools = hya_tool_loader::builtins();
+    let tools = support::stand_in_registry();
     tools.register(Arc::new(Nester)).unwrap();
     tools.register(Arc::new(Probe)).unwrap();
     tools.register(Arc::new(Stater)).unwrap();
@@ -815,15 +808,7 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
         ]),
     )
     .await
-    .with_hook_list({
-        let mut hooks: Vec<Arc<dyn NativeHook>> = vec![Arc::new(HideAskUserWhenAlone)];
-        hooks.extend(
-            hya_tool_loader::load_v2("hya/plan", hya_tool_loader::noop_host_runtime())
-                .unwrap()
-                .hooks,
-        );
-        hooks
-    });
+    .with_hook_list(vec![Arc::new(HideHumanAnswerToolsWhenAlone)]);
     let session =
         support::create_root_session(&engine, "nesting-agent", "fake", workdir.path()).await;
     engine

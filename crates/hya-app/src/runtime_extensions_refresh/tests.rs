@@ -28,7 +28,7 @@ impl RefreshHarness {
         std::fs::create_dir_all(&root)?;
         std::fs::write(root.join("config.yaml"), "schema_version: 2\nplugins: {}\n")?;
         let registry = Arc::new(RuntimeRegistry::new(
-            hya_tool_loader::builtins(),
+            hya_tool::ToolRegistry::default(),
             crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = Arc::new(RuntimeReconciler::new(registry.clone()));

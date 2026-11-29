@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 hya-version = { workspace = true }
-hya-context = { workspace = true }
 hya-tool-error = { workspace = true }
 hya-proto = { workspace = true }
 image = { workspace = true }
@@ -26,17 +25,3 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 regex = { workspace = true }
 
-[dev-dependencies]
-futures = { workspace = true }
-hya-tool-loader = { workspace = true }
-hya-runtime-abi = { workspace = true }
-
-[[example]]
-name = "replacement_tools"
-path = "tests/fixtures/replacement_tools.rs"
-crate-type = ["cdylib"]
-
-[[example]]
-name = "wrong_abi_tools"
-path = "tests/fixtures/wrong_abi_tools.rs"
-crate-type = ["cdylib"]

@@ -19,36 +19,20 @@ use tokio::sync::{Mutex, OnceCell};
 use crate::bundle_config::BundleConfigResolver;
 use crate::bundle_runtime::source::{bundle_schema_claims, prepared_static_bundle_source};
 
-/// First-party bundles published with the runtime catalog, including workflows,
-/// `hya/core-agents`, `hya/coding-extras`, `hya/multi-agent`,
-/// `hya/agent-channels`, `hya/plan`, `hya/goal`, `hya/loop`, the TUI extension
-/// of the built-in panes, and `hya/workspace-files`.
-const FIRST_PARTY_CATALOG_BUNDLES: [&str; 10] = [
-    "hya/core-agents",
-    "hya/coding-extras",
-    "hya/multi-agent",
-    "hya/agent-channels",
-    "hya/plan",
-    "hya/goal",
-    "hya/loop",
-    "hya/workflow",
-    "hya/basic-tui-components",
-    "hya/workspace-files",
-];
-
 /// Load every enabled, present first-party runtime bundle using the active
 /// `config.yaml` [`hya_bundle::BuiltinBundleSelection`].
 pub fn first_party_catalogs() -> Result<Vec<PreparedCatalog>, CoreError> {
     first_party_catalogs_for(&crate::config::configured_builtin_bundles())
 }
 
-/// Load every enabled, present first-party runtime bundle for `selection` in
-/// deterministic order, skipping disabled or missing built-ins without panicking.
+/// Load every enabled, present first-party bundle the runtime catalog composes
+/// for `selection`, in [`hya_bundle::FIRST_PARTY_BUNDLES`] order, skipping
+/// disabled or missing built-ins without panicking.
 pub fn first_party_catalogs_for(
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<Vec<PreparedCatalog>, CoreError> {
     let mut catalogs = Vec::new();
-    for identity in FIRST_PARTY_CATALOG_BUNDLES {
+    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
         if !selection.is_enabled(identity) {
             continue;
         }
@@ -57,13 +41,53 @@ pub fn first_party_catalogs_for(
         else {
             continue;
         };
-        catalogs.push(
-            PreparedCatalog::decode(loaded.bytes(), loaded.digest()).map_err(|error| {
-                CoreError::Invalid(format!("first-party `{identity}`: {error}"))
-            })?,
-        );
+        let catalog = PreparedCatalog::decode(loaded.bytes(), loaded.digest())
+            .map_err(|error| CoreError::Invalid(format!("first-party `{identity}`: {error}")))?;
+        if catalog.bundles().iter().any(composes_into_catalog) {
+            catalogs.push(catalog);
+        }
     }
     Ok(catalogs)
+}
+
+/// Whether the runtime catalog composes anything of `bundle`: an agent, a
+/// tool, MCP, a hook, a runtime or process extension, a TUI extension, or a
+/// CLI contribution. A bundle of only skills and assets is content the host
+/// reads from its prepared document (`hya/core-skills`, `hya/core-commands`),
+/// so composing it too would register that content twice.
+fn composes_into_catalog(bundle: &Bundle) -> bool {
+    !bundle.agents().is_empty()
+        || !bundle.tools().is_empty()
+        || !bundle.mcp().is_empty()
+        || !bundle.hooks().is_empty()
+        || bundle.runtime().is_some()
+        || bundle.process.is_some()
+        || bundle.tui().is_some()
+        || !bundle.cli().is_empty()
+}
+
+/// Tool ids every known bundle declares under `resources.tools`: each
+/// first-party manifest, enabled or not, and each of `installed` (every
+/// readable registry row, enabled or not). The engine reads them to judge a
+/// `resource_view.deny` of a tool this composition does not register.
+pub(crate) fn known_bundle_tools<'a>(
+    installed: impl IntoIterator<Item = &'a PreparedCatalog>,
+) -> Result<BTreeSet<String>, CoreError> {
+    let mut first_party = Vec::new();
+    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
+        if let Some(catalog) = hya_bundle::first_party_bundle_optional(identity)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?
+        {
+            first_party.push(catalog);
+        }
+    }
+    Ok(first_party
+        .into_iter()
+        .chain(installed)
+        .flat_map(PreparedCatalog::bundles)
+        .flat_map(Bundle::tools)
+        .map(|tool| tool.local_id.clone())
+        .collect())
 }
 
 /// One `(bundle_id, warning)` per bundle left out for a missing prerequisite.
@@ -652,7 +676,9 @@ impl InstalledBundleRefresh {
         let installed = snapshot
             .into_iter()
             .flat_map(|snapshot| snapshot.bundles)
-            .map(|loaded| Arc::new(loaded.prepared));
+            .map(|loaded| Arc::new(loaded.prepared))
+            .collect::<Vec<_>>();
+        let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref))?;
         let first_party = first_party_catalogs_for(&self.builtin_selection)?
             .into_iter()
             .map(Arc::new)
@@ -767,6 +793,7 @@ impl InstalledBundleRefresh {
             watched,
         };
         let static_sources = composition.runtime_sources();
+        runtime.set_known_bundle_tools(known_tools);
         let agent_catalog = Arc::new(
             hya_engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,

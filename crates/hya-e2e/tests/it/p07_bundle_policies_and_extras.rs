@@ -334,10 +334,16 @@ for line in sys.stdin:
 
     let chan_source = BundleSource::new(
         "channel-policy",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            "schema_version: 2\nkind: Bundle\nidentity: { id: acme/channel-policy, version: 1.0.0, publisher: acme }\nchannels:\n  - id: child-dm\n    kind: parent_dm\n    participants: [{ kind: role, role: child }]\n    capabilities: [report, steer, follow_up, resident_mail]\n    scope: vertical\n    retention: team_session\n",
-        )],
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "schema_version: 2\nkind: Bundle\nidentity: { id: acme/channel-policy, version: 1.0.0, publisher: acme }\nassets: [{ id: child-dm, path: channels/child-dm.yaml }]\n",
+            ),
+            SourceFile::new(
+                "channels/child-dm.yaml",
+                "id: child-dm\nkind: parent_dm\nparticipants: [{ kind: role, role: child }]\ncapabilities: [report, steer, follow_up, resident_mail]\nscope: vertical\nretention: team_session\n",
+            ),
+        ],
     );
     install_source(&env, tmp.path(), "channel-policy.hyabundle", &chan_source);
     let first = env.create_session().await.unwrap();

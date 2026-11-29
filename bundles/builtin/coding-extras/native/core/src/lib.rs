@@ -49,7 +49,8 @@ pub use service::{
     BUNDLE_ID, CodingExtrasConfig, CodingExtrasService, CodingExtrasState, SERVICE_ID,
 };
 
-/// Construct the seven coding-extras tools sharing `state`.
+/// Construct the six coding-extras tools sharing `state`; `register_bundle`
+/// adds `project_activity`, which reads the host instead.
 #[must_use]
 pub fn coding_extras_tools(state: Arc<CodingExtrasState>) -> Vec<Arc<dyn Tool>> {
     vec![
@@ -59,7 +60,6 @@ pub fn coding_extras_tools(state: Arc<CodingExtrasState>) -> Vec<Arc<dyn Tool>> 
         Arc::new(apply_patch::ApplyPatchTool::new(Arc::clone(&state))),
         Arc::new(ask_user::AskUserTool),
         Arc::new(lsp_tool::LspTool::new(state)),
-        Arc::new(project_activity::ProjectActivityTool),
     ]
 }
 
@@ -89,6 +89,10 @@ pub fn register_bundle(
     let state = Arc::new(CodingExtrasState::new());
     let runtime = Arc::clone(ctx.runtime());
     out.tools.extend(coding_extras_tools(Arc::clone(&state)));
+    out.tools
+        .push(Arc::new(project_activity::ProjectActivityTool::new(
+            Arc::clone(&runtime),
+        )));
     out.services.push(coding_extras_service(Arc::clone(&state)));
     out.api_handlers
         .push(Arc::new(LspApi::new(Arc::clone(&state))));
@@ -105,8 +109,9 @@ mod tests {
     use async_trait::async_trait;
     use hya_bundle::{Bundle, PreparedAgent};
     use hya_proto::{
-        ActorClaim, AgentName, Envelope, Event, EventSeq, Message, MessageId, ModelRef, Projection,
-        SessionId, ToolCallId,
+        ActorClaim, AgentName, Envelope, Event, EventSeq, Message, MessageId, ModelRef,
+        ProjectChanges, ProjectFileChange, ProjectId, ProjectSessionChange, Projection, SessionId,
+        ToolCallId,
     };
     use hya_runtime_abi::{
         BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
@@ -151,9 +156,33 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct StubHost {
         config: Value,
         workdir: Option<PathBuf>,
+        /// Sessions `session_metadata` answers before `workdir`'s default.
+        sessions: BTreeMap<SessionId, SessionSummaryMeta>,
+        changes: ProjectChanges,
+        busy: Vec<SessionId>,
+    }
+
+    fn meta(
+        session: SessionId,
+        parent: Option<SessionId>,
+        project: Option<ProjectId>,
+    ) -> SessionSummaryMeta {
+        SessionSummaryMeta {
+            session,
+            parent,
+            agent: Some(AgentName::new("build")),
+            model: None,
+            workdir: Some("/p".into()),
+            title: Some(format!("t-{session}")),
+            project,
+            archived: false,
+            metadata: Value::Null,
+            event_count: 1,
+        }
     }
 
     #[async_trait]
@@ -201,6 +230,9 @@ mod tests {
             &self,
             session: SessionId,
         ) -> Result<Option<SessionSummaryMeta>, HostError> {
+            if let Some(meta) = self.sessions.get(&session) {
+                return Ok(Some(meta.clone()));
+            }
             Ok(self.workdir.as_ref().map(|dir| SessionSummaryMeta {
                 session,
                 parent: None,
@@ -219,6 +251,15 @@ mod tests {
             _filter: SessionListFilter,
         ) -> Result<Vec<SessionSummaryMeta>, HostError> {
             Ok(Vec::new())
+        }
+        async fn project_changes(
+            &self,
+            _project: ProjectId,
+            _since_ms: i64,
+            _limit: usize,
+            _exclude: Option<SessionId>,
+        ) -> Result<ProjectChanges, HostError> {
+            Ok(self.changes.clone())
         }
     }
 
@@ -312,8 +353,12 @@ mod tests {
         ) -> Result<bool, HostError> {
             Ok(false)
         }
-        async fn turn_status(&self, _session: SessionId) -> Result<TurnStatus, HostError> {
-            Ok(TurnStatus::Idle)
+        async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
+            Ok(if self.busy.contains(&session) {
+                TurnStatus::Running
+            } else {
+                TurnStatus::Idle
+            })
         }
     }
 
@@ -524,6 +569,7 @@ mod tests {
                 "lsp": false
             }),
             workdir: None,
+            ..StubHost::default()
         });
         service.start(host).await.unwrap();
         let health = service.health().await;
@@ -618,8 +664,8 @@ mod tests {
                 })),
             ));
             let host = Arc::new(StubHost {
-                config: Value::Null,
                 workdir: Some(dir.0.clone()),
+                ..StubHost::default()
             });
             let hook = PostEditHook::new(state, Some(host));
             assert_eq!(hook.hook_points(), &[HookPoint::ToolExecuteAfter]);
@@ -637,6 +683,7 @@ mod tests {
                         output: envelope,
                         time_ms: 5,
                     },
+                    notices: true,
                 })
                 .await
                 .unwrap()
@@ -700,6 +747,7 @@ mod tests {
                     }),
                     time_ms: 1,
                 },
+                notices: true,
             })
             .await
             .unwrap();
@@ -722,6 +770,7 @@ mod tests {
                     }),
                     time_ms: 1,
                 },
+                notices: true,
             })
             .await
             .unwrap();
@@ -804,6 +853,122 @@ mod tests {
         assert_eq!(
             tokio::fs::read_to_string(&target).await.unwrap(),
             "formatted\n"
+        );
+    }
+    /// The `project_activity` output, from the host's project changes, the
+    /// sessions' metadata, and their turn status.
+    #[tokio::test]
+    async fn project_activity_output_shape() {
+        let project = ProjectId::new();
+        let [root, caller, sibling, child, other] = std::array::from_fn(|_| SessionId::new());
+        let host = StubHost {
+            sessions: BTreeMap::from([
+                (root, meta(root, None, Some(project))),
+                (caller, meta(caller, Some(root), Some(project))),
+                (sibling, meta(sibling, Some(root), Some(project))),
+                (child, meta(child, Some(caller), Some(project))),
+                (other, meta(other, None, Some(project))),
+            ]),
+            changes: ProjectChanges {
+                sessions: [root, sibling, child, other, caller]
+                    .into_iter()
+                    .zip([50, 40, 30, 20, 10])
+                    .map(|(session, updated_ms)| ProjectSessionChange {
+                        session,
+                        updated_ms,
+                    })
+                    .collect(),
+                files: vec![
+                    ProjectFileChange {
+                        path: "/p/new".into(),
+                        session: child,
+                        changed_ms: 30,
+                        created: true,
+                    },
+                    ProjectFileChange {
+                        path: "/p/old".into(),
+                        session: sibling,
+                        changed_ms: 20,
+                        created: false,
+                    },
+                ],
+            },
+            busy: vec![sibling],
+            ..StubHost::default()
+        };
+        let tool = project_activity::ProjectActivityTool::new(Arc::new(host));
+        let (permission, _rx) =
+            hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
+        let mut ctx = hya_tool::ToolCtx::new(".".into(), permission, CancellationToken::new());
+        ctx.session = Some(caller);
+
+        let output = tool.execute(&ctx, json!({})).await.unwrap();
+        let row = |session: SessionId, ms: i64, parent: Option<SessionId>, status, relation| {
+            json!({
+                "id": session.to_string(),
+                "agent": "build",
+                "title": format!("t-{session}"),
+                "status": status,
+                "last_activity_ms": ms,
+                "workdir": "/p",
+                "parent": parent.map(|parent| parent.to_string()),
+                "lineage_root": root.to_string(),
+                "relation": relation,
+            })
+        };
+        assert_eq!(
+            output,
+            json!({
+                "title": "Project activity",
+                "sessions": [
+                    row(root, 50, None, "idle", "parent"),
+                    row(sibling, 40, Some(root), "busy", "sibling"),
+                    row(child, 30, Some(caller), "idle", "child"),
+                    {
+                        "id": other.to_string(),
+                        "agent": "build",
+                        "title": format!("t-{other}"),
+                        "status": "idle",
+                        "last_activity_ms": 20,
+                        "workdir": "/p",
+                        "parent": null,
+                        "lineage_root": other.to_string(),
+                        "relation": "unrelated",
+                    },
+                    row(caller, 10, Some(root), "idle", "self"),
+                ],
+                "files": [
+                    {
+                        "path": "/p/new",
+                        "session": child.to_string(),
+                        "last_changed_ms": 30,
+                        "change_kind": "created",
+                    },
+                    {
+                        "path": "/p/old",
+                        "session": sibling.to_string(),
+                        "last_changed_ms": 20,
+                        "change_kind": "changed",
+                    },
+                ],
+                "note": "busy/idle reflects this daemon's live turn state.",
+            })
+        );
+
+        let mut alone = hya_tool::ToolCtx::new(
+            ".".into(),
+            hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default()).0,
+            CancellationToken::new(),
+        );
+        alone.session = Some(SessionId::new());
+        assert_eq!(
+            tool.execute(&alone, json!({})).await.unwrap(),
+            json!({
+                "title": "Project activity",
+                "sessions": [],
+                "files": [],
+                "note": "This session has no Project; activity is empty.",
+            })
         );
     }
 }

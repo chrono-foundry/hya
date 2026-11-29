@@ -382,8 +382,8 @@ pub(crate) fn spawn_frame_hub(st: &ServerState) {
                     Err(RecvError::Closed) => break,
                 },
             };
-            let channel = if source == 0 { &st.frames.frames } else { &st.frames.notices };
-            let _ = channel.send(Arc::new(PublishedFrame {
+            let sender = if source == 0 { &st.frames.frames } else { &st.frames.notices };
+            let _ = sender.send(Arc::new(PublishedFrame {
                 source, index, audience, encoded: SharedFrame::new(frame),
             }));
         }
@@ -726,7 +726,7 @@ mod fanout_tests {
     async fn state() -> crate::AppState {
         let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let runtime = RuntimeRegistry::from_snapshot(
-            hya_tool_loader::from_tool_families(&[]).snapshot(),
+            hya_tool::ToolRegistry::default().snapshot(),
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         );
         let (permission, _asks) = PermissionPlane::new(PermissionRules::default());

@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use hya_proto::{ToolName, ToolSchema};
 use hya_tool::handle::{
-    ArtifactId, ArtifactStore, HandleError, HandleRef, HandleRouter, HandleScheme, Projection,
-    SchemeBinding, SchemeDispatch, SchemeHandler, SchemeReadTool, SchemeRegistry,
-    SchemeRegistryError, SchemeWriteTool,
+    ArtifactId, HandleError, HandleRef, HandleRouter, HandleScheme, Projection, SchemeBinding,
+    SchemeDispatch, SchemeHandler, SchemeReadTool, SchemeRegistry, SchemeRegistryError,
+    SchemeWriteTool,
 };
 use hya_tool::{
     Action, SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError,
@@ -261,90 +261,46 @@ fn handle_router_resolves_spills_projections_local_skills_and_write_targets() {
     }
 }
 
-#[tokio::test]
-async fn read_and_write_tools_resolve_handles_and_preserve_plain_paths() {
+#[test]
+fn context_handles_resolve_artifacts_and_local_payloads() {
     let dir = tempdir("handle-rw");
     let _guard = TempDirGuard::new(&dir);
-    std::fs::write(dir.join("notes.txt"), "plain file\n").unwrap();
-    let store = ArtifactStore::new(dir.join(".hya/tool-output"));
+    let ctx = ctx_with(vec![], dir.clone());
     let handle = format!(
         "artifact://{}",
-        store
+        ctx.artifacts
+            .store(&dir)
             .store("bash", "text/plain", b"one\ntwo\nthree\nfour\n")
             .unwrap()
             .id
     );
-    let ctx = ctx_with(
-        vec![allow(Action::Read, "*"), allow(Action::Edit, "*")],
-        dir.clone(),
-    );
-    let reg = hya_tool_loader::builtins();
-    let (read, write) = (reg.get("read").unwrap(), reg.get("write").unwrap());
+    let router = ctx.handles();
+    let resolve = |text: &str| router.resolve(&text.parse::<HandleRef>().unwrap());
 
-    let out = read
-        .execute(&ctx, json!({ "path": &handle }))
-        .await
-        .unwrap();
-    assert!(
-        out["output"].as_str().unwrap().contains("one")
-            && out["output"].as_str().unwrap().contains("four")
-    );
+    let whole = resolve(&handle).unwrap();
+    assert_eq!(whole.body, "one\ntwo\nthree\nfour\n");
+    assert_eq!(whole.media_type, "text/plain");
+    let head = resolve(&format!("{handle}?head=2")).unwrap().body;
+    assert!(head.contains("two") && !head.contains("four"), "{head}");
+    assert!(matches!(
+        resolve("artifact://does-not-exist"),
+        Err(HandleError::NotFound(_))
+    ));
+    assert!("https://example.com/x".parse::<HandleRef>().is_err());
 
-    let sliced = read
-        .execute(&ctx, json!({ "path": format!("{handle}?head=2") }))
-        .await
-        .unwrap();
-    let stxt = sliced["output"].as_str().unwrap();
-    assert!(stxt.contains("one") && stxt.contains("two") && !stxt.contains("four"));
+    let local: HandleRef = "local://notes/plan.md".parse().unwrap();
+    let target = router.write_target(&local).unwrap();
+    assert!(target.starts_with(dir.join(".hya/local")));
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "step one\nstep two\n").unwrap();
+    assert!(router.resolve(&local).unwrap().body.contains("step two"));
 
-    let plain = read
-        .execute(&ctx, json!({ "path": "notes.txt" }))
-        .await
-        .unwrap();
-    assert!(plain["output"].as_str().unwrap().contains("plain file"));
-
-    assert!(
-        read.execute(&ctx, json!({ "path": "https://example.com/x" }))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("unknown handle scheme")
-    );
-    assert!(
-        read.execute(&ctx, json!({ "path": "artifact://does-not-exist" }))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("artifact://does-not-exist")
-    );
-
-    write
-        .execute(
-            &ctx,
-            json!({ "path": "local://notes/plan.md", "content": "step one\nstep two\n" }),
-        )
-        .await
-        .unwrap();
-    assert!(dir.join(".hya/local/notes/plan.md").exists());
-    let local_out = read
-        .execute(&ctx, json!({ "path": "local://notes/plan.md" }))
-        .await
-        .unwrap();
-    assert!(local_out["output"].as_str().unwrap().contains("step two"));
-
-    let ro_err = write
-        .execute(&ctx, json!({ "path": &handle, "content": "overwrite" }))
-        .await
-        .unwrap_err();
-    assert!(ro_err.to_string().contains("read-only"));
-    assert!(
-        read.execute(&ctx, json!({ "path": &handle }))
-            .await
-            .unwrap()["output"]
-            .as_str()
-            .unwrap()
-            .contains("one")
-    );
+    // Artifacts are immutable captures.
+    assert!(matches!(
+        router.write_target(&handle.parse().unwrap()),
+        Err(HandleError::NotWritable(HandleScheme::Artifact))
+    ));
+    assert_eq!(resolve(&handle).unwrap().body, whole.body);
 }
 
 struct RecordingTool {
@@ -442,13 +398,19 @@ async fn scheme_registry_and_read_write_dispatch() {
         .into_iter()
         .collect(),
     );
-    let builtins = hya_tool_loader::builtins();
-    let read = SchemeReadTool::new(builtins.resolve("read").unwrap().tool, dispatch.clone());
-    let write = SchemeWriteTool::new(builtins.resolve("write").unwrap().tool, dispatch);
+    let inner = |name: &str| {
+        Arc::new(RecordingTool {
+            name: name.into(),
+            body: format!("inner {name}"),
+            seen: Mutex::default(),
+        })
+    };
+    let (inner_read, inner_write) = (inner("read"), inner("write"));
+    let read = SchemeReadTool::new(inner_read.clone(), dispatch.clone());
+    let write = SchemeWriteTool::new(inner_write.clone(), dispatch);
 
     let dir = tempdir("scheme-dispatch");
     let _guard = TempDirGuard::new(&dir);
-    std::fs::write(dir.join("plain.txt"), "ordinary").unwrap();
     let ctx = ctx_with(vec![allow(Action::Read, "*")], dir);
 
     assert_eq!(
@@ -480,19 +442,18 @@ async fn scheme_registry_and_read_write_dispatch() {
         &["kv://bucket/key"]
     );
 
-    // Unregistered scheme & plain path pass through to inner read.
-    assert!(
-        read.execute(&ctx, json!({ "path": "unknown://x/y" }))
+    // Unregistered schemes and plain paths pass through to the inner tools.
+    for path in ["unknown://x/y", "plain.txt"] {
+        assert_eq!(
+            read.execute(&ctx, json!({ "path": path })).await.unwrap()["output"],
+            "inner read"
+        );
+    }
+    assert_eq!(
+        write
+            .execute(&ctx, json!({ "path": "plain.txt", "content": "x" }))
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("unknown handle scheme")
-    );
-    assert!(
-        read.execute(&ctx, json!({ "path": "plain.txt" }))
-            .await
-            .unwrap()
-            .to_string()
-            .contains("ordinary")
+            .unwrap()["output"],
+        "inner write"
     );
 }

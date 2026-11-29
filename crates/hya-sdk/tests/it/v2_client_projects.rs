@@ -17,7 +17,7 @@ use hya_tool::{PermissionPlane, PermissionRules};
 async fn serve() -> String {
     let providers =
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(Vec::new()))));
-    let tools = Arc::new(hya_tool_loader::builtins());
+    let tools = Arc::new(hya_tool::ToolRegistry::default());
     // `hya/core-agents` provides the default `hya-main` agent.
     let core_agents =
         hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");

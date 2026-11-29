@@ -5,10 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use hya_bundle::{
-    ApiMethod, ApiScope, Bundle, BundleCatalog, ChannelCapability, ChannelParticipantRole,
-    PreparedAgent,
-};
+use hya_bundle::{ApiMethod, ApiScope, Bundle, BundleCatalog, PreparedAgent};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, Projection, SessionId,
     ToolCallId,
@@ -36,8 +33,9 @@ use crate::mail::{ChannelKind, ChannelPolicySnapshot, MailEndpoint, MailKind};
 use crate::model::{BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, team_projection};
 use crate::team_reducer::ChannelsTeamReducer;
 use crate::{
-    AgentChannelsBundleApiHandler, AgentChannelsService, ChannelPolicy, ChannelUriSchemaHandler,
-    ListChannelTool, SendTool, UnreadMailSteerHook, append_steer_notice, parse_channel_uri,
+    AgentChannelsBundleApiHandler, AgentChannelsService, ChannelCapability, ChannelParticipantRole,
+    ChannelPolicy, ChannelUriSchemaHandler, ListChannelTool, SendTool, UnreadMailSteerHook,
+    append_steer_notice, parse_channel_uri,
 };
 
 /// One `stage_extension_event` call; the test plays the host's commit.
@@ -1149,7 +1147,12 @@ async fn steer_fixture() -> (Arc<MockHost>, SessionId, String, UnreadMailSteerHo
     (host, root, dm, UnreadMailSteerHook::new(service))
 }
 
-async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool: &str) -> Value {
+async fn after_hook_output(
+    hook: &UnreadMailSteerHook,
+    session: SessionId,
+    tool: &str,
+    notices: bool,
+) -> Value {
     let outcome = hook
         .tool_execute_after(NativeToolAfterInput {
             session,
@@ -1161,6 +1164,7 @@ async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool:
                 output: json!({"output": "done"}),
                 time_ms: 5,
             },
+            notices,
         })
         .await
         .unwrap();
@@ -1177,7 +1181,7 @@ async fn after_hook_output(hook: &UnreadMailSteerHook, session: SessionId, tool:
 async fn steer_hook_stages_ack_and_notifies_after_commit() {
     let (host, root, dm, hook) = steer_fixture().await;
 
-    let output = after_hook_output(&hook, root, "bash").await;
+    let output = after_hook_output(&hook, root, "bash", true).await;
     let text = output["output"].as_str().unwrap();
     assert!(text.contains("[NEW MAIL"), "{text}");
     assert!(text.contains("found root cause"), "{text}");
@@ -1199,18 +1203,10 @@ async fn steer_hook_stages_ack_and_notifies_after_commit() {
 }
 
 #[tokio::test]
-async fn steer_hook_is_silent_when_steer_is_suppressed() {
+async fn steer_hook_is_silent_when_the_host_takes_no_notices() {
     let (host, root, _dm, hook) = steer_fixture().await;
-    host.transient.lock().unwrap().insert(
-        (
-            root,
-            BUNDLE_CHANNELS.to_string(),
-            "steer_suppressed".to_string(),
-        ),
-        Value::Bool(true),
-    );
 
-    let output = after_hook_output(&hook, root, "bash").await;
+    let output = after_hook_output(&hook, root, "bash", false).await;
     assert_eq!(output, json!({"output": "done"}));
     assert!(host.staged.lock().unwrap().is_empty());
     assert!(host.notified.lock().unwrap().is_empty());
@@ -1299,8 +1295,14 @@ fn channel_read_tool_uri_parser_and_policy_helpers() {
         ChannelParticipantRole::UnitLeader
     ));
 
-    // Verify default policy from empty catalog (loads first-party defaults if available).
-    let _ = ChannelPolicy::from_bundle_catalog(&BundleCatalog::from_prepared(&[]).unwrap());
+    // The trusted defaults come from this bundle's own templates.
+    let defaults =
+        ChannelPolicy::from_bundle_catalog(&BundleCatalog::from_prepared(&[]).unwrap()).unwrap();
+    assert!(defaults.allows_unit(
+        ChannelCapability::Send,
+        "build",
+        ChannelParticipantRole::UnitLeader
+    ));
 }
 
 /// A registered root and child with no channels yet.

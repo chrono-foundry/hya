@@ -1059,7 +1059,7 @@ fn append_action(bytes: &mut Vec<u8>, action: Action) {
         Action::WebSearch => 9,
         Action::TodoWrite => 10,
         Action::Skill => 11,
-        Action::Lsp => 12,
+        Action::LanguageServer => 12,
         Action::ExternalDirectory => 13,
     });
 }

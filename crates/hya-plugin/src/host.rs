@@ -27,7 +27,7 @@ use crate::plugin_tool::PluginTool;
 
 mod connection;
 
-const EVENT_CHANNEL_CAP: usize = 256;
+const EVENT_QUEUE_CAP: usize = 256;
 const EVENT_DROP_WARN_EVERY: u64 = 256;
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);

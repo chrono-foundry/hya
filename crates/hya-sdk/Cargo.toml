@@ -23,7 +23,6 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 hya-proto = { workspace = true }
-hya-tool-loader = { workspace = true }
 axum = { workspace = true }
 hya-bundle = { workspace = true }
 hya-engine = { workspace = true }

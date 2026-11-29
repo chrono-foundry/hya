@@ -25,6 +25,8 @@ stateDiagram-v2
     Archived --> ActiveEpisode: Parent sends mail on #DM<br/>agent_restarted(epoch+1) with system prompt + prior Handoff + DM
 ```
 
+The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents), built only against `hya-runtime-abi` and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
+
 ### Key invariants
 
 - **Deterministic handles:** Minted on the team-root log as `main/<type>-<operator>` (e.g. `main/hya-scout-suzuran`).
@@ -41,6 +43,8 @@ Inter-agent mail ([ADR-0016](../adr/0016-channel-communication-plane.md)) is eve
 - **`#DM-{8}`:** Private 1-on-1 pipe between a parent and one direct child, persisted across archive/revive episodes.
 - **`#announce-{8}`:** Broadcast pipe owned by a unit leader (`main` or a depth-1 parent) to all of its live direct children. Siblings cannot discover or message each other sideways.
 - **Exactly-once cursor (`mail_consumed`):** Shared across in-turn `[NEW MAIL]` steering notices (`unread-mail-steer` `NativeHook`), mail-aware `wait` wakes, and `read channel://...` calls (`UriSchemaHandler`), preventing duplicate synthesis turns (`TEAM QUIESCED`) when a parent already read its children's reports during its turn.
+- **When a notice may join a result:** the `unread-mail-steer` hook appends `[NEW MAIL]` only when its `tool.execute.after` input says `notices: true`. The engine sets it `false` for a turn-ending call and the rest of its round, a tool that withholds notices (`Tool::notices`), a paged or altered result, and a user shell command; it keeps no mail state of its own.
+- **Channel templates are bundle assets:** a template is an `assets:` entry at `channels/<id>.yaml`. `hya/agent-channels` owns the template types and validation: it parses its own templates (`unit-default`, `parent-dm-default`) when it registers and the other catalog bundles' templates when it compiles a scope's channel policy. `hya-bundle` has no channel types, and a top-level `channels:` key is rejected.
 
 ---
 

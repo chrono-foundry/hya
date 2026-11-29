@@ -32,8 +32,6 @@ pub mod literal_span;
 pub mod media;
 /// Namespaced tool names (`namespace__local`) and namespaced registration.
 pub mod namespace;
-/// Lockstep native-library ABI for first-party bundles.
-pub mod native_bundle;
 /// Nested tool calls from inside a tool call.
 pub mod nested;
 mod output_cap;
@@ -42,8 +40,6 @@ pub mod path;
 pub mod permission;
 #[cfg(unix)]
 pub mod process_group;
-/// Read-only activity query scoped to the caller's Project.
-pub mod project_activity;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).
 pub mod project_scope;
 mod skill;
@@ -67,10 +63,6 @@ pub use permission::{
     InvocationPolicy, InvocationRule, Mode, PermissionError, PermissionInterceptor,
     PermissionModel, PermissionPlane, PermissionRules, PermissionTarget, RememberScope, Resource,
     Rule, external_directory_grant_matches, glob_match,
-};
-pub use project_activity::{
-    ProjectActivityError, ProjectActivityFile, ProjectActivityPlane, ProjectActivityRequest,
-    ProjectActivityRequestMsg, ProjectActivityResult, ProjectActivitySession,
 };
 pub use project_scope::ProjectScope;
 pub use skill::{

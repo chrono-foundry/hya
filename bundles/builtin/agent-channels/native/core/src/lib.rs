@@ -39,6 +39,8 @@ pub mod service;
 pub mod team_contract;
 /// Reducer observing `hya/multi-agent` roster facts.
 pub mod team_reducer;
+/// Channel templates (`channels/<id>.yaml` assets) and their validation.
+pub mod template;
 /// Model tools: `send` and `list_channel`.
 pub mod tools;
 /// Native `channel://` [`hya_runtime_abi::UriSchemaHandler`].
@@ -60,11 +62,19 @@ pub use service::{
     AGENT_CHANNELS_BUNDLE_ID, AGENT_CHANNELS_SERVICE_ID, AgentChannelsService, InboxSummary,
     PreparedSteerNotice, channel_kind_template, format_steer_notice, host_error_to_tool_error,
 };
+pub use template::{
+    ChannelCapability, ChannelParticipant, ChannelParticipantRole, ChannelRetention, ChannelScope,
+    ChannelTemplate, ChannelTemplateKind,
+};
 pub use tools::{ListChannelTool, SendTool};
 pub use uri::{ChannelUriSchemaHandler, parse_channel_uri};
 
 /// Register all `hya/agent-channels` services, tools, URI handlers, hooks, APIs, and reducers.
-pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) {
+///
+/// # Errors
+/// A malformed or invalid template among this bundle's own `channels/*.yaml`.
+pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) -> Result<(), String> {
+    template::own_templates()?;
     let service = Arc::new(AgentChannelsService::new());
     out.services
         .push(Arc::clone(&service) as Arc<dyn hya_runtime_abi::NativeService>);
@@ -92,6 +102,7 @@ pub fn register_bundle(out: &mut hya_runtime_abi::NativeRegistrations) {
     out.projection_reducers
         .push(Arc::new(team_reducer::ChannelsTeamReducer)
             as Arc<dyn hya_runtime_abi::ProjectionReducer>);
+    Ok(())
 }
 
 #[cfg(test)]

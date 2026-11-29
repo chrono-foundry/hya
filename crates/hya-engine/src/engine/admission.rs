@@ -608,7 +608,7 @@ mod tests {
         let engine = SessionEngine::new(
             store,
             Arc::new(ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool_loader::builtins()),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         );
@@ -683,7 +683,7 @@ mod tests {
         let engine = SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new()),
-            crate::test_support::runtime(hya_tool_loader::builtins()),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         );

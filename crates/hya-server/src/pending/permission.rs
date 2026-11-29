@@ -676,7 +676,7 @@ mod shutdown_order_tests {
             let engine = Arc::new(SessionEngine::new(
                 SessionStore::connect_memory().await.unwrap(),
                 Arc::new(ProviderRouter::new().with(provider.clone())),
-                crate::test_support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+                crate::test_support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
                 permission,
                 EventBus::default(),
             ));

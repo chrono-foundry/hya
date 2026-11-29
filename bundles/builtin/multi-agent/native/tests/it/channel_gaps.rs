@@ -41,12 +41,14 @@ async fn answered(h: &Harness, session: SessionId, text: &str) {
     .await;
 }
 
-fn package(id: &str, manifest: &str) -> hya_bundle::PreparedCatalog {
-    hya_bundle::prepare_package(hya_bundle::BundleSource::new(
-        id,
-        vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)],
-    ))
-    .unwrap()
+fn package(id: &str, manifest: &str, assets: &[(&str, &str)]) -> hya_bundle::PreparedCatalog {
+    let mut files = vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)];
+    files.extend(
+        assets
+            .iter()
+            .map(|(path, content)| hya_bundle::SourceFile::new(*path, *content)),
+    );
+    hya_bundle::prepare_package(hya_bundle::BundleSource::new(id, files)).unwrap()
 }
 
 /// The policy snapshot published when a member's turn is admitted holds
@@ -63,7 +65,11 @@ async fn a_members_channel_policy_holds_until_its_next_turn_is_admitted() {
 
     h.publish_packages(&[package(
         "restriction",
-        "schema_version: 2\nkind: Bundle\nidentity: { id: acme/restrict, version: 1.0.0, publisher: acme }\nagents: [{id: reviewer, role: subagent}]\nchannels:\n  - { id: dm, kind: parent_dm, participants: [{kind: role, role: child}], capabilities: [], scope: vertical, retention: team_session }\n",
+        "schema_version: 2\nkind: Bundle\nidentity: { id: acme/restrict, version: 1.0.0, publisher: acme }\nagents: [{id: reviewer, role: subagent}]\nassets: [{ id: dm, path: channels/dm.yaml }]\n",
+        &[(
+            "channels/dm.yaml",
+            "id: dm\nkind: parent_dm\nparticipants: [{kind: role, role: child}]\ncapabilities: []\nscope: vertical\nretention: team_session\n",
+        )],
     )]);
     let pinned = policy(&h, child);
 
@@ -98,6 +104,7 @@ async fn a_narrow_bundle_member_reads_its_dm_and_reports() {
     h.publish_packages(&[package(
         "coordination",
         "schema_version: 2\nkind: Bundle\nidentity: { id: acme/coordination, version: 1.0.0, publisher: acme }\nagents:\n  - id: scout\n    role: subagent\n    resource_view: { allow: [harness:tool/grep, harness:tool/glob] }\n",
+        &[],
     )]);
     let gate = Arc::new(Gate::default());
     let (child, handle) = h

@@ -559,7 +559,7 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
 
     // Scoping, newest-first order, and last-writer ownership.
     let rows = store
-        .project_activity_files(first.id, since, 200, None)
+        .project_file_changes(first.id, since, 200, None)
         .await
         .unwrap();
     let summary: Vec<_> = rows
@@ -573,7 +573,7 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
 
     // Excluding the last writer falls back to the previous writer.
     let without_b = store
-        .project_activity_files(first.id, since, 200, Some(b))
+        .project_file_changes(first.id, since, 200, Some(b))
         .await
         .unwrap();
     assert!(without_b.iter().all(|row| row.session == a && row.created));
@@ -581,7 +581,7 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
 
     // Since cutoff, limit cap, and session listing since/exclude.
     let recent = store
-        .project_activity_files(first.id, cutoff, 200, None)
+        .project_file_changes(first.id, cutoff, 200, None)
         .await
         .unwrap();
     assert_eq!(
@@ -594,7 +594,7 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
         .unwrap();
     assert_eq!(sessions.iter().map(|s| s.session).collect::<Vec<_>>(), [b]);
     let limited = store
-        .project_activity_files(first.id, 0, 1, None)
+        .project_file_changes(first.id, 0, 1, None)
         .await
         .unwrap();
     assert_eq!(limited.len(), 1);

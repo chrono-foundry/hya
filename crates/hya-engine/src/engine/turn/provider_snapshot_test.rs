@@ -61,7 +61,7 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await?,
         Arc::new(ProviderRouter::new().with(original.clone())),
-        crate::test_support::runtime(hya_tool_loader::from_tool_families(&[])),
+        crate::test_support::runtime(hya_tool::ToolRegistry::default()),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     ));

@@ -982,7 +982,7 @@ async fn catalog_state() -> AppState {
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
+            support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
             perm,
             EventBus::default(),
         )

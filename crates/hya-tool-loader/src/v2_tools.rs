@@ -1,19 +1,17 @@
-//! Registration and descriptor metadata helpers for ABI v2 native tool bundles.
+//! The one load path of a native ABI v2 bundle, first-party or installed:
+//! read the bundle's `resources.tools` descriptors, load its library, and
+//! register the tools it exports under those descriptors.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use hya_bundle::{Bundle, PreparedNativeCapability, first_party_bundle};
+use hya_bundle::{Bundle, PreparedNativeCapability};
 use hya_runtime_abi::{HostRuntime, NativeRegistrations};
 use hya_tool::{AliasVisibility, Tool, ToolPermission, ToolRegistry, ToolViewFlags};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::v2::load_v2;
-
-/// First-party native ABI v2 bundles that export canonical builtin tools via
-/// structured `resources.tools` descriptors.
-pub const NATIVE_V2_TOOL_BUNDLES: [&str; 2] = ["hya/plan", "hya/workflow"];
+use crate::v2::{load_v2, load_v2_from_path};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -22,21 +20,37 @@ enum DescriptorAlias {
     Detailed {
         name: String,
         #[serde(default)]
-        visibility: Option<String>,
+        visibility: Option<AliasVisibility>,
     },
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DescriptorPermission {
+    ReadOnly,
+    Tool,
+    Command,
+    Task,
+    Interactive,
+}
+
+/// The fields of a tool descriptor (`tools/<id>.json` or one entry of
+/// `tools/tools.yaml`) the registry records; hya-bundle validated the rest.
+#[derive(Deserialize)]
 struct ToolDescriptor {
     name: String,
     #[serde(default)]
-    permission: Option<String>,
+    permission: Option<DescriptorPermission>,
     #[serde(default)]
     aliases: Vec<DescriptorAlias>,
     #[serde(default)]
     prompt_hint: Option<String>,
     #[serde(default)]
+    protected: bool,
+    #[serde(default)]
     view: ToolViewFlags,
+    #[serde(default)]
+    file_operations_rule: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -44,177 +58,230 @@ struct ToolDescriptorCollection {
     tools: Vec<ToolDescriptor>,
 }
 
-/// Parsed metadata for one tool declared in an ABI v2 bundle's `resources.tools`.
-#[derive(Clone, Debug)]
-struct V2ToolMetadata {
+/// One tool a bundle declares, with everything its registry entry records.
+struct DeclaredTool {
     name: String,
     permission: ToolPermission,
     aliases: Vec<(String, AliasVisibility)>,
-    prompt_hint: Option<String>,
+    prompt: Option<String>,
+    protected: bool,
     view: ToolViewFlags,
+    /// The bundle whose same-named tool this one replaces (descriptor,
+    /// manifest resource, or bundle-level `overrides`).
+    overrides: Option<String>,
+    /// Replaces the kernel prompt's rule that sends file operations to
+    /// `bash` in a round that offers this tool.
+    file_operations_rule: Option<String>,
 }
 
-fn parse_permission(raw: Option<&str>) -> Result<ToolPermission, String> {
-    match raw.unwrap_or("tool") {
-        "read_only" => Ok(ToolPermission::ReadOnly),
-        "tool" | "interactive" => Ok(ToolPermission::Tool),
-        "command" => Ok(ToolPermission::Command),
-        "task" => Ok(ToolPermission::Task),
-        other => Err(format!("unsupported tool permission `{other}`")),
-    }
-}
-
-#[allow(
-    deprecated,
-    reason = "Support descriptor public alias visibility parsed by hya-bundle"
-)]
-fn parse_aliases(
-    descriptor_aliases: &[DescriptorAlias],
-    resource_aliases: &[String],
-) -> Result<Vec<(String, AliasVisibility)>, String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for entry in descriptor_aliases {
-        let (name, vis) = match entry {
-            DescriptorAlias::Name(name) => (name.clone(), AliasVisibility::Hidden),
-            DescriptorAlias::Detailed { name, visibility } => {
-                let vis = match visibility.as_deref().unwrap_or("hidden") {
-                    "hidden" => AliasVisibility::Hidden,
-                    "public" => AliasVisibility::Public,
-                    other => return Err(format!("invalid alias visibility `{other}`")),
-                };
-                (name.clone(), vis)
-            }
-        };
-        if seen.insert(name.clone()) {
-            out.push((name, vis));
-        }
-    }
-    for alias in resource_aliases {
-        if seen.insert(alias.clone()) {
-            out.push((alias.clone(), AliasVisibility::Hidden));
-        }
-    }
-    Ok(out)
-}
-
-fn parse_bundle_tool_metadata(bundle: &Bundle) -> Result<Vec<V2ToolMetadata>, String> {
-    let mut out = Vec::with_capacity(bundle.tools().len());
+fn declared_tools(bundle: &Bundle) -> Result<Vec<DeclaredTool>, String> {
+    let identity = bundle.identity().id.as_str();
+    let mut declared = Vec::with_capacity(bundle.tools().len());
     for resource in bundle.tools() {
-        let value: Value = if resource.source_path.ends_with(".json") {
+        let path = &resource.source_path;
+        let value: Value = if path.ends_with(".json") {
             serde_json::from_str(&resource.content)
-                .map_err(|e| format!("{}: {e}", resource.source_path))?
+                .map_err(|e| format!("{identity}: {path}: {e}"))?
         } else {
             serde_norway::from_str(&resource.content)
-                .map_err(|e| format!("{}: {e}", resource.source_path))?
+                .map_err(|e| format!("{identity}: {path}: {e}"))?
         };
         let descriptor = if value.get("tools").is_some() {
-            let collection: ToolDescriptorCollection = serde_json::from_value(value)
-                .map_err(|e| format!("{}: {e}", resource.source_path))?;
-            collection
+            serde_json::from_value::<ToolDescriptorCollection>(value)
+                .map_err(|e| format!("{identity}: {path}: {e}"))?
                 .tools
                 .into_iter()
                 .find(|entry| entry.name == resource.local_id)
                 .ok_or_else(|| {
-                    format!(
-                        "{}: missing descriptor entry for `{}`",
-                        resource.source_path, resource.local_id
-                    )
+                    format!("{identity}: {path}: no entry for `{}`", resource.local_id)
                 })?
         } else {
-            serde_json::from_value(value).map_err(|e| format!("{}: {e}", resource.source_path))?
+            serde_json::from_value::<ToolDescriptor>(value)
+                .map_err(|e| format!("{identity}: {path}: {e}"))?
         };
         if descriptor.name != resource.local_id {
             return Err(format!(
-                "{}: descriptor name `{}` differs from resource id `{}`",
-                resource.source_path, descriptor.name, resource.local_id
+                "{identity}: {path} declares `{}` but its resource id is `{}`",
+                descriptor.name, resource.local_id
             ));
         }
-        let permission = parse_permission(descriptor.permission.as_deref())?;
-        let aliases = parse_aliases(&descriptor.aliases, &resource.aliases)?;
-        out.push(V2ToolMetadata {
+        let mut seen = BTreeSet::new();
+        let aliases = descriptor
+            .aliases
+            .into_iter()
+            .map(|alias| match alias {
+                DescriptorAlias::Name(name) => (name, AliasVisibility::Hidden),
+                DescriptorAlias::Detailed { name, visibility } => {
+                    (name, visibility.unwrap_or(AliasVisibility::Hidden))
+                }
+            })
+            .chain(
+                resource
+                    .aliases
+                    .iter()
+                    .map(|alias| (alias.clone(), AliasVisibility::Hidden)),
+            )
+            .filter(|(name, _)| seen.insert(name.clone()))
+            .collect();
+        declared.push(DeclaredTool {
             name: descriptor.name,
-            permission,
+            permission: match descriptor.permission {
+                Some(DescriptorPermission::ReadOnly) => ToolPermission::ReadOnly,
+                Some(DescriptorPermission::Command) => ToolPermission::Command,
+                Some(DescriptorPermission::Task) => ToolPermission::Task,
+                Some(DescriptorPermission::Tool | DescriptorPermission::Interactive) | None => {
+                    ToolPermission::Tool
+                }
+            },
             aliases,
-            prompt_hint: descriptor.prompt_hint,
+            prompt: descriptor.prompt_hint,
+            protected: descriptor.protected,
             view: descriptor.view,
+            overrides: resource
+                .overrides
+                .clone()
+                .or_else(|| bundle.overrides().map(str::to_owned)),
+            file_operations_rule: descriptor.file_operations_rule,
         });
     }
-    Ok(out)
+    Ok(declared)
 }
 
-/// Register every tool exported by an ABI v2 first-party bundle into `registry`,
-/// using the bundle's prepared `resources.tools` descriptors for permissions
-/// and aliases.
+/// The registry origin of `identity`, interned once per process.
+fn origin(identity: &str) -> &'static str {
+    static ORIGINS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut origins = ORIGINS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(origin) = origins.get(identity) {
+        return origin;
+    }
+    let origin: &'static str = Box::leak(identity.to_string().into_boxed_str());
+    origins.insert(origin);
+    origin
+}
+
+/// Register `tools`, which the library of bundle `identity` exported, under
+/// its `declared` descriptors.
 ///
-/// # Errors
-/// Returns a diagnostic string when `identity` cannot be prepared, its
-/// exported tools disagree with its declared `resources.tools`, or a reserved
-/// kernel tool is encountered.
-pub fn register_v2_bundle_tools(
+/// A name another bundle already registered is resolved by `overrides`, never
+/// by load order: exactly one of the two must declare `overrides: <the
+/// other>` (`hya/bare` for a standard tool), and that one's tool is kept.
+fn register_declared(
     registry: &ToolRegistry,
     identity: &str,
-    regs: &NativeRegistrations,
+    declared: Vec<DeclaredTool>,
+    tools: Vec<Arc<dyn Tool>>,
 ) -> Result<(), String> {
-    let catalog = first_party_bundle(identity).map_err(|e| format!("{identity}: {e}"))?;
-    let [bundle] = catalog.bundles() else {
-        return Err(format!("{identity}: expected a single bundle"));
-    };
-    register_bundle_tools(registry, bundle, bundle.identity().id.as_str(), regs)
-}
-
-/// Register `regs.tools` under `bundle`'s tool descriptors; the library must
-/// export exactly the declared tools.
-///
-/// # Errors
-/// The exported and declared tools differ, a descriptor is malformed, or a
-/// tool claims a kernel-exclusive name.
-pub fn register_bundle_tools(
-    registry: &ToolRegistry,
-    bundle: &Bundle,
-    origin: &'static str,
-    regs: &NativeRegistrations,
-) -> Result<(), String> {
-    let identity = bundle.identity().id.as_str();
-    let metadata = parse_bundle_tool_metadata(bundle)?;
-    let expected: BTreeSet<&str> = metadata.iter().map(|m| m.name.as_str()).collect();
-    let actual: BTreeSet<&str> = regs.tools.iter().map(|t| t.name()).collect();
-    if actual != expected {
+    let exported = tools
+        .iter()
+        .map(|tool| tool.name())
+        .collect::<BTreeSet<_>>();
+    let names = declared
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<BTreeSet<_>>();
+    if exported != names || exported.len() != tools.len() {
         return Err(format!(
-            "{identity} native tools differ from declared resources.tools: {actual:?} vs {expected:?}"
+            "{identity} library exports {:?} but its resources.tools declare {names:?}",
+            tools.iter().map(|tool| tool.name()).collect::<Vec<_>>()
         ));
     }
-    if actual.len() != regs.tools.len() {
-        return Err(format!("{identity} library declared duplicate tools"));
-    }
-    let mut by_name: HashMap<&str, Arc<dyn Tool>> = regs
-        .tools
-        .iter()
-        .map(|tool| (tool.name(), Arc::clone(tool)))
-        .collect();
-    for meta in &metadata {
-        let Some(tool) = by_name.remove(meta.name.as_str()) else {
-            return Err(format!(
-                "{identity} declares `{}` without a Rust implementation",
-                meta.name
-            ));
+    // Decide every entry before changing the registry.
+    let mut replaced = BTreeSet::new();
+    let mut kept = Vec::with_capacity(declared.len());
+    for tool in declared {
+        let Some(existing) = registry.resolve(&tool.name) else {
+            kept.push(tool);
+            continue;
         };
-        if hya_tool::is_reserved_kernel_tool(tool.name()) {
+        let owner = registry
+            .builtin_bundle_origin(&tool.name)
+            .filter(|_| existing.tool.name() == tool.name)
+            .ok_or_else(|| {
+                format!(
+                    "{identity}: `{}` is already registered as `{}`",
+                    tool.name,
+                    existing.tool.name()
+                )
+            })?;
+        let ours = tool.overrides.as_deref() == Some(owner);
+        let theirs = registry.declared_override(&tool.name).as_deref() == Some(identity);
+        match (ours, theirs) {
+            (true, false) => {
+                replaced.insert(tool.name.clone());
+                kept.push(tool);
+            }
+            (false, true) => {}
+            _ => {
+                return Err(format!(
+                    "`{}` is exported by both {owner} and {identity}; exactly one must declare \
+                     `overrides: <the other>`",
+                    tool.name
+                ));
+            }
+        }
+    }
+    // One rule per text, naming every kept tool that declares it, in declaration order.
+    let mut file_operations_rules: Vec<(String, Vec<String>)> = Vec::new();
+    for tool in &kept {
+        let Some(text) = &tool.file_operations_rule else {
+            continue;
+        };
+        match file_operations_rules
+            .iter_mut()
+            .find(|(known, _)| known == text)
+        {
+            Some((_, tools)) => tools.push(tool.name.clone()),
+            None => file_operations_rules.push((text.clone(), vec![tool.name.clone()])),
+        }
+    }
+    let mut claimed = kept
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<BTreeSet<_>>();
+    for (alias, _) in kept.iter().flat_map(|tool| &tool.aliases) {
+        let taken = registry
+            .resolve(alias)
+            .is_some_and(|resolved| !replaced.contains(resolved.tool.name()));
+        if hya_tool::is_reserved_kernel_tool(alias) || taken || !claimed.insert(alias.clone()) {
             return Err(format!(
-                "{identity} cannot register kernel-exclusive tool `{}`",
-                tool.name()
+                "{identity}: alias `{alias}` is reserved or already registered"
             ));
         }
+    }
+
+    let origin = origin(identity);
+    for name in &replaced {
+        registry.remove(name);
+    }
+    let mut tools = tools;
+    for tool in kept {
+        let implementation = tools
+            .iter()
+            .position(|exported| exported.name() == tool.name)
+            .map(|index| tools.swap_remove(index))
+            .ok_or_else(|| format!("{identity} exports no `{}`", tool.name))?;
         registry.register_builtin(
-            tool,
-            meta.permission,
-            meta.aliases
+            implementation,
+            tool.permission,
+            tool.aliases
                 .iter()
                 .map(|(alias, visibility)| (alias.as_str(), *visibility)),
             origin,
-            meta.prompt_hint.as_deref(),
+            tool.prompt.as_deref(),
         );
-        registry.set_view_flags(&meta.name, meta.view);
+        registry.set_view_flags(&tool.name, tool.view);
+        if tool.protected {
+            registry.set_protected(&tool.name);
+        }
+        if let Some(target) = &tool.overrides {
+            registry.set_overrides(&tool.name, target);
+        }
+    }
+    for (text, tools) in file_operations_rules {
+        registry.add_file_operations_rule(tools, &text);
     }
     Ok(())
 }
@@ -240,70 +307,255 @@ pub(crate) fn check_declared_providers(
     ))
 }
 
-/// Load an installed (not first-party) native ABI v2 bundle from its prepared
-/// form: stage its packaged library, load it, and register its tools.
+/// Stage the library an installed package carries (`runtime.library`).
+fn packaged_library(bundle: &Bundle, library: &str) -> Result<std::path::PathBuf, String> {
+    let identity = bundle.identity().id.as_str();
+    let resource = bundle
+        .extensions()
+        .iter()
+        .find(|resource| resource.source_path == library && resource.binary_base64.is_some())
+        .ok_or_else(|| format!("{identity}: package carries no library at {library}"))?;
+    let payload = resource
+        .source_bytes()
+        .map_err(|error| format!("{identity}: {error}"))?;
+    let filename = std::path::Path::new(library)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| format!("{identity}: invalid library path {library}"))?;
+    crate::library::stage_library(&payload, filename)
+}
+
+/// Load the native ABI v2 bundle `bundle` and register its tools into
+/// `registry` under its `resources.tools` descriptors, returning its other
+/// registrations (services, hooks, rewriters, APIs, reducers, URI handlers,
+/// drivers, hook points).
+///
+/// A package that carries its library (`runtime.library`) loads that library;
+/// any other bundle loads the lockstep library built beside the executable.
 ///
 /// # Errors
-/// The bundle carries no library, the library fails the ABI check or
-/// registration, or its tools disagree with its descriptors.
-#[cfg(unix)]
-pub fn load_installed_native_bundle(
+/// The library is missing or fails the ABI check or registration, its
+/// exported tools differ from the declared ones, a descriptor is malformed, a
+/// name is kernel-exclusive or already registered, or a name two bundles
+/// export is not settled by exactly one `overrides`.
+pub fn load_native_bundle(
     registry: &ToolRegistry,
     bundle: &Bundle,
     runtime: Arc<dyn HostRuntime>,
 ) -> Result<NativeRegistrations, String> {
     let identity = bundle.identity().id.as_str();
-    let library_path = bundle
+    let declared = declared_tools(bundle)?;
+    let loaded = match bundle
         .runtime()
         .and_then(|runtime| runtime.library.as_deref())
-        .ok_or_else(|| format!("{identity}: native runtime declares no `library`"))?;
-    let library = bundle
-        .extensions()
-        .iter()
-        .find(|resource| resource.source_path == library_path && resource.binary_base64.is_some())
-        .ok_or_else(|| format!("{identity}: package carries no library at {library_path}"))?;
-    let payload = library
-        .source_bytes()
-        .map_err(|error| format!("{identity}: {error}"))?;
-    let filename = std::path::Path::new(library_path)
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| format!("{identity}: invalid library path {library_path}"))?;
-    let path = crate::native_bundle::stage_library(&payload, filename)?;
-    let regs = crate::v2::load_v2_from_path(identity, &path, runtime)
-        .map_err(|error| format!("load {identity}: {error}"))?;
+    {
+        Some(library) => {
+            let staged = packaged_library(bundle, library)?;
+            let loaded = load_v2_from_path(identity, &staged, runtime);
+            crate::library::remove_staged_temp(&staged);
+            loaded
+        }
+        None => load_v2(identity, runtime),
+    };
+    let mut regs = loaded.map_err(|error| format!("load {identity}: {error}"))?;
     check_declared_providers(bundle, &regs)?;
-    // An installed bundle's tools stay registered for the process lifetime.
-    let origin: &'static str = Box::leak(identity.to_string().into_boxed_str());
-    register_bundle_tools(registry, bundle, origin, &regs)?;
+    let tools = std::mem::take(&mut regs.tools);
+    register_declared(registry, identity, declared, tools)?;
     Ok(regs)
 }
 
-/// Load a first-party ABI v2 native tool bundle and register its tools into
-/// `registry`, returning the full [`NativeRegistrations`] (including hooks,
-/// rewriters, services, etc.).
+/// Load an installed (not first-party) native ABI v2 bundle, which must carry
+/// its library, through [`load_native_bundle`].
 ///
 /// # Errors
-/// Returns a diagnostic string if dynamic loading, ABI v2 verification, or
-/// tool registration fails.
-pub fn load_and_register_v2_bundle(
+/// The bundle carries no library, or [`load_native_bundle`] fails.
+pub fn load_installed_native_bundle(
     registry: &ToolRegistry,
-    identity: &str,
+    bundle: &Bundle,
     runtime: Arc<dyn HostRuntime>,
 ) -> Result<NativeRegistrations, String> {
-    let regs = load_v2(identity, runtime).map_err(|error| format!("load {identity}: {error}"))?;
-    register_v2_bundle_tools(registry, identity, &regs)?;
-    Ok(regs)
+    if bundle
+        .runtime()
+        .and_then(|runtime| runtime.library.as_deref())
+        .is_none()
+    {
+        return Err(format!(
+            "{}: native runtime declares no `library`",
+            bundle.identity().id
+        ));
+    }
+    load_native_bundle(registry, bundle, runtime)
 }
 
 #[cfg(test)]
 mod tests {
-    use hya_bundle::{Bundle, BundleError, BundleSource, SourceFile, prepare_package};
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use async_trait::async_trait;
+    use hya_bundle::{BundleError, BundleSource, SourceFile, prepare_package};
+    use hya_proto::{ToolName, ToolSchema};
     use hya_provider::ProviderKindEntry;
     use hya_provider::test_support::stub_protocol;
-    use hya_runtime_abi::NativeRegistrations;
+    use hya_tool::{ToolCtx, ToolError};
 
-    use super::check_declared_providers;
+    struct Named(&'static str);
+
+    #[async_trait]
+    impl Tool for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: ToolName::new(self.0),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                output_schema: None,
+            }
+        }
+        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn declared(json: &str, overrides: Option<&str>) -> DeclaredTool {
+        let descriptor: ToolDescriptor = serde_json::from_str(json).unwrap();
+        DeclaredTool {
+            name: descriptor.name,
+            permission: ToolPermission::ReadOnly,
+            aliases: Vec::new(),
+            prompt: descriptor.prompt_hint,
+            protected: descriptor.protected,
+            view: descriptor.view,
+            overrides: overrides.map(str::to_owned),
+            file_operations_rule: descriptor.file_operations_rule,
+        }
+    }
+
+    fn load(
+        registry: &ToolRegistry,
+        identity: &str,
+        overrides: Option<&str>,
+    ) -> Result<(), String> {
+        register_declared(
+            registry,
+            identity,
+            vec![declared(r#"{ "name": "wait" }"#, overrides)],
+            vec![Arc::new(Named("wait"))],
+        )
+    }
+
+    #[test]
+    fn a_shared_name_needs_exactly_one_override_whatever_the_load_order() {
+        for order in [["acme/base", "acme/better"], ["acme/better", "acme/base"]] {
+            let registry = ToolRegistry::default();
+            for identity in order {
+                let overrides = (identity == "acme/better").then_some("acme/base");
+                load(&registry, identity, overrides).unwrap();
+            }
+            assert_eq!(registry.builtin_bundle_origin("wait"), Some("acme/better"));
+        }
+
+        let none = ToolRegistry::default();
+        load(&none, "acme/base", None).unwrap();
+        let error = load(&none, "acme/other", None).unwrap_err();
+        assert!(error.contains("exactly one must declare"), "{error}");
+
+        // An `overrides:` naming a third bundle settles nothing, in either order.
+        for order in [["acme/base", "acme/better"], ["acme/better", "acme/base"]] {
+            let wrong = ToolRegistry::default();
+            let overrides = |identity| (identity == "acme/better").then_some("acme/third");
+            load(&wrong, order[0], overrides(order[0])).unwrap();
+            let error = load(&wrong, order[1], overrides(order[1])).unwrap_err();
+            assert!(error.contains("exactly one must declare"), "{error}");
+        }
+
+        let both = ToolRegistry::default();
+        load(&both, "acme/base", Some("acme/better")).unwrap();
+        let error = load(&both, "acme/better", Some("acme/base")).unwrap_err();
+        assert!(error.contains("exactly one must declare"), "{error}");
+        assert_eq!(both.builtin_bundle_origin("wait"), Some("acme/base"));
+    }
+
+    #[test]
+    fn a_file_operations_rule_applies_only_while_its_tool_is_registered() {
+        let base = || {
+            (
+                vec![declared(
+                    r#"{ "name": "wait", "file_operations_rule": "Use wait" }"#,
+                    None,
+                )],
+                vec![Arc::new(Named("wait")) as Arc<dyn Tool>],
+            )
+        };
+        // The replaced tool's rule goes with it.
+        let replaced = ToolRegistry::default();
+        let (declared, tools) = base();
+        register_declared(&replaced, "acme/base", declared, tools).unwrap();
+        load(&replaced, "acme/better", Some("acme/base")).unwrap();
+        // A tool that is not kept adds no rule.
+        let skipped = ToolRegistry::default();
+        load(&skipped, "acme/better", Some("acme/base")).unwrap();
+        let (declared, tools) = base();
+        register_declared(&skipped, "acme/base", declared, tools).unwrap();
+        for registry in [replaced, skipped] {
+            assert_eq!(registry.builtin_bundle_origin("wait"), Some("acme/better"));
+            assert_eq!(
+                registry
+                    .snapshot()
+                    .file_operations_rule(|tool| tool == "wait"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_prompt_protected_and_view_reach_the_registry() {
+        let registry = ToolRegistry::default();
+        register_declared(
+            &registry,
+            "acme/files",
+            vec![
+                declared(
+                    r#"{ "name": "peek", "prompt_hint": "peek at a file", "protected": true,
+                         "view": { "inject": "always" } }"#,
+                    Some("hya/bare"),
+                ),
+                declared(
+                    r#"{ "name": "ls", "file_operations_rule": "Use ls, not the shell" }"#,
+                    None,
+                ),
+            ],
+            vec![Arc::new(Named("peek")), Arc::new(Named("ls"))],
+        )
+        .unwrap();
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.prompt_line("peek"), Some("peek at a file"));
+        assert_eq!(snapshot.prompt_line("ls"), None);
+        assert!(snapshot.is_protected("peek"));
+        assert!(!snapshot.is_protected("ls"));
+        assert!(snapshot.view_flags("peek").inject.is_some());
+        assert_eq!(
+            registry.declared_override("peek").as_deref(),
+            Some("hya/bare")
+        );
+        // A descriptor's rule applies to a round that offers its tool.
+        assert_eq!(
+            snapshot.file_operations_rule(|tool| tool == "ls"),
+            Some("Use ls, not the shell")
+        );
+        assert_eq!(snapshot.file_operations_rule(|tool| tool == "peek"), None);
+
+        let error = register_declared(
+            &ToolRegistry::default(),
+            "acme/files",
+            vec![declared(r#"{ "name": "peek" }"#, None)],
+            vec![Arc::new(Named("peek")), Arc::new(Named("extra"))],
+        )
+        .unwrap_err();
+        assert!(error.contains("declare"), "{error}");
+    }
 
     fn native_bundle(capabilities: &str) -> Result<Bundle, BundleError> {
         let manifest = format!(

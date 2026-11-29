@@ -336,19 +336,41 @@ impl BundleRegistry {
     pub async fn enabled_catalogs(
         path: &std::path::Path,
     ) -> Result<Vec<hya_bundle::PreparedCatalog>, BundleRegistryError> {
+        let (catalogs, disabled) = Self::installed_catalogs(path).await?;
+        Ok(catalogs
+            .into_iter()
+            .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id))
+            .collect())
+    }
+
+    /// Catalogs of every readable installed bundle in the registry at `path`,
+    /// enabled or not, and the disabled bundle ids; none when no registry file
+    /// exists.
+    ///
+    /// # Errors
+    /// The registry cannot be opened or read.
+    pub async fn installed_catalogs(
+        path: &std::path::Path,
+    ) -> Result<
+        (
+            Vec<hya_bundle::PreparedCatalog>,
+            std::collections::BTreeSet<String>,
+        ),
+        BundleRegistryError,
+    > {
         if !path.is_file() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), std::collections::BTreeSet::new()));
         }
         let registry = Self::connect(&path.to_string_lossy()).await?;
         let disabled = registry.disabled_bundle_ids().await?;
-        Ok(registry
+        let catalogs = registry
             .snapshot_with_catalogs()
             .await?
             .bundles
             .into_iter()
-            .filter(|loaded| !disabled.contains(&loaded.record.bundle_id))
             .map(|loaded| loaded.prepared)
-            .collect())
+            .collect();
+        Ok((catalogs, disabled))
     }
 
     /// Transactional snapshot of generation + all installed bundle rows.

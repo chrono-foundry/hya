@@ -204,7 +204,7 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
     .unwrap();
 
     let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
-        hya_tool_loader::builtins(),
+        hya_tool::ToolRegistry::default(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let refresh = hya_app::ProjectScopeRefresh::new(Arc::new(

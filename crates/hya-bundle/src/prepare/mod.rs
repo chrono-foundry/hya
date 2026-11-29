@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use hya_proto::AgentName;
 
-use self::decode::{digest_bytes, is_strictly_sorted, set_bundle_digest};
+use self::decode::{digest_bytes, set_bundle_digest};
 use self::extensions::{
     ResolvedRuntime, is_bundle_identity, resolve_runtime, validate_declared_apis,
     validate_declared_permission_modes, validate_declared_schemas, validate_overrides,
@@ -21,9 +21,8 @@ use self::resources::{
 };
 use crate::error::BundleError;
 use crate::model::{
-    AgentRole, Bundle, ChannelParticipantRole, ChannelScope, ChannelTemplateKind, PreparedAgent,
-    PreparedCatalog, PreparedChannelParticipant, PreparedChannelTemplate, PreparedCheck,
-    PreparedResource, PreparedTuiExtension, SPAWN_ANY_AGENT,
+    AgentRole, Bundle, PreparedAgent, PreparedCatalog, PreparedCheck, PreparedResource,
+    PreparedTuiExtension, SPAWN_ANY_AGENT,
 };
 use crate::source::{BundleSource, ParsedSource, SourceTuiExtension};
 pub(crate) use extensions::validate_hook_local_id;
@@ -156,6 +155,14 @@ fn prepare_bundle(
     let bundle_id = manifest.identity.id.clone();
     validate_identity(&bundle_id, &manifest.identity.version)?;
     reject_removed_exposure(&bundle_id, &files, &manifest.assets)?;
+    if manifest.removed_templates.is_some() {
+        return Err(BundleError::RemovedManifestKey {
+            source_name: bundle_id,
+            key: "channels".to_string(),
+            guidance: "list each template as an asset `channels/<id>.yaml` under `assets:`"
+                .to_string(),
+        });
+    }
     let namespace = Some(resolve_namespace(
         &bundle_id,
         &manifest.identity.id,
@@ -249,7 +256,6 @@ fn prepare_bundle(
     for agent in &agents {
         validate_resource_views(&bundle_id, agent, &tools, &skills)?;
     }
-    let channels = prepare_channel_templates(&bundle_id, manifest.channels, &local_agent_ids)?;
     let mut requires = manifest.requires;
     requires.sort();
     requires.dedup();
@@ -266,7 +272,6 @@ fn prepare_bundle(
         digest: String::new(),
         tui,
         agents,
-        channels,
         tools,
         skills,
         commands,
@@ -329,82 +334,6 @@ pub(super) fn validate_relations(
         }
     }
     Ok(())
-}
-
-fn prepare_channel_templates(
-    bundle_id: &str,
-    mut channels: Vec<PreparedChannelTemplate>,
-    local_agent_ids: &BTreeSet<String>,
-) -> Result<Vec<PreparedChannelTemplate>, BundleError> {
-    for channel in &mut channels {
-        channel.participants.sort();
-        channel.capabilities.sort();
-    }
-    channels.sort_by(|left, right| left.id.cmp(&right.id));
-    if !channels_are_canonical(
-        &channels,
-        &local_agent_ids.iter().map(String::as_str).collect(),
-    ) {
-        return Err(BundleError::InvalidManifest {
-            source_name: bundle_id.to_string(),
-            detail: "invalid, duplicate, or unsupported channel template policy".to_string(),
-        });
-    }
-    Ok(channels)
-}
-
-/// Whether `value` is a nonempty local id of ASCII lowercase letters, digits,
-/// hyphens, and underscores.
-fn is_valid_local_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
-        })
-}
-
-fn channels_are_canonical(
-    channels: &[PreparedChannelTemplate],
-    local_agent_ids: &BTreeSet<&str>,
-) -> bool {
-    let mut kinds = BTreeSet::new();
-    is_strictly_sorted(channels.iter().map(|channel| channel.id.as_str()))
-        && channels.iter().all(|channel| {
-            kinds.insert(channel.kind)
-                && is_valid_local_id(&channel.id)
-                && !channel.participants.is_empty()
-                && is_strictly_ordered(&channel.participants)
-                && is_strictly_ordered(&channel.capabilities)
-                && channel
-                    .participants
-                    .iter()
-                    .all(|participant| match participant {
-                        PreparedChannelParticipant::Agent { agent } => {
-                            local_agent_ids.contains(agent.as_str())
-                        }
-                        PreparedChannelParticipant::Role { role } => match channel.kind {
-                            ChannelTemplateKind::Unit => matches!(
-                                role,
-                                ChannelParticipantRole::UnitLeader
-                                    | ChannelParticipantRole::DirectReports
-                            ),
-                            ChannelTemplateKind::ParentDm => {
-                                matches!(
-                                    role,
-                                    ChannelParticipantRole::Parent | ChannelParticipantRole::Child
-                                )
-                            }
-                        },
-                    })
-                && matches!(
-                    (channel.kind, channel.scope),
-                    (ChannelTemplateKind::Unit, ChannelScope::Unit)
-                        | (ChannelTemplateKind::ParentDm, ChannelScope::Vertical)
-                )
-        })
-}
-
-fn is_strictly_ordered<T: Ord>(values: &[T]) -> bool {
-    values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 fn prepare_tui(

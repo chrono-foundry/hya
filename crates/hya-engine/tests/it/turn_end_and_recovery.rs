@@ -411,7 +411,7 @@ async fn engine_with_script() -> (Arc<SessionEngine>, AgentSpec, Arc<ScriptProvi
     let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
     let (engine, agent) = scripted_engine_with_perm(
         provider.clone(),
-        Arc::new(hya_tool_loader::builtins()),
+        Arc::new(support::stand_in_registry()),
         perm,
     )
     .await;
@@ -969,7 +969,7 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
 async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     // 1. Stop interrupts a running tool without recording ToolResult.
     let provider = Arc::new(ScriptProvider::default());
-    let tools = Arc::new(hya_tool_loader::builtins());
+    let tools = Arc::new(support::stand_in_registry());
     tools
         .register(Arc::new(GatedTool {
             release: Notify::new(),
@@ -1016,7 +1016,7 @@ async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     let shell = Arc::new(ShutdownErrorShell {
         entered: Notify::new(),
     });
-    let tools = Arc::new(hya_tool_loader::builtins());
+    let tools = Arc::new(support::stand_in_registry());
     tools.remove("bash");
     tools.register(shell.clone()).unwrap();
     let (perm, _) = PermissionPlane::new(PermissionRules::default());
@@ -1092,7 +1092,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     // 2. Completed tool & shell results survive simultaneous cancellation.
     for shell in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
-        let tools = Arc::new(hya_tool_loader::builtins());
+        let tools = Arc::new(support::stand_in_registry());
         let name = if shell { "bash" } else { "write" };
         tools.remove(name);
         tools.register(Arc::new(WriteAndCancel(name))).unwrap();
@@ -1157,7 +1157,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
 
     // 3. Cancelled in-flight write tool records FilesChanged before MessageFinished.
     let provider = Arc::new(ScriptProvider::default());
-    let tools = Arc::new(hya_tool_loader::builtins());
+    let tools = Arc::new(support::stand_in_registry());
     tools.remove("write");
     let tool = Arc::new(WriteThenWait {
         written: Notify::new(),
@@ -1217,7 +1217,7 @@ async fn permission_pending_user_edit_snapshot_boundary() {
             PermissionPlane::new_with_policy(PermissionRules::default(), policy);
         let (engine, mut agent) = scripted_engine_with_perm(
             provider.clone(),
-            Arc::new(hya_tool_loader::builtins()),
+            Arc::new(support::stand_in_registry()),
             permission,
         )
         .await;
@@ -1484,7 +1484,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         Boundary::Tool,
     ] {
         let dispatches = Arc::new(AtomicUsize::new(0));
-        let tools = hya_tool_loader::builtins();
+        let tools = support::stand_in_registry();
         tools.remove("bash");
         tools
             .register_with_permission(

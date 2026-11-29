@@ -575,12 +575,24 @@ path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
 
 [[scenario]]
 id = "T2.60"
+title = "bare serve and exec start exactly the kernel service set"
+track = "P"
+path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+
+[[scenario]]
+id = "T2.61"
+title = "an installed example bundle replaces hya/multi-agent's task tool and child session under --bare"
+track = "P"
+path = "crates/hya-e2e/tests/it/p06_bundle_lifecycle_and_runtime.rs"
+
+[[scenario]]
+id = "T2.62"
 title = "the `!` command is hya/direct-shell's: shell turns refused when it is disabled or under --bare, run with only it on a bare profile"
 track = "P"
 path = "crates/hya-e2e/tests/it/p01_core_session.rs"
 
 [[scenario]]
-id = "T2.61"
+id = "T2.63"
 title = "bare plus one provider bundle against fake wire streams (Anthropic, Google, Responses, stored Codex OAuth, Grok; disabled bundle leaves its provider unsupported)"
 track = "P"
 path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"

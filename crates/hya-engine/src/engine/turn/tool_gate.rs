@@ -166,9 +166,8 @@ impl TurnToolGate<'_> {
                     };
                     let result = match authorized {
                         Ok(permission) => {
-                            let mut extensions = hya_tool::ExtensionPlanes::new()
-                                .with(engine.project_activity.for_session(session))
-                                .with(agents.clone());
+                            let mut extensions =
+                                hya_tool::ExtensionPlanes::new().with(agents.clone());
                             if let Some(parent) = parent_session {
                                 extensions.insert(hya_tool::ParentSession(parent));
                             }
@@ -272,24 +271,19 @@ impl TurnToolGate<'_> {
                 };
                 let original_native = native.clone();
                 engine.open_staged_events(session);
-                engine.set_mail_steer_suppressed(
-                    session,
-                    // The user's own call has no model round to read a steer
-                    // notice in.
-                    own_call
-                        || ends_turn
-                        || notices != hya_tool::Notices::Allowed
-                        || state.done
-                        || state.defer_notices,
-                );
                 native = apply_tool_execute_after_hooks(
                     tool_hooks.as_deref().unwrap_or(&HookChain::default()),
                     &hook_context,
                     input_for_after.unwrap_or_default(),
                     native,
+                    // The user's own call has no model round to read a notice in.
+                    !(own_call
+                        || ends_turn
+                        || notices != hya_tool::Notices::Allowed
+                        || state.done
+                        || state.defer_notices),
                 )
                 .await;
-                engine.set_mail_steer_suppressed(session, false);
                 staged = engine.take_staged_events(session);
                 hooks_unhealthy = activation_hooks
                     .as_ref()
@@ -351,9 +345,8 @@ impl TurnToolGate<'_> {
                     &engine.artifacts.store(binding.workdir()),
                     tc.name.as_str(),
                 );
-                // Deadline notices ride the same result tail; unread-mail
-                // steering ran through the `hya/agent-channels` NativeHook
-                // during `apply_tool_execute_after_hooks`.
+                // Deadline notices ride the same result tail; after-hooks
+                // appended theirs during `apply_tool_execute_after_hooks`.
                 if !state.done
                     && let Some(deadline) = hya_tool::deadline::current()
                 {
@@ -443,6 +436,7 @@ async fn apply_tool_execute_after_hooks(
     context: &ToolHookContext<'_>,
     input: serde_json::Value,
     result: NativeToolResult,
+    notices: bool,
 ) -> NativeToolResult {
     hooks
         .tool_execute_after(NativeToolAfterInput {
@@ -452,6 +446,7 @@ async fn apply_tool_execute_after_hooks(
             tool: context.tool.to_string(),
             input,
             result,
+            notices,
         })
         .await
 }

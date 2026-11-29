@@ -84,10 +84,6 @@ impl EngineSettings {
         self.config_file.clone().unwrap_or_else(active_config_path)
     }
 
-    fn read_bundle_config_value(&self, bundle_ids: &[&str]) -> Option<serde_norway::Value> {
-        read_bundle_config_for(&self.resolved_config_file(), bundle_ids)
-    }
-
     /// Read a bundle's `config.yml` as a JSON value (`Value::Null` when absent
     /// or unreadable).
     #[must_use]
@@ -123,26 +119,8 @@ impl EngineSettings {
     /// The token-accounting mode: `config.yaml` `context.token_accounting`,
     /// then `HYA_TOKEN_ACCOUNTING` (env wins; an unrecognized value keeps
     /// the file's).
-    ///
-    /// # Errors
-    /// Fails when `hya/compaction`'s `config.yml` still sets `token_accounting`,
-    /// which moved to `config.yaml` `context.token_accounting`.
-    pub(crate) fn token_accounting(&self) -> anyhow::Result<TokenAccountingMode> {
-        let block = if self.file.bundles.builtin.is_enabled("hya/compaction") {
-            self.read_bundle_config_value(&["hya/compaction"])
-                .and_then(|val| decode_bundle_section::<CompactionFile>(&val, Some("compaction")))
-        } else {
-            None
-        };
-        if block
-            .as_ref()
-            .is_some_and(|block| block.token_accounting.is_some())
-        {
-            anyhow::bail!(
-                "`token_accounting` in the `hya/compaction` bundle config.yml moved to config.yaml `context.token_accounting`; move the value there"
-            );
-        }
-        Ok(resolve_token_accounting(self.file.context.as_ref()))
+    pub(crate) fn token_accounting(&self) -> TokenAccountingMode {
+        resolve_token_accounting(self.file.context.as_ref())
     }
 
     pub(crate) fn reasoning(&self) -> Option<ReasoningEffort> {
@@ -267,18 +245,6 @@ pub(crate) fn read_bundle_config_json(config_file: &Path, bundle_id: &str) -> se
         .unwrap_or(serde_json::Value::Null)
 }
 
-fn decode_bundle_section<T: for<'de> Deserialize<'de>>(
-    value: &serde_norway::Value,
-    nested_key: Option<&str>,
-) -> Option<T> {
-    if let Some(key) = nested_key
-        && let Some(nested) = value.get(key)
-    {
-        return serde_norway::from_value(nested.clone()).ok();
-    }
-    serde_norway::from_value(value.clone()).ok()
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct PermissionConfig {
     /// Policy model (`allow` / `default` / `strict` / `danger`).
@@ -312,15 +278,6 @@ impl From<PermissionModeConfig> for Mode {
             PermissionModeConfig::Ask => Self::Ask,
         }
     }
-}
-
-/// The key hya-app reads from the `compaction:` block of `hya/compaction`'s
-/// `config.yml` (the bundle reads its own keys itself).
-#[derive(Debug, Deserialize)]
-pub(crate) struct CompactionFile {
-    /// Moved to `config.yaml` `context.token_accounting`; read only to say so.
-    #[serde(default)]
-    token_accounting: Option<serde_norway::Value>,
 }
 
 /// `context:` block of `config.yaml`.

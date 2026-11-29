@@ -29,6 +29,9 @@ pub(super) struct BindingPlace {
     pub(super) bundle_efforts: Arc<BTreeMap<String, BTreeMap<String, ReasoningEffort>>>,
     /// Native URI schemes the engine's `read` resolves (scheme → description).
     pub(super) uri_schemes: Arc<BTreeMap<String, String>>,
+    /// Tool ids the host's known bundles declare (see
+    /// [`RuntimeRegistry::set_known_bundle_tools`]).
+    pub(super) known_bundle_tools: Arc<BTreeSet<String>>,
     pub(super) resource_selections: resources::ResourceSelections,
 }
 
@@ -41,6 +44,7 @@ impl BindingPlace {
             project_bundle_dirs: Arc::new(BTreeMap::new()),
             bundle_efforts: Arc::new(BTreeMap::new()),
             uri_schemes: Arc::new(BTreeMap::new()),
+            known_bundle_tools: Arc::new(BTreeSet::new()),
             resource_selections: Default::default(),
         })
     }

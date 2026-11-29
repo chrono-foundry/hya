@@ -133,7 +133,7 @@ pub fn test_runtime(
         }
         let role = match role {
             AgentRole::Main => "main",
-            AgentRole::Subagent => "subagent",
+            AgentRole::Child => "subagent",
         };
         let mut manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/app-tests-{stable_id}\n  version: 0.0.0\n  publisher: hya-tests\nagents:\n  - id: {stable_id}\n    role: {role}\n    prompt: prompts/{stable_id}.md\n"

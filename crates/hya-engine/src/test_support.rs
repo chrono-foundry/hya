@@ -9,6 +9,9 @@ use hya_tool::ToolRegistry;
 use crate::RuntimeRegistry;
 use crate::agent_catalog::AgentCatalog;
 
+mod stand_ins;
+pub(crate) use stand_ins::{stand_in_registry, standard_with_stand_ins};
+
 pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
     // `hya-main`, `hya-title`, and the multi-agent workers come from their
     // first-party bundles, so the fixture only has to add the ids these unit
@@ -49,7 +52,6 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
             extensions: Vec::new(),
             tui: None,
 
-            channels: vec![],
             schemas: vec![],
             process: None,
             apis: vec![],
@@ -79,11 +81,25 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
 /// `hya-main` roster).
 pub(crate) fn first_party(ids: &[&str]) -> Vec<Bundle> {
     ids.iter()
-        .flat_map(|id| {
-            let Ok(catalog) = hya_bundle::first_party_bundle(id) else {
-                panic!("first-party {id} must load");
-            };
-            catalog.bundles().to_vec()
-        })
+        .flat_map(|id| first_party_catalog(id).bundles().to_vec())
+        .collect()
+}
+
+/// The prepared catalog of the first-party package `id`.
+pub(crate) fn first_party_catalog(id: &str) -> &'static hya_bundle::PreparedCatalog {
+    let Ok(catalog) = hya_bundle::first_party_bundle(id) else {
+        panic!("first-party {id} must load");
+    };
+    catalog
+}
+
+/// Tool ids every first-party manifest declares, as hya-app hands them to
+/// [`RuntimeRegistry::set_known_bundle_tools`].
+pub(crate) fn first_party_declared_tools() -> std::collections::BTreeSet<String> {
+    hya_bundle::FIRST_PARTY_BUNDLES
+        .iter()
+        .flat_map(|id| first_party_catalog(id).bundles())
+        .flat_map(Bundle::tools)
+        .map(|tool| tool.local_id.clone())
         .collect()
 }

@@ -140,7 +140,7 @@ assets:
 
     assert_eq!(bundle.agents().len(), 1);
     assert_eq!(bundle.agents()[0].id.as_str(), "v2-scout");
-    assert_eq!(bundle.agents()[0].role, AgentRole::Subagent);
+    assert_eq!(bundle.agents()[0].role, AgentRole::Child);
     assert_eq!(
         bundle.agents()[0].prompt_source.as_deref(),
         Some("agents/scout.md")
@@ -628,7 +628,7 @@ agents:
     assert!(prepared.bundle_process("acme/managed").is_none());
     assert_eq!(bundle.tools().len(), 2);
     assert_eq!(bundle.agents()[0].id.as_str(), "claude-helper");
-    assert_eq!(bundle.agents()[0].role, AgentRole::Subagent);
+    assert_eq!(bundle.agents()[0].role, AgentRole::Child);
     let packed = write_public_package(&managed)?;
     assert_eq!(inspect_public_package(&packed)?.digest(), prepared.digest());
 

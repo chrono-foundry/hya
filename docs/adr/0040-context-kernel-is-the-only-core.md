@@ -108,6 +108,52 @@ diagnostic point lets one native bundle report errors about another:
   `INVALID:` row in `hya workflow list` and a refusal in `info`, `use`, and
   `run`; the other sources stay usable.
 
+### Channel templates are assets of their bundle
+
+Channel templates follow the Workflow precedent. A template is an ordinary
+`assets:` entry at `channels/<id>.yaml`; the core has no `channels:` manifest
+key (a manifest that still has one is rejected by name, with a message that
+points to the asset path) and no channel types. `hya/agent-channels` owns the
+template schema and its validation. It parses its own templates when it
+registers, and the templates of the other bundles in a catalog when it
+compiles that scope's channel policy.
+
+### One registration shape
+
+CHR-48 asks for one registration shape. It is met by these facts, without
+converting every source into `NativeRegistrations`:
+
+- every hook source is a `NativeHook` entry in one `HookChain` per point;
+- native bundles, first-party and installed, produce `NativeRegistrations`
+  and are installed by one function (`hya-app/src/native_bundles.rs`) after
+  one load path in `hya-tool-loader`; no bundle id selects another branch;
+- JS bundles enter the same chain as one `PluginHostAdapter` entry of their
+  catalog-scoped `RuntimeSource`, with scope as a property of the entry;
+- the standard tools are kernel primitives, registered by
+  `hya_core::kernel::tools::standard_registry()`.
+
+Converting the JS sources and the kernel tools into `NativeRegistrations`
+would add a conversion layer that nothing consumes (decision 7).
+
+### First-party bundles are data in the core
+
+The core knows the first-party bundles only as data in `hya-bundle`:
+`FIRST_PARTY_BUNDLES` (the identities of the trusted first-party bundles, in load order),
+`FULL_PLANE_BUNDLES` (the bundles whose agents get the full Harness tool
+plane, ADR-0012's provenance rule), and `PRESET_BUNDLES` (the immutable
+trusted presets: no installed or project bundle can take their id, and the
+bundle registry cannot remove or disable them; an installed bundle can
+replace any other first-party bundle by taking its id). No other core code
+branches on a bundle id. Two reads by id remain, `hya/core-skills` and `hya/core-commands`: making
+them generic needs a contribution point for prompt-template commands and
+Harness-scope skills, which is left to a follow-up.
+
+A `resource_view.deny` of `harness:tool/<id>` that no Harness tool answers is
+satisfied when a known bundle declares `<id>` under `resources.tools`. Known
+bundles are every first-party manifest, every installed bundle (enabled or
+not), and every bundle in the bound scope's catalog; `hya-app` hands the set
+to the engine as data. First-party manifests get no rule of their own.
+
 ### Explicit model routes stay in core
 
 A Workflow Stage may name an explicit model route with fallbacks. The turn
@@ -121,11 +167,19 @@ model-fallback path beside the configured chain.
 ## Consequences
 
 - A replacement for any first-party bundle can be written against
-  `hya-runtime-abi` and `@hya/tui-sdk` alone.
+  `hya-runtime-abi` and `@hya/tui-sdk` alone. `hya-runtime-abi` re-exports
+  `hya_proto`, `hya_tool`, and `hya_tool_error` for this.
+  `bundles/examples/mini-agents` is the proof: installed, it replaces
+  `hya/multi-agent`'s `task` tool and child session under `hya --bare`
+  (Track P T2.61).
 - Each moved domain disappears from bare: with a bundle disabled, none of its
   services, tools, hooks, URI schemes, or CLI commands exist.
 - The Native ABI changes in lockstep while the host contract loses its
-  domain methods; `abi_digest_v2` changes with it.
+  domain methods; `abi_digest_v2` changes with it. It hashes the `hya-tool`
+  sources whose types cross the boundary directly
+  (`hya_tool::tool::NATIVE_ABI_SOURCES`), no longer through the v1 digest.
+- Core crate tests (R0 and R1) load no first-party bundle library; tests of a
+  bundle's behaviour live in that bundle's crate or in Track P.
 - Users who relied on install-time Workflow validation see Workflow errors
   later: a broken source in another bundle shows as an `INVALID:` row in
   `hya workflow list` (and is refused by `info`, `use`, and `run`), and a

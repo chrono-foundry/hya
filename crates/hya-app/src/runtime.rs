@@ -27,8 +27,8 @@ use hya_provider::{
 };
 use hya_store::SessionStore;
 use hya_tool::{
-    Action, AliasVisibility, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel,
-    PermissionPlane, PermissionRules, QuestionRequest, Rule, ToolPermission, ToolRegistry,
+    Action, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel, PermissionPlane,
+    PermissionRules, QuestionRequest, Rule, ToolRegistry,
 };
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -69,37 +69,13 @@ pub fn builtin_agent_catalog_for(
     Ok(Arc::new(catalog))
 }
 
-/// Register the six registry-backed standard `hya-bare` primitives (`read`,
-/// `write`, `edit`, `bash`, `grep`, `skill`) whenever an overriding tool-family
-/// bundle has not already registered them. `todo` and `rewrite` remain
-/// permanently kernel-exclusive and are never registered in [`ToolRegistry`].
-fn register_missing_bare_tools(registry: &hya_tool::ToolRegistry) {
-    for tool in hya_core::kernel::tools::bare_tools() {
-        let name = tool.name();
-        if hya_core::kernel::tools::is_reserved(name) || registry.resolve(name).is_some() {
-            continue;
-        }
-        let (permission, aliases): (ToolPermission, &[(&str, AliasVisibility)]) = match name {
-            "read" | "grep" | "skill" => (ToolPermission::ReadOnly, &[]),
-            "bash" => (
-                ToolPermission::Command,
-                &[("shell", AliasVisibility::Hidden)],
-            ),
-            _ => (ToolPermission::Tool, &[]),
-        };
-        registry.register_builtin(tool, permission, aliases.iter().copied(), "hya/bare", None);
-    }
-}
-
 /// Standalone [`hya_tool::ToolRegistry`] containing the six registry-backed
 /// standard `hya-bare` tools (`read`, `write`, `edit`, `bash`, `grep`, `skill`).
 /// Combined with the two kernel-exclusive primitives (`todo`, `rewrite`), this
 /// forms the complete 8-tool `hya-bare` surface (ADR-0039).
 #[must_use]
 pub fn bare_tool_registry() -> hya_tool::ToolRegistry {
-    let registry = hya_tool::ToolRegistry::default();
-    register_missing_bare_tools(&registry);
-    registry
+    hya_core::kernel::tools::standard_registry()
 }
 
 /// Host identity sent to plugins during `initialize` (`name` + crate version).
@@ -871,12 +847,11 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
 
 /// Compose the built-in [`ToolRegistry`] for `selection` (`config.yaml` -> `bundles.builtin`).
 ///
-/// Enabled native bundles load first (`hya/hashline` and `hya/coding-extras`
-/// via ABI v2 overriding `hya/bare`'s standard `read`/`write`/`edit`/`grep`,
-/// plus any enabled transitional tool families). Any non-kernel-exclusive
-/// `hya/bare` standard primitive (`read`, `write`, `edit`, `bash`, `grep`,
-/// `skill`) not overridden by an enabled bundle is registered from `hya-core`
-/// with origin `"hya/bare"`.
+/// The non-kernel-exclusive `hya/bare` standard primitives (`read`, `write`,
+/// `edit`, `bash`, `grep`, `skill`) register first from `hya-core` with origin
+/// `"hya/bare"`; enabled native bundles then load over them through the same
+/// path as installed ones, so one replaces a standard tool only by declaring
+/// `overrides: hya/bare` (`hya/hashline`'s `read`/`write`/`edit`/`grep`).
 ///
 /// Kernel-exclusive primitives (`todo`, `rewrite`) are never registered into
 /// [`ToolRegistry`] and remain permanently owned by the kernel loop.
@@ -887,11 +862,12 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
 pub fn compose_builtin_tool_registry(
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<ToolRegistry, String> {
-    let (registry, _) = hya_tool_loader::load_native_bundles(
+    let registry = hya_core::kernel::tools::standard_registry();
+    hya_tool_loader::load_native_bundles(
+        &registry,
         &enabled_native_bundles(selection),
         hya_tool_loader::noop_host_runtime(),
     )?;
-    register_missing_bare_tools(&registry);
     Ok(registry)
 }
 
@@ -933,33 +909,40 @@ async fn build_session_engine_with_mcp_defer(
     ));
     let host_runtime: Arc<dyn hya_runtime_abi::HostRuntime> = app_host_runtime.clone();
     let native_ids = enabled_native_bundles(&builtins);
-    let (registry, native_regs) =
-        match hya_tool_loader::load_native_bundles(&native_ids, Arc::clone(&host_runtime)) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                store.release_runtime_owner(owner_run_id)?;
-                return Err(anyhow::anyhow!("load native bundles: {error}"));
-            }
-        };
-    register_missing_bare_tools(&registry);
+    let registry = hya_core::kernel::tools::standard_registry();
+    let native_regs = match hya_tool_loader::load_native_bundles(
+        &registry,
+        &native_ids,
+        Arc::clone(&host_runtime),
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            store.release_runtime_owner(owner_run_id)?;
+            return Err(anyhow::anyhow!("load native bundles: {error}"));
+        }
+    };
     let mut native = crate::native_bundles::NativeInstall::default();
     for (bundle_id, regs) in native_regs {
         native.add(&app_host_runtime, &bundle_id, regs);
     }
     // Installed native bundles load the same way as first-party ones
     // (`--pure` loads no installed extensions).
-    let installed = if options.pure {
-        Vec::new()
+    let (installed, disabled) = if options.pure {
+        Default::default()
     } else {
-        crate::bundle_registry::BundleRegistry::enabled_catalogs(
+        crate::bundle_registry::BundleRegistry::installed_catalogs(
             &crate::installed_bundle_refresh::bundle_registry_path(),
         )
         .await
         .context("read installed bundles")?
     };
+    let known_bundle_tools = crate::installed_bundle_refresh::known_bundle_tools(&installed)?;
     let installed = match crate::installed_bundle_refresh::retain_satisfied(
         &builtins,
-        installed.iter().collect(),
+        installed
+            .iter()
+            .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id))
+            .collect(),
     ) {
         Ok((kept, unsatisfied)) => {
             for (bundle_id, warning) in unsatisfied {
@@ -1030,6 +1013,7 @@ async fn build_session_engine_with_mcp_defer(
         runtime_registry.with_skill_discovery(hya_engine::skill_catalog::discover_native, Vec::new)
     };
     let runtime = Arc::new(runtime_registry.with_pure_skills(options.pure));
+    runtime.set_known_bundle_tools(known_bundle_tools);
     if !static_sources.is_empty() {
         runtime.refresh(|candidate| {
             candidate.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)
@@ -1075,7 +1059,7 @@ async fn build_session_engine_with_mcp_defer(
     let sidecar_environment = Arc::new(BundleSidecarEnvironment::production(
         lifecycle.io_tasks.clone(),
     ));
-    let token_accounting = settings.token_accounting()?;
+    let token_accounting = settings.token_accounting();
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
         .with_rewriters(std::mem::take(&mut native.registrations.rewriters));
     let engine_builder = engine
@@ -1157,11 +1141,14 @@ async fn build_session_engine_with_mcp_defer(
             .context("plan deferred MCP reconciliation")?;
         let reconciler_bg = reconciler.clone();
         let stop = lifecycle.stop.clone();
-        lifecycle.tasks.spawn(async move {
-            if let Err(error) = reconciler_bg.reconcile_plan(deferred_plan, stop).await {
-                eprintln!("hya: MCP runtime refresh rejected ({error})");
-            }
-        });
+        spawn_service(
+            "mcp_reconcile",
+            lifecycle.tasks.track_future(async move {
+                if let Err(error) = reconciler_bg.reconcile_plan(deferred_plan, stop).await {
+                    eprintln!("hya: MCP runtime refresh rejected ({error})");
+                }
+            }),
+        );
     } else {
         let mut desired = plugin_desired;
         desired.extend(mcp_desired);
@@ -1188,11 +1175,14 @@ async fn build_session_engine_with_mcp_defer(
     let native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]> = started_services.into();
     // Release idle Project scopes (and their plugin/bundle processes) even
     // when nothing binds.
-    lifecycle.tasks.spawn(run_catalog_scope_sweeper(
-        Arc::downgrade(&engine),
-        lifecycle.stop.clone(),
-        CATALOG_SCOPE_SWEEP_PERIOD,
-    ));
+    spawn_service(
+        "catalog_scope_sweeper",
+        lifecycle.tasks.track_future(run_catalog_scope_sweeper(
+            Arc::downgrade(&engine),
+            lifecycle.stop.clone(),
+            CATALOG_SCOPE_SWEEP_PERIOD,
+        )),
+    );
     Ok(BuiltSessionEngine {
         engine,
         asks: Some(asks),
@@ -1205,6 +1195,18 @@ async fn build_session_engine_with_mcp_defer(
         agent_model_control,
         runtime_owner: Some(owner_run_id),
     })
+}
+
+/// Spawn the long-lived runtime service `name` and record it as a `service`
+/// startup mark, so the startup trace names every service a runtime starts.
+/// A runtime-owned service passes its task through the owner's
+/// `TaskTracker::track_future`. One-shot and per-request tasks are not services.
+pub(crate) fn spawn_service<F>(name: &'static str, task: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    crate::startup_trace::mark("service", Some(name));
+    tokio::spawn(task)
 }
 
 /// How often idle catalog scopes are swept.

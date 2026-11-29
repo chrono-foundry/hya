@@ -56,6 +56,9 @@ pub use host::{
 };
 /// HTTP method and mount scope of a [`NativeApiEndpoint`].
 pub use hya_bundle::{ApiMethod, ApiScope};
+pub use hya_proto;
 /// Claim namespace of the fences `run_turn` and `append_batch` accept.
 pub use hya_proto::SESSION_FENCE_CLAIMS;
+pub use hya_tool;
+pub use hya_tool_error;
 pub use state::StateEdit;

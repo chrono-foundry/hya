@@ -713,12 +713,11 @@ export_native_bundle_v2!(|ctx, out| {
 });
 
 #[test]
-fn abi_digest_v2_is_deterministic_and_distinct_from_v1() {
+fn abi_digest_v2_is_deterministic() {
     let d1 = abi_digest_v2();
     let d2 = abi_digest_v2();
     assert_eq!(d1, d2);
     assert_ne!(d1, [0_u8; 32]);
-    assert_ne!(d1, hya_tool::native_bundle::abi_digest_v1());
 
     let descriptor = NativeAbiV2::current();
     assert_eq!(descriptor.version, ABI_VERSION_V2);
