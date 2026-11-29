@@ -2332,7 +2332,9 @@ fn builtin_agent_views_enforce_read_only_and_coordination_sets() {
 /// A deny naming a Harness tool no enabled bundle registers has nothing to
 /// remove: without `hya/coding-extras` (`apply_patch`) the first-party agents
 /// that deny it still resolve and lack every tool they deny. An allow of the
-/// absent tool, and a deny spelling a present tool answers to, still refuse.
+/// absent tool, a deny spelling a present tool answers to, and a deny no
+/// first-party manifest declares (a misspelt or wrong-case name, any skill or
+/// MCP name) still refuse.
 #[test]
 fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
     let without_patch = || {
@@ -2373,7 +2375,11 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
     );
     for denied in [
         "harness:tool/patch",
+        "harness:tool/wirte",
+        "harness:tool/Write",
         "harness:skill/read",
+        "harness:skill/no-such-skill",
+        "harness:mcp/no-such-server",
         "harness:hook/apply_patch",
     ] {
         // The full plane admits Harness skills, so `harness:skill/read` reaches

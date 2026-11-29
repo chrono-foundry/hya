@@ -572,10 +572,10 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
     for reference in &view.deny {
         let hit = match resolve_global_reference(policy, reference, partitions) {
             Ok(hit) => hit,
-            // A Harness resource this composition does not register leaves
+            // A first-party tool this composition does not register leaves
             // nothing to deny: a deny never requires its tool's bundle.
             Err(BundleError::UnknownResourceReference { .. })
-                if names_no_harness_resource(reference, partitions) =>
+                if names_an_uncomposed_first_party_tool(reference, partitions)? =>
             {
                 continue;
             }
@@ -626,29 +626,42 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
     Ok(selected)
 }
 
-/// Whether `reference` is a well-formed `harness:{tool,skill,mcp}/<name>` that
-/// no candidate of any kind answers to, by its canonical name, short name, or
-/// alias (an alias or another kind's spelling of a present resource is still
-/// an unknown reference, not an absent one).
-fn names_no_harness_resource(reference: &str, partitions: &CandidatePartitions) -> bool {
-    let Some((kind, name)) = reference
-        .strip_prefix("harness:")
-        .and_then(|rest| rest.split_once('/'))
-    else {
-        return false;
+/// Whether `reference` is `harness:tool/<id>` for a tool id some first-party
+/// bundle manifest declares, enabled or not, that no candidate of any kind
+/// answers to by its canonical name, short name, or alias. Any other unknown
+/// reference (a misspelling, an alias, another kind's spelling of a present
+/// resource) still fails.
+fn names_an_uncomposed_first_party_tool(
+    reference: &str,
+    partitions: &CandidatePartitions,
+) -> Result<bool, BundleError> {
+    let Some(name) = reference.strip_prefix("harness:tool/") else {
+        return Ok(false);
     };
-    matches!(kind, "tool" | "skill" | "mcp")
-        && !name.is_empty()
-        && [&partitions.tool, &partitions.skill, &partitions.mcp]
-            .into_iter()
-            .flat_map(|candidates| candidates.iter())
-            .all(|(id, candidate)| {
-                id.strip_prefix("harness:")
-                    .and_then(|rest| rest.split_once('/'))
-                    .is_none_or(|(_, canonical)| canonical != name)
-                    && candidate.short_name() != name
-                    && candidate.aliases().iter().all(|alias| alias != name)
-            })
+    let answered = [&partitions.tool, &partitions.skill, &partitions.mcp]
+        .into_iter()
+        .flat_map(|candidates| candidates.iter())
+        .any(|(id, candidate)| {
+            id.strip_prefix("harness:")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, canonical)| canonical == name)
+                || candidate.short_name() == name
+                || candidate.aliases().iter().any(|alias| alias == name)
+        });
+    if answered {
+        return Ok(false);
+    }
+    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
+        let catalog = hya_bundle::first_party_bundle(identity)?;
+        if catalog
+            .bundles()
+            .iter()
+            .any(|bundle| bundle.tools().iter().any(|tool| tool.local_id == name))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Ids of the `view.inject` tools to add to `policy`'s view: each one in the
