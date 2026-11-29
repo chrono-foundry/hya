@@ -100,6 +100,42 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
 }
 
 #[tokio::test]
+async fn strict_verify_scans_either_manifest_for_secrets_in_source_and_package() {
+    let token = format!("ghp_{}", "x".repeat(24));
+    let front = format!(
+        "# deploy token: {token}\nkind: Bundle\nschema_version: 2\nidentity: {{ id: acme/manifest-secret, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: static }}\n"
+    );
+    for (name, manifest) in [
+        ("bundle.hya.md", format!("---\n{front}---\n")),
+        ("bundle.yaml", front.clone()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(name), manifest).unwrap();
+        let pkg = dir.path().join("manifest-secret.hyabundle");
+        crate::cli::verify::pack(&src, &pkg).unwrap();
+        for target in [&src, &pkg] {
+            let err = crate::cli::verify::verify(
+                target,
+                hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                crate::cli::Scope::User,
+                true,
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!("potential secret in `{name}`")),
+                "{}: {err}",
+                target.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn strict_verify_rejects_empty_descriptor_in_markdown_manifest() {
     // Manifests a `schema_version: 2` line scan misses: Markdown front matter
     // and YAML flow style.

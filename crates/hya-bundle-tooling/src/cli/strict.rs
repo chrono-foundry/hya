@@ -75,24 +75,28 @@ pub(super) fn verify_strict_bundle(
         validate_mcp_strict(&mcp.source_path, &mcp.content)?;
     }
 
-    // Secret hygiene scan across all text files in the bundle.
-    let manifest_text = if let Some(dir) = source_dir {
-        let yaml = dir.join("bundle.yaml");
-        if yaml.is_file() {
-            fs::read_to_string(&yaml).ok()
+    // Secret hygiene scan across all text files in the bundle, starting with the
+    // one manifest prepare read: `bundle.yaml`, else `bundle.hya.md`.
+    let manifest = if let Some(dir) = source_dir {
+        let name = if dir.join("bundle.yaml").is_file() {
+            "bundle.yaml"
         } else {
-            None
-        }
+            "bundle.hya.md"
+        };
+        let text = fs::read_to_string(dir.join(name))
+            .with_context(|| format!("read `{name}` in {}", dir.display()))?;
+        (name.to_string(), text)
     } else {
-        packaged_files
+        let file = packaged_files
             .iter()
-            .find(|f| f.path() == "bundle.yaml")
-            .and_then(|f| std::str::from_utf8(f.bytes()).ok().map(String::from))
+            .find(|file| matches!(file.path(), "bundle.yaml" | "bundle.hya.md"))
+            .context("package holds no manifest")?;
+        (
+            file.path().to_string(),
+            String::from_utf8_lossy(file.bytes()).into_owned(),
+        )
     };
-    let mut scan_targets: Vec<(String, String)> = Vec::new();
-    if let Some(text) = manifest_text {
-        scan_targets.push(("bundle.yaml".to_string(), text));
-    }
+    let mut scan_targets: Vec<(String, String)> = vec![manifest];
     if let Some(dir) = source_dir {
         for example in ["config.example.yml", "config.example.yaml"] {
             let path = dir.join(example);

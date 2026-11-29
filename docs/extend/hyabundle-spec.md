@@ -582,7 +582,7 @@ hya bundle install --project -y ./my-bundle.hyabundle
 ```
 
 - **`hya bundle pack <source-dir> <output.hyabundle>`:** Validates the manifest and resource closure and writes a deterministic public `.hyabundle` archive.
-- **`hya bundle verify [--strict] [--protocol-smoke] <package-or-dir>`:** Accepts either a source directory or a `.hyabundle` file. `--strict` enforces SemVer and publisher identity, descriptor checks (no tool or hook descriptor may be an empty `{}` placeholder, whatever the manifest's form), MCP placeholder rules, skill and command bounds, and secret hygiene; `--protocol-smoke` spawns JS process bundles in an isolated temp copy, sends `initialize`, verifies declared `tools`/`hooks`/`apis` parity, and sends `shutdown`.
+- **`hya bundle verify [--strict] [--protocol-smoke] <package-or-dir>`:** Accepts either a source directory or a `.hyabundle` file. `--strict` enforces SemVer and publisher identity, descriptor checks (no tool or hook descriptor may be an empty `{}` placeholder, whatever the manifest's form), MCP placeholder rules, skill and command bounds, and a secret scan of the manifest (`bundle.yaml` or `bundle.hya.md`), agent prompts, text resources, and a source directory's `config.example.yml`; `--protocol-smoke` spawns JS process bundles in an isolated temp copy, sends `initialize`, verifies declared `tools`/`hooks`/`apis` parity, and sends `shutdown`.
 
 ---
 
