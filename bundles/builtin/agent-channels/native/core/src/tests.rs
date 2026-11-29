@@ -1535,3 +1535,5 @@ async fn prepare_decides_mail_for_a_pending_member_without_writing() {
         "{kinds:?}"
     );
 }
+
+mod channel_gaps;
