@@ -7,6 +7,10 @@
 //! typed encoding of the state would produce: map keys sorted (as a
 //! `BTreeMap` serializes them), top-level fields in declaration order, and
 //! empty fields omitted.
+//!
+//! Edits land as they are made: a fold that fails partway (an entry that
+//! does not decode) keeps its earlier edits, unfinished, and the host keeps
+//! that state. Copying the state first would cost what the state weighs.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
