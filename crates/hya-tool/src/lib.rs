@@ -32,8 +32,6 @@ pub mod literal_span;
 pub mod media;
 /// Namespaced tool names (`namespace__local`) and namespaced registration.
 pub mod namespace;
-/// Lockstep native-library ABI for first-party bundles.
-pub mod native_bundle;
 /// Nested tool calls from inside a tool call.
 pub mod nested;
 mod output_cap;

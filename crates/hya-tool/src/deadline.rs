@@ -5,7 +5,7 @@
 //! [`current`] anywhere. The remaining time is split into stages that decide
 //! which harness notices the agents get and how long a tool call may block.
 //! A native tool bundle links its own copy of this crate; the loader hands it
-//! the host's cell ([`crate::native_bundle::share_deadline_v1`]).
+//! the host's cell (`hya_runtime_abi::share_deadline_v2`).
 
 use std::collections::HashMap;
 use std::ops::Deref;

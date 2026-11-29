@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 hya-version = { workspace = true }
-hya-context = { workspace = true }
 hya-tool-error = { workspace = true }
 hya-proto = { workspace = true }
 image = { workspace = true }
