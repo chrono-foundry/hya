@@ -118,14 +118,17 @@ impl AppHostRuntime {
                 "no loaded bundle declares hook point `{point}`"
             )));
         }
-        let engine = self.engine()?;
-        let (workdir, agent) = self.resolve_session_scope(session).await?;
-        let binding = match session {
-            Some(session) => engine.bind_session_runtime(session, &workdir).await,
-            None => engine.bind_root_runtime(&workdir).await,
-        }
-        .map_err(map_core_error)?;
-        Ok(declared_hook_chain(&engine, &binding, &agent, point))
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let (workdir, agent) = self.resolve_session_scope(session).await?;
+            let binding = match session {
+                Some(session) => engine.bind_session_runtime(session, &workdir).await,
+                None => engine.bind_root_runtime(&workdir).await,
+            }
+            .map_err(map_core_error)?;
+            Ok(declared_hook_chain(&engine, &binding, &agent, point))
+        })
+        .await
     }
 
     /// Poll `future` (and drop it on cancellation) with the host's Tokio runtime
@@ -288,11 +291,13 @@ impl AppHostRuntime {
     }
 
     async fn bind_for_workdir(&self, workdir: &Path) -> Result<TurnBinding, HostError> {
-        let engine = self.engine()?;
-        engine
-            .bind_root_runtime(workdir)
-            .await
-            .map_err(map_core_error)
+        self.on_host(async move {
+            self.engine()?
+                .bind_root_runtime(workdir)
+                .await
+                .map_err(map_core_error)
+        })
+        .await
     }
 }
 
@@ -970,14 +975,14 @@ impl HostBundleStorage for AppHostRuntime {
             self.store
                 .release_bundle_claim(&claim)
                 .await
-                .map_err(|error| HostError::Storage(error.to_string()))
+                .map_err(|error| HostError::Storage(error.to_string()))?;
+            // A released session fence ends the sidecar its fenced turns kept.
+            if let Some(fence) = lease_fence(lease) {
+                self.fenced_sidecars.release(&fence).await;
+            }
+            Ok(())
         })
-        .await?;
-        // A released session fence ends the sidecar its fenced turns kept.
-        if let Some(fence) = lease_fence(lease) {
-            self.fenced_sidecars.release(&fence).await;
-        }
-        Ok(())
+        .await
     }
 
     async fn read_claim(
@@ -1206,72 +1211,75 @@ impl HostTurnRunner for AppHostRuntime {
         request: TurnSpawnRequest,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
-        if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        let engine = self.engine()?;
-        let parent_meta = match request.parent {
-            Some(parent) => self.session_metadata(parent).await.ok().flatten(),
-            None => None,
-        };
-        let workdir = request
-            .workdir
-            .or_else(|| {
-                parent_meta
-                    .as_ref()
-                    .and_then(|meta| meta.workdir.as_ref())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| self.default_agent.workdir.clone());
-        let model = request
-            .model
-            .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
-            .unwrap_or_else(|| self.default_agent.model.clone());
-        let bind_target = request.parent;
-        let child = engine
-            .create(CreateSession {
-                parent: request.parent,
-                agent: request.agent.clone(),
-                model: model.clone(),
-                workdir: workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-            })
-            .await
-            .map_err(map_core_error)?;
-        let binding = engine
-            .bind_session_runtime(bind_target.unwrap_or(child), &workdir)
-            .await
-            .map_err(map_core_error)?;
-        engine
-            .capture_session_bundle_hooks(child, &binding, request.agent.as_str())
-            .await;
-        engine
-            .admit_user_prompt_with_binding(
-                None,
-                child,
-                request.prompt,
-                &binding,
-                request.agent.as_str(),
-            )
-            .await
-            .map_err(map_core_error)?;
-        let spec = AgentSpec {
-            name: request.agent,
-            model,
-            system_prompt: self.default_agent.system_prompt.clone(),
-            workdir,
-            reasoning: self.default_agent.reasoning,
-        };
-        engine
-            .run_bound_turn(child, &spec, binding, cancel, None)
-            .await
-            .map_err(map_core_error)?;
-        let projection = engine
-            .read_projection_shared(child)
-            .await
-            .map_err(map_core_error)?;
-        Ok(extract_turn_outcome(child, &projection))
+        self.on_host(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled);
+            }
+            let engine = self.engine()?;
+            let parent_meta = match request.parent {
+                Some(parent) => self.session_metadata(parent).await.ok().flatten(),
+                None => None,
+            };
+            let workdir = request
+                .workdir
+                .or_else(|| {
+                    parent_meta
+                        .as_ref()
+                        .and_then(|meta| meta.workdir.as_ref())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| self.default_agent.workdir.clone());
+            let model = request
+                .model
+                .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
+                .unwrap_or_else(|| self.default_agent.model.clone());
+            let bind_target = request.parent;
+            let child = engine
+                .create(CreateSession {
+                    parent: request.parent,
+                    agent: request.agent.clone(),
+                    model: model.clone(),
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    project: None,
+                    kind: SessionKind::Project,
+                })
+                .await
+                .map_err(map_core_error)?;
+            let binding = engine
+                .bind_session_runtime(bind_target.unwrap_or(child), &workdir)
+                .await
+                .map_err(map_core_error)?;
+            engine
+                .capture_session_bundle_hooks(child, &binding, request.agent.as_str())
+                .await;
+            engine
+                .admit_user_prompt_with_binding(
+                    None,
+                    child,
+                    request.prompt,
+                    &binding,
+                    request.agent.as_str(),
+                )
+                .await
+                .map_err(map_core_error)?;
+            let spec = AgentSpec {
+                name: request.agent,
+                model,
+                system_prompt: self.default_agent.system_prompt.clone(),
+                workdir,
+                reasoning: self.default_agent.reasoning,
+            };
+            engine
+                .run_bound_turn(child, &spec, binding, cancel, None)
+                .await
+                .map_err(map_core_error)?;
+            let projection = engine
+                .read_projection_shared(child)
+                .await
+                .map_err(map_core_error)?;
+            Ok(extract_turn_outcome(child, &projection))
+        })
+        .await
     }
 
     async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
@@ -1285,19 +1293,25 @@ impl HostTurnRunner for AppHostRuntime {
         session: SessionId,
         reason: Option<String>,
     ) -> Result<bool, HostError> {
-        self.engine()?
-            .host_runtime()
-            .turn_runner()
-            .cancel_turn(session, reason)
-            .await
+        self.on_host(async move {
+            self.engine()?
+                .host_runtime()
+                .turn_runner()
+                .cancel_turn(session, reason)
+                .await
+        })
+        .await
     }
 
     async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
-        self.engine()?
-            .host_runtime()
-            .turn_runner()
-            .turn_status(session)
-            .await
+        self.on_host(async move {
+            self.engine()?
+                .host_runtime()
+                .turn_runner()
+                .turn_status(session)
+                .await
+        })
+        .await
     }
 
     // Adapter: removed in CHR-47.
@@ -2042,11 +2056,14 @@ impl HostExtensionRegistry for AppHostRuntime {
         point: &str,
         input: Value,
     ) -> Result<Option<Value>, HostError> {
-        Ok(self
-            .declared_hook_chain(session, point)
-            .await?
-            .invoke_declared(point, input)
-            .await)
+        self.on_host(async move {
+            Ok(self
+                .declared_hook_chain(session, point)
+                .await?
+                .invoke_declared(point, input)
+                .await)
+        })
+        .await
     }
 }
 
