@@ -346,9 +346,10 @@ impl NativeHook for MultiAgentHooks {
         &self,
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
-        if input.tool == "wait"
+        // Taken on any result, under whatever name the tool runs: only a
+        // successful one commits the acknowledgement.
+        if let Some(ack) = self.supervisor.take_wait_ack(input.session, input.call)
             && matches!(input.result, NativeToolResult::Ok { .. })
-            && let Some(ack) = self.supervisor.take_wait_ack(input.call)
         {
             let host = self.host()?;
             let supervisor = Arc::downgrade(&self.supervisor);

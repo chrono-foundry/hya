@@ -995,3 +995,65 @@ async fn a_dropped_spawn_call_still_completes_its_admission() {
     host.script(member, Script::answer("done"));
     supervisor.stop(FinishCause::Shutdown).await;
 }
+
+/// The `wait` acknowledgement follows the call, not the tool's name, and a
+/// failed result drops it instead of keeping it.
+#[tokio::test]
+async fn a_wait_ack_follows_its_call_under_any_name_and_an_error_drops_it() {
+    use hya_proto::{MessageId, ToolCallId};
+    use hya_runtime_abi::{NativeToolAfterInput, NativeToolResult};
+    let host = FakeHost::new();
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let hooks = MultiAgentHooks::new(Arc::clone(&supervisor));
+    let ack = || crate::supervisor::WaitAck {
+        root,
+        handle: scope::ROOT_HANDLE.to_owned(),
+        through: 3,
+        mark: 0,
+        incoming: true,
+    };
+    let after = |call, result| NativeToolAfterInput {
+        session: root,
+        message: MessageId::new(),
+        call,
+        tool: "team__wait".into(),
+        input: json!({}),
+        result,
+    };
+    let ok = || NativeToolResult::Ok {
+        output: json!({"output": "mail"}),
+        time_ms: 1,
+    };
+
+    let call = ToolCallId::new();
+    supervisor.stage_wait_ack(root, call, ack());
+    hooks
+        .tool_execute_after(after(ToolCallId::new(), ok()))
+        .await
+        .unwrap();
+    assert!(
+        host.staged.lock().unwrap().is_empty(),
+        "another call's result"
+    );
+    hooks.tool_execute_after(after(call, ok())).await.unwrap();
+    assert_eq!(
+        host.staged.lock().unwrap().clone(),
+        vec![(root, json!({ "handle": "main", "through": 3 }))]
+    );
+
+    let failed = ToolCallId::new();
+    supervisor.stage_wait_ack(root, failed, ack());
+    hooks
+        .tool_execute_after(after(
+            failed,
+            NativeToolResult::Err {
+                message: "replaced".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(supervisor.take_wait_ack(root, failed).is_none());
+    assert_eq!(host.staged.lock().unwrap().len(), 1);
+    supervisor.stop(FinishCause::Shutdown).await;
+}

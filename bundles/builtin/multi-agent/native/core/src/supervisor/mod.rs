@@ -132,7 +132,9 @@ pub struct Supervisor {
     foreign_turns: Mutex<HashSet<SessionId>>,
     recovered: Mutex<Vec<recovery::Staged>>,
     wait_stalls: Mutex<HashMap<(SessionId, SessionId), WaitStall>>,
-    wait_acks: Mutex<HashMap<hya_proto::ToolCallId, WaitAck>>,
+    /// The acknowledgement of each session's `wait` call in flight; a
+    /// session runs one tool call at a time.
+    wait_acks: Mutex<HashMap<SessionId, (hya_proto::ToolCallId, WaitAck)>>,
     /// Handles Workflow released, by team root.
     released: Mutex<HashMap<SessionId, Vec<String>>>,
     tasks: TaskTracker,
@@ -703,6 +705,7 @@ impl Supervisor {
     pub(crate) fn forget_wait_stalls(&self, session: SessionId) {
         lock(&self.wait_stalls)
             .retain(|(caller, member), _| *caller != session && *member != session);
+        lock(&self.wait_acks).remove(&session);
     }
 
     /// Whether this episode's stopped turn was already reported to `caller`.

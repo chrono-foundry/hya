@@ -455,16 +455,21 @@ impl Supervisor {
         (mail, positions, through)
     }
 
-    /// Keep the acknowledgement of the `wait` call `call` until its tool
-    /// result commits (see the `tool.execute.after` hook).
-    pub fn stage_wait_ack(&self, call: ToolCallId, ack: WaitAck) {
-        lock(&self.wait_acks).insert(call, ack);
+    /// Keep the acknowledgement of `session`'s `wait` call `call` until its
+    /// tool result commits (see the `tool.execute.after` hook). It replaces
+    /// one whose call never reached the after-hooks (a cancelled call).
+    pub fn stage_wait_ack(&self, session: SessionId, call: ToolCallId, ack: WaitAck) {
+        lock(&self.wait_acks).insert(session, (call, ack));
     }
 
-    /// The acknowledgement staged for `call`, removed.
+    /// The acknowledgement staged for `session`'s call `call`, removed.
     #[must_use]
-    pub fn take_wait_ack(&self, call: ToolCallId) -> Option<WaitAck> {
-        lock(&self.wait_acks).remove(&call)
+    pub fn take_wait_ack(&self, session: SessionId, call: ToolCallId) -> Option<WaitAck> {
+        let mut acks = lock(&self.wait_acks);
+        match acks.get(&session) {
+            Some((staged, _)) if *staged == call => acks.remove(&session).map(|(_, ack)| ack),
+            _ => None,
+        }
     }
 }
 

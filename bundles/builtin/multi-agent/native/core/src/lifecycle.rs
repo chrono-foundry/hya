@@ -222,7 +222,7 @@ impl Tool for WaitTool {
         };
         if let Some(ack) = ack {
             self.supervisor
-                .stage_wait_ack(ctx.operation.source_tool_call_id(), ack);
+                .stage_wait_ack(caller, ctx.operation.source_tool_call_id(), ack);
         }
         Ok(outcome.to_tool_result())
     }
