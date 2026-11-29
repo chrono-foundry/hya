@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use hya_proto::{ActorClaim, FinishCause, FinishReason, MessageId, Role, SessionId};
 use hya_runtime_abi::{
-    HostError, ResolvedModelRoute, TurnRouteOutcome, TurnStart, TurnStartRequest, TurnStatus,
+    HostError, ResolvedModelRoute, TurnRouteOutcome, TurnStart, TurnStartRequest,
 };
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -598,15 +598,7 @@ impl Team {
             },
             None => WakePrompt::Text(text),
         };
-        if claim.is_none()
-            && matches!(
-                host.turn_runner().turn_status(session).await?,
-                TurnStatus::Running
-            )
-        {
-            return Ok(Outcome::Busy);
-        }
-        store::begin_work(
+        if store::begin_work(
             host.as_ref(),
             claim,
             self.root,
@@ -616,7 +608,11 @@ impl Team {
             &prompt,
             &task_label,
         )
-        .await?;
+        .await?
+        .is_none()
+        {
+            return Ok(Outcome::Busy);
+        }
         if !self.owns_slot(session, claim) {
             return Ok(Outcome::NotStarted);
         }

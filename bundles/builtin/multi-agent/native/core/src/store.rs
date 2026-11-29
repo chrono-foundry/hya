@@ -178,7 +178,8 @@ pub enum WakePrompt {
 
 /// Admit one wake: the prompt on the member's log plus the work marker
 /// (members) or the inbox acknowledgement (the lead) and the busy activity
-/// on the root log, in one batch.
+/// on the root log, in one batch. `None` when the lead's own log holds a
+/// turn (a user's): nothing is written, the wake waits for that turn.
 #[allow(clippy::too_many_arguments)]
 pub async fn begin_work(
     host: &dyn HostRuntime,
@@ -189,12 +190,23 @@ pub async fn begin_work(
     inbox_through: u64,
     prompt: &WakePrompt,
     current_task: &str,
-) -> Result<MessageId, HostError> {
+) -> Result<Option<MessageId>, HostError> {
     let attempt = || async {
         let actor = projection(host, session).await?;
         let mut events = Vec::new();
-        // Only this slot writes its own log between wakes.
+        // Only this slot writes its own log between wakes; the lead's log is
+        // also the user's. A user turn admitted after this check appends its
+        // prompt before its first round: the expectation then refuses this
+        // write and the retry sees the turn.
         let expect = vec![(session, last_seq(&actor))];
+        if claim.is_none()
+            && matches!(
+                host.turn_runner().turn_status(session).await?,
+                hya_runtime_abi::TurnStatus::Running
+            )
+        {
+            return Ok(None);
+        }
         let (admitted, text) = match prompt {
             WakePrompt::Text(text) => (None, text.clone()),
             WakePrompt::Resume { message, append } => {
@@ -282,7 +294,7 @@ pub async fn begin_work(
             .into_event(root),
         ));
         commit(host, claim, expect, events).await?;
-        Ok(message)
+        Ok(Some(message))
     };
     retry_conflicts(attempt).await
 }
@@ -321,8 +333,16 @@ pub async fn register(
     members: Vec<Registration>,
     directives: Option<Directives>,
 ) -> Result<Vec<Envelope>, HostError> {
-    retry_conflicts(|| register_once(host, parent_claim, root, members.clone(), directives.as_ref()))
-        .await
+    retry_conflicts(|| {
+        register_once(
+            host,
+            parent_claim,
+            root,
+            members.clone(),
+            directives.as_ref(),
+        )
+    })
+    .await
 }
 
 async fn register_once(
