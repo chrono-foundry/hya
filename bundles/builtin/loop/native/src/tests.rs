@@ -38,6 +38,9 @@ struct MockHostState {
     spawned_prompts: Vec<String>,
     events: Vec<(SessionId, String, String, Value)>,
     bundle: Option<Bundle>,
+    bundle_configs: HashMap<String, Value>,
+    block_model_until_cancel: Option<Arc<tokio::sync::Notify>>,
+    last_model_cancel: Option<CancellationToken>,
     should_stop: Option<String>,
     should_stop_calls: usize,
     hook_verdict: Option<Result<Option<Value>, HostError>>,
@@ -331,8 +334,21 @@ impl HostModelCaller for MockHostRuntime {
     async fn complete(
         &self,
         request: ModelCallRequest,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ModelCallResponse, HostError> {
+        let notify = {
+            let mut st = self.state.lock().unwrap();
+            st.last_model_cancel = Some(cancel.clone());
+            st.block_model_until_cancel.clone()
+        };
+        if let Some(started) = notify {
+            started.notify_one();
+            cancel.cancelled().await;
+            return Err(HostError::Cancelled);
+        }
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
         let mut st = self.state.lock().unwrap();
         let model = request
             .model
@@ -441,8 +457,15 @@ impl HostCatalogReader for MockHostRuntime {
             .cloned())
     }
 
-    async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
-        Ok(Value::Null)
+    async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .bundle_configs
+            .get(bundle_id)
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     async fn global_config(&self) -> Result<Value, HostError> {
@@ -587,7 +610,12 @@ impl ScriptedLoop {
 
 #[async_trait]
 impl LoopVerifier for ScriptedLoop {
-    async fn grade(&self, _: &str, _: &str) -> Result<VerifierVerdict, HostError> {
+    async fn grade(
+        &self,
+        _: &str,
+        _: &str,
+        _: &CancellationToken,
+    ) -> Result<VerifierVerdict, HostError> {
         let i = self.v_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .verdicts
@@ -606,6 +634,7 @@ impl LoopPlanner for ScriptedLoop {
         _: &[String],
         _: &VerifierVerdict,
         _: &str,
+        _: &CancellationToken,
     ) -> Result<PlannerOutput, HostError> {
         let i = self.p_calls.fetch_add(1, Ordering::Relaxed);
         let (directive, strategy_change) = self
@@ -752,7 +781,11 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
     for c in cases {
         let rt: Arc<dyn HostRuntime> = MockHostRuntime::with_model_replies(vec![c.reply]);
         let got = ModelLoopVerifier::new(rt, model.clone())
-            .grade("target", "[User] do it\n[Assistant] work")
+            .grade(
+                "target",
+                "[User] do it\n[Assistant] work",
+                &CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -785,7 +818,7 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
         r#"{"directive": "write the failing test", "continuity_brief": "branch is clean", "planner_notes": "focus on parser", "strategy_change": true}"#.into(),
     )]);
     let plan = ModelLoopPlanner::new(good_rt, model.clone())
-        .plan_next("target", &[], &v, "")
+        .plan_next("target", &[], &v, "", &CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -806,7 +839,7 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
     let bad_rt: Arc<dyn HostRuntime> =
         MockHostRuntime::with_model_replies(vec![Ok("just keep going".into())]);
     let fb = ModelLoopPlanner::new(bad_rt, model)
-        .plan_next("target", &[], &v, "prior notes")
+        .plan_next("target", &[], &v, "prior notes", &CancellationToken::new())
         .await
         .unwrap();
     assert!(!fb.directive.is_empty() && !fb.strategy_change && fb.planner_notes.is_empty());
@@ -836,7 +869,7 @@ async fn hook_evaluators_take_priority_and_failures_use_fallback() {
     });
     let unused = ScriptedLoop::constant(false);
     let v = HookLoopVerifier::new(Arc::clone(&hook_rt), session, unused.clone())
-        .grade("target", "transcript")
+        .grade("target", "transcript", &CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -845,7 +878,7 @@ async fn hook_evaluators_take_priority_and_failures_use_fallback() {
     );
 
     let plan = HookLoopPlanner::new(hook_rt, session, unused)
-        .plan_next("target", &[], &v, "")
+        .plan_next("target", &[], &v, "", &CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(plan.directive, "hook directive");
@@ -857,7 +890,7 @@ async fn hook_evaluators_take_priority_and_failures_use_fallback() {
     let fb = ScriptedLoop::constant(true);
     assert!(
         HookLoopVerifier::new(err_rt, session, fb.clone())
-            .grade("target", "transcript")
+            .grade("target", "transcript", &CancellationToken::new())
             .await
             .unwrap()
             .satisfied
@@ -1355,6 +1388,167 @@ async fn native_loop_driver_supports_predicate_and_should_stop_and_rejects_bad_b
     );
     assert_eq!(hook_mock.state.lock().unwrap().should_stop_calls, 1);
     assert_eq!(hook_mock.state.lock().unwrap().model_requests.len(), 0);
+}
+
+#[tokio::test]
+async fn model_loop_verifier_and_planner_propagate_cancellation() {
+    // 1. Verifier propagates cancel token to HostModelCaller::complete and aborts promptly.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mock = MockHostRuntime::new(MockHostState {
+        block_model_until_cancel: Some(Arc::clone(&started)),
+        ..MockHostState::default()
+    });
+    let cancel = CancellationToken::new();
+    let verifier = ModelLoopVerifier::new(mock.clone(), Some(ModelRef::new("fake/judge")));
+    let task_cancel = cancel.clone();
+    let task =
+        tokio::spawn(async move { verifier.grade("target", "transcript", &task_cancel).await });
+    started.notified().await;
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("verifier must abort promptly on cancel")
+        .unwrap()
+        .expect_err("expected Cancelled");
+    assert!(matches!(err, HostError::Cancelled), "got {err:?}");
+    assert!(
+        mock.state
+            .lock()
+            .unwrap()
+            .last_model_cancel
+            .as_ref()
+            .expect("captured cancel token")
+            .is_cancelled(),
+        "verifier must propagate caller cancel token to model_caller().complete()"
+    );
+
+    // 2. Planner propagates cancel token to HostModelCaller::complete and aborts promptly.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mock = MockHostRuntime::new(MockHostState {
+        block_model_until_cancel: Some(Arc::clone(&started)),
+        ..MockHostState::default()
+    });
+    let cancel = CancellationToken::new();
+    let planner = ModelLoopPlanner::new(mock.clone(), Some(ModelRef::new("fake/judge")));
+    let verdict = VerifierVerdict {
+        score: 10,
+        satisfied: false,
+        evidence_quality: EvidenceQuality::Missing,
+        critical_gaps: vec!["gap".into()],
+        iteration_summary: "step 1".into(),
+        reason: "incomplete".into(),
+    };
+    let task_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        planner
+            .plan_next("target", &[], &verdict, "", &task_cancel)
+            .await
+    });
+    started.notified().await;
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("planner must abort promptly on cancel")
+        .unwrap()
+        .expect_err("expected Cancelled");
+    assert!(matches!(err, HostError::Cancelled), "got {err:?}");
+    assert!(
+        mock.state
+            .lock()
+            .unwrap()
+            .last_model_cancel
+            .as_ref()
+            .expect("captured cancel token")
+            .is_cancelled(),
+        "planner must propagate caller cancel token to model_caller().complete()"
+    );
+
+    // 3. Pre-cancelled token never even invokes complete().
+    let pre = CancellationToken::new();
+    pre.cancel();
+    let untouched = MockHostRuntime::with_model_replies(vec![Ok("{}".into())]);
+    assert!(matches!(
+        ModelLoopVerifier::new(untouched.clone(), None)
+            .grade("target", "transcript", &pre)
+            .await,
+        Err(HostError::Cancelled)
+    ));
+    assert!(untouched.state.lock().unwrap().model_requests.is_empty());
+}
+
+#[tokio::test]
+async fn native_loop_driver_falls_back_to_migrated_goal_evaluator_model() {
+    use hya_runtime_abi::{DriverRequest, NativeDriver};
+
+    let session = SessionId::new();
+    let satisfied_reply = r#"{"score": 95, "satisfied": true, "evidence_quality": "verified", "critical_gaps": [], "iteration_summary": "done", "reason": "ok"}"#;
+
+    // 1. Only `hya/goal` config has `goal.evaluator_model` (v1 migration target).
+    let mut configs = HashMap::new();
+    configs.insert(
+        "hya/goal".to_string(),
+        json!({ "goal": { "evaluator_model": "migrated/judge" } }),
+    );
+    let mock = MockHostRuntime::new(MockHostState {
+        model_replies: vec![Ok(satisfied_reply.to_string())],
+        bundle_configs: configs,
+        ..MockHostState::default()
+    });
+    let driver = NativeLoopDriver::new(Arc::new(LoopService::new()));
+    let report = driver
+        .run(
+            mock.clone(),
+            DriverRequest {
+                session,
+                workdir: std::env::temp_dir(),
+                agent: Some(AgentName::new("hya-main")),
+                model: Some(ModelRef::new("worker/model")),
+                args: json!({ "target": "ship it", "budget": 2 }),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(
+        mock.state.lock().unwrap().model_requests[0].model,
+        Some(ModelRef::new("migrated/judge"))
+    );
+
+    // 2. Explicit `hya/loop` config takes precedence over `hya/goal` fallback.
+    let mut both = HashMap::new();
+    both.insert(
+        "hya/goal".to_string(),
+        json!({ "goal": { "evaluator_model": "migrated/judge" } }),
+    );
+    both.insert(
+        "hya/loop".to_string(),
+        json!({ "loop": { "evaluator_model": "loop/judge" } }),
+    );
+    let mock_both = MockHostRuntime::new(MockHostState {
+        model_replies: vec![Ok(satisfied_reply.to_string())],
+        bundle_configs: both,
+        ..MockHostState::default()
+    });
+    let report = driver
+        .run(
+            mock_both.clone(),
+            DriverRequest {
+                session,
+                workdir: std::env::temp_dir(),
+                agent: Some(AgentName::new("hya-main")),
+                model: Some(ModelRef::new("worker/model")),
+                args: json!({ "target": "ship it", "budget": 2 }),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(
+        mock_both.state.lock().unwrap().model_requests[0].model,
+        Some(ModelRef::new("loop/judge"))
+    );
 }
 
 #[test]

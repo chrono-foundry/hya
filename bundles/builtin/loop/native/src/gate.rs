@@ -105,7 +105,10 @@ impl IterationGate for LoopGate {
                     reason: format!("hya/loop:should_stop: {reason}"),
                 });
             }
-            let verdict = self.verifier.grade(&self.target, transcript).await?;
+            let verdict = self
+                .verifier
+                .grade(&self.target, transcript, cancel)
+                .await?;
             let mut st = self.state.lock().await;
             st.history.push(verdict.iteration_summary.clone());
 
@@ -140,7 +143,7 @@ impl IterationGate for LoopGate {
             drop(st);
             let plan = self
                 .planner
-                .plan_next(&self.target, &history, &verdict, &notes)
+                .plan_next(&self.target, &history, &verdict, &notes, cancel)
                 .await?;
 
             let mut st = self.state.lock().await;

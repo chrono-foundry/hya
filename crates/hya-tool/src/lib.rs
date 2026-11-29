@@ -38,6 +38,8 @@ mod output_cap;
 pub mod path;
 /// Allow/ask/deny permission plane: invocation policy, resource rules, and asks.
 pub mod permission;
+/// Generic in-lock post-write file normalization plane.
+pub mod post_write;
 #[cfg(unix)]
 pub mod process_group;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).
@@ -64,6 +66,7 @@ pub use permission::{
     PermissionModel, PermissionPlane, PermissionRules, PermissionTarget, RememberScope, Resource,
     Rule, external_directory_grant_matches, glob_match,
 };
+pub use post_write::{PostWriteNormalizer, PostWriteOutcome, PostWritePlane};
 pub use project_scope::ProjectScope;
 pub use skill::{
     MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, ParsedSkill, SkillCatalogEntry,

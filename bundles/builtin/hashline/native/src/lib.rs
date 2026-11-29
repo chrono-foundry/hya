@@ -13,7 +13,6 @@ use hya_tool::handle::HandleError;
 use hya_tool::{ProjectScope, Tool, ToolCtx, ToolError};
 
 mod edit;
-mod file_diff;
 mod grep;
 mod hashline;
 mod read;
@@ -328,5 +327,159 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(memo_read["output"], "memo://note-1 => hello world");
+    }
+
+    struct IndentUpperNormalizer {
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+        warning: Option<String>,
+    }
+
+    #[async_trait]
+    impl hya_tool::PostWriteNormalizer for IndentUpperNormalizer {
+        async fn normalize(&self, _workdir: &Path, path: &Path) -> hya_tool::PostWriteOutcome {
+            self.calls.lock().unwrap().push(path.to_path_buf());
+            if let Some(warning) = &self.warning {
+                return hya_tool::PostWriteOutcome {
+                    modified: false,
+                    warnings: vec![warning.clone()],
+                };
+            }
+            let raw = tokio::fs::read_to_string(path).await.unwrap();
+            let formatted: String = raw
+                .lines()
+                .map(|line| format!("    {}\n", line.trim().to_ascii_uppercase()))
+                .collect();
+            tokio::fs::write(path, formatted).await.unwrap();
+            hya_tool::PostWriteOutcome {
+                modified: true,
+                warnings: Vec::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn post_write_plane_runs_in_lock_updates_anchors_and_skips_local_handles() {
+        let dir = TempDir::new("post-write-in-lock");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let plane = hya_tool::PostWritePlane::new(vec![Arc::new(IndentUpperNormalizer {
+            calls: Arc::clone(&calls),
+            warning: None,
+        })]);
+        let ctx = make_ctx(&dir.0).with_extension(plane);
+
+        let tools = hashline_tools();
+        let read = tool_by_name(&tools, "read");
+        let write = tool_by_name(&tools, "write");
+        let edit = tool_by_name(&tools, "edit");
+
+        // 1. `write` runs PostWritePlane in-lock, reloads formatted bytes, and reports divergence.
+        let written = write
+            .execute(
+                &ctx,
+                json!({ "path": "demo.txt", "content": "alpha\nbeta\ngamma\n" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written["metadata"]["postWriteNormalized"], true);
+        let write_out = written["output"].as_str().unwrap();
+        assert!(
+            write_out.contains("The file on disk differs from the content you sent"),
+            "{write_out}"
+        );
+        assert!(write_out.contains("    BETA"), "{write_out}");
+
+        // 2. First `edit` returns post-format `LINE#HASH` anchors.
+        let read_out = read
+            .execute(&ctx, json!({ "path": "demo.txt" }))
+            .await
+            .unwrap();
+        let line2 = read_out["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("2#") && l.contains("    BETA"))
+            .expect("line 2 anchor");
+        let anchor2 = line2.split(':').next().unwrap().to_string();
+
+        let edit1 = edit
+            .execute(
+                &ctx,
+                json!({
+                    "path": "demo.txt",
+                    "edits": [{ "op": "replace", "pos": anchor2, "lines": ["beta_two"] }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit1["metadata"]["postWriteNormalized"], true);
+        let edit1_out = edit1["output"].as_str().unwrap();
+        let post_fmt_line2 = edit1_out
+            .lines()
+            .find(|l| l.starts_with("2#") && l.contains("    BETA_TWO"))
+            .unwrap_or_else(|| panic!("expected post-format anchor in edit1 output:\n{edit1_out}"));
+        let anchor2_after = post_fmt_line2.split(':').next().unwrap().to_string();
+
+        // 3. Chained second `edit` using the returned `LINE#HASH` succeeds with zero E_STALE_ANCHOR.
+        let edit2 = edit
+            .execute(
+                &ctx,
+                json!({
+                    "path": "demo.txt",
+                    "edits": [{ "op": "replace", "pos": anchor2_after, "lines": ["beta_three"] }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit2["metadata"]["classification"], "applied");
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("demo.txt")).unwrap(),
+            "    ALPHA\n    BETA_THREE\n    GAMMA\n"
+        );
+
+        // 4. `local://` scratch handle skips PostWritePlane and sets `metadata.handle`.
+        let calls_before_local = calls.lock().unwrap().len();
+        let local_write = write
+            .execute(
+                &ctx,
+                json!({ "path": "local://scratch.txt", "content": "keep lowercase\n" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_write["metadata"]["handle"], "local://scratch.txt");
+        assert!(local_write["metadata"].get("postWriteNormalized").is_none());
+        assert_eq!(calls.lock().unwrap().len(), calls_before_local);
+        let local_read = read
+            .execute(&ctx, json!({ "path": "local://scratch.txt" }))
+            .await
+            .unwrap();
+        assert!(
+            local_read["output"]
+                .as_str()
+                .unwrap()
+                .contains("keep lowercase"),
+            "{}",
+            local_read["output"]
+        );
+
+        // 5. Normalizer failure warnings surface directly in tool `output` text.
+        let warn_ctx =
+            make_ctx(&dir.0).with_extension(hya_tool::PostWritePlane::new(vec![Arc::new(
+                IndentUpperNormalizer {
+                    calls: Arc::clone(&calls),
+                    warning: Some("Formatter failed: broken syntax".to_string()),
+                },
+            )]));
+        let warned = write
+            .execute(&warn_ctx, json!({ "path": "warn.txt", "content": "hi\n" }))
+            .await
+            .unwrap();
+        assert!(
+            warned["output"]
+                .as_str()
+                .unwrap()
+                .contains("Formatter failed: broken syntax"),
+            "{}",
+            warned["output"]
+        );
     }
 }

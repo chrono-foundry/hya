@@ -254,14 +254,7 @@ impl GoalEvaluator for PluginGoalEvaluator {
     }
 }
 
-/// Strip YAML frontmatter (`---\n...\n---\n`) from a `SKILL.md` document.
-#[must_use]
-pub fn skill_prompt_body(content: &str) -> &str {
-    content
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n").map(|(_, body)| body.trim()))
-        .unwrap_or(content)
-}
+pub use hya_bundle_iteration_driver::skill_prompt_body;
 
 /// Extract a non-empty trimmed string from `value` at a single key or nested
 /// `goal.<key>` section.

@@ -14,6 +14,7 @@ crate-type = ["rlib", "cdylib"]
 workspace = true
 
 [dependencies]
+hya-bundle-file-diff = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-tool = { workspace = true }
 hya-proto = { workspace = true }

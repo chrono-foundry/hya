@@ -87,6 +87,60 @@ pub(crate) struct PostEdit {
     pub(crate) diagnostics: Option<Result<Value, ToolError>>,
 }
 
+/// Format a single file on disk with the configured formatter, preserving its
+/// UTF-8 BOM state.
+pub(crate) async fn format_file(
+    state: &CodingExtrasState,
+    workdir: &Path,
+    path: &Path,
+) -> hya_tool::PostWriteOutcome {
+    let formatter = state.formatter();
+    if !formatter.is_configured() {
+        return hya_tool::PostWriteOutcome::default();
+    }
+    let had_bom = tokio::fs::read(path)
+        .await
+        .is_ok_and(|bytes| bytes.starts_with(b"\xEF\xBB\xBF"));
+    match formatter.format_file(workdir, path).await {
+        Ok(true) => {
+            let mut warnings = Vec::new();
+            if let Err(error) = utf8_bom::sync_file(path, had_bom).await {
+                warnings.push(format!(
+                    "Formatter failed: restore the UTF-8 BOM of {}: {error}",
+                    display_path(path)
+                ));
+            }
+            hya_tool::PostWriteOutcome {
+                modified: true,
+                warnings,
+            }
+        }
+        Ok(false) => hya_tool::PostWriteOutcome::default(),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "post-edit formatter failed");
+            hya_tool::PostWriteOutcome {
+                modified: false,
+                warnings: vec![format!("Formatter failed: {error}")],
+            }
+        }
+    }
+}
+
+/// Touch `paths` in LSP and collect diagnostics when a language server is
+/// configured.
+pub(crate) async fn diagnose(
+    state: &CodingExtrasState,
+    workdir: &Path,
+    paths: &[PathBuf],
+) -> Option<Result<Value, ToolError>> {
+    let lsp = state.lsp();
+    if lsp.is_configured() {
+        Some(touch_and_diagnose(&lsp, workdir, paths).await)
+    } else {
+        None
+    }
+}
+
 /// Format each of `paths` with the configured formatter, keeping its UTF-8 BOM
 /// state, then touch them in LSP and collect diagnostics, so diagnostics see
 /// the formatted bytes.
@@ -116,12 +170,7 @@ pub(crate) async fn format_and_diagnose(
             }
         }
     }
-    let lsp = state.lsp();
-    let diagnostics = if lsp.is_configured() {
-        Some(touch_and_diagnose(&lsp, workdir, paths).await)
-    } else {
-        None
-    };
+    let diagnostics = diagnose(state, workdir, paths).await;
     PostEdit {
         formatter_failures,
         diagnostics,

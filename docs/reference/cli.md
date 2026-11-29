@@ -101,7 +101,7 @@ hya loop --target "<OBJECTIVE>" [--until "<CMD>" | --while "<CMD>"] [--budget <N
 
 Iterates toward `--target` up to `--budget` rounds (default `10`, clamped to `1..=100`; `--max-iterations` is an alias). With `--until`, stops when `<CMD>` exits `0` (continues on exit `1`); `--while` inverts that check. Any exit code other than `0` or `1` (or timeout) aborts the loop with a non-zero exit status as a broken condition.
 
-`hya loop` is a CLI command the built-in native bundle `hya/loop` contributes (routed to its `hya/loop:loop` driver). With `--bare`, or with `hya/loop` disabled in `config.yaml` (`bundles.builtin.disable: [hya/loop]`), the command does not exist (`unrecognized subcommand 'loop'`). The default judge model is `loop.evaluator_model` in `~/.config/hya/bundles/hya%2Floop/config.yml`, else the worker's model.
+`hya loop` is a CLI command the built-in native bundle `hya/loop` contributes (routed to its `hya/loop:loop` driver). With `--bare`, or with `hya/loop` disabled in `config.yaml` (`bundles.builtin.disable: [hya/loop]`), the command does not exist (`unrecognized subcommand 'loop'`). The default judge model is `loop.evaluator_model` in `~/.config/hya/bundles/hya%2Floop/config.yml`, falling back to `goal.evaluator_model` in `~/.config/hya/bundles/hya%2Fgoal/config.yml` (the v1 migration target), else the worker's model.
 
 ---
 

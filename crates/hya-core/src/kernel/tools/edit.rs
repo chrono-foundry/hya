@@ -108,29 +108,61 @@ impl Tool for Edit {
         text.replace_range(span, &new);
         tokio::fs::write(&file, &text).await?;
 
+        let mut post_write_warnings = Vec::new();
+        let mut post_write_normalized = false;
+        if !is_handle
+            && let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
+            && !plane.is_empty()
+        {
+            let outcome = plane.normalize(&ctx.workdir, &file).await;
+            check_cancel(ctx)?;
+            post_write_warnings = outcome.warnings;
+            post_write_normalized = true;
+            if let Ok(reloaded) = tokio::fs::read_to_string(&file).await {
+                text = reloaded;
+            }
+        }
+
         let title = if is_handle {
             path
         } else {
             relative_title(&file, &ctx.workdir)
         };
         let (patch, additions, deletions) = build_simple_diff(&title, start_line, &old, &new);
+        let mut output = format!("Replaced 1 occurrence in {title}.");
+        for warning in &post_write_warnings {
+            output.push_str("\n\nWarning: ");
+            output.push_str(warning);
+        }
+        let mut metadata = json!({
+            "path": display_path(&file),
+            "bytes": text.len(),
+            "diff": patch,
+            "filediff": {
+                "file": display_path(&file),
+                "patch": patch,
+                "additions": additions,
+                "deletions": deletions,
+            },
+        });
+        if let Some(map) = metadata.as_object_mut() {
+            if is_handle {
+                map.insert("handle".to_string(), Value::String(title.clone()));
+            }
+            if post_write_normalized {
+                map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+            }
+            if !post_write_warnings.is_empty() {
+                map.insert("warnings".to_string(), json!(post_write_warnings));
+            }
+        }
         Ok(cap_tool_output_with_policy(
             json!({
                 "title": title,
-                "output": format!("Replaced 1 occurrence in {title}."),
+                "output": output,
                 "replaced": 1,
                 "created": false,
-                "metadata": {
-                    "path": display_path(&file),
-                    "bytes": text.len(),
-                    "diff": patch,
-                    "filediff": {
-                        "file": display_path(&file),
-                        "patch": patch,
-                        "additions": additions,
-                        "deletions": deletions,
-                    },
-                },
+                "metadata": metadata,
             }),
             ToolResultPolicy::CodingWithDiff,
         ))

@@ -126,7 +126,7 @@ impl Tool for WriteTool {
         }
 
         let workdir = normalize(&absolutize(&ctx.workdir));
-        let requested_path = resolve_write_target(ctx, &workdir, &input.path)?;
+        let (requested_path, is_handle) = resolve_write_target(ctx, &workdir, &input.path)?;
 
         // Judge the Project-root boundary (symlinks resolved) before any I/O.
         crate::assert_external_directory(ctx, &requested_path, false).await?;
@@ -165,6 +165,20 @@ impl Tool for WriteTool {
         // retain the actual final snapshot instead of reporting an untouched file.
         if ctx.cancel.is_cancelled() {
             return Err(reconcile_cancelled_after_commit(&mut mutation).await);
+        }
+
+        let mut post_write_warnings = Vec::new();
+        let mut post_write_normalized = false;
+        if !is_handle
+            && let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
+            && !plane.is_empty()
+        {
+            let outcome = plane.normalize(&workdir, mutation.target_path()).await;
+            post_write_warnings = outcome.warnings;
+            post_write_normalized = true;
+            if ctx.cancel.is_cancelled() {
+                return Err(reconcile_cancelled_after_commit(&mut mutation).await);
+            }
         }
 
         let final_text = match mutation.reload().await {
@@ -207,6 +221,9 @@ impl Tool for WriteTool {
             executable,
             chmod_warning,
             stripped,
+            post_write_warnings,
+            post_write_normalized,
+            handle: is_handle.then_some(input.path.as_str()),
             workdir: &workdir,
         }))
     }
@@ -214,25 +231,24 @@ impl Tool for WriteTool {
 
 /// Resolve what a Write call should create: a `local://` payload, or a path.
 ///
-/// Returning a path keeps the rest of Write — permission checks, the hashline
-/// mutation, formatting, LSP post-edit — running unchanged over a handle, so a
-/// scratch payload cannot drift away from how an ordinary file is written.
-///
-/// Anything without a `scheme://` prefix is a filesystem path and takes the
-/// original route untouched, which is every ordinary Write.
+/// Returns `(resolved_path, is_handle)` so scratch payloads keep permission
+/// checks and atomic writes while skipping filesystem post-write normalizers
+/// and marking their handle metadata.
 fn resolve_write_target(
     ctx: &ToolCtx,
     workdir: &Path,
     requested: &str,
-) -> Result<PathBuf, ToolError> {
+) -> Result<(PathBuf, bool), ToolError> {
     let reference = match requested.parse::<HandleRef>() {
         Ok(reference) => reference,
-        Err(HandleError::NotAHandle(_)) => return Ok(resolve_file(workdir, requested)),
+        Err(HandleError::NotAHandle(_)) => return Ok((resolve_file(workdir, requested), false)),
         Err(error) => return Err(ToolError::Input(error.to_string())),
     };
-    ctx.handles()
+    let target = ctx
+        .handles()
         .write_target(&reference)
-        .map_err(|error| ToolError::Input(error.to_string()))
+        .map_err(|error| ToolError::Input(error.to_string()))?;
+    Ok((target, true))
 }
 
 /// Return a cancellation error when a Write call has been cancelled.
@@ -271,6 +287,12 @@ struct WriteSuccessContext<'a> {
     chmod_warning: Option<String>,
     /// Whether copied hashline display prefixes were stripped.
     stripped: bool,
+    /// Warnings emitted by in-lock post-write normalization.
+    post_write_warnings: Vec<String>,
+    /// Whether in-lock post-write normalization ran.
+    post_write_normalized: bool,
+    /// Original handle URI when writing a `local://` scratch payload.
+    handle: Option<&'a str>,
     /// Normalized working directory used for the result title.
     workdir: &'a Path,
 }
@@ -291,6 +313,9 @@ fn success_result(context: WriteSuccessContext<'_>) -> Value {
         executable,
         chmod_warning,
         stripped,
+        post_write_warnings,
+        post_write_normalized,
+        handle,
         workdir,
     } = context;
     let mut warnings = loaded.warnings.clone();
@@ -301,6 +326,7 @@ fn success_result(context: WriteSuccessContext<'_>) -> Value {
     if let Some(warning) = chmod_warning {
         warnings.push(warning);
     }
+    warnings.extend(post_write_warnings);
     let warnings = dedup_warnings(warnings);
 
     let (display_text, truncated) = bounded_display_text(&final_text.text);
@@ -320,33 +346,42 @@ fn success_result(context: WriteSuccessContext<'_>) -> Value {
     let (output, _) = append_bounded_notices(output, &warnings);
     let output = bound_output(output);
     let path = display_path(&write.path);
+    let mut metadata = json!({
+        "path": path,
+        "bytes": final_text.bytes,
+        "existed": !write.created,
+        "created": write.created,
+        "hardLink": final_text.hard_link,
+        "executable": executable,
+        "warnings": warnings,
+        "diagnostics": {},
+        "preview": preview,
+        "truncated": truncated,
+        "display": {
+            "type": "file",
+            "path": display_path(&write.path),
+            "text": display_text,
+            "lineStart": 1,
+            "lineEnd": line_end,
+            "totalLines": total_lines,
+            "truncated": truncated
+        }
+    });
+    if let Some(map) = metadata.as_object_mut() {
+        if post_write_normalized {
+            map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+        }
+        if let Some(handle) = handle {
+            map.insert("handle".to_string(), Value::String(handle.to_string()));
+        }
+    }
     json!({
         "ok": true,
         "bytes": final_text.bytes,
         "title": relative_title(&write.path, workdir),
         "output": output,
         "content": display_text.clone(),
-        "metadata": {
-            "path": path,
-            "bytes": final_text.bytes,
-            "existed": !write.created,
-            "created": write.created,
-            "hardLink": final_text.hard_link,
-            "executable": executable,
-            "warnings": warnings,
-            "diagnostics": {},
-            "preview": preview,
-            "truncated": truncated,
-            "display": {
-                "type": "file",
-                "path": display_path(&write.path),
-                "text": display_text,
-                "lineStart": 1,
-                "lineEnd": line_end,
-                "totalLines": total_lines,
-                "truncated": truncated
-            }
-        }
+        "metadata": metadata
     })
 }
 

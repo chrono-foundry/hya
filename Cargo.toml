@@ -4,6 +4,8 @@
 resolver = "3"
 members = [
     "crates/*",
+    "bundles/shared/file-diff",
+    "bundles/shared/iteration-driver",
     "bundles/builtin/hashline/native",
     "bundles/builtin/coding-extras/native/core",
     "bundles/builtin/coding-extras/native",
@@ -50,6 +52,8 @@ hya-runtime-abi = { path = "crates/hya-runtime-abi" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
 hya-context = { path = "crates/hya-context" }
 hya-tool-error = { path = "crates/hya-tool-error" }
+hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
+hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
 hya-hashline = { path = "bundles/builtin/hashline/native" }
 hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
 hya-coding-extras = { path = "bundles/builtin/coding-extras/native" }

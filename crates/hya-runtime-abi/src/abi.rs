@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use hya_context::rewrite::Rewriter;
 use hya_provider::{CompactWire, Protocol, ProviderAuthFlow, ProviderKindEntry};
-use hya_tool::{Tool, ToolCtx, ToolError};
+use hya_tool::{PostWriteNormalizer, PostWritePlane, Tool, ToolCtx, ToolError};
 use sha2::{Digest, Sha256};
 
 use crate::extensions::{
@@ -125,6 +125,8 @@ pub struct NativeRegistrations {
     /// Provider kinds: a config `kind` label's wire protocol and optional
     /// OAuth flow.
     pub providers: Vec<ProviderKindEntry>,
+    /// Generic in-lock post-write file normalizers attached to [`ToolCtx::extensions`].
+    pub post_write_normalizers: Vec<Arc<dyn PostWriteNormalizer>>,
 }
 
 impl NativeRegistrations {
@@ -147,6 +149,7 @@ impl NativeRegistrations {
             && self.hook_points.is_empty()
             && self.drivers.is_empty()
             && self.providers.is_empty()
+            && self.post_write_normalizers.is_empty()
     }
 
     /// Merge all registrations from `other` into `self`, preserving order.
@@ -161,6 +164,8 @@ impl NativeRegistrations {
         self.hook_points.extend(other.hook_points);
         self.drivers.extend(other.drivers);
         self.providers.extend(other.providers);
+        self.post_write_normalizers
+            .extend(other.post_write_normalizers);
     }
 }
 
@@ -221,6 +226,8 @@ pub fn abi_digest_v2() -> [u8; 32] {
     record_layout::<Arc<dyn UriSchemaHandler>>(&mut hash);
     record_layout::<Arc<dyn NativeDriver>>(&mut hash);
     record_layout::<ProviderKindEntry>(&mut hash);
+    record_layout::<Arc<dyn PostWriteNormalizer>>(&mut hash);
+    record_layout::<PostWritePlane>(&mut hash);
     record_layout::<Arc<dyn Protocol>>(&mut hash);
     record_layout::<&dyn CompactWire>(&mut hash);
     record_layout::<Arc<dyn ProviderAuthFlow>>(&mut hash);
@@ -237,6 +244,7 @@ pub fn abi_digest_v2() -> [u8; 32] {
     for source in hya_tool::tool::NATIVE_ABI_SOURCES {
         hash.update(source);
     }
+    hash.update(hya_tool::post_write::NATIVE_ABI_SOURCE);
     hash.update(hya_tool_error::NATIVE_ABI_SOURCE);
     for source in hya_context::NATIVE_ABI_SOURCES {
         hash.update(source);

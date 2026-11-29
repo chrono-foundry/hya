@@ -95,6 +95,7 @@ impl Tool for Write {
                         "created": !existed,
                         "metadata": {
                             "path": display_path(&target),
+                            "handle": path,
                             "bytes": content.len(),
                             "existed": existed,
                             "created": !existed,
@@ -157,20 +158,59 @@ impl Tool for Write {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::write(&resolved, content.as_bytes()).await?;
+        let mut final_bytes = content.len();
+        let mut final_text: Option<String> = None;
+        let mut post_write_warnings = Vec::new();
+        let mut post_write_normalized = false;
+        if let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
+            && !plane.is_empty()
+        {
+            let outcome = plane.normalize(&ctx.workdir, &resolved).await;
+            check_cancel(ctx)?;
+            post_write_warnings = outcome.warnings;
+            post_write_normalized = true;
+            if let Ok(reloaded) = tokio::fs::read(&resolved).await {
+                final_bytes = reloaded.len();
+                if let Ok(text) = String::from_utf8(reloaded)
+                    && text != content
+                {
+                    final_text = Some(text);
+                }
+            }
+        }
         let title = relative_title(&resolved, &ctx.workdir);
+        let mut output = format!("Wrote {final_bytes} bytes to {title}.");
+        if let Some(ref on_disk) = final_text {
+            output.push_str("\n\nThe file on disk differs from the content you sent:\n<content>\n");
+            output.push_str(on_disk);
+            output.push_str("\n</content>");
+        }
+        for warning in &post_write_warnings {
+            output.push_str("\n\nWarning: ");
+            output.push_str(warning);
+        }
+        let mut metadata = json!({
+            "path": display_path(&resolved),
+            "bytes": final_bytes,
+            "existed": existed,
+            "created": !existed,
+        });
+        if let Some(map) = metadata.as_object_mut() {
+            if post_write_normalized {
+                map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+            }
+            if !post_write_warnings.is_empty() {
+                map.insert("warnings".to_string(), json!(post_write_warnings));
+            }
+        }
         Ok(cap_tool_output_with_policy(
             json!({
                 "title": title,
-                "output": format!("Wrote {} bytes to {title}.", content.len()),
+                "output": output,
                 "ok": true,
-                "bytes": content.len(),
+                "bytes": final_bytes,
                 "created": !existed,
-                "metadata": {
-                    "path": display_path(&resolved),
-                    "bytes": content.len(),
-                    "existed": existed,
-                    "created": !existed,
-                },
+                "metadata": metadata,
             }),
             ToolResultPolicy::Coding,
         ))

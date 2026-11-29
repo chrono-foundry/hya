@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_proto::{PartProjection, Projection};
+pub use hya_bundle_iteration_driver::{
+    DEFAULT_MAX_WALL_CLOCK_SECS, GateOutcome, IterationExecutor, IterationGate, SafetyCaps,
+    render_transcript, skill_prompt_body, wrap_up_directive,
+};
 use hya_runtime_abi::HostError;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -101,9 +104,6 @@ pub const HARD_MAX_ITERATIONS: u32 = 100;
 /// Default iteration budget for loop runs.
 pub const DEFAULT_LOOP_BUDGET: u32 = 10;
 
-/// Default wall-clock safety cap in seconds (30 minutes).
-pub const DEFAULT_MAX_WALL_CLOCK_SECS: u64 = 1800;
-
 /// How strongly the transcript supports the loop target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EvidenceQuality {
@@ -194,8 +194,13 @@ pub trait LoopVerifier: Send + Sync {
     /// Produce a structured verdict for the current transcript.
     ///
     /// # Errors
-    /// Propagates host/runtime failures.
-    async fn grade(&self, target: &str, transcript: &str) -> Result<VerifierVerdict, HostError>;
+    /// Propagates host/runtime failures or [`HostError::Cancelled`].
+    async fn grade(
+        &self,
+        target: &str,
+        transcript: &str,
+        cancel: &CancellationToken,
+    ) -> Result<VerifierVerdict, HostError>;
 }
 
 /// Planner output for the next worker directive.
@@ -223,13 +228,14 @@ pub trait LoopPlanner: Send + Sync {
     /// Plan the next directive.
     ///
     /// # Errors
-    /// Propagates host/runtime failures.
+    /// Propagates host/runtime failures or [`HostError::Cancelled`].
     async fn plan_next(
         &self,
         target: &str,
         history: &[String],
         last: &VerifierVerdict,
         planner_notes: &str,
+        cancel: &CancellationToken,
     ) -> Result<PlannerOutput, HostError>;
 }
 
@@ -274,74 +280,6 @@ impl Default for LoopConfig {
     }
 }
 
-/// Hard stops for loop iteration execution.
-#[derive(Clone, Copy, Debug)]
-pub struct SafetyCaps {
-    /// Maximum worker iterations before capping/wrap-up.
-    pub max_iterations: u32,
-    /// Wall-clock budget for the whole run.
-    pub max_wall_clock: Duration,
-}
-
-impl Default for SafetyCaps {
-    fn default() -> Self {
-        Self {
-            max_iterations: 50,
-            max_wall_clock: Duration::from_secs(DEFAULT_MAX_WALL_CLOCK_SECS),
-        }
-    }
-}
-
-/// Decision from an [`IterationGate`] after one transcript.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GateOutcome {
-    /// Stop the driver successfully.
-    Stop {
-        /// Reason recorded on [`hya_runtime_abi::DriverRunOutcome::Achieved`].
-        reason: String,
-    },
-    /// Stop without achieving the target.
-    Stalled,
-    /// Stop because the deterministic condition is unusable.
-    InvalidCondition {
-        /// Condition failure description.
-        reason: String,
-    },
-    /// Run another worker iteration with this directive.
-    Continue {
-        /// Next prompt/directive for the executor.
-        directive: String,
-    },
-}
-
-/// Independent stop authority for iterative loop runs.
-#[async_trait]
-pub trait IterationGate: Send + Sync {
-    /// Judge whether to stop or continue.
-    ///
-    /// # Errors
-    /// Return [`HostError`] to fail the run.
-    async fn judge(
-        &self,
-        transcript: &str,
-        cancel: &CancellationToken,
-    ) -> Result<GateOutcome, HostError>;
-}
-
-/// Runs one worker iteration given a directive string.
-#[async_trait]
-pub trait IterationExecutor: Send + Sync {
-    /// Execute one iteration and return a transcript for judging.
-    ///
-    /// # Errors
-    /// Propagates turn/store failures.
-    async fn run_iteration(
-        &self,
-        directive: &str,
-        cancel: &CancellationToken,
-    ) -> Result<String, HostError>;
-}
-
 /// Clamp a requested loop budget into the range [`validate_budget`] enforces
 /// (`1..=HARD_MAX_ITERATIONS`).
 #[must_use]
@@ -363,44 +301,4 @@ pub fn validate_budget(config: &LoopConfig) -> Result<(), HostError> {
         )));
     }
     Ok(())
-}
-
-/// Wrap-up directive for the [`hya_runtime_abi::DriverRunOutcome::BudgetLimited`] pass:
-/// no new substantive work, hand off verifiable state instead.
-#[must_use]
-pub fn wrap_up_directive(which: &str) -> String {
-    format!(
-        "BUDGET LIMIT REACHED ({which}). Do not start any new substantive work. \
-         Wrap up now: report what was completed, the current verifiable state, \
-         and the remaining work as a handoff. Budget exhaustion is not completion."
-    )
-}
-
-/// Render a simple role-tagged transcript string from a session projection.
-#[must_use]
-pub fn render_transcript(projection: &Projection) -> String {
-    let mut out = String::new();
-    for message in &projection.session.messages {
-        let mut text = String::new();
-        for part in &message.parts {
-            match part {
-                PartProjection::Text { text: chunk, .. } => text.push_str(chunk),
-                PartProjection::Tool { name, state, .. } => {
-                    text.push_str(&format!("[tool:{name}:{state:?}]"));
-                }
-                PartProjection::Reasoning { .. } => {}
-            }
-        }
-        out.push_str(&format!("[{:?}] {}\n", message.role, text));
-    }
-    out
-}
-
-/// Strip YAML frontmatter from a `SKILL.md` document, returning its trimmed body.
-#[must_use]
-pub fn skill_prompt_body(content: &str) -> &str {
-    content
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n").map(|(_, body)| body.trim()))
-        .unwrap_or(content)
 }

@@ -406,7 +406,7 @@ pub(super) fn parse_config(yaml: &str) -> anyhow::Result<FileConfig> {
     const REMOVED_V1_SECTIONS: [(&str, &str); 5] = [
         ("compaction", "hya/compaction"),
         ("formatter", "hya/coding-extras"),
-        ("goal", "hya/goal-loop"),
+        ("goal", "hya/goal"),
         ("lsp", "hya/coding-extras"),
         ("subagents", "hya/multi-agent"),
     ];

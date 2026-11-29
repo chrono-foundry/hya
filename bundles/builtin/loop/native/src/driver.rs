@@ -3,9 +3,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
+pub use hya_bundle_iteration_driver::IterationDriver;
 use hya_proto::{AgentName, ModelRef, SessionId};
 use hya_runtime_abi::{
     DriverReport, DriverRequest, DriverRunOutcome, HostError, HostRuntime, NativeDriver,
@@ -23,104 +24,10 @@ use crate::gate::LoopGate;
 use crate::predicate::LoopPredicate;
 use crate::service::LoopService;
 use crate::types::{
-    DEFAULT_LOOP_BUDGET, DEFAULT_MAX_WALL_CLOCK_SECS, GateOutcome, HARD_MAX_ITERATIONS,
-    IterationExecutor, IterationGate, LOOP_BUNDLE_ID, LOOP_DRIVER_ID, LoopConfig, LoopPlanner,
-    LoopShouldStopHook, LoopVerifier, SafetyCaps, render_transcript, skill_prompt_body,
-    validate_budget, wrap_up_directive,
+    DEFAULT_LOOP_BUDGET, DEFAULT_MAX_WALL_CLOCK_SECS, HARD_MAX_ITERATIONS, IterationExecutor,
+    LOOP_BUNDLE_ID, LOOP_DRIVER_ID, LoopConfig, LoopPlanner, LoopShouldStopHook, LoopVerifier,
+    SafetyCaps, render_transcript, skill_prompt_body, validate_budget,
 };
-
-/// Drives executor/gate pairs under [`SafetyCaps`].
-pub struct IterationDriver {
-    /// Caps applied each loop.
-    pub caps: SafetyCaps,
-}
-
-impl IterationDriver {
-    /// Create a driver with the given caps.
-    #[must_use]
-    pub fn new(caps: SafetyCaps) -> Self {
-        Self { caps }
-    }
-
-    /// Run until the gate stops, a cap trips, or cancellation fires.
-    ///
-    /// # Errors
-    /// Propagates executor/gate host errors.
-    pub async fn run(
-        &self,
-        executor: &dyn IterationExecutor,
-        gate: &dyn IterationGate,
-        initial_directive: String,
-        cancel: CancellationToken,
-    ) -> Result<DriverRunOutcome, HostError> {
-        let start = Instant::now();
-        let mut directive = initial_directive;
-        let mut iterations = 0u32;
-        loop {
-            if cancel.is_cancelled() {
-                return Ok(DriverRunOutcome::Cancelled);
-            }
-            let which = if iterations >= self.caps.max_iterations {
-                Some("max_iterations")
-            } else if start.elapsed() >= self.caps.max_wall_clock {
-                Some("max_wall_clock")
-            } else {
-                None
-            };
-            if let Some(which) = which {
-                if iterations == 0 {
-                    return Ok(DriverRunOutcome::Capped {
-                        iterations,
-                        which: which.to_string(),
-                    });
-                }
-                // Budget exhaustion is not completion: run exactly one wrap-up
-                // pass demanding a handoff summary, then report `BudgetLimited`.
-                match executor
-                    .run_iteration(&wrap_up_directive(which), &cancel)
-                    .await
-                {
-                    Err(HostError::Cancelled) => return Ok(DriverRunOutcome::Cancelled),
-                    result => {
-                        result?;
-                    }
-                }
-                if cancel.is_cancelled() {
-                    return Ok(DriverRunOutcome::Cancelled);
-                }
-                return Ok(DriverRunOutcome::BudgetLimited {
-                    iterations,
-                    which: which.to_string(),
-                });
-            }
-            iterations += 1;
-            let transcript = match executor.run_iteration(&directive, &cancel).await {
-                Err(HostError::Cancelled) => return Ok(DriverRunOutcome::Cancelled),
-                result => result?,
-            };
-            if cancel.is_cancelled() {
-                return Ok(DriverRunOutcome::Cancelled);
-            }
-            let judgment = match gate.judge(&transcript, &cancel).await {
-                Err(HostError::Cancelled) => return Ok(DriverRunOutcome::Cancelled),
-                result => result?,
-            };
-            if cancel.is_cancelled() {
-                return Ok(DriverRunOutcome::Cancelled);
-            }
-            match judgment {
-                GateOutcome::Stop { reason } => {
-                    return Ok(DriverRunOutcome::Achieved { iterations, reason });
-                }
-                GateOutcome::Stalled => return Ok(DriverRunOutcome::Stalled { iterations }),
-                GateOutcome::InvalidCondition { reason } => {
-                    return Ok(DriverRunOutcome::InvalidCondition { iterations, reason });
-                }
-                GateOutcome::Continue { directive: next } => directive = next,
-            }
-        }
-    }
-}
 
 /// [`IterationExecutor`] that runs each loop step in a fresh child session
 /// through [`HostRuntime::turn_runner`] and reads its transcript through
@@ -337,22 +244,31 @@ struct LoopArgs {
     evaluator_model: Option<String>,
 }
 
-/// `loop.evaluator_model` (or a top-level `evaluator_model`) of the bundle's
-/// own `config.yml`.
-async fn configured_evaluator_model(runtime: &dyn HostRuntime) -> Option<String> {
-    let config = runtime
-        .catalog_reader()
-        .bundle_config(LOOP_BUNDLE_ID)
-        .await
-        .ok()?;
+const GOAL_BUNDLE_ID: &str = "hya/goal";
+
+fn extract_evaluator_model(config: &Value, section: &str) -> Option<String> {
     config
-        .get("loop")
+        .get(section)
         .and_then(|section| section.get("evaluator_model"))
         .or_else(|| config.get("evaluator_model"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_string)
+}
+
+/// `loop.evaluator_model` (or a top-level `evaluator_model`) of `hya/loop`'s
+/// `config.yml`, falling back to `hya/goal`'s `goal.evaluator_model` (where v1
+/// migration writes `goal.evaluator_model`).
+async fn configured_evaluator_model(runtime: &dyn HostRuntime) -> Option<String> {
+    for (bundle_id, section) in [(LOOP_BUNDLE_ID, "loop"), (GOAL_BUNDLE_ID, "goal")] {
+        if let Ok(config) = runtime.catalog_reader().bundle_config(bundle_id).await
+            && let Some(model) = extract_evaluator_model(&config, section)
+        {
+            return Some(model);
+        }
+    }
+    None
 }
 
 #[async_trait]
@@ -485,10 +401,16 @@ impl NativeLoopDriver {
         let worker_model = request
             .model
             .or_else(|| session_meta.as_ref().and_then(|meta| meta.model.clone()));
-        let evaluator_model = extra
+        let evaluator_model = match extra
             .evaluator_model
-            .map(ModelRef::new)
-            .or_else(|| worker_model.clone());
+            .filter(|model| !model.trim().is_empty())
+        {
+            Some(model) => Some(ModelRef::new(model)),
+            None => configured_evaluator_model(runtime.as_ref())
+                .await
+                .map(ModelRef::new)
+                .or_else(|| worker_model.clone()),
+        };
 
         let verifier_prompt = resolve_skill_prompt(
             &runtime,

@@ -39,6 +39,7 @@ impl NativeInstall {
             // Provider kinds register at config resolution; the engine never
             // routes by kind.
             providers: _,
+            post_write_normalizers,
         } = regs;
         crate::startup_trace::mark(
             "native_bundle",
@@ -66,6 +67,9 @@ impl NativeInstall {
                 .extend(api_handlers);
         }
         self.registrations.services.extend(services);
+        self.registrations
+            .post_write_normalizers
+            .extend(post_write_normalizers);
         host.register_drivers(bundle_id, drivers);
         host.declare_hook_points(bundle_id, &hook_points);
     }

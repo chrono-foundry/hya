@@ -474,6 +474,35 @@ impl ProviderAuthFlow for ProviderAuthFlowAdapter {
     }
 }
 
+struct NativePostWriteNormalizerAdapter {
+    inner: Arc<dyn hya_tool::PostWriteNormalizer>,
+    with_runtime: RuntimeEntry,
+}
+
+#[async_trait]
+impl hya_tool::PostWriteNormalizer for NativePostWriteNormalizerAdapter {
+    async fn normalize(&self, workdir: &Path, path: &Path) -> hya_tool::PostWriteOutcome {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return hya_tool::PostWriteOutcome {
+                modified: false,
+                warnings: vec!["post-write normalizer needs a Tokio runtime".to_string()],
+            };
+        };
+        poll_future_with_runtime(
+            self.inner.normalize(workdir, path),
+            self.with_runtime,
+            &handle,
+            || hya_tool::PostWriteOutcome {
+                modified: false,
+                warnings: vec![
+                    "native runtime bridge did not poll post-write normalizer".to_string(),
+                ],
+            },
+        )
+        .await
+    }
+}
+
 fn wrap_registrations_with_runtime(
     regs: NativeRegistrations,
     with_runtime: RuntimeEntry,
@@ -563,6 +592,16 @@ fn wrap_registrations_with_runtime(
                         with_runtime,
                     }) as Arc<dyn ProviderAuthFlow>
                 }),
+            })
+            .collect(),
+        post_write_normalizers: regs
+            .post_write_normalizers
+            .into_iter()
+            .map(|inner| {
+                Arc::new(NativePostWriteNormalizerAdapter {
+                    inner,
+                    with_runtime,
+                }) as Arc<dyn hya_tool::PostWriteNormalizer>
             })
             .collect(),
     }

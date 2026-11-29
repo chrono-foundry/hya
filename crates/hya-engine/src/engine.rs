@@ -121,6 +121,9 @@ pub struct SessionEngine {
     artifacts: ArtifactPlane,
     /// Dynamic URI scheme handlers carried to every tool call.
     schemas: UriSchemaPlane,
+    /// Generic in-lock post-write normalizers carried to every tool call via
+    /// [`hya_tool::ToolCtx::extensions`].
+    post_write: hya_tool::PostWritePlane,
     bus: EventBus,
     token_accounting: TokenAccounting,
     /// Context-reduction extensions the kernel runs before its own Rewrite,
@@ -163,6 +166,7 @@ impl Clone for SessionEngine {
             native_reducers: Arc::clone(&self.native_reducers),
             artifacts: self.artifacts,
             schemas: self.schemas.clone(),
+            post_write: self.post_write.clone(),
             bus: self.bus.clone(),
             token_accounting: self.token_accounting.clone(),
             rewriters: Arc::clone(&self.rewriters),
@@ -219,6 +223,7 @@ impl SessionEngine {
             native_reducers: Arc::new(RwLock::new(Vec::new())),
             artifacts,
             schemas: UriSchemaPlane::default(),
+            post_write: hya_tool::PostWritePlane::default(),
             bus,
             token_accounting: TokenAccounting::default(),
             rewriters: Arc::from([]),
@@ -240,6 +245,16 @@ impl SessionEngine {
         rewriters: Vec<Arc<dyn hya_context::rewrite::Rewriter>>,
     ) -> Self {
         self.rewriters = rewriters.into();
+        self
+    }
+
+    /// Install generic in-lock post-write file normalizers in registration order.
+    #[must_use]
+    pub fn with_post_write_normalizers(
+        mut self,
+        normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
+    ) -> Self {
+        self.post_write = hya_tool::PostWritePlane::new(normalizers);
         self
     }
 

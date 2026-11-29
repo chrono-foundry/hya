@@ -1062,7 +1062,10 @@ async fn build_session_engine_with_mcp_defer(
     ));
     let token_accounting = settings.token_accounting();
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
-        .with_rewriters(std::mem::take(&mut native.registrations.rewriters));
+        .with_rewriters(std::mem::take(&mut native.registrations.rewriters))
+        .with_post_write_normalizers(std::mem::take(
+            &mut native.registrations.post_write_normalizers,
+        ));
     let engine_builder = engine
         .with_pure_context(options.pure)
         .with_hook_list(std::mem::take(&mut native.registrations.hooks))

@@ -113,7 +113,15 @@ struct VerifierReplyJson {
 
 #[async_trait]
 impl LoopVerifier for ModelLoopVerifier {
-    async fn grade(&self, target: &str, transcript: &str) -> Result<VerifierVerdict, HostError> {
+    async fn grade(
+        &self,
+        target: &str,
+        transcript: &str,
+        cancel: &CancellationToken,
+    ) -> Result<VerifierVerdict, HostError> {
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
         let prompt = format!(
             "## TARGET\n{target}\n\n## TRANSCRIPT\n{transcript}\n\nReply with ONLY a JSON \
              object: {{\"score\": 0-100, \"satisfied\": true|false, \"evidence_quality\": \
@@ -138,12 +146,12 @@ impl LoopVerifier for ModelLoopVerifier {
             json_schema: None,
             purpose: None,
         };
-        let response = match self
-            .runtime
-            .model_caller()
-            .complete(request, CancellationToken::new())
-            .await
-        {
+        let call = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(HostError::Cancelled),
+            response = self.runtime.model_caller().complete(request, cancel.clone()) => response,
+        };
+        let response = match call {
             Ok(response) => response,
             Err(HostError::Cancelled) => return Err(HostError::Cancelled),
             Err(error) => {
@@ -223,7 +231,11 @@ impl LoopPlanner for ModelLoopPlanner {
         history: &[String],
         last: &VerifierVerdict,
         planner_notes: &str,
+        cancel: &CancellationToken,
     ) -> Result<PlannerOutput, HostError> {
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
         let prompt = format!(
             "## TARGET\n{target}\n\n## ITERATION SUMMARIES\n{}\n\n## LAST VERDICT\nscore={} \
              satisfied={} evidence_quality={:?} gaps={:?} reason={}\n\n## PLANNER NOTES\n\
@@ -254,12 +266,12 @@ impl LoopPlanner for ModelLoopPlanner {
             json_schema: None,
             purpose: None,
         };
-        let response = match self
-            .runtime
-            .model_caller()
-            .complete(request, CancellationToken::new())
-            .await
-        {
+        let call = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(HostError::Cancelled),
+            response = self.runtime.model_caller().complete(request, cancel.clone()) => response,
+        };
+        let response = match call {
             Ok(response) => response,
             Err(HostError::Cancelled) => return Err(HostError::Cancelled),
             Err(error) => {
@@ -314,23 +326,31 @@ impl HookLoopVerifier {
 
 #[async_trait]
 impl LoopVerifier for HookLoopVerifier {
-    async fn grade(&self, target: &str, transcript: &str) -> Result<VerifierVerdict, HostError> {
-        match self
-            .runtime
-            .extension_registry()
-            .invoke_hook(
+    async fn grade(
+        &self,
+        target: &str,
+        transcript: &str,
+        cancel: &CancellationToken,
+    ) -> Result<VerifierVerdict, HostError> {
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        let hook_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(HostError::Cancelled),
+            res = self.runtime.extension_registry().invoke_hook(
                 Some(self.session),
                 crate::types::VERIFIER_HOOK,
                 serde_json::json!({ "target": target, "transcript": transcript }),
-            )
-            .await
-            .map(|reply| reply.and_then(|value| serde_json::from_value(value).ok()))
-        {
+            ) => res,
+        };
+        match hook_result.map(|reply| reply.and_then(|value| serde_json::from_value(value).ok())) {
             Ok(Some(wire)) => Ok(VerifierVerdict::from_wire(wire)),
-            Ok(None) => self.fallback.grade(target, transcript).await,
+            Ok(None) => self.fallback.grade(target, transcript, cancel).await,
+            Err(HostError::Cancelled) => Err(HostError::Cancelled),
             Err(error) => {
                 tracing::warn!(%error, "loop.verifier hook failed; using model fallback");
-                self.fallback.grade(target, transcript).await
+                self.fallback.grade(target, transcript, cancel).await
             }
         }
     }
@@ -368,27 +388,29 @@ impl LoopPlanner for HookLoopPlanner {
         history: &[String],
         last: &VerifierVerdict,
         planner_notes: &str,
+        cancel: &CancellationToken,
     ) -> Result<PlannerOutput, HostError> {
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
         let input = crate::types::PlanHookInput {
             target: target.to_string(),
             history: history.to_vec(),
             last: last.to_wire(),
             planner_notes: planner_notes.to_string(),
         };
-        match self
-            .runtime
-            .extension_registry()
-            .invoke_hook(
+        let hook_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(HostError::Cancelled),
+            res = self.runtime.extension_registry().invoke_hook(
                 Some(self.session),
                 crate::types::PLANNER_HOOK,
                 serde_json::json!(input),
-            )
-            .await
-            .map(|reply| {
-                reply.and_then(|value| {
-                    serde_json::from_value::<crate::types::PlannerWire>(value).ok()
-                })
-            }) {
+            ) => res,
+        };
+        match hook_result.map(|reply| {
+            reply.and_then(|value| serde_json::from_value::<crate::types::PlannerWire>(value).ok())
+        }) {
             Ok(Some(native)) => Ok(PlannerOutput {
                 directive: native.directive,
                 continuity_brief: native.continuity_brief,
@@ -398,13 +420,14 @@ impl LoopPlanner for HookLoopPlanner {
             }),
             Ok(None) => {
                 self.fallback
-                    .plan_next(target, history, last, planner_notes)
+                    .plan_next(target, history, last, planner_notes, cancel)
                     .await
             }
+            Err(HostError::Cancelled) => Err(HostError::Cancelled),
             Err(error) => {
                 tracing::warn!(%error, "loop.planner hook failed; using model fallback");
                 self.fallback
-                    .plan_next(target, history, last, planner_notes)
+                    .plan_next(target, history, last, planner_notes, cancel)
                     .await
             }
         }

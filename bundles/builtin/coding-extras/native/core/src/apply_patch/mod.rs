@@ -99,8 +99,10 @@ impl Tool for ApplyPatchTool {
         }
         let post_edit =
             lsp_post_edit::format_and_diagnose(&self.state, &ctx.workdir, &lsp_paths).await;
-        if let Some(error) = post_edit.formatter_failures.into_iter().next() {
-            return Err(ToolError::Other(error));
+        let mut warnings = Vec::new();
+        for error in post_edit.formatter_failures {
+            tracing::warn!(%error, "apply_patch post-write formatter failed");
+            warnings.push(format!("Formatter failed: {error}"));
         }
         let diagnostics = post_edit
             .diagnostics
@@ -115,6 +117,10 @@ impl Tool for ApplyPatchTool {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+        for warning in &warnings {
+            output.push_str("\n\nWarning: ");
+            output.push_str(warning);
+        }
         for path in &lsp_paths {
             let relative = path.strip_prefix(&ctx.workdir).unwrap_or(path);
             lsp_post_edit::append_patch_diagnostics(
@@ -164,6 +170,7 @@ impl Tool for ApplyPatchTool {
             "metadata": {
                 "diff": diff,
                 "files": metadata_files,
+                "warnings": warnings,
                 "diagnostics": diagnostics,
             },
         }))
