@@ -15,16 +15,6 @@ use hya_tool::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The first-party bundles that declare tools, in load order.
-pub const TOOL_BUNDLES: [&str; 6] = [
-    "hya/coding-extras",
-    "hya/multi-agent",
-    "hya/network",
-    "hya/agent-channels",
-    "hya/plan",
-    "hya/workflow",
-];
-
 #[derive(Deserialize)]
 struct Descriptor {
     name: String,
@@ -109,7 +99,7 @@ pub fn standard_with_stand_ins(ids: &[&'static str]) -> ToolRegistry {
     registry
 }
 
-/// [`standard_with_stand_ins`] over every first-party tool bundle.
+/// [`standard_with_stand_ins`] over every first-party bundle.
 pub fn stand_in_registry() -> ToolRegistry {
-    standard_with_stand_ins(&TOOL_BUNDLES)
+    standard_with_stand_ins(hya_bundle::FIRST_PARTY_BUNDLES)
 }
