@@ -1,37 +1,46 @@
 //! Task lifecycle measurements through the real app composition, and their baseline gate.
 //!
 //! `hya/multi-agent` and `hya/agent-channels` load from the libraries `cargo build-hya` builds,
-//! as in a product build; every lifecycle step is a tool call an offline scripted provider
-//! makes: the lead's `task` and `send`, the members' `read` and `report`.
+//! as in a product build, and are reached only through public surfaces: the lead's `task` tool
+//! call, the members' `read` and `report` tool calls (an offline scripted provider makes them),
+//! and `POST /send` of `hya/agent-channels` through the host's BundleApi invoke path, as a client
+//! sends. Each phase measures the same work as the core-supervisor bench it replaces (main at
+//! 8a7d52dc), so its wall time compares with that bench's row:
 //!
-//! The baseline was re-recorded when the bench moved onto the bundles (CHR-43). Statements,
-//! transactions, and events at N=64 (old core-supervisor bench -> bundle bench):
+//! - `spawn`: from the lead's turn start until every member asked for its first model round and
+//!   the lead's `task` returned.
+//! - `work`: release the members' first rounds and wait until each finished its turn. Main's
+//!   member ended with a final answer and went idle; here it ends with its `report` call, because
+//!   reporting is only a member's own tool call: no BundleApi endpoint of `hya/multi-agent`
+//!   submits a report (its `/archive` ends a member without one, a different archive). The phase
+//!   ends when every member's archive asks for its model-written handoff, which the bench holds.
+//! - `report+archive`: from the committed reports (every archive held at its handoff) to each
+//!   `agent_archived`, releasing one handoff at a time, as main submitted one report at a time
+//!   (concurrent archives race on the root log's compare-and-swap).
+//! - `revive`: `POST /send` to each archived member, until each revived member asks for its first
+//!   model round. Each send waits for its member's wake: `/send` decides on the root log under
+//!   compare-and-swap and a wake writes the root log, so overlapping them retries a varying number
+//!   of times (5 runs at N=64: 5468 to 5696 statements; serialized, 5441 in each). Main overlapped
+//!   the wakes with later sends, so this row's wall time also counts each wake's latency in turn.
+//!
+//! Counts at N=64, main -> now:
 //!
 //! | phase | statements | transactions | events | why |
 //! | --- | --- | --- | --- | --- |
-//! | spawn | 4094 -> 6042 | 395 -> 393 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
-//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which the old phase ran as its final answer |
-//! | report+archive | 1344 -> 4861 | 64 -> 576 | 320 -> 896 | the member's `report` round, the archive batch, and the model-written handoff; the old bench called the supervisor's `submit_report` |
-//! | revive | 5121 -> 7031 | 448 -> 642 | 1280 -> 1474 | the lead's `send` round through `hya/agent-channels` and `/members/revive`; the old bench called `mail_send` |
+//! | spawn | 4094 -> 5398 | 395 -> 265 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
+//! | work | 4485 -> 6345 | 832 -> 896 | 1152 -> 1344 | the second round is a `report` tool call where main's was a final answer |
+//! | report+archive | 1344 -> 1280 | 64 -> 64 | 320 -> 320 | one archive batch per member, with its model-written handoff |
+//! | revive | 5121 -> 5441 | 448 -> 256 | 1280 -> 1216 | the mail that wakes a member commits in its revival's batch |
 //!
-//! It was re-recorded again after the CHR-43 write-path fixes (bundle bench at 19aca19c -> now),
-//! at N=64; every row writes the same events as before:
-//!
-//! | phase | statements | transactions | events | why |
-//! | --- | --- | --- | --- | --- |
-//! | spawn | 6042 -> 5393 | 393 -> 265 | 1227 -> 1227 | the members' fences are taken in the registration batch, and a wake's member-row status and heartbeat commit with its work marker |
-//! | work | 3136 -> 3136 | 448 -> 448 | 768 -> 768 | unchanged |
-//! | report+archive | 4861 -> 4480 | 576 -> 512 | 896 -> 896 | the turn's closing heartbeat commits with its work completion, the archive batch releases the member's fence, and the archive reads its member rows from the root state its gate read |
-//! | revive | 7031 -> 6252 | 642 -> 450 | 1474 -> 1474 | the mail that wakes a member commits in its revival's batch, plus the wake batching of `spawn` |
-//!
-//! Statements are the median of five runs. Transactions and events must match exactly;
-//! statements may drift by `2 + N/16`, and by `4 + N/2` on the rows that end while woken members
-//! still read (`revive`, and `spawn` merged into the following `work`; 27 runs drifted at most 1, 9,
-//! and 21 at N=1, 16, 64), which stays under one statement per member; bytes by `3·(N+1)`.
+//! Statements are the median of seven runs. Transactions and events must match exactly;
+//! statements may drift by `2 + N/16`, and by `4 + N/2` on `work` rows, which stays under one
+//! statement per member; bytes by `3·(N+1)`. A `work` row's statements vary with its members'
+//! concurrent turns, and `spawn`'s are merged into it (seven runs at N=64 drifted up to 13 from
+//! the median, and up to 23 with `spawn`'s).
 use anyhow::{Context, bail};
 use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
-use hya_engine::{AgentSpec, CreateSession, SessionEngine};
+use hya_engine::{AgentSpec, ApiMethod, BundleApiCall, CreateSession, SessionEngine};
 use hya_proto::{AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -50,7 +59,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// The handoff `hya/multi-agent` asks the model for when it archives a member.
@@ -58,12 +67,13 @@ const HANDOFF: &str = "1. Goal\nAnswer\n2. Current state\nDone\n3. Files and cod
 
 /// A provider request reached the bench's control point.
 enum Signal {
-    /// The lead's round after `task` or `send`.
+    /// The lead's round after `task`; it never answers.
     Lead,
     /// A member's work round (`read` plus a streamed answer), held by `work`.
     Work,
-    /// A member's `report` round, held by `report`.
-    Report,
+    /// A member's model-written handoff, requested once its `report` turn committed; held by
+    /// `handoff`.
+    Handoff,
 }
 
 struct Script {
@@ -71,11 +81,8 @@ struct Script {
     root: OnceLock<SessionId>,
     calls: Mutex<HashMap<SessionId, usize>>,
     work: Semaphore,
-    report: Semaphore,
+    handoff: Semaphore,
     signals: mpsc::UnboundedSender<Signal>,
-    /// Handles the lead's next round mails; set before `revive` is notified.
-    revive_handles: Mutex<Vec<String>>,
-    revive: Notify,
 }
 
 fn tool_round(calls: impl IntoIterator<Item = (&'static str, Value)>) -> Vec<FakeStep> {
@@ -96,45 +103,29 @@ impl Script {
         let _ = self.signals.send(signal);
     }
 
-    async fn lead(&self, call: usize) -> Vec<FakeStep> {
-        if call == 0 {
-            let tasks = (0..self.n)
-                .map(|i| json!({"description": format!("worker {i:02}"), "prompt": "Read input.txt and answer.", "subagent_type": "bench-worker", "model": "fake"}))
-                .collect::<Vec<_>>();
-            return tool_round([("task", json!({ "tasks": tasks }))]);
-        }
-        self.signal(Signal::Lead);
-        if call > 1 {
-            std::future::pending::<()>().await;
-        }
-        self.revive.notified().await;
-        let handles = std::mem::take(
-            &mut *self
-                .revive_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        tool_round(handles.into_iter().map(|handle| {
-            (
-                "send",
-                json!({"channel": handle, "body": "Read input.txt and answer."}),
-            )
-        }))
-    }
-
-    async fn member(&self, call: usize) -> Result<Vec<FakeStep>, ProviderError> {
-        let work = call.is_multiple_of(2);
-        let (signal, gate) = if work {
-            (Signal::Work, &self.work)
-        } else {
-            (Signal::Report, &self.report)
-        };
+    async fn gate(&self, signal: Signal, gate: &Semaphore) -> Result<(), ProviderError> {
         self.signal(signal);
         gate.acquire()
             .await
             .map_err(|e| ProviderError::Transport(e.to_string()))?
             .forget();
-        Ok(if work {
+        Ok(())
+    }
+
+    async fn lead(&self, call: usize) -> Vec<FakeStep> {
+        if call > 0 {
+            self.signal(Signal::Lead);
+            std::future::pending::<()>().await;
+        }
+        let tasks = (0..self.n)
+            .map(|i| json!({"description": format!("worker {i:02}"), "prompt": "Read input.txt and answer.", "subagent_type": "bench-worker", "model": "fake"}))
+            .collect::<Vec<_>>();
+        tool_round([("task", json!({ "tasks": tasks }))])
+    }
+
+    async fn member(&self, call: usize) -> Result<Vec<FakeStep>, ProviderError> {
+        Ok(if call.is_multiple_of(2) {
+            self.gate(Signal::Work, &self.work).await?;
             let mut steps = vec![
                 FakeStep::Text("Measured ".into()),
                 FakeStep::Text("answer.".into()),
@@ -165,6 +156,7 @@ impl Provider for Script {
         message: MessageId,
     ) -> Result<EventStream, ProviderError> {
         let steps = if request.tools.is_empty() {
+            self.gate(Signal::Handoff, &self.handoff).await?;
             vec![
                 FakeStep::Text(HANDOFF.into()),
                 FakeStep::Finish(FinishReason::Stop),
@@ -285,7 +277,7 @@ fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
 struct Tally {
     lead: usize,
     work: usize,
-    report: usize,
+    handoff: usize,
     text_chunks: usize,
     archived: BTreeSet<String>,
 }
@@ -305,7 +297,7 @@ impl Observer {
                 signal = self.signals.recv() => match signal.context("provider dropped")? {
                     Signal::Lead => tally.lead += 1,
                     Signal::Work => tally.work += 1,
-                    Signal::Report => tally.report += 1,
+                    Signal::Handoff => tally.handoff += 1,
                 },
                 envelope = self.events.recv() => match envelope?.event {
                     Event::TextDelta { session, .. } if session != self.root => tally.text_chunks += 1,
@@ -334,10 +326,8 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
         root: OnceLock::new(),
         calls: Mutex::new(HashMap::new()),
         work: Semaphore::new(0),
-        report: Semaphore::new(0),
+        handoff: Semaphore::new(0),
         signals,
-        revive_handles: Mutex::new(Vec::new()),
-        revive: Notify::new(),
     });
     let agent = AgentSpec {
         name: AgentName::new("bench-root"),
@@ -402,19 +392,26 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
             if scenario == "B" {
                 let before = snapshot();
                 let start = Instant::now();
-                *provider
-                    .revive_handles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    handles.iter().cloned().collect();
-                provider.revive.notify_one();
-                observer.until(|t| t.work == n && t.lead == 1).await?;
+                for handle in &handles {
+                    let sent = engine
+                        .invoke_bundle_api(BundleApiCall {
+                            bundle: "hya/agent-channels".into(),
+                            method: ApiMethod::Post,
+                            session: Some(root),
+                            path: "/send".into(),
+                            query: BTreeMap::new(),
+                            body: json!({"to": handle, "body": "Read input.txt and answer."}),
+                        })
+                        .await?;
+                    anyhow::ensure!(sent.status == 200, "send to {handle}: {}", sent.body);
+                    observer.until(|t| t.work == 1).await?;
+                }
                 rows.push(row(scenario, n, "revive", start, before));
             }
             let before = snapshot();
             let start = Instant::now();
             provider.work.add_permits(n);
-            let tally = observer.until(|t| t.report == n).await?;
+            let tally = observer.until(|t| t.handoff == n).await?;
             rows.push(row(scenario, n, "work", start, before));
             anyhow::ensure!(
                 tally.text_chunks == 2 * n,
@@ -423,11 +420,11 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
             );
             let before = snapshot();
             let start = Instant::now();
-            // One report at a time: `hya/multi-agent` orphans a member whose archive loses the
-            // root-log compare-and-swap to a concurrent archive ("terminal transition failed").
+            // One archive at a time, as main's bench reported: concurrent archives race on the
+            // root log's compare-and-swap.
             handles.clear();
             for _ in 0..n {
-                provider.report.add_permits(1);
+                provider.handoff.add_permits(1);
                 handles.append(&mut observer.until(|t| t.archived.len() == 1).await?.archived);
             }
             rows.push(row(scenario, n, "report+archive", start, before));
@@ -497,19 +494,17 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
 fn check(rows: &[Row], expected: Vec<Row>) -> anyhow::Result<()> {
     anyhow::ensure!(expected.len() == rows.len(), "baseline row count differs");
     let (mut actual_rows, mut expected_rows) = (rows.to_vec(), expected);
-    let merged = merge_spawn_statements(&mut actual_rows);
+    merge_spawn_statements(&mut actual_rows);
     merge_spawn_statements(&mut expected_rows);
-    for ((a, b), merged) in actual_rows.iter().zip(expected_rows.iter()).zip(merged) {
-        check_row(a, b, merged || a.phase == "revive")?;
+    for (a, b) in actual_rows.iter().zip(expected_rows.iter()) {
+        check_row(a, b, a.phase == "work")?;
     }
     Ok(())
 }
 
 /// A spawned member's first wake starts before `task` returns, so its reads fall on either
 /// side of the spawn/work boundary. Only the sum is stable: it is checked on the work row.
-/// Returns which rows took a spawn row's statements.
-fn merge_spawn_statements(rows: &mut [Row]) -> Vec<bool> {
-    let mut merged = vec![false; rows.len()];
+fn merge_spawn_statements(rows: &mut [Row]) {
     for i in 1..rows.len() {
         if rows[i - 1].phase == "spawn" && rows[i].phase == "work" {
             let spawn = rows[i - 1]
@@ -517,15 +512,13 @@ fn merge_spawn_statements(rows: &mut [Row]) -> Vec<bool> {
                 .insert("statements".into(), 0)
                 .unwrap_or(0);
             *rows[i].counts.entry("statements".into()).or_default() += spawn;
-            merged[i] = true;
         }
     }
-    merged
 }
 
-/// `racing` rows (`revive`, and `spawn` merged into the following `work`) end while woken
-/// members still read: how many of those reads land inside varies run to run, so their
-/// statements may drift by `4 + N/2`, below the N of one more statement per member.
+/// `racing` rows (`work`, with `spawn` merged into it) vary run to run with their members'
+/// concurrent turns, and woken members still read when `spawn` ends. Their statements may drift
+/// by `4 + N/2`, below the N of one more statement per member.
 fn check_row(actual: &Row, expected: &Row, racing: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         (actual.n, &actual.scenario, &actual.phase)
