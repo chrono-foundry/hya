@@ -958,7 +958,7 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
         vec![
             SourceFile::new(
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: declarations.json }]\n  hooks:\n    - { id: goal.evaluate, path: declarations.json }\n    - { id: message.user.before, path: declarations.json }\n".as_slice(),
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/process, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: echo, path: declarations.json }]\n  hooks:\n    - { id: 'hya/goal:evaluate', path: declarations.json }\n    - { id: message.user.before, path: declarations.json }\n".as_slice(),
             ),
             SourceFile::new("runtime.py", b"print('fixture')\n".as_slice()),
             SourceFile::new("declarations.json", b"{}".as_slice()),
@@ -969,6 +969,43 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
     assert_eq!(prep.bundles()[0].hooks().len(), 2);
     PreparedCatalog::decode(prep.bytes(), prep.digest()).expect("decode");
     write_public_package(&proc_src).expect("package");
+    // The legacy core goal and loop hook names are gone; their bundles
+    // declare `hya/goal:evaluate` and `hya/loop:*` points instead.
+    for (hooks, accepted) in [
+        (
+            "hooks: [{ id: message.user.before, path: declarations.json }]",
+            true,
+        ),
+        (
+            "hooks: [{ id: goal.evaluate, path: declarations.json }]",
+            false,
+        ),
+        (
+            "hooks: [{ id: loop.verifier, path: declarations.json }]",
+            false,
+        ),
+        (
+            "hooks: [{ id: loop.planner, path: declarations.json }]",
+            false,
+        ),
+        (
+            "hooks: [{ id: loop.should_stop, path: declarations.json }]",
+            false,
+        ),
+    ] {
+        let manifest = format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/process, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, runtime.py] }}\nassets: [{{ id: runtime, path: runtime.py }}]\nresources:\n  {hooks}\n"
+        );
+        let prepared = prepare_package(BundleSource::new(
+            "legacy-hook",
+            vec![
+                SourceFile::new("bundle.yaml", manifest.into_bytes()),
+                SourceFile::new("runtime.py", b"print('fixture')\n".as_slice()),
+                SourceFile::new("declarations.json", b"{}".as_slice()),
+            ],
+        ));
+        assert_eq!(prepared.is_ok(), accepted, "{hooks}: {:?}", prepared.err());
+    }
 
     // 2. Inert static support assets without process.
     let orphan = prepare_package(BundleSource::new(
