@@ -67,6 +67,31 @@ pub struct SessionListFilter {
     pub limit: Option<usize>,
 }
 
+/// One atomic write of [`HostSessionStore::append_batch`]: events across
+/// session logs, with the leases taken and released in the same transaction.
+#[derive(Clone, Debug, Default)]
+pub struct AppendBatch {
+    /// The session fence the batch commits under, as for `run_turn`.
+    pub fence: Option<ActorClaim>,
+    /// `(session, seq)` pairs each log must still end at (`0` for an empty log).
+    pub expect: Vec<(SessionId, EventSeq)>,
+    /// Events, each appended to its own session's log, in order.
+    pub events: Vec<(SessionId, Event)>,
+    /// Leases taken as [`HostBundleStorage::acquire_claim`] takes them.
+    pub acquire: Vec<BundleClaimRequest>,
+    /// Leases released as [`HostBundleStorage::release_claim`] releases them.
+    pub release: Vec<BundleClaimLease>,
+}
+
+/// What a committed [`AppendBatch`] wrote.
+#[derive(Clone, Debug)]
+pub struct AppendedBatch {
+    /// The appended envelopes, in order.
+    pub envelopes: Vec<Envelope>,
+    /// The leases `acquire` took, in its order.
+    pub acquired: Vec<BundleClaimLease>,
+}
+
 /// Session event log and projection access provided by the host.
 #[async_trait]
 pub trait HostSessionStore: Send + Sync {
@@ -157,18 +182,17 @@ pub trait HostSessionStore: Send + Sync {
         ))
     }
 
-    /// Append `events` (each to its own session log) in one transaction.
+    /// Commit `batch` in one transaction: its events (each to its own
+    /// session log), the leases it acquires, and the leases it releases.
     ///
     /// The batch commits only when `fence` (if any) is the current holder of
     /// its session fence and each `(session, seq)` in `expect` is still that
     /// session's last sequence; otherwise nothing is written and the call
-    /// returns [`HostError::StaleClaim`] or [`HostError::Conflict`].
-    async fn append_batch(
-        &self,
-        _fence: Option<ActorClaim>,
-        _expect: Vec<(SessionId, EventSeq)>,
-        _events: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, HostError> {
+    /// returns [`HostError::StaleClaim`] or [`HostError::Conflict`]. A lease
+    /// `acquire` cannot take, or one `release` no longer holds, fails the
+    /// whole batch with the error `acquire_claim` or `release_claim` returns.
+    /// A released session fence ends its kept sidecar, as `release_claim` does.
+    async fn append_batch(&self, _batch: AppendBatch) -> Result<AppendedBatch, HostError> {
         Err(HostError::Unavailable("batch append is unavailable".into()))
     }
 }

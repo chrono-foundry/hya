@@ -14,12 +14,12 @@ use hya_proto::{
     SessionId, now_millis,
 };
 use hya_runtime_abi::{
-    BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
-    BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind, HostBundleStorage,
-    HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry, HostModelCaller,
-    HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest, ModelCallResponse,
-    ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta, TurnOutcome,
-    TurnSpawnRequest, TurnStartRequest, TurnStatus,
+    AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
+    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
+    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta,
+    TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
 };
 use hya_store::{BundleClaim, SessionStore};
 use hya_tool::{AgentDef, SkillCatalogEntry};
@@ -306,13 +306,16 @@ impl HostSessionStore for EngineHostRuntime {
         Ok(Vec::new())
     }
 
-    async fn append_batch(
-        &self,
-        fence: Option<ActorClaim>,
-        expect: Vec<(SessionId, EventSeq)>,
-        events: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, HostError> {
+    async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
+        let AppendBatch {
+            fence,
+            expect,
+            events,
+            acquire,
+            release,
+        } = batch;
         let store_err = |error: hya_store::StoreError| map_core_err(error.into());
+        let claim_err = |error: hya_store::StoreError| HostError::Storage(error.to_string());
         let mut tx = self.store.begin_transaction().await.map_err(store_err)?;
         if let Some(claim) = &fence {
             crate::store_bridge::fence_actor_claim(&mut tx, claim)
@@ -322,6 +325,22 @@ impl HostSessionStore for EngineHostRuntime {
         hya_store::expect_last_seqs_in_transaction(&mut tx, &expect)
             .await
             .map_err(store_err)?;
+        let now = now_millis();
+        let mut acquired = Vec::with_capacity(acquire.len());
+        for request in acquire {
+            let row = SessionStore::acquire_bundle_claim_in_tx_at(
+                &mut tx,
+                &request.bundle,
+                &request.resource_key,
+                &request.owner_id,
+                (request.ttl_millis > 0).then_some(request.ttl_millis),
+                Some(&request.metadata),
+                now,
+            )
+            .await
+            .map_err(claim_err)?;
+            acquired.push(claim_to_lease(row));
+        }
         let mut envelopes = Vec::with_capacity(events.len());
         for (session, event) in events {
             envelopes.push(
@@ -330,11 +349,19 @@ impl HostSessionStore for EngineHostRuntime {
                     .map_err(store_err)?,
             );
         }
+        for lease in &release {
+            SessionStore::release_bundle_claim_in_tx_at(&mut tx, &lease_to_claim(lease), now)
+                .await
+                .map_err(claim_err)?;
+        }
         tx.commit().await.map_err(store_err)?;
         for envelope in &envelopes {
             self.bus.publish(envelope.clone());
         }
-        Ok(envelopes)
+        Ok(AppendedBatch {
+            envelopes,
+            acquired,
+        })
     }
 
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
@@ -934,39 +961,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn append_batch_is_atomic_across_sessions_and_checks_expect_and_fence() {
+    async fn append_batch_is_atomic_across_sessions_claims_expect_and_fence() {
         let engine = test_engine(SessionStore::connect_memory().await.unwrap());
         let host = engine.host_runtime();
         let store = host.session_store();
-        let (a, b) = (SessionId::new(), SessionId::new());
+        let claims = host.bundle_storage();
+        let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
         let first = store
             .append_events(a, None, vec![ping(a, "t/x")])
             .await
             .unwrap();
         let a_last = first[0].seq;
+        let owner = OwnerRunId::new();
+        let request = |session: SessionId| hya_runtime_abi::BundleClaimRequest {
+            bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
+            resource_key: session.to_string(),
+            owner_id: owner.as_uuid().to_string(),
+            ttl_millis: 60_000,
+            metadata: Value::Null,
+        };
 
         let stale = store
-            .append_batch(
-                None,
-                vec![(a, a_last), (b, EventSeq(7))],
-                vec![(a, ping(a, "t/x")), (b, ping(b, "t/x"))],
-            )
+            .append_batch(AppendBatch {
+                expect: vec![(a, a_last), (b, EventSeq(7))],
+                events: vec![(a, ping(a, "t/x")), (b, ping(b, "t/x"))],
+                acquire: vec![request(c)],
+                ..AppendBatch::default()
+            })
             .await;
         assert!(matches!(stale, Err(HostError::Conflict(_))), "{stale:?}");
         assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 0);
+        assert!(
+            claims
+                .read_claim(hya_proto::SESSION_FENCE_CLAIMS, &c.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused batch takes no lease"
+        );
 
-        let owner = OwnerRunId::new();
-        let lease = host
-            .bundle_storage()
-            .acquire_claim(hya_runtime_abi::BundleClaimRequest {
-                bundle: hya_proto::SESSION_FENCE_CLAIMS.into(),
-                resource_key: b.to_string(),
-                owner_id: owner.as_uuid().to_string(),
-                ttl_millis: 60_000,
-                metadata: Value::Null,
-            })
-            .await
-            .unwrap();
+        let lease = claims.acquire_claim(request(b)).await.unwrap();
         let fence = ActorClaim {
             actor_id: b,
             epoch: hya_proto::ActorEpoch::from_storage(lease.epoch),
@@ -977,7 +1011,11 @@ mod tests {
             ..fence
         };
         let refused = store
-            .append_batch(Some(superseded), Vec::new(), vec![(b, ping(b, "t/x"))])
+            .append_batch(AppendBatch {
+                fence: Some(superseded),
+                events: vec![(b, ping(b, "t/x"))],
+                ..AppendBatch::default()
+            })
             .await;
         assert!(
             matches!(refused, Err(HostError::StaleClaim(_))),
@@ -986,18 +1024,29 @@ mod tests {
 
         let mut live = engine.bus().subscribe();
         let appended = store
-            .append_batch(
-                Some(fence),
-                vec![(a, a_last), (b, EventSeq(0))],
-                vec![(a, ping(a, "t/x")), (b, ping(b, "t/x"))],
-            )
+            .append_batch(AppendBatch {
+                fence: Some(fence),
+                expect: vec![(a, a_last), (b, EventSeq(0))],
+                events: vec![(a, ping(a, "t/x")), (b, ping(b, "t/x"))],
+                acquire: vec![request(c)],
+                release: vec![lease],
+            })
             .await
             .unwrap();
-        assert_eq!(appended.len(), 2);
+        assert_eq!(appended.envelopes.len(), 2);
+        assert_eq!(appended.acquired.len(), 1);
+        assert_eq!(appended.acquired[0].resource_key, c.to_string());
         assert_eq!(store.read_events(a, None, None).await.unwrap().len(), 2);
         assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 1);
-        assert_eq!(live.recv().await.unwrap().seq, appended[0].seq);
-        assert_eq!(live.recv().await.unwrap().seq, appended[1].seq);
+        assert_eq!(live.recv().await.unwrap().seq, appended.envelopes[0].seq);
+        assert_eq!(live.recv().await.unwrap().seq, appended.envelopes[1].seq);
+        let held = |session: SessionId| async move {
+            claims
+                .read_claim(hya_proto::SESSION_FENCE_CLAIMS, &session.to_string())
+                .await
+        };
+        assert!(held(b).await.unwrap().is_none(), "the fence was released");
+        assert_eq!(held(c).await.unwrap(), Some(appended.acquired[0].clone()));
     }
 
     #[tokio::test]

@@ -21,14 +21,14 @@ use hya_proto::{
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_runtime_abi::{
-    AgentModelRequest, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
-    NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate, ScopeCatalogSnapshot,
-    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStart,
-    TurnStartRequest, TurnStatus,
+    AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
+    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
+    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
+    ModelCallRequest, ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall,
+    ModelWindowInfo, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
+    ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest,
+    TurnStart, TurnStartRequest, TurnStatus,
 };
 use hya_store::SessionStore;
 use hya_tool::{AgentDef, SkillCatalogEntry};
@@ -655,18 +655,20 @@ impl HostSessionStore for AppHostRuntime {
         Some(self.owner_run_id)
     }
 
-    async fn append_batch(
-        &self,
-        fence: Option<ActorClaim>,
-        expect: Vec<(SessionId, EventSeq)>,
-        events: Vec<(SessionId, Event)>,
-    ) -> Result<Vec<Envelope>, HostError> {
+    async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
         self.on_host(async move {
-            self.engine()?
+            let fences: Vec<ActorClaim> = batch.release.iter().filter_map(lease_fence).collect();
+            let appended = self
+                .engine()?
                 .host_runtime()
                 .session_store()
-                .append_batch(fence, expect, events)
-                .await
+                .append_batch(batch)
+                .await?;
+            // A released session fence ends the sidecar its fenced turns kept.
+            for fence in &fences {
+                self.fenced_sidecars.release(fence).await;
+            }
+            Ok(appended)
         })
         .await
     }

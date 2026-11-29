@@ -44,14 +44,14 @@ pub use extensions::{
     is_declared_hook_point,
 };
 pub use host::{
-    AgentModelRequest, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry, HostModelCaller,
-    HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest, ModelCallResponse,
-    ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, ResolvedModelRoute,
-    ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot, SessionListFilter,
-    SessionSummaryMeta, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome, TurnSpawnRequest,
-    TurnStart, TurnStartRequest, TurnStatus,
+    AgentModelRequest, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
+    BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
+    ExtensionKind, HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
+    ResolvedModelRoute, ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot,
+    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome,
+    TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
 };
 /// HTTP method and mount scope of a [`NativeApiEndpoint`].
 pub use hya_bundle::{ApiMethod, ApiScope};

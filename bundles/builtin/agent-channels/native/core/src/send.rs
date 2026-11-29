@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use hya_bundle::{ApiMethod, ApiScope};
 use hya_proto::{EventSeq, SessionId};
 use hya_runtime_abi::{
-    HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
+    AppendBatch, HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler,
+    NativeBundleApiReply, NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -177,31 +177,32 @@ async fn attempt(
 ) -> Result<Attempt, HostError> {
     let projection = host.session_store().read_projection(root).await?;
     let mut team = team_projection(&projection)?;
-    let (events, reply) = match decide(host, root, from_session, from, &mut team, request).await? {
-        Decision::Mail { events, reply } => (events, reply),
-        Decision::Revive { target, channel } if !revived => {
-            return Ok(
-                match team_contract::revive(host, from_session, &target, &channel).await {
-                    Ok(_) => Attempt::Revived,
-                    Err(error) => Attempt::Refused(error),
-                },
-            );
-        }
-        Decision::Revive { target, .. } => {
-            return Err(HostError::Internal(format!(
-                "`{target}` is still archived after its revival"
-            )));
-        }
-    };
+    let (events, reply) =
+        match decide(host, root, from_session, from, &mut team, request, &[]).await? {
+            Decision::Mail { events, reply } => (events, reply),
+            Decision::Revive { target, channel } if !revived => {
+                return Ok(
+                    match team_contract::revive(host, from_session, &target, &channel).await {
+                        Ok(_) => Attempt::Revived,
+                        Err(error) => Attempt::Refused(error),
+                    },
+                );
+            }
+            Decision::Revive { target, .. } => {
+                return Err(HostError::Internal(format!(
+                    "`{target}` is still archived after its revival"
+                )));
+            }
+        };
     host.session_store()
-        .append_batch(
-            None,
-            vec![(root, EventSeq(projection.last_seq))],
-            events
+        .append_batch(AppendBatch {
+            expect: vec![(root, EventSeq(projection.last_seq))],
+            events: events
                 .into_iter()
                 .map(|event| (root, event.into_event()))
                 .collect(),
-        )
+            ..AppendBatch::default()
+        })
         .await?;
     Ok(Attempt::Sent(reply))
 }
@@ -219,7 +220,8 @@ enum Decision {
 }
 
 /// Decide `request` from `from` on `team`, folding the channels it creates
-/// into `team` so a later decision on the same state sees them.
+/// into `team` so a later decision on the same state sees them. Sessions in
+/// `fenced` take their fences in the caller's batch.
 async fn decide(
     host: &dyn HostRuntime,
     root: SessionId,
@@ -227,6 +229,7 @@ async fn decide(
     from: &str,
     team: &mut TeamProjection,
     request: &SendRequest,
+    fenced: &[SessionId],
 ) -> Result<Decision, HostError> {
     let mut events = Vec::new();
     let channel = match MailEndpoint::parse(&request.to) {
@@ -265,14 +268,23 @@ async fn decide(
         )));
     }
     let policy = team_contract::policy(host, from_session)?;
-    let (kind, recipients) =
-        match authorize_channel_mail(host, root, team, from, &channel, request.kind, policy).await?
-        {
-            MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
-            MailAuthOutcome::ReviveDirectChild { target } => {
-                return Ok(Decision::Revive { target, channel });
-            }
-        };
+    let (kind, recipients) = match authorize_channel_mail(
+        host,
+        root,
+        team,
+        from,
+        &channel,
+        request.kind,
+        policy,
+        fenced,
+    )
+    .await?
+    {
+        MailAuthOutcome::Allowed { kind, recipients } => (kind, recipients),
+        MailAuthOutcome::ReviveDirectChild { target } => {
+            return Ok(Decision::Revive { target, channel });
+        }
+    };
     let to = MailEndpoint::Channel(channel);
     events.push(ExtensionEvent::MailSent {
         session: root,
@@ -288,8 +300,8 @@ async fn decide(
 }
 
 /// One `/send/prepare` request: `mails` decided in order as the scoped
-/// session, with the `pending` roster entries the caller registers in the
-/// same batch counted live.
+/// session, with the `pending` roster entries the caller registers (and
+/// fences) in the same batch counted live and fenced.
 #[derive(Clone, Debug, Deserialize)]
 pub struct PrepareRequest {
     /// Members the caller's batch registers.
@@ -315,6 +327,7 @@ pub async fn prepare(
     let root = AgentChannelsService::team_root(host, from_session).await?;
     let projection = host.session_store().read_projection(root).await?;
     let mut team = team_projection(&projection)?;
+    let fenced: Vec<SessionId> = request.pending.iter().map(|entry| entry.session).collect();
     for entry in request.pending {
         team.roster.insert(entry.handle.clone(), entry);
     }
@@ -340,7 +353,7 @@ pub async fn prepare(
                 "a harness notice cannot be prepared".into(),
             ));
         }
-        match decide(host, root, from_session, &from, &mut team, mail).await? {
+        match decide(host, root, from_session, &from, &mut team, mail, &fenced).await? {
             Decision::Mail {
                 events: decided, ..
             } => events.extend(decided),

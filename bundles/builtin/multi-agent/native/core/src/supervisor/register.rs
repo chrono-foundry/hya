@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use super::episode::{Activation, ActivationWaiter, await_episode};
 use super::team::{Slot, SlotStatus};
 use super::{Supervisor, handle_in, lineage, mail};
-use crate::claims::{FencedActorLease, acquire_actor_claim, live_member_claim_count};
+use crate::claims::{acquire_actor_claim, fence_request, fenced, live_member_claim_count};
 use crate::contract::SPAWN_POINT;
 use crate::governor::MAX_SUBAGENT_DEPTH;
 use crate::model::{Fact, MemberSpawned, TeamState, scope};
@@ -219,60 +219,47 @@ impl Supervisor {
             reservations.push(reservation);
         }
         let owner = self.owner()?;
-        let mut leases: Vec<FencedActorLease> = Vec::with_capacity(prepared.len());
-        for (registration, _, _) in &prepared {
-            match acquire_actor_claim(host.as_ref(), root, registration.session, owner, 0).await {
-                Ok(lease) => leases.push(lease),
-                Err(error) => {
-                    for lease in &leases {
-                        super::ending::release(host.as_ref(), lease).await;
-                    }
-                    return Err(error);
-                }
-            }
-        }
         let mut registrations = Vec::with_capacity(prepared.len());
+        let mut fences = Vec::with_capacity(prepared.len());
         let mut installs = Vec::with_capacity(prepared.len());
         let mut directives = Vec::new();
-        for ((registration, member, spec), lease) in prepared.into_iter().zip(leases) {
+        for (registration, member, spec) in prepared {
             if channels && spec.deliver && !spec.directive.trim().is_empty() {
                 directives.push((
                     scope::join_path(&parent_path, &registration.leaf),
                     spec.directive.clone(),
                 ));
             }
+            fences.push(fence_request(root, registration.session, owner, 0));
             installs.push((
                 registration.session,
                 registration.leaf.clone(),
                 member,
                 spec,
-                lease,
             ));
             registrations.push(registration);
         }
-        // The directives are mailed in the registration's batch: a failed
-        // mail registers nobody.
+        // The directives are mailed and the fences taken in the
+        // registration's batch: a failed mail registers nobody.
         let directives = store::Directives {
             from: parent,
             mails: directives,
         };
-        if let Err(error) = store::register(
+        let leases = store::register(
             host.as_ref(),
             parent_claim,
             root,
             registrations,
             Some(directives),
+            fences,
         )
-        .await
-        {
-            for (_, _, _, _, lease) in &installs {
-                super::ending::release(host.as_ref(), lease).await;
-            }
-            return Err(error);
-        }
+        .await?
+        .into_iter()
+        .map(|lease| fenced(root, lease))
+        .collect::<Result<Vec<_>, _>>()?;
         drop(reservations);
         let mut spawned = Vec::with_capacity(installs.len());
-        for (session, leaf, member, spec, lease) in installs {
+        for ((session, leaf, member, spec), lease) in installs.into_iter().zip(leases) {
             let handle = scope::join_path(&parent_path, &leaf);
             let mut slot = Slot::new(handle.clone(), spec.agent.clone(), Some(lease));
             slot.guidance = spec.guidance;

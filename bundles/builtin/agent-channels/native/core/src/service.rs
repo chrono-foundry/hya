@@ -483,6 +483,9 @@ pub(crate) enum MailAuthOutcome {
     ReviveDirectChild { target: String },
 }
 
+/// Authorize mail from `from` on channel `key`. Members in `fenced` take
+/// their fences in the caller's own batch: they count as fenced.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_channel_mail(
     runtime: &dyn HostRuntime,
     root: SessionId,
@@ -491,6 +494,7 @@ pub(crate) async fn authorize_channel_mail(
     key: &str,
     kind: MailKind,
     policy: Option<ChannelPolicySnapshot>,
+    fenced: &[SessionId],
 ) -> Result<MailAuthOutcome, HostError> {
     if from != scope::ROOT_HANDLE && !team.roster.contains_key(from) {
         return Err(mail_rejected(from, key, "sender is not on the live roster"));
@@ -548,6 +552,7 @@ pub(crate) async fn authorize_channel_mail(
             if let Some(entry) = team.roster.get(member)
                 && entry.session != root
                 && entry.mode.is_resident()
+                && !fenced.contains(&entry.session)
             {
                 let claim = runtime
                     .bundle_storage()

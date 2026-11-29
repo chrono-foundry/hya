@@ -1,7 +1,8 @@
 //! Durable writes of the supervisor: each one reads the projections it
-//! decides on, builds the events, and commits them with one
-//! `append_batch(fence, expect, events)`. A `Conflict` (a log moved between
-//! the read and the write) decides again, up to [`MAX_CONFLICTS`] times.
+//! decides on, builds the events, and commits them with one `append_batch`
+//! (with the fences it takes or gives up). A `Conflict` (a log moved
+//! between the read and the write) decides again, up to [`MAX_CONFLICTS`]
+//! times.
 
 use std::sync::Arc;
 
@@ -9,9 +10,10 @@ use hya_proto::{
     ActorClaim, Envelope, Event, EventSeq, FinishCause, FinishReason, MessageId, PartId,
     PartProjection, Projection, Role, SessionId, ToolPartState,
 };
-use hya_runtime_abi::{HostError, HostRuntime};
+use hya_runtime_abi::{AppendBatch, BundleClaimLease, BundleClaimRequest, HostError, HostRuntime};
 use serde_json::json;
 
+use crate::claims::FencedActorLease;
 use crate::model::{
     AgentActivityChanged, AgentArchived, AgentRegistered, AgentRestarted, ArchiveReason, Fact,
     HandoffCommitted, MemberFinished, MemberProjection, MemberRunStatus, MemberStatusChanged,
@@ -64,8 +66,14 @@ pub async fn commit(
         return Ok(Vec::new());
     }
     host.session_store()
-        .append_batch(fence, expect, events)
+        .append_batch(AppendBatch {
+            fence,
+            expect,
+            events,
+            ..AppendBatch::default()
+        })
         .await
+        .map(|batch| batch.envelopes)
 }
 
 /// Commit one fact on `session`'s log.
@@ -359,14 +367,16 @@ pub struct Directives {
 
 /// Commit a registration batch: the lead's roster row (once), then each
 /// member's session, member row, and roster row, then the `directives`
-/// mail, all or nothing.
+/// mail, with the members' `fences` taken, all or nothing. Returns the
+/// leases of `fences`, in order.
 pub async fn register(
     host: &dyn HostRuntime,
     parent_claim: Option<ActorClaim>,
     root: SessionId,
     members: Vec<Registration>,
     directives: Option<Directives>,
-) -> Result<Vec<Envelope>, HostError> {
+    fences: Vec<BundleClaimRequest>,
+) -> Result<Vec<BundleClaimLease>, HostError> {
     retry_conflicts(|| {
         register_once(
             host,
@@ -374,6 +384,7 @@ pub async fn register(
             root,
             members.clone(),
             directives.as_ref(),
+            fences.clone(),
         )
     })
     .await
@@ -385,7 +396,8 @@ async fn register_once(
     root: SessionId,
     members: Vec<Registration>,
     directives: Option<&Directives>,
-) -> Result<Vec<Envelope>, HostError> {
+    fences: Vec<BundleClaimRequest>,
+) -> Result<Vec<BundleClaimLease>, HostError> {
     let root_projection = projection(host, root).await?;
     let pending: Vec<serde_json::Value> = members
         .iter()
@@ -450,7 +462,16 @@ async fn register_once(
         events.extend(prepared.events.into_iter().map(|event| (root, event)));
         expect.push((root, seq));
     }
-    commit(host, parent_claim, expect, events).await
+    host.session_store()
+        .append_batch(AppendBatch {
+            fence: parent_claim,
+            expect,
+            events,
+            acquire: fences,
+            release: Vec::new(),
+        })
+        .await
+        .map(|batch| batch.acquired)
 }
 
 /// Revive an archived member under a fresh claim: roster row, restart
@@ -663,15 +684,18 @@ pub fn gate_refusal(team: &TeamState, handle: &str) -> Option<String> {
         .map(|child| format!("live subagent `{child}`; answer or archive it first"))
 }
 
-/// Archive `handle` under `claim`: terminal rows, handoff, report, and the
-/// archive marker in one batch. The caller releases the claim afterwards.
+/// Archive `handle` under `lease`: terminal rows, handoff, report, and the
+/// archive marker in one batch that also releases `lease`. On
+/// [`Finalized::AlreadyArchived`] or [`Finalized::Refused`] nothing is
+/// written and `lease` stays held.
 pub async fn finalize(
     host: &dyn HostRuntime,
-    claim: ActorClaim,
+    lease: &FencedActorLease,
     root: SessionId,
     handle: &str,
     archive: Archive,
 ) -> Result<Finalized, HostError> {
+    let claim = lease.claim;
     let attempt = || {
         let archive = archive.clone();
         async move {
@@ -828,20 +852,22 @@ pub async fn finalize(
                 })
                 .into_event(root),
             ));
-            commit(
-                host,
-                Some(claim),
-                // The report gate and the report mail decided on this root
-                // state; forced endings decide on nothing another writer can
-                // change.
-                if archive.check_gate || !mail.is_empty() {
-                    vec![(root, last_seq(&root_projection))]
-                } else {
-                    Vec::new()
-                },
-                events,
-            )
-            .await?;
+            host.session_store()
+                .append_batch(AppendBatch {
+                    fence: Some(claim),
+                    // The report gate and the report mail decided on this
+                    // root state; forced endings decide on nothing another
+                    // writer can change.
+                    expect: if archive.check_gate || !mail.is_empty() {
+                        vec![(root, last_seq(&root_projection))]
+                    } else {
+                        Vec::new()
+                    },
+                    events,
+                    acquire: Vec::new(),
+                    release: vec![lease.lease.clone()],
+                })
+                .await?;
             Ok(Finalized::Committed {
                 report: archive.report,
             })

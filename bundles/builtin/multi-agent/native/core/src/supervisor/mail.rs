@@ -117,7 +117,8 @@ pub struct Prepared {
 }
 
 /// Decide `mails` (`(to, body)`) from `from` without sending them; members
-/// in `pending` (roster entries `{handle, session, mode}`) count as live.
+/// in `pending` (roster entries `{handle, session, mode}` the caller's batch
+/// registers with their fences) count as live and fenced.
 pub async fn prepare(
     host: &dyn HostRuntime,
     from: SessionId,
