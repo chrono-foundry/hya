@@ -526,6 +526,31 @@ pub(crate) fn bare_resume(cli: &Cli) -> anyhow::Result<Option<crate::frontend::R
     }))
 }
 
+/// Reject bare-only top-level flags (`--port`, `--backend`, `--resume`,
+/// `--connect`, `--allow-host`) on `-p` or any subcommand (core or bundle).
+pub(crate) fn reject_bare_only_flags(cli: &Cli) -> anyhow::Result<()> {
+    if cli.port.is_some() {
+        anyhow::bail!(
+            "--port only applies to bare `hya` (the WebUI port); use `hya serve --bind` for the server"
+        );
+    }
+    if cli.backend.is_some() {
+        anyhow::bail!("--backend only applies to bare `hya`");
+    }
+    if cli.resume.is_some() {
+        anyhow::bail!("--resume only applies to bare `hya` (the terminal TUI)");
+    }
+    if cli.connect.is_some() {
+        anyhow::bail!(
+            "--connect only applies to bare `hya`; use `hya bridge` for a standalone bridge"
+        );
+    }
+    if !cli.allow_host.is_empty() {
+        anyhow::bail!("--allow-host applies to bare `hya` and `hya serve`; put it after `serve`");
+    }
+    Ok(())
+}
+
 /// Merge a validated `--effort` flag into a model reference.
 pub(crate) fn merge_model_effort(
     model: Option<String>,

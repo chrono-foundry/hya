@@ -181,6 +181,7 @@ pub fn test_agents() -> Vec<AgentFixture> {
 /// One prepared bundle per agent, over the first-party `hya/core-agents` and
 /// `hya/multi-agent`.
 fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
+    hya_bundle_prepare::install_source_preparer();
     let core_agents =
         hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
     let is_core_agent = |id: &str| {
@@ -259,6 +260,7 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
             requires: Vec::new(),
             default_agent: None,
             overrides: None,
+            tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
         })
         .collect();
     let fixture_ids: std::collections::BTreeSet<&str> =
@@ -336,6 +338,7 @@ pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
 /// `hya/hashline`'s `read`/`write`/`edit`/`grep`, loaded through the production
 /// native path, for fixtures whose scripted turns call those tools.
 pub fn hashline_tools() -> Arc<ToolRegistry> {
+    hya_bundle_prepare::install_source_preparer();
     let tools = ToolRegistry::default();
     hya_tool_loader::load_native_bundles(
         &tools,

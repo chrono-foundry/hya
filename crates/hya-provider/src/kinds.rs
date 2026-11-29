@@ -142,6 +142,11 @@ impl ProviderKinds {
         self.kinds.keys().map(String::as_str)
     }
 
+    /// Every registered OAuth type (`--type` values), sorted.
+    pub fn oauth_types(&self) -> impl Iterator<Item = &str> {
+        self.flows.keys().map(String::as_str)
+    }
+
     /// Record that `source` registers no kinds in this process, and why
     /// (`disabled`, or its missing library).
     pub fn mark_unavailable(&mut self, source: &str, reason: impl Into<String>) {

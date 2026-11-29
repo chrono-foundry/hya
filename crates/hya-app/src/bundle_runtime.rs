@@ -664,7 +664,8 @@ mod tests {
 
     use super::*;
     use crate::test_env::StableEnvGuard;
-    use hya_bundle::{BundleSource, SourceFile, prepare_package};
+    use hya_bundle::{BundleSource, SourceFile};
+    use hya_bundle_prepare::prepare_package;
 
     fn test_config(bundle_id: &str) -> BundleConfigLocation {
         let root =

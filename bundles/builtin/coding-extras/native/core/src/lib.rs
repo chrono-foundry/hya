@@ -24,7 +24,6 @@ use hya_tool::Tool;
 
 mod apply_patch;
 mod ask_user;
-mod file_diff;
 /// Code formatter provider and configuration parser.
 pub mod formatter;
 mod fs_tools;
@@ -43,6 +42,7 @@ mod utf8_bom;
 pub use formatter::BuiltinFormatterProvider;
 pub use hooks::{
     ASK_USER_VISIBILITY_HOOK_ID, AskUserVisibilityHook, POST_EDIT_HOOK_ID, PostEditHook,
+    PostWriteFormatter,
 };
 pub use lsp_api::LspApi;
 pub use service::{
@@ -94,8 +94,12 @@ pub fn register_bundle(
             Arc::clone(&runtime),
         )));
     out.services.push(coding_extras_service(Arc::clone(&state)));
-    out.api_handlers
-        .push(Arc::new(LspApi::new(Arc::clone(&state))));
+    out.api_handlers.push(Arc::new(LspApi::with_runtime(
+        Arc::clone(&state),
+        Arc::clone(&runtime),
+    )));
+    out.post_write_normalizers
+        .push(Arc::new(PostWriteFormatter::new(Arc::clone(&state))));
     out.hooks.extend(coding_extras_hooks(state, Some(runtime)));
 }
 
@@ -775,6 +779,132 @@ mod tests {
             .await
             .unwrap();
         assert!(touches.lock().await.is_empty());
+
+        // `local://` scratch handle with resolved filesystem path in `metadata.path` is skipped.
+        let _ = hook
+            .tool_execute_after(NativeToolAfterInput {
+                session: SessionId::new(),
+                message: MessageId::new(),
+                call: ToolCallId::new(),
+                tool: "write".into(),
+                input: json!({ "path": "local://scratch.rs", "content": "raw\n" }),
+                result: NativeToolResult::Ok {
+                    output: json!({
+                        "title": "local://scratch.rs",
+                        "output": "ok",
+                        "metadata": {
+                            "path": display_path(&target),
+                            "handle": "local://scratch.rs"
+                        }
+                    }),
+                    time_ms: 1,
+                },
+                notices: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), "raw\n");
+        assert!(touches.lock().await.is_empty());
+    }
+
+    struct FailingFormatter;
+
+    #[async_trait]
+    impl FormatterProvider for FailingFormatter {
+        async fn status(&self, _workdir: &Path) -> Result<Vec<FormatterStatus>, FormatterError> {
+            Ok(Vec::new())
+        }
+
+        async fn format_file(&self, _workdir: &Path, _file: &Path) -> Result<bool, FormatterError> {
+            Err(FormatterError("formatter exited with 1".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn post_edit_hook_avoids_double_format_and_surfaces_warnings_in_output() {
+        let dir = TempDir::new("no-double-fmt");
+        let target = dir.0.join("main.rs");
+        tokio::fs::write(&target, "already_formatted\n")
+            .await
+            .unwrap();
+        let touches = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(CodingExtrasState::with_planes(
+            FormatterPlane::new(Arc::new(RewritingFormatter)),
+            LspPlane::new(Arc::new(RecordingLsp {
+                touches: Arc::clone(&touches),
+                diagnostics: json!({}),
+            })),
+        ));
+        let hook = PostEditHook::new(state, None);
+
+        // When `postWriteNormalized: true` is set, PostEditHook skips re-formatting and only runs LSP.
+        let _ = hook
+            .tool_execute_after(NativeToolAfterInput {
+                session: SessionId::new(),
+                message: MessageId::new(),
+                call: ToolCallId::new(),
+                tool: "edit".into(),
+                input: json!({ "path": "main.rs" }),
+                result: NativeToolResult::Ok {
+                    output: json!({
+                        "title": "main.rs",
+                        "output": "Edit applied successfully.",
+                        "metadata": {
+                            "path": display_path(&target),
+                            "postWriteNormalized": true
+                        }
+                    }),
+                    time_ms: 1,
+                },
+                notices: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(&target).await.unwrap(),
+            "already_formatted\n"
+        );
+        assert_eq!(touches.lock().await.len(), 1);
+
+        // When fallback formatting fails, warning appears in both `output` text and `metadata.warnings`.
+        let fail_state = Arc::new(CodingExtrasState::with_planes(
+            FormatterPlane::new(Arc::new(FailingFormatter)),
+            LspPlane::default(),
+        ));
+        let fail_hook = PostEditHook::new(fail_state, None);
+        let NativeToolAfterOutcome::Continue {
+            result: NativeToolResult::Ok { output, .. },
+        } = fail_hook
+            .tool_execute_after(NativeToolAfterInput {
+                session: SessionId::new(),
+                message: MessageId::new(),
+                call: ToolCallId::new(),
+                tool: "write".into(),
+                input: json!({ "path": "main.rs" }),
+                result: NativeToolResult::Ok {
+                    output: json!({
+                        "title": "main.rs",
+                        "output": "Wrote file successfully.",
+                        "metadata": { "path": display_path(&target) }
+                    }),
+                    time_ms: 1,
+                },
+                notices: true,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Ok tool result");
+        };
+        let text = output["output"].as_str().unwrap();
+        assert!(
+            text.contains("Formatter failed: formatter exited with 1"),
+            "warning must appear directly in tool output text: {text}"
+        );
+        assert_eq!(
+            output["metadata"]["warnings"][0],
+            "Formatter failed: formatter exited with 1"
+        );
     }
 
     #[tokio::test]

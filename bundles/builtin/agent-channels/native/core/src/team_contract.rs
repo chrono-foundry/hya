@@ -11,8 +11,8 @@ use hya_runtime_abi::{BundleApiInvocation, HostError, HostRuntime};
 use serde_json::{Value, json};
 
 use crate::contract::{
-    CHANNEL_POLICY_KEY, MAIL_CONSUMED_KEY, MAIL_MARK_KEY, MULTI_AGENT_BUNDLE_ID, REVIVE_PATH,
-    USER_STOPPED_KEY,
+    CHANNEL_POLICY_KEY, MAIL_CONSUMED_KEY, MAIL_MARK_KEY, MULTI_AGENT_BUNDLE_ID,
+    MailConsumedNotice, REVIVE_PATH, USER_STOPPED_KEY,
 };
 use crate::policy::ChannelPolicy;
 use crate::service::AGENT_CHANNELS_BUNDLE_ID;
@@ -46,11 +46,12 @@ pub fn mail_mark(host: &dyn HostRuntime, session: SessionId) -> Result<Option<u6
 
 /// Tell the supervisor `session` consumed mail in-turn as of `mark`.
 pub fn mail_consumed(host: &dyn HostRuntime, session: SessionId, mark: u64, incoming: bool) {
+    let payload = serde_json::to_value(MailConsumedNotice { mark, incoming }).ok();
     if let Err(error) = host.bundle_storage().set_transient_state(
         AGENT_CHANNELS_BUNDLE_ID,
         session,
         MAIL_CONSUMED_KEY,
-        Some(json!({ "mark": mark, "incoming": incoming })),
+        payload,
     ) {
         tracing::debug!(%session, %error, "mail consumption not published");
     }
@@ -72,21 +73,13 @@ pub fn policy(
     else {
         return Ok(None);
     };
-    let bit = |name: &str| {
-        value
-            .get(name)
-            .and_then(Value::as_u64)
-            .and_then(|bits| u8::try_from(bits).ok())
-            .ok_or_else(|| {
-                HostError::Internal(format!("channel policy snapshot without `{name}`: {value}"))
-            })
-    };
-    Ok(Some(ChannelPolicySnapshot {
-        unit_leader: bit("unit_leader")?,
-        unit_member: bit("unit_member")?,
-        dm_parent: bit("dm_parent")?,
-        dm_child: bit("dm_child")?,
-    }))
+    serde_json::from_value::<ChannelPolicySnapshot>(value.clone())
+        .map(Some)
+        .map_err(|error| {
+            HostError::Internal(format!(
+                "malformed channel policy snapshot ({error}): {value}"
+            ))
+        })
 }
 
 /// Compute and publish `session`'s policy snapshot for `agent`.
@@ -107,17 +100,28 @@ pub async fn publish_policy(
     let snapshot = ChannelPolicy::from_bundle_catalog(&catalog)
         .map_err(HostError::Internal)?
         .snapshot_for(agent.as_str());
+    let payload = serde_json::to_value(snapshot)
+        .map_err(|error| HostError::Internal(format!("encode channel policy snapshot: {error}")))?;
     host.bundle_storage().set_transient_state(
         AGENT_CHANNELS_BUNDLE_ID,
         session,
         CHANNEL_POLICY_KEY,
-        Some(json!({
-            "unit_leader": snapshot.unit_leader,
-            "unit_member": snapshot.unit_member,
-            "dm_parent": snapshot.dm_parent,
-            "dm_child": snapshot.dm_child,
-        })),
+        Some(payload),
     )
+}
+
+/// Evict transient channel policy and consumption state for `session` on
+/// session close/deletion so long-lived daemons never retain keys for ended
+/// sessions.
+pub fn clear_policy(host: &dyn HostRuntime, session: SessionId) {
+    for key in [CHANNEL_POLICY_KEY, MAIL_CONSUMED_KEY] {
+        if let Err(error) =
+            host.bundle_storage()
+                .set_transient_state(AGENT_CHANNELS_BUNDLE_ID, session, key, None)
+        {
+            tracing::debug!(%session, key, %error, "transient channel state not cleared");
+        }
+    }
 }
 
 /// Ask the supervisor to revive the archived direct child `handle` for

@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 /// The tool names the first round offers, with or without a live question
 /// receiver.
 async fn offered_tools(interactive: bool) -> Vec<String> {
+    hya_bundle_prepare::install_source_preparer();
     let registry = hya_engine::kernel::tools::standard_registry();
     let mut regs = hya_tool_loader::load_native_bundles(
         &registry,

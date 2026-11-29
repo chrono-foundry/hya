@@ -6,9 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use hya_bundle::{
-    ApiMethod, ApiScope, Bundle, BundleSource, PreparedAgent, SourceFile, prepare_package,
-};
+use hya_bundle::{ApiMethod, ApiScope, Bundle, BundleSource, PreparedAgent, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, MemberId, ModelRef, OwnerRunId, Projection,
     SessionId, SessionKind,
@@ -1031,6 +1030,76 @@ flowchart TD
 }
 
 #[test]
+fn workflow_user_dir_honors_hya_config_home_and_xdg_config_home() {
+    use std::ffi::OsStr;
+
+    assert_eq!(
+        crate::catalog::workflow_user_dir_from(
+            Some(OsStr::new("/custom/hya")),
+            Some(OsStr::new("/xdg")),
+            Some(PathBuf::from("/home/u")),
+        ),
+        Some(PathBuf::from("/custom/hya/workflows"))
+    );
+    assert_eq!(
+        crate::catalog::workflow_user_dir_from(
+            Some(OsStr::new("")),
+            Some(OsStr::new("/xdg")),
+            Some(PathBuf::from("/home/u")),
+        ),
+        Some(PathBuf::from("/xdg/hya/workflows"))
+    );
+    assert_eq!(
+        crate::catalog::workflow_user_dir_from(
+            None,
+            Some(OsStr::new("")),
+            Some(PathBuf::from("/home/u")),
+        ),
+        Some(PathBuf::from("/home/u/.config/hya/workflows"))
+    );
+    assert_eq!(
+        crate::catalog::workflow_user_dir_from(None, None, None),
+        None
+    );
+}
+
+#[test]
+fn workflow_service_caches_compiled_catalog_until_sources_change() {
+    let dir = std::env::temp_dir().join(format!("hya-wf-cache-{}", SessionId::new()));
+    let wf_dir = dir.join(".hya/workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    let wf_file = wf_dir.join("cached.hya.md");
+    std::fs::write(
+        &wf_file,
+        "---\nkind: Workflow\nname: cached\ndescription: v1\nnodes:\n  run: { agent: hya-task, directive: v1 }\n---\nflowchart TD\n  run\n",
+    )
+    .unwrap();
+
+    let service = WorkflowService::new();
+    let roots = || WorkflowCatalogRoots::new(vec![wf_dir.clone()], None);
+    let first = service.cached_catalog(roots(), &[]);
+    let second = service.cached_catalog(roots(), &[]);
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "unchanged roots and bundles must reuse cached compiled WorkflowCatalog"
+    );
+
+    std::fs::write(
+        &wf_file,
+        "---\nkind: Workflow\nname: cached\ndescription: v2\nnodes:\n  run: { agent: hya-task, directive: v2 }\n---\nflowchart TD\n  run\n",
+    )
+    .unwrap();
+    let third = service.cached_catalog(roots(), &[]);
+    assert!(
+        !Arc::ptr_eq(&first, &third),
+        "modified workflow source must invalidate cached WorkflowCatalog"
+    );
+    assert_eq!(third.summaries()[0].description, "v2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn shipped_bundle_workflows_are_valid_catalog_rows() {
     let bundles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
     for (dir, name) in [
@@ -1042,8 +1111,7 @@ fn shipped_bundle_workflows_are_valid_catalog_rows() {
         let catalog = WorkflowCatalog::from_bundles(
             WorkflowCatalogRoots::new(Vec::new(), None),
             prepared.bundles(),
-        )
-        .unwrap();
+        );
         let [summary] = catalog.summaries().try_into().unwrap();
         assert_eq!(
             (summary.name.as_str(), summary.error),

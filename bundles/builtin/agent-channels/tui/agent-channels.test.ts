@@ -44,7 +44,7 @@ async function open(
   return { vm, call, contributions: activated.contributions };
 }
 
-test("agent-channels renders send/list_channel/report cards and unread mail status item", async () => {
+test("agent-channels renders send/list_channel cards (not report) and unread mail status item", async () => {
   const ctx: ExtensionContext = {
     terminal: { columns: 100, rows: 30 },
     session: { id: "s1", agent: "hya-main", busy: false },
@@ -116,7 +116,9 @@ test("agent-channels renders send/list_channel/report cards and unread mail stat
     expect(listCard.card?.summary).toBe("channels · snapshot");
     expect(flatten(listCard.root).join("\n")).toContain("#unit-default (unread: 2)");
 
-    // report card
+    // report belongs to hya/multi-agent, so agent-channels must not claim or render it.
+    expect(contributions.renderers[0]?.tools).not.toContain("report");
+    expect(contributions.renderers[0]?.tools).not.toContain("agent-channels__report");
     const reportCard = await call("tui/render", {
       surface: { kind: "renderer", id: "channel-tools" },
       width: 60,
@@ -130,8 +132,8 @@ test("agent-channels renders send/list_channel/report cards and unread mail stat
         input: { outcome: "done", result: "All checks green" },
       } as unknown as JsonValue,
     });
-    expect(reportCard.card?.summary).toBe("report · done");
-    expect(flatten(reportCard.root).join("\n")).toContain("All checks green");
+    expect(reportCard.root).toBeNull();
+    expect(reportCard.card).toBeUndefined();
 
     // Non-channel tools fall back cleanly.
     const other = await call("tui/render", {

@@ -6,13 +6,13 @@ use async_trait::async_trait;
 use hya_proto::ToolSchema;
 use serde_json::{Value, json};
 
-use crate::file_diff;
 use crate::hashline::{
     EditPreview, HashlineError, HashlineMutation, HashlineRuntime, MAX_READ_BYTES,
     MutationBeginError, MutationText, MutationWriteError, PreparedEdit, append_bounded_notices,
     bound_output,
 };
 use crate::read_media::{ReadFileKind, classify_file};
+use hya_bundle_file_diff as file_diff;
 use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
 use hya_tool::{Action, Resource};
 use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
@@ -279,6 +279,23 @@ against the current file. Shell sed/grep output carries no hashes; call read fir
             );
         }
 
+        let mut post_write_warnings = Vec::new();
+        let mut post_write_normalized = false;
+        if let Some(plane) = ctx.extension::<hya_tool::PostWritePlane>()
+            && !plane.is_empty()
+        {
+            let outcome = plane.normalize(&workdir, mutation.target_path()).await;
+            post_write_warnings = outcome.warnings;
+            post_write_normalized = true;
+            if ctx.cancel.is_cancelled() {
+                return Err(reconcile_cancelled_after_commit(
+                    &mut mutation,
+                    prepared.payload_digest,
+                )
+                .await);
+            }
+        }
+
         let final_text = match mutation.reload().await {
             Ok(final_text) => final_text,
             Err(error) => {
@@ -317,6 +334,8 @@ against the current file. Shell sed/grep output carries no hashes; call read fir
             prepared: &prepared,
             write: &write,
             preview,
+            post_write_warnings,
+            post_write_normalized,
             workdir: &workdir,
         }))
     }
@@ -387,6 +406,10 @@ struct EditSuccessContext<'borrow, 'runtime> {
     write: &'borrow crate::hashline::WriteResult,
     /// Optional bounded preview of the changed region.
     preview: Option<EditPreview>,
+    /// Warnings emitted by in-lock post-write normalization.
+    post_write_warnings: Vec<String>,
+    /// Whether in-lock post-write normalization ran.
+    post_write_normalized: bool,
     /// Normalized working directory used for the result title.
     workdir: &'borrow Path,
 }
@@ -406,10 +429,13 @@ fn success_result(context: EditSuccessContext<'_, '_>) -> Value {
         prepared,
         write,
         preview,
+        post_write_warnings,
+        post_write_normalized,
         workdir,
     } = context;
     let mut warnings = prepared.warnings.clone();
     warnings.extend(final_text.warnings.iter().cloned());
+    warnings.extend(post_write_warnings);
     warnings = dedup_warnings(warnings);
     let mut output = preview.as_ref().map_or_else(
         || "Edit applied successfully. Re-read the file to get fresh anchors.".to_string(),
@@ -449,27 +475,31 @@ fn success_result(context: EditSuccessContext<'_, '_>) -> Value {
             })
         },
     );
+    let mut metadata = json!({
+        "classification": "applied",
+        "recovered": prepared.recovered,
+        "warnings": warnings,
+        "diagnostics": {},
+        "diff": patch,
+        "filediff": {
+            "file": display_path(mutation.target_path()),
+            "patch": patch,
+            "additions": diff.additions,
+            "deletions": diff.deletions
+        },
+        "display": display,
+        "bytes": final_text.bytes,
+        "hardLink": final_text.hard_link
+    });
+    if post_write_normalized && let Some(map) = metadata.as_object_mut() {
+        map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+    }
     json!({
         "created": write.created,
         "replaced": prepared.noop_locations.len().max(1),
         "title": relative_title(mutation.target_path(), workdir),
         "output": output,
-        "metadata": {
-            "classification": "applied",
-            "recovered": prepared.recovered,
-            "warnings": warnings,
-            "diagnostics": {},
-            "diff": patch,
-            "filediff": {
-                "file": display_path(mutation.target_path()),
-                "patch": patch,
-                "additions": diff.additions,
-                "deletions": diff.deletions
-            },
-            "display": display,
-            "bytes": final_text.bytes,
-            "hardLink": final_text.hard_link
-        }
+        "metadata": metadata
     })
 }
 

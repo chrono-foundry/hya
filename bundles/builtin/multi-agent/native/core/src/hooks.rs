@@ -355,7 +355,7 @@ impl NativeHook for MultiAgentHooks {
             host.session_store().stage_extension_event(
                 session,
                 ack.root,
-                crate::model::CHANNELS_BUNDLE_ID,
+                crate::model::BUNDLE_ID,
                 "mail_consumed",
                 serde_json::json!({ "handle": ack.handle, "through": ack.through }),
                 Some(on_commit),

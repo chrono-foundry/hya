@@ -114,7 +114,7 @@ impl SessionEngine {
     ) -> NativeCommandBeforeOutcome {
         let text = match self.hooks.command_execute_before(input.clone()).await {
             NativeCommandBeforeOutcome::Continue { text } => text,
-            handled @ NativeCommandBeforeOutcome::Handled { .. } => return handled,
+            claimed @ NativeCommandBeforeOutcome::ExecuteUserTool { .. } => return claimed,
         };
         let hooks = binding.bundle_hooks_for_agent(stable_id);
         if hooks.is_empty() {
@@ -529,7 +529,7 @@ impl SessionEngine {
             .await
         {
             NativeCommandBeforeOutcome::Continue { text } => text,
-            NativeCommandBeforeOutcome::Handled { .. } => {
+            NativeCommandBeforeOutcome::ExecuteUserTool { .. } => {
                 return Err(CoreError::Invalid(format!(
                     "a command.execute.before hook claimed `/{command}`; only the `{SHELL_COMMAND}` command can be claimed"
                 )));

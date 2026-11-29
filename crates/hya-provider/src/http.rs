@@ -3,12 +3,15 @@
 //! it serves.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use hya_proto::{Event, Message, MessageId, ModelRef, SessionId};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 use tokio::{
     sync::mpsc,
@@ -72,6 +75,7 @@ struct RouteCore {
     client: reqwest::Client,
     protocol: Arc<dyn Protocol>,
     credential: Option<RouteCredential>,
+    session_headers: bool,
     bearer_resolver: Option<BearerResolver>,
     auth_refresher: Option<AuthRefresher>,
     response_header_timeout: Duration,
@@ -100,19 +104,33 @@ const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 /// [`HttpProvider::with_idle_timeout`].
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Optional live bearer source for re-resolving tokens on each stream.
-pub type BearerResolver = Arc<dyn Fn() -> Result<String, ProviderError> + Send + Sync>;
+/// Optional async live bearer source for re-resolving tokens on each stream.
+///
+/// Running asynchronously on the request's Tokio task makes OAuth token refresh
+/// immediately abortable when the caller cancels or drops the stream future.
+pub type BearerResolver = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<SecretString, ProviderError>> + Send>>
+        + Send
+        + Sync,
+>;
 
-/// Optional forced-refresh hook for the pre-stream auth-recovery level.
+/// Optional async forced-refresh hook for the pre-stream auth-recovery level.
 ///
 /// Invoked at most once per streamed request when a pre-stream HTTP 401/403
 /// response suggests the resolved credential expired server-side even though
 /// earlier resolutions succeeded. The hook receives the credential material
 /// used by the failed request; on success [`HttpProvider`] re-resolves auth
 /// headers exactly once and retries inside the existing
-/// [`MAX_REQUEST_ATTEMPTS`] budget. If the hook is absent, fails, or leaves
-/// the credential unchanged, the original status error surfaces unchanged.
-pub type AuthRefresher = Arc<dyn Fn(&str) -> Result<(), ProviderError> + Send + Sync>;
+/// [`MAX_REQUEST_ATTEMPTS`] budget. If the hook fails with
+/// [`ProviderError::AuthExpired`] (for example on an OAuth type mismatch
+/// requiring route reload), that error surfaces directly; otherwise if the hook
+/// is absent, fails, or leaves the credential unchanged, the original status
+/// error surfaces unchanged.
+pub type AuthRefresher = Arc<
+    dyn Fn(SecretString) -> Pin<Box<dyn Future<Output = Result<(), ProviderError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Default)]
 struct RouteModel {
@@ -182,7 +200,8 @@ impl HttpProvider {
             core: RouteCore {
                 client,
                 protocol,
-                credential: credential.filter(|credential| !credential.token.is_empty()),
+                credential: credential.filter(|credential| !credential.token().is_empty()),
+                session_headers: true,
                 bearer_resolver: None,
                 auth_refresher: None,
                 response_header_timeout: RESPONSE_HEADER_TIMEOUT,
@@ -222,6 +241,15 @@ impl HttpProvider {
     pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
         self.prompt_caching = enabled && self.protocol.supports_prompt_cache();
         self.caps.prompt_caching = self.prompt_caching;
+        self
+    }
+
+    /// Control whether protocol-specific CLI/session headers are emitted on
+    /// this route (`true` by default; `false` on foreign mixed-gateway model
+    /// partitions).
+    #[must_use]
+    pub fn with_session_headers(mut self, enabled: bool) -> Self {
+        self.core.session_headers = enabled;
         self
     }
 
@@ -399,9 +427,11 @@ impl HttpProvider {
 
 impl RouteCore {
     /// Token this route authenticates with right now.
-    fn active_token(&self) -> Result<Option<String>, ProviderError> {
+    async fn active_token(&self) -> Result<Option<SecretString>, ProviderError> {
         if let Some(resolver) = &self.bearer_resolver {
-            return resolver().map(|token| (!token.is_empty()).then_some(token));
+            return resolver()
+                .await
+                .map(|token| (!token.expose_secret().is_empty()).then_some(token));
         }
         Ok(self
             .credential
@@ -410,33 +440,39 @@ impl RouteCore {
     }
 
     /// The protocol's auth headers for one request, and the token they used.
-    fn auth_headers(
+    async fn auth_headers(
         &self,
         model: Option<&str>,
-    ) -> Result<(HeaderMap, Option<String>), ProviderError> {
-        let token = self.active_token()?;
-        let credential = token.clone().map(|token| RouteCredential {
-            token,
+    ) -> Result<(HeaderMap, Option<SecretString>), ProviderError> {
+        let token = self.active_token().await?;
+        let credential = token.as_ref().map(|token| RouteCredential {
+            token: token.clone(),
             account_id: self
                 .credential
                 .as_ref()
                 .and_then(|credential| credential.account_id.clone()),
         });
-        let mut headers = HeaderMap::new();
-        insert_headers(
-            &mut headers,
+        let protocol_headers = if self.session_headers {
             self.protocol
-                .auth_headers(credential.as_ref(), RequestPurpose::Completion, model),
-        )?;
+                .auth_headers(credential.as_ref(), RequestPurpose::Completion, model)
+        } else {
+            self.protocol.gateway_auth_headers(
+                credential.as_ref(),
+                RequestPurpose::Completion,
+                model,
+            )
+        };
+        let mut headers = HeaderMap::new();
+        insert_headers(&mut headers, protocol_headers)?;
         Ok((headers, token))
     }
 
-    fn request_headers(
+    async fn request_headers(
         &self,
         extra: &BTreeMap<String, String>,
         model: Option<&str>,
-    ) -> Result<(HeaderMap, Option<String>), ProviderError> {
-        let (mut headers, mut refresh_credential) = self.auth_headers(model)?;
+    ) -> Result<(HeaderMap, Option<SecretString>), ProviderError> {
+        let (mut headers, mut refresh_credential) = self.auth_headers(model).await?;
         for (name, value) in extra {
             let header_name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| ProviderError::Http("invalid request header name".to_string()))?;
@@ -475,7 +511,8 @@ impl RouteCore {
             // Resolve auth exactly once per attempt. The captured value is the
             // credential this request sent, even if another concurrent request
             // rotates storage before this response is handled.
-            let (headers, attempted_credential) = self.request_headers(extra_headers, model)?;
+            let (headers, attempted_credential) =
+                self.request_headers(extra_headers, model).await?;
             let result = timeout(
                 self.response_header_timeout,
                 self.client.post(url).headers(headers).json(body).send(),
@@ -495,19 +532,27 @@ impl RouteCore {
                         && attempt + 1 < max_attempts;
                     if try_refresh && let Some(refresher) = &self.auth_refresher {
                         let original = response_error(response).await;
-                        let stale = attempted_credential;
-                        let hooked = stale
-                            .as_deref()
-                            .is_some_and(|token| refresher(token).is_ok());
-                        let rotated = hooked
-                            && stale.is_some_and(|before| {
-                                self.active_token().is_ok_and(|current| {
-                                    current.as_deref() != Some(before.as_str())
-                                })
-                            });
-                        if rotated {
-                            auth_recovered = true;
-                            continue;
+                        if let Some(stale) = attempted_credential {
+                            match refresher(stale.clone()).await {
+                                Ok(()) => {
+                                    let rotated = self.active_token().await.is_ok_and(|current| {
+                                        current
+                                            .as_ref()
+                                            .map(|secret| secret.expose_secret().as_str())
+                                            != Some(stale.expose_secret().as_str())
+                                    });
+                                    if rotated {
+                                        auth_recovered = true;
+                                        continue;
+                                    }
+                                }
+                                Err(auth_err @ ProviderError::AuthExpired { .. }) => {
+                                    // Surface credential-type mismatch / re-login errors directly
+                                    // instead of masking them behind the stale 401/403.
+                                    return Err(auth_err);
+                                }
+                                Err(_) => {}
+                            }
                         }
                         // Hook absent, failing, or yielding the same
                         // credential: surface the original status unchanged.
@@ -890,14 +935,11 @@ mod tests {
     use hya_proto::{MessageId, SessionId};
 
     fn credential(token: &str, account_id: Option<&str>) -> Option<RouteCredential> {
-        Some(RouteCredential {
-            token: token.to_string(),
-            account_id: account_id.map(str::to_string),
-        })
+        Some(RouteCredential::new(token, account_id.map(str::to_string)))
     }
 
-    #[test]
-    fn credentialless_openai_route_omits_authorization() {
+    #[tokio::test]
+    async fn credentialless_openai_route_omits_authorization() {
         let provider = HttpProvider::new(
             "openai",
             Arc::new(OpenAiChatProtocol),
@@ -909,12 +951,13 @@ mod tests {
         let (headers, _) = provider
             .core
             .request_headers(&BTreeMap::new(), None)
+            .await
             .unwrap();
         assert!(!headers.contains_key(AUTHORIZATION));
     }
 
-    #[test]
-    fn credentialless_protocols_never_emit_empty_secret_headers() {
+    #[tokio::test]
+    async fn credentialless_protocols_never_emit_empty_secret_headers() {
         let protocols: [Arc<dyn Protocol>; 2] =
             [Arc::new(OpenAiChatProtocol), Arc::new(HeaderProtocol)];
         for protocol in protocols {
@@ -930,6 +973,7 @@ mod tests {
             let (headers, refresh) = provider
                 .core
                 .request_headers(&BTreeMap::new(), Some("model"))
+                .await
                 .unwrap();
             assert!(refresh.is_none(), "{label}");
             for name in ["authorization", "x-token", "x-account"] {
@@ -960,7 +1004,7 @@ mod tests {
                 false,
             )];
             if let Some(credential) = credential {
-                headers.push(RequestHeader::new("x-token", &credential.token, true));
+                headers.push(RequestHeader::new("x-token", credential.token(), true));
                 if let Some(account) = &credential.account_id {
                     headers.push(RequestHeader::new("x-account", account, false));
                 }
@@ -983,8 +1027,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http_provider_applies_protocol_auth_headers_with_sensitivity_and_model() {
+    #[tokio::test]
+    async fn http_provider_applies_protocol_auth_headers_with_sensitivity_and_model() {
         let provider = HttpProvider::new(
             "route",
             Arc::new(HeaderProtocol),
@@ -996,8 +1040,12 @@ mod tests {
         let (headers, refresh) = provider
             .core
             .request_headers(&BTreeMap::new(), Some("served-model"))
+            .await
             .unwrap();
-        assert_eq!(refresh.as_deref(), Some("static"));
+        assert_eq!(
+            refresh.as_ref().map(|s| s.expose_secret().as_str()),
+            Some("static")
+        );
         assert_eq!(headers["x-purpose"], "Completion");
         assert_eq!(headers["x-token"], "static");
         assert!(headers["x-token"].is_sensitive());
@@ -1005,12 +1053,18 @@ mod tests {
         assert_eq!(headers["x-model"], "served-model");
 
         // A live resolver replaces the token; the account id stays with the route.
-        let resolved = provider.with_bearer_resolver(Arc::new(|| Ok("fresh".to_string())));
+        let resolved = provider.with_bearer_resolver(Arc::new(|| {
+            Box::pin(async { Ok(SecretString::new("fresh".to_string())) })
+        }));
         let (headers, refresh) = resolved
             .core
             .request_headers(&BTreeMap::new(), None)
+            .await
             .unwrap();
-        assert_eq!(refresh.as_deref(), Some("fresh"));
+        assert_eq!(
+            refresh.as_ref().map(|s| s.expose_secret().as_str()),
+            Some("fresh")
+        );
         assert_eq!(headers["x-token"], "fresh");
         assert_eq!(headers["x-account"], "acct");
         assert!(!headers.contains_key("x-model"));

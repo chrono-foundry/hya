@@ -20,6 +20,7 @@ const DENY: NamespaceInstallPolicy = NamespaceInstallPolicy::DenyConflicts;
 const OVERWRITE: NamespaceInstallPolicy = NamespaceInstallPolicy::OverwriteConflicts;
 
 fn temp_project() -> PathBuf {
+    hya_bundle_tooling::install_source_preparer();
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

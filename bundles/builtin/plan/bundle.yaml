@@ -5,6 +5,7 @@ identity:
   id: hya/plan
   version: 0.0.0
   publisher: hya
+tool_plane: full
 namespace: plan
 runtime:
   kind: native

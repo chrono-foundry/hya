@@ -14,8 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
-    ResourceView, SourceFile, prepare_package,
+    ResourceView, SourceFile,
 };
+use hya_bundle_prepare::prepare_package;
 use hya_engine::hooks::NativePermissionApproveInput;
 use hya_engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
@@ -764,6 +765,7 @@ fn nested_catalog() -> Arc<AgentCatalog> {
         requires: Vec::new(),
         default_agent: None,
         overrides: None,
+        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
     };
     let bundles = BundleCatalog::from_prepared(&[bundle]).unwrap();
     Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap())

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { TuiExtensionRunner, defineTuiExtension, transcriptNode, type RpcEnvelope } from "../src";
+import { TuiExtensionRunner, asRecord, defineTuiExtension, transcriptNode, unwrapToolOutput, type RpcEnvelope } from "../src";
 
 let nextId = 0;
 const call = async (runner: TuiExtensionRunner, method: string, params: unknown = {}) =>
@@ -278,4 +278,28 @@ test("maps action, key, and command-result handlers for panels, panes, and comma
   expect(seen).toContain("pane-key:i1:p");
   expect(seen).toContain("pane-action:i1:select");
   expect(seen).toContain("pane-result:i1:tok1");
+});
+
+describe("tool payload helpers", () => {
+  test("asRecord returns plain objects and falls back to {} for non-records", () => {
+    const obj = { channel: "#general", count: 2 };
+    expect(asRecord(obj)).toBe(obj);
+    expect(asRecord(null)).toEqual({});
+    expect(asRecord(undefined)).toEqual({});
+    expect(asRecord("text")).toEqual({});
+    expect(asRecord(42)).toEqual({});
+    expect(asRecord([1, 2])).toEqual({});
+  });
+
+  test("unwrapToolOutput unwraps { output } envelopes and preserves raw values", () => {
+    expect(unwrapToolOutput({ output: "hello", metadata: { ok: true } })).toBe("hello");
+    expect(unwrapToolOutput({ output: { nested: 1 } })).toEqual({ nested: 1 });
+    expect(unwrapToolOutput({ output: "" })).toBe("");
+    expect(unwrapToolOutput({ output: null })).toBeNull();
+    expect(unwrapToolOutput({ output: undefined, other: 1 })).toEqual({ output: undefined, other: 1 });
+    expect(unwrapToolOutput("plain text")).toBe("plain text");
+    expect(unwrapToolOutput({ raw: true })).toEqual({ raw: true });
+    expect(unwrapToolOutput([1, 2])).toEqual([1, 2]);
+    expect(unwrapToolOutput(undefined)).toBeUndefined();
+  });
 });

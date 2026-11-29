@@ -85,15 +85,20 @@ pub async fn login(
     validate_provider_id(provider)?;
     let Some(hya_provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&options.oauth_type)
     else {
-        let supported = kinds
-            .labels()
-            .filter(|label| kinds.supports_oauth(label))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(OAuthError::Protocol(format!(
-            "unknown OAuth type `{}`; supported: {supported}",
-            options.oauth_type
-        )));
+        let supported = kinds.oauth_types().collect::<Vec<_>>().join(", ");
+        let unavailable = config::unavailable_provider_bundles(kinds);
+        let detail = if supported.is_empty() {
+            format!(
+                "unknown OAuth type `{}`; no OAuth types are registered in the active bundle selection{unavailable}",
+                options.oauth_type
+            )
+        } else {
+            format!(
+                "unknown OAuth type `{}`; supported: {supported}{unavailable}",
+                options.oauth_type
+            )
+        };
+        return Err(OAuthError::Protocol(detail));
     };
     if options.loopback && !flow.supports_loopback() {
         return Err(OAuthError::Protocol(format!(
@@ -102,12 +107,16 @@ pub async fn login(
         )));
     }
 
+    let http = ensure::default_oauth_http()?;
     let credential = flow
-        .login(OAuthLoginRequest {
-            loopback: options.loopback,
-            browser: options.browser,
-            timeout: options.timeout,
-        })
+        .login(
+            OAuthLoginRequest {
+                loopback: options.loopback,
+                browser: options.browser,
+                timeout: options.timeout,
+            },
+            http,
+        )
         .await?;
 
     let auth_dir = options
@@ -177,16 +186,7 @@ pub async fn login(
 }
 
 fn validate_provider_id(provider: &str) -> Result<(), OAuthError> {
-    if provider.contains('/')
-        || provider.contains('\\')
-        || provider.contains("..")
-        || provider.contains(char::is_whitespace)
-    {
-        return Err(OAuthError::Protocol(format!(
-            "invalid provider id '{provider}'"
-        )));
-    }
-    Ok(())
+    crate::auth::validate_provider_id(provider).map_err(|e| OAuthError::Protocol(e.to_string()))
 }
 
 /// Parse stored RFC3339 expiry.
@@ -220,5 +220,98 @@ mod tests {
         assert!(!is_expired(&format(time::Duration::hours(1)), skew).unwrap());
         assert!(is_expired(&format(time::Duration::seconds(30)), skew).unwrap());
         assert!(is_expired("not a time", skew).is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_oauth_type_error_lists_registered_oauth_types_not_protocol_labels() {
+        struct CustomProtocol;
+        impl hya_provider::Protocol for CustomProtocol {
+            fn kind(&self) -> &str {
+                "acme-wire"
+            }
+            fn aliases(&self) -> &[&str] {
+                &["acme-wire-alias"]
+            }
+            fn description(&self) -> &str {
+                "test"
+            }
+            fn encode(
+                &self,
+                req: &hya_provider::CompletionRequest,
+            ) -> Result<serde_json::Value, hya_provider::ProviderError> {
+                hya_provider::OpenAiChatProtocol.encode(req)
+            }
+            fn decoder(
+                &self,
+                s: hya_proto::SessionId,
+                m: hya_proto::MessageId,
+                r: Option<hya_provider::ReasoningEffort>,
+            ) -> Box<dyn hya_provider::Decoder> {
+                hya_provider::OpenAiChatProtocol.decoder(s, m, r)
+            }
+        }
+        struct CustomFlow;
+        #[async_trait::async_trait]
+        impl hya_provider::ProviderAuthFlow for CustomFlow {
+            fn oauth_type(&self) -> &str {
+                "acme-sso"
+            }
+            fn default_base_url(&self) -> &str {
+                "https://acme.example/v1"
+            }
+            fn default_model(&self) -> &str {
+                "m"
+            }
+            async fn login(
+                &self,
+                _req: OAuthLoginRequest,
+                _http: Arc<dyn hya_provider::OAuthHttpClient>,
+            ) -> Result<hya_provider::OAuthCredential, OAuthError> {
+                Err(OAuthError::Protocol("unused".into()))
+            }
+            async fn refresh(
+                &self,
+                c: &hya_provider::OAuthCredential,
+                _http: Arc<dyn hya_provider::OAuthHttpClient>,
+            ) -> Result<hya_provider::OAuthCredential, OAuthError> {
+                Ok(c.clone())
+            }
+        }
+        let mut kinds = ProviderKinds::core();
+        kinds
+            .register(
+                "acme/provider",
+                hya_provider::ProviderKindEntry {
+                    protocol: Arc::new(CustomProtocol),
+                    auth_flow: Some(Arc::new(CustomFlow)),
+                },
+            )
+            .unwrap();
+        let err = login(
+            OAuthLoginOptions {
+                provider: "acme".into(),
+                oauth_type: "wrong-type".into(),
+                loopback: false,
+                browser: None,
+                model: None,
+                base_url: None,
+                auth_dir: None,
+                config_path: None,
+                timeout: Duration::from_secs(5),
+            },
+            &kinds,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("acme-sso"), "must list --type value: {msg}");
+        assert!(
+            !msg.contains("acme-wire"),
+            "must not list protocol label/alias: {msg}"
+        );
+        assert!(
+            !msg.contains("acme-wire-alias"),
+            "must not list protocol alias: {msg}"
+        );
     }
 }

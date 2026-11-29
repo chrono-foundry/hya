@@ -64,7 +64,7 @@ async fn catalog_requests_send_the_protocol_auth_headers() {
             "test",
             Arc::new(OpenAiChatProtocol),
             &base_url,
-            auth.filter(|auth| !auth.token.is_empty()),
+            auth.filter(|auth| !auth.token().is_empty()),
         ))
         .await;
         let requests = requests.lock().unwrap();
@@ -346,11 +346,18 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
             ["gpt-5".into()],
         )
         .unwrap()
-        .with_bearer_resolver(Arc::new(move || Ok(rt.lock().unwrap().clone())))
+        .with_bearer_resolver(Arc::new(move || {
+            let rt = Arc::clone(&rt);
+            Box::pin(async move { Ok(hya_provider::SecretString::new(rt.lock().unwrap().clone())) })
+        }))
         .with_auth_refresher(Arc::new(move |_| {
-            *ft.lock().unwrap() = "fresh-token".to_string();
-            rc.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            let ft = Arc::clone(&ft);
+            let rc = Arc::clone(&rc);
+            Box::pin(async move {
+                *ft.lock().unwrap() = "fresh-token".to_string();
+                rc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
         }));
         let evs: Vec<_> = provider
             .stream(req("gpt-5"), SessionId::new(), MessageId::new())
@@ -397,30 +404,40 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
             )
             .unwrap()
             .with_bearer_resolver(Arc::new(move || {
-                let g = rg.load(Ordering::SeqCst);
-                Ok(if g == 0 {
-                    "expired-token".into()
-                } else {
-                    format!("fresh-token-{g}")
+                let rg = Arc::clone(&rg);
+                Box::pin(async move {
+                    let g = rg.load(Ordering::SeqCst);
+                    Ok(hya_provider::SecretString::new(if g == 0 {
+                        "expired-token".into()
+                    } else {
+                        format!("fresh-token-{g}")
+                    }))
                 })
             }))
             .with_auth_refresher(Arc::new(move |failed| {
-                let expected = if failed == "expired-token" {
-                    Some(0)
-                } else {
-                    failed
-                        .strip_prefix("fresh-token-")
-                        .and_then(|v| v.parse().ok())
-                };
-                if let Some(exp) = expected
-                    && fg
-                        .compare_exchange(exp, exp + 1, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    && rc.fetch_add(1, Ordering::SeqCst) == 0
-                {
-                    first_rotation.notify_one();
-                }
-                Ok(())
+                let fg = Arc::clone(&fg);
+                let rc = Arc::clone(&rc);
+                let first_rotation = Arc::clone(&first_rotation);
+                Box::pin(async move {
+                    use hya_provider::ExposeSecret as _;
+                    let failed = failed.expose_secret();
+                    let expected = if failed == "expired-token" {
+                        Some(0)
+                    } else {
+                        failed
+                            .strip_prefix("fresh-token-")
+                            .and_then(|v| v.parse().ok())
+                    };
+                    if let Some(exp) = expected
+                        && fg
+                            .compare_exchange(exp, exp + 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        && rc.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        first_rotation.notify_one();
+                    }
+                    Ok(())
+                })
             })),
         );
         let (a, b) = tokio::join!(
@@ -463,11 +480,18 @@ async fn http_401_auth_refresh_single_concurrent_exhausted_and_unconfigured() {
             ["gpt-5".into()],
         )
         .unwrap()
-        .with_bearer_resolver(Arc::new(move || Ok(rt.lock().unwrap().clone())))
+        .with_bearer_resolver(Arc::new(move || {
+            let rt = Arc::clone(&rt);
+            Box::pin(async move { Ok(hya_provider::SecretString::new(rt.lock().unwrap().clone())) })
+        }))
         .with_auth_refresher(Arc::new(move |_| {
-            *ft.lock().unwrap() = "fresh".to_string();
-            rc.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            let ft = Arc::clone(&ft);
+            let rc = Arc::clone(&rc);
+            Box::pin(async move {
+                *ft.lock().unwrap() = "fresh".to_string();
+                rc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
         }));
         assert!(matches!(
             provider

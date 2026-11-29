@@ -68,7 +68,7 @@ export const extensionsCommand: CommandSpec = {
         if (contributions.panels.length) lines.push(`  panels       ${contributions.panels.map((panel) => `${extension.id}#${panel.id} (${panel.replaces ? `replaces ${panel.replaces}` : panel.placement})`).join(", ")}`)
         if (contributions.statusItems.length) lines.push(`  status       ${contributions.statusItems.map((item) => item.label).join(", ")}`)
         if (contributions.renderers.length) lines.push(`  renderers    ${contributions.renderers.map((renderer) => `${renderer.id} → ${renderer.target} ${renderer.mode} p${renderer.priority}`).join(", ")}`)
-        if (contributions.formatters.length) lines.push(`  formatters   ${contributions.formatters.map((formatter) => `${formatter.id} p${formatter.priority}`).join(", ")}`)
+        if (contributions.formatters.length) lines.push(`  formatters   ${contributions.formatters.map((item) => `${item.id} p${item.priority}`).join(", ")}`)
         if (contributions.interceptors.length) lines.push(`  intercepts   ${contributions.interceptors.map((interceptor) => `${interceptor.id} → ${interceptor.target} p${interceptor.priority}`).join(", ")}`)
       }
       for (const warning of extension.warnings) lines.push(`  ! ${warning}`)

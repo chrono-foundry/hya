@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 async-trait = { workspace = true }
 hya-bundle = { workspace = true }
+hya-bundle-iteration-driver = { workspace = true }
 hya-proto = { workspace = true }
 hya-runtime-abi = { workspace = true }
 serde = { workspace = true }
@@ -25,4 +26,5 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+hya-bundle-prepare = { workspace = true }
 hya-tool = { workspace = true }

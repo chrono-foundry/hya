@@ -206,15 +206,25 @@ pub fn configured_code_mode() -> CodeMode {
 }
 
 /// Built-in first-party bundle selection from the active `config.yaml`,
-/// defaulting to [`BuiltinBundleSelection::full`] when absent or unreadable.
-#[must_use]
-pub fn configured_builtin_bundles() -> BuiltinBundleSelection {
-    config_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .filter(|yaml| !yaml.trim().is_empty())
-        .and_then(|yaml| parse_config(&yaml).ok())
-        .map(|file| file.bundles.builtin)
-        .unwrap_or_default()
+/// defaulting to [`BuiltinBundleSelection::full`] when no `config.yaml` exists
+/// or it is blank.
+///
+/// # Errors
+/// Returns an error when an existing `config.yaml` cannot be read or fails
+/// schema/YAML validation (never silently falling back to defaults).
+pub fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
+    let Some(path) = config_path() else {
+        return Ok(BuiltinBundleSelection::default());
+    };
+    configured_builtin_bundles_at(&path)
+}
+
+pub(crate) fn configured_builtin_bundles_at(path: &Path) -> anyhow::Result<BuiltinBundleSelection> {
+    let yaml = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if yaml.trim().is_empty() {
+        return Ok(BuiltinBundleSelection::default());
+    }
+    Ok(parse_config(&yaml)?.bundles.builtin)
 }
 
 fn read_bundle_config_for(config_file: &Path, bundle_ids: &[&str]) -> Option<serde_norway::Value> {
@@ -403,17 +413,11 @@ pub(super) fn parse_config(yaml: &str) -> anyhow::Result<FileConfig> {
             );
         }
     }
-    const REMOVED_V1_SECTIONS: [(&str, &str); 5] = [
-        ("compaction", "hya/compaction"),
-        ("formatter", "hya/coding-extras"),
-        ("goal", "hya/goal-loop"),
-        ("lsp", "hya/coding-extras"),
-        ("subagents", "hya/multi-agent"),
-    ];
-    for (key, bundle_id) in REMOVED_V1_SECTIONS {
-        if map.contains_key(key) {
+    const REMOVED_V1_SECTIONS: &[&str] = &["compaction", "formatter", "goal", "lsp", "subagents"];
+    for key in REMOVED_V1_SECTIONS {
+        if map.contains_key(*key) {
             anyhow::bail!(
-                "config.yaml v1 top-level section `{key}` was moved to per-bundle config for `{bundle_id}`; run `hya-migration run` to migrate"
+                "config.yaml v1 top-level section `{key}` moved to per-bundle config.yml; run `hya-migration run` to migrate"
             );
         }
     }
@@ -421,7 +425,7 @@ pub(super) fn parse_config(yaml: &str) -> anyhow::Result<FileConfig> {
         for key in ["websearch", "webfetch"] {
             if tools.contains_key(key) {
                 anyhow::bail!(
-                    "config.yaml v1 section `tools.{key}` was moved to per-bundle config for `hya/network`; run `hya-migration run` to migrate"
+                    "config.yaml v1 section `tools.{key}` moved to per-bundle config.yml; run `hya-migration run` to migrate"
                 );
             }
         }

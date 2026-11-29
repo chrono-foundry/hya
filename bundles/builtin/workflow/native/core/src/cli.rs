@@ -128,16 +128,15 @@ async fn cli_catalog(
     service: &Arc<WorkflowService>,
     cwd: &Path,
     warnings: &mut String,
-) -> Result<WorkflowCatalog, String> {
+) -> Result<Arc<WorkflowCatalog>, String> {
     let scope = service.cli_scope(cwd).await.map_err(coded)?;
     for diagnostic in &scope.diagnostics {
         let _ = writeln!(warnings, "warning: {diagnostic}");
     }
-    WorkflowCatalog::from_bundles(
+    Ok(service.cached_catalog(
         WorkflowCatalogRoots::for_scope(Some(cwd), &scope.project_roots),
         &scope.bundles,
-    )
-    .map_err(coded)
+    ))
 }
 
 fn cwd(request: &NativeBundleApiRequest) -> Result<&Path, String> {

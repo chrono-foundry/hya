@@ -12,10 +12,11 @@ use hya_proto::{
 };
 use hya_runtime_abi::{
     AgentCallOptions, BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
-    BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind, HostBundleStorage,
-    HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry, HostModelCaller,
-    HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest, ModelCallResponse,
-    ModelStreamChunk, ModelWindowInfo, NativeHook, NativeService, SessionListFilter,
+    BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind, HeadlessRunPhase,
+    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
+    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
+    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, NativeHeadlessRunInput, NativeHook,
+    NativeService, NativeSessionLifecycleInput, NativeSessionRestoreInput, SessionListFilter,
     SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
 };
 use hya_tool::{AgentDef, SkillCatalogEntry};
@@ -40,8 +41,13 @@ const USAGE: TokenUsage = TokenUsage {
 enum Reply {
     Text(&'static str),
     Fail,
+    /// Emit partial usage and text, then fail mid-stream.
+    PartialUsageThenFail(TokenUsage),
     /// Wait for the call's cancellation.
     Hang,
+    /// Wait for cancellation, then hold on `release` before exiting the task
+    /// (verifies `TitleService::stop()` awaits full task exit).
+    SlowStop,
     /// Rename the session to the given title while the call runs, then
     /// answer `Generated`.
     Rename(&'static str),
@@ -54,6 +60,10 @@ struct FakeHost {
     usage: Mutex<Option<TokenUsage>>,
     /// Released by the test to let a `Hang`ing call be cancelled.
     entered: Notify,
+    /// Gate for `Reply::SlowStop` to control when an in-flight task finishes unwinding.
+    release_stop: Notify,
+    /// Set to true once a `Reply::SlowStop` task finishes unwinding after cancellation.
+    stop_unwound: Mutex<bool>,
     reads: Mutex<Vec<SessionId>>,
     requests: Mutex<Vec<ModelCallRequest>>,
     appended: Mutex<Vec<Event>>,
@@ -72,6 +82,8 @@ impl FakeHost {
             reply: Mutex::new(Reply::Text("Generated")),
             usage: Mutex::new(None),
             entered: Notify::new(),
+            release_stop: Notify::new(),
+            stop_unwound: Mutex::new(false),
             reads: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
             appended: Mutex::new(Vec::new()),
@@ -398,6 +410,160 @@ async fn stopped_service_queues_nothing() {
     assert!(host.requests().is_empty());
 }
 
+#[tokio::test]
+async fn restore_turn_and_headless_exec_do_not_trigger_title_generation() {
+    let host = FakeHost::new();
+    let (service, trigger) = started_service(&host).await;
+
+    let restored = host.session(None, None, 1);
+    trigger
+        .session_restore(NativeSessionRestoreInput { session: restored })
+        .await
+        .unwrap();
+    trigger.on_event(&started(restored, Some(TURN_MODEL)));
+    assert!(!service.is_session_busy(restored));
+
+    let exec_session = host.session(None, None, 1);
+    trigger
+        .headless_run(NativeHeadlessRunInput {
+            session: exec_session,
+            phase: HeadlessRunPhase::Start,
+        })
+        .await
+        .unwrap();
+    trigger.on_event(&started(exec_session, Some(TURN_MODEL)));
+    assert!(!service.is_session_busy(exec_session));
+
+    assert!(host.reads.lock().unwrap().is_empty());
+    assert!(host.requests().is_empty());
+    assert!(host.appended().is_empty());
+}
+
+#[tokio::test]
+async fn records_partial_usage_even_when_title_stream_errors() {
+    let host = FakeHost::new();
+    let (service, trigger) = started_service(&host).await;
+    let session = host.session(None, None, 1);
+    *host.reply.lock().unwrap() = Reply::PartialUsageThenFail(USAGE);
+
+    first_turn(&service, &trigger, session).await;
+
+    assert!(host.titles().is_empty());
+    let usage: Vec<_> = host
+        .appended()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::UsageRecorded {
+                session: billed,
+                model,
+                purpose,
+                tokens,
+                ..
+            } => Some((billed, model, purpose, tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage,
+        [(
+            session,
+            ModelRef::new(TURN_MODEL),
+            UsagePurpose::Title,
+            USAGE
+        )]
+    );
+}
+
+#[tokio::test]
+async fn child_session_created_event_skips_projection_read_and_settled_tracking() {
+    let host = FakeHost::new();
+    let (service, trigger) = started_service(&host).await;
+    let root = host.session(None, None, 1);
+    let child = host.session(Some(root), None, 1);
+
+    trigger.on_event(&Envelope {
+        seq: EventSeq(1),
+        ts_millis: 0,
+        event: Event::SessionCreated {
+            session: child,
+            parent: Some(root),
+            agent: AgentName::new("hya-task"),
+            model: ModelRef::new(TURN_MODEL),
+            workdir: "/tmp".into(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        },
+    });
+    trigger.on_event(&started(child, Some(TURN_MODEL)));
+
+    assert!(!service.is_session_busy(child));
+    assert!(host.reads.lock().unwrap().is_empty());
+    assert!(host.requests().is_empty());
+    assert_eq!(service.settled_len(), 0);
+}
+
+#[tokio::test]
+async fn settled_set_is_bounded_and_evicts_deleted_sessions() {
+    let host = FakeHost::new();
+    let service = Arc::new(TitleService::with_cap(3));
+    service
+        .start(Arc::clone(&host) as Arc<dyn HostRuntime>)
+        .await
+        .unwrap();
+    let trigger = TitleTrigger(Arc::clone(&service));
+
+    let s1 = host.session(None, None, 1);
+    let s2 = host.session(None, None, 1);
+    let s3 = host.session(None, None, 1);
+    let s4 = host.session(None, None, 1);
+
+    for session in [s1, s2, s3] {
+        first_turn(&service, &trigger, session).await;
+    }
+    assert_eq!(service.settled_len(), 3);
+    assert!(service.is_settled(s1));
+
+    // Inserting a 4th session evicts the oldest (s1) to stay within cap 3.
+    first_turn(&service, &trigger, s4).await;
+    assert_eq!(service.settled_len(), 3);
+    assert!(!service.is_settled(s1));
+    assert!(service.is_settled(s2));
+    assert!(service.is_settled(s3));
+    assert!(service.is_settled(s4));
+
+    // SessionEnd (delete/archive) immediately evicts the session from settled.
+    trigger
+        .session_end(NativeSessionLifecycleInput { session: s2 })
+        .await
+        .unwrap();
+    assert!(!service.is_settled(s2));
+    assert_eq!(service.settled_len(), 2);
+}
+
+#[tokio::test]
+async fn stop_awaits_in_flight_title_tasks_to_completion() {
+    let host = FakeHost::new();
+    let (service, trigger) = started_service(&host).await;
+    *host.reply.lock().unwrap() = Reply::SlowStop;
+    let session = host.session(None, None, 1);
+    let entered = host.entered.notified();
+
+    trigger.on_event(&started(session, Some(TURN_MODEL)));
+    entered.await;
+    assert!(service.is_session_busy(session));
+
+    let service_for_stop = Arc::clone(&service);
+    let stop_task = tokio::spawn(async move { service_for_stop.stop().await });
+    tokio::task::yield_now().await;
+    // Task has not finished unwinding yet, so stop() must still be awaiting it.
+    assert!(!stop_task.is_finished());
+
+    host.release_stop.notify_waiters();
+    stop_task.await.unwrap().unwrap();
+    assert!(*host.stop_unwound.lock().unwrap());
+    assert!(!service.is_session_busy(session));
+}
+
 #[async_trait]
 impl HostSessionStore for FakeHost {
     async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
@@ -561,10 +727,16 @@ impl HostTurnRunner for FakeHost {
 impl HostModelCaller for FakeHost {
     async fn complete(
         &self,
+        _request: ModelCallRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ModelCallResponse, HostError> {
+        Err(HostError::Unavailable("stream expected".into()))
+    }
+    async fn stream(
+        &self,
         request: ModelCallRequest,
         cancel: CancellationToken,
-    ) -> Result<ModelCallResponse, HostError> {
-        let model = request.model.clone().unwrap();
+    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
         let session = self
             .reads
             .lock()
@@ -574,34 +746,55 @@ impl HostModelCaller for FakeHost {
             .expect("the projection is read before the call");
         self.requests.lock().unwrap().push(request);
         let reply = self.reply.lock().unwrap().clone();
-        let text = match reply {
-            Reply::Text(text) => text,
-            Reply::Fail => return Err(HostError::Unavailable("provider down".into())),
+        let usage = *self.usage.lock().unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        match reply {
+            Reply::Text(text) => {
+                let _ = tx
+                    .send(Ok(ModelStreamChunk::TextDelta(text.to_string())))
+                    .await;
+                if let Some(tokens) = usage {
+                    let _ = tx.send(Ok(ModelStreamChunk::Usage(tokens))).await;
+                }
+                let _ = tx
+                    .send(Ok(ModelStreamChunk::Finished(FinishReason::Stop)))
+                    .await;
+                Ok(rx)
+            }
+            Reply::Fail => Err(HostError::Unavailable("provider down".into())),
+            Reply::PartialUsageThenFail(tokens) => {
+                let _ = tx
+                    .send(Ok(ModelStreamChunk::TextDelta("Partial ".into())))
+                    .await;
+                let _ = tx.send(Ok(ModelStreamChunk::Usage(tokens))).await;
+                let _ = tx
+                    .send(Err(HostError::Unavailable("stream interrupted".into())))
+                    .await;
+                Ok(rx)
+            }
             Reply::Hang => {
                 self.entered.notify_waiters();
                 cancel.cancelled().await;
-                return Err(HostError::Cancelled);
+                Err(HostError::Cancelled)
+            }
+            Reply::SlowStop => {
+                self.entered.notify_waiters();
+                cancel.cancelled().await;
+                self.release_stop.notified().await;
+                *self.stop_unwound.lock().unwrap() = true;
+                Err(HostError::Cancelled)
             }
             Reply::Rename(title) => {
                 self.set_title(session, title);
-                "Generated"
+                let _ = tx
+                    .send(Ok(ModelStreamChunk::TextDelta("Generated".into())))
+                    .await;
+                let _ = tx
+                    .send(Ok(ModelStreamChunk::Finished(FinishReason::Stop)))
+                    .await;
+                Ok(rx)
             }
-        };
-        Ok(ModelCallResponse {
-            model,
-            text: text.to_string(),
-            reasoning: None,
-            tool_calls: Vec::new(),
-            finish_reason: FinishReason::Stop,
-            usage: *self.usage.lock().unwrap(),
-        })
-    }
-    async fn stream(
-        &self,
-        _request: ModelCallRequest,
-        _cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable("unused".into()))
+        }
     }
     async fn compact_window(
         &self,

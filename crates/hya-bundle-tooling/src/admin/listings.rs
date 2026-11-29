@@ -88,7 +88,7 @@ fn listing(
 pub async fn listings(
     project_dir: Option<&Path>,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
-    let selection = hya_app::config::configured_builtin_bundles();
+    let selection = hya_app::config::configured_builtin_bundles().map_err(failure)?;
     listings_for(project_dir, &selection).await
 }
 
@@ -101,6 +101,7 @@ pub async fn listings_for(
     project_dir: Option<&Path>,
     selection: &hya_bundle::BuiltinBundleSelection,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
+    crate::install_source_preparer();
     let registry = existing_registry().await?;
     let (disabled, installed, unreadable) = match &registry {
         Some(registry) => {
@@ -124,7 +125,7 @@ pub async fn listings_for(
         let bundle = match entry {
             Ok(bundle) => bundle,
             Err(unreadable) => {
-                let id = hya_bundle::read_bundle_identity(&unreadable.dir)
+                let id = hya_bundle_prepare::read_bundle_identity(&unreadable.dir)
                     .map(|(id, _)| id)
                     .unwrap_or_else(|_| unreadable.dir.display().to_string());
                 rows.push(BundleListing {

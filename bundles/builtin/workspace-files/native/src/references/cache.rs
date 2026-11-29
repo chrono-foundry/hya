@@ -3,14 +3,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use hya_runtime_abi::hya_tool::git::run_async_timeout;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-pub(super) fn materialize(repository: &str, branch: Option<&str>, path: PathBuf) {
-    let Some(reference) = crate::support::reference_repository::parse(repository) else {
+use super::repository;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn materialize(repo_spec: &str, branch: Option<&str>, path: PathBuf) {
+    let Some(reference) = repository::parse(repo_spec) else {
         return;
     };
-    let remote = crate::support::reference_repository::remote(&reference).to_string();
+    let remote = repository::remote(&reference).to_string();
     let branch = branch.map(ToString::to_string);
     tokio::spawn(async move {
         if !wait_for_turn(&path).await {
@@ -82,8 +87,8 @@ async fn clone_repo(remote: &str, branch: Option<&str>, path: &Path) -> Result<(
     if let Some(branch) = branch {
         command.arg("--branch").arg(branch);
     }
-    command.arg(remote).arg(path).kill_on_drop(true);
-    let output = timeout(Duration::from_secs(30), command.output())
+    command.arg("--").arg(remote).arg(path).kill_on_drop(true);
+    let output = timeout(GIT_TIMEOUT, command.output())
         .await
         .map_err(|_| "git clone timed out".to_string())?
         .map_err(|error| error.to_string())?;
@@ -98,38 +103,16 @@ async fn clone_repo(remote: &str, branch: Option<&str>, path: &Path) -> Result<(
 }
 
 async fn refresh(branch: Option<&str>, path: &Path) -> Result<(), String> {
-    git(path, &["fetch", "--prune", "origin"]).await?;
+    run_async_timeout(path, &["fetch", "--prune", "origin"], GIT_TIMEOUT).await?;
     let Some(branch) = branch else {
         return Ok(());
     };
     let remote_ref = format!("refs/remotes/origin/{branch}");
     let fetch_spec = format!("refs/heads/{branch}:{remote_ref}");
-    git(path, &["fetch", "origin", &fetch_spec]).await?;
-    git(path, &["checkout", "-B", branch, &remote_ref]).await?;
-    git(path, &["reset", "--hard", &remote_ref]).await
-}
-
-async fn git(path: &Path, args: &[&str]) -> Result<(), String> {
-    let output = timeout(
-        Duration::from_secs(30),
-        Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(args)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("git {args:?} timed out"))?
-    .map_err(|error| error.to_string())?;
-    output.status.success().then_some(()).ok_or_else(|| {
-        let stderr = output_text(&output.stderr);
-        if stderr.is_empty() {
-            format!("git {args:?} failed")
-        } else {
-            stderr
-        }
-    })
+    run_async_timeout(path, &["fetch", "origin", &fetch_spec], GIT_TIMEOUT).await?;
+    run_async_timeout(path, &["checkout", "-B", branch, &remote_ref], GIT_TIMEOUT).await?;
+    run_async_timeout(path, &["reset", "--hard", &remote_ref], GIT_TIMEOUT).await?;
+    Ok(())
 }
 
 fn remove_existing(path: &Path) -> Result<(), String> {

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use hya_proto::SessionId;
 use hya_runtime_abi::{
     HeadlessRunPhase, HookPoint, HostError, NativeHeadlessRunInput, NativeHook,
-    NativeTurnAdmitInput, NativeTurnAdmitOutcome,
+    NativeSessionLifecycleInput, NativeTurnAdmitInput, NativeTurnAdmitOutcome, TurnStatus,
 };
 
 use crate::service::AgentChannelsService;
@@ -15,7 +15,11 @@ use crate::team_contract;
 /// Hook id.
 pub const CONTRACT_HOOK_ID: &str = "agent-channels-contract";
 
-const POINTS: &[HookPoint] = &[HookPoint::TurnAdmit, HookPoint::HeadlessRun];
+const POINTS: &[HookPoint] = &[
+    HookPoint::TurnAdmit,
+    HookPoint::HeadlessRun,
+    HookPoint::SessionEnd,
+];
 
 /// Unread mail of the lead (`main`) on `root`'s log.
 ///
@@ -74,6 +78,22 @@ impl NativeHook for ContractHook {
             team_contract::publish_policy(host.as_ref(), input.session, agent).await?;
         }
         Ok(NativeTurnAdmitOutcome::Admit)
+    }
+
+    async fn session_end(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
+        let Ok(host) = self.service.runtime() else {
+            return Ok(());
+        };
+        // A session archived while its turn is still running still needs its
+        // pinned policy snapshot until the turn ends.
+        if matches!(
+            host.turn_runner().turn_status(input.session).await,
+            Ok(TurnStatus::Running)
+        ) {
+            return Ok(());
+        }
+        team_contract::clear_policy(host.as_ref(), input.session);
+        Ok(())
     }
 
     async fn headless_run(

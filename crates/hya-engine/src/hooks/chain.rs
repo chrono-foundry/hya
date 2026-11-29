@@ -209,7 +209,7 @@ impl HookChain {
         resource: &Resource,
     ) -> Option<Decision> {
         for hook in self.matching(HookPoint::PermissionAsk) {
-            match hook.permission_ask(session, action, resource).await {
+            match hook.permission_ask(session, action.clone(), resource).await {
                 Ok(Some(decision)) => return Some(decision),
                 Ok(None) => {}
                 Err(error) => warn(hook.as_ref(), "permission.ask", &error),
@@ -278,7 +278,9 @@ impl HookChain {
         for hook in self.matching(HookPoint::CommandExecuteBefore) {
             match hook.command_execute_before(input.clone()).await {
                 Ok(NativeCommandBeforeOutcome::Continue { text }) => input.text = text,
-                Ok(handled @ NativeCommandBeforeOutcome::Handled { .. }) => return handled,
+                Ok(claimed @ NativeCommandBeforeOutcome::ExecuteUserTool { .. }) => {
+                    return claimed;
+                }
                 Err(error) => warn(hook.as_ref(), "command.execute.before", &error),
             }
         }

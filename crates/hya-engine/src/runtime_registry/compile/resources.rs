@@ -10,8 +10,10 @@ use names::*;
 
 /// Which Harness-owned resources a bound agent may see.
 ///
-/// **Derived from [`AgentOrigin`], never from a manifest.** A bundle author
-/// cannot widen their own plane; that is the whole point of the clamp.
+/// **Derived from trusted bundle policy, never blindly from an untrusted
+/// manifest.** Only trusted first-party bundles declaring `tool_plane: full`
+/// run on [`Self::Full`]; third-party bundles are always clamped to
+/// [`Self::InternalPublic`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentToolPlane {
     /// Built-in agents: the live tool snapshot, Harness skills, and Harness MCP.
@@ -22,22 +24,19 @@ pub enum AgentToolPlane {
 }
 
 impl AgentToolPlane {
-    /// Plane for an agent of this origin.
+    /// Plane for an agent owned by `bundle` (`None` for the compiled-in
+    /// `hya-bare` agent).
     ///
-    /// The compiled-in `hya-bare` and the agents of
-    /// [`hya_bundle::FULL_PLANE_BUNDLES`] run on the full Harness plane, so
-    /// they see project skills, Harness MCP, and plugin tools. All other
-    /// bundle agents stay clamped to [`Self::InternalPublic`].
+    /// The compiled-in `hya-bare` and trusted first-party bundles declaring
+    /// `tool_plane: full` run on the full Harness plane, so they see project
+    /// skills, Harness MCP, and plugin tools. All other bundle agents stay
+    /// clamped to [`Self::InternalPublic`].
     #[must_use]
-    pub fn for_origin(origin: &AgentOrigin<'_>) -> Self {
-        match origin {
-            AgentOrigin::Builtin => Self::Full,
-            AgentOrigin::Bundle { bundle_id }
-                if hya_bundle::FULL_PLANE_BUNDLES.contains(bundle_id) =>
-            {
-                Self::Full
-            }
-            AgentOrigin::Bundle { .. } => Self::InternalPublic,
+    pub fn for_bundle(bundle: Option<&hya_bundle::Bundle>) -> Self {
+        match bundle {
+            None => Self::Full,
+            Some(bundle) if hya_bundle::grants_full_tool_plane(bundle) => Self::Full,
+            Some(_) => Self::InternalPublic,
         }
     }
 
@@ -163,13 +162,12 @@ impl TurnBinding {
             return Ok(selection.policy.clone());
         }
         let definition = self.snapshot.catalog.require(stable_id)?;
-        let plane = AgentToolPlane::for_origin(&definition.origin);
         let bundle_id = definition.origin.bundle_id().map(str::to_string);
         // `hya-bare` owns no bundle: the default view, no hooks, no advertising.
-        let (resource_view, hook_refs, advertise) = match bundle_id.as_deref() {
-            None => Default::default(),
+        let (owner_bundle, resource_view, hook_refs, advertise) = match bundle_id.as_deref() {
+            None => (None, ResourceView::default(), Vec::new(), Vec::new()),
             Some(id) => {
-                let (_, agent) = self
+                let (bundle_id_ref, agent) = self
                     .snapshot
                     .catalog
                     .bundles()
@@ -177,13 +175,23 @@ impl TurnBinding {
                     .ok_or_else(|| BundleError::UnknownAgentId {
                         agent_id: format!("{id}/{stable_id}"),
                     })?;
+                let bundle = self
+                    .snapshot
+                    .catalog
+                    .bundles()
+                    .bundles()
+                    .iter()
+                    .find(|b| b.identity().id == bundle_id_ref)
+                    .map(Arc::as_ref);
                 (
+                    bundle,
                     agent.resource_view.clone(),
                     agent.hook_refs.clone(),
                     agent.advertise.clone(),
                 )
             }
         };
+        let plane = AgentToolPlane::for_bundle(owner_bundle);
         // Spawn rights are the effective (installed) spawn set: a built-in with
         // the ordinary scope, or a bundle `can_spawn` naming an installed agent.
         let spawn_rights = self
@@ -774,6 +782,13 @@ impl CompiledResourceView {
 
     pub(crate) fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.schemas.clone()
+    }
+
+    /// Whether this compiled view includes at least one tool with `permission`.
+    pub(crate) fn has_tool_permission(&self, permission: ToolPermission) -> bool {
+        self.tools
+            .values()
+            .any(|resolved| resolved.permission == permission)
     }
 
     pub(crate) fn resolve_tool(&self, name: &str) -> Option<ResolvedTool> {

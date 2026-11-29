@@ -2,7 +2,9 @@
 
 pub use hya_workflow_core::*;
 
-hya_runtime_abi::export_native_bundle_v2!(|out| { hya_workflow_core::register_bundle(out) });
+hya_runtime_abi::export_native_bundle_v2!(|ctx, out| {
+    hya_workflow_core::register_bundle_with_runtime(ctx.runtime(), out)
+});
 
 #[cfg(test)]
 mod tests {

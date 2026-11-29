@@ -1,8 +1,12 @@
 //! OAuth helpers shared by the Codex and Grok login flows.
 
-use std::time::Duration;
+use hya_provider::{OAuthError, OAuthHttpClient};
 
-use hya_provider::OAuthError;
+/// Maximum characters preserved from an upstream OAuth JSON error description.
+pub const MAX_OAUTH_ERROR_DETAIL_CHARS: usize = 160;
+
+/// Maximum characters preserved for a structured OAuth error code.
+const MAX_OAUTH_ERROR_CODE_CHARS: usize = 64;
 
 /// Format an RFC3339 UTC expiry from `expires_in` seconds.
 ///
@@ -80,40 +84,131 @@ pub fn open_browser(url: &str) {
     }
 }
 
-/// Shared form POST helper for OAuth endpoints.
+/// Sanitize a structured OAuth error code (`invalid_grant`, `access_denied`, …).
+///
+/// Non-code strings (whitespace, control chars, markup, overlong text) collapse
+/// to `"unknown_error"` so arbitrary upstream payloads cannot masquerade as
+/// structured codes.
+#[must_use]
+pub fn sanitize_error_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_OAUTH_ERROR_CODE_CHARS
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return "unknown_error".to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Normalize and bound an upstream OAuth error description: strips control
+/// characters, collapses whitespace, and caps length at
+/// [`MAX_OAUTH_ERROR_DETAIL_CHARS`].
+#[must_use]
+pub fn sanitize_error_detail(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= MAX_OAUTH_ERROR_DETAIL_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    let trimmed = out.trim_end();
+    if truncated {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format a bounded, sanitized upstream OAuth HTTP error without reflecting raw
+/// non-JSON response bodies verbatim.
+#[must_use]
+pub fn format_upstream_error(status: u16, body: &str) -> String {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return format!("HTTP {status}: non_json_response");
+    };
+    let code = json
+        .pointer("/error/code")
+        .and_then(|v| v.as_str())
+        .or_else(|| json_str(&json, "error"))
+        .map(sanitize_error_code)
+        .unwrap_or_else(|| "unknown_error".to_string());
+    let detail = json
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .or_else(|| json_str(&json, "error_description"))
+        .map(sanitize_error_detail)
+        .filter(|s| !s.is_empty());
+    match detail {
+        Some(detail) => format!("HTTP {status}: {code}: {detail}"),
+        None => format!("HTTP {status}: {code}"),
+    }
+}
+
+/// Shared form POST helper for OAuth endpoints over the host [`OAuthHttpClient`].
 pub async fn post_form(
-    client: &reqwest::Client,
+    client: &dyn OAuthHttpClient,
     url: &str,
     form: &[(&str, &str)],
 ) -> Result<serde_json::Value, OAuthError> {
-    let resp = client
-        .post(url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .form(form)
-        .send()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .unwrap_or_else(|_| serde_json::json!({ "error": "non_json", "error_description": body }));
-    if status.is_success() {
-        return Ok(json);
+    let owned_form: Vec<(String, String)> = form
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let resp = client.post_form(url, &owned_form).await?;
+    if (200..300).contains(&resp.status) {
+        return serde_json::from_str(&resp.body).map_err(|_| {
+            OAuthError::Protocol(format!(
+                "{url} returned HTTP {}: non_json_response",
+                resp.status
+            ))
+        });
     }
-    let error = json
-        .get("error")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown_error");
-    let description = json
-        .get("error_description")
-        .and_then(|v| v.as_str())
-        .unwrap_or(body.as_str());
     Err(OAuthError::Protocol(format!(
-        "{url} returned {status}: {error}: {description}"
+        "{url} returned {}",
+        format_upstream_error(resp.status, &resp.body)
+    )))
+}
+
+/// Shared JSON POST helper for OAuth endpoints over the host [`OAuthHttpClient`].
+pub async fn post_json(
+    client: &dyn OAuthHttpClient,
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, OAuthError> {
+    let resp = client.post_json(url, body).await?;
+    if (200..300).contains(&resp.status) {
+        return serde_json::from_str(&resp.body).map_err(|_| {
+            OAuthError::Protocol(format!(
+                "{url} returned HTTP {}: non_json_response",
+                resp.status
+            ))
+        });
+    }
+    Err(OAuthError::Protocol(format!(
+        "{url} returned {}",
+        format_upstream_error(resp.status, &resp.body)
     )))
 }
 
@@ -121,18 +216,6 @@ pub async fn post_form(
 #[must_use]
 pub fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(|v| v.as_str())
-}
-
-/// HTTP client of the OAuth endpoints: 30 s timeout, no redirects.
-///
-/// # Errors
-/// [`OAuthError::Network`] when the client cannot be built.
-pub fn http_client() -> Result<reqwest::Client, OAuthError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| OAuthError::Network(e.to_string()))
 }
 
 #[cfg(test)]
@@ -149,5 +232,38 @@ mod tests {
         let jwt = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
         let expires = expires_at_from_jwt(&jwt).unwrap();
         assert!(expires.starts_with("2030-01-01"));
+    }
+
+    #[test]
+    fn upstream_error_never_reflects_raw_non_json_and_bounds_descriptions() {
+        let raw_html = "<html><body>Set-Cookie: session=super-secret-value</body></html>";
+        let formatted = format_upstream_error(502, raw_html);
+        assert_eq!(formatted, "HTTP 502: non_json_response");
+        assert!(!formatted.contains("super-secret-value"));
+
+        let huge_desc = format!("line1\n\x1b[31mline2 {}", "x".repeat(500));
+        let json_body = serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": huge_desc,
+        })
+        .to_string();
+        let formatted = format_upstream_error(400, &json_body);
+        assert!(
+            formatted.starts_with("HTTP 400: invalid_grant: line1"),
+            "{formatted}"
+        );
+        assert!(formatted.ends_with("..."), "{formatted}");
+        assert!(!formatted.contains('\n'), "{formatted}");
+        assert!(!formatted.contains('\x1b'), "{formatted}");
+        assert!(formatted.len() < 220, "len={}", formatted.len());
+
+        let bad_code = serde_json::json!({
+            "error": "not a code <script>alert(1)</script>"
+        })
+        .to_string();
+        assert_eq!(
+            format_upstream_error(400, &bad_code),
+            "HTTP 400: unknown_error"
+        );
     }
 }

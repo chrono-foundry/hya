@@ -308,6 +308,55 @@ impl Harness {
         Self::compose(dir, None, Vec::new(), prompt.into(), &[]).await
     }
 
+    pub async fn without_channels() -> Self {
+        let dir = std::env::temp_dir().join(format!("hya-m4-{}", SessionId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = SessionStore::connect(dir.join("events.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let provider = Arc::new(ScriptedProvider::default());
+        let agent = AgentSpec {
+            name: AgentName::new("hya-main"),
+            model: ModelRef::new("fake"),
+            system_prompt: "Lifecycle harness".into(),
+            workdir: dir.clone(),
+            reasoning: None,
+        };
+        let built = build_session_engine_pure(
+            store,
+            ProviderRouter::new().with(provider.clone()),
+            &agent,
+            BTreeMap::new(),
+            Vec::new(),
+            (
+                InvocationPolicy::default().with_model(PermissionModel::Danger),
+                super::settings_without_channels(),
+            ),
+        )
+        .await
+        .unwrap();
+        let engine = built.engine();
+        let root = engine
+            .create(CreateSession {
+                parent: None,
+                agent: agent.name.clone(),
+                model: agent.model.clone(),
+                workdir: dir.to_string_lossy().into_owned(),
+                project: None,
+                kind: hya_proto::SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        Self {
+            built,
+            engine,
+            provider,
+            agent,
+            root,
+            dir,
+        }
+    }
+
     async fn compose(
         dir: PathBuf,
         root: Option<SessionId>,
@@ -375,7 +424,7 @@ impl Harness {
             if !can_spawn.is_empty() {
                 manifest.push_str(&format!("    can_spawn: [{}]\n", can_spawn.join(", ")));
             }
-            let package = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+            let package = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
                 format!("hya/multi-agent-tests-{id}"),
                 vec![
                     hya_bundle::SourceFile::new(
@@ -400,7 +449,7 @@ impl Harness {
             .bundle_catalog()
             .bundles()
             .iter()
-            .map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id).unwrap())
+            .filter_map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id).ok())
             .collect();
         verified.extend(packages.iter());
         let catalog = hya_engine::AgentCatalog::new(Arc::new(
@@ -833,7 +882,7 @@ pub async fn install_sidecar_bundle() {
     let control =
         PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()).join("m4-sidecar-control.json");
     let control = serde_json::to_string(&control.to_string_lossy()).unwrap();
-    let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+    let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
         "m4-sidecar",
         vec![
             hya_bundle::SourceFile::new(
@@ -874,8 +923,24 @@ async function controlProcess() {
     socket.once("error", reject);
   });
   socket.write(JSON.stringify({ role: "main", pid: process.pid, path: import.meta.url }) + "\n");
-  socket.on("data", () => process.exit(17));
+  let readyResolve;
+  const readyPromise = config.hold_ready ? new Promise((resolve) => { readyResolve = resolve; }) : Promise.resolve();
+  let buf = "";
+  socket.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    for (const line of buf.split("\n")) {
+      const cmd = line.trim();
+      if (cmd === "release" && readyResolve) {
+        readyResolve();
+        readyResolve = undefined;
+      } else if (cmd === "die") {
+        process.exit(17);
+      }
+    }
+    buf = buf.slice(buf.lastIndexOf("\n") + 1);
+  });
   socket.on("end", () => process.exit(0));
+  await readyPromise;
 }
 export default {
   id: "runtime",
@@ -953,8 +1018,17 @@ pub struct SidecarControl {
 
 impl SidecarControl {
     pub async fn new() -> Self {
+        Self::new_with_hold_ready(false).await
+    }
+
+    pub async fn new_holding_ready() -> Self {
+        Self::new_with_hold_ready(true).await
+    }
+
+    async fn new_with_hold_ready(hold_ready: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = json!({"port": listener.local_addr().unwrap().port()});
+        let config =
+            json!({"port": listener.local_addr().unwrap().port(), "hold_ready": hold_ready});
         let path = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
             .join("m4-sidecar-control.json");
         std::fs::write(path, config.to_string()).unwrap();
@@ -963,6 +1037,16 @@ impl SidecarControl {
             sockets: Vec::new(),
             greetings: Vec::new(),
         }
+    }
+
+    pub async fn release_ready(&mut self) {
+        use tokio::io::AsyncWriteExt;
+        let (_, socket) = self
+            .sockets
+            .iter_mut()
+            .find(|(role, _)| role == "main")
+            .expect("no main sidecar socket connected");
+        socket.write_all(b"release\n").await.unwrap();
     }
 
     pub async fn started(&mut self) {
@@ -1098,7 +1182,7 @@ pub async fn crashed_team_in(module: &str, test: &str) -> Harness {
 pub async fn install_sidecar_probe_bundle() {
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
     let data = serde_json::to_string(&data.to_string_lossy()).unwrap();
-    let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+    let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
         "m4-sidecar-probe",
         vec![
             hya_bundle::SourceFile::new(
@@ -1153,8 +1237,24 @@ async function controlProcess() {
     socket.once("error", reject);
   });
   socket.write(JSON.stringify({ role: "main", pid: process.pid, path: import.meta.url }) + "\n");
-  socket.on("data", () => process.exit(17));
+  let readyResolve;
+  const readyPromise = config.hold_ready ? new Promise((resolve) => { readyResolve = resolve; }) : Promise.resolve();
+  let buf = "";
+  socket.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    for (const line of buf.split("\n")) {
+      const cmd = line.trim();
+      if (cmd === "release" && readyResolve) {
+        readyResolve();
+        readyResolve = undefined;
+      } else if (cmd === "die") {
+        process.exit(17);
+      }
+    }
+    buf = buf.slice(buf.lastIndexOf("\n") + 1);
+  });
   socket.on("end", () => process.exit(0));
+  await readyPromise;
 }
 export default {
   id: "runtime",

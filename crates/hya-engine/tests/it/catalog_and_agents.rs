@@ -26,8 +26,9 @@ use futures::stream;
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleError, BundleIdentity, BundleSource, ExportKind,
     HandoffPolicy, ModelPolicy, PreparedAgent, PreparedCatalog, PreparedResource, ResourceView,
-    SourceFile, prepare_package,
+    SourceFile,
 };
+use hya_bundle_prepare::prepare_package;
 use hya_engine::hooks::{
     NativeChatParamsInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome,
@@ -114,6 +115,7 @@ fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResour
         requires: Vec::new(),
         default_agent: None,
         overrides: None,
+        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
     }
 }
 
@@ -455,7 +457,7 @@ impl RuntimeCatalogRefresh for FnRefresh {
 
 #[test]
 fn core_agents_bundle_and_roster_invariants() {
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").unwrap();
+    let multi_agent = support::first_party_bundle("hya/multi-agent");
     let multi_agent_ids: Vec<_> = multi_agent.bundles()[0]
         .agents()
         .iter()
@@ -605,10 +607,7 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
         a.can_spawn = spawn.iter().map(|s| AgentName::new(*s)).collect();
         make_bundle(bid, a, vec![])
     };
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let cat = catalog_from_bundles(&[
         multi_agent,
         sub("acme/zeta", "acme-zeta", &[]),
@@ -766,10 +765,7 @@ fn agent_catalog_private_and_first_party_agent_runs() {
         a.can_spawn = spawn.iter().map(|s| AgentName::new(*s)).collect();
         make_bundle(bid, a, vec![])
     };
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let cat = catalog_from_bundles(&[
         multi_agent,
         mk("acme/helper", "acme-helper", true, &[]),
@@ -833,7 +829,7 @@ fn agent_catalog_private_and_first_party_agent_runs() {
     );
 
     for bundle_id in ["hya/goal", "hya/workflow"] {
-        let prepared = hya_bundle::first_party_bundle(bundle_id).unwrap();
+        let prepared = support::first_party_bundle(bundle_id);
         let fp_cat = catalog_from_verified(&[prepared]);
         let agents = prepared.bundles()[0].agents();
         assert!(!agents.is_empty());
@@ -963,10 +959,7 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
     let provider = RecordingProvider::new();
     let mut base_a = prep_agent("base");
     base_a.prompt = Some("base prompt".into());
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let engine = eng_with(
         catalog_from_bundles(&[multi_agent, make_bundle("hya/test-base", base_a, vec![])]),
         provider.clone(),
@@ -1015,7 +1008,13 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
     );
     assert!(provider.requests().is_empty());
 
-    // Continuing both original and forked sessions falls back durably to hya-task.
+    // Continuing both original and forked sessions falls back durably to the catalog default agent.
+    let expected_fallback = engine
+        .bind_runtime(dir.path())
+        .unwrap()
+        .agent_catalog()
+        .default_agent_id()
+        .to_string();
     engine
         .admit_user_prompt(forked, "fork continue".into())
         .await
@@ -1036,10 +1035,10 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
                 .agent
                 .as_ref()
                 .map(AgentName::as_str),
-            Some(hya_engine::TASK_AGENT_ID)
+            Some(expected_fallback.as_str())
         );
         let events = engine.replay(sess).await.unwrap();
-        assert!(events.iter().any(|e| matches!(&e.event, Event::AgentSwitched { agent, .. } if agent.as_str() == hya_engine::TASK_AGENT_ID)));
+        assert!(events.iter().any(|e| matches!(&e.event, Event::AgentSwitched { agent, .. } if agent.as_str() == expected_fallback)));
         assert!(events.iter().any(|e| matches!(&e.event, Event::SessionCreated { agent, .. } if agent.as_str() == HISTORICAL)));
     }
 }
@@ -1633,10 +1632,7 @@ async fn agent_model_configuration_session_override_and_model_selection() {
 
     // Pre-session configuration + root-scoped override replay/isolation/immutability/precedence.
     let provider = RecordingProvider::new();
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let engine = eng_with(catalog_from_bundles(&[multi_agent]), provider.clone()).await;
     engine
         .runtime_registry()
@@ -3311,7 +3307,7 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
     );
     assert_eq!(c_a.load(Ordering::SeqCst), 1);
 
-    // Part B: run_turn and run_user_tool_call each refresh once at entry.
+    // Part B: run_turn and run_claimed_shell each refresh once at entry.
     let c_turn = Arc::new(AtomicUsize::new(0));
     let eng_t = eng_with(
         builtin_only_catalog(),
@@ -3738,10 +3734,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
         RecordingProvider::new().with_first_tools(false, &[("marker", json!({}))]),
         Arc::new(AtomicUsize::new(0)),
     );
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let em = engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(pm.clone())),
         Arc::new(local_runtime(tools_m, catalog_from_bundles(&[multi_agent]))),
@@ -4038,10 +4031,7 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
     let mut exp = prep_agent("bundle-explorer");
     exp.prompt = Some(BUNDLE_PROMPT.into());
     let provider = RecordingProvider::new();
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")
-        .unwrap()
-        .bundles()[0]
-        .clone();
+    let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
     let engine = eng_with(
         catalog_from_bundles(&[
             multi_agent,
@@ -4052,7 +4042,7 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
     )
     .await;
 
-    // 1. Missing definition continues as hya-task.
+    // 1. Missing definition continues as the catalog's default agent (`hya-main`).
     let ghost = create_root_session(&engine, "ghost", "session-model", dir.path()).await;
     prompt_turn(
         &engine,
@@ -4071,14 +4061,14 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
             .agent
             .as_ref()
             .map(AgentName::as_str),
-        Some("hya-task")
+        Some("hya-main")
     );
     assert!(
         provider.requests()[0]
             .system
             .as_deref()
             .unwrap()
-            .contains("You are hya-task")
+            .contains("You are hya-main")
     );
 
     // 2. prompt=None preserves composed base + AGENTS marker and uses session-model.
@@ -4524,6 +4514,7 @@ async fn root_sidecar_activation_hooks_observe_events_and_fence_transport_loss()
         ),
         (1, 1, 0)
     );
+    eng_ok.flush_event_observers().await;
     let seq: Vec<&str> = observed
         .lock()
         .unwrap()

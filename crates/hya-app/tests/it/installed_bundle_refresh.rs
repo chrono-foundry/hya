@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hya_app::bundle_registry::{
     BundleInstallCandidate, BundleInstallOutcome, BundleRegistry, NamespaceInstallPolicy,
 };
-use hya_bundle::{BundleSource, SourceFile, prepare_package};
+use hya_bundle::{BundleSource, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_engine::{
     EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
 };
@@ -71,6 +72,7 @@ async fn install(
 /// its prepared document instead.
 #[test]
 fn first_party_catalog_set_is_every_enabled_bundle_with_runtime_content() {
+    hya_bundle_prepare::install_source_preparer();
     let ids = |selection: &hya_bundle::BuiltinBundleSelection| {
         hya_app::first_party_catalogs_for(selection)
             .unwrap()
@@ -112,6 +114,7 @@ fn first_party_catalog_set_is_every_enabled_bundle_with_runtime_content() {
 
 #[tokio::test]
 async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
+    hya_bundle_prepare::install_source_preparer();
     let runtime = Arc::new(RuntimeRegistry::new(
         hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
             .unwrap(),
@@ -258,6 +261,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
 
 #[tokio::test]
 async fn installed_goal_loop_override_uninstall_restores_first_party_prompt() {
+    hya_bundle_prepare::install_source_preparer();
     let runtime = Arc::new(RuntimeRegistry::new(
         hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
             .unwrap(),
@@ -318,6 +322,7 @@ async fn installed_goal_loop_override_uninstall_restores_first_party_prompt() {
 
 #[tokio::test]
 async fn process_tools_and_retained_hooks_survive_uninstall() {
+    hya_bundle_prepare::install_source_preparer();
     let root = temp_path("process-root");
     std::fs::create_dir_all(&root).unwrap();
     let registry_path = root.join("registry.db");
@@ -395,6 +400,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn failed_process_start_and_old_format_retain_healthy_sources() {
+    hya_bundle_prepare::install_source_preparer();
     // 1. Failed replacement process retains prior healthy process source while publishing peers.
     let root = temp_path("failed-process-root");
     std::fs::create_dir_all(&root).unwrap();
@@ -562,6 +568,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
 
 #[tokio::test]
 async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
+    hya_bundle_prepare::install_source_preparer();
     let root = temp_path("config-restart-root");
     std::fs::create_dir_all(&root).unwrap();
     let registry_path = root.join("registry.db");

@@ -232,6 +232,7 @@ pub async fn run(
     db: String,
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
+    crate::install_source_preparer();
     match command {
         BundleCommand::Install {
             package,

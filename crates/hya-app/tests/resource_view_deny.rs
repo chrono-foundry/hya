@@ -9,7 +9,8 @@
 use std::path::PathBuf;
 
 use hya_app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
-use hya_bundle::{BuiltinBundleSelection, BundleError, BundleSource, SourceFile, prepare_package};
+use hya_bundle::{BuiltinBundleSelection, BundleError, BundleSource, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_engine::{RuntimeCatalogRefresh, RuntimeRegistry};
 use hya_proto::SessionId;
 
@@ -41,6 +42,7 @@ async fn install(registry: &BundleRegistry, id: &str, manifest: &str, files: &[&
 
 #[tokio::test]
 async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
+    hya_bundle_prepare::install_source_preparer();
     // `hya/multi-agent`'s roster without `hya/coding-extras` (`apply_patch`)
     // and with no tool library loaded: only the standard tools register.
     let selection = BuiltinBundleSelection {

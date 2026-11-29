@@ -24,6 +24,44 @@ struct LoadedProjectBundle {
     content_digest: u64,
 }
 
+/// Enumerate immediate non-symlink bundle directories under `dir` (sorted).
+///
+/// A missing `dir` (`NotFound`) returns an empty list; any other I/O error
+/// (such as permission denied or non-directory path) is propagated rather than
+/// swallowed. Symlink entries directly under `dir` are rejected to prevent
+/// traversal outside `.hya/bundles`.
+///
+/// # Errors
+/// Returns [`ProjectBundleError::Io`] on filesystem failure or
+/// [`ProjectBundleError::Bundle`] (`InvalidSourcePath`) on symlink entries.
+pub fn list_project_bundle_dirs(dir: &Path) -> Result<Vec<PathBuf>, ProjectBundleError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(ProjectBundleError::io(dir, &error)),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| ProjectBundleError::io(dir, &error))?
+            .path();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| ProjectBundleError::io(&path, &error))?;
+        if metadata.file_type().is_symlink() {
+            return Err(BundleError::InvalidSourcePath {
+                source_name: dir.display().to_string(),
+                path: path.display().to_string(),
+            }
+            .into());
+        }
+        if metadata.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
 /// Load every project bundle under `dir` (one immediate subdirectory per
 /// bundle, containing `bundle.yaml` or `bundle.hya.md`).
 ///
@@ -44,26 +82,20 @@ pub fn load_project_bundles(dir: &Path) -> Result<(Vec<PreparedCatalog>, u64), P
 pub(crate) fn load_project_bundle_dirs(
     dir: &Path,
 ) -> Result<(Vec<(PreparedCatalog, PathBuf)>, u64), ProjectBundleError> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
-        Err(error) => return Err(ProjectBundleError::io(dir, &error)),
-    };
+    let bundle_dirs = list_project_bundle_dirs(dir)?;
+    if bundle_dirs.is_empty() && !dir.exists() {
+        return Ok((Vec::new(), 0));
+    }
     let mut loaded: BTreeMap<String, LoadedProjectBundle> = BTreeMap::new();
-    for entry in entries {
-        let bundle_dir = entry
-            .map_err(|error| ProjectBundleError::io(dir, &error))?
-            .path();
-        if !bundle_dir.is_dir() {
-            continue;
-        }
+    for bundle_dir in bundle_dirs {
         let source = directory_source(&bundle_dir)?.ok_or_else(|| {
             BundleRegistryError::BundleRegistryData(format!(
                 "project bundle {} has no bundle.yaml or bundle.hya.md",
                 bundle_dir.display()
             ))
         })?;
-        let prepared = hya_bundle::prepare_package(source)?;
+        let content_digest = source_digest(&source);
+        let prepared = hya_bundle::prepare_source_via_hook(source)?;
         let [bundle] = prepared.bundles() else {
             return Err(BundleRegistryError::BundleRegistryData(format!(
                 "project bundle {} must prepare to exactly one bundle",
@@ -72,7 +104,6 @@ pub(crate) fn load_project_bundle_dirs(
             .into());
         };
         let identity = format!("{}@{}", bundle.identity().id, bundle.identity().version);
-        let content_digest = directory_digest(&bundle_dir)?;
         loaded.insert(
             identity,
             LoadedProjectBundle {
@@ -178,25 +209,13 @@ pub(crate) fn project_roots_digest(roots: &[PathBuf], hasher: &mut sha2::Sha256)
         hasher.update(b"root\0");
         hasher.update(root.as_os_str().as_encoded_bytes());
         let bundle_root = root_bundles_dir(root);
-        let entries = match std::fs::read_dir(&bundle_root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+        let dirs = match list_project_bundle_dirs(&bundle_root) {
+            Ok(dirs) => dirs,
             Err(error) => {
                 hasher.update(error.to_string());
                 continue;
             }
         };
-        let mut dirs = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(entry) if entry.path().is_dir() => dirs.push(entry.path()),
-                Ok(_) => {}
-                Err(error) => {
-                    hasher.update(error.to_string());
-                }
-            }
-        }
-        dirs.sort();
         for dir in dirs {
             hasher.update(b"bundle\0");
             hasher.update(dir.as_os_str().as_encoded_bytes());
@@ -225,11 +244,26 @@ pub(crate) fn project_roots_digest(roots: &[PathBuf], hasher: &mut sha2::Sha256)
 /// user-owned `config.yml` and its lock/temporary siblings. Returns `None`
 /// when the directory carries no manifest at its root.
 ///
+/// Rejects any symlink inside `dir` (and verifies canonical containment inside
+/// `dir`) so project bundles can never read files outside `.hya/bundles`.
+///
 /// # Errors
-/// A directory or file below `dir` cannot be read.
+/// A directory or file below `dir` cannot be read, or contains a symlink /
+/// path escaping `dir`.
 pub fn directory_source(dir: &Path) -> Result<Option<BundleSource>, ProjectBundleError> {
+    let root_meta =
+        std::fs::symlink_metadata(dir).map_err(|error| ProjectBundleError::io(dir, &error))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(BundleError::InvalidSourcePath {
+            source_name: dir.display().to_string(),
+            path: dir.display().to_string(),
+        }
+        .into());
+    }
+    let canonical_root =
+        std::fs::canonicalize(dir).map_err(|error| ProjectBundleError::io(dir, &error))?;
     let mut files = Vec::new();
-    collect_files(dir, dir, &mut files)?;
+    collect_files(dir, &canonical_root, dir, &mut files)?;
     let has_manifest = files
         .iter()
         .any(|(path, _)| path == "bundle.yaml" || path == "bundle.hya.md");
@@ -248,6 +282,7 @@ pub fn directory_source(dir: &Path) -> Result<Option<BundleSource>, ProjectBundl
 
 fn collect_files(
     root: &Path,
+    canonical_root: &Path,
     dir: &Path,
     files: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), ProjectBundleError> {
@@ -256,9 +291,27 @@ fn collect_files(
         let path = entry
             .map_err(|error| ProjectBundleError::io(dir, &error))?
             .path();
-        if path.is_dir() {
-            collect_files(root, &path, files)?;
-        } else if path.is_file()
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| ProjectBundleError::io(&path, &error))?;
+        if metadata.file_type().is_symlink() {
+            return Err(BundleError::InvalidSourcePath {
+                source_name: root.display().to_string(),
+                path: path.display().to_string(),
+            }
+            .into());
+        }
+        let canonical_path =
+            std::fs::canonicalize(&path).map_err(|error| ProjectBundleError::io(&path, &error))?;
+        if !canonical_path.starts_with(canonical_root) {
+            return Err(BundleError::InvalidSourcePath {
+                source_name: root.display().to_string(),
+                path: path.display().to_string(),
+            }
+            .into());
+        }
+        if metadata.is_dir() {
+            collect_files(root, canonical_root, &path, files)?;
+        } else if metadata.is_file()
             && let Ok(relative) = path.strip_prefix(root)
         {
             let keyed = relative
@@ -277,11 +330,32 @@ fn collect_files(
     Ok(())
 }
 
+/// Stable digest of a sorted [`BundleSource`].
+fn source_digest(source: &BundleSource) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for file in source.files() {
+        file.path().hash(&mut hasher);
+        file.bytes().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Stable digest of every bundle file below `dir` (sorted relative path +
 /// bytes); the bundle's `config.yml` is excluded like in [`directory_source`].
 pub(crate) fn directory_digest(dir: &Path) -> Result<u64, ProjectBundleError> {
+    let root_meta =
+        std::fs::symlink_metadata(dir).map_err(|error| ProjectBundleError::io(dir, &error))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(BundleError::InvalidSourcePath {
+            source_name: dir.display().to_string(),
+            path: dir.display().to_string(),
+        }
+        .into());
+    }
+    let canonical_root =
+        std::fs::canonicalize(dir).map_err(|error| ProjectBundleError::io(dir, &error))?;
     let mut files = Vec::new();
-    collect_files(dir, dir, &mut files)?;
+    collect_files(dir, &canonical_root, dir, &mut files)?;
     files.sort_by(|left, right| left.0.cmp(&right.0));
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (path, bytes) in &files {

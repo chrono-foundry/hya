@@ -165,16 +165,14 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 | Tool | Hidden Alias | Default permission | What it does |
 | --- | --- | --- | --- |
-| `webfetch` | `fetch` | Ask | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (up to 5 MiB, default 30s timeout capped at 120s). |
-| `websearch` | `search` | Ask | Search the web via Exa (default, no key required) or Parallel. |
+| `webfetch` | `fetch` | Ask | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (up to 5 MiB, default 30s timeout capped at 120s). Blocks loopback, link-local/IMDS, and RFC 1918 / ULA private IPs by default (including DNS resolution and every HTTP redirect hop), re-checks `Action::WebFetch` permission on cross-origin redirects, scrubs URLs from transport errors, and honors cancellation during I/O. |
+| `websearch` | `search` | Ask | Search the web via Exa (`x-api-key` header, default, no key required) or Parallel (`Authorization: Bearer` header). Caps response bodies at 5 MiB, disables redirects, scrubs secrets/URLs from transport errors, and honors cancellation during I/O. |
 
 - **Per-bundle configuration (`~/.config/hya/bundles/hya%2Fnetwork/config.yml`, see `bundles/builtin/network/config.example.yml`):**
   ```yaml
   webfetch:
     enabled: true
-    max_response_bytes: 5242880
-    default_timeout_secs: 30
-    max_timeout_secs: 120
+    allow_private_networks: false   # fail-closed SSRF protection (default)
   websearch:
     enabled: true
     provider: exa          # exa | parallel

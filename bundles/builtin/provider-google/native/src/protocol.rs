@@ -319,7 +319,7 @@ impl Protocol for GoogleProtocol {
         _model: Option<&str>,
     ) -> Vec<RequestHeader> {
         credential
-            .map(|credential| RequestHeader::new("x-goog-api-key", &credential.token, true))
+            .map(|credential| RequestHeader::new("x-goog-api-key", credential.token(), true))
             .into_iter()
             .collect()
     }

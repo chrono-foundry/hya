@@ -70,6 +70,7 @@ pub use server::{Server, build};
 pub use state::AppState;
 pub(crate) use state::ServerState;
 pub use streams::{ShutdownReason, StreamShutdown};
+pub use support::command_catalog::{BundleCommandTemplate, commands_from_bundles};
 pub use v2::V2Grpc;
 
 /// Largest `CreateTurn` HTTP JSON body the server reads: room for the 20 MiB

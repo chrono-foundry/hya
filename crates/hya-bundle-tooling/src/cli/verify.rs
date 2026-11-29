@@ -5,7 +5,8 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use hya_app::bundle_registry::NamespaceInstallPolicy;
-use hya_bundle::{BundleSource, inspect_public_package, prepare_package};
+use hya_bundle::{BundleSource, inspect_public_package};
+use hya_bundle_prepare::prepare_package;
 
 use super::install::{action_label, preview_install, report_self_check};
 use super::smoke::run_protocol_smoke;
@@ -67,6 +68,7 @@ pub(super) async fn verify(
     strict: bool,
     protocol_smoke: bool,
 ) -> anyhow::Result<()> {
+    crate::install_source_preparer();
     if package.is_dir() {
         return verify_directory(package, policy, scope, strict, protocol_smoke).await;
     }

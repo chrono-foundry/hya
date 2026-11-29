@@ -61,7 +61,7 @@ mod test_env;
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
 };
-pub use bundle_cli::{CliContribution, cli_contributions};
+pub use bundle_cli::{CliContribution, cli_contributions, invoke_read_only_bundle_api};
 pub use headless::prepare_driver;
 pub use headless_run::run_headless_lead;
 pub use hya_tool::InvocationPolicy;

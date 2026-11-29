@@ -47,6 +47,7 @@ tower-http = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+hya-bundle-prepare = { workspace = true }
 hya-provider = { workspace = true, features = ["test-support"] }
 hya-tool-loader = { workspace = true }
 async-trait = { workspace = true }

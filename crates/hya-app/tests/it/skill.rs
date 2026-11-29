@@ -203,6 +203,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
 
 #[tokio::test]
 async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
+    hya_bundle_prepare::install_source_preparer();
     let _lock = env_lock().await;
     let home = tempdir();
     let workdir = tempdir();
@@ -278,6 +279,7 @@ async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
 
 #[test]
 fn skill_tool_lives_in_core_not_multi_agent_and_registers_in_bare_runtime() {
+    hya_bundle_prepare::install_source_preparer();
     let full = hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
         .unwrap();
     assert_eq!(

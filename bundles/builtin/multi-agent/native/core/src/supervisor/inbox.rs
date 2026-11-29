@@ -2,38 +2,59 @@
 
 use hya_proto::{ActorClaim, SessionId};
 use hya_runtime_abi::HostRuntime;
-use serde::Deserialize;
 
 use super::ending::Ending;
 use super::team::Team;
-use crate::contract::{BIT_FOLLOW_UP, BIT_REPORT, BIT_RESIDENT_MAIL, CHANNEL_POLICY_KEY};
+use crate::contract::{BIT_FOLLOW_UP, BIT_RESIDENT_MAIL, CHANNEL_POLICY_KEY};
 use crate::model::{CHANNELS_BUNDLE_ID, ChannelKind, MailEndpoint, MailMessage, TeamState, scope};
 
 /// A session's channel policy bits as `hya/agent-channels` publishes them.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-pub struct PolicySnapshot {
-    /// Unit leader bits.
-    pub unit_leader: u8,
-    /// Unit member bits.
-    pub unit_member: u8,
-    /// Parent endpoint bits.
-    pub dm_parent: u8,
-    /// Child endpoint bits.
-    pub dm_child: u8,
+pub use crate::contract::ChannelPolicySnapshot as PolicySnapshot;
+
+/// Result of reading a session's channel policy snapshot from transient state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyState {
+    /// `hya/agent-channels` published a valid policy snapshot.
+    Snapshot(PolicySnapshot),
+    /// No snapshot is stored (e.g. `hya/agent-channels` is disabled or has not
+    /// published a snapshot for this session yet).
+    Absent,
+    /// Storage failed or the stored snapshot was corrupt/malformed; callers
+    /// must fail closed.
+    Corrupt,
 }
 
-/// The published snapshot of `session`, when `hya/agent-channels` has one.
-pub fn policy(host: &dyn HostRuntime, session: SessionId) -> Option<PolicySnapshot> {
-    host.bundle_storage()
+/// Read the published policy snapshot of `session`, distinguishing deliberate
+/// absence from storage/decode errors so corrupt policy state fails closed.
+pub fn policy(host: &dyn HostRuntime, session: SessionId) -> PolicyState {
+    match host
+        .bundle_storage()
         .get_transient_state(CHANNELS_BUNDLE_ID, session, CHANNEL_POLICY_KEY)
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_value(value).ok())
+    {
+        Ok(None) => PolicyState::Absent,
+        Ok(Some(value)) => match serde_json::from_value::<PolicySnapshot>(value) {
+            Ok(snapshot) => PolicyState::Snapshot(snapshot),
+            Err(error) => {
+                tracing::warn!(%session, %error, "corrupt channel policy snapshot; failing closed");
+                PolicyState::Corrupt
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%session, %error, "unreadable channel policy state; failing closed");
+            PolicyState::Corrupt
+        }
+    }
 }
 
-/// Whether the policy lets `session` report (the default policy does).
-pub fn report_allowed(policy: Option<PolicySnapshot>) -> bool {
-    policy.is_none_or(|policy| policy.dm_child & BIT_REPORT != 0)
+/// Whether `policy` lets `session` report (allows when deliberately absent,
+/// fails closed on corrupt/unreadable state).
+#[must_use]
+pub const fn report_allowed(policy: PolicyState) -> bool {
+    match policy {
+        PolicyState::Snapshot(snapshot) => snapshot.report_allowed(),
+        PolicyState::Absent => true,
+        PolicyState::Corrupt => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,12 +100,7 @@ fn recipient_role(team: &TeamState, mail: &MailMessage, recipient: &str) -> Opti
 }
 
 /// Whether `mail` wakes `recipient` under `policy`.
-pub fn wakes(
-    team: &TeamState,
-    mail: &MailMessage,
-    recipient: &str,
-    policy: Option<PolicySnapshot>,
-) -> bool {
+pub fn wakes(team: &TeamState, mail: &MailMessage, recipient: &str, policy: PolicyState) -> bool {
     if mail.from == scope::HARNESS_HANDLE {
         return true;
     }
@@ -95,12 +111,16 @@ pub fn wakes(
     if !unit && role == Role::Child {
         return true;
     }
-    let Some(policy) = policy else { return true };
+    let snapshot = match policy {
+        PolicyState::Snapshot(snapshot) => snapshot,
+        PolicyState::Absent => return true,
+        PolicyState::Corrupt => return false,
+    };
     let bits = match role {
-        Role::UnitLeader => policy.unit_leader,
-        Role::UnitMember => policy.unit_member,
-        Role::Parent => policy.dm_parent,
-        Role::Child => policy.dm_child,
+        Role::UnitLeader => snapshot.unit_leader,
+        Role::UnitMember => snapshot.unit_member,
+        Role::Parent => snapshot.dm_parent,
+        Role::Child => snapshot.dm_child,
     };
     bits & BIT_RESIDENT_MAIL != 0 && bits & BIT_FOLLOW_UP != 0
 }
@@ -219,6 +239,7 @@ impl Team {
                 continue;
             };
             let len = team.inbox_len(&handle);
+            slot.observed_inbox_len = slot.observed_inbox_len.max(len);
             let cursor = slot.cursor.max(team.cursor(&handle));
             if team
                 .unread(&handle, cursor)
@@ -268,12 +289,13 @@ impl Team {
     }
 }
 
-/// The `hya/agent-channels` acknowledgement event (same kind and JSON the
-/// core supervisor wrote).
+/// The inbox acknowledgement event emitted under `hya/multi-agent`'s own
+/// namespace (both `hya/multi-agent` and `hya/agent-channels` reducers fold
+/// `mail_consumed` from either bundle for backward compatibility).
 pub fn mail_consumed(root: SessionId, handle: &str, through: u64) -> hya_proto::Event {
     hya_proto::Event::Extension {
         session: root,
-        bundle: CHANNELS_BUNDLE_ID.to_owned(),
+        bundle: crate::model::BUNDLE_ID.to_owned(),
         kind: "mail_consumed".to_owned(),
         payload: serde_json::json!({ "handle": handle, "through": through }),
     }

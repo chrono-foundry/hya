@@ -1,7 +1,7 @@
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
+use hya_tool::git as shared_git;
 use serde::Serialize;
 
 use crate::ApiError;
@@ -22,6 +22,7 @@ struct GitItem {
     code: String,
     status: &'static str,
 }
+
 fn status_name(code: &str) -> &'static str {
     if code.contains('D') {
         "deleted"
@@ -33,6 +34,7 @@ fn status_name(code: &str) -> &'static str {
 }
 
 fn untracked_raw(workdir: &Path, file: &str) -> Result<String, ApiError> {
+    let target = workdir.join(file);
     let output = Command::new("git")
         .arg("-C")
         .arg(workdir)
@@ -40,21 +42,24 @@ fn untracked_raw(workdir: &Path, file: &str) -> Result<String, ApiError> {
         .arg("--no-index")
         .arg("--")
         .arg("/dev/null")
-        .arg(workdir.join(file))
+        .arg(&target)
         .output()
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if matches!(output.status.code(), Some(0) | Some(1)) {
         return String::from_utf8(output.stdout).map_err(|e| ApiError::internal(e.to_string()));
     }
-    Err(ApiError::internal(stderr(&output.stderr)))
+    Err(ApiError::internal(shared_git::format_error(
+        &["diff", "--no-index"],
+        &output,
+    )))
 }
 
 pub(crate) fn branch(workdir: &Path) -> Option<String> {
-    output(workdir, &["branch", "--show-current"])
+    shared_git::output_trimmed_sync(workdir, &["branch", "--show-current"])
 }
 
 pub(crate) fn is_repo(workdir: &Path) -> bool {
-    output(workdir, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
+    shared_git::is_inside_work_tree_sync(workdir)
 }
 
 pub(crate) fn status(workdir: &Path) -> Result<Vec<FileStatus>, ApiError> {
@@ -96,23 +101,8 @@ pub(crate) fn raw_diff(workdir: &Path, paths: &[String]) -> Result<String, ApiEr
 }
 
 pub(crate) fn apply_patch(workdir: &Path, patch: &str) -> Result<(), ()> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .arg("apply")
-        .arg("--whitespace=nowarn")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|_| ())?;
-    let Some(mut stdin) = child.stdin.take() else {
-        return Err(());
-    };
-    stdin.write_all(patch.as_bytes()).map_err(|_| ())?;
-    drop(stdin);
-    child
-        .wait()
+    shared_git::run_sync_with_stdin(workdir, &["apply", "--whitespace=nowarn"], patch.as_bytes())
         .map_err(|_| ())
-        .and_then(|status| status.success().then_some(()).ok_or(()))
 }
 
 fn stats(
@@ -139,47 +129,11 @@ fn parse_usize(value: Option<&str>) -> usize {
 }
 
 fn has_head(workdir: &Path) -> bool {
-    match Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-    {
-        Ok(output) => output.status.success(),
-        Err(_) => false,
-    }
-}
-
-fn output(workdir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(args)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    shared_git::run_sync(workdir, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
 
 fn text(workdir: &Path, args: &[&str]) -> Result<String, ApiError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(args)
-        .output()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    if !output.status.success() {
-        return Err(ApiError::internal(stderr(&output.stderr)));
-    }
-    String::from_utf8(output.stdout).map_err(|e| ApiError::internal(e.to_string()))
-}
-
-fn stderr(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr).into_owned()
+    shared_git::run_sync(workdir, args).map_err(ApiError::internal)
 }
 
 fn line_count(path: &Path) -> Result<usize, ApiError> {

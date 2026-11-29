@@ -385,9 +385,69 @@ impl SessionStore {
         Ok(exists != 0)
     }
 
+    /// Return direct child session ids of `parent` in creation order, using the
+    /// indexed `session.parent_id` column and merging any acknowledged queued
+    /// `SessionCreated` events not yet flushed to SQLite.
+    pub async fn list_child_sessions(
+        &self,
+        parent: SessionId,
+    ) -> Result<Vec<SessionId>, StoreError> {
+        let queued = self
+            .write_queue
+            .as_ref()
+            .map(|q| q.acknowledged_batches())
+            .unwrap_or_default();
+        let rows = self
+            .run_read_bounded("list_child_sessions", async {
+                sqlx::query_scalar::<_, Vec<u8>>(
+                    "SELECT id FROM session WHERE parent_id = ? ORDER BY rowid",
+                )
+                .bind(parent.storage_key())
+                .fetch_all(self.read_pool_checked()?)
+                .await
+                .map_err(StoreError::from)
+            })
+            .await?;
+        let mut children = Vec::with_capacity(rows.len());
+        let mut seen = std::collections::HashSet::with_capacity(rows.len());
+        for raw in rows {
+            let child = decode_session_key(&raw)?;
+            if seen.insert(child) {
+                children.push(child);
+            }
+        }
+        if !queued.is_empty() {
+            for batch in &queued {
+                for (_, envelope, _) in &batch.events {
+                    if let Event::SessionCreated {
+                        session,
+                        parent: Some(created_parent),
+                        ..
+                    } = envelope.event
+                        && created_parent == parent
+                        && seen.insert(session)
+                    {
+                        children.push(session);
+                    }
+                }
+            }
+        }
+        Ok(children)
+    }
+
     /// Delete all state owned by a session and every descendant in one
     /// transaction; returns whether the root itself had event rows.
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, StoreError> {
+        let (deleted, _) = self.delete_session_where(session, None).await?;
+        Ok(deleted)
+    }
+
+    /// Delete all state owned by `session` and every descendant in one
+    /// transaction, returning `(root_existed, deleted_tree_session_ids)`.
+    pub async fn delete_session_tree(
+        &self,
+        session: SessionId,
+    ) -> Result<(bool, Vec<SessionId>), StoreError> {
         self.delete_session_where(session, None).await
     }
 
@@ -402,14 +462,15 @@ impl SessionStore {
         session: SessionId,
         last_seq: EventSeq,
     ) -> Result<bool, StoreError> {
-        self.delete_session_where(session, Some(last_seq)).await
+        let (deleted, _) = self.delete_session_where(session, Some(last_seq)).await?;
+        Ok(deleted)
     }
 
     async fn delete_session_where(
         &self,
         session: SessionId,
         last_seq: Option<EventSeq>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(bool, Vec<SessionId>), StoreError> {
         let key = session.storage_key();
         let mut tx = self.begin_transaction().await?;
         // The event log goes first: its conditional delete is the check (and
@@ -436,7 +497,7 @@ impl SessionStore {
         let deleted = result.rows_affected() > 0;
         if !deleted && last_seq.is_some() {
             tx.rollback().await?;
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         // The root and every descendant, from the materialized `session` tree
         // (`SessionCreated.parent` -> `session.parent_id`). The seed is the
@@ -482,8 +543,8 @@ impl SessionStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.projections.remove_all(sessions);
-        Ok(deleted)
+        self.projections.remove_all(sessions.iter().copied());
+        Ok((deleted, sessions))
     }
 
     /// Fold the session event log into a [`Projection`] via the shared reducer.

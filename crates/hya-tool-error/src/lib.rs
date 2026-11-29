@@ -7,11 +7,12 @@ use thiserror::Error;
 #[doc(hidden)]
 pub const NATIVE_ABI_SOURCE: &[u8] = include_bytes!("lib.rs");
 
-/// Resource operation category used by legacy rules and user-facing asks.
+/// Resource operation category used by permission rules and user-facing asks.
 ///
-/// Serialized lowercase in saved-permission rows (`read`, `edit`, …).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Serialized lowercase in saved-permission rows (`read`, `edit`, …). Bundle-
+/// owned capabilities use [`Action::Custom`] (e.g. `Action::custom("lsp")`),
+/// preserving exact lowercase wire and saved-grant names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Invocation-level native tool subject (generic tool call).
     Tool,
@@ -37,11 +38,73 @@ pub enum Action {
     TodoWrite,
     /// Load a skill by name (`skill`).
     Skill,
-    /// Language-server query; saved rules and config keep the key `lsp`.
-    #[serde(rename = "lsp")]
-    LanguageServer,
     /// Path outside the session workdir trust boundary (never covered by call grant).
     ExternalDirectory,
+    /// Extensible bundle-owned action identifier (e.g. `"lsp"`, `"subagent"`).
+    Custom(String),
+}
+
+impl Action {
+    /// Construct an extensible bundle-owned action identifier (normalized to lowercase).
+    #[must_use]
+    pub fn custom(name: impl Into<String>) -> Self {
+        let name = name.into().to_ascii_lowercase();
+        match name.as_str() {
+            "tool" => Self::Tool,
+            "read" => Self::Read,
+            "edit" => Self::Edit,
+            "glob" => Self::Glob,
+            "grep" => Self::Grep,
+            "bash" => Self::Bash,
+            "task" => Self::Task,
+            "mcp" => Self::Mcp,
+            "webfetch" => Self::WebFetch,
+            "websearch" => Self::WebSearch,
+            "todowrite" => Self::TodoWrite,
+            "skill" => Self::Skill,
+            "externaldirectory" => Self::ExternalDirectory,
+            _ => Self::Custom(name),
+        }
+    }
+
+    /// Canonical lowercase wire and saved-grant identifier for this action.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Tool => "tool",
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Glob => "glob",
+            Self::Grep => "grep",
+            Self::Bash => "bash",
+            Self::Task => "task",
+            Self::Mcp => "mcp",
+            Self::WebFetch => "webfetch",
+            Self::WebSearch => "websearch",
+            Self::TodoWrite => "todowrite",
+            Self::Skill => "skill",
+            Self::ExternalDirectory => "externaldirectory",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+impl Serialize for Action {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Action {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "permission action identifier must not be empty",
+            ));
+        }
+        Ok(Self::custom(raw))
+    }
 }
 
 /// Object of a resource-level permission check.
@@ -164,23 +227,34 @@ mod tests {
     use super::{Action, PermissionError, Resource};
 
     #[test]
-    fn language_server_keeps_its_saved_name_and_denied_text() {
-        assert_eq!(
-            serde_json::to_value(Action::LanguageServer).ok(),
-            Some(serde_json::json!("lsp"))
-        );
-        assert_eq!(
-            serde_json::from_value::<Action>(serde_json::json!("lsp")).ok(),
-            Some(Action::LanguageServer)
-        );
+    fn custom_action_preserves_wire_names_for_bundle_actions() {
+        for name in ["lsp", "subagent"] {
+            let action = Action::custom(name);
+            assert_eq!(
+                serde_json::to_value(&action).ok(),
+                Some(serde_json::json!(name))
+            );
+            assert_eq!(
+                serde_json::from_value::<Action>(serde_json::json!(name)).ok(),
+                Some(action.clone())
+            );
+            assert_eq!(action.as_str(), name);
+        }
+        assert_eq!(Action::custom("read"), Action::Read);
+        assert_eq!(Action::custom("READ"), Action::Read);
+        assert_eq!(Action::custom("LSP"), Action::custom("lsp"));
+        assert_eq!(Action::custom("LSP").as_str(), "lsp");
+        assert_eq!(Action::custom("SubAgent").as_str(), "subagent");
+        assert!(serde_json::from_value::<Action>(serde_json::json!("")).is_err());
+
         let denied = PermissionError::Denied {
-            action: Action::LanguageServer,
+            action: Action::custom("lsp"),
             resource: Resource::Path("src/main.rs".to_string()),
             feedback: Some("not now".to_string()),
         };
         assert_eq!(
             denied.to_string(),
-            "permission denied: LanguageServer on Path(\"src/main.rs\") — user says: not now"
+            "permission denied: Custom(\"lsp\") on Path(\"src/main.rs\") — user says: not now"
         );
     }
 }

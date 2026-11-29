@@ -62,6 +62,7 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
             requires: Vec::new(),
             default_agent: None,
             overrides: None,
+            tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
         })
         .collect::<Vec<_>>();
     let mut bundles = bundles.into_iter().collect::<Vec<_>>();
@@ -87,6 +88,7 @@ pub(crate) fn first_party(ids: &[&str]) -> Vec<Bundle> {
 
 /// The prepared catalog of the first-party package `id`.
 pub(crate) fn first_party_catalog(id: &str) -> &'static hya_bundle::PreparedCatalog {
+    hya_bundle_prepare::install_source_preparer();
     let Ok(catalog) = hya_bundle::first_party_bundle(id) else {
         panic!("first-party {id} must load");
     };

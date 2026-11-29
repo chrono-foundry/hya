@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::{cache, repository};
+
 pub(super) fn reference_entries(config: &Value) -> Option<&Map<String, Value>> {
     config
         .get("references")
@@ -44,11 +46,11 @@ pub(super) fn materialize_git(references: &[Value]) {
         if source.get("type").and_then(Value::as_str) != Some("git") {
             continue;
         }
-        let Some(repository) = source.get("repository").and_then(Value::as_str) else {
+        let Some(repo) = source.get("repository").and_then(Value::as_str) else {
             continue;
         };
-        crate::support::reference_cache::materialize(
-            repository,
+        cache::materialize(
+            repo,
             source.get("branch").and_then(Value::as_str),
             PathBuf::from(path),
         );
@@ -84,23 +86,23 @@ fn local_reference(
 
 fn git_reference(
     name: &str,
-    repository: &str,
+    repo: &str,
     branch: Option<&str>,
     description: Option<&str>,
     hidden: Option<bool>,
 ) -> Option<Value> {
     if let Some(branch) = branch
-        && !crate::support::reference_repository::valid_branch(branch)
+        && !repository::valid_branch(branch)
     {
         return None;
     }
-    let parsed = crate::support::reference_repository::parse(repository)?;
-    let path = crate::support::reference_repository::cache_path(&parsed)
+    let parsed = repository::parse(repo)?;
+    let path = repository::cache_path(&parsed)
         .to_string_lossy()
         .into_owned();
     let mut source = Map::from_iter([
         ("type".to_string(), json!("git")),
-        ("repository".to_string(), json!(repository)),
+        ("repository".to_string(), json!(repo)),
     ]);
     source.insert(
         "branch".to_string(),

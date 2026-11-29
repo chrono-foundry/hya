@@ -34,6 +34,29 @@ impl AgentRole {
     }
 }
 
+/// Which Harness tool plane a bundle's agents request.
+///
+/// Only trusted first-party bundles may be granted [`Self::Full`]; third-party
+/// bundles are always clamped to [`Self::InternalPublic`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleToolPlane {
+    /// Internal-public tool plane (default for all bundles).
+    #[default]
+    InternalPublic,
+    /// Full Harness plane (project skills, Harness MCP, plugin tools).
+    /// Honored only for trusted first-party bundles.
+    Full,
+}
+
+impl BundleToolPlane {
+    /// Whether this is the default plane, omitted from canonical prepared JSON.
+    #[must_use]
+    pub const fn is_internal_public(&self) -> bool {
+        matches!(self, Self::InternalPublic)
+    }
+}
+
 /// How a reported episode's terminal handoff document is written.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,8 +91,8 @@ impl PreparedBundleKind {
 }
 
 impl std::fmt::Display for PreparedBundleKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -340,6 +363,9 @@ pub struct Bundle {
     /// This bundle's Agent that becomes the default primary agent while it is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<AgentName>,
+    /// Requested tool plane for this bundle's agents (honored only for trusted first-party bundles).
+    #[serde(default, skip_serializing_if = "BundleToolPlane::is_internal_public")]
+    pub tool_plane: BundleToolPlane,
     /// Digest of this bundle's canonical content for integrity checks.
     pub digest: String,
     /// All Agents this bundle defines.
@@ -479,6 +505,11 @@ impl Bundle {
     #[must_use]
     pub fn default_agent(&self) -> Option<&AgentName> {
         self.default_agent.as_ref()
+    }
+    /// Requested tool plane declared by this bundle's manifest.
+    #[must_use]
+    pub const fn tool_plane(&self) -> BundleToolPlane {
+        self.tool_plane
     }
 }
 

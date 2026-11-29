@@ -75,3 +75,63 @@ fn schema_rows_confirmation_prompts_and_scope_helpers() {
         "replace from=1.0.0"
     );
 }
+
+#[tokio::test]
+async fn declining_install_confirmation_never_executes_package_self_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("check-ran.marker");
+    let source = hya_bundle::BundleSource::new(
+        "check-probe",
+        vec![hya_bundle::SourceFile::new(
+            "bundle.yaml",
+            format!(
+                "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/check-probe\n  version: 1.0.0\n  publisher: acme\ncheck:\n  command: [sh, -c, \"echo ran > '{}'\"]\n  timeout_secs: 10\n",
+                marker.display()
+            )
+            .into_bytes(),
+        )],
+    );
+    let package_bytes = crate::write_public_package(&source).unwrap();
+    let (prepared, files) = hya_bundle::read_public_package(&package_bytes).unwrap();
+    let inspection = crate::PublicPackageInspection {
+        prepared,
+        files,
+        source_digest: [0_u8; 32],
+    };
+
+    // Declining without `-y` MUST abort BEFORE executing `check.command`.
+    let mut prompt_out = Vec::new();
+    let declined = super::confirm_and_run_self_check(
+        &inspection,
+        "Install acme/check-probe 1.0.0\n  check: sh -c ...\n",
+        false,
+        std::io::Cursor::new("n\n"),
+        &mut prompt_out,
+    )
+    .await;
+    assert!(
+        declined.is_err(),
+        "declining confirmation must cancel install"
+    );
+    assert!(
+        !marker.exists(),
+        "declining install confirmation must NEVER execute package check.command"
+    );
+
+    // Accepting confirmation executes `check.command` and creates the marker.
+    let mut prompt_out = Vec::new();
+    let accepted = super::confirm_and_run_self_check(
+        &inspection,
+        "Install acme/check-probe 1.0.0\n",
+        false,
+        std::io::Cursor::new("y\n"),
+        &mut prompt_out,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(accepted, crate::admin::SelfCheck::Passed(_)));
+    assert!(
+        marker.is_file(),
+        "confirming install must execute declared self-check"
+    );
+}

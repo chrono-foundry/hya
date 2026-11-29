@@ -94,7 +94,7 @@ impl PluginHost {
             }
             let params = PermissionAskParams {
                 session,
-                action,
+                action: action.clone(),
                 resource: resource.into(),
             };
             let value = match serde_json::to_value(&params) {

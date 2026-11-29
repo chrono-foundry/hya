@@ -75,6 +75,7 @@ export const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "overrides",
   "requires",
   "default_agent",
+  "tool_plane",
   "runtime",
   "check",
   "schemas",
@@ -101,6 +102,7 @@ export const ALLOWED_MCP_KEYS = new Set([
 export const ALLOWED_API_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 export const ALLOWED_API_SCOPES = new Set(["session", "global"]);
 export const ALLOWED_TOOL_PERMISSIONS = new Set(["read_only", "tool", "command", "task", "interactive"]);
+export const ALLOWED_TOOL_PLANES = new Set(["internal_public", "full"]);
 export const ALLOWED_HOOK_HANDLER_KINDS = new Set(["js", "rpc", "command", "native"]);
 export const ALLOWED_PROCESS_KINDS = new Set(["rust", "bun", "claude"]);
 export const ALLOWED_RUNTIME_KINDS = new Set(["static", "js", "native"]);
@@ -617,6 +619,12 @@ export function validateBundleStatic(bundleDir) {
   if (manifest.schema_version !== 2) {
     errors.push(
       `${manifestFile}: schema_version must be 2 (v1 manifests are no longer supported; got ${JSON.stringify(manifest.schema_version)})`,
+    );
+  }
+
+  if (manifest.tool_plane !== undefined && !ALLOWED_TOOL_PLANES.has(manifest.tool_plane)) {
+    errors.push(
+      `${manifestFile}: tool_plane must be one of ${[...ALLOWED_TOOL_PLANES].join(", ")} (got ${JSON.stringify(manifest.tool_plane)})`,
     );
   }
 
@@ -1744,7 +1752,7 @@ export async function inspectCdylibSymbols(libraryPath) {
     process.platform === "darwin"
       ? ["-gU", libraryPath]
       : ["-D", "--defined-only", libraryPath];
-  const res = await runCommand("nm", args, { timeoutMs: 15_000 });
+  const res = await runCommand("nm", args, { timeoutMs: 60_000 });
   if (!res.ok) {
     return {
       ok: false,

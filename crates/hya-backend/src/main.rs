@@ -372,19 +372,15 @@ async fn cmd_driver(
         .await?;
     exit_if_stopped(stop);
     let report = report.with_context(|| format!("run driver {driver}"))?;
-    print!("{}", report.stdout);
-    eprint!("{}", report.stderr);
-    let _ = std::io::stdout().flush();
-    if report.exit_code != 0 {
-        std::process::exit(report.exit_code);
-    }
+    finish_driver_report(&report);
     Ok(())
 }
 
 /// A `database: true` api route: on `--db` through the server that owns it
 /// (after its `routed_refuse` checks), else in process on the claimed store.
-/// A `database: read` one runs in process on [`read_scope_store`] with the
-/// offline runtime.
+/// A `database: read` one runs in process directly against the bundle's native
+/// handler (no `SessionEngine`, native services, provider cdylibs, or
+/// `code-mode` subprocess), falling back to the offline runtime for JS bundles.
 async fn cmd_database_api(
     cli: &Cli,
     bundle: &str,
@@ -396,6 +392,21 @@ async fn cmd_database_api(
     hya_store::validate_database_arg(&cli.db)?;
     let command = database.command.as_str();
     if database.read {
+        let (cwd, project_roots) = read_scope_roots(&cli.db).await?;
+        let body = serde_json::json!({ "args": args, "cwd": cwd.to_string_lossy() });
+        if let Some(reply) = hya_app::invoke_read_only_bundle_api(
+            bundle,
+            api,
+            body,
+            cwd,
+            project_roots,
+            cli.bare,
+            cli.pure,
+        )
+        .await?
+        {
+            return print_api_report(bundle, api, reply.body);
+        }
         let store = read_scope_store(&cli.db).await?;
         return cmd_bundle_api(
             bundle, api, args, store, None, command, model, cli.yolo, cli.bare, cli.pure, true,
@@ -440,6 +451,34 @@ async fn cmd_database_api(
             .await
         }
     }
+}
+
+/// Resolve `(cwd, project_roots)` from an existing `db` opened read-only
+/// (never claiming it), falling back to `[cwd]` when no registered Project
+/// matches.
+async fn read_scope_roots(
+    db: &str,
+) -> anyhow::Result<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
+    let cwd = std::env::current_dir().context("resolve current directory")?;
+    let cwd_str = cwd.to_string_lossy();
+    let project = if !db.is_empty() && std::path::Path::new(db).try_exists()? {
+        SessionStore::connect_read_only(db)
+            .await
+            .with_context(|| format!("open existing database read-only at {db}"))?
+            .resolve_project_by_path(&cwd_str)
+            .await?
+    } else {
+        None
+    };
+    let roots = match project {
+        Some(project) if !project.roots.is_empty() => project
+            .roots
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
+        _ => vec![cwd.clone()],
+    };
+    Ok((cwd, roots))
 }
 
 /// An in-memory store holding the Project the working directory resolves to
@@ -595,17 +634,23 @@ async fn cmd_bundle_api(
     print_api_report(bundle, api, reply.body)
 }
 
-/// Print a bundle CLI reply `{stdout, stderr, exit_code}` and exit with its
-/// code when nonzero.
-fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow::Result<()> {
-    let report: hya_runtime_abi::DriverReport = serde_json::from_value(body)
-        .with_context(|| format!("{bundle} {api} replied without stdout/stderr/exit_code"))?;
+/// Print a [`hya_runtime_abi::DriverReport`]'s `stdout` and `stderr`, flush
+/// `stdout`, and exit with `exit_code` when nonzero.
+fn finish_driver_report(report: &hya_runtime_abi::DriverReport) {
     print!("{}", report.stdout);
     eprint!("{}", report.stderr);
     let _ = std::io::stdout().flush();
     if report.exit_code != 0 {
         std::process::exit(report.exit_code);
     }
+}
+
+/// Print a bundle CLI reply `{stdout, stderr, exit_code}` and exit with its
+/// code when nonzero.
+fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow::Result<()> {
+    let report: hya_runtime_abi::DriverReport = serde_json::from_value(body)
+        .with_context(|| format!("{bundle} {api} replied without stdout/stderr/exit_code"))?;
+    finish_driver_report(&report);
     Ok(())
 }
 
@@ -631,6 +676,7 @@ async fn cmd_tail_session(id: String, db: String) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    hya_bundle_tooling::install_source_preparer();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -655,6 +701,7 @@ async fn run_prompt(
     route: Option<bundle_cli::Route>,
     args: serde_json::Value,
 ) -> anyhow::Result<()> {
+    cli_args::reject_bare_only_flags(&cli)?;
     let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
     match route {
         Some(route) => {
@@ -685,6 +732,7 @@ async fn run_bundle_command(
     route: bundle_cli::Route,
     args: serde_json::Value,
 ) -> anyhow::Result<()> {
+    cli_args::reject_bare_only_flags(&cli)?;
     let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
     if let bundle_cli::Route::Api {
         bundle,
@@ -879,7 +927,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             cmd_tail_session(id, resolve_interactive_db(&path)).await
         }
         Some(Command::Login { provider, token }) => auth_cmd::login(provider, token).await,
-        Some(Command::Oauth { command }) => auth_cmd::run_oauth(command).await,
+        Some(Command::Oauth { command }) => auth_cmd::run_oauth(command, bare, pure).await,
         Some(Command::Provider { command }) => {
             provider_cmd::run(command, absolute_db(resolve_interactive_db(&db))).await
         }
@@ -898,11 +946,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             refresh,
         }) => {
             first_run_config_bootstrap(false)?;
-            // With a running backend the refresh goes through it (one fetch,
-            // and its TUI/WebUI see the new models); `resolve_runtime` then
-            // reads the model cache it wrote, so those providers are not
-            // fetched again as pending.
-            let refreshed = if refresh {
+            // With a running backend (and no `--bare`/`--pure` override that
+            // could diverge from the daemon's bundle selection), route
+            // `--refresh` through it so TUI/WebUI see the new models and
+            // `resolve_runtime` reuses the updated cache.
+            let refreshed = if refresh && !bare && !pure {
                 provider_cmd::refresh_through_backend(
                     &absolute_db(resolve_interactive_db(&db)),
                     provider.as_deref(),
@@ -911,7 +959,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let mut runtime = resolve_runtime(model, hya_app::RuntimeFlags::default()).await?;
+            let mut runtime = resolve_runtime(model, hya_app::RuntimeFlags { bare, pure }).await?;
             if let Some(refreshed) = &refreshed {
                 runtime
                     .pending_discovery
@@ -1023,6 +1071,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn headless_interrupt_drain_preserves_user_cancel_without_restore() {
+        hya_bundle_tooling::install_source_preparer();
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model_pure("hya/offline", None);

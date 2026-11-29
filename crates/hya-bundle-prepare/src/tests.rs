@@ -1,18 +1,13 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use crate::error::BundleError;
-use crate::first_party::{
-    BuiltinBundleProfile, BuiltinBundleSelection, BuiltinBundleStatus, FIRST_PARTY_BUNDLES,
-    resolve_first_party_bundles_with,
+use hya_bundle::{
+    AgentRole, BuiltinBundleProfile, BuiltinBundleSelection, BuiltinBundleStatus, BundleCatalog,
+    BundleError, BundleSource, ExportKind, FIRST_PARTY_BUNDLES, PreparedCatalog,
+    PreparedJsRuntimeMode, PreparedNativeCapability, PreparedProcessKind, PreparedRuntimeKind,
+    SourceFile, resolve_first_party_bundles_with,
 };
-use crate::model::{
-    AgentRole, PreparedJsRuntimeMode, PreparedNativeCapability, PreparedProcessKind,
-    PreparedRuntimeKind,
-};
-use crate::package::package_closure;
-use crate::prepare::prepare_package;
-use crate::source::{BundleSource, SourceFile};
-use crate::{BundleCatalog, ExportKind, PreparedCatalog};
+
+use crate::{package_closure, prepare_package};
 
 #[test]
 fn standardized_v2_js_process_bundle_prepares_and_round_trips() -> Result<(), BundleError> {

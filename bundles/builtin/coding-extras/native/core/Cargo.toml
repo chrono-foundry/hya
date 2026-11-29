@@ -12,6 +12,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+hya-bundle-file-diff = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-tool = { workspace = true }
 hya-proto = { workspace = true }
@@ -21,7 +22,6 @@ libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
-similar = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

@@ -38,6 +38,7 @@ const PROTECTED_STANDARD_TOOL: &str = "read";
 #[doc(hidden)]
 pub const NATIVE_ABI_SOURCES: &[&[u8]] = &[
     include_bytes!("tool.rs"),
+    include_bytes!("agents.rs"),
     include_bytes!("handle/plane.rs"),
     include_bytes!("handle/router.rs"),
     // `HandleError` (`DynamicUriHandler`'s error) and the `HandleScheme` it holds.
@@ -64,67 +65,105 @@ pub struct DuplicateName {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ParentSession(pub SessionId);
 
-/// Lockstep-ABI-safe type-erased plane entry owned behind [`Arc`].
+/// Stable capability token identifying a typed extension plane carried in
+/// [`ExtensionPlanes`].
 ///
-/// Keyed by [`std::any::type_name`] rather than [`std::any::TypeId`] so host
-/// binaries and native `cdylib` bundles compiled in separate Cargo invocations
-/// (which can produce distinct crate SVH hashes and thus distinct `TypeId`s)
-/// still share extension planes safely across the lockstep ABI v2 boundary.
-struct ErasedPlane {
-    ptr: *mut (),
-    drop_fn: unsafe fn(*mut ()),
-    size: usize,
-    align: usize,
+/// Keying by an explicit capability enum rather than [`std::any::TypeId`] or
+/// [`std::any::type_name`] pointer casts keeps extension lookup 100% sound and
+/// safe across lockstep Native ABI v2 `cdylib` boundaries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[non_exhaustive]
+pub enum ExtensionPlaneId {
+    /// Parent session identity ([`ParentSession`]).
+    ParentSession,
+    /// Agent roster available to tools (`Arc<[AgentDef]>`).
+    AgentRoster,
+    /// Ordered in-lock post-write file normalizers ([`crate::PostWritePlane`]).
+    PostWrite,
 }
 
-// SAFETY: `ErasedPlane::new` only accepts `T: Send + Sync + 'static`, and
-// lookups only expose shared references `&T` while the `Arc<ErasedPlane>` is alive.
-unsafe impl Send for ErasedPlane {}
-// SAFETY: same as `Send` above (`T: Sync` and no interior mutation through `ptr`).
-unsafe impl Sync for ErasedPlane {}
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::ParentSession {}
+    impl Sealed for std::sync::Arc<[crate::AgentDef]> {}
+    impl Sealed for crate::PostWritePlane {}
+}
 
-impl Drop for ErasedPlane {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was created by `Box::into_raw(Box::new(plane))` in
-        // `ErasedPlane::new::<T>`, `self.drop_fn` reconstructs that exact
-        // `Box<T>` in the allocating side's allocator, and `Drop` runs once.
-        unsafe { (self.drop_fn)(self.ptr) };
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum StoredPlane {
+    ParentSession(ParentSession),
+    AgentRoster(Arc<[crate::AgentDef]>),
+    PostWrite(crate::PostWritePlane),
+}
+
+/// Typed capability plane that can be soundly stored in [`ExtensionPlanes`]
+/// across the lockstep Native ABI v2 boundary without `unsafe` downcasting.
+pub trait ExtensionPlane: sealed::Sealed + Send + Sync + 'static {
+    /// Stable capability token identifying this plane.
+    const ID: ExtensionPlaneId;
+
+    #[doc(hidden)]
+    fn into_stored(self) -> StoredPlane;
+
+    #[doc(hidden)]
+    fn from_stored(stored: &StoredPlane) -> Option<&Self>;
+}
+
+impl ExtensionPlane for ParentSession {
+    const ID: ExtensionPlaneId = ExtensionPlaneId::ParentSession;
+
+    fn into_stored(self) -> StoredPlane {
+        StoredPlane::ParentSession(self)
+    }
+
+    fn from_stored(stored: &StoredPlane) -> Option<&Self> {
+        match stored {
+            StoredPlane::ParentSession(value) => Some(value),
+            StoredPlane::AgentRoster(_) | StoredPlane::PostWrite(_) => None,
+        }
     }
 }
 
-impl ErasedPlane {
-    fn new<T: Send + Sync + 'static>(plane: T) -> Self {
-        unsafe fn drop_erased<T>(ptr: *mut ()) {
-            // SAFETY: `ptr` was produced by `Box::into_raw(Box::new::<T>(...))`.
-            unsafe { drop(Box::from_raw(ptr.cast::<T>())) };
-        }
-        Self {
-            ptr: Box::into_raw(Box::new(plane)).cast::<()>(),
-            drop_fn: drop_erased::<T>,
-            size: std::mem::size_of::<T>(),
-            align: std::mem::align_of::<T>(),
-        }
+impl ExtensionPlane for Arc<[crate::AgentDef]> {
+    const ID: ExtensionPlaneId = ExtensionPlaneId::AgentRoster;
+
+    fn into_stored(self) -> StoredPlane {
+        StoredPlane::AgentRoster(self)
     }
 
-    fn downcast_ref<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        if self.size != std::mem::size_of::<T>() || self.align != std::mem::align_of::<T>() {
-            return None;
+    fn from_stored(stored: &StoredPlane) -> Option<&Self> {
+        match stored {
+            StoredPlane::AgentRoster(value) => Some(value),
+            StoredPlane::ParentSession(_) | StoredPlane::PostWrite(_) => None,
         }
-        // SAFETY: the caller already matched `std::any::type_name::<T>()` under
-        // the lockstep ABI and verified `size` and `align`; `self.ptr` remains
-        // valid and immutable for the borrow lifetime of `&self`.
-        Some(unsafe { &*self.ptr.cast::<T>() })
     }
 }
 
-/// Type-indexed container of optional domain planes attached to [`ToolCtx`].
+impl ExtensionPlane for crate::PostWritePlane {
+    const ID: ExtensionPlaneId = ExtensionPlaneId::PostWrite;
+
+    fn into_stored(self) -> StoredPlane {
+        StoredPlane::PostWrite(self)
+    }
+
+    fn from_stored(stored: &StoredPlane) -> Option<&Self> {
+        match stored {
+            StoredPlane::PostWrite(value) => Some(value),
+            StoredPlane::ParentSession(_) | StoredPlane::AgentRoster(_) => None,
+        }
+    }
+}
+
+/// Capability-indexed container of optional domain planes attached to [`ToolCtx`].
 ///
 /// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Host adapters attach
-/// planes by type (such as [`ParentSession`]) so tools can read host state
-/// that [`ToolCtx`] does not name (ADR-0039).
+/// typed planes implementing [`ExtensionPlane`] (such as [`ParentSession`] or
+/// `Arc<[AgentDef]>`) keyed by [`ExtensionPlaneId`] so tools can read host
+/// state safely across the lockstep Native ABI v2 boundary (ADR-0039).
 #[derive(Clone, Default)]
 pub struct ExtensionPlanes {
-    planes: Option<Arc<BTreeMap<String, Arc<ErasedPlane>>>>,
+    planes: Option<Arc<BTreeMap<ExtensionPlaneId, StoredPlane>>>,
 }
 
 impl std::fmt::Debug for ExtensionPlanes {
@@ -155,36 +194,36 @@ impl ExtensionPlanes {
     }
 
     /// Insert or replace an extension plane of type `T`.
-    pub fn insert<T: Send + Sync + 'static>(&mut self, plane: T) {
+    pub fn insert<T: ExtensionPlane>(&mut self, plane: T) {
         let map = Arc::make_mut(self.planes.get_or_insert_with(|| Arc::new(BTreeMap::new())));
-        map.insert(
-            std::any::type_name::<T>().to_string(),
-            Arc::new(ErasedPlane::new(plane)),
-        );
+        map.insert(T::ID, plane.into_stored());
     }
 
     /// Builder-style variant of [`Self::insert`].
     #[must_use]
-    pub fn with<T: Send + Sync + 'static>(mut self, plane: T) -> Self {
+    pub fn with<T: ExtensionPlane>(mut self, plane: T) -> Self {
         self.insert(plane);
         self
     }
 
     /// Borrow an attached extension plane of type `T`, if present.
     #[must_use]
-    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.planes
-            .as_ref()?
-            .get(std::any::type_name::<T>())
-            .and_then(|entry| entry.downcast_ref::<T>())
+    pub fn get<T: ExtensionPlane>(&self) -> Option<&T> {
+        self.planes.as_ref()?.get(&T::ID).and_then(T::from_stored)
     }
 
     /// Whether an extension plane of type `T` is attached.
     #[must_use]
-    pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
+    pub fn contains<T: ExtensionPlane>(&self) -> bool {
+        self.contains_id(T::ID)
+    }
+
+    /// Whether an extension plane matching capability token `id` is attached.
+    #[must_use]
+    pub fn contains_id(&self, id: ExtensionPlaneId) -> bool {
         self.planes
             .as_ref()
-            .is_some_and(|map| map.contains_key(std::any::type_name::<T>()))
+            .is_some_and(|map| map.contains_key(&id))
     }
 }
 
@@ -254,14 +293,14 @@ impl ToolCtx {
 
     /// Attach or replace a typed domain plane in [`Self::extensions`].
     #[must_use]
-    pub fn with_extension<T: Send + Sync + 'static>(mut self, plane: T) -> Self {
+    pub fn with_extension<T: ExtensionPlane>(mut self, plane: T) -> Self {
         self.extensions.insert(plane);
         self
     }
 
     /// Borrow a typed domain plane from [`Self::extensions`], if attached.
     #[must_use]
-    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    pub fn extension<T: ExtensionPlane>(&self) -> Option<&T> {
         self.extensions.get::<T>()
     }
 
@@ -528,53 +567,56 @@ mod result_policy_tests {
 
     #[test]
     fn extension_planes_insert_get_replace_and_clone() {
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        struct TestPlane(&'static str);
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let roster: Arc<[crate::AgentDef]> = Arc::from([crate::AgentDef {
+            name: "scout".to_string(),
+            description: Some("reads files".to_string()),
+            category: None,
+            mode: "subagent".to_string(),
+            effort: None,
+            effort_source: None,
+        }]);
 
         let mut planes = ExtensionPlanes::new();
         assert!(planes.is_empty());
         assert_eq!(planes.len(), 0);
-        assert!(!planes.contains::<TestPlane>());
-        assert_eq!(planes.get::<TestPlane>(), None);
+        assert!(!planes.contains::<ParentSession>());
+        assert!(!planes.contains_id(ExtensionPlaneId::ParentSession));
+        assert_eq!(planes.get::<ParentSession>(), None);
 
-        planes.insert(TestPlane("first"));
+        planes.insert(ParentSession(first));
         assert!(!planes.is_empty());
         assert_eq!(planes.len(), 1);
-        assert!(planes.contains::<TestPlane>());
-        assert_eq!(planes.get::<TestPlane>(), Some(&TestPlane("first")));
+        assert!(planes.contains::<ParentSession>());
+        assert!(planes.contains_id(ExtensionPlaneId::ParentSession));
+        assert_eq!(planes.get::<ParentSession>(), Some(&ParentSession(first)));
 
         let cloned = planes.clone();
-        planes.insert(TestPlane("second"));
-        assert_eq!(planes.get::<TestPlane>(), Some(&TestPlane("second")));
-        assert_eq!(cloned.get::<TestPlane>(), Some(&TestPlane("first")));
+        planes.insert(ParentSession(second));
+        assert_eq!(planes.get::<ParentSession>(), Some(&ParentSession(second)));
+        assert_eq!(cloned.get::<ParentSession>(), Some(&ParentSession(first)));
 
-        let session = SessionId::new();
         let (permission, _rx) = PermissionPlane::new(crate::PermissionRules::default());
+        let post_write = crate::PostWritePlane::new(Vec::new());
         let ctx = ToolCtx::new(PathBuf::from("."), permission, CancellationToken::new())
-            .with_extension(ParentSession(session))
-            .with_extension(TestPlane("ctx"));
+            .with_extension(ParentSession(first))
+            .with_extension(Arc::clone(&roster))
+            .with_extension(post_write);
         assert_eq!(
             ctx.extension::<ParentSession>(),
-            Some(&ParentSession(session))
+            Some(&ParentSession(first))
         );
-        assert_eq!(ctx.extension::<TestPlane>(), Some(&TestPlane("ctx")));
-
-        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        struct DropCounter(Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        {
-            let p1 = ExtensionPlanes::new().with(DropCounter(Arc::clone(&drops)));
-            let p2 = p1.clone();
-            assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
-            drop(p1);
-            assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
-            drop(p2);
-        }
-        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let Some(got_roster) = ctx.extension::<Arc<[crate::AgentDef]>>() else {
+            panic!("agent roster present");
+        };
+        assert_eq!(got_roster.len(), 1);
+        assert_eq!(got_roster[0].name, "scout");
+        assert!(Arc::ptr_eq(got_roster, &roster));
+        assert!(ctx.extension::<crate::PostWritePlane>().is_some());
+        assert_eq!(ctx.extensions.len(), 3);
+        assert!(ctx.extensions.contains_id(ExtensionPlaneId::AgentRoster));
+        assert!(ctx.extensions.contains_id(ExtensionPlaneId::PostWrite));
     }
 }
 
@@ -857,6 +899,15 @@ impl ToolRegistry {
             .get(name)
             .or_else(|| inner.aliases.get(name))
             .cloned()
+    }
+
+    /// Whether any registered tool declares `permission`.
+    #[must_use]
+    pub fn has_permission(&self, permission: ToolPermission) -> bool {
+        self.read()
+            .tools
+            .values()
+            .any(|tool| tool.permission == permission)
     }
 
     /// Remove a canonical tool, every alias that pointed at it, and its name

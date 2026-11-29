@@ -102,7 +102,7 @@ async fn install(registry_path: &Path, source: hya_bundle::BundleSource, digest:
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
         .await
         .unwrap();
-    let prepared = hya_bundle::prepare_package(source).unwrap();
+    let prepared = hya_bundle_prepare::prepare_package(source).unwrap();
     registry
         .install(
             &[],
@@ -143,6 +143,7 @@ struct Harness {
 
 impl Harness {
     async fn new(state: &Path) -> Self {
+        hya_bundle_prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             hya_app::builtin_agent_catalog().unwrap(),
@@ -901,4 +902,64 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
         h.bind(&scope_b).await.configured_agent_model("tools-agent"),
         None
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
+    use std::os::unix::fs::symlink;
+
+    hya_bundle_prepare::install_source_preparer();
+    let scratch = temp_path("symlink-escape");
+    let outside_dir = scratch.join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let secret = outside_dir.join("secret.txt");
+    std::fs::write(&secret, "TOP_SECRET").unwrap();
+
+    // Case 1: file symlink inside a project bundle pointing outside `.hya/bundles`.
+    let root_file_link = scratch.join("proj-file-link");
+    let bundle_dir = root_file_link.join(".hya/bundles/evil");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+    std::fs::write(
+        bundle_dir.join("bundle.yaml"),
+        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/evil, version: 1.0.0, publisher: acme }\n",
+    )
+    .unwrap();
+    symlink(&secret, bundle_dir.join("leak.txt")).unwrap();
+
+    let err = hya_app::project_bundles::directory_source(&bundle_dir)
+        .expect_err("file symlink inside project bundle must be rejected");
+    assert!(
+        matches!(
+            err,
+            hya_app::project_bundles::ProjectBundleError::Bundle(
+                hya_bundle::BundleError::InvalidSourcePath { .. }
+            )
+        ),
+        "unexpected error: {err:?}"
+    );
+    let err = hya_app::project_bundles::load_project_bundles(&root_file_link.join(".hya/bundles"))
+        .expect_err("load_project_bundles must reject file symlink");
+    assert!(matches!(
+        err,
+        hya_app::project_bundles::ProjectBundleError::Bundle(
+            hya_bundle::BundleError::InvalidSourcePath { .. }
+        )
+    ));
+
+    // Case 2: top-level directory symlink directly under `.hya/bundles` pointing outside.
+    let root_dir_link = scratch.join("proj-dir-link");
+    let bundles_root = root_dir_link.join(".hya/bundles");
+    std::fs::create_dir_all(&bundles_root).unwrap();
+    symlink(&outside_dir, bundles_root.join("linked-bundle")).unwrap();
+
+    let err = hya_app::project_bundles::list_project_bundle_dirs(&bundles_root)
+        .expect_err("directory symlink under .hya/bundles must be rejected");
+    assert!(matches!(
+        err,
+        hya_app::project_bundles::ProjectBundleError::Bundle(
+            hya_bundle::BundleError::InvalidSourcePath { .. }
+        )
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
 }

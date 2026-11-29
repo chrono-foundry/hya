@@ -4,6 +4,9 @@
 resolver = "3"
 members = [
     "crates/*",
+    "bundles/shared/file-diff",
+    "bundles/shared/iteration-driver",
+    "bundles/shared/team-contract",
     "bundles/builtin/hashline/native",
     "bundles/builtin/coding-extras/native/core",
     "bundles/builtin/coding-extras/native",
@@ -32,7 +35,7 @@ members = [
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
-version = "0.51.0"
+version = "0.52.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
@@ -42,6 +45,7 @@ hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }
 hya-bundle = { path = "crates/hya-bundle" }
+hya-bundle-prepare = { path = "crates/hya-bundle-prepare" }
 hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
 hya-proto = { path = "crates/hya-proto" }
 hya-provider = { path = "crates/hya-provider", default-features = false }
@@ -50,6 +54,9 @@ hya-runtime-abi = { path = "crates/hya-runtime-abi" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
 hya-context = { path = "crates/hya-context" }
 hya-tool-error = { path = "crates/hya-tool-error" }
+hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
+hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
+hya-bundle-team-contract = { path = "bundles/shared/team-contract" }
 hya-hashline = { path = "bundles/builtin/hashline/native" }
 hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
 hya-coding-extras = { path = "bundles/builtin/coding-extras/native" }
@@ -116,6 +123,7 @@ ed25519-dalek = "2"
 # Noise tunnel for the secure relay; pure-Rust primitives only (no `std`, which would pull in ring).
 snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 zeroize = "1"
+secrecy = "0.8"
 axum = { version = "0.7", features = ["macros", "ws"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
@@ -165,6 +173,22 @@ expect_used = "deny"
 [profile.dev]
 # faster incremental builds during the long phased build-out
 opt-level = 0
+
+# Optimize pure-Rust hashing, base64, and 7z/LZMA2 codecs in dev/test builds so
+# packing, installing, and verifying multi-megabyte native `.hyabundle` archives
+# stays fast under `cargo-nextest`'s 20s CI per-test limit without slowing
+# incremental workspace compiles.
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.base64]
+opt-level = 2
+
+[profile.dev.package.sevenz-rust2]
+opt-level = 2
+
+[profile.dev.package.lzma-rust2]
+opt-level = 2
 
 [profile.release]
 # Cold start is dominated by pre-main work (page-in, code-signature

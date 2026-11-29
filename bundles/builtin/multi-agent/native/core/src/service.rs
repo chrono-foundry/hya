@@ -89,19 +89,28 @@ pub async fn list_members(
     }
     let root = team_root(runtime, session).await?;
     let session_proj = runtime.session_store().read_projection(session).await?;
-    let members = TeamState::of(&session_proj)?.members;
-    let root_proj = if root == session {
-        session_proj
+    let session_team = TeamState::of(&session_proj)?;
+    let (members, roster, archived) = if root == session {
+        (
+            session_team.members,
+            session_team.roster.into_values().collect(),
+            session_team.archived.into_values().collect(),
+        )
     } else {
-        runtime.session_store().read_projection(root).await?
+        let root_proj = runtime.session_store().read_projection(root).await?;
+        let root_team = TeamState::of(&root_proj)?;
+        (
+            session_team.members,
+            root_team.roster.into_values().collect(),
+            root_team.archived.into_values().collect(),
+        )
     };
-    let team = TeamState::of(&root_proj)?;
     Ok(MembersSnapshot {
         session,
         root,
         members,
-        roster: team.roster.into_values().collect(),
-        archived: team.archived.into_values().collect(),
+        roster,
+        archived,
     })
 }
 

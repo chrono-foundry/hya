@@ -4397,3 +4397,98 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
         _ => false,
     }));
 }
+
+#[tokio::test]
+async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() {
+    for (label, mode, expect_rewrite) in [
+        ("auto", hya_context::tokens::TokenAccountingMode::Auto, true),
+        (
+            "estimate",
+            hya_context::tokens::TokenAccountingMode::Estimate,
+            false,
+        ),
+    ] {
+        let dir = super::support::TestDir::new(&format!("token-accounting-{label}"));
+        let store = SessionStore::connect(":memory:").await.unwrap();
+        let session = SessionId::new();
+        let model = ModelRef::new("fake/model");
+        store
+            .append_events(
+                session,
+                vec![Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                    model: model.clone(),
+                    workdir: dir.path().display().to_string(),
+                    project: None,
+                    kind: SessionKind::Project,
+                }],
+            )
+            .await
+            .unwrap();
+        // Tiny prompt + tool call, but provider reports 3,600 input tokens (> 80% of 4,000).
+        let provider = Arc::new(
+            FakeProvider::scripted_turns(vec![
+                vec![
+                    FakeStep::ToolCall {
+                        name: "bash".into(),
+                        input: json!({"command": "echo hi"}),
+                    },
+                    FakeStep::Usage(TokenUsage {
+                        input: 3_600,
+                        output: 20,
+                        ..TokenUsage::default()
+                    }),
+                    FakeStep::Finish(FinishReason::ToolCalls),
+                ],
+                text("done"),
+            ])
+            .with_max_context(4_000),
+        );
+        let router = ProviderRouter::new().with(provider);
+        let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
+            Action::Bash,
+            "*",
+            Mode::Allow,
+        )]));
+        let engine = super::support::kernel_engine_with_registry(
+            store.clone(),
+            Arc::new(router),
+            perm,
+            hya_core::kernel::tools::standard_registry(),
+        )
+        .with_token_accounting(hya_context::tokens::TokenAccounting::new(mode));
+        let agent = AgentSpec {
+            name: AgentName::new(hya_engine::BARE_AGENT_ID),
+            model,
+            system_prompt: String::new(),
+            workdir: dir.path().to_path_buf(),
+            reasoning: None,
+        };
+        engine
+            .admit_user_prompt(session, "go".into())
+            .await
+            .unwrap();
+        let finish = engine
+            .run_turn(session, &agent, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(finish, FinishReason::Stop, "{label}");
+
+        let envelopes = store.replay(session).await.unwrap();
+        let rewrote = envelopes.iter().any(|e| {
+            matches!(
+                e.event,
+                Event::ContextCompacted {
+                    strategy: CompactionStrategy::Rewrite,
+                    ..
+                }
+            )
+        });
+        assert_eq!(
+            rewrote, expect_rewrite,
+            "{label}: expected rewrite={expect_rewrite}, got {rewrote}"
+        );
+    }
+}

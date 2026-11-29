@@ -2,11 +2,13 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_coding_extras_core::formatter::FormatterPlane;
+use hya_coding_extras_core::formatter::{
+    FormatterError, FormatterPlane, FormatterProvider, FormatterStatus,
+};
 use hya_coding_extras_core::lsp_service::{
     LspError, LspOperation, LspPlane, LspProvider, LspRequest,
 };
@@ -259,7 +261,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
         .get("lsp")
         .unwrap();
     let ctx = ctx_in_session(
-        vec![allow(Action::LanguageServer, "*")],
+        vec![allow(Action::custom("lsp"), "*")],
         dir.clone(),
         SessionId::new(),
     );
@@ -275,7 +277,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
     assert_eq!((calls[0].line, calls[0].character), (2, 4));
 
     // Disconnected plane reports no server.
-    let no_lsp = ctx_with(vec![allow(Action::LanguageServer, "*")], dir.clone());
+    let no_lsp = ctx_with(vec![allow(Action::custom("lsp"), "*")], dir.clone());
     assert!(matches!(
         unconfigured.execute(&no_lsp, json!({ "operation": "hover", "filePath": "src/main.rs", "line": 1, "character": 1 })).await,
         Err(ToolError::Other(m)) if m == "No LSP server available for this file type."
@@ -294,7 +296,7 @@ async fn lsp_schema_execution_no_server_and_permission_gate() {
     .get("lsp")
     .unwrap();
     let denied_ctx = ctx_in_session(
-        vec![deny(Action::LanguageServer, "*")],
+        vec![deny(Action::custom("lsp"), "*")],
         dir,
         SessionId::new(),
     );
@@ -354,7 +356,7 @@ async fn lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir() {
         .unwrap();
     let ctx = ctx_in_session(
         vec![
-            allow(Action::LanguageServer, "*"),
+            allow(Action::custom("lsp"), "*"),
             allow(Action::ExternalDirectory, "*"),
         ],
         dot.clone(),
@@ -373,4 +375,70 @@ async fn lsp_dot_workdir_and_dot_file_reach_provider_as_current_dir() {
             .iter()
             .all(|c| c.file == dot && c.operation == LspOperation::WorkspaceSymbol)
     );
+}
+
+struct FailingPatchFormatter;
+
+#[async_trait]
+impl FormatterProvider for FailingPatchFormatter {
+    async fn status(&self, _workdir: &Path) -> Result<Vec<FormatterStatus>, FormatterError> {
+        Ok(Vec::new())
+    }
+
+    async fn format_file(&self, _workdir: &Path, _file: &Path) -> Result<bool, FormatterError> {
+        Err(FormatterError("rustfmt failed: syntax error".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn apply_patch_preserves_mutated_files_and_diagnostics_on_formatter_failure() {
+    let dir = tempdir("patch-fmt-fail");
+    let _guard = TempDirGuard::new(&dir);
+    let target = dir.join("broken.rs");
+    tokio::fs::write(&target, "fn old() {}\n").await.unwrap();
+    let diagnostics = error_diagnostics(&target, "expected brace");
+    let touches = Arc::new(Mutex::new(Vec::new()));
+    let ctx = ctx_with(vec![allow(Action::Edit, "*")], dir.clone());
+    let result = crate::registry_with_planes(
+        FormatterPlane::new(Arc::new(FailingPatchFormatter)),
+        LspPlane::new(Arc::new(RecordingLsp {
+            touches: Arc::clone(&touches),
+            diagnostics: diagnostics.clone(),
+        })),
+    )
+    .get("apply_patch")
+    .unwrap()
+    .execute(
+        &ctx,
+        json!({
+            "patchText": "*** Begin Patch\n*** Update File: broken.rs\n@@\n-fn old() {}\n+fn new( {}\n*** End Patch\n"
+        }),
+    )
+    .await
+    .expect("apply_patch must return Ok with warning when formatter fails after disk commit");
+
+    assert_eq!(result["ok"], true);
+    assert_eq!(
+        tokio::fs::read_to_string(&target).await.unwrap(),
+        "fn new( {}\n"
+    );
+    let output = result["output"].as_str().unwrap();
+    assert!(
+        output.contains("broken.rs"),
+        "must keep mutated file list: {output}"
+    );
+    assert!(
+        output.contains("Formatter failed: rustfmt failed: syntax error"),
+        "must surface formatter warning in output: {output}"
+    );
+    assert!(
+        output.contains("expected brace"),
+        "must preserve LSP diagnostics: {output}"
+    );
+    assert_eq!(result["metadata"]["diagnostics"], diagnostics);
+    assert_eq!(
+        result["metadata"]["warnings"][0],
+        "Formatter failed: rustfmt failed: syntax error"
+    );
+    assert_eq!(result["files"][0]["path"], "broken.rs");
 }

@@ -46,6 +46,7 @@ futures = { workspace = true }
 semver = "1"
 
 [dev-dependencies]
+hya-bundle-prepare = { workspace = true }
 uuid = { workspace = true }
 hya-api = { workspace = true }
 hya-provider = { workspace = true, features = ["test-support"] }

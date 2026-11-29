@@ -5,17 +5,20 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{AgentName, ModelRef, ToolSchema};
-use hya_runtime_abi::{AgentModelRequest, HostError};
+use hya_proto::{AgentName, ToolSchema};
+use hya_runtime_abi::HostError;
 use hya_tool::tool::obj_schema;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::spawn_policy::{
+    SpawnModelRequest, TASK_AGENT_ID, resolve_authorized_spawn_model_for_host,
+};
 use crate::supervisor::{MemberSpec, Supervisor};
 
 /// Agent spawned when a call names none.
-pub const DEFAULT_AGENT: &str = "hya-task";
+pub const DEFAULT_AGENT: &str = TASK_AGENT_ID;
 
 /// Longest handle prefix.
 pub const HANDLE_PREFIX_MAX_LEN: usize = 32;
@@ -417,20 +420,35 @@ impl Tool for TaskTool {
                     },
                     other => ToolError::Other(other.to_string()),
                 })?;
+            // Match `AgentCatalog::resolve_spawn` with zero extra host/DB
+            // queries: `ctx`'s bound spawnable roster (`binding.spawnable_agents`)
+            // already excludes `private: true` agents for wildcard `can_spawn: ["*"]`
+            // callers while keeping explicitly granted targets.
+            if let Some(roster) = ctx.extension::<Arc<[hya_tool::AgentDef]>>()
+                && !roster
+                    .iter()
+                    .any(|entry| entry.name == member.subagent_type)
+            {
+                return Err(ToolError::AgentSpawnNotAllowed {
+                    caller: caller.as_str().to_owned(),
+                    agent_id: member.subagent_type.clone(),
+                });
+            }
             let inline = member.inline_agent.as_ref();
-            let model = catalog
-                .resolve_agent_model(AgentModelRequest {
-                    parent,
-                    agent: agent.clone(),
+            let model = resolve_authorized_spawn_model_for_host(
+                host.as_ref(),
+                parent,
+                SpawnModelRequest {
+                    agent: agent.as_str().to_owned(),
                     model: non_empty(member.model.as_ref())
-                        .or_else(|| non_empty(inline.and_then(|inline| inline.model.as_ref())))
-                        .map(|model| ModelRef::new(&model)),
+                        .or_else(|| non_empty(inline.and_then(|inline| inline.model.as_ref()))),
                     category: non_empty(member.category.as_ref())
                         .or_else(|| non_empty(inline.and_then(|inline| inline.category.as_ref()))),
                     effort: non_empty(member.effort.as_ref()),
-                })
-                .await
-                .map_err(spawn_error)?;
+                },
+            )
+            .await
+            .map_err(spawn_error)?;
             specs.push(MemberSpec {
                 agent,
                 model,

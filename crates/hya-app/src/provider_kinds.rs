@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use hya_bundle::{
     BuiltinBundleSelection, PreparedCatalog, PreparedNativeCapability, PreparedRuntimeKind,
 };
@@ -11,10 +10,12 @@ use hya_provider::ProviderKinds;
 use hya_runtime_abi::AbiError;
 use hya_tool_loader::LoadError;
 
+use crate::installed_bundle_refresh::ActiveBundles;
+
 /// The core kinds plus the kinds of every enabled bundle that declares the
-/// `providers` capability: the first-party ones ([`first_party`]) and, unless
-/// `pure`, the enabled installed native bundles, read from the bundle
-/// registry the engine loads installed bundles from.
+/// `providers` capability: the unshadowed first-party ones and, unless `pure`,
+/// the enabled installed native bundles, read from the bundle registry the
+/// engine loads installed bundles from.
 ///
 /// # Errors
 /// As [`first_party`]; the bundle registry cannot be read; or an installed
@@ -23,21 +24,50 @@ pub async fn load(
     selection: &BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
-    let mut kinds = first_party(selection)?;
-    if !pure {
-        let installed = crate::bundle_registry::BundleRegistry::enabled_catalogs(
-            &crate::installed_bundle_refresh::bundle_registry_path(),
-        )
-        .await
-        .context("read installed bundles")?;
-        // The engine skips the same unsatisfied bundles, and warns for them.
-        let (installed, _) = crate::installed_bundle_refresh::retain_satisfied(
-            selection,
-            installed.iter().collect(),
-        )?;
-        register_installed(&mut kinds, &installed)?;
+    let active = crate::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
+    Ok(Arc::new(load_from_active(selection, &active)?))
+}
+
+fn load_from_active(
+    selection: &BuiltinBundleSelection,
+    active: &ActiveBundles,
+) -> anyhow::Result<ProviderKinds> {
+    let mut kinds = ProviderKinds::core();
+    for id in provider_bundles() {
+        if active.shadowed_first_party.contains(id) {
+            continue;
+        }
+        if !selection.is_enabled(id) || active.disabled.contains(id) {
+            kinds.mark_unavailable(id, "disabled");
+            continue;
+        }
+        load_first_party_provider(&mut kinds, id)?;
     }
-    Ok(Arc::new(kinds))
+    let installed_refs = active.installed.iter().collect::<Vec<_>>();
+    register_installed(&mut kinds, &installed_refs)?;
+    Ok(kinds)
+}
+
+fn load_first_party_provider(kinds: &mut ProviderKinds, id: &'static str) -> anyhow::Result<()> {
+    let loaded = match hya_tool_loader::load_native_bundles(
+        &hya_tool::ToolRegistry::default(),
+        &[id],
+        hya_tool_loader::noop_host_runtime(),
+    ) {
+        Ok(loaded) => loaded,
+        Err(LoadError::Library {
+            error: AbiError::DisabledOrMissing { detail, .. },
+            ..
+        }) => {
+            kinds.mark_unavailable(id, detail);
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for entry in loaded.into_iter().flat_map(|(_, regs)| regs.providers) {
+        kinds.register(id, entry)?;
+    }
+    Ok(())
 }
 
 /// The core kinds plus the kinds of every enabled first-party bundle that
@@ -59,24 +89,7 @@ pub fn first_party(selection: &BuiltinBundleSelection) -> anyhow::Result<Provide
             kinds.mark_unavailable(id, "disabled");
             continue;
         }
-        let loaded = match hya_tool_loader::load_native_bundles(
-            &hya_tool::ToolRegistry::default(),
-            &[id],
-            hya_tool_loader::noop_host_runtime(),
-        ) {
-            Ok(loaded) => loaded,
-            Err(LoadError::Library {
-                error: AbiError::DisabledOrMissing { detail, .. },
-                ..
-            }) => {
-                kinds.mark_unavailable(id, detail);
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        for entry in loaded.into_iter().flat_map(|(_, regs)| regs.providers) {
-            kinds.register(id, entry)?;
-        }
+        load_first_party_provider(&mut kinds, id)?;
     }
     Ok(kinds)
 }
@@ -85,9 +98,20 @@ pub fn first_party(selection: &BuiltinBundleSelection) -> anyhow::Result<Provide
 /// bundles.
 ///
 /// # Errors
-/// Same as [`load`].
+/// Same as [`load`], or `config.yaml` cannot be read or parsed.
 pub async fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
-    load(&crate::config::configured_builtin_bundles(), false).await
+    load_for_flags(false, false).await
+}
+
+/// [`load`] honoring global `--bare` and `--pure` flags: `--bare` forces the
+/// empty built-in selection without reading `config.yaml`, else uses the active
+/// `config.yaml` `bundles.builtin`; `--pure` excludes installed bundles.
+///
+/// # Errors
+/// Same as [`load`], or `config.yaml` cannot be read or parsed when `!bare`.
+pub async fn load_for_flags(bare: bool, pure: bool) -> anyhow::Result<Arc<ProviderKinds>> {
+    let selection = crate::builtin_selection(bare)?;
+    load(&selection, pure).await
 }
 
 /// Register the kinds of every installed native ABI v2 bundle that declares
@@ -126,6 +150,8 @@ fn register_installed(
 /// The present first-party bundles whose native runtime declares `providers`,
 /// in first-party order.
 pub(crate) fn provider_bundles() -> impl Iterator<Item = &'static str> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     hya_bundle::FIRST_PARTY_BUNDLES
         .iter()
         .copied()
@@ -191,7 +217,7 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 2\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
         );
-        hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+        hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
             "provider-demo",
             vec![
                 hya_bundle::SourceFile::new("bundle.yaml", manifest.into_bytes()),
@@ -216,5 +242,72 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(kinds.labels().collect::<Vec<_>>(), CORE);
+    }
+
+    #[test]
+    fn installed_same_id_and_override_shadow_first_party_provider_bundle() {
+        let mut selection = BuiltinBundleSelection::bare();
+        selection.enable.push("hya/provider-anthropic".into());
+
+        // Same-ID replacement without `providers` capability suppresses first-party
+        // `hya/provider-anthropic` without loading it or marking it disabled.
+        let same_id = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+            "anthropic-replacement",
+            vec![hya_bundle::SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/provider-anthropic\n  version: 9.0.0\n  publisher: local\n"
+                    .as_slice(),
+            )],
+        ))
+        .unwrap();
+        let active = crate::installed_bundle_refresh::resolve_active_bundles_from(
+            &selection,
+            vec![same_id],
+            std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(
+            active
+                .shadowed_first_party
+                .contains("hya/provider-anthropic")
+        );
+        let kinds = load_from_active(&selection, &active).unwrap();
+        assert!(kinds.protocol("anthropic").is_none());
+        assert!(
+            kinds
+                .unavailable()
+                .all(|(id, _)| id != "hya/provider-anthropic"),
+            "shadowed builtin must not be marked disabled/unavailable"
+        );
+
+        // Replacement with a different id declaring `overrides: hya/provider-anthropic`
+        // also shadows first-party `hya/provider-anthropic`.
+        let via_override = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+            "anthropic-override",
+            vec![hya_bundle::SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/my-anthropic\n  version: 1.0.0\n  publisher: acme\noverrides: hya/provider-anthropic\n"
+                    .as_slice(),
+            )],
+        ))
+        .unwrap();
+        let active = crate::installed_bundle_refresh::resolve_active_bundles_from(
+            &selection,
+            vec![via_override],
+            std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(
+            active
+                .shadowed_first_party
+                .contains("hya/provider-anthropic")
+        );
+        let kinds = load_from_active(&selection, &active).unwrap();
+        assert!(kinds.protocol("anthropic").is_none());
+        assert!(
+            kinds
+                .unavailable()
+                .all(|(id, _)| id != "hya/provider-anthropic")
+        );
     }
 }

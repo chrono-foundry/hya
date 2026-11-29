@@ -66,6 +66,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    hya_bundle_prepare::install_source_preparer();
     let mut agent = agent_with_model("hya/offline", None);
     agent.workdir = std::env::temp_dir();
     let provider = Arc::new(RuntimeRecorder::default());

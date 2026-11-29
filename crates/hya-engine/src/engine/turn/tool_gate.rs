@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_proto::{ActorClaim, MessageId, SessionId, ToolCallId, ToolSchema};
+use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_tool::{AgentDef, ToolCtx, ToolError};
 use tokio::sync::Mutex;
 
@@ -19,7 +19,7 @@ use super::messages::hidden_behind;
 use crate::TurnBinding;
 use crate::error::CoreError;
 use crate::hooks::{
-    HookChain, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    HookChain, HookPoint, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
     NativeToolResult, activation_hook_for,
 };
 use crate::kernel::ToolCall;
@@ -60,9 +60,12 @@ pub(super) struct ToolState {
 }
 
 impl TurnToolGate<'_> {
-    /// Run `tc` and record its outcome; returns whether the call succeeded.
+    /// Run `tc` and record its outcome; returns `(succeeded, error_message)`.
     /// An `Err` ends the turn.
-    pub(super) async fn call(&mut self, mut tc: ToolCall) -> Result<bool, CoreError> {
+    pub(super) async fn call(
+        &mut self,
+        mut tc: ToolCall,
+    ) -> Result<(bool, Option<String>), CoreError> {
         let &mut Self {
             engine,
             session,
@@ -92,8 +95,13 @@ impl TurnToolGate<'_> {
             tool: &tc.name,
         };
         let tool_hooks = engine.active_hook_dispatcher(session);
-        let has_hooks = tool_hooks.is_some();
-        if let Some(hooks) = &tool_hooks {
+        let has_before_hooks = tool_hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.handles(HookPoint::ToolExecuteBefore));
+        let has_after_hooks = tool_hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.handles(HookPoint::ToolExecuteAfter));
+        if has_before_hooks && let Some(hooks) = &tool_hooks {
             let input = apply_tool_execute_before_hooks(
                 hooks,
                 &hook_context,
@@ -115,14 +123,31 @@ impl TurnToolGate<'_> {
                         .emit_for_actor(
                             actor_claim,
                             session,
-                            tc.error_event(session, message, message_text, Some(value)),
+                            tc.error_event(session, message, message_text.clone(), Some(value)),
                         )
                         .await?;
-                    return Ok(false);
+                    return Ok((false, Some(message_text)));
                 }
             }
         }
-        let input_for_after = has_hooks.then(|| tc.input.clone());
+        if own_call {
+            engine
+                .emit_for_actor(
+                    actor_claim,
+                    session,
+                    Event::ToolCallRequested {
+                        session,
+                        message,
+                        part: tc.part,
+                        call: tc.call,
+                        name: ToolName::new(tc.name.as_str()),
+                        input: tc.input.clone(),
+                        provider_data: None,
+                    },
+                )
+                .await?;
+        }
+        let input_for_after = has_after_hooks.then(|| tc.input.clone());
         let started = std::time::Instant::now();
         let mut file_capture = FileCapture::default();
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
@@ -171,6 +196,9 @@ impl TurnToolGate<'_> {
                             if let Some(parent) = parent_session {
                                 extensions.insert(hya_tool::ParentSession(parent));
                             }
+                            if !engine.post_write.is_empty() {
+                                extensions.insert(engine.post_write.clone());
+                            }
                             let mut ctx = ToolCtx {
                                 workdir: binding.workdir().to_path_buf(),
                                 roots: workspace.roots.clone(),
@@ -187,14 +215,18 @@ impl TurnToolGate<'_> {
                                 extensions,
                                 guidance: guidance.clone(),
                             };
-                            let visibility = engine
-                                .tool_visibility_outcome(
-                                    session,
-                                    Some(&live_agent.name),
-                                    resources,
-                                    depth,
-                                )
-                                .await;
+                            let visibility = if own_call {
+                                crate::hooks::ToolVisibilityOutcome::Preserve
+                            } else {
+                                engine
+                                    .tool_visibility_outcome(
+                                        session,
+                                        Some(&live_agent.name),
+                                        resources,
+                                        depth,
+                                    )
+                                    .await
+                            };
                             let nested = super::super::nested_tools::TurnNestedTools {
                                 engine: Arc::clone(
                                     nested_engine.get_or_insert_with(|| Arc::new(engine.clone())),
@@ -256,45 +288,46 @@ impl TurnToolGate<'_> {
         engine.validate_actor_claim(actor_claim).await?;
         let mut staged = Vec::new();
         let mut hooks_unhealthy = false;
-        let replacement =
-            if !cancel.is_cancelled() && !matches!(&result, Err(ToolError::Cancelled)) && has_hooks
-            {
-                let was_permission_err = matches!(&result, Err(ToolError::Permission(_)));
-                let mut native = match &result {
-                    Ok(output) => NativeToolResult::Ok {
-                        output: output.clone(),
-                        time_ms,
-                    },
-                    Err(e) => NativeToolResult::Err {
-                        message: e.to_string(),
-                    },
-                };
-                let original_native = native.clone();
-                engine.open_staged_events(session);
-                native = apply_tool_execute_after_hooks(
-                    tool_hooks.as_deref().unwrap_or(&HookChain::default()),
-                    &hook_context,
-                    input_for_after.unwrap_or_default(),
-                    native,
-                    // The user's own call has no model round to read a notice in.
-                    !(own_call
-                        || ends_turn
-                        || notices != hya_tool::Notices::Allowed
-                        || state.done
-                        || state.defer_notices),
-                )
-                .await;
-                staged = engine.take_staged_events(session);
-                hooks_unhealthy = activation_hooks
-                    .as_ref()
-                    .is_some_and(|hooks| !hooks.is_healthy());
-                (!was_permission_err && native != original_native).then(|| match native {
-                    NativeToolResult::Ok { output, .. } => Ok(output),
-                    NativeToolResult::Err { message } => Err(ToolError::Other(message)),
-                })
-            } else {
-                None
+        let replacement = if !cancel.is_cancelled()
+            && !matches!(&result, Err(ToolError::Cancelled))
+            && has_after_hooks
+        {
+            let was_permission_err = matches!(&result, Err(ToolError::Permission(_)));
+            let mut native = match &result {
+                Ok(output) => NativeToolResult::Ok {
+                    output: output.clone(),
+                    time_ms,
+                },
+                Err(e) => NativeToolResult::Err {
+                    message: e.to_string(),
+                },
             };
+            let original_native = native.clone();
+            let staged_guard = engine.open_staged_events(session);
+            native = apply_tool_execute_after_hooks(
+                tool_hooks.as_deref().unwrap_or(&HookChain::default()),
+                &hook_context,
+                input_for_after.unwrap_or_default(),
+                native,
+                // The user's own call has no model round to read a notice in.
+                !(own_call
+                    || ends_turn
+                    || notices != hya_tool::Notices::Allowed
+                    || state.done
+                    || state.defer_notices),
+            )
+            .await;
+            staged = staged_guard.take();
+            hooks_unhealthy = activation_hooks
+                .as_ref()
+                .is_some_and(|hooks| !hooks.is_healthy());
+            (!was_permission_err && native != original_native).then(|| match native {
+                NativeToolResult::Ok { output, .. } => Ok(output),
+                NativeToolResult::Err { message } => Err(ToolError::Other(message)),
+            })
+        } else {
+            None
+        };
         // Stamp after the after-hooks so a file they rewrote (a formatter) is
         // the tool's own change, not an external one; the capture still sees
         // the tool's own result.
@@ -327,6 +360,7 @@ impl TurnToolGate<'_> {
             notices == hya_tool::Notices::NotInRound || (withheld && replacement.is_some());
         let result = replacement.unwrap_or(result);
         let tool_succeeded = result.is_ok();
+        let error_text = result.as_ref().err().map(ToString::to_string);
         state.done |= ends_turn && tool_succeeded;
         let (event, retains_artifact) = match result {
             Ok(mut output) => {
@@ -335,16 +369,18 @@ impl TurnToolGate<'_> {
                     artifact_guard.discard()?;
                 }
                 // Cap every tool (builtin/MCP/plugin) after hooks and
-                // immediately before durable Event publication. Whatever
-                // the cap drops is preserved as an artifact first, so a
-                // truncated result stays reachable without re-running the
-                // tool that produced it.
-                let mut output = hya_tool::cap_tool_output_spilling(
-                    output,
-                    result_policy,
-                    &engine.artifacts.store(binding.workdir()),
-                    tc.name.as_str(),
-                );
+                // immediately before durable Event publication. User-issued
+                // shell turns cap in-place without spilling to `.hya/tool-output/`.
+                let mut output = if own_call {
+                    hya_tool::cap_tool_output_with_policy(output, result_policy)
+                } else {
+                    hya_tool::cap_tool_output_spilling(
+                        output,
+                        result_policy,
+                        &engine.artifacts.store(binding.workdir()),
+                        tc.name.as_str(),
+                    )
+                };
                 // Deadline notices ride the same result tail; after-hooks
                 // appended theirs during `apply_tool_execute_after_hooks`.
                 if !state.done
@@ -400,7 +436,7 @@ impl TurnToolGate<'_> {
         } else {
             artifact_guard.discard()?;
         }
-        Ok(tool_succeeded)
+        Ok((tool_succeeded, error_text))
     }
 }
 

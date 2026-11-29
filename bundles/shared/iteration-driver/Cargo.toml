@@ -1,0 +1,17 @@
+[package]
+name = "hya-bundle-iteration-driver"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+hya-proto = { workspace = true }
+hya-runtime-abi = { workspace = true }
+tokio-util = { workspace = true }

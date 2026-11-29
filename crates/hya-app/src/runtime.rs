@@ -49,7 +49,7 @@ pub use crate::bundle_runtime::sidecar;
 ///
 /// Honors the active `config.yaml` [`hya_bundle::BuiltinBundleSelection`].
 pub fn builtin_agent_catalog() -> anyhow::Result<Arc<AgentCatalog>> {
-    builtin_agent_catalog_for(&crate::config::configured_builtin_bundles())
+    builtin_agent_catalog_for(&crate::config::configured_builtin_bundles()?)
 }
 
 /// Agent catalog over the enabled first-party bundles of `selection`.
@@ -310,7 +310,8 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_flags(mut self, flags: RuntimeFlags) -> Self {
         if flags.bare {
-            self.settings.set_builtin_bundles(builtin_selection(true));
+            self.settings
+                .set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
             self.default_agent = None;
         }
         if flags.pure {
@@ -324,10 +325,13 @@ impl RuntimeConfig {
 
 /// The built-in bundle selection of a CLI invocation: the empty set under
 /// `--bare`, else `config.yaml` `bundles.builtin`.
-#[must_use]
-pub fn builtin_selection(bare: bool) -> hya_bundle::BuiltinBundleSelection {
+///
+/// # Errors
+/// Returns an error when `bare` is false and an existing `config.yaml` cannot
+/// be read or parsed.
+pub fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
     if bare {
-        hya_bundle::BuiltinBundleSelection::bare()
+        Ok(hya_bundle::BuiltinBundleSelection::bare())
     } else {
         config::configured_builtin_bundles()
     }
@@ -535,8 +539,9 @@ pub struct BuiltSessionEngine {
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
     mcp_control: Arc<dyn hya_server::McpControl>,
     host_runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
-    app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
+    pub(crate) app_host_runtime: Arc<crate::host_runtime::AppHostRuntime>,
     native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]>,
+    bundle_commands: Vec<hya_server::BundleCommandTemplate>,
     lifecycle: RuntimeTaskOwner,
     runtime_owner: Option<OwnerRunId>,
 }
@@ -822,10 +827,23 @@ fn category_model_fallbacks(categories: &CategoryRegistry) -> HashMap<ModelRef, 
     fallbacks
 }
 
+/// Whether `bundle` runs a native ABI v2 library at engine time. Provider-only
+/// bundles are left out: their kinds register once at config time
+/// ([`crate::provider_kinds`]).
+fn is_engine_native_bundle(bundle: &hya_bundle::Bundle) -> bool {
+    bundle.runtime().is_some_and(|runtime| {
+        runtime.kind == hya_bundle::PreparedRuntimeKind::Native
+            && runtime.abi_version == Some(2)
+            && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
+    })
+}
+
 /// The enabled, present first-party bundles that run a native library at
 /// engine time, in first-party order. Provider-only bundles are left out:
 /// their kinds are registered once, at config time ([`crate::provider_kinds`]).
 fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec<&'static str> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     hya_bundle::FIRST_PARTY_BUNDLES
         .iter()
         .copied()
@@ -835,14 +853,43 @@ fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec
                 .ok()
                 .flatten()
                 .and_then(|catalog| catalog.bundles().first())
-                .and_then(|bundle| bundle.runtime())
-                .is_some_and(|runtime| {
-                    runtime.kind == hya_bundle::PreparedRuntimeKind::Native
-                        && runtime.abi_version == Some(2)
-                        && runtime.capabilities != [hya_bundle::PreparedNativeCapability::Providers]
-                })
+                .is_some_and(is_engine_native_bundle)
         })
         .collect()
+}
+
+/// Releases a claimed runtime owner on early return, cancellation, or panic
+/// until disarmed when ownership transfers into [`BuiltSessionEngine`].
+struct RuntimeOwnerGuard {
+    store: SessionStore,
+    owner: Option<OwnerRunId>,
+}
+
+impl RuntimeOwnerGuard {
+    fn new(store: SessionStore, owner: OwnerRunId) -> Self {
+        Self {
+            store,
+            owner: Some(owner),
+        }
+    }
+
+    fn disarm(&mut self) -> Option<OwnerRunId> {
+        self.owner.take()
+    }
+}
+
+impl Drop for RuntimeOwnerGuard {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take()
+            && let Err(error) = self.store.release_runtime_owner(owner)
+        {
+            tracing::warn!(
+                owner = ?owner,
+                error = %error,
+                "failed to release runtime owner during engine startup cleanup"
+            );
+        }
+    }
 }
 
 /// Compose the built-in [`ToolRegistry`] for `selection` (`config.yaml` -> `bundles.builtin`).
@@ -886,6 +933,7 @@ async fn build_session_engine_with_mcp_defer(
     store
         .claim_runtime_owner(owner_run_id)
         .context("claim runtime owner before startup recovery")?;
+    let mut owner_guard = RuntimeOwnerGuard::new(store.clone(), owner_run_id);
     // Crash recovery: close every assistant turn a dead process left open
     // (`MessageFinished { cancelled, cause: interrupted }`, open tool parts
     // errored, member rows cancelled) before any turn of this process runs.
@@ -909,60 +957,42 @@ async fn build_session_engine_with_mcp_defer(
         Arc::clone(&categories),
     ));
     let host_runtime: Arc<dyn hya_runtime_abi::HostRuntime> = app_host_runtime.clone();
-    let native_ids = enabled_native_bundles(&builtins);
+    // Resolve active first-party and installed bundles once so an enabled
+    // installed replacement cleanly shadows its first-party counterpart before
+    // any native library or catalog entry loads (`--pure` loads no installed
+    // extensions).
+    let active =
+        crate::installed_bundle_refresh::resolve_active_bundles(&builtins, options.pure).await?;
+    for (bundle_id, warning) in &active.unsatisfied {
+        tracing::warn!(bundle_id = %bundle_id, "{warning}");
+    }
+    let known_bundle_tools =
+        crate::installed_bundle_refresh::known_bundle_tools(&active.all_installed)?;
+    let native_ids = active
+        .first_party
+        .iter()
+        .filter(|(_, catalog)| {
+            catalog
+                .bundles()
+                .first()
+                .is_some_and(is_engine_native_bundle)
+        })
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
     let registry = hya_core::kernel::tools::standard_registry();
-    let native_regs = match hya_tool_loader::load_native_bundles(
-        &registry,
-        &native_ids,
-        Arc::clone(&host_runtime),
-    ) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            store.release_runtime_owner(owner_run_id)?;
-            return Err(anyhow::anyhow!("load native bundles: {error}"));
-        }
-    };
+    let native_regs =
+        hya_tool_loader::load_native_bundles(&registry, &native_ids, Arc::clone(&host_runtime))
+            .map_err(|error| anyhow::anyhow!("load native bundles: {error}"))?;
     let mut native = crate::native_bundles::NativeInstall::default();
     for (bundle_id, regs) in native_regs {
         native.add(&app_host_runtime, &bundle_id, regs);
     }
-    // Installed native bundles load the same way as first-party ones
-    // (`--pure` loads no installed extensions).
-    let (installed, disabled) = if options.pure {
-        Default::default()
-    } else {
-        crate::bundle_registry::BundleRegistry::installed_catalogs(
-            &crate::installed_bundle_refresh::bundle_registry_path(),
-        )
-        .await
-        .context("read installed bundles")?
-    };
-    let known_bundle_tools = crate::installed_bundle_refresh::known_bundle_tools(&installed)?;
-    let installed = match crate::installed_bundle_refresh::retain_satisfied(
-        &builtins,
-        installed
+    for catalog in &active.installed {
+        for bundle in catalog
+            .bundles()
             .iter()
-            .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id))
-            .collect(),
-    ) {
-        Ok((kept, unsatisfied)) => {
-            for (bundle_id, warning) in unsatisfied {
-                tracing::warn!(bundle_id = %bundle_id, "{warning}");
-            }
-            kept
-        }
-        Err(error) => {
-            store.release_runtime_owner(owner_run_id)?;
-            return Err(error.into());
-        }
-    };
-    for catalog in installed {
-        for bundle in catalog.bundles().iter().filter(|bundle| {
-            bundle.runtime().is_some_and(|runtime| {
-                runtime.kind == hya_bundle::PreparedRuntimeKind::Native
-                    && runtime.abi_version == Some(2)
-            })
-        }) {
+            .filter(|bundle| is_engine_native_bundle(bundle))
+        {
             let bundle_id = bundle.identity().id.clone();
             let regs = hya_tool_loader::load_installed_native_bundle(
                 &registry,
@@ -986,11 +1016,26 @@ async fn build_session_engine_with_mcp_defer(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
-    let catalog = builtin_agent_catalog_for(&builtins)?;
-    // The startup catalog holds only the enabled first-party bundles, so its
-    // schema rows come straight from the same prepared document.
-    let first_party = crate::installed_bundle_refresh::first_party_catalogs_for(&builtins)?;
-    let schema_rows = first_party
+    // The startup catalog holds only the active unshadowed first-party bundles,
+    // so its schema rows come straight from the same prepared documents.
+    let first_party_refs = active
+        .first_party
+        .iter()
+        .map(|(_, catalog)| *catalog)
+        .filter(|catalog| {
+            catalog
+                .bundles()
+                .iter()
+                .any(crate::installed_bundle_refresh::composes_into_catalog)
+        })
+        .collect::<Vec<_>>();
+    let startup_bundles = BundleCatalog::from_verified_catalogs(&first_party_refs)
+        .context("build startup first-party bundle catalog")?;
+    let catalog = Arc::new(
+        AgentCatalog::new(Arc::new(startup_bundles))
+            .context("build agent catalog over active built-ins")?,
+    );
+    let schema_rows = first_party_refs
         .iter()
         .flat_map(|catalog| catalog.schemas().to_vec())
         .collect::<Vec<_>>();
@@ -998,21 +1043,31 @@ async fn build_session_engine_with_mcp_defer(
         catalog.bundles().as_ref(),
         &schema_rows,
     )?;
-    let use_core_skills = builtins.is_enabled("hya/core-skills")
-        && hya_bundle::first_party_bundle_optional("hya/core-skills")
-            .ok()
-            .flatten()
-            .is_some();
-    let spawns = registry.get("task").is_some();
-    let runtime_registry = RuntimeRegistry::new(registry, catalog);
-    let runtime_registry = if use_core_skills {
-        runtime_registry.with_skill_discovery(
-            hya_engine::skill_catalog::discover,
-            hya_engine::skill_catalog::builtin_skills,
-        )
-    } else {
-        runtime_registry.with_skill_discovery(hya_engine::skill_catalog::discover_native, Vec::new)
-    };
+    let static_skill_bundles = active
+        .first_party
+        .iter()
+        .flat_map(|(_, catalog)| catalog.bundles().iter())
+        .filter(|bundle| {
+            !crate::installed_bundle_refresh::composes_into_catalog(bundle)
+                && !bundle.skills().is_empty()
+        });
+    let builtin_bundle_skills =
+        hya_engine::skill_catalog::skills_from_bundles(static_skill_bundles);
+    let command_bundles = active
+        .first_party
+        .iter()
+        .flat_map(|(_, catalog)| catalog.bundles().iter())
+        .chain(
+            active
+                .installed
+                .iter()
+                .flat_map(|catalog| catalog.bundles().iter()),
+        );
+    let bundle_commands = hya_server::commands_from_bundles(command_bundles)
+        .map_err(|error| anyhow::anyhow!("load bundle command templates: {error}"))?;
+    let child_agents = registry.has_permission(hya_tool::ToolPermission::Task);
+    let runtime_registry =
+        RuntimeRegistry::new(registry, catalog).with_bundle_skills(builtin_bundle_skills);
     let runtime = Arc::new(runtime_registry.with_pure_skills(options.pure));
     runtime.set_known_bundle_tools(known_bundle_tools);
     if !static_sources.is_empty() {
@@ -1029,7 +1084,7 @@ async fn build_session_engine_with_mcp_defer(
         crate::code_mode::plugin_spec_for_mode(
             settings.code_mode(),
             &crate::config::active_config_path(),
-            spawns,
+            child_agents,
         )
         .context("prepare core code-mode runtime specification")?
     };
@@ -1062,7 +1117,10 @@ async fn build_session_engine_with_mcp_defer(
     ));
     let token_accounting = settings.token_accounting();
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
-        .with_rewriters(std::mem::take(&mut native.registrations.rewriters));
+        .with_rewriters(std::mem::take(&mut native.registrations.rewriters))
+        .with_post_write_normalizers(std::mem::take(
+            &mut native.registrations.post_write_normalizers,
+        ));
     let engine_builder = engine
         .with_pure_context(options.pure)
         .with_hook_list(std::mem::take(&mut native.registrations.hooks))
@@ -1165,13 +1223,7 @@ async fn build_session_engine_with_mcp_defer(
     }
     crate::startup_trace::mark("engine_runtime", None);
     app_host_runtime.attach_sidecar_environment(Arc::clone(&sidecar_environment));
-    let started_services = match native.start_services(&host_runtime).await {
-        Ok(started) => started,
-        Err(error) => {
-            store.release_runtime_owner(owner_run_id)?;
-            return Err(error);
-        }
-    };
+    let started_services = native.start_services(&host_runtime).await?;
     engine.register_native_services(started_services.clone());
     let native_services: Arc<[Arc<dyn hya_runtime_abi::NativeService>]> = started_services.into();
     // Release idle Project scopes (and their plugin/bundle processes) even
@@ -1192,9 +1244,10 @@ async fn build_session_engine_with_mcp_defer(
         host_runtime,
         app_host_runtime,
         native_services,
+        bundle_commands,
         lifecycle,
         agent_model_control,
-        runtime_owner: Some(owner_run_id),
+        runtime_owner: owner_guard.disarm(),
     })
 }
 
@@ -1245,7 +1298,6 @@ pub struct ServerEngine {
     agent: Arc<AgentSpec>,
     default_agent: Option<String>,
     pure: bool,
-    use_core_commands: bool,
     pending_discovery: Vec<config::PendingCatalogDiscovery>,
     kinds: Arc<ProviderKinds>,
 }
@@ -1255,11 +1307,6 @@ impl ServerEngine {
     pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
         // The server retains the base. Per-turn guidance is resolved by the harness.
         let builtin_selection = runtime.settings.builtin_bundles().clone();
-        let use_core_commands = builtin_selection.is_enabled("hya/core-commands")
-            && hya_bundle::first_party_bundle_optional("hya/core-commands")
-                .ok()
-                .flatten()
-                .is_some();
         let catalog = builtin_agent_catalog_for(&builtin_selection)?;
         let agent = Arc::new(AgentSpec {
             name: AgentName::new(catalog.default_agent_id()),
@@ -1285,7 +1332,6 @@ impl ServerEngine {
             agent,
             default_agent: runtime.default_agent,
             pure: runtime.pure,
-            use_core_commands,
             pending_discovery: runtime.pending_discovery,
             kinds: runtime.kinds,
         })
@@ -1300,6 +1346,7 @@ impl ServerEngine {
             .context("questions receiver missing")?;
         let engine = self.built.engine();
         let provider_manager = crate::ProviderManager::new(Arc::clone(&engine), self.kinds);
+        let bundle_commands = self.built.bundle_commands.clone();
         let state = hya_server::AppState::new(engine, self.agent)
             .with_provider_control(Arc::new(provider_manager.clone()))
             .with_question_requests(questions)
@@ -1307,7 +1354,7 @@ impl ServerEngine {
             .with_agent_model_control(Arc::new(self.built.agent_model_control()))
             .with_default_agent(self.default_agent)
             .with_pure_guidance(self.pure)
-            .with_core_commands(self.use_core_commands)
+            .with_bundle_commands(bundle_commands)
             .with_allowed_hosts(hosts)
             .with_permission_requests(asks);
         Ok(ServerRuntime {
@@ -1555,5 +1602,36 @@ mod open_store_tests {
         assert!(fallback.memory_fallback().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_owner_guard_releases_on_drop_unless_disarmed() {
+        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let first = hya_proto::OwnerRunId::new();
+        store.claim_runtime_owner(first).unwrap();
+        {
+            let _guard = super::RuntimeOwnerGuard::new(store.clone(), first);
+            // While held, another owner cannot claim the store.
+            assert!(
+                store
+                    .claim_runtime_owner(hya_proto::OwnerRunId::new())
+                    .is_err()
+            );
+        }
+        // Dropping the guard released `first`, so `second` can now claim cleanly.
+        let second = hya_proto::OwnerRunId::new();
+        store.claim_runtime_owner(second).unwrap();
+        let disarmed = {
+            let mut guard = super::RuntimeOwnerGuard::new(store.clone(), second);
+            guard.disarm()
+        };
+        assert_eq!(disarmed, Some(second));
+        // Still owned because the guard was disarmed before drop.
+        assert!(
+            store
+                .claim_runtime_owner(hya_proto::OwnerRunId::new())
+                .is_err()
+        );
+        store.release_runtime_owner(second).unwrap();
     }
 }

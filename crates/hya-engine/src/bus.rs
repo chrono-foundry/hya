@@ -45,6 +45,12 @@ impl EventBus {
     pub fn subscribe(&self) -> broadcast::Receiver<Envelope> {
         self.tx.subscribe()
     }
+
+    /// Number of active live-broadcast receivers currently attached to this bus.
+    #[must_use]
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
 }
 
 impl Default for EventBus {

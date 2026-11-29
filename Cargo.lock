@@ -1292,6 +1292,8 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-bundle",
+ "hya-bundle-prepare",
+ "hya-bundle-team-contract",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1328,6 +1330,7 @@ dependencies = [
  "http-body-util",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-child-io",
  "hya-core",
  "hya-engine",
@@ -1363,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.51.0"
+version = "0.52.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1408,6 +1411,7 @@ name = "hya-bundle"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-version",
  "serde",
@@ -1416,6 +1420,45 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "hya-bundle-file-diff"
+version = "0.0.0"
+dependencies = [
+ "hya-tool",
+ "similar",
+]
+
+[[package]]
+name = "hya-bundle-iteration-driver"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-proto",
+ "hya-runtime-abi",
+ "tokio-util",
+]
+
+[[package]]
+name = "hya-bundle-prepare"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hya-bundle",
+ "hya-proto",
+ "hya-version",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+]
+
+[[package]]
+name = "hya-bundle-team-contract"
+version = "0.0.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -1429,6 +1472,7 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-plugin-claude",
  "hya-proto",
@@ -1479,6 +1523,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-bundle",
+ "hya-bundle-file-diff",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1487,7 +1532,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
- "similar",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
@@ -1501,6 +1545,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-context",
  "hya-engine",
  "hya-proto",
@@ -1597,6 +1642,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-context",
  "hya-core",
  "hya-proto",
@@ -1623,6 +1669,8 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-bundle",
+ "hya-bundle-iteration-driver",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1639,6 +1687,8 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "hya-bundle-file-diff",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-proto",
  "hya-runtime-abi",
@@ -1662,6 +1712,8 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-bundle",
+ "hya-bundle-iteration-driver",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1700,6 +1752,7 @@ dependencies = [
  "clap",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-store",
  "hya-version",
@@ -1737,6 +1790,7 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-coding-extras",
  "hya-engine",
  "hya-hashline",
@@ -1764,6 +1818,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-team-contract",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -1800,6 +1855,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-proto",
  "hya-provider",
@@ -1863,6 +1919,7 @@ dependencies = [
  "hya-proto",
  "hya-provider",
  "reqwest",
+ "secrecy",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
@@ -1908,7 +1965,6 @@ dependencies = [
  "hya-provider-openai-core",
  "hya-runtime-abi",
  "hya-version",
- "reqwest",
  "serde_json",
  "tokio",
 ]
@@ -1925,7 +1981,6 @@ dependencies = [
  "hya-provider-openai-core",
  "hya-runtime-abi",
  "rand_core 0.9.5",
- "reqwest",
  "serde_json",
  "sha2",
  "tokio",
@@ -1938,7 +1993,6 @@ dependencies = [
  "base64 0.22.1",
  "hya-proto",
  "hya-provider",
- "reqwest",
  "serde_json",
  "time",
  "tracing",
@@ -2009,6 +2063,7 @@ dependencies = [
  "http-body-util",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-proto",
  "hya-provider",
@@ -2036,6 +2091,7 @@ dependencies = [
  "http-body-util",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-engine",
  "hya-mcp",
  "hya-proto",
@@ -2133,6 +2189,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-context",
  "hya-proto",
  "hya-provider",
@@ -2176,6 +2233,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
@@ -2197,6 +2255,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "hya-bundle",
  "hya-runtime-abi",
  "mime_guess",
  "pbjson-types",
@@ -2205,6 +2264,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3794,6 +3855,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "secrecy"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bd1c54ea06cfd2f6b63219704de0b9b4f72dcc2b8fdef820be6cd799780e91e"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "security-framework"

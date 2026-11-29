@@ -212,6 +212,16 @@ pub trait HostSessionStore: Send + Sync {
             "project changes are unavailable".into(),
         ))
     }
+
+    /// Registered project roots and active (non-archived) session working
+    /// directories known to the host.
+    ///
+    /// Bundles serving filesystem or language-server endpoints use this list
+    /// with [`hya_tool::ProjectScope`] to enforce workspace containment before
+    /// reading or mutating host paths.
+    async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
+        Ok(Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -555,6 +565,18 @@ pub struct TurnRouteOutcome {
     pub failure_class: TurnRouteFailureClass,
 }
 
+/// Bundle-owned admission step executed by
+/// [`HostTurnRunner::run_turn_with_admission`] under the session's turn lease
+/// and after any fenced sidecar reaches readiness, right before the turn loop
+/// starts.
+#[async_trait]
+pub trait TurnAdmission: Send + Sync {
+    /// Persist the turn's prompt and state transitions under the active lease
+    /// and ready sidecar. Returning `Ok(None)` skips the turn cleanly without
+    /// running a model round.
+    async fn admit(&self) -> Result<Option<MessageId>, HostError>;
+}
+
 /// Session creation and turn-driving capability without linking `hya-engine`.
 #[async_trait]
 pub trait HostTurnRunner: Send + Sync {
@@ -573,24 +595,48 @@ pub trait HostTurnRunner: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError>;
 
-    /// Run one call of `tool` with `input` that the user issued themself
-    /// (for example `!cmd` as `bash`) as a turn of `session` under the
-    /// session's agent, and await its [`TurnOutcome`]. The turn runs on the
-    /// host's one turn path: its one round carries the call, which goes
-    /// through the same tool gate as a model's. An ask about the command or
-    /// tool is answered as the user's own (allow once); Deny rules, a
-    /// `tool.execute.before` veto, and an outside directory's ask still
-    /// apply. A failed call finishes the turn with `Error`. Returns
-    /// [`HostError::Conflict`] when the session has an active turn.
-    async fn run_user_tool_call(
+    /// Run a turn whose durable admission step executes *under* the session's
+    /// turn lease and *after* any fenced sidecar reaches readiness.
+    ///
+    /// For [`TurnStart::IfIdle`], an already-active session returns
+    /// [`HostError::Conflict`] without invoking `admission`. If `admission`
+    /// returns `Ok(None)`, the turn ends immediately without running a model
+    /// round (`TurnOutcome` with `finish_reason: None`).
+    async fn run_turn_with_admission(
         &self,
-        _session: SessionId,
-        _tool: String,
-        _input: Value,
+        request: TurnStartRequest,
+        admission: Arc<dyn TurnAdmission>,
+        cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable(
-            "user tool calls are unavailable".into(),
-        ))
+        if request.start == TurnStart::IfIdle
+            && matches!(
+                self.turn_status(request.session).await?,
+                TurnStatus::Running
+            )
+        {
+            return Err(HostError::Conflict(format!(
+                "session `{}` has an active turn",
+                request.session
+            )));
+        }
+        let Some(_prompt) = admission.admit().await? else {
+            return Ok(TurnOutcome {
+                session: request.session,
+                message_id: None,
+                finish_reason: None,
+                output_text: String::new(),
+                error: None,
+                route_outcomes: Vec::new(),
+            });
+        };
+        self.run_turn(request, cancel).await
+    }
+
+    /// Stop any persistent fenced sidecar retained for `claim`, returning its
+    /// shutdown error diagnostic when termination fails so callers can record
+    /// the failure durably before releasing the claim.
+    async fn stop_fenced_sidecar(&self, _claim: ActorClaim) -> Result<(), HostError> {
+        Ok(())
     }
 
     /// Spawn a new session and execute its initial turn.
@@ -710,6 +756,33 @@ pub struct ModelWindowInfo {
     pub sends_tool_images: bool,
 }
 
+/// One model entry in [`ModelCatalogSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogEntry {
+    /// Owning provider identifier.
+    pub provider_id: String,
+    /// Provider-local model identifier.
+    pub model_id: String,
+    /// Whether the exact `provider_id/model_id` is currently servable.
+    pub servable: bool,
+    /// Advertised reasoning effort variant labels (empty when unadvertised).
+    pub reasoning_variants: Vec<String>,
+}
+
+/// Read-only snapshot of configured models, providers, and logical model
+/// categories for bundle-owned model selection policies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogSnapshot {
+    /// Process default model reference.
+    pub default_model: ModelRef,
+    /// Configured provider (vendor) identifiers.
+    pub providers: Vec<String>,
+    /// Catalog models in stable order.
+    pub models: Vec<ModelCatalogEntry>,
+    /// Configured model categories mapped to ordered failover candidate lists.
+    pub categories: BTreeMap<String, Vec<ModelRef>>,
+}
+
 /// Direct and streaming model invocation routed through the host.
 #[async_trait]
 pub trait HostModelCaller: Send + Sync {
@@ -745,6 +818,14 @@ pub trait HostModelCaller: Send + Sync {
     ) -> Result<ResolvedModelRoute, HostError> {
         Err(HostError::Unavailable(
             "explicit model route resolution is unavailable in this runtime".into(),
+        ))
+    }
+
+    /// Snapshot the live provider model catalog, default model, and configured
+    /// model-category failover chains.
+    async fn model_catalog(&self) -> Result<ModelCatalogSnapshot, HostError> {
+        Err(HostError::Unavailable(
+            "model catalog snapshot is unavailable in this runtime".into(),
         ))
     }
 }
@@ -803,21 +884,6 @@ pub struct ScopeCatalogSnapshot {
     pub diagnostics: Vec<String>,
 }
 
-/// Inputs of [`HostCatalogReader::resolve_agent_model`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentModelRequest {
-    /// Session whose binding (and agent model preferences) the child inherits.
-    pub parent: SessionId,
-    /// Agent the child session runs.
-    pub agent: AgentName,
-    /// Model the caller named, if any.
-    pub model: Option<ModelRef>,
-    /// Model category the caller named, if any.
-    pub category: Option<String>,
-    /// Reasoning effort the caller named, if any.
-    pub effort: Option<String>,
-}
-
 /// Call options of an agent for a one-off model call made in a session
 /// ([`HostCatalogReader::agent_call_options`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,21 +940,6 @@ pub trait HostCatalogReader: Send + Sync {
         ))
     }
 
-    /// Resolve the model (with any `#effort` suffix) a child of
-    /// `request.parent` running `request.agent` uses, with the spawn
-    /// precedence of `task`: from lowest to highest, the base model, the
-    /// agent's remembered preference, its category, its model, the request's
-    /// category, and the request's model matched against the provider catalog.
-    /// The parent's agent must be allowed to spawn `request.agent`.
-    async fn resolve_agent_model(
-        &self,
-        _request: AgentModelRequest,
-    ) -> Result<ModelRef, HostError> {
-        Err(HostError::Unavailable(
-            "agent model resolution is unavailable in this runtime".into(),
-        ))
-    }
-
     /// Resolve the prompt, effective model, and reasoning of `agent` for a
     /// one-off model call billed to `session`. Answers for any agent the
     /// session's binding resolves, private agents included; it neither spawns
@@ -911,6 +962,26 @@ pub trait HostCatalogReader: Send + Sync {
         _agent: &AgentName,
     ) -> Result<(), HostError> {
         Ok(())
+    }
+
+    /// Authorize a non-interactive resource action against the host's active
+    /// permission policy (for example `Action::custom("lsp")` in a `BundleApi`
+    /// handler).
+    ///
+    /// Fails closed by default (`HostError::PermissionDenied`) when a host
+    /// runtime does not provide permission evaluation, and returns
+    /// [`HostError::PermissionDenied`] when denied or requiring interactive
+    /// approval without a matching grant.
+    async fn authorize_permission(
+        &self,
+        _action: hya_tool::Action,
+        _resource: hya_tool::Resource,
+        _tool: Option<&str>,
+        _read_only: bool,
+    ) -> Result<(), HostError> {
+        Err(HostError::PermissionDenied(
+            "permission authorization unavailable".into(),
+        ))
     }
 }
 

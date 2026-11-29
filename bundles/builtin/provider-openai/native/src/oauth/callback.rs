@@ -1,54 +1,64 @@
 //! Loopback HTTP callback server for authorization-code OAuth (RFC 8252).
+//!
+//! Uses async `tokio::net::TcpListener` so dropping/cancelling the login future
+//! immediately aborts the wait and releases the loopback port without leaking a
+//! blocking thread.
 
 use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hya_provider::OAuthError;
+use hya_provider_openai_core::oauth_support::{sanitize_error_code, sanitize_error_detail};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 
-/// Wait for a single OAuth redirect on a loopback port.
-///
-/// Returns query parameters from the callback URL (`code`, `state`, `error`, …).
-pub(super) fn bind_callback(port: u16) -> Result<TcpListener, OAuthError> {
+/// Bind the loopback callback listener on `127.0.0.1:<port>`.
+pub(super) async fn bind_callback(port: u16) -> Result<TcpListener, OAuthError> {
     TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
         .map_err(|e| OAuthError::Protocol(format!("bind OAuth callback on 127.0.0.1:{port}: {e}")))
 }
 
-pub(super) fn wait_for_callback(
+/// Wait asynchronously for a single OAuth redirect on `listener` matching
+/// `path`. Returns query parameters (`code`, `state`, `error`, …) and is
+/// immediately abortable when the returned future is dropped.
+pub(super) async fn wait_for_callback(
     listener: TcpListener,
     path: &str,
     timeout: Duration,
 ) -> Result<HashMap<String, String>, OAuthError> {
-    listener.set_nonblocking(true).map_err(OAuthError::Io)?;
-    let deadline = Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return Err(OAuthError::Timeout(format!(
                 "timed out waiting for OAuth callback on loopback {path}"
             )));
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if let Some(params) = handle_connection(stream, path)? {
-                    return Ok(params);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return Err(OAuthError::Io(e)),
+        let (stream, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| {
+                OAuthError::Timeout(format!(
+                    "timed out waiting for OAuth callback on loopback {path}"
+                ))
+            })?
+            .map_err(OAuthError::Io)?;
+        if let Some(params) = handle_connection(stream, path).await? {
+            return Ok(params);
         }
     }
 }
 
-fn handle_connection(
+async fn handle_connection(
     mut stream: TcpStream,
     expected_path: &str,
 ) -> Result<Option<HashMap<String, String>>, OAuthError> {
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).unwrap_or(0);
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
     let request = String::from_utf8_lossy(&buf[..n]);
     let request_line = request.lines().next().unwrap_or("");
     let target = request_line.split_whitespace().nth(1).unwrap_or("/");
@@ -57,22 +67,43 @@ fn handle_connection(
         None => (target, ""),
     };
     if req_path != expected_path {
-        let _ = write_response(&mut stream, 404, "Not Found", "Unexpected callback path.");
+        let _ = write_response(&mut stream, 404, "Not Found", "Unexpected callback path.").await;
         return Ok(None);
     }
     let params = parse_query(query);
     let error = params.get("error").cloned();
     let body = if let Some(err) = error.as_deref() {
+        let code = sanitize_error_code(err);
         let desc = params
             .get("error_description")
-            .map(String::as_str)
-            .unwrap_or("authorization failed");
-        format!("Sign-in failed: {err} — {desc}. You can close this tab.")
+            .map(|s| sanitize_error_detail(s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "authorization failed".to_string());
+        format!(
+            "Sign-in failed: {} — {}. You can close this tab.",
+            html_escape(&code),
+            html_escape(&desc)
+        )
     } else {
         "Sign-in complete. You can close this browser tab and return to the terminal.".to_string()
     };
-    let _ = write_response(&mut stream, 200, "OK", &body);
+    let _ = write_response(&mut stream, 200, "OK", &body).await;
     Ok(Some(params))
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -116,7 +147,7 @@ fn url_decode(s: &str) -> String {
     out
 }
 
-fn write_response(
+async fn write_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -131,34 +162,54 @@ fn write_response(
          Content-Length: {}\r\nConnection: close\r\n\r\n{html}",
         html.len()
     );
-    stream.write_all(response.as_bytes())?;
-    stream.flush()
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::net::TcpStream;
-    use std::thread;
 
-    #[test]
-    fn captures_code_and_state_from_callback() {
-        let listener = bind_callback(0).unwrap();
+    #[tokio::test]
+    async fn captures_code_and_state_from_callback() {
+        let listener = bind_callback(0).await.unwrap();
         assert!(listener.local_addr().unwrap().ip().is_loopback());
         let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            wait_for_callback(listener, "/auth/callback", Duration::from_secs(5)).unwrap()
+        let handle = tokio::spawn(async move {
+            wait_for_callback(listener, "/auth/callback", Duration::from_secs(5))
+                .await
+                .unwrap()
         });
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         stream
             .write_all(
                 b"GET /auth/callback?code=abc%20123&state=xyz HTTP/1.1\r\nHost: localhost\r\n\r\n",
             )
+            .await
             .unwrap();
-        let params = handle.join().unwrap();
+        let params = handle.await.unwrap();
         assert_eq!(params.get("code").unwrap(), "abc 123");
         assert_eq!(params.get("state").unwrap(), "xyz");
+    }
+
+    #[tokio::test]
+    async fn dropping_callback_future_immediately_cancels_and_releases_port() {
+        let listener = bind_callback(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = tokio::time::Instant::now();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(25),
+            wait_for_callback(listener, "/auth/callback", Duration::from_secs(600)),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "outer cancellation should interrupt wait"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // Port must be released immediately once the future is dropped.
+        let rebound = bind_callback(port).await;
+        assert!(rebound.is_ok(), "port {port} should be freed immediately");
     }
 }

@@ -23,6 +23,8 @@
 mod agents;
 /// Wall-clock budget and staged notices for a headless run.
 pub mod deadline;
+/// Shared Git subprocess helpers for VCS operations and bundles.
+pub mod git;
 /// Internal resource URLs (`artifact://`, `skill://`, `local://`) for
 /// agent-owned payloads. Ordinary filesystem paths are unaffected.
 pub mod handle;
@@ -38,6 +40,8 @@ mod output_cap;
 pub mod path;
 /// Allow/ask/deny permission plane: invocation policy, resource rules, and asks.
 pub mod permission;
+/// Generic in-lock post-write file normalization plane.
+pub mod post_write;
 #[cfg(unix)]
 pub mod process_group;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).
@@ -52,7 +56,7 @@ pub use interaction::{
     QuestionPrompt, QuestionReply, QuestionRequest,
 };
 pub use namespace::{InvalidNamespacedName, NAMESPACE_SEPARATOR, namespace_of, namespaced_name};
-pub use nested::{NestedToolPlane, NestedTools};
+pub use nested::{NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools};
 pub use output_cap::{
     MAX_CODING_ATTACHMENT_BYTES, MAX_CODING_OUTPUT_PATH_BYTES, MAX_TOOL_OUTPUT_CHARS,
     cap_tool_output, cap_tool_output_spilling, cap_tool_output_with_policy, json_char_len,
@@ -64,6 +68,7 @@ pub use permission::{
     PermissionModel, PermissionPlane, PermissionRules, PermissionTarget, RememberScope, Resource,
     Rule, external_directory_grant_matches, glob_match,
 };
+pub use post_write::{PostWriteNormalizer, PostWriteOutcome, PostWritePlane};
 pub use project_scope::ProjectScope;
 pub use skill::{
     MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, ParsedSkill, SkillCatalogEntry,
@@ -71,8 +76,8 @@ pub use skill::{
     SkillInfo, SkillParseError, SkillPlane, is_embedded_skill, skill_name_problem, skills_section,
 };
 pub use tool::{
-    AliasVisibility, DuplicateName, ExtensionPlanes, NamedTool, Notices, ParentSession,
-    RESERVED_KERNEL_TOOLS, ResolvedTool, Tool, ToolCtx, ToolError, ToolOperation, ToolPermission,
-    ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy, ToolViewFlags, ToolViewInject,
-    is_reserved_kernel_tool,
+    AliasVisibility, DuplicateName, ExtensionPlane, ExtensionPlaneId, ExtensionPlanes, NamedTool,
+    Notices, ParentSession, RESERVED_KERNEL_TOOLS, ResolvedTool, Tool, ToolCtx, ToolError,
+    ToolOperation, ToolPermission, ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy,
+    ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
 };

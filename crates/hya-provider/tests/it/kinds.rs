@@ -24,10 +24,18 @@ impl ProviderAuthFlow for Flow {
     fn default_model(&self) -> &str {
         "model"
     }
-    async fn login(&self, _request: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError> {
+    async fn login(
+        &self,
+        _request: OAuthLoginRequest,
+        _http: Arc<dyn hya_provider::OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
         Err(OAuthError::Timeout("not interactive".into()))
     }
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<OAuthCredential, OAuthError> {
+    async fn refresh(
+        &self,
+        credential: &OAuthCredential,
+        _http: Arc<dyn hya_provider::OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
         Ok(credential.clone())
     }
 }

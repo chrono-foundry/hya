@@ -28,18 +28,25 @@
 //!
 //! Counts at N=64, main -> now:
 //!
-//! | phase | statements | transactions | events | why |
-//! | --- | --- | --- | --- | --- |
-//! | spawn | 4094 -> 5398 | 395 -> 265 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
-//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which main's phase ran as its final answer |
-//! | report+archive | 1344 -> 4480 | 64 -> 512 | 320 -> 896 | the member's `report` round, the report checks, and the archive batch with its model-written handoff; main called the supervisor's `submit_report` |
-//! | revive | 5121 -> 5441 | 448 -> 256 | 1280 -> 1216 | the mail that wakes a member commits in its revival's batch |
+//! | phase | statements | transactions | events | projection_clones | why |
+//! | --- | --- | --- | --- | --- | --- |
+//! | spawn | 4094 -> 5080 | 395 -> 265 | 1162 -> 1227 | ~153 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
+//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | 0 | ends when a member asks for its `report` round, which main's phase ran as its final answer |
+//! | report+archive | 1344 -> 4608 | 64 -> 512 | 320 -> 896 | 64 | the member's `report` round, the report checks, and the archive batch with its model-written handoff; main called the supervisor's `submit_report` |
+//! | revive | 5121 -> 5249 | 448 -> 256 | 1280 -> 1216 | 0 | the mail that wakes a member commits in its revival's batch |
 //!
-//! Statements are the median of seven runs. Transactions and events must match exactly;
-//! statements may drift by `2 + N/16`, and by `4 + N/2` on `work` rows, which stays under one
-//! statement per member; bytes by `3·(N+1)`. A `work` row's statements vary with its members'
-//! concurrent turns, and `spawn`'s are merged into it (seven runs at N=64 drifted up to 6 from
-//! the median with `spawn`'s; earlier splits of the phase drifted up to 23).
+//! All seven collected counters (`statements`, `transactions`, `events`, `bytes`,
+//! `projection_clones`, `projection_clone_bytes`, `mail_clone_bytes`) are required in
+//! `lifecycle-baseline.json` and enforced by `--check`: omitting a counter fails the check.
+//! Statements are the median of five runs. Transactions, events, and `mail_clone_bytes` must
+//! match exactly; statements may drift by `2 + N/16`, and by `4 + N/8` on `work` rows (with
+//! `spawn` statements merged in); bytes by `3·(N+1)`. On non-`spawn` rows, `projection_clones`
+//! must match exactly (`0` on `work`/`revive`, `N` on `report+archive`) and
+//! `projection_clone_bytes` within `0` (when baseline is `0`) or `3·(N+1)`. On `spawn` rows,
+//! where concurrent wakes contend on the cached root projection, `projection_clones` and
+//! `projection_clone_bytes` are gated by upper-bound ceilings (`baseline + 2 + N/2` clones and
+//! `baseline + baseline/2 + 4096` bytes, reflecting the larger size of late root clones) so
+//! improvements pass and regressions fail.
 use anyhow::{Context, bail};
 use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
@@ -244,7 +251,7 @@ fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
     ]
     .into_iter()
     .map(|(id, role, extra)| {
-        hya_bundle::prepare_package(BundleSource::new(
+        hya_bundle_tooling::prepare_package(BundleSource::new(
             format!("hya/{id}"),
             vec![
                 SourceFile::new(
@@ -316,6 +323,7 @@ impl Observer {
 }
 
 async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
+    hya_bundle_tooling::install_source_preparer();
     std::fs::write(dir.join("input.txt"), "benchmark input\n")?;
     let store =
         SessionStore::connect(dir.join("events.db").to_str().context("database path")?).await?;
@@ -438,15 +446,33 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
     Ok(rows)
 }
 
+const DEFAULT_BASELINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/lifecycle-baseline.json");
+
+const REQUIRED_METRICS: &[&str] = &[
+    "bytes",
+    "events",
+    "mail_clone_bytes",
+    "projection_clone_bytes",
+    "projection_clones",
+    "statements",
+    "transactions",
+];
+
 pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut json_output = false;
     let mut baseline = None;
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json_output = true,
-            "--check" => baseline = Some(args.next().context("--check requires path")?),
-            _ => bail!("usage: lifecycle-bench [--json] [--check baseline.json]"),
+            "--check" => {
+                let path = match args.peek() {
+                    Some(next) if !next.starts_with('-') => args.next().unwrap_or_default(),
+                    _ => DEFAULT_BASELINE.to_owned(),
+                };
+                baseline = Some(path);
+            }
+            _ => bail!("usage: lifecycle-bench [--json] [--check [baseline.json]]"),
         }
     }
     // Counts must not depend on this machine's config, nor on random handle names.
@@ -515,38 +541,94 @@ fn merge_spawn_statements(rows: &mut [Row]) {
     }
 }
 
-/// `racing` rows (`work`, with `spawn` merged into it) vary run to run with their members'
-/// concurrent turns, and woken members still read when `spawn` ends. Their statements may drift
-/// by `4 + N/2`, below the N of one more statement per member.
+/// `racing` rows (`work`, with `spawn` merged into it) vary slightly run to run with their
+/// members' concurrent turns, and woken members still read when `spawn` ends. Their statements
+/// may drift by `4 + N/8`, well below one statement per member. Every collected metric—including
+/// `projection_clones`, `projection_clone_bytes`, and `mail_clone_bytes`—must be present in the
+/// baseline and is enforced here (nothing is silently ignored).
 fn check_row(actual: &Row, expected: &Row, racing: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         (actual.n, &actual.scenario, &actual.phase)
             == (expected.n, &expected.scenario, &expected.phase),
         "baseline row identity differs"
     );
+    for metric in REQUIRED_METRICS {
+        anyhow::ensure!(
+            expected.counts.contains_key(*metric),
+            "baseline row {} N={} {} missing required metric {metric}",
+            expected.scenario,
+            expected.n,
+            expected.phase,
+        );
+    }
+    for metric in actual.counts.keys() {
+        anyhow::ensure!(
+            expected.counts.contains_key(metric),
+            "baseline row {} N={} {} omits collected metric {metric}",
+            expected.scenario,
+            expected.n,
+            expected.phase,
+        );
+    }
+    let is_spawn = actual.phase == "spawn";
+    let n = actual.n as u64;
     for (metric, expected_value) in &expected.counts {
-        let value = actual
+        let value = *actual
             .counts
             .get(metric)
             .with_context(|| format!("missing metric {metric}"))?;
-        let n = actual.n as u64;
-        let tolerance = match metric.as_str() {
-            "statements" if racing => 4 + n / 2,
-            "statements" => 2 + n / 16,
-            "bytes" => 3 * (n + 1),
-            _ => 0,
-        };
-        anyhow::ensure!(
-            value.abs_diff(*expected_value) <= tolerance,
-            "count regression: {} N={} {} {}={} baseline={} tolerance={}",
-            actual.scenario,
-            actual.n,
-            actual.phase,
-            metric,
-            value,
-            *expected_value,
-            tolerance
-        );
+        match metric.as_str() {
+            "projection_clones" if is_spawn => {
+                let ceiling = expected_value.saturating_add(2 + n / 2);
+                anyhow::ensure!(
+                    value <= ceiling,
+                    "count regression: {} N={} {} {}={} baseline={} ceiling={}",
+                    actual.scenario,
+                    actual.n,
+                    actual.phase,
+                    metric,
+                    value,
+                    *expected_value,
+                    ceiling
+                );
+            }
+            "projection_clone_bytes" if is_spawn => {
+                let ceiling = expected_value
+                    .saturating_add(*expected_value / 2)
+                    .saturating_add(4096);
+                anyhow::ensure!(
+                    value <= ceiling,
+                    "count regression: {} N={} {} {}={} baseline={} ceiling={}",
+                    actual.scenario,
+                    actual.n,
+                    actual.phase,
+                    metric,
+                    value,
+                    *expected_value,
+                    ceiling
+                );
+            }
+            _ => {
+                let tolerance = match metric.as_str() {
+                    "statements" if racing => 4 + n / 8,
+                    "statements" => 2 + n / 16,
+                    "bytes" => 3 * (n + 1),
+                    "projection_clone_bytes" if *expected_value > 0 => 3 * (n + 1),
+                    _ => 0,
+                };
+                anyhow::ensure!(
+                    value.abs_diff(*expected_value) <= tolerance,
+                    "count regression: {} N={} {} {}={} baseline={} tolerance={}",
+                    actual.scenario,
+                    actual.n,
+                    actual.phase,
+                    metric,
+                    value,
+                    *expected_value,
+                    tolerance
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -588,39 +670,94 @@ mod tests {
         )
     }
 
+    fn full_counts(statements: u64, clones: u64, clone_bytes: u64) -> BTreeMap<String, u64> {
+        BTreeMap::from([
+            ("bytes".into(), 100),
+            ("events".into(), 2),
+            ("mail_clone_bytes".into(), 0),
+            ("projection_clone_bytes".into(), clone_bytes),
+            ("projection_clones".into(), clones),
+            ("statements".into(), statements),
+            ("transactions".into(), 1),
+        ])
+    }
+
     #[test]
-    fn baseline_gates_counts_with_documented_noise_but_ignores_time() -> anyhow::Result<()> {
+    fn baseline_gates_all_seven_counts_and_rejects_omissions_or_clone_regressions()
+    -> anyhow::Result<()> {
         let expected = Row {
             scenario: "A".into(),
             n: 1,
-            phase: "work".into(),
+            phase: "report+archive".into(),
             wall_ms: 1.0,
-            counts: BTreeMap::from([
-                ("bytes".into(), 100),
-                ("events".into(), 2),
-                ("statements".into(), 10),
-                ("transactions".into(), 1),
-            ]),
+            counts: full_counts(10, 1, 2000),
         };
-        let mut actual: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
+        let mut actual = expected.clone();
         actual.wall_ms = 999999.0;
         actual.counts.insert("statements".into(), 12);
         actual.counts.insert("bytes".into(), 106);
-        actual.counts.insert("projection_clones".into(), 10);
+        actual.counts.insert("projection_clone_bytes".into(), 2006);
         check_row(&actual, &expected, false)?;
         for (metric, value) in [
             ("bytes", 107),
             ("statements", 13),
             ("events", 3),
             ("transactions", 2),
+            ("projection_clones", 2),
+            ("projection_clone_bytes", 2007),
+            ("mail_clone_bytes", 1),
         ] {
-            let mut changed: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
+            let mut changed = expected.clone();
             changed.counts.insert(metric.into(), value);
             assert!(
                 check_row(&changed, &expected, false).is_err(),
                 "{metric} regression must fail"
             );
         }
+        // Omitting clone counters from the baseline must fail instead of silently ignoring them.
+        for omitted in [
+            "projection_clones",
+            "projection_clone_bytes",
+            "mail_clone_bytes",
+        ] {
+            let mut partial_expected = expected.clone();
+            partial_expected.counts.remove(omitted);
+            assert!(
+                check_row(&expected, &partial_expected, false).is_err(),
+                "omitting {omitted} from baseline must fail check_row"
+            );
+        }
+        // Spawn rows enforce upper-bound ceilings on projection_clones / projection_clone_bytes
+        // (improvements pass, regressions fail).
+        let spawn_expected = Row {
+            scenario: "A".into(),
+            n: 16,
+            phase: "spawn".into(),
+            wall_ms: 0.0,
+            counts: full_counts(1000, 38, 460_000),
+        };
+        let mut spawn_better = spawn_expected.clone();
+        spawn_better.counts.insert("projection_clones".into(), 20);
+        spawn_better
+            .counts
+            .insert("projection_clone_bytes".into(), 200_000);
+        check_row(&spawn_better, &spawn_expected, false)?;
+        let mut spawn_regressed = spawn_expected.clone();
+        spawn_regressed
+            .counts
+            .insert("projection_clones".into(), 49);
+        assert!(
+            check_row(&spawn_regressed, &spawn_expected, false).is_err(),
+            "spawn projection_clones above ceiling must fail"
+        );
+        let mut spawn_bytes_regressed = spawn_expected.clone();
+        spawn_bytes_regressed
+            .counts
+            .insert("projection_clone_bytes".into(), 694_097);
+        assert!(
+            check_row(&spawn_bytes_regressed, &spawn_expected, false).is_err(),
+            "spawn projection_clone_bytes above ceiling must fail"
+        );
         Ok(())
     }
 
@@ -631,17 +768,17 @@ mod tests {
             (16, false, 3),
             (64, false, 6),
             (1, true, 4),
-            (16, true, 12),
-            (64, true, 36),
+            (16, true, 6),
+            (64, true, 12),
         ] {
             let expected = Row {
                 scenario: "B".into(),
                 n,
                 phase: "work".into(),
                 wall_ms: 0.0,
-                counts: BTreeMap::from([("statements".into(), 1000)]),
+                counts: full_counts(1000, 0, 0),
             };
-            let mut actual: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
+            let mut actual = expected.clone();
             for value in [1000 + tolerance, 1000 - tolerance] {
                 actual.counts.insert("statements".into(), value);
                 check_row(&actual, &expected, racing)?;
@@ -659,20 +796,20 @@ mod tests {
                 n: 16,
                 phase: "spawn".into(),
                 wall_ms: 0.0,
-                counts: BTreeMap::from([("statements".into(), 900)]),
+                counts: full_counts(900, 38, 460_000),
             },
             Row {
                 scenario: "A".into(),
                 n: 16,
                 phase: "work".into(),
                 wall_ms: 0.0,
-                counts: BTreeMap::from([("statements".into(), 100)]),
+                counts: full_counts(100, 0, 0),
             },
         ];
         let expected = rows.clone();
-        rows[0].counts.insert("statements".into(), 888);
+        rows[0].counts.insert("statements".into(), 894);
         check(&rows, expected.clone())?;
-        rows[0].counts.insert("statements".into(), 887);
+        rows[0].counts.insert("statements".into(), 893);
         assert!(check(&rows, expected).is_err());
         Ok(())
     }

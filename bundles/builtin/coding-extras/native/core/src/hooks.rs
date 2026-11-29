@@ -27,6 +27,29 @@ pub const POST_EDIT_HOOK_ID: &str = "coding-extras.post-edit";
 /// Hook identifier for `ask_user` interactive-availability filtering.
 pub const ASK_USER_VISIBILITY_HOOK_ID: &str = "coding-extras.ask-user-visibility";
 
+/// In-lock [`hya_tool::PostWriteNormalizer`] that runs configured code
+/// formatters (preserving UTF-8 BOM) while the writing tool still holds its
+/// per-file mutation lock, before snapshots, diffs, and `LINE#HASH` anchors are
+/// computed.
+pub struct PostWriteFormatter {
+    state: Arc<CodingExtrasState>,
+}
+
+impl PostWriteFormatter {
+    /// Construct a post-write normalizer backed by `state`.
+    #[must_use]
+    pub fn new(state: Arc<CodingExtrasState>) -> Self {
+        Self { state }
+    }
+}
+
+#[async_trait]
+impl hya_tool::PostWriteNormalizer for PostWriteFormatter {
+    async fn normalize(&self, workdir: &Path, path: &Path) -> hya_tool::PostWriteOutcome {
+        lsp_post_edit::format_file(&self.state, workdir, path).await
+    }
+}
+
 /// Post-edit `tool.execute.after` hook that formats edited files and appends
 /// LSP error diagnostics for both standard `hya-bare` and `hya/hashline`
 /// `write`/`edit` tool results.
@@ -106,6 +129,11 @@ impl NativeHook for PostEditHook {
                 result: NativeToolResult::Ok { output, time_ms },
             });
         }
+        if is_handle_target(&input.input, &output) {
+            return Ok(NativeToolAfterOutcome::Continue {
+                result: NativeToolResult::Ok { output, time_ms },
+            });
+        }
         let Some(raw_path) = extract_edited_path(&output) else {
             return Ok(NativeToolAfterOutcome::Continue {
                 result: NativeToolResult::Ok { output, time_ms },
@@ -126,16 +154,33 @@ impl NativeHook for PostEditHook {
             });
         }
 
-        if !self.state.formatter().is_configured() && !self.state.lsp().is_configured() {
+        let already_normalized = output
+            .pointer("/metadata/postWriteNormalized")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let needs_format = !already_normalized && self.state.formatter().is_configured();
+        let needs_lsp = self.state.lsp().is_configured();
+        if !needs_format && !needs_lsp {
             return Ok(NativeToolAfterOutcome::Continue {
                 result: NativeToolResult::Ok { output, time_ms },
             });
         }
 
         let workdir = self.resolve_workdir(input.session, &file, &output).await;
-        let post_edit =
+        let post_edit = if already_normalized {
+            lsp_post_edit::PostEdit {
+                formatter_failures: Vec::new(),
+                diagnostics: lsp_post_edit::diagnose(
+                    &self.state,
+                    &workdir,
+                    std::slice::from_ref(&file),
+                )
+                .await,
+            }
+        } else {
             lsp_post_edit::format_and_diagnose(&self.state, &workdir, std::slice::from_ref(&file))
-                .await;
+                .await
+        };
         for error in post_edit.formatter_failures {
             tracing::warn!(path = %file.display(), %error, "post-edit formatter failed");
             append_warning(&mut output, format!("Formatter failed: {error}"));
@@ -206,6 +251,21 @@ impl NativeHook for AskUserVisibilityHook {
     }
 }
 
+fn is_handle_target(tool_input: &Value, output: &Value) -> bool {
+    if output
+        .pointer("/metadata/handle")
+        .and_then(Value::as_str)
+        .is_some_and(|handle| !handle.is_empty())
+    {
+        return true;
+    }
+    tool_input
+        .get("path")
+        .or_else(|| tool_input.get("file_path"))
+        .and_then(Value::as_str)
+        .is_some_and(|path| path.contains("://"))
+}
+
 fn extract_edited_path(output: &Value) -> Option<String> {
     output
         .pointer("/metadata/path")
@@ -244,6 +304,16 @@ fn ensure_metadata_object(output: &mut Value) -> Option<&mut serde_json::Map<Str
 }
 
 fn append_warning(output: &mut Value, warning: String) {
+    if let Some(text) = output.get("output").and_then(Value::as_str) {
+        let updated = if text.is_empty() {
+            format!("Warning: {warning}")
+        } else {
+            format!("{text}\n\nWarning: {warning}")
+        };
+        if let Some(object) = output.as_object_mut() {
+            object.insert("output".to_string(), Value::String(updated));
+        }
+    }
     if let Some(metadata) = ensure_metadata_object(output) {
         let warnings = metadata
             .entry("warnings".to_string())

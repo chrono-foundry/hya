@@ -35,7 +35,13 @@ pub struct TrustedPresetDescriptor {
 /// Returns a bundle integrity error if an enabled, present first-party bundle
 /// fails to prepare or validate.
 pub fn trusted_preset_inventory() -> Result<Vec<TrustedPresetDescriptor>, BundleError> {
-    trusted_preset_inventory_for(&crate::config::configured_builtin_bundles())
+    let selection = crate::config::configured_builtin_bundles().map_err(|error| {
+        BundleError::InvalidManifest {
+            source_name: "config.yaml".to_string(),
+            detail: error.to_string(),
+        }
+    })?;
+    trusted_preset_inventory_for(&selection)
 }
 
 /// Return the [`PRESET_BUNDLES`] `selection` enables, in
@@ -49,6 +55,8 @@ pub fn trusted_preset_inventory() -> Result<Vec<TrustedPresetDescriptor>, Bundle
 pub fn trusted_preset_inventory_for(
     selection: &BuiltinBundleSelection,
 ) -> Result<Vec<TrustedPresetDescriptor>, BundleError> {
+    #[cfg(test)]
+    hya_bundle_prepare::install_source_preparer();
     let mut presets = Vec::new();
     for &identity in FIRST_PARTY_BUNDLES {
         if !PRESET_BUNDLES.contains(&identity) || !selection.is_enabled(identity) {

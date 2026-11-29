@@ -3,7 +3,7 @@
  * - Renders `plan_exit` (and alias `plan`) tool calls as a dedicated approval card.
  * - Contributes a `Plan` status badge while the open session runs the `hya-plan` agent.
  */
-import { defineTuiExtension, type ToolCardPresentation, type ToolCallInput, type TuiExtensionApi } from "@hya/tui-sdk";
+import { defineTuiExtension, unwrapToolOutput, type ToolCardPresentation, type ToolCallInput, type TuiExtensionApi } from "@hya/tui-sdk";
 
 function renderPlanExitCard(input: ToolCallInput): ToolCardPresentation {
   const statusMeta = (() => {
@@ -19,8 +19,7 @@ function renderPlanExitCard(input: ToolCallInput): ToolCardPresentation {
     }
   })();
 
-  const output = input.output;
-  const result = output && typeof output === "object" && "output" in output ? output.output : output;
+  const result = unwrapToolOutput(input.output);
   const detail = typeof result === "string" && result.trim()
     ? result.trim()
     : input.status === "completed"

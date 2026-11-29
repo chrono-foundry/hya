@@ -325,6 +325,31 @@ impl HostCapabilityHandler for BundleCapability {
                 };
                 nested_tool_call(ctx, params).await
             }
+            "agent.run" => {
+                let Grant::ToolCall(ctx) = &self.grant else {
+                    return Err(rpc_error(
+                        codes::CAPABILITY_DENIED,
+                        "agent.run is available only to tool calls",
+                    ));
+                };
+                let request: hya_tool::NestedAgentRunRequest = serde_json::from_value(params)
+                    .map_err(|error| rpc_error(codes::INVALID_PARAMS, error.to_string()))?;
+                let outcome = ctx
+                    .nested
+                    .run_agent(request)
+                    .await
+                    .map_err(|error| match error {
+                        hya_tool::ToolError::Permission(_) => {
+                            rpc_error(codes::PERMISSION_DENIED, error.to_string())
+                        }
+                        hya_tool::ToolError::Input(_) => {
+                            rpc_error(codes::INVALID_PARAMS, error.to_string())
+                        }
+                        other => rpc_error(codes::INTERNAL_ERROR, other.to_string()),
+                    })?;
+                serde_json::to_value(outcome)
+                    .map_err(|error| rpc_error(codes::INTERNAL_ERROR, error.to_string()))
+            }
             _ => Err(rpc_error(
                 codes::METHOD_NOT_FOUND,
                 "unknown host capability",

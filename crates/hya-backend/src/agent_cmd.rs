@@ -36,7 +36,7 @@ fn list(bare: bool) -> anyhow::Result<()> {
 /// its origin, then the description when it has one. Private agents (such as
 /// the `hya-title` system agent) are excluded; so is anything from disk.
 fn list_text(bare: bool) -> anyhow::Result<String> {
-    let catalog = hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection(bare))?;
+    let catalog = hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection(bare)?)?;
     let mut ordinary = catalog.selectable();
     ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
 
@@ -77,6 +77,7 @@ mod tests {
 
     #[test]
     fn list_shows_the_catalog_and_never_disk_agents() {
+        hya_bundle_tooling::install_source_preparer();
         // Disk agents must never appear: the listing is catalog-only.
         let dir = std::env::temp_dir().join(format!("hya-agent-list-{}", std::process::id()));
         let agents = dir.join(".claude/agents");

@@ -177,7 +177,7 @@ impl Protocol for AnthropicMessagesProtocol {
         _model: Option<&str>,
     ) -> Vec<RequestHeader> {
         let mut headers: Vec<_> = credential
-            .map(|credential| RequestHeader::new("x-api-key", &credential.token, true))
+            .map(|credential| RequestHeader::new("x-api-key", credential.token(), true))
             .into_iter()
             .collect();
         headers.push(RequestHeader::new(

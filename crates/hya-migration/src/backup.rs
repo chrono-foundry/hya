@@ -2,12 +2,15 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use sqlx::Connection as _;
 
 use crate::error::{MigrationError, Result};
 
@@ -16,6 +19,9 @@ pub const BACKUP_MANIFEST_VERSION: u32 = 1;
 
 /// Filename of the SHA-256 manifest inside a backup directory.
 pub const BACKUP_MANIFEST_FILE: &str = "manifest.json";
+
+/// SQLite 3 database file header magic bytes.
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -55,6 +61,9 @@ pub struct BackupEntry {
     /// Byte length of the original file when `existed` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// Original Unix permission bits (e.g. `0o600`), preserved on rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
     /// Whether `original_path` existed prior to migration (`false` => delete on rollback).
     pub existed: bool,
     /// Artifact category.
@@ -120,8 +129,39 @@ pub fn unique_temp_path(target: &Path, tag: &str) -> Result<PathBuf> {
     Ok(parent.join(filename))
 }
 
-/// Write `bytes` atomically to `target` using a synced temp file in the same directory.
+#[cfg(unix)]
+fn file_mode(path: &Path) -> Option<u32> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| meta.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32, context: &'static str) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|err| MigrationError::io(path, context, err))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_path: &Path, _mode: u32, _context: &'static str) -> Result<()> {
+    Ok(())
+}
+
+/// Write `bytes` atomically to `target` using a synced temp file in the same directory,
+/// preserving `target`'s existing Unix permission mode when `target` already exists.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+    let existing_mode = file_mode(target);
+    atomic_write_bytes_with_mode(target, bytes, existing_mode)
+}
+
+/// Write `bytes` atomically to `target`, explicitly setting Unix permission bits
+/// to `mode` when supplied (bypassing process umask via `set_permissions`).
+pub fn atomic_write_bytes_with_mode(target: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -130,11 +170,20 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     }
     let temp = unique_temp_path(target, "hya-mig")?;
     let write_res = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            options.mode(m);
+        }
+        let mut file = options
             .open(&temp)
             .map_err(|err| MigrationError::io(&temp, "create atomic temp file", err))?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            file.set_permissions(fs::Permissions::from_mode(m))
+                .map_err(|err| MigrationError::io(&temp, "set atomic temp permissions", err))?;
+        }
         file.write_all(bytes)
             .map_err(|err| MigrationError::io(&temp, "write atomic temp file", err))?;
         file.sync_all()
@@ -154,8 +203,11 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Atomically swap an already-populated temp file (`temp_path`, in `target`'s parent dir)
-/// onto `target`, fsyncing the file and parent directory.
+/// onto `target`, preserving `target`'s existing Unix mode when present and fsyncing.
 pub fn atomic_swap_file(temp_path: &Path, target: &Path) -> Result<()> {
+    if let Some(existing_mode) = file_mode(target) {
+        set_file_mode(temp_path, existing_mode, "preserve target permissions")?;
+    }
     if let Ok(file) = File::open(temp_path) {
         let _ = file.sync_all();
     }
@@ -196,6 +248,150 @@ pub fn remove_sqlite_sidecars(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_sqlite_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0_u8; 16];
+    file.read_exact(&mut header).is_ok() && &header == SQLITE_HEADER_MAGIC
+}
+
+/// Snapshot a live SQLite database transactionally into `dst` without mutating
+/// `src`:
+/// - When a `-wal` sidecar exists (active WAL mode), uses SQLite's online
+///   `VACUUM INTO` so every committed uncheckpointed WAL page is folded
+///   atomically into a self-contained snapshot.
+/// - When no `-wal` sidecar exists, holds a SQLite `BEGIN DEFERRED` read lock
+///   (via `sqlite_master`) while copying `src` byte-for-byte so no writer can
+///   race the copy and rollback preserves byte-exact SHA-256 parity.
+fn snapshot_sqlite_safe(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| MigrationError::io(parent, "create sqlite backup parent", err))?;
+    }
+    let temp = unique_temp_path(dst, "sqlite-snap")?;
+    let src_owned = src.to_path_buf();
+    let temp_owned = temp.clone();
+    let run_res = std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> Result<()> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| {
+                        MigrationError::io(&src_owned, "build sqlite snapshot runtime", err)
+                    })?;
+                rt.block_on(async {
+                    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&src_owned)
+                        .create_if_missing(false);
+                    let mut conn = sqlx::sqlite::SqliteConnection::connect_with(&opts)
+                        .await
+                        .map_err(|err| {
+                            MigrationError::BackupVerification(format!(
+                                "open sqlite database `{}` for transactional snapshot: {err}",
+                                src_owned.display()
+                            ))
+                        })?;
+                    let [wal_path, _shm_path] = sqlite_sidecar_paths(&src_owned);
+                    let has_wal = wal_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+                    if has_wal {
+                        let target_str = temp_owned.to_string_lossy().into_owned();
+                        sqlx::query("VACUUM INTO ?")
+                            .bind(target_str)
+                            .execute(&mut conn)
+                            .await
+                            .map_err(|err| {
+                                MigrationError::BackupVerification(format!(
+                                    "VACUUM INTO snapshot for `{}` failed: {err}",
+                                    src_owned.display()
+                                ))
+                            })?;
+                    } else {
+                        sqlx::query("BEGIN DEFERRED;")
+                            .execute(&mut conn)
+                            .await
+                            .map_err(|err| {
+                                MigrationError::BackupVerification(format!(
+                                    "begin read transaction for `{}`: {err}",
+                                    src_owned.display()
+                                ))
+                            })?;
+                        let _: (i64,) = sqlx::query_as("SELECT count(*) FROM sqlite_master;")
+                            .fetch_one(&mut conn)
+                            .await
+                            .map_err(|err| {
+                                MigrationError::BackupVerification(format!(
+                                    "acquire shared read lock for `{}`: {err}",
+                                    src_owned.display()
+                                ))
+                            })?;
+                        // Re-check after acquiring the read lock in case a WAL appeared.
+                        let wal_appeared =
+                            wal_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+                        if wal_appeared {
+                            let _ = sqlx::query("COMMIT;").execute(&mut conn).await;
+                            let target_str = temp_owned.to_string_lossy().into_owned();
+                            sqlx::query("VACUUM INTO ?")
+                                .bind(target_str)
+                                .execute(&mut conn)
+                                .await
+                                .map_err(|err| {
+                                    MigrationError::BackupVerification(format!(
+                                        "VACUUM INTO snapshot for `{}` failed: {err}",
+                                        src_owned.display()
+                                    ))
+                                })?;
+                        } else {
+                            let bytes = fs::read(&src_owned).map_err(|err| {
+                                MigrationError::io(&src_owned, "read locked sqlite database", err)
+                            })?;
+                            let mut options = OpenOptions::new();
+                            options.create_new(true).write(true);
+                            #[cfg(unix)]
+                            options.mode(0o600);
+                            let mut out = options.open(&temp_owned).map_err(|err| {
+                                MigrationError::io(&temp_owned, "create sqlite backup temp", err)
+                            })?;
+                            out.write_all(&bytes).map_err(|err| {
+                                MigrationError::io(&temp_owned, "write sqlite backup temp", err)
+                            })?;
+                            out.sync_all().map_err(|err| {
+                                MigrationError::io(&temp_owned, "sync sqlite backup temp", err)
+                            })?;
+                            let _ = sqlx::query("COMMIT;").execute(&mut conn).await;
+                        }
+                    }
+                    let _ = conn.close().await;
+                    Ok(())
+                })
+            })
+            .join()
+            .map_err(|_| {
+                MigrationError::BackupVerification(format!(
+                    "sqlite snapshot thread panicked for `{}`",
+                    src.display()
+                ))
+            })?
+    });
+    if let Err(err) = run_res {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    set_file_mode(&temp, 0o600, "set sqlite snapshot permissions")?;
+    if let Ok(file) = File::open(&temp) {
+        let _ = file.sync_all();
+    }
+    if let Err(err) = fs::rename(&temp, dst) {
+        let _ = fs::remove_file(&temp);
+        return Err(MigrationError::io(dst, "rename sqlite snapshot", err));
+    }
+    sync_parent_dir(dst);
+    Ok(())
+}
+
 /// One planned target path to record in the backup snapshot prior to mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupTarget {
@@ -205,8 +401,9 @@ pub struct BackupTarget {
     pub kind: ArtifactKind,
 }
 
-/// Snapshot all `targets` (plus any SQLite `-wal`/`-shm` sidecars) into `backup_dir`
-/// and atomically write `manifest.json`.
+/// Snapshot all `targets` into a private `0700` `backup_dir` (using safe SQLite
+/// `VACUUM INTO` snapshots for valid SQLite databases so uncheckpointed WAL rows
+/// are captured transactionally) and atomically write `manifest.json` (`0600`).
 ///
 /// Must be called BEFORE modifying any target file.
 pub fn create_backup_snapshot(
@@ -222,22 +419,33 @@ pub fn create_backup_snapshot(
     let files_dir = backup_dir.join("files");
     fs::create_dir_all(&files_dir)
         .map_err(|err| MigrationError::io(&files_dir, "create backup files directory", err))?;
+    set_file_mode(backup_dir, 0o700, "set backup directory permissions")?;
+    set_file_mode(&files_dir, 0o700, "set backup files directory permissions")?;
 
     let mut expanded: Vec<BackupTarget> = Vec::with_capacity(targets.len() + 4);
     let mut seen = BTreeSet::new();
     for target in targets {
         let abs = std::path::absolute(&target.path)
             .map_err(|err| MigrationError::io(&target.path, "resolve absolute path", err))?;
+        let sqlite_vacuum = matches!(
+            target.kind,
+            ArtifactKind::SqliteDb | ArtifactKind::BundleRegistry
+        ) && abs.is_file()
+            && is_sqlite_file(&abs);
         if seen.insert(abs.clone()) {
             expanded.push(BackupTarget {
                 path: abs.clone(),
                 kind: target.kind,
             });
         }
+        // Only record raw sidecars when the target is not a live SQLite DB
+        // captured via transactional `VACUUM INTO` (which folds WAL into a
+        // self-contained snapshot).
         if matches!(
             target.kind,
             ArtifactKind::SqliteDb | ArtifactKind::BundleRegistry
-        ) {
+        ) && !sqlite_vacuum
+        {
             for sidecar in sqlite_sidecar_paths(&abs) {
                 if sidecar.exists() && seen.insert(sidecar.clone()) {
                     expanded.push(BackupTarget {
@@ -252,11 +460,7 @@ pub fn create_backup_snapshot(
     let mut entries = Vec::with_capacity(expanded.len());
     for (idx, item) in expanded.into_iter().enumerate() {
         if item.path.exists() {
-            let bytes = fs::read(&item.path).map_err(|err| {
-                MigrationError::io(&item.path, "read original file for backup", err)
-            })?;
-            let digest = sha256_hex(&bytes);
-            let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let mode = file_mode(&item.path);
             let safe_leaf = item
                 .path
                 .file_name()
@@ -273,12 +477,28 @@ pub fn create_backup_snapshot(
                 .collect::<String>();
             let rel = format!("files/{idx:04}_{safe_leaf}");
             let dst = backup_dir.join(&rel);
-            atomic_write_bytes(&dst, &bytes)?;
+            let (digest, size_bytes) = if matches!(
+                item.kind,
+                ArtifactKind::SqliteDb | ArtifactKind::BundleRegistry
+            ) && is_sqlite_file(&item.path)
+            {
+                snapshot_sqlite_safe(&item.path, &dst)?;
+                file_sha256(&dst)?
+            } else {
+                let bytes = fs::read(&item.path).map_err(|err| {
+                    MigrationError::io(&item.path, "read original file for backup", err)
+                })?;
+                let digest = sha256_hex(&bytes);
+                let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                atomic_write_bytes_with_mode(&dst, &bytes, Some(0o600))?;
+                (digest, size_bytes)
+            };
             entries.push(BackupEntry {
                 original_path: item.path,
                 backup_rel_path: Some(rel),
                 sha256: Some(digest),
                 size_bytes: Some(size_bytes),
+                mode,
                 existed: true,
                 kind: item.kind,
             });
@@ -288,6 +508,7 @@ pub fn create_backup_snapshot(
                 backup_rel_path: None,
                 sha256: None,
                 size_bytes: None,
+                mode: None,
                 existed: false,
                 kind: item.kind,
             });
@@ -309,7 +530,11 @@ pub fn create_backup_snapshot(
             context: "serialize backup manifest".to_owned(),
             source: err,
         })?;
-    atomic_write_bytes(&backup_dir.join(BACKUP_MANIFEST_FILE), &manifest_bytes)?;
+    atomic_write_bytes_with_mode(
+        &backup_dir.join(BACKUP_MANIFEST_FILE),
+        &manifest_bytes,
+        Some(0o600),
+    )?;
     Ok(manifest)
 }
 
@@ -388,7 +613,8 @@ pub fn verify_backup_manifest(backup_dir: &Path) -> Result<BackupManifest> {
 }
 
 /// Verify every file in `backup_dir` against `manifest.json`, then atomically restore
-/// all byte-exact originals and remove files created by migration.
+/// all verified originals (preserving original permission modes) and remove files
+/// created by migration.
 pub fn rollback_from_backup(backup_dir: &Path) -> Result<RollbackReport> {
     let manifest = verify_backup_manifest(backup_dir)?;
 
@@ -396,7 +622,7 @@ pub fn rollback_from_backup(backup_dir: &Path) -> Result<RollbackReport> {
     let mut restored_files = Vec::new();
     let mut removed_created_files = Vec::new();
 
-    // First, track which SQLite sidecars exist in the backup so we only clear unbacked sidecars.
+    // Track which SQLite sidecars exist in the backup so we clear unbacked sidecars.
     let backed_up_paths: BTreeSet<PathBuf> = manifest
         .entries
         .iter()
@@ -434,7 +660,7 @@ pub fn rollback_from_backup(backup_dir: &Path) -> Result<RollbackReport> {
                 }
             }
 
-            atomic_write_bytes(&entry.original_path, &bytes)?;
+            atomic_write_bytes_with_mode(&entry.original_path, &bytes, entry.mode)?;
             restored_files.push(entry.original_path.clone());
         } else if entry.original_path.exists() {
             fs::remove_file(&entry.original_path).map_err(|err| {
@@ -473,4 +699,149 @@ pub fn rollback_from_backup(backup_dir: &Path) -> Result<RollbackReport> {
         restored_files,
         removed_created_files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hya-mig-backup-test-{label}-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_and_rollback_preserve_0600_file_modes_and_private_backup_dir() {
+        let root = scratch_dir("mode0600");
+        let secret_cfg = root.join("config.yaml");
+        fs::write(&secret_cfg, b"schema_version: 2\n").expect("write cfg");
+        fs::set_permissions(&secret_cfg, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let backup_dir = root.join("backup");
+        let manifest = create_backup_snapshot(
+            &backup_dir,
+            &[BackupTarget {
+                path: secret_cfg.clone(),
+                kind: ArtifactKind::ConfigYaml,
+            }],
+        )
+        .expect("create backup");
+        assert_eq!(manifest.entries[0].mode, Some(0o600));
+        assert_eq!(file_mode(&backup_dir), Some(0o700));
+        assert_eq!(file_mode(&backup_dir.join("files")), Some(0o700));
+        assert_eq!(
+            file_mode(&backup_dir.join(BACKUP_MANIFEST_FILE)),
+            Some(0o600)
+        );
+        let backed_up = backup_dir.join(manifest.entries[0].backup_rel_path.as_deref().unwrap());
+        assert_eq!(file_mode(&backed_up), Some(0o600));
+
+        // Mutate target with overly broad mode, then roll back.
+        atomic_write_bytes_with_mode(&secret_cfg, b"mutated: true\n", Some(0o644))
+            .expect("mutate cfg");
+        assert_eq!(file_mode(&secret_cfg), Some(0o644));
+
+        rollback_from_backup(&backup_dir).expect("rollback");
+        assert_eq!(fs::read(&secret_cfg).unwrap(), b"schema_version: 2\n");
+        assert_eq!(
+            file_mode(&secret_cfg),
+            Some(0o600),
+            "rollback must restore original 0600 permission mode"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn backup_and_rollback_snapshot_wal_sqlite_safely_with_uncheckpointed_rows() {
+        let root = scratch_dir("wal-vacuum");
+        let db_path = root.join("sessions.db");
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut conn = sqlx::sqlite::SqliteConnection::connect_with(&opts)
+            .await
+            .expect("open db");
+        sqlx::query("PRAGMA journal_mode = WAL;")
+            .execute(&mut conn)
+            .await
+            .expect("wal mode");
+        sqlx::query("PRAGMA wal_autocheckpoint = 0;")
+            .execute(&mut conn)
+            .await
+            .expect("disable autocheckpoint");
+        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")
+            .execute(&mut conn)
+            .await
+            .expect("create table");
+        sqlx::query("INSERT INTO items (id, body) VALUES (1, 'committed-in-wal-only');")
+            .execute(&mut conn)
+            .await
+            .expect("insert wal row");
+
+        #[cfg(unix)]
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).expect("chmod db 0600");
+
+        // Keep `conn` open so the `-wal` file holds the uncheckpointed row!
+        let wal_path = sqlite_sidecar_paths(&db_path)[0].clone();
+        assert!(
+            wal_path.is_file(),
+            "WAL sidecar should exist while uncheckpointed"
+        );
+
+        let backup_dir = root.join("backup");
+        let manifest = create_backup_snapshot(
+            &backup_dir,
+            &[BackupTarget {
+                path: db_path.clone(),
+                kind: ArtifactKind::SqliteDb,
+            }],
+        )
+        .expect("transactional VACUUM INTO snapshot");
+        // Snapshot folds WAL into a single self-contained DB entry (no raw sidecar copies).
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].kind, ArtifactKind::SqliteDb);
+
+        // Now mutate the live database after snapshot and close connection.
+        sqlx::query("DELETE FROM items;")
+            .execute(&mut conn)
+            .await
+            .expect("delete rows");
+        sqlx::query("INSERT INTO items (id, body) VALUES (99, 'post-migration');")
+            .execute(&mut conn)
+            .await
+            .expect("insert post-migration row");
+        conn.close().await.expect("close conn");
+
+        // Roll back from the transactional snapshot.
+        rollback_from_backup(&backup_dir).expect("rollback wal db");
+
+        #[cfg(unix)]
+        assert_eq!(file_mode(&db_path), Some(0o600));
+
+        // Reopen restored DB and confirm integrity + original WAL-only row survived.
+        let mut restored = sqlx::sqlite::SqliteConnection::connect_with(&opts)
+            .await
+            .expect("reopen restored db");
+        let integrity: (String,) = sqlx::query_as("PRAGMA integrity_check;")
+            .fetch_one(&mut restored)
+            .await
+            .expect("integrity check");
+        assert_eq!(integrity.0, "ok");
+
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, body FROM items ORDER BY id;")
+            .fetch_all(&mut restored)
+            .await
+            .expect("query restored rows");
+        assert_eq!(rows, vec![(1, "committed-in-wal-only".to_string())]);
+        restored.close().await.expect("close restored");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

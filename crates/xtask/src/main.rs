@@ -37,6 +37,7 @@ const TASKS: &[(&str, Task)] = &[
 ];
 
 fn main() {
+    hya_bundle_tooling::install_source_preparer();
     let mut args = std::env::args().skip(1);
     let task = args.next();
     let Some((_, run)) = TASKS

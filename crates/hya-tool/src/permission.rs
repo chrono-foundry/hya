@@ -555,7 +555,11 @@ impl PermissionInterceptor for PrependInterceptor {
         action: Action,
         resource: &Resource,
     ) -> Option<Decision> {
-        match self.first.intercept(session, action, resource).await {
+        match self
+            .first
+            .intercept(session, action.clone(), resource)
+            .await
+        {
             Some(decision) => Some(decision),
             None => self.next.intercept(session, action, resource).await,
         }
@@ -756,7 +760,7 @@ impl PermissionPlane {
         plane
     }
 
-    fn approves_own(&self, action: Action) -> bool {
+    fn approves_own(&self, action: &Action) -> bool {
         self.own_call && matches!(action, Action::Bash | Action::Tool)
     }
 
@@ -800,13 +804,14 @@ impl PermissionPlane {
                 if self.native_grants.lock().await.contains(&decision.subject) {
                     return Ok(self.authorized());
                 }
-                if self.approves_own(action) {
+                if self.approves_own(&action) {
                     return Ok(self.authorized());
                 }
                 let remember = RememberScope::Exact(decision.subject);
                 if let Some(interceptor) = &self.interceptor
-                    && let Some(decision) =
-                        interceptor.intercept(self.session, action, &resource).await
+                    && let Some(decision) = interceptor
+                        .intercept(self.session, action.clone(), &resource)
+                        .await
                 {
                     self.apply_decision(action, resource, remember, decision)
                         .await?;
@@ -826,7 +831,7 @@ impl PermissionPlane {
     /// actions an exact grant is saved under). Idempotent. The grant is shared
     /// with every plane derived from this one.
     pub async fn grant_saved(&self, action: Action, pattern: &str) {
-        match saved_subject(action, pattern) {
+        match saved_subject(&action, pattern) {
             Some(subject) => {
                 self.native_grants.lock().await.insert(subject);
             }
@@ -838,7 +843,7 @@ impl PermissionPlane {
     /// reply with the same action and pattern. Snapshot (configured) rules are
     /// untouched.
     pub async fn revoke_saved(&self, action: Action, pattern: &str) {
-        match saved_subject(action, pattern) {
+        match saved_subject(&action, pattern) {
             Some(subject) => {
                 self.native_grants.lock().await.remove(&subject);
             }
@@ -872,7 +877,7 @@ impl PermissionPlane {
         }
         // Precedence: a snapshot Allow/Deny is authoritative. Only on Ask do we
         // consult the accumulated "allow always" rules, then fall through to the user.
-        match self.snapshot.evaluate(action, &resource) {
+        match self.snapshot.evaluate(action.clone(), &resource) {
             Mode::Allow => return Ok(()),
             Mode::Deny => {
                 return Err(PermissionError::Denied {
@@ -891,7 +896,12 @@ impl PermissionPlane {
         if self.call_grant && action != Action::ExternalDirectory {
             return Ok(());
         }
-        if self.persistent.lock().await.grants(action, &resource) {
+        if self
+            .persistent
+            .lock()
+            .await
+            .grants(action.clone(), &resource)
+        {
             return Ok(());
         }
         let scope = self.grant_scope();
@@ -901,7 +911,7 @@ impl PermissionPlane {
                 .lock()
                 .await
                 .get(scope)
-                .is_some_and(|rules| rules.grants(action, &resource))
+                .is_some_and(|rules| rules.grants(action.clone(), &resource))
         {
             return Ok(());
         }
@@ -916,17 +926,104 @@ impl PermissionPlane {
         } else {
             RememberScope::LegacyAction
         };
-        if self.approves_own(action) {
+        if self.approves_own(&action) {
             return Ok(());
         }
         if let Some(interceptor) = &self.interceptor
-            && let Some(decision) = interceptor.intercept(self.session, action, &resource).await
+            && let Some(decision) = interceptor
+                .intercept(self.session, action.clone(), &resource)
+                .await
         {
             return self
                 .apply_decision(action, resource, remember, decision)
                 .await;
         }
         self.ask(action, resource, remember).await
+    }
+
+    /// Evaluate policy for a non-interactive caller (such as a `BundleApi`
+    /// handler) without blocking on an interactive ask channel.
+    ///
+    /// Honors `Danger`, explicit `snapshot` `Allow`/`Deny` rules, optional
+    /// `invocation` policy rules, and persisted grants; any remaining `Ask`
+    /// fails closed with [`PermissionError::Denied`].
+    ///
+    /// # Errors
+    /// Returns [`PermissionError::Denied`] when the policy denies or requires
+    /// interactive approval without a matching grant.
+    pub async fn check_non_interactive(
+        &self,
+        action: Action,
+        resource: &Resource,
+        invocation: Option<&Invocation>,
+    ) -> Result<(), PermissionError> {
+        let model = self.invocation_policy.as_ref().map(|policy| policy.model);
+        if model == Some(PermissionModel::Danger) {
+            return Ok(());
+        }
+        match self.snapshot.evaluate(action.clone(), resource) {
+            Mode::Allow => return Ok(()),
+            Mode::Deny => {
+                return Err(PermissionError::Denied {
+                    action,
+                    resource: resource.clone(),
+                    feedback: None,
+                });
+            }
+            Mode::Ask => {}
+        }
+        if let Some(policy) = &self.invocation_policy {
+            if let Some(invocation) = invocation {
+                let decision = policy.evaluate(invocation);
+                match decision.mode {
+                    Mode::Allow => return Ok(()),
+                    Mode::Deny => {
+                        return Err(PermissionError::Denied {
+                            action,
+                            resource: resource.clone(),
+                            feedback: None,
+                        });
+                    }
+                    Mode::Ask => {
+                        if self.native_grants.lock().await.contains(&decision.subject)
+                            || self
+                                .persistent
+                                .lock()
+                                .await
+                                .grants(action.clone(), resource)
+                        {
+                            return Ok(());
+                        }
+                        return Err(PermissionError::Denied {
+                            action,
+                            resource: resource.clone(),
+                            feedback: Some(
+                                "permission requires interactive approval or an explicit allow rule"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
+            }
+            if model == Some(PermissionModel::Allow) {
+                return Ok(());
+            }
+        }
+        if self
+            .persistent
+            .lock()
+            .await
+            .grants(action.clone(), resource)
+        {
+            return Ok(());
+        }
+        Err(PermissionError::Denied {
+            action,
+            resource: resource.clone(),
+            feedback: Some(
+                "permission requires interactive approval or an explicit allow rule".to_string(),
+            ),
+        })
     }
 
     async fn ask(
@@ -941,7 +1038,7 @@ impl PermissionPlane {
             session: self.session,
             message_id: self.message_id,
             call_id: self.call_id,
-            action,
+            action: action.clone(),
             resource: resource.clone(),
             remember: remember.clone(),
             reply: tx,
@@ -1007,7 +1104,7 @@ fn push_allow(rules: &mut Vec<Rule>, action: Action, pattern: &str) {
 
 /// Exact subject a saved `(action, pattern)` row stands for, or `None` for an
 /// action-wide legacy grant.
-fn saved_subject(action: Action, pattern: &str) -> Option<ExactSubject> {
+fn saved_subject(action: &Action, pattern: &str) -> Option<ExactSubject> {
     if pattern == "*" {
         return None;
     }
@@ -1025,7 +1122,7 @@ const PERMISSION_SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.permission.semantic-
 fn append_permission_rules(bytes: &mut Vec<u8>, rules: &PermissionRules) -> Option<()> {
     append_count(bytes, rules.rules.len())?;
     for rule in &rules.rules {
-        append_action(bytes, rule.action);
+        append_action(bytes, &rule.action)?;
         append_bytes(bytes, rule.resource_pattern.as_bytes())?;
         append_mode(bytes, rule.mode);
     }
@@ -1045,23 +1142,27 @@ fn append_bytes(bytes: &mut Vec<u8>, value: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn append_action(bytes: &mut Vec<u8>, action: Action) {
-    bytes.push(match action {
-        Action::Tool => 0,
-        Action::Read => 1,
-        Action::Edit => 2,
-        Action::Glob => 3,
-        Action::Grep => 4,
-        Action::Bash => 5,
-        Action::Task => 6,
-        Action::Mcp => 7,
-        Action::WebFetch => 8,
-        Action::WebSearch => 9,
-        Action::TodoWrite => 10,
-        Action::Skill => 11,
-        Action::LanguageServer => 12,
-        Action::ExternalDirectory => 13,
-    });
+fn append_action(bytes: &mut Vec<u8>, action: &Action) -> Option<()> {
+    match action {
+        Action::Tool => bytes.push(0),
+        Action::Read => bytes.push(1),
+        Action::Edit => bytes.push(2),
+        Action::Glob => bytes.push(3),
+        Action::Grep => bytes.push(4),
+        Action::Bash => bytes.push(5),
+        Action::Task => bytes.push(6),
+        Action::Mcp => bytes.push(7),
+        Action::WebFetch => bytes.push(8),
+        Action::WebSearch => bytes.push(9),
+        Action::TodoWrite => bytes.push(10),
+        Action::Skill => bytes.push(11),
+        Action::ExternalDirectory => bytes.push(13),
+        Action::Custom(name) => {
+            bytes.push(14);
+            append_bytes(bytes, name.as_bytes())?;
+        }
+    }
+    Some(())
 }
 
 fn append_mode(bytes: &mut Vec<u8>, mode: Mode) {

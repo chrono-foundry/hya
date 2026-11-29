@@ -25,6 +25,15 @@ pub trait ProjectionReducer: Send + Sync {
         1
     }
 
+    /// Snapshot-invalidation descriptor for this reducer, included in
+    /// [`ProjectionReducerRegistry::signature`].
+    ///
+    /// Composite adapters (such as native owner + observers) override this to
+    /// encode `(owner_id, owner_present, schema_version)` plus all observers.
+    fn snapshot_key(&self) -> String {
+        format!("{}@{}", self.bundle_id(), self.version())
+    }
+
     /// Fold one [`crate::Event::Extension`] event into `projection`.
     fn fold_extension(
         &self,
@@ -33,6 +42,24 @@ pub trait ProjectionReducer: Send + Sync {
         kind: &str,
         payload: &serde_json::Value,
     );
+
+    /// Fold one [`crate::Event::Extension`] event with its durable sequence
+    /// number and timestamp into `projection`.
+    ///
+    /// `projection.last_seq` is already updated to `seq.0` for durable events
+    /// before this method is invoked.
+    fn fold_extension_with_meta(
+        &self,
+        projection: &mut Projection,
+        session: SessionId,
+        seq: crate::EventSeq,
+        ts_millis: i64,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) {
+        let _ = (seq, ts_millis);
+        self.fold_extension(projection, session, kind, payload);
+    }
 }
 
 /// Immutable-friendly registry of bundle [`ProjectionReducer`]s.
@@ -76,7 +103,7 @@ impl ProjectionReducerRegistry {
         self.reducers.is_empty()
     }
 
-    /// Deterministic signature of registered `(bundle_id, version)` pairs.
+    /// Deterministic signature of registered reducer snapshot keys.
     ///
     /// Empty string when no reducers are registered; used to validate cached
     /// snapshots when loaded bundle reducers change across runs.
@@ -86,11 +113,11 @@ impl ProjectionReducerRegistry {
             return String::new();
         }
         let mut out = String::new();
-        for (idx, (bundle, reducer)) in self.reducers.iter().enumerate() {
+        for (idx, reducer) in self.reducers.values().enumerate() {
             if idx > 0 {
                 out.push(';');
             }
-            let _ = write!(out, "{bundle}@{}", reducer.version());
+            let _ = write!(out, "{}", reducer.snapshot_key());
         }
         out
     }

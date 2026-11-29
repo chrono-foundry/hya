@@ -23,7 +23,7 @@ import fs from "node:fs"
 import path from "node:path"
 
 import { agentMetaFrom, parseFrontmatter } from "./frontmatter"
-import { parseClaudeHooks, type ClaudeHookGroup, type HookName } from "./hooks"
+import { parseClaudeHooks, readHookAliases, type ClaudeHookGroup } from "./hooks"
 import {
   CLAUDE_PLUGIN_METADATA_DIR,
   CLAUDE_MCP_FILE,
@@ -82,7 +82,9 @@ export type Translation = {
   /** The complete `bundle.yaml` manifest text. */
   readonly manifestYaml: string
   /** Parsed `hooks/hooks.json` matcher groups keyed by hya hook name. */
-  readonly hookGroups: Readonly<Record<HookName, readonly ClaudeHookGroup[]>>
+  readonly hookGroups: Readonly<Record<string, readonly ClaudeHookGroup[]>>
+  /** Reverse map from manifest-aliased declared hook point → Claude event name. */
+  readonly hookEventNames?: Readonly<Record<string, string>>
 }
 
 /** Why a plugin directory could not be translated. */
@@ -113,9 +115,11 @@ export function translatePlugin(dir: string): Translation {
 
   const mcp = collectMcpFiles(dir)
   const agents = collectAgents(source, dir)
-  const hookGroups = parseClaudeHooks(readHooksDocument(dir)).groups
-  const hookNames = (Object.keys(hookGroups) as HookName[])
-    .filter((name) => hookGroups[name].length > 0)
+  const parsedHooks = parseClaudeHooks(readHooksDocument(dir))
+  const hookGroups = parsedHooks.groups
+  const hookEventNames = parsedHooks.eventNames
+  const hookNames = Object.keys(hookGroups)
+    .filter((name) => (hookGroups[name]?.length ?? 0) > 0)
     .sort()
   const runtimePath = "runtime/claude-plugin.json"
   const hooksDescriptorPath = "hooks/hooks.json"
@@ -124,7 +128,7 @@ export function translatePlugin(dir: string): Translation {
     id: `claude/${namespace}`,
     version: source.manifest.version,
     publisher: "claude",
-  }, namespace, skills, hookGroups }, null, 2)}\n`
+  }, namespace, skills, hookGroups, hookEventNames }, null, 2)}\n`
   const hookDescriptorFiles =
     hookNames.length === 0
       ? []
@@ -135,7 +139,7 @@ export function translatePlugin(dir: string): Translation {
               {
                 schema_version: 1,
                 hooks: hookNames.flatMap((event) =>
-                  hookGroups[event].flatMap((group) =>
+                  (hookGroups[event] ?? []).flatMap((group) =>
                     group.commands.map((cmd) => ({
                       event,
                       ...(group.matcher.trim().length > 0 ? { matcher: group.matcher.trim() } : {}),
@@ -186,6 +190,7 @@ export function translatePlugin(dir: string): Translation {
     files,
     manifestYaml,
     hookGroups,
+    hookEventNames,
   }
 }
 
@@ -269,11 +274,16 @@ function validateSupportedHooks(document: unknown): void {
     throw new TranslateError("hooks/hooks.json must contain an object")
   }
   const eventDocument = isRecord(document["hooks"]) ? document["hooks"] : document
+  const aliasedEvents = readHookAliases(document)
   const supported = new Set([
     "PreToolUse", "PostToolUse", "PreCompact",
-    "SessionStart", "SessionEnd", "SubagentStart",
+    "SessionStart", "SessionEnd",
+    ...Object.keys(aliasedEvents),
   ])
   for (const [event, groups] of Object.entries(eventDocument)) {
+    if (event === "hook_aliases") {
+      continue
+    }
     if (!supported.has(event)) {
       throw new TranslateError(`hooks/hooks.json event ${JSON.stringify(event)} is not supported by the hya Claude adapter`)
     }
@@ -369,7 +379,7 @@ function renderManifest(
   skills: readonly TranslatedSkill[],
   mcp: readonly TranslatedMcp[],
   agents: Translation["agents"],
-  hookNames: readonly HookName[],
+  hookNames: readonly string[],
   hooksDescriptorPath: string,
   runtimePath: string,
   supportFiles: readonly { readonly path: string; readonly content: string }[],

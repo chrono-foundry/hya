@@ -55,13 +55,16 @@ pub async fn fixture_engine(
     let regs = compaction(Value::Null);
     let engine =
         SessionEngine::new(store, router, runtime, permission, bus).with_rewriters(regs.rewriters);
-    engine.register_native_projection_reducers(regs.projection_reducers);
+    engine
+        .register_native_projection_reducers(regs.projection_reducers)
+        .expect("register compaction reducers");
     engine
 }
 
 /// The standard tools over the first-party `hya/core-agents` and
 /// `hya/multi-agent` rosters.
 pub fn builtin_test_runtime() -> Arc<RuntimeRegistry> {
+    hya_bundle_prepare::install_source_preparer();
     let catalogs = ["hya/core-agents", "hya/multi-agent"]
         .map(|id| hya_bundle::first_party_bundle(id).expect("first-party roster"));
     let bundles = BundleCatalog::from_verified_catalogs(&catalogs).expect("roster catalog");

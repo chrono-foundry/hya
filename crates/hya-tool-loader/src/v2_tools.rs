@@ -423,7 +423,8 @@ mod tests {
 
     use super::*;
     use async_trait::async_trait;
-    use hya_bundle::{BundleError, BundleSource, SourceFile, prepare_package};
+    use hya_bundle::{BundleError, BundleSource, SourceFile};
+    use hya_bundle_prepare::prepare_package;
     use hya_proto::{ToolName, ToolSchema};
     use hya_provider::ProviderKindEntry;
     use hya_provider::test_support::stub_protocol;

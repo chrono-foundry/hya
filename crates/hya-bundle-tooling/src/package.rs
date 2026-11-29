@@ -1,7 +1,7 @@
 //! Writing public `.hyabundle` packages and staging untrusted ones for
 //! inspection. Reading a package is runtime code in `hya-bundle`
 //! ([`hya_bundle::read_public_package`]); this writer encodes exactly the
-//! closure that reader accepts ([`hya_bundle::package_closure`]).
+//! closure that reader accepts ([`crate::package_closure`]).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hya_bundle::{
-    BundleError, BundleSource, PUBLIC_PACKAGE_MAX_BYTES, PreparedCatalog, SourceFile,
-    package_closure, read_public_package,
+    BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES, PreparedCatalog,
+    SourceFile, read_public_package,
 };
+use hya_bundle_prepare::package_closure_with_prepared;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 use sha2::{Digest, Sha256};
 
@@ -151,6 +152,19 @@ impl StagedPackage {
     pub fn inspect(mut self) -> Result<PublicPackageInspection, BundleError> {
         let (bytes, source_digest) = self.read_staged_bytes()?;
         let (prepared, files) = read_public_package(&bytes)?;
+        // Always re-prepare untrusted archives from their raw source closure so a
+        // forged `.hya-prepared.json` diverging from `bundle.yaml`/`bundle.hya.md`
+        // cannot pass `hya bundle install` or `hya bundle verify`.
+        let reprepared = hya_bundle_prepare::prepare_package(BundleSource::new(
+            "public-package",
+            files.clone(),
+        ))?;
+        if reprepared.digest() != prepared.digest() || reprepared.bytes() != prepared.bytes() {
+            return Err(BundleError::PreparedDigestMismatch {
+                expected: reprepared.digest().to_string(),
+                actual: prepared.digest().to_string(),
+            });
+        }
         Ok(PublicPackageInspection {
             prepared,
             files,
@@ -257,24 +271,28 @@ impl Drop for StagedPackage {
 
 /// Write a validated source tree as a deterministic public `.hyabundle` archive.
 ///
-/// Only [`package_closure`] is emitted. Entries are sorted by normalized path
-/// and use the fixed COPY codec with no archive metadata, so repeated writes of
-/// identical source bytes are equal.
+/// Emits [`PREPARED_ARCHIVE_ENTRY`] alongside [`crate::package_closure`], sorted
+/// by normalized path, using the fixed COPY codec with no archive metadata so
+/// repeated writes of identical source bytes are equal and runtime loading
+/// decodes the pre-prepared catalog directly without source parsing.
 ///
 /// # Errors
 ///
 /// Returns a typed preparation error when the source is invalid, or
 /// [`BundleError::Io`] when the archive cannot be encoded.
 pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleError> {
+    let (prepared, closure) = package_closure_with_prepared(source)?;
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(closure.len() + 1);
+    entries.push((PREPARED_ARCHIVE_ENTRY, prepared.bytes()));
+    entries.extend(closure.iter().map(|file| (file.path(), file.bytes())));
+    entries.sort_by_key(|(path, _)| *path);
+
     let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).map_err(encode_error)?;
     writer.set_encrypt_header(false);
     writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::COPY)]);
-    for file in package_closure(source)? {
+    for (path, bytes) in entries {
         writer
-            .push_archive_entry(
-                ArchiveEntry::new_file(file.path()),
-                Some(Cursor::new(file.bytes())),
-            )
+            .push_archive_entry(ArchiveEntry::new_file(path), Some(Cursor::new(bytes)))
             .map_err(encode_error)?;
     }
     writer

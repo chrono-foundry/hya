@@ -132,7 +132,7 @@ pub(crate) async fn commit_ending(
         }
         _ => degraded_terminal_handoff(host.as_ref(), child).await,
     };
-    let (reason, member_status, report, note, check_gate) = match ending {
+    let (reason, member_status, mut report, mut note, check_gate) = match ending {
         Ending::Reported(pending) => (
             ArchiveReason::Reported,
             match pending.outcome {
@@ -159,6 +159,20 @@ pub(crate) async fn commit_ending(
         return Ok(Finalized::Refused(format!(
             "Your report was not accepted: {reason}. Read and answer it, then call report again."
         )));
+    }
+    // For forced/failed endings (where the episode is definitely terminating),
+    // stop any retained fenced sidecar before committing the archive so a
+    // failed sidecar shutdown is preserved durably on `MemberFinished.summary`.
+    if !matches!(ending, Ending::Reported(_))
+        && let Err(error) = host.turn_runner().stop_fenced_sidecar(claim).await
+    {
+        let diagnostic = format!("; sidecar did not stop: {error}");
+        if !note.contains("sidecar did not stop") {
+            note.push_str(&diagnostic);
+            if let Some((_, report_text)) = &mut report {
+                report_text.clone_from(&note);
+            }
+        }
     }
     let channels = mail::channels_loaded(host.as_ref()).await?;
     let parent = scope::parent_path(&handle).unwrap_or(scope::ROOT_HANDLE);
@@ -281,7 +295,7 @@ pub(crate) async fn finish_episode(
         tracing::error!(session = %claim.actor_id, %error, "episode terminal transition failed; leaving orphan");
     }
     let _write = match &supervisor {
-        Some(supervisor) => Some(supervisor.writes.lock().await),
+        Some(supervisor) => Some(supervisor.lock_root_write(team.root).await),
         None => None,
     };
     if let Some(slot) = team.take_slot(claim.actor_id, Some(claim)) {
@@ -531,7 +545,7 @@ impl Supervisor {
                 "the team lead is never archived".into(),
             ));
         }
-        let write = self.writes.lock().await;
+        let write = self.lock_root_write(root).await;
         let requested = self.team_with_member(child).and_then(|team| {
             let mut state = team.lock();
             let cancelled = self.turn_active(child);
@@ -650,7 +664,7 @@ impl Supervisor {
         cause: FinishCause,
     ) {
         for (root, handle, actor) in orphans {
-            let _write = self.writes.lock().await;
+            let _write = self.lock_root_write(root).await;
             if let Err(error) = self
                 .archive_orphan(root, &handle, actor, &Ending::Shutdown(cause))
                 .await
@@ -676,7 +690,7 @@ impl Supervisor {
                 .collect(),
         );
         for (handle, member) in members {
-            let _write = self.writes.lock().await;
+            let _write = self.lock_root_write(root).await;
             self.archive_orphan(root, &handle, member, &ending).await?;
         }
         Ok(())
@@ -695,7 +709,7 @@ impl Supervisor {
             None => Vec::new(),
         };
         {
-            let _write = self.writes.lock().await;
+            let _write = self.lock_root_write(root).await;
             let generations: Vec<_> = lock(&self.episodes)
                 .values()
                 .filter(|team| team.root == root)

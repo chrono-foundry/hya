@@ -8,7 +8,7 @@ use super::fingerprint::runtime_source_dispatch_identity;
 /// through [`RuntimeRegistry::refresh`].
 pub struct RuntimeCandidate {
     pub(super) catalog: Arc<AgentCatalog>,
-    pub(super) discover_skills: Option<SkillDiscover>,
+    pub(super) discover_skills: Option<SharedSkillDiscover>,
     pub(super) tools: ToolRegistry,
     pub(super) skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     pub(super) sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
@@ -196,7 +196,7 @@ impl RuntimeCandidate {
 
     /// Rediscover skills for `workdir` through the registry's configured source.
     pub fn refresh_skills(&mut self, workdir: &Path) {
-        if let Some(discover) = self.discover_skills {
+        if let Some(ref discover) = self.discover_skills {
             self.replace_skills(workdir, discover(Some(workdir), &[]).skills);
         }
     }
@@ -415,13 +415,13 @@ impl RuntimeSourceId {
 }
 
 impl std::fmt::Display for RuntimeSourceId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self.kind {
             RuntimeSourceKind::Bundle => "bundle",
             RuntimeSourceKind::Mcp => "mcp",
             RuntimeSourceKind::Plugin => "plugin",
         };
-        write!(formatter, "{kind}:{}", self.configured_id)
+        write!(f, "{kind}:{}", self.configured_id)
     }
 }
 

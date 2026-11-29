@@ -122,7 +122,7 @@ mod tests {
         }
 
         fn with_goal_bundle(self: Arc<Self>, prompt_body: &str) -> Arc<Self> {
-            let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+            let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
                 "goal-test",
                 vec![
                     hya_bundle::SourceFile::new(

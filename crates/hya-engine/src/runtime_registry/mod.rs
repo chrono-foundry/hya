@@ -48,6 +48,7 @@ pub struct AgentModelConfiguration {
 }
 
 type SkillDiscover = fn(Option<&Path>, &[PathBuf]) -> SkillDiscovery;
+type SharedSkillDiscover = Arc<dyn Fn(Option<&Path>, &[PathBuf]) -> SkillDiscovery + Send + Sync>;
 
 type AgentModelPreferenceSnapshot = Arc<BTreeMap<String, ModelRef>>;
 type AgentModelConfigurationSnapshot = Arc<AgentModelConfiguration>;
@@ -104,8 +105,8 @@ pub struct RuntimeRegistry {
     /// `--pure`: bind_turn keeps the embedded builtin skills only and never
     /// reads external skill directories.
     pure_skills: bool,
-    discover_skills: SkillDiscover,
-    builtin_skills: fn() -> Vec<SkillCatalogEntry>,
+    discover_skills: SharedSkillDiscover,
+    builtin_skills: Arc<dyn Fn() -> Vec<SkillCatalogEntry> + Send + Sync>,
     session_sources: Mutex<HashMap<hya_proto::SessionId, SessionSources>>,
     source_owners: Mutex<Vec<Weak<dyn RuntimeSourceOwner>>>,
     native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
@@ -267,8 +268,21 @@ impl RuntimeRegistry {
         discover: SkillDiscover,
         builtin_skills: fn() -> Vec<SkillCatalogEntry>,
     ) -> Self {
-        self.discover_skills = discover;
-        self.builtin_skills = builtin_skills;
+        self.discover_skills = Arc::new(discover);
+        self.builtin_skills = Arc::new(builtin_skills);
+        self
+    }
+
+    /// Supply static bundle-discovered skills merged after native filesystem
+    /// skill discovery (and used alone in `--pure` mode).
+    #[must_use]
+    pub fn with_bundle_skills(mut self, bundle_skills: Vec<SkillCatalogEntry>) -> Self {
+        let skills: Arc<[SkillCatalogEntry]> = Arc::from(bundle_skills);
+        let for_discover = Arc::clone(&skills);
+        self.discover_skills = Arc::new(move |workdir, roots| {
+            crate::skill_catalog::discover_with_builtins(workdir, roots, &for_discover)
+        });
+        self.builtin_skills = Arc::new(move || skills.to_vec());
         self
     }
 
@@ -331,8 +345,8 @@ impl RuntimeRegistry {
             )),
             agent_effort_configuration: watch::Sender::new(Arc::new(BTreeMap::new())),
             pure_skills: false,
-            discover_skills: |_, _| SkillDiscovery::default(),
-            builtin_skills: Vec::new,
+            discover_skills: Arc::new(|_, _| SkillDiscovery::default()),
+            builtin_skills: Arc::new(Vec::new),
             session_sources: Default::default(),
             source_owners: Mutex::new(Vec::new()),
             native_bundle_apis,
@@ -665,7 +679,7 @@ impl RuntimeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.active();
         let mut candidate = RuntimeCandidate::from_snapshot(&current);
-        candidate.discover_skills = Some(self.discover_skills);
+        candidate.discover_skills = Some(Arc::clone(&self.discover_skills));
         if let Err(error) = build(&mut candidate) {
             drop(last_generation);
             return Err(error);

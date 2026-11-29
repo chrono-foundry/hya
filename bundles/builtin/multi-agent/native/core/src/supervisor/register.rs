@@ -146,17 +146,23 @@ impl Supervisor {
                 "maximum subagent depth exceeded".into(),
             ));
         }
-        let parent_projection = store::projection(host.as_ref(), parent).await?;
-        let workdir =
-            parent_projection.session.workdir.clone().ok_or_else(|| {
+        let (workdir, parent_project, parent_kind) = {
+            let parent_projection = store::projection(host.as_ref(), parent).await?;
+            let workdir = parent_projection.session.workdir.clone().ok_or_else(|| {
                 HostError::InvalidInput(format!("session {parent} has no workdir"))
             })?;
+            (
+                workdir,
+                parent_projection.session.project,
+                parent_projection.session.kind,
+            )
+        };
         let team = store::team(host.as_ref(), root).await?;
         let parent_path = handle_in(&team, root, parent)?;
         let channels = mail::channels_loaded(host.as_ref()).await?;
         let registration = self.team_for(root);
         self.track_root_turn(host.as_ref(), root).await?;
-        let write = self.writes.lock().await;
+        let write = self.lock_root_write(root).await;
         self.check_capacity(host.as_ref(), root, members.len() as u64)
             .await?;
         let mut taken = taken_leaves(&team);
@@ -187,8 +193,8 @@ impl Supervisor {
                         agent: spec.agent.clone(),
                         model: spec.model.clone(),
                         workdir: workdir.clone(),
-                        project: parent_projection.session.project,
-                        kind: parent_projection.session.kind,
+                        project: parent_project,
+                        kind: parent_kind,
                     },
                 ),
                 (
@@ -346,7 +352,7 @@ impl Supervisor {
         let host = self.host()?;
         let registration = self.team_for(root);
         self.track_root_turn(host.as_ref(), root).await?;
-        let mut write = self.writes.lock().await;
+        let mut write = self.lock_root_write(root).await;
         let (child, agent) = loop {
             let team = store::team(host.as_ref(), root).await?;
             if team.roster.contains_key(handle) {
@@ -367,7 +373,7 @@ impl Supervisor {
             };
             drop(write);
             let _ = await_episode(done).await;
-            write = self.writes.lock().await;
+            write = self.lock_root_write(root).await;
         };
         self.check_capacity(host.as_ref(), root, 1).await?;
         let lease = acquire_actor_claim(host.as_ref(), root, child, self.owner()?, 0).await?;

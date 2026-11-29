@@ -138,6 +138,7 @@ struct Harness {
 
 impl Harness {
     async fn new(state: &Path) -> Self {
+        hya_bundle_prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             hya_app::builtin_agent_catalog().unwrap(),
@@ -246,6 +247,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     );
     std::fs::write(alpha_py, patched).unwrap();
 
+    hya_bundle_prepare::install_source_preparer();
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
     let mut built = build_session_engine(

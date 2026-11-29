@@ -59,6 +59,17 @@ impl Protocol for OpenAiCodexProtocol {
         headers
     }
 
+    fn gateway_auth_headers(
+        &self,
+        credential: Option<&RouteCredential>,
+        _purpose: RequestPurpose,
+        _model: Option<&str>,
+    ) -> Vec<RequestHeader> {
+        // Scope `chatgpt-account-id` strictly to Codex partitions; foreign
+        // gateways receive only the standard bearer token.
+        bearer_header(credential).into_iter().collect()
+    }
+
     fn compaction(&self) -> Option<&dyn CompactWire> {
         Some(&ResponsesCompactWire)
     }

@@ -54,7 +54,7 @@ pub use hya_context::tokens;
 mod test_support;
 
 pub use agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
-pub use builtin_agents::{BARE_AGENT_ID, MAIN_AGENT_ID, TASK_AGENT_ID};
+pub use builtin_agents::{BARE_AGENT_ID, MAIN_AGENT_ID};
 pub use bundle_apis::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiError, BundleApiOutcome,
     BundleApiProvider, BundleApiReply, BundleApiRequest, HostSessionReads,
@@ -64,18 +64,18 @@ pub use bundle_apis::{
 pub use bus::EventBus;
 pub use catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay};
 pub use category::{
-    CategoryEntry, CategoryRegistry, ResolvedCategory, SpawnModelContext, SpawnModelError,
-    SpawnModelRequest, apply_agent_model_preference, eligible_agent_model_preference,
-    resolve_configured_agent_model, resolve_dispatch_model, resolve_spawn_model,
+    CategoryEntry, CategoryRegistry, ResolvedCategory, apply_agent_model_preference,
+    eligible_agent_model_preference, resolve_configured_agent_model,
 };
 pub use effort::{AgentEffortSource, EffectiveEffort, EffortSource, agent_effort, resolve_effort};
 pub use engine::{
-    AdmittedTurn, AgentSpec, BundleRefresh, CatalogScopeCacheConfig, CreateSession, DRAIN_DEADLINE,
-    DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
-    FencedSidecars, ForkAt, ForkError, MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES,
-    MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT, ModelProbeReply, ProviderSnapshot, RevertError,
-    RevertOutcome, RevertTarget, RuntimeCatalogRefresh, SessionEngine, SideCallOptions,
-    TurnDrainReport, TurnLease, advertise_tool, fork_cut,
+    AdmittedTurn, AgentSpec, BundleRefresh, CatalogScopeCacheConfig, ClaimedUserTool,
+    CreateSession, DRAIN_DEADLINE, DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd,
+    ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, ForkAt,
+    ForkError, MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES,
+    MODEL_PROBE_PROMPT, ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome,
+    RevertTarget, RuntimeCatalogRefresh, SessionEngine, ShellTurnOutcome, SideCallOptions,
+    StoreHostAdapter, TurnDrainReport, TurnLease, advertise_tool, fork_cut,
 };
 pub use error::CoreError;
 pub use hooks::{

@@ -4,10 +4,12 @@ import * as protoLoader from "@grpc/proto-loader"
 import { readFileSync, readdirSync } from "node:fs"
 import { resolve } from "node:path"
 import { GrpcHyaClient, resolveGrpcOperation } from "../src/grpc_client"
+import { createTurnRunner } from "../src/app/turns"
 import { parseArguments } from "../src/cli"
 import catalog from "../src/operations.json"
-import type { MessagePart } from "../src/client"
+import { HttpError, type MessagePart } from "../src/client"
 import { TranscriptOverlay } from "../src/state/overlay"
+import { createAppStore } from "../src/state/store"
 
 test("maps a frontend request to the v2 gRPC operation and protobuf fields", () => {
   expect(resolveGrpcOperation("GET", "/v2/sessions/hysec_1/events?sinceSeq=12", undefined, "/work")).toEqual({
@@ -19,6 +21,14 @@ test("maps a frontend request to the v2 gRPC operation and protobuf fields", () 
   expect(resolveGrpcOperation("DELETE", "/v2/bundles/hya%2Fworkspace-files/api/worktrees/%2Ftmp%2Fw?directory=%2Fwork", undefined, "/unused")).toEqual({
     service: "BundleApi", method: "InvokeGlobalBundleApi", streaming: false,
     request: { bundle: "hya/workspace-files", method: "DELETE", path: "/worktrees/%2Ftmp%2Fw", query: { directory: "/work" } },
+  })
+  expect(resolveGrpcOperation("GET", "/v2/bundles/acme%2Ftools/api/items?tag=alpha&tag=beta&tag=gamma&limit=10", undefined, "/unused")).toEqual({
+    service: "BundleApi", method: "InvokeGlobalBundleApi", streaming: false,
+    request: { bundle: "acme/tools", method: "GET", path: "/items", query: { tag: "alpha,beta,gamma", limit: "10" } },
+  })
+  expect(resolveGrpcOperation("GET", "/v2/sessions/hysec_1/bundles/acme%2Ftools/items?filter=a&filter=b", undefined, "/unused")).toEqual({
+    service: "BundleApi", method: "InvokeSessionBundleApi", streaming: false,
+    request: { bundle: "acme/tools", session: "hysec_1", method: "GET", path: "/items", query: { filter: "a,b" } },
   })
 })
 
@@ -161,3 +171,119 @@ for (const errors of [[], [{ bundleId: "acme/tools", message: "bad config" }]]) 
     } finally { client.close() }
   })
 }
+
+test("native gRPC preserves x-hya-error-code metadata so session_busy retries and retains queued prompts while other FAILED_PRECONDITION errors do not", async () => {
+  const protoRoot = resolve(import.meta.dir, "../../../proto")
+  const protoDir = resolve(protoRoot, "hya/v2")
+  const definitions = protoLoader.loadSync(
+    readdirSync(protoDir).filter((name) => name.endsWith(".proto")).map((name) => resolve(protoDir, name)),
+    { includeDirs: [protoRoot], keepCase: false, longs: String, enums: String, defaults: false },
+  )
+  let wakeActive = true
+  let mode: "busy" | "precondition" = "busy"
+  const attempts: string[] = []
+  const server = new grpc.Server()
+  server.addService(definitions["hya.v2.Turn"] as grpc.ServiceDefinition, {
+    CreateTurn(call: grpc.ServerUnaryCall<{ session?: string; prompt?: { text?: string } }, unknown>, callback: grpc.sendUnaryData<unknown>) {
+      const text = call.request.prompt?.text ?? ""
+      attempts.push(text)
+      if (mode === "precondition") {
+        const metadata = new grpc.Metadata()
+        metadata.set("x-hya-error-code", "failed_precondition")
+        callback({
+          code: grpc.status.FAILED_PRECONDITION,
+          message: "TURN_ALREADY_ACTIVE or project precondition failed",
+          metadata,
+        })
+        return
+      }
+      if (wakeActive) {
+        const metadata = new grpc.Metadata()
+        metadata.set("x-hya-error-code", "session_busy")
+        callback({
+          code: grpc.status.FAILED_PRECONDITION,
+          message: "session busy",
+          metadata,
+        })
+        return
+      }
+      callback(null, { turn: { id: "msg_user_after_wake", state: "TURN_STATE_RUNNING" } })
+    },
+  })
+  const port = await new Promise<number>((done, fail) => {
+    server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (error, boundPort) => {
+      if (error) fail(error)
+      else done(boundPort)
+    })
+  })
+  const client = new GrpcHyaClient(`127.0.0.1:${port}`, "/work")
+  try {
+    const store = createAppStore()
+    const session = "hysec_lead"
+    store.openSession({ id: session, agent: "hya-main", workdir: "/work", model: { providerId: "fake", modelId: "model" } })
+    const delays: number[] = []
+    let seq = 0
+    const runner = createTurnRunner({
+      store,
+      client,
+      sleep: async (ms) => {
+        delays.push(ms)
+      },
+      backoffMs: [10, 20],
+    })
+    // 1. Prompt submitted while a lead wake holds the turn lease: retries, stays queued, zero lost text.
+    await runner.submit("keep my exact prompt")
+    expect(delays).toEqual([10, 20])
+    expect(attempts).toEqual(["keep my exact prompt", "keep my exact prompt", "keep my exact prompt"])
+    expect(store.state.queued.map((item) => [item.text, item.state])).toEqual([["keep my exact prompt", "queued"]])
+    expect(store.state.status).toBe("Session busy · 1 queued prompt waits for the running turn")
+
+    // 2. Wake finishes -> runner drains queued prompt and completes with exact prompt text.
+    wakeActive = false
+    const emit = (payload: Record<string, unknown>) => {
+      const effect = store.applyEvent({ seq: String(++seq), session, ...payload })
+      runner.observe(effect)
+    }
+    emit({ messageStarted: { message: "msg_wake_u", role: "ROLE_USER" } })
+    emit({ messageFinished: { message: "msg_wake_u", finish: "FINISH_REASON_STOP" } })
+    emit({ messageStarted: { message: "msg_wake_a", role: "ROLE_ASSISTANT" } })
+    emit({ messageFinished: { message: "msg_wake_a", finish: "FINISH_REASON_STOP" } })
+    await runner.idle()
+    expect(attempts).toEqual(["keep my exact prompt", "keep my exact prompt", "keep my exact prompt", "keep my exact prompt"])
+    expect(store.state.queued).toEqual([])
+    expect(store.state.running).toBe(true)
+    expect(store.state.turnId).toBe("msg_user_after_wake")
+
+    // Complete that turn so the runner is idle for the non-busy FAILED_PRECONDITION check.
+    emit({ messageStarted: { message: "msg_user_after_wake", role: "ROLE_USER" } })
+    emit({ messageFinished: { message: "msg_user_after_wake", finish: "FINISH_REASON_STOP" } })
+    emit({ messageStarted: { message: "msg_asst_after_wake", role: "ROLE_ASSISTANT" } })
+    emit({ messageFinished: { message: "msg_asst_after_wake", finish: "FINISH_REASON_STOP" } })
+    await runner.idle()
+    expect(store.state.running).toBe(false)
+
+    // 3. Non-busy FAILED_PRECONDITION error is NOT misclassified as session_busy (no retries, dequeued with error).
+    mode = "precondition"
+    delays.length = 0
+    attempts.length = 0
+    await runner.submit("do not retry me")
+    expect(attempts).toEqual(["do not retry me"])
+    expect(delays).toEqual([])
+    expect(store.state.queued).toEqual([])
+    expect(store.state.status).toContain("failed_precondition:")
+
+    // Direct request also surfaces exact wire code in HttpError.detail.
+    let caught: unknown
+    try {
+      await client.createTurn(session, "direct check")
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(HttpError)
+    expect((caught as HttpError).status).toBe(409)
+    expect((caught as HttpError).detail).toBe("failed_precondition: TURN_ALREADY_ACTIVE or project precondition failed")
+  } finally {
+    client.close()
+    server.forceShutdown()
+  }
+})

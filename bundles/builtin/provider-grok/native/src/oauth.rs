@@ -1,11 +1,15 @@
 //! xAI Grok Build / SuperGrok OAuth via RFC 8628 device code.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_provider::{OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow};
+use hya_provider::{
+    OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow,
+};
 use hya_provider_openai_core::oauth_support::{
-    expires_at_from_jwt, expires_at_from_secs, http_client, json_str, open_browser, post_form,
+    expires_at_from_jwt, expires_at_from_secs, format_upstream_error, json_str, open_browser,
+    post_form, sanitize_error_code, sanitize_error_detail,
 };
 
 /// OAuth type id of the Grok Build CLI flow.
@@ -29,12 +33,32 @@ impl ProviderAuthFlow for GrokAuthFlow {
     }
 
     /// Device code; opens the browser unless `--no-browser`.
-    async fn login(&self, request: OAuthLoginRequest) -> Result<OAuthCredential, OAuthError> {
-        login_grok_build(request.timeout, request.browser.unwrap_or(true)).await
+    async fn login(
+        &self,
+        request: OAuthLoginRequest,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        login_grok_build(
+            http.as_ref(),
+            request.timeout,
+            request.browser.unwrap_or(true),
+        )
+        .await
     }
 
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<OAuthCredential, OAuthError> {
-        refresh_grok_build(&credential.refresh_token).await
+    async fn refresh(
+        &self,
+        credential: &OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> Result<OAuthCredential, OAuthError> {
+        if credential.oauth_type != OAUTH_TYPE {
+            return Err(OAuthError::TypeMismatch {
+                provider: "?".into(),
+                expected: OAUTH_TYPE.into(),
+                actual: credential.oauth_type.clone(),
+            });
+        }
+        refresh_grok_build(http.as_ref(), &credential.refresh_token).await
     }
 }
 
@@ -45,10 +69,13 @@ const SCOPE: &str = "openid profile email offline_access grok-cli:access api:acc
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Interactive device-code login for grok-build.
-async fn login_grok_build(timeout: Duration, open: bool) -> Result<OAuthCredential, OAuthError> {
-    let client = http_client()?;
+async fn login_grok_build(
+    http: &dyn OAuthHttpClient,
+    timeout: Duration,
+    open: bool,
+) -> Result<OAuthCredential, OAuthError> {
     let start = post_form(
-        &client,
+        http,
         DEVICE_CODE_URL,
         &[("client_id", CLIENT_ID), ("scope", SCOPE)],
     )
@@ -94,26 +121,21 @@ async fn login_grok_build(timeout: Duration, open: bool) -> Result<OAuthCredenti
             ));
         }
 
-        let poll = client
-            .post(TOKEN_URL)
-            .header("Accept", "application/json")
-            .form(&[
-                ("grant_type", DEVICE_GRANT),
-                ("client_id", CLIENT_ID),
-                ("device_code", device_code.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| OAuthError::Network(e.to_string()))?;
-        let status = poll.status();
-        let body = poll
-            .text()
-            .await
-            .map_err(|e| OAuthError::Network(e.to_string()))?;
+        let poll = http
+            .post_form(
+                TOKEN_URL,
+                &[
+                    ("grant_type".into(), DEVICE_GRANT.into()),
+                    ("client_id".into(), CLIENT_ID.into()),
+                    ("device_code".into(), device_code.clone()),
+                ],
+            )
+            .await?;
+        let status = poll.status;
         let json: serde_json::Value =
-            serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+            serde_json::from_str(&poll.body).unwrap_or_else(|_| serde_json::json!({}));
 
-        if status.is_success() && json_str(&json, "access_token").is_some() {
+        if (200..300).contains(&status) && json_str(&json, "access_token").is_some() {
             return credential_from_token_response(&json, None);
         }
 
@@ -129,17 +151,20 @@ async fn login_grok_build(timeout: Duration, open: bool) -> Result<OAuthCredenti
             }
             "access_denied" | "authorization_denied" | "expired_token" => {
                 return Err(OAuthError::Protocol(format!(
-                    "device authorization failed: {error}"
+                    "device authorization failed: {}",
+                    sanitize_error_code(error)
                 )));
             }
-            "" if !status.is_success() => {
+            "" if !(200..300).contains(&status) => {
                 return Err(OAuthError::Protocol(format!(
-                    "device token endpoint returned {status}: {body}"
+                    "device token endpoint returned {}",
+                    format_upstream_error(status, &poll.body)
                 )));
             }
             other if !other.is_empty() => {
                 return Err(OAuthError::Protocol(format!(
-                    "device authorization failed: {other}"
+                    "device authorization failed: {}",
+                    sanitize_error_code(other)
                 )));
             }
             _ => tokio::time::sleep(poll_interval).await,
@@ -148,47 +173,49 @@ async fn login_grok_build(timeout: Duration, open: bool) -> Result<OAuthCredenti
 }
 
 /// Refresh a grok-build access token (refresh tokens rotate).
-async fn refresh_grok_build(refresh_token: &str) -> Result<OAuthCredential, OAuthError> {
-    let client = http_client()?;
-    let resp = client
-        .post(TOKEN_URL)
-        .header("Accept", "application/json")
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
-            ("refresh_token", refresh_token),
-        ])
-        .send()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
+async fn refresh_grok_build(
+    http: &dyn OAuthHttpClient,
+    refresh_token: &str,
+) -> Result<OAuthCredential, OAuthError> {
+    let resp = http
+        .post_form(
+            TOKEN_URL,
+            &[
+                ("grant_type".into(), "refresh_token".into()),
+                ("client_id".into(), CLIENT_ID.into()),
+                ("refresh_token".into(), refresh_token.into()),
+            ],
+        )
+        .await?;
+    let status = resp.status;
     let json: serde_json::Value =
-        serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+        serde_json::from_str(&resp.body).unwrap_or_else(|_| serde_json::json!({}));
 
-    if status.as_u16() == 403 {
+    if status == 403 {
         let detail = json_str(&json, "error_description")
-            .or_else(|| json_str(&json, "error"))
-            .unwrap_or(body.as_str());
+            .map(sanitize_error_detail)
+            .filter(|s| !s.is_empty())
+            .or_else(|| json_str(&json, "error").map(sanitize_error_code))
+            .unwrap_or_else(|| "forbidden".to_string());
         return Err(OAuthError::Entitlement {
             provider: "?".into(),
-            detail: detail.to_string(),
+            detail,
         });
     }
-    if status.as_u16() == 400 || status.as_u16() == 401 {
-        let err = json_str(&json, "error").unwrap_or("invalid_grant");
+    if status == 400 || status == 401 {
+        let err = json_str(&json, "error")
+            .map(sanitize_error_code)
+            .unwrap_or_else(|| "invalid_grant".to_string());
         return Err(OAuthError::needs_login(
             "?",
             OAUTH_TYPE,
             format!("refresh failed: {err}"),
         ));
     }
-    if !status.is_success() {
+    if !(200..300).contains(&status) {
         return Err(OAuthError::Protocol(format!(
-            "refresh failed with {status}: {body}"
+            "refresh failed ({})",
+            format_upstream_error(status, &resp.body)
         )));
     }
     // xAI rotates refresh tokens — require a new one when present; fall back only
@@ -262,5 +289,110 @@ mod tests {
             "expires_in": 60
         });
         assert!(credential_from_token_response(&resp, None).is_err());
+    }
+
+    struct MockOAuthHttp {
+        calls: std::sync::atomic::AtomicUsize,
+        status: u16,
+        body: String,
+    }
+
+    #[async_trait]
+    impl OAuthHttpClient for MockOAuthHttp {
+        async fn post_form(
+            &self,
+            _url: &str,
+            _form: &[(String, String)],
+        ) -> Result<hya_provider::OAuthHttpResponse, OAuthError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(hya_provider::OAuthHttpResponse {
+                status: self.status,
+                body: self.body.clone(),
+            })
+        }
+
+        async fn post_json(
+            &self,
+            _url: &str,
+            _body: &serde_json::Value,
+        ) -> Result<hya_provider::OAuthHttpResponse, OAuthError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(hya_provider::OAuthHttpResponse {
+                status: self.status,
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn grok_refresh_refuses_mismatched_oauth_type_without_network_call() {
+        let http = Arc::new(MockOAuthHttp {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            status: 200,
+            body: "{}".into(),
+        });
+        let codex_cred = OAuthCredential {
+            oauth_type: "openai-codex".into(),
+            access_token: "codex-access".into(),
+            refresh_token: "codex-secret-refresh".into(),
+            expires_at: "2020-01-01T00:00:00Z".into(),
+            account_id: Some("acct-1".into()),
+            id_token: None,
+        };
+        let err = GrokAuthFlow
+            .refresh(&codex_cred, Arc::clone(&http) as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OAuthError::TypeMismatch {
+                    ref expected,
+                    ref actual,
+                    ..
+                } if expected == "grok-build" && actual == "openai-codex"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(http.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn grok_refresh_bounds_and_sanitizes_upstream_errors() {
+        let cred = OAuthCredential {
+            oauth_type: OAUTH_TYPE.into(),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: "2020-01-01T00:00:00Z".into(),
+            account_id: None,
+            id_token: None,
+        };
+        // Non-JSON 500 never reflects raw upstream body.
+        let http_500 = Arc::new(MockOAuthHttp {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            status: 500,
+            body: "<html>secret-cookie-leak</html>".into(),
+        });
+        let err = GrokAuthFlow
+            .refresh(&cred, http_500 as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("non_json_response"), "{msg}");
+        assert!(!msg.contains("secret-cookie-leak"), "{msg}");
+
+        // Non-JSON 403 maps to structured "forbidden" rather than reflecting raw body.
+        let http_403 = Arc::new(MockOAuthHttp {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            status: 403,
+            body: "raw-entitlement-dump-secret".into(),
+        });
+        let err = GrokAuthFlow
+            .refresh(&cred, http_403 as Arc<dyn OAuthHttpClient>)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("forbidden"), "{msg}");
+        assert!(!msg.contains("raw-entitlement-dump-secret"), "{msg}");
     }
 }

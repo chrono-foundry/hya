@@ -8,11 +8,10 @@
 //! (non-blocking claims) or waits for the active turn to end (queued
 //! `run_turn*` calls). Separate sessions hold separate leases and stream
 //! concurrently.
-//! A client or `run_turn` prompt is admitted under the claim of the turn
-//! that answers it ([`SessionEngine::admit_turn`]), so no other turn can
-//! answer it first. A lead's resident wake appends its own prompt before it
-//! claims the turn: a prompt that claims in between is answered together
-//! with the wake's, and the wake then finds the session busy.
+//! A client, `run_turn`, or bundle-driven wake prompt is admitted under the
+//! claim of the turn that answers it ([`SessionEngine::admit_turn`] or
+//! [`SessionEngine::run_driven_turn_with_admission`]), so no other turn can
+//! interleave between prompt admission and execution.
 //! A turn that admitted its prompt owns it: a refused turn closes that prompt
 //! with an empty assistant start/finish pair without executing or acquiring a
 //! lease, and a lease records the ownership so a closer acting for the turn
@@ -55,6 +54,10 @@ struct ActiveTurn {
     /// `message` answers a prompt this turn admitted.
     answers_prompt: bool,
     message_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The catalog/runtime binding pinned for this active turn so child spawns
+    /// admitted during the turn inherit the caller's catalog binding even if a
+    /// newer catalog is published concurrently.
+    binding: Option<crate::TurnBinding>,
 }
 
 #[derive(Default)]
@@ -104,6 +107,7 @@ impl TurnGate {
                 message: None,
                 answers_prompt: false,
                 message_lock: Arc::default(),
+                binding: None,
             },
         );
         Ok(TurnLease {
@@ -275,8 +279,9 @@ impl TurnGate {
     }
 
     /// Bind the turn's effective cancel token: a child of the caller's token
-    /// that the engine can also cancel. A cancel that raced ahead of the
-    /// binding is carried over.
+    /// that the engine can also cancel. A cancel or drain that raced ahead of
+    /// the binding (including after recording its cause under the lock and
+    /// before signalling the previous token) is carried over atomically.
     fn bind_cancel(
         &self,
         session: SessionId,
@@ -284,14 +289,25 @@ impl TurnGate {
         caller: &CancellationToken,
     ) -> CancellationToken {
         let token = caller.child_token();
-        let mut state = self.state();
-        if let Some(turn) = state.active.get_mut(&session)
-            && turn.id == id
-        {
-            if turn.cancel.is_cancelled() {
-                token.cancel();
+        let should_cancel = {
+            let mut state = self.state();
+            let draining = state.draining;
+            if let Some(turn) = state.active.get_mut(&session)
+                && turn.id == id
+            {
+                if let Some(cause) = draining {
+                    turn.cause.get_or_insert(cause);
+                }
+                let should_cancel =
+                    turn.cancel.is_cancelled() || turn.cause.is_some() || draining.is_some();
+                turn.cancel = token.clone();
+                should_cancel
+            } else {
+                false
             }
-            turn.cancel = token.clone();
+        };
+        if should_cancel {
+            token.cancel();
         }
         token
     }
@@ -328,6 +344,16 @@ impl TurnLease {
         {
             turn.message = Some(message);
             turn.answers_prompt = answers_prompt;
+        }
+    }
+
+    /// Pin the turn's resolved [`crate::TurnBinding`] on the active lease.
+    pub(crate) fn set_binding(&self, binding: crate::TurnBinding) {
+        let mut state = self.gate.state();
+        if let Some(turn) = state.active.get_mut(&self.session)
+            && turn.id == self.id
+        {
+            turn.binding = Some(binding);
         }
     }
 
@@ -410,6 +436,16 @@ impl SessionEngine {
         self.turn_gate.is_active(session)
     }
 
+    /// The [`crate::TurnBinding`] pinned by `session`'s active turn, if any.
+    #[must_use]
+    pub fn active_turn_binding(&self, session: SessionId) -> Option<crate::TurnBinding> {
+        self.turn_gate
+            .state()
+            .active
+            .get(&session)
+            .and_then(|turn| turn.binding.clone())
+    }
+
     /// Claim `session`'s turn, queueing behind an active one. `Ok(None)` when
     /// `cancel` fires while waiting.
     pub(crate) async fn begin_turn(
@@ -455,5 +491,52 @@ impl SessionEngine {
             self.turn_gate.cancel(session, FinishCause::UserCancel);
         }
         Ok(admit.await?.map(|prompt| AdmittedTurn { lease, prompt }))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// C3: When `cancel()` or `begin_drain()` records a cause under the gate
+    /// lock and drops the lock before signalling the old token, a concurrent
+    /// `bind_cancel` that wins the lock in between MUST still observe the
+    /// recorded cause / drain and return an already-cancelled token.
+    #[test]
+    fn bind_cancel_honors_recorded_cause_and_drain_before_old_token_fires() {
+        let gate = Arc::new(TurnGate::default());
+        let session = SessionId::new();
+        let lease = gate.try_acquire(session).expect("acquire");
+
+        // Simulate `cancel()` having recorded `cause` under the lock and
+        // released the lock BEFORE calling `old_token.cancel()`.
+        {
+            let mut state = gate.state();
+            let turn = state.active.get_mut(&session).expect("active");
+            turn.cause = Some(FinishCause::UserCancel);
+            assert!(!turn.cancel.is_cancelled());
+        }
+        let rebound = lease.bind_cancel(&CancellationToken::new());
+        assert!(
+            rebound.is_cancelled(),
+            "bind_cancel must observe recorded cancel cause atomically"
+        );
+        drop(lease);
+
+        // Same check for `begin_drain()` recording `draining` before token fire.
+        let session2 = SessionId::new();
+        let lease2 = gate.try_acquire(session2).expect("acquire2");
+        {
+            let mut state = gate.state();
+            state.draining = Some(FinishCause::Shutdown);
+            assert!(!state.active[&session2].cancel.is_cancelled());
+        }
+        let rebound2 = lease2.bind_cancel(&CancellationToken::new());
+        assert!(
+            rebound2.is_cancelled(),
+            "bind_cancel must observe draining state atomically"
+        );
+        assert_eq!(gate.cancel_cause(session2), Some(FinishCause::Shutdown));
     }
 }

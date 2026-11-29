@@ -207,9 +207,26 @@ impl ApiError {
         Self::new(Code::Internal, message)
     }
 
-    /// The same failure as a gRPC status (stable code table mapping).
+    /// gRPC trailing metadata header carrying the stable `hya_api::error::Code`
+    /// wire identifier (e.g. `session_busy`, `failed_precondition`).
+    pub const GRPC_ERROR_CODE_HEADER: &str = "x-hya-error-code";
+
+    /// Build a gRPC [`tonic::Status`] from a stable wire [`Code`] and diagnostic
+    /// message, attaching [`Self::GRPC_ERROR_CODE_HEADER`] in trailing metadata
+    /// so gRPC clients can distinguish codes that share a gRPC status (such as
+    /// `session_busy` vs `failed_precondition`).
+    pub(crate) fn grpc_status_from_code(code: Code, message: impl Into<String>) -> tonic::Status {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        if let Ok(value) = tonic::metadata::MetadataValue::try_from(code.as_str()) {
+            metadata.insert(Self::GRPC_ERROR_CODE_HEADER, value);
+        }
+        tonic::Status::with_metadata(code.grpc_code(), message.into(), metadata)
+    }
+
+    /// The same failure as a gRPC status (stable code table mapping plus
+    /// structured `x-hya-error-code` metadata).
     pub(crate) fn grpc_status(&self) -> tonic::Status {
-        tonic::Status::new(self.code.grpc_code(), self.message.clone())
+        Self::grpc_status_from_code(self.code, self.message.clone())
     }
 }
 
@@ -492,6 +509,14 @@ mod workflow_error_regression {
             let grpc_status = error.grpc_status();
             assert_eq!(grpc_status.code(), grpc, "{legacy_code}");
             assert_eq!(grpc_status.message(), "failure");
+            assert_eq!(
+                grpc_status
+                    .metadata()
+                    .get(ApiError::GRPC_ERROR_CODE_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(wire_code),
+                "{legacy_code}"
+            );
             assert!(grpc_status.details().is_empty());
 
             let response = error.into_response();

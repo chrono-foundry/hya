@@ -146,7 +146,30 @@ impl AgentChannelsService {
         Ok(MAIN_HANDLE.to_string())
     }
 
-    /// Resolve `session` to its canonical team handle.
+    /// Resolve `session` to `(root, handle, team)` with a single read-only
+    /// root-projection lookup. The root session is always `main`, even before
+    /// `hya/multi-agent` registers any team member; read-only queries never
+    /// emit events into another bundle's namespace.
+    pub(crate) async fn resolve_team_handle(
+        runtime: &dyn HostRuntime,
+        session: SessionId,
+    ) -> Result<(SessionId, String, TeamProjection), HostError> {
+        let root = Self::team_root(runtime, session).await?;
+        let projection = runtime.session_store().read_projection(root).await?;
+        let team = team_projection(&projection)?;
+        if let Some(entry) = team.roster.values().find(|entry| entry.session == session) {
+            return Ok((root, entry.handle.clone(), team));
+        }
+        if session == root {
+            return Ok((root, MAIN_HANDLE.to_string(), team));
+        }
+        Err(HostError::InvalidInput(
+            "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
+                .to_string(),
+        ))
+    }
+
+    /// Resolve `session` to its canonical team handle (read-only).
     pub async fn resolve_handle(
         runtime: &dyn HostRuntime,
         root: SessionId,
@@ -161,7 +184,7 @@ impl AgentChannelsService {
             return Ok(entry.handle.clone());
         }
         if session == root {
-            return Self::ensure_root_registered(runtime, root, None).await;
+            return Ok(MAIN_HANDLE.to_string());
         }
         Err(HostError::InvalidInput(
             "this agent has no team handle yet; it must be spawned as a team member to use the mailbox"
@@ -174,10 +197,7 @@ impl AgentChannelsService {
         runtime: &dyn HostRuntime,
         session: SessionId,
     ) -> Result<Vec<ChannelRow>, HostError> {
-        let root = Self::team_root(runtime, session).await?;
-        let handle = Self::resolve_handle(runtime, root, session).await?;
-        let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection)?;
+        let (_root, handle, team) = Self::resolve_team_handle(runtime, session).await?;
         let cursor = effective_cursor(&team, &handle);
         let unread_indices: HashSet<_> = team
             .inboxes
@@ -236,12 +256,10 @@ impl AgentChannelsService {
         runtime: &dyn HostRuntime,
         session: SessionId,
     ) -> Result<Vec<MemberStatusRow>, HostError> {
-        let root = Self::team_root(runtime, session).await?;
-        let handle = Self::resolve_handle(runtime, root, session).await?;
-        let projection = runtime.session_store().read_projection(root).await?;
+        let (_root, handle, team) = Self::resolve_team_handle(runtime, session).await?;
         let now = u64::try_from(hya_proto::now_millis()).unwrap_or(0);
         let mut rows = Vec::new();
-        for (path, entry) in &team_projection(&projection)?.roster {
+        for (path, entry) in &team.roster {
             if scope::parent_path(path) != Some(handle.as_str()) {
                 continue;
             }
@@ -261,10 +279,7 @@ impl AgentChannelsService {
         runtime: &dyn HostRuntime,
         session: SessionId,
     ) -> Result<InboxSummary, HostError> {
-        let root = Self::team_root(runtime, session).await?;
-        let handle = Self::resolve_handle(runtime, root, session).await?;
-        let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection)?;
+        let (_root, handle, team) = Self::resolve_team_handle(runtime, session).await?;
         let cursor = effective_cursor(&team, &handle);
         let total = team.inboxes.get(&handle).map_or(0, Vec::len);
         let unread = team
@@ -291,10 +306,7 @@ impl AgentChannelsService {
         channel: &str,
         last: Option<usize>,
     ) -> Result<ChannelHistoryRead, HostError> {
-        let root = Self::team_root(runtime, session).await?;
-        let handle = Self::resolve_handle(runtime, root, session).await?;
-        let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection)?;
+        let (_root, handle, team) = Self::resolve_team_handle(runtime, session).await?;
         let (normalized, channel_state, warning) = resolve_channel_read(&team, &handle, channel)?;
         let last_n = last.unwrap_or(20).clamp(1, 100);
         let messages = recent_channel_messages(&team, &channel_state, last_n);
@@ -317,12 +329,9 @@ impl AgentChannelsService {
         channel: &str,
         last: Option<usize>,
     ) -> Result<ChannelHistoryRead, HostError> {
-        let root = Self::team_root(runtime, session).await?;
-        let handle = Self::resolve_handle(runtime, root, session).await?;
         // Taken before the projection snapshot: mail arriving later stays owed.
         let mark = crate::team_contract::mail_mark(runtime, session)?;
-        let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection)?;
+        let (root, handle, team) = Self::resolve_team_handle(runtime, session).await?;
         let (normalized, channel_state, warning) = resolve_channel_read(&team, &handle, channel)?;
         let last_n = last.unwrap_or(1).clamp(1, 50);
         let messages = recent_channel_messages(&team, &channel_state, last_n);
@@ -339,7 +348,6 @@ impl AgentChannelsService {
                 .any(|(from, body)| *from == unread.from && *body == unread.body)
         });
         drop(unread);
-        drop(projection);
         if cursor < inbox_len {
             append_extension(
                 runtime,
@@ -584,12 +592,28 @@ pub(crate) async fn append_extension(
     event: ExtensionEvent,
     actor_claim: Option<ActorClaim>,
 ) -> Result<hya_proto::Envelope, HostError> {
+    let raw = event.into_event();
+    if let Some(claim) = actor_claim
+        && claim.actor_id != session
+    {
+        let mut batch = runtime
+            .session_store()
+            .append_batch(hya_runtime_abi::AppendBatch {
+                fence: Some(claim),
+                events: vec![(session, raw)],
+                ..Default::default()
+            })
+            .await?;
+        return batch.envelopes.pop().ok_or_else(|| {
+            HostError::Internal("append_extension produced no envelope".to_string())
+        });
+    }
     let hya_proto::Event::Extension {
         bundle,
         kind,
         payload,
         ..
-    } = event.into_event()
+    } = raw
     else {
         return Err(HostError::Internal(
             "expected Event::Extension from ExtensionEvent".to_string(),

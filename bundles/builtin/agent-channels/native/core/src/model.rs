@@ -477,7 +477,7 @@ impl ExtensionEvent {
                     members: wire.members,
                 }
             }
-            (BUNDLE_CHANNELS, "mail_consumed") => {
+            (BUNDLE_CHANNELS | MULTI_AGENT_BUNDLE_ID, "mail_consumed") => {
                 let wire: MailConsumedWire = decode(payload)?;
                 Self::MailConsumed {
                     session,

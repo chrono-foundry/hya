@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_bundle::{BundleSource, PreparedCatalog, prepare_package};
+use hya_bundle::{BundleSource, PreparedCatalog};
+use hya_bundle_prepare::prepare_package;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};

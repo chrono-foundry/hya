@@ -1,8 +1,9 @@
-use crate::prepare::normalize_source_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
-use crate::{BundleError, BundleSource, PreparedCatalog, SourceFile, prepare_package};
+use crate::hook::{has_source_preparer, prepare_source_via_hook};
+use crate::prepared::digest_bytes;
+use crate::{BundleError, BundleSource, PreparedCatalog, SourceFile};
 use sevenz_rust2::{
     ArchiveReader, ArchiveReaderOptions, EncoderMethod, Error as ArchiveError, Password,
 };
@@ -10,6 +11,11 @@ use sevenz_rust2::{
 const PUBLIC_MAGIC: &[u8; 6] = &[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c];
 /// The largest public package archive the reader accepts, in bytes.
 pub const PUBLIC_PACKAGE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Archive entry holding the pre-prepared canonical [`PreparedCatalog`] JSON bytes.
+///
+/// Emitted at package time by `hya-bundle-tooling` so runtime package loading
+/// decodes and verifies the prepared catalog directly without source parsing.
+pub const PREPARED_ARCHIVE_ENTRY: &str = ".hya-prepared.json";
 const PUBLIC_MANIFEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PUBLIC_MANIFEST_MAX_BYTES_USIZE: usize = 64 * 1024 * 1024;
 const PUBLIC_EXPANDED_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -25,7 +31,7 @@ const UNIX_REGULAR_FILE_TYPE: u32 = 0o100000;
 /// Detected on-disk package format for a `.hyabundle` (or staged) byte stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageFormat {
-    /// Public 7z archive (`PUBLIC_MAGIC`); expands to a prepareable source closure.
+    /// Public 7z archive (`PUBLIC_MAGIC`); expands to a verified prepared closure.
     PublicV1,
 }
 
@@ -41,50 +47,9 @@ pub fn detect_package_format(bytes: &[u8]) -> Result<PackageFormat, BundleError>
     }
 }
 
-/// The declared closure of `source`: its manifest plus every file the
-/// prepared payload references (agent prompts and resource sources), with
-/// normalized paths, sorted by path. A public package holds exactly these
-/// files: [`read_public_package`] rejects an archive whose files differ.
-///
-/// # Errors
-///
-/// The source does not prepare, repeats a normalized path, or lacks a
-/// referenced file.
-pub fn package_closure(source: &BundleSource) -> Result<Vec<SourceFile>, BundleError> {
-    let prepared = prepare_package(source.clone())?;
-    let (_, files) = source.clone().into_parts();
-    let mut by_path = BTreeMap::new();
-    for file in files {
-        let (path, bytes) = file.into_parts();
-        let path = normalize_source_path("public-package", &path)?;
-        if by_path.insert(path.clone(), bytes).is_some() {
-            return Err(BundleError::DuplicateSourcePath {
-                source_name: "public-package".to_string(),
-                path,
-            });
-        }
-    }
-    let manifest = if by_path.contains_key("bundle.yaml") {
-        "bundle.yaml"
-    } else {
-        "bundle.hya.md"
-    };
-    closure_paths(&prepared, manifest)
-        .into_iter()
-        .map(|path| {
-            let bytes = by_path
-                .remove(&path)
-                .ok_or_else(|| BundleError::MissingReference {
-                    bundle_id: "public-package".to_string(),
-                    path: path.clone(),
-                })?;
-            Ok(SourceFile::new(path, bytes))
-        })
-        .collect()
-}
-
-/// `manifest` plus every path the prepared payload references.
-fn closure_paths(prepared: &PreparedCatalog, manifest: &str) -> BTreeSet<String> {
+/// `manifest` plus every source path the prepared payload references.
+#[must_use]
+pub fn closure_paths(prepared: &PreparedCatalog, manifest: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([manifest.to_string()]);
     for bundle in prepared.bundles() {
         paths.extend(
@@ -108,18 +73,17 @@ fn closure_paths(prepared: &PreparedCatalog, manifest: &str) -> BTreeSet<String>
     paths
 }
 
-/// Strictly validates, decodes, and prepares an untrusted public package.
+/// Strictly validates and decodes an untrusted public package.
 ///
 /// Enforces archive size (128 MiB), per-entry (64 MiB), total expanded (256 MiB),
 /// expansion ratio (1000:1, streaming), path length (1024), and path depth (32).
-/// Undeclared archive members and unsafe entry types fail closed. On success,
-/// returns the same [`PreparedCatalog`] shape as [`crate::prepare_package`].
+/// Undeclared archive members and unsafe entry types fail closed.
 pub fn inspect_public_package(bytes: &[u8]) -> Result<PreparedCatalog, BundleError> {
     read_public_package(bytes).map(|(prepared, _)| prepared)
 }
 
 /// [`inspect_public_package`] that also returns the archive's source files:
-/// exactly the declared closure prepare consumed ([`package_closure`]), sorted
+/// exactly the declared closure (excluding [`PREPARED_ARCHIVE_ENTRY`]), sorted
 /// by path.
 ///
 /// # Errors
@@ -302,6 +266,7 @@ pub fn read_public_package(
     let mut expanded_bytes = 0_usize;
     let mut invalid_layout = false;
     let mut callback_error = None;
+    let mut prepared_entry_bytes: Option<Vec<u8>> = None;
     let mut source_files = Vec::with_capacity(expected_entries.len());
     reader
         .for_each_entries(|entry, stream| {
@@ -361,7 +326,11 @@ pub fn read_public_package(
                 invalid_layout = true;
                 return Ok(false);
             }
-            source_files.push(SourceFile::new(entry.name.clone(), file_bytes));
+            if entry.name == PREPARED_ARCHIVE_ENTRY {
+                prepared_entry_bytes = Some(file_bytes);
+            } else {
+                source_files.push(SourceFile::new(entry.name.clone(), file_bytes));
+            }
 
             Ok(true)
         })
@@ -370,25 +339,132 @@ pub fn read_public_package(
     if let Some(error) = callback_error {
         return Err(error);
     }
+    let extracted_count = source_files.len() + usize::from(prepared_entry_bytes.is_some());
     if invalid_layout
         || callback_count != expected_entries.len()
-        || source_files.len() != expected_entries.len()
+        || extracted_count != expected_entries.len()
         || expanded_bytes != declared_expanded_bytes
     {
         return Err(BundleError::InvalidPackageFormat);
     }
 
     source_files.sort_by(|left, right| left.path().cmp(right.path()));
-    let prepared = prepare_package(BundleSource::new("public-package", source_files.clone()))?;
-    let manifest = if archive_paths.contains("bundle.yaml") {
+    let mut source_archive_paths = archive_paths;
+    source_archive_paths.remove(PREPARED_ARCHIVE_ENTRY);
+    let manifest = if source_archive_paths.contains("bundle.yaml") {
         "bundle.yaml"
     } else {
         "bundle.hya.md"
     };
-    if closure_paths(&prepared, manifest) != archive_paths {
+
+    let prepared = if let Some(prepared_bytes) = prepared_entry_bytes {
+        let digest = digest_bytes(&prepared_bytes);
+        let prepared = PreparedCatalog::decode(&prepared_bytes, &digest)?;
+        verify_archive_against_prepared(&prepared, manifest, &source_archive_paths, &source_files)?;
+        if has_source_preparer() {
+            let reprepared =
+                prepare_source_via_hook(BundleSource::new("public-package", source_files.clone()))?;
+            if reprepared.digest() != prepared.digest() || reprepared.bytes() != prepared.bytes() {
+                return Err(BundleError::PreparedDigestMismatch {
+                    expected: reprepared.digest().to_string(),
+                    actual: prepared.digest().to_string(),
+                });
+            }
+        }
+        prepared
+    } else if has_source_preparer() {
+        let prepared =
+            prepare_source_via_hook(BundleSource::new("public-package", source_files.clone()))?;
+        if closure_paths(&prepared, manifest) != source_archive_paths {
+            return Err(BundleError::UnsafePackage);
+        }
+        prepared
+    } else {
+        return Err(BundleError::InvalidPackageFormat);
+    };
+
+    Ok((prepared, source_files))
+}
+
+/// Verify that extracted archive source files match the decoded prepared catalog's
+/// closure and resource content digests, without running source preparation.
+fn verify_archive_against_prepared(
+    prepared: &PreparedCatalog,
+    manifest: &str,
+    source_archive_paths: &BTreeSet<String>,
+    source_files: &[SourceFile],
+) -> Result<(), BundleError> {
+    if closure_paths(prepared, manifest) != *source_archive_paths {
         return Err(BundleError::UnsafePackage);
     }
-    Ok((prepared, source_files))
+    let by_path: BTreeMap<&str, &[u8]> = source_files
+        .iter()
+        .map(|file| (file.path(), file.bytes()))
+        .collect();
+    for bundle in prepared.bundles() {
+        for resource in bundle
+            .tools()
+            .iter()
+            .chain(bundle.skills())
+            .chain(bundle.commands())
+            .chain(bundle.mcp())
+            .chain(bundle.hooks())
+            .chain(bundle.extensions())
+        {
+            let Some(&raw_bytes) = by_path.get(resource.source_path.as_str()) else {
+                return Err(BundleError::UnsafePackage);
+            };
+            if digest_bytes(raw_bytes) != resource.digest {
+                return Err(BundleError::PreparedContentDigestMismatch {
+                    bundle_id: bundle.identity().id.clone(),
+                    source_path: resource.source_path.clone(),
+                });
+            }
+        }
+        for agent in bundle.agents() {
+            if let Some(prompt_source) = agent.prompt_source.as_deref() {
+                let Some(&raw_bytes) = by_path.get(prompt_source) else {
+                    return Err(BundleError::UnsafePackage);
+                };
+                let Some(expected_digest) = agent.prompt_digest.as_deref() else {
+                    return Err(BundleError::NonCanonicalPreparedCatalog);
+                };
+                if !prompt_bytes_match_digest(raw_bytes, expected_digest) {
+                    return Err(BundleError::PreparedContentDigestMismatch {
+                        bundle_id: bundle.identity().id.clone(),
+                        source_path: prompt_source.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prompt_bytes_match_digest(raw_bytes: &[u8], expected_digest: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(raw_bytes) else {
+        return false;
+    };
+    if digest_bytes(text.trim_end().as_bytes()) == expected_digest
+        || digest_bytes(raw_bytes) == expected_digest
+    {
+        return true;
+    }
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return false;
+    };
+    let Some((_frontmatter, body)) = rest.split_once("\n---") else {
+        return false;
+    };
+    let body = body
+        .strip_prefix("\r\n")
+        .or_else(|| body.strip_prefix('\n'))
+        .unwrap_or(body)
+        .trim();
+    digest_bytes(body.as_bytes()) == expected_digest
 }
 
 fn valid_public_archive_path(path: &str) -> bool {

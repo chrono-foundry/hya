@@ -10,10 +10,14 @@ use crate::{SessionStore, StoreError, StoreTransaction};
 pub struct BundleStateEntry {
     /// Owning bundle identifier.
     pub bundle: String,
-    /// Key within the bundle's namespace.
+    /// Logical scope within the bundle (empty string for unscoped legacy keys).
+    pub scope: String,
+    /// Key within `(bundle, scope)`.
     pub key: String,
     /// Raw stored bytes.
     pub value: Vec<u8>,
+    /// Monotonic optimistic-concurrency version counter (`>= 1`).
+    pub version: u64,
     /// Unix epoch milliseconds when the entry was last written.
     pub updated_at: i64,
 }
@@ -42,7 +46,7 @@ fn validate_bundle(bundle: &str) -> Result<(), StoreError> {
 }
 
 impl SessionStore {
-    /// Read the raw value for `(bundle, key)`, or `None` if absent.
+    /// Read the raw value for `(bundle, "", key)`, or `None` if absent.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -57,7 +61,7 @@ impl SessionStore {
         let key = key.to_owned();
         self.run_read_bounded("get_bundle_state", async move {
             let value = sqlx::query_scalar::<_, Vec<u8>>(
-                "SELECT value FROM bundle_state WHERE bundle = ? AND key = ?",
+                "SELECT value FROM bundle_state WHERE bundle = ? AND scope = '' AND key = ?",
             )
             .bind(bundle)
             .bind(key)
@@ -68,7 +72,7 @@ impl SessionStore {
         .await
     }
 
-    /// Read the full [`BundleStateEntry`] (including `updated_at`) for `(bundle, key)`.
+    /// Read the full [`BundleStateEntry`] for `(bundle, "", key)`.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -77,15 +81,32 @@ impl SessionStore {
         bundle: &str,
         key: &str,
     ) -> Result<Option<BundleStateEntry>, StoreError> {
+        self.get_scoped_bundle_state_entry(bundle, "", key).await
+    }
+
+    /// Read the full [`BundleStateEntry`] (including `scope`, `version`, and
+    /// `updated_at`) for injective `(bundle, scope, key)`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
+    pub async fn get_scoped_bundle_state_entry(
+        &self,
+        bundle: &str,
+        scope: &str,
+        key: &str,
+    ) -> Result<Option<BundleStateEntry>, StoreError> {
         validate_bundle_and_key(bundle, key)?;
         let pool = self.read_pool_checked()?;
         let bundle_owned = bundle.to_owned();
+        let scope_owned = scope.to_owned();
         let key_owned = key.to_owned();
-        self.run_read_bounded("get_bundle_state_entry", async move {
+        self.run_read_bounded("get_scoped_bundle_state_entry", async move {
             let row = sqlx::query(
-                "SELECT bundle, key, value, updated_at FROM bundle_state WHERE bundle = ? AND key = ?",
+                "SELECT bundle, scope, key, value, version, updated_at \
+                 FROM bundle_state WHERE bundle = ? AND scope = ? AND key = ?",
             )
             .bind(bundle_owned)
+            .bind(scope_owned)
             .bind(key_owned)
             .fetch_optional(pool)
             .await?;
@@ -94,7 +115,7 @@ impl SessionStore {
         .await
     }
 
-    /// Read and JSON-decode the value for `(bundle, key)`.
+    /// Read and JSON-decode the value for `(bundle, "", key)`.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`], [`StoreError::Json`], or SQLite errors.
@@ -110,7 +131,7 @@ impl SessionStore {
         Ok(Some(value))
     }
 
-    /// Upsert a raw byte value for `(bundle, key)` inside a `BEGIN IMMEDIATE` transaction.
+    /// Upsert a raw byte value for `(bundle, "", key)` inside a `BEGIN IMMEDIATE` transaction.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -126,7 +147,7 @@ impl SessionStore {
         Ok(())
     }
 
-    /// JSON-encode and upsert a value for `(bundle, key)` inside a `BEGIN IMMEDIATE` transaction.
+    /// JSON-encode and upsert a value for `(bundle, "", key)` inside a `BEGIN IMMEDIATE` transaction.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`], [`StoreError::Json`], or SQLite errors.
@@ -140,7 +161,102 @@ impl SessionStore {
         self.set_bundle_state(bundle, key, &bytes).await
     }
 
-    /// Atomically compare-and-set `(bundle, key)` inside a `BEGIN IMMEDIATE` transaction.
+    /// Write `(bundle, scope, key)` atomically with optional optimistic-concurrency
+    /// `expected_version` CAS, returning the persisted entry with its new monotonic
+    /// `version`.
+    ///
+    /// - `expected_version == None`: unconditional upsert (inserts at version `1`,
+    ///   or increments existing `version` by `1`).
+    /// - `expected_version == Some(0)`: insert-only; fails with
+    ///   [`StoreError::BundleStateConflict`] if the row already exists.
+    /// - `expected_version == Some(v)` (`v >= 1`): conditional update; succeeds only
+    ///   when the row exists with `version == v` and increments it to `v + 1`, else
+    ///   fails with [`StoreError::BundleStateConflict`].
+    ///
+    /// # Errors
+    /// Returns [`StoreError::BundleStateConflict`] on CAS mismatch,
+    /// [`StoreError::BundleStateData`] for invalid inputs, or SQLite errors.
+    pub async fn put_scoped_bundle_state(
+        &self,
+        bundle: &str,
+        scope: &str,
+        key: &str,
+        value: &[u8],
+        expected_version: Option<u64>,
+    ) -> Result<BundleStateEntry, StoreError> {
+        validate_bundle_and_key(bundle, key)?;
+        let mut tx = self.begin_transaction().await?;
+        let now = now_millis();
+        let row = match expected_version {
+            None => {
+                sqlx::query(
+                    "INSERT INTO bundle_state (bundle, scope, key, value, version, updated_at) \
+                     VALUES (?, ?, ?, ?, 1, ?) \
+                     ON CONFLICT(bundle, scope, key) DO UPDATE SET \
+                         value = excluded.value, \
+                         version = bundle_state.version + 1, \
+                         updated_at = excluded.updated_at \
+                     RETURNING bundle, scope, key, value, version, updated_at",
+                )
+                .bind(bundle)
+                .bind(scope)
+                .bind(key)
+                .bind(value)
+                .bind(now)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            Some(0) => {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO bundle_state \
+                     (bundle, scope, key, value, version, updated_at) \
+                     VALUES (?, ?, ?, ?, 1, ?) \
+                     RETURNING bundle, scope, key, value, version, updated_at",
+                )
+                .bind(bundle)
+                .bind(scope)
+                .bind(key)
+                .bind(value)
+                .bind(now)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            Some(expected) => {
+                let expected_i64 = i64::try_from(expected).map_err(|_| {
+                    StoreError::BundleStateData(
+                        "expected_version exceeds SQLite INTEGER range".to_string(),
+                    )
+                })?;
+                sqlx::query(
+                    "UPDATE bundle_state \
+                     SET value = ?, version = version + 1, updated_at = ? \
+                     WHERE bundle = ? AND scope = ? AND key = ? AND version = ? \
+                     RETURNING bundle, scope, key, value, version, updated_at",
+                )
+                .bind(value)
+                .bind(now)
+                .bind(bundle)
+                .bind(scope)
+                .bind(key)
+                .bind(expected_i64)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+        };
+        let Some(row) = row else {
+            return Err(StoreError::BundleStateConflict {
+                bundle: bundle.to_owned(),
+                scope: scope.to_owned(),
+                key: key.to_owned(),
+            });
+        };
+        let entry = decode_entry(row)?;
+        tx.commit().await?;
+        Ok(entry)
+    }
+
+    /// Atomically compare-and-set `(bundle, "", key)` by raw byte payload inside a
+    /// `BEGIN IMMEDIATE` transaction.
     ///
     /// - `expected == None`: succeeds only if the key is currently absent.
     /// - `expected == Some(prev)`: succeeds only if the key exists and equals `prev`.
@@ -162,18 +278,20 @@ impl SessionStore {
         let now = now_millis();
         let transitioned = match (expected, new_value) {
             (None, None) => {
-                let exists: Option<i64> =
-                    sqlx::query_scalar("SELECT 1 FROM bundle_state WHERE bundle = ? AND key = ?")
-                        .bind(bundle)
-                        .bind(key)
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM bundle_state WHERE bundle = ? AND scope = '' AND key = ?",
+                )
+                .bind(bundle)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
                 exists.is_none()
             }
             (None, Some(next)) => {
                 let res = sqlx::query(
-                    "INSERT OR IGNORE INTO bundle_state (bundle, key, value, updated_at) \
-                     VALUES (?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO bundle_state \
+                     (bundle, scope, key, value, version, updated_at) \
+                     VALUES (?, '', ?, ?, 1, ?)",
                 )
                 .bind(bundle)
                 .bind(key)
@@ -185,7 +303,8 @@ impl SessionStore {
             }
             (Some(prev), None) => {
                 let res = sqlx::query(
-                    "DELETE FROM bundle_state WHERE bundle = ? AND key = ? AND value = ?",
+                    "DELETE FROM bundle_state \
+                     WHERE bundle = ? AND scope = '' AND key = ? AND value = ?",
                 )
                 .bind(bundle)
                 .bind(key)
@@ -196,8 +315,8 @@ impl SessionStore {
             }
             (Some(prev), Some(next)) => {
                 let res = sqlx::query(
-                    "UPDATE bundle_state SET value = ?, updated_at = ? \
-                     WHERE bundle = ? AND key = ? AND value = ?",
+                    "UPDATE bundle_state SET value = ?, version = version + 1, updated_at = ? \
+                     WHERE bundle = ? AND scope = '' AND key = ? AND value = ?",
                 )
                 .bind(next)
                 .bind(now)
@@ -213,19 +332,40 @@ impl SessionStore {
         Ok(transitioned)
     }
 
-    /// Delete `(bundle, key)`. Returns `true` if a row existed.
+    /// Delete `(bundle, "", key)`. Returns `true` if a row existed.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
     pub async fn delete_bundle_state(&self, bundle: &str, key: &str) -> Result<bool, StoreError> {
-        let mut tx = self.begin_transaction().await?;
-        let deleted = Self::delete_bundle_state_in_tx(&mut tx, bundle, key).await?;
-        tx.commit().await?;
-        Ok(deleted)
+        self.delete_scoped_bundle_state(bundle, "", key).await
     }
 
-    /// Delete all entries for `bundle` whose keys start with `prefix` (or all
-    /// entries for `bundle` if `prefix` is empty). Returns the count of deleted rows.
+    /// Delete injective `(bundle, scope, key)`. Returns `true` if a row existed.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
+    pub async fn delete_scoped_bundle_state(
+        &self,
+        bundle: &str,
+        scope: &str,
+        key: &str,
+    ) -> Result<bool, StoreError> {
+        validate_bundle_and_key(bundle, key)?;
+        let mut tx = self.begin_transaction().await?;
+        let res =
+            sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND scope = ? AND key = ?")
+                .bind(bundle)
+                .bind(scope)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Delete all unscoped entries for `bundle` whose keys start with `prefix`
+    /// (or all unscoped entries for `bundle` if `prefix` is empty). Returns the
+    /// count of deleted rows.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -237,22 +377,24 @@ impl SessionStore {
         validate_bundle(bundle)?;
         let mut tx = self.begin_transaction().await?;
         let res = if prefix.is_empty() {
-            sqlx::query("DELETE FROM bundle_state WHERE bundle = ?")
+            sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND scope = ''")
                 .bind(bundle)
                 .execute(&mut *tx)
                 .await?
         } else {
-            sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND instr(key, ?) = 1")
-                .bind(bundle)
-                .bind(prefix)
-                .execute(&mut *tx)
-                .await?
+            sqlx::query(
+                "DELETE FROM bundle_state WHERE bundle = ? AND scope = '' AND instr(key, ?) = 1",
+            )
+            .bind(bundle)
+            .bind(prefix)
+            .execute(&mut *tx)
+            .await?
         };
         tx.commit().await?;
         Ok(res.rows_affected())
     }
 
-    /// List keys for `bundle` matching optional `prefix`, sorted lexicographically.
+    /// List unscoped keys for `bundle` matching optional `prefix`, sorted lexicographically.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -270,7 +412,7 @@ impl SessionStore {
                 Some(prefix) => {
                     sqlx::query_scalar::<_, String>(
                         "SELECT key FROM bundle_state \
-                         WHERE bundle = ? AND instr(key, ?) = 1 ORDER BY key",
+                         WHERE bundle = ? AND scope = '' AND instr(key, ?) = 1 ORDER BY key",
                     )
                     .bind(bundle)
                     .bind(prefix)
@@ -279,7 +421,8 @@ impl SessionStore {
                 }
                 None => {
                     sqlx::query_scalar::<_, String>(
-                        "SELECT key FROM bundle_state WHERE bundle = ? ORDER BY key",
+                        "SELECT key FROM bundle_state \
+                         WHERE bundle = ? AND scope = '' ORDER BY key",
                     )
                     .bind(bundle)
                     .fetch_all(pool)
@@ -291,7 +434,7 @@ impl SessionStore {
         .await
     }
 
-    /// List entries for `bundle` matching optional `prefix`, sorted by key.
+    /// List unscoped entries for `bundle` matching optional `prefix`, sorted by key.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -300,38 +443,52 @@ impl SessionStore {
         bundle: &str,
         prefix: Option<&str>,
     ) -> Result<Vec<BundleStateEntry>, StoreError> {
+        self.list_scoped_bundle_state(bundle, "", prefix).await
+    }
+
+    /// List entries under injective `(bundle, scope)` matching optional `prefix`,
+    /// sorted by key.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
+    pub async fn list_scoped_bundle_state(
+        &self,
+        bundle: &str,
+        scope: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<BundleStateEntry>, StoreError> {
         validate_bundle(bundle)?;
         let pool = self.read_pool_checked()?;
         let bundle = bundle.to_owned();
+        let scope = scope.to_owned();
         let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_owned);
-        self.run_read_bounded("list_bundle_state", async move {
-            let rows = match prefix {
-                Some(prefix) => {
-                    sqlx::query(
-                        "SELECT bundle, key, value, updated_at FROM bundle_state \
-                         WHERE bundle = ? AND instr(key, ?) = 1 ORDER BY key",
+        self.run_read_bounded("list_scoped_bundle_state", async move {
+            let rows =
+                match prefix {
+                    Some(prefix) => sqlx::query(
+                        "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
+                         WHERE bundle = ? AND scope = ? AND instr(key, ?) = 1 ORDER BY key",
                     )
                     .bind(bundle)
+                    .bind(scope)
                     .bind(prefix)
                     .fetch_all(pool)
-                    .await?
-                }
-                None => {
-                    sqlx::query(
-                        "SELECT bundle, key, value, updated_at FROM bundle_state \
-                         WHERE bundle = ? ORDER BY key",
+                    .await?,
+                    None => sqlx::query(
+                        "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
+                         WHERE bundle = ? AND scope = ? ORDER BY key",
                     )
                     .bind(bundle)
+                    .bind(scope)
                     .fetch_all(pool)
-                    .await?
-                }
-            };
+                    .await?,
+                };
             rows.into_iter().map(decode_entry).collect()
         })
         .await
     }
 
-    /// Read `(bundle, key)` inside an open [`StoreTransaction`].
+    /// Read `(bundle, "", key)` inside an open [`StoreTransaction`].
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -342,7 +499,7 @@ impl SessionStore {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         validate_bundle_and_key(bundle, key)?;
         let value = sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT value FROM bundle_state WHERE bundle = ? AND key = ?",
+            "SELECT value FROM bundle_state WHERE bundle = ? AND scope = '' AND key = ?",
         )
         .bind(bundle)
         .bind(key)
@@ -351,7 +508,7 @@ impl SessionStore {
         Ok(value)
     }
 
-    /// Upsert `(bundle, key)` inside an open [`StoreTransaction`].
+    /// Upsert `(bundle, "", key)` inside an open [`StoreTransaction`].
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -363,9 +520,11 @@ impl SessionStore {
     ) -> Result<(), StoreError> {
         validate_bundle_and_key(bundle, key)?;
         sqlx::query(
-            "INSERT INTO bundle_state (bundle, key, value, updated_at) VALUES (?, ?, ?, ?) \
-             ON CONFLICT(bundle, key) DO UPDATE SET \
+            "INSERT INTO bundle_state (bundle, scope, key, value, version, updated_at) \
+             VALUES (?, '', ?, ?, 1, ?) \
+             ON CONFLICT(bundle, scope, key) DO UPDATE SET \
                  value = excluded.value, \
+                 version = bundle_state.version + 1, \
                  updated_at = excluded.updated_at",
         )
         .bind(bundle)
@@ -377,7 +536,7 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Delete `(bundle, key)` inside an open [`StoreTransaction`]. Returns `true` if a row existed.
+    /// Delete `(bundle, "", key)` inside an open [`StoreTransaction`]. Returns `true` if a row existed.
     ///
     /// # Errors
     /// Returns [`StoreError::BundleStateData`] for invalid inputs or SQLite errors.
@@ -387,20 +546,28 @@ impl SessionStore {
         key: &str,
     ) -> Result<bool, StoreError> {
         validate_bundle_and_key(bundle, key)?;
-        let res = sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND key = ?")
-            .bind(bundle)
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
+        let res =
+            sqlx::query("DELETE FROM bundle_state WHERE bundle = ? AND scope = '' AND key = ?")
+                .bind(bundle)
+                .bind(key)
+                .execute(&mut **tx)
+                .await?;
         Ok(res.rows_affected() > 0)
     }
 }
 
 fn decode_entry(row: sqlx::sqlite::SqliteRow) -> Result<BundleStateEntry, StoreError> {
+    let version_raw: i64 = row.try_get("version")?;
+    let version = u64::try_from(version_raw)
+        .ok()
+        .filter(|v| *v >= 1)
+        .ok_or_else(|| StoreError::BundleStateData("invalid bundle_state version".to_string()))?;
     Ok(BundleStateEntry {
         bundle: row.try_get("bundle")?,
+        scope: row.try_get("scope")?,
         key: row.try_get("key")?,
         value: row.try_get("value")?,
+        version,
         updated_at: row.try_get("updated_at")?,
     })
 }

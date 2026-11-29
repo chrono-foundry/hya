@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile, prepare_package};
+use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_bundle_prepare::prepare_package;
 use hya_engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
     NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
@@ -303,7 +304,7 @@ async fn proj_sess(
     dir: &Path,
     project: ProjectId,
 ) -> SessionId {
-    create_sess(
+    let session = create_sess(
         engine,
         None,
         agent,
@@ -311,7 +312,9 @@ async fn proj_sess(
         Some(project),
         SessionKind::Project,
     )
-    .await
+    .await;
+    engine.flush_event_observers().await;
+    session
 }
 
 async fn child_sess(
@@ -742,7 +745,13 @@ async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindin
         text_of(&engine.read_projection(session).await.unwrap(), msg),
         "body/old/old"
     );
-    assert!(counts.event.load(Ordering::SeqCst) > before_events);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while counts.event.load(Ordering::SeqCst) <= before_events {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("on_event hook did not observe admitted command events");
 
     let old = registry.bind_turn(workdir.path()).unwrap();
     let old_hooks = old.bundle_hooks_for_agent("hya-main");
@@ -881,6 +890,7 @@ async fn admit_hi(engine: &SessionEngine, session: SessionId) {
         .admit_user_prompt(session, "hi".into())
         .await
         .unwrap();
+    engine.flush_event_observers().await;
 }
 
 #[tokio::test]

@@ -8,16 +8,25 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_proto::event::FileStamp;
-use hya_proto::{ActorClaim, AgentName, MessageId, SessionId, ToolSchema};
-use hya_tool::{GrantScope, NestedTools, ToolCtx, ToolError};
+use hya_proto::{
+    ActorClaim, AgentName, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId,
+    SessionKind, ToolSchema,
+};
+use hya_provider::ReasoningEffort;
+use hya_tool::{
+    Action, GrantScope, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Resource,
+    ToolCtx, ToolError, ToolPermission,
+};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use super::{SessionEngine, authorize_tool_call, file_snapshot};
+use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
 use crate::TurnBinding;
+use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::hooks::HookChain;
 use crate::runtime_registry::CompiledResourceView;
 
@@ -153,5 +162,338 @@ impl NestedTools for TurnNestedTools {
             .await
             .map_err(core_error)?;
         Ok(revision.map(|revision| format!("{}:{revision}", self.session)))
+    }
+
+    async fn run_agent(
+        &self,
+        request: NestedAgentRunRequest,
+    ) -> Result<NestedAgentRunOutcome, ToolError> {
+        if !self.resources.has_tool_permission(ToolPermission::Task) {
+            return Err(ToolError::Other(
+                "child agent execution is not enabled for this agent".to_string(),
+            ));
+        }
+        let target_agent = request.agent.trim();
+        if target_agent.is_empty() {
+            return Err(ToolError::Input("agent must be a non-empty string".into()));
+        }
+        if request.prompt.trim().is_empty() {
+            return Err(ToolError::Input("prompt must be a non-empty string".into()));
+        }
+        let definition = self
+            .binding
+            .resolve_spawn(self.agent.as_str(), target_agent)
+            .map_err(|error| ToolError::Other(error.to_string()))?;
+        let stable_id = definition.stable_id.to_owned();
+
+        let permission = self
+            .engine
+            .tool_call_permission(
+                &self.binding,
+                self.session,
+                &self.agent,
+                &self.external_dirs,
+                &self.grant_scope,
+                self.activation_hooks.as_ref(),
+            )
+            .await
+            .map_err(core_error)?;
+        permission
+            .assert(Action::Task, Resource::Agent(stable_id.clone()))
+            .await?;
+
+        self.engine
+            .validate_actor_claim(self.actor_claim.as_ref())
+            .await
+            .map_err(core_error)?;
+
+        let parent_projection = self
+            .engine
+            .read_projection_shared(self.session)
+            .await
+            .map_err(core_error)?;
+        let parent_model = parent_projection
+            .session
+            .model
+            .clone()
+            .unwrap_or_else(|| ModelRef::new("hya/offline"));
+        let workdir = self.binding.workdir().to_path_buf();
+        let base = AgentSpec {
+            name: AgentName::new(&stable_id),
+            model: parent_model,
+            system_prompt: String::new(),
+            workdir: workdir.clone(),
+            reasoning: None,
+        };
+        let mut spec = self
+            .engine
+            .agent_spec_for_binding(&self.binding, &base, &stable_id)
+            .map_err(core_error)?;
+        let providers = self.engine.provider_snapshot();
+        let is_servable = |model: &ModelRef| providers.router().resolve(model).is_some();
+        spec = apply_agent_model_preference(
+            spec,
+            &definition,
+            self.binding.agent_model_preference(&stable_id),
+            &is_servable,
+        );
+        if let Some(model) = resolve_configured_agent_model(
+            &definition.model_policy,
+            &self.engine.model_categories,
+            &is_servable,
+        ) {
+            if model != spec.model && definition.model_policy.reasoning.is_none() {
+                spec.reasoning = None;
+            }
+            spec.model = model;
+        }
+        if let Some(requested_model) = request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            spec.model = ModelRef::new(requested_model);
+        }
+        if let Some(effort_label) = request
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        {
+            let effort = ReasoningEffort::parse(effort_label).ok_or_else(|| {
+                ToolError::Input(format!("invalid reasoning effort `{effort_label}`"))
+            })?;
+            spec.reasoning = Some(effort);
+        }
+
+        let child = self
+            .engine
+            .create(CreateSession {
+                parent: Some(self.session),
+                agent: AgentName::new(&stable_id),
+                model: spec.model.clone(),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await
+            .map_err(core_error)?;
+        self.engine
+            .capture_session_bundle_hooks(child, &self.binding, &stable_id)
+            .await;
+        self.engine
+            .admit_user_prompt_with_binding(None, child, request.prompt, &self.binding, &stable_id)
+            .await
+            .map_err(core_error)?;
+
+        let child_cancel = self.base.cancel.child_token();
+        let timeout_secs = request.timeout_secs.unwrap_or(600).min(1800);
+        let run_future = self.engine.run_bound_turn(
+            child,
+            &spec,
+            self.binding.clone(),
+            child_cancel.clone(),
+            None,
+        );
+        let turn_result =
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), run_future).await {
+                Ok(result) => result,
+                Err(_) => {
+                    child_cancel.cancel();
+                    return Ok(NestedAgentRunOutcome {
+                        handle: child.to_string(),
+                        session: child.to_string(),
+                        status: "timeout".to_string(),
+                        report: String::new(),
+                    });
+                }
+            };
+        if self.base.cancel.is_cancelled() {
+            return Ok(NestedAgentRunOutcome {
+                handle: child.to_string(),
+                session: child.to_string(),
+                status: "cancelled".to_string(),
+                report: String::new(),
+            });
+        }
+        if let Err(error) = turn_result {
+            return Ok(NestedAgentRunOutcome {
+                handle: child.to_string(),
+                session: child.to_string(),
+                status: "failed".to_string(),
+                report: error.to_string(),
+            });
+        }
+        let projection = self
+            .engine
+            .read_projection_shared(child)
+            .await
+            .map_err(core_error)?;
+        let last_assistant = projection
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant);
+        let mut report = String::new();
+        let mut status = "done";
+        if let Some(message) = last_assistant {
+            for part in &message.parts {
+                if let PartProjection::Text { text, .. } = part {
+                    report.push_str(text);
+                }
+            }
+            if let Some(error) = &message.error {
+                status = "failed";
+                if report.is_empty() {
+                    report = error.message.clone();
+                }
+            } else if matches!(message.finish, Some(FinishReason::Cancelled)) {
+                status = "cancelled";
+            } else if matches!(message.finish, Some(FinishReason::Error)) {
+                status = "failed";
+            }
+        }
+        Ok(NestedAgentRunOutcome {
+            handle: child.to_string(),
+            session: child.to_string(),
+            status: status.to_string(),
+            report,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use hya_proto::ToolName;
+    use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+    use hya_store::SessionStore;
+    use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolRegistry};
+    use serde_json::json;
+
+    struct DummyTaskTool;
+
+    #[async_trait]
+    impl Tool for DummyTaskTool {
+        fn name(&self) -> &str {
+            "task"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: ToolName::new("task"),
+                description: "dummy task tool".to_string(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+            }
+        }
+
+        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn run_agent_blocks_private_agents_for_all_scope_callers() {
+        let store = SessionStore::connect_memory().await.unwrap();
+        let provider = FakeProvider::scripted(vec![
+            FakeStep::Text("CHILD_OK".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ]);
+        let router = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
+        let tools = ToolRegistry::default();
+        tools
+            .register_with_permission(Arc::new(DummyTaskTool), ToolPermission::Task)
+            .unwrap();
+        let runtime = crate::test_support::runtime(tools);
+        let permission = PermissionPlane::new(PermissionRules::new(vec![hya_tool::Rule {
+            action: Action::Task,
+            resource_pattern: "*".to_string(),
+            mode: hya_tool::Mode::Allow,
+        }]))
+        .0;
+        let engine = Arc::new(SessionEngine::new(
+            store,
+            router,
+            Arc::clone(&runtime),
+            permission.clone(),
+            crate::EventBus::default(),
+        ));
+        let dir = std::env::temp_dir().join(format!("hya-nested-private-{}", SessionId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: AgentName::new("hya-main"),
+                model: ModelRef::new("fake"),
+                workdir: dir.display().to_string(),
+                project: None,
+                kind: SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let binding = runtime.bind_turn(&dir).unwrap();
+        let policy = engine
+            .agent_resource_policy_for_binding(&binding, "hya-main")
+            .unwrap();
+        let resources = binding.compile_agent_resources(&policy).unwrap();
+        let nested = TurnNestedTools {
+            engine: Arc::clone(&engine),
+            binding,
+            resources,
+            agent: AgentName::new("hya-main"),
+            session,
+            message: MessageId::new(),
+            actor_claim: None,
+            external_dirs: Arc::from([]),
+            grant_scope: GrantScope::Session(session),
+            activation_hooks: None,
+            caller: "code-mode__run".to_string(),
+            stamps: Arc::new(Mutex::new(BTreeMap::new())),
+            base: ToolCtx::new(
+                dir.clone(),
+                permission,
+                tokio_util::sync::CancellationToken::new(),
+            ),
+            visibility: crate::hooks::ToolVisibilityOutcome::Preserve,
+        };
+
+        // `hya-main` has `CallerScope::All`, so private system agent `hya-title` must be refused.
+        let denied = nested
+            .run_agent(NestedAgentRunRequest {
+                agent: "hya-title".to_string(),
+                prompt: "should be refused".to_string(),
+                description: None,
+                model: None,
+                effort: None,
+                timeout_secs: None,
+            })
+            .await
+            .expect_err("CallerScope::All must not spawn private agent via nested run_agent");
+        assert!(
+            denied.to_string().contains("hya-title"),
+            "unexpected error: {denied}"
+        );
+
+        // Ordinary non-private agent still runs cleanly.
+        let allowed = nested
+            .run_agent(NestedAgentRunRequest {
+                agent: "hya-main".to_string(),
+                prompt: "say hello".to_string(),
+                description: Some("hello".into()),
+                model: None,
+                effort: None,
+                timeout_secs: None,
+            })
+            .await
+            .expect("non-private agent should run");
+        assert_eq!(allowed.status, "done");
+        assert_eq!(allowed.report, "CHILD_OK");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

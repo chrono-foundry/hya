@@ -52,6 +52,7 @@ const MAX_CACHED_PROJECTIONS: usize = 256;
 pub(crate) struct ProjectionCache {
     entries: Mutex<HashMap<SessionId, Entry>>,
     reducers: RwLock<Arc<ProjectionReducerRegistry>>,
+    reducers_epoch: AtomicU64,
     clock: AtomicU64,
     snapshot_interval: AtomicU64,
 }
@@ -119,6 +120,7 @@ impl ProjectionCache {
         Self {
             entries: Mutex::new(HashMap::new()),
             reducers: RwLock::new(Arc::new(ProjectionReducerRegistry::new())),
+            reducers_epoch: AtomicU64::new(0),
             clock: AtomicU64::new(0),
             snapshot_interval: AtomicU64::new(DEFAULT_SNAPSHOT_INTERVAL),
         }
@@ -141,6 +143,7 @@ impl ProjectionCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.signature() != next.signature() {
             entries.clear();
+            self.reducers_epoch.fetch_add(1, Ordering::Release);
         }
         *guard = Arc::new(next);
     }
@@ -154,6 +157,7 @@ impl ProjectionCache {
         let mut next = (**guard).clone();
         next.register(reducer);
         entries.clear();
+        self.reducers_epoch.fetch_add(1, Ordering::Release);
         *guard = Arc::new(next);
     }
 
@@ -235,29 +239,72 @@ impl ProjectionCache {
         );
     }
 
-    /// Advance an active cached fold (or initialize one from `SessionCreated`).
+    /// Advance an active cached fold (or initialize one from `SessionCreated`)
+    /// without holding the global cache mutex while cloning or running reducers.
     pub(crate) fn apply_envelope(&self, session: SessionId, env: &Envelope, init_on_create: bool) {
-        let now = self.tick();
+        let epoch = self.reducers_epoch.load(Ordering::Acquire);
         let reducers = self.reducers();
-        let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&session) {
-            if env.seq.0 > entry.projection.last_seq {
-                Arc::make_mut(&mut entry.projection).apply_with(env, &reducers);
-                entry.unpersisted = entry.unpersisted.saturating_add(1);
-                entry.last_used = now;
+        let base = {
+            let mut entries = self.entries();
+            if let Some(entry) = entries.get_mut(&session) {
+                if env.seq.0 <= entry.projection.last_seq {
+                    return;
+                }
+                // Temporarily take ownership so `Arc::make_mut` avoids cloning when
+                // no external reader holds an `Arc<Projection>`.
+                entries.remove(&session)
+            } else if init_on_create && matches!(env.event, hya_proto::Event::SessionCreated { .. })
+            {
+                None
+            } else {
+                return;
             }
+        };
+        let (projection, persisted_seq, unpersisted, base_seq) = match base {
+            Some(mut entry) => {
+                let base_seq = entry.projection.last_seq;
+                Arc::make_mut(&mut entry.projection).apply_with(env, &reducers);
+                (
+                    entry.projection,
+                    entry.persisted_seq,
+                    entry.unpersisted.saturating_add(1),
+                    base_seq,
+                )
+            }
+            None => {
+                let proj = Arc::new(Projection::from_events_with(
+                    std::slice::from_ref(env),
+                    &reducers,
+                ));
+                (proj, 0, 1, 0)
+            }
+        };
+        let mut entries = self.entries();
+        if self.reducers_epoch.load(Ordering::Acquire) != epoch {
             return;
         }
-        if init_on_create && matches!(env.event, hya_proto::Event::SessionCreated { .. }) {
-            let proj = Arc::new(Projection::from_events_with(
-                std::slice::from_ref(env),
-                &reducers,
-            ));
-            self.insert(&mut entries, session, proj, 0, 1);
+        if let Some(existing) = entries.get(&session) {
+            if existing.projection.last_seq >= projection.last_seq {
+                return;
+            }
+            // If another thread raced and advanced the cache past `base_seq`
+            // (but below `env.seq`), drop the entry so the next read folds from SQLite.
+            if existing.projection.last_seq > base_seq {
+                entries.remove(&session);
+                return;
+            }
         }
+        self.insert(
+            &mut entries,
+            session,
+            projection,
+            persisted_seq,
+            unpersisted,
+        );
     }
 
-    /// Transfer cache ownership, apply the tail and publish without an await or cache gap.
+    /// Transfer cache ownership, apply the tail outside the global mutex, and
+    /// publish the updated projection.
     pub(crate) fn advance(
         &self,
         session: SessionId,
@@ -266,14 +313,19 @@ impl ProjectionCache {
         mut unpersisted: u64,
         tail: &[Envelope],
     ) -> (Folded, u64, u64) {
+        let epoch = self.reducers_epoch.load(Ordering::Acquire);
         let reducers = Arc::clone(&prepared.reducers);
-        let mut entries = self.entries();
-        if entries
-            .get(&session)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &prepared.projection))
         {
-            entries.remove(&session);
+            let mut entries = self.entries();
+            if entries
+                .get(&session)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &prepared.projection))
+            {
+                entries.remove(&session);
+            }
         }
+        // Clone `Projection` (if another reader holds an Arc) and run bundle
+        // reducers strictly outside the global cache mutex.
         let mut folded = prepared.finish();
         if folded.rebuilt {
             persisted_seq = 0;
@@ -283,6 +335,10 @@ impl ProjectionCache {
         }
         unpersisted =
             unpersisted.saturating_add(apply_tail(&mut folded.projection, tail, &reducers));
+        let mut entries = self.entries();
+        if self.reducers_epoch.load(Ordering::Acquire) != epoch {
+            return (folded, persisted_seq, unpersisted);
+        }
         if let Some(existing) = entries.get_mut(&session)
             && existing.projection.last_seq >= folded.projection.last_seq
         {

@@ -39,8 +39,8 @@ pub use file::{
     load_configured_plugin_ids, resolve_event_bus_capacity,
 };
 pub(crate) use file::{parse_plugin_config, read_bundle_config_json};
-pub(crate) use provider::resolve_secret;
 pub use provider::validate_base_url;
+pub(crate) use provider::{resolve_secret, unavailable_bundles as unavailable_provider_bundles};
 
 /// Fully loaded Hya config: provider routes, one immutable catalog snapshot,
 /// and derived runtime knobs.

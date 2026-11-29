@@ -1015,7 +1015,7 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].session, fx.session);
         assert_eq!(c[0].root_session, fx.session);
-        assert_eq!(c[0].agent, Some(AgentName::new("hya-task")));
+        assert_eq!(c[0].agent, Some(AgentName::new("hya-main")));
         assert_eq!(c[0].model, ModelRef::new("alpha"));
         assert_eq!(c[0].error_class, ModelFailureClass::Auth.as_str());
         assert_eq!(c[0].attempt, 1);

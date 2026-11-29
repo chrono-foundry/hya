@@ -7,19 +7,17 @@
 # current violations.
 
 [scan]
-roots = ["crates", "packages/hya-tui/src", "proto/hya/v2"]
+roots = ["crates", "packages/hya-code-mode", "packages/hya-tui/src", "packages/hya-tui-sdk/src", "proto/hya/v2"]
 # Tooling and clients of the offline v1 format are not core.
 exclude = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration", "packages/hya-tui/src/proto"]
 
 [identifiers]
-deny = ["subagent", "resident", "episode", "team", "mailbox", "channel", "workflow", "goal", "loop_driver", "lsp", "formatter"]
+deny = ["subagent", "resident", "episode", "team", "mailbox", "channel", "workflow", "goal", "loop_driver", "lsp", "formatter", "task_agent", "spawn_model"]
 # Generic vocabulary that shares a word with the denylist.
 # An entry is an identifier, or `qualifier::identifier` for a path segment.
 exempt = [
-    # `std::fmt` formatting.
-    "Formatter",
+    # `std::fmt` formatting (qualified only — never bare `Formatter` / `formatter`).
     "fmt::Formatter",
-    "formatter",
     # Async queues.
     "mpsc::channel",
     "oneshot::channel",
@@ -33,21 +31,28 @@ exempt = [
     "HostChannelError",
     "HostChannelOptions",
     "hostChannel",
-    # `@hya/tui-sdk` text-formatter contributions (not code formatters).
-    "formatters",
-    "FormatterContribution",
+    # `@hya/tui-sdk` v2 text-output renderer wire contract (path-scoped; never global).
+    "packages/hya-tui-sdk/src/::FormatterOptions",
+    "packages/hya-tui-sdk/src/::registerFormatter",
+    "packages/hya-tui-sdk/src/::formatters",
+    "packages/hya-tui-sdk/src/::formatter",
+    "packages/hya-tui/src/extensions/::FormatterContribution",
+    "packages/hya-tui/src/extensions/::formatters",
+    "packages/hya-tui/src/extensions/::formatter",
+    "packages/hya-tui/src/commands/native/extensions.ts::formatters",
 ]
 
 # Rings (ADR-0040): each ring depends only on rings inside it; no ring depends
 # on a client or on tooling. Every directory under `crates/` and `packages/`
-# is in exactly one group. `cargo run -p xtask -- ring-report` sizes them.
+# is in exactly one group, and every mapped directory must exist on disk.
+# `cargo run -p xtask -- ring-report` sizes them.
 [rings]
 r0 = ["crates/hya-proto", "crates/hya-context", "crates/hya-tool-error", "crates/hya-version", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core"]
-r1 = ["crates/hya-runtime-abi", "crates/hya-tool-loader", "crates/hya-bundle", "crates/hya-workflow", "crates/hya-engine", "crates/hya-mcp", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-child-io", "packages/hya-code-mode"]
+r1 = ["crates/hya-runtime-abi", "crates/hya-tool-loader", "crates/hya-bundle", "crates/hya-engine", "crates/hya-mcp", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-child-io", "packages/hya-code-mode"]
 r2 = ["crates/hya-server", "crates/hya-api", "crates/hya-app", "crates/hya-relay", "crates/hya-updater", "proto"]
 entry = ["crates/hya-backend"]
 clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
-bundle_tooling = ["crates/hya-bundle-tooling"]
+bundle_tooling = ["crates/hya-bundle-prepare", "crates/hya-bundle-tooling"]
 repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration"]
 # The five standard tools are counted on their own row.
 rows = { "standard tools" = ["crates/hya-core/src/kernel/tools/read.rs", "crates/hya-core/src/kernel/tools/write.rs", "crates/hya-core/src/kernel/tools/edit.rs", "crates/hya-core/src/kernel/tools/bash.rs", "crates/hya-core/src/kernel/tools/grep.rs"] }

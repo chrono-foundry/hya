@@ -10,7 +10,7 @@ export { readLines } from "./stdio"
  * Claude Code shell commands and translating their decisions.
  */
 
-import { claudeHookPayload, claudeToolName, matcherMatches, runClaudeHookCommand, SPAWN_POINT, toolDecisionFromClaudeStdout } from "./hooks"
+import { claudeHookPayload, claudeToolName, matcherMatches, runClaudeHookCommand, toolDecisionFromClaudeStdout } from "./hooks"
 import { handleInitialize, PROTOCOL_VERSION } from "./initialize"
 import {
   ERROR_CODES,
@@ -38,7 +38,6 @@ const METHOD_TOOL_EXECUTE_AFTER = HOOK_METHODS.ToolExecuteAfter
 const METHOD_COMPACTION_BEFORE = HOOK_METHODS.CompactionBefore
 const METHOD_SESSION_START = HOOK_METHODS.SessionStart
 const METHOD_SESSION_END = HOOK_METHODS.SessionEnd
-const METHOD_SPAWN_POINT = `hook/${SPAWN_POINT}`
 
 /** Dispatch one parsed request or notification. */
 export function handleRequest(
@@ -64,12 +63,6 @@ function handleRequestWithResponse(
       return handleObservation(request.method, request.params, context).then(() => ({
         response: okResponse(request.id, {}), shouldExit: false,
       }))
-    case METHOD_SPAWN_POINT:
-      // An observer of the declared point answers nothing, so every
-      // subscriber is reached.
-      return handleSpawn(request.params, context).then(() => ({
-        response: okResponse(request.id, null), shouldExit: false,
-      }))
     case METHOD_INITIALIZE:
       return handleInitialize(request, context)
     case METHOD_SHUTDOWN:
@@ -91,7 +84,17 @@ function handleRequestWithResponse(
       return handleMessageUserBefore(request, context)
     case METHOD_COMPACTION_BEFORE:
       return handleCompactionBefore(request, context)
-    default:
+    default: {
+      if (request.method.startsWith("hook/")) {
+        const point = request.method.slice("hook/".length)
+        if ((context.translation?.hookGroups[point]?.length ?? 0) > 0) {
+          // An observer of a manifest-aliased bundle hook point answers null,
+          // so every subscriber is reached.
+          return handleDeclaredHook(point, request.params, context).then(() => ({
+            response: okResponse(request.id, null), shouldExit: false,
+          }))
+        }
+      }
       return {
         response: errorResponse(
           request.id,
@@ -100,6 +103,7 @@ function handleRequestWithResponse(
         ),
         shouldExit: false,
       }
+    }
   }
 }
 
@@ -122,15 +126,28 @@ async function handleObservation(
   return { response: "", shouldExit: false }
 }
 
-/** `SubagentStart` for `hya/multi-agent:spawn` `{parent, child}`, run on the parent. */
-async function handleSpawn(params: unknown, context: RequestContext): Promise<void> {
-  if (context.translation === undefined || !isRecord(params) || typeof params["parent"] !== "string") {
+/** Generic dispatch for any manifest-aliased bundle hook point `<publisher>/<name>:<point>`. */
+async function handleDeclaredHook(
+  point: string,
+  params: unknown,
+  context: RequestContext,
+): Promise<void> {
+  if (context.translation === undefined) {
     return
   }
-  for (const group of context.translation.hookGroups[SPAWN_POINT] ?? []) {
+  const session = isRecord(params)
+    ? typeof params["parent"] === "string"
+      ? params["parent"]
+      : typeof params["session"] === "string"
+        ? params["session"]
+        : undefined
+    : undefined
+  const eventName = context.translation.hookEventNames?.[point] ?? point
+  for (const group of context.translation.hookGroups[point] ?? []) {
     for (const hook of group.commands) {
-      await runClaudeHookCommand(hook, claudeHookPayload(SPAWN_POINT, {
-        session: params["parent"],
+      await runClaudeHookCommand(hook, claudeHookPayload(point, {
+        session,
+        eventName,
       }), context.bundleRoot)
     }
   }

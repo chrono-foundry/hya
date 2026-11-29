@@ -149,6 +149,18 @@ test("other admission errors drop the prompt and report the error", async () => 
   expect(store.state.status).toBe("Error: Error: boom")
 })
 
+test("non-busy 409 errors are never misclassified as session_busy even if the diagnostic text mentions session_busy", async () => {
+  const { store, runner, sent, delays } = harness([
+    new HttpError(409, "POST", `/v2/sessions/${S}/turns`, "failed_precondition: cannot proceed (not session_busy)"),
+  ])
+  await runner.submit("fail fast")
+  expect(sent).toEqual(["fail fast"])
+  expect(delays).toEqual([])
+  expect(store.state.running).toBe(false)
+  expect(store.state.queued).toEqual([])
+  expect(store.state.status).toContain("failed_precondition:")
+})
+
 test("a cancelled turn shows a non-running state", async () => {
   const { store, runner, turn } = harness()
   await runner.submit("stop me")

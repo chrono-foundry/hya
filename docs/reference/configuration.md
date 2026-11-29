@@ -103,10 +103,10 @@ providers:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `kind` | `string` | Required protocol: `openai` (alias `openai-compatible`, `openai-completion`) from the core, or a kind of an enabled provider bundle: `anthropic` (`hya/provider-anthropic`), `google` (`hya/provider-google`), `openai-response` or `openai-codex` (`hya/provider-openai`), `grok-build` (`hya/provider-grok`). A kind no enabled bundle provides leaves the provider unsupported ([Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)). |
+| `kind` | `string` | Required protocol: `openai` (alias `openai-compatible`, `openai-completion`) from the core, or a kind of an enabled provider bundle: `anthropic` (`hya/provider-anthropic`), `google` (`hya/provider-google`), `openai-response` or `openai-codex` (`hya/provider-openai`), `grok-build` (`hya/provider-grok`). A provider whose top-level `kind` (or saved OAuth credential's `oauth_type`) is not provided by any enabled bundle is marked unsupported; a per-model `kind` override targeting an unavailable bundle skips only that model while keeping the provider's other servable partitions online ([Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)). Protocol-specific CLI/session headers (Grok `x-xai-*` / `x-grok-*` and Codex `chatgpt-account-id`) are scoped strictly to partitions matching the provider's own `kind` or saved OAuth credential type and are never leaked onto foreign mixed-protocol gateway partitions. |
 | `base_url` | `string` | Base HTTP(S) URL of the provider API. |
-| `api_key` | `string` | Optional inline key, `"{env:VAR_NAME}"`, or `"{file:/abs/path}"`. Overridden if a key is saved in `~/.config/hya/auth/<id>.yaml` via `hya login` or `/key`. |
-| `models` | `list` | List of model ID strings or override objects (`{id, name?, limit?: {context?, output?}, reasoning?, modalities?: {input?: [...]}}`). If empty/omitted, Hya fetches `<base_url>/models` into the local model cache. |
+| `api_key` | `string` | Optional inline key, `"{env:VAR_NAME}"`, or `"{file:/abs/path}"`. Overridden if a key is saved in `~/.config/hya/auth/<id>.yaml` via `hya login` or `/key`. Stored OAuth credentials verify their `oauth_type` on every refresh and refuse cross-issuer token transmission until routes reload. |
+| `models` | `list` | List of model ID strings or override objects (`{id, kind?, name?, limit?: {context?, output?}, reasoning?, modalities?: {input?: [...]}}`). If empty/omitted, Hya fetches `<base_url>/models` into the local model cache. |
 
 ---
 
@@ -177,11 +177,12 @@ In Hya v2, every built-in and installed bundle reads its own domain configuratio
 
 | Built-in Bundle | Config Path | Keys & Defaults |
 | --- | --- | --- |
-| `hya/network` | `~/.config/hya/bundles/hya%2Fnetwork/config.yml` | `webfetch: { enabled: true, max_response_bytes: 5242880, default_timeout_secs: 30, max_timeout_secs: 120 }`, `websearch: { enabled: true, provider: exa \| parallel, endpoint?, key? }` |
+| `hya/network` | `~/.config/hya/bundles/hya%2Fnetwork/config.yml` | `webfetch: { enabled: true, allow_private_networks: false }`, `websearch: { enabled: true, provider: exa \| parallel, endpoint?, key? }` |
+| `hya/workspace-files` | `~/.config/hya/bundles/hya%2Fworkspace-files/config.yml` | Optional `references:` map of local paths or Git repositories injected into prompts as `<available_references>` and auto-approved for `ExternalDirectory` |
 | `hya/coding-extras` | `~/.config/hya/bundles/hya%2Fcoding-extras/config.yml` | `formatter: false \| true \| map<name, { command, extensions, environment?, disabled? }>`, `lsp: true \| false \| map<name, { command, extensions, disabled?, env?, initialization? }>` |
 | `hya/compaction` | `~/.config/hya/bundles/hya%2Fcompaction/config.yml` | `compaction: { keep_recent: 6, summary_max_tokens: 4096 }` (`summary_max_tokens` caps the terminal handoff `hya/multi-agent` writes; `token_accounting` moved to `config.yaml` `context.token_accounting`; leaving it here fails each turn) |
 | `hya/goal` | `~/.config/hya/bundles/hya%2Fgoal/config.yml` | `goal: { evaluator_model?: "provider/model" }` |
-| `hya/loop` | `~/.config/hya/bundles/hya%2Floop/config.yml` | `loop: { evaluator_model?: "provider/model" }` |
+| `hya/loop` | `~/.config/hya/bundles/hya%2Floop/config.yml` | `loop: { evaluator_model?: "provider/model" }` (falls back to `hya/goal`'s `goal.evaluator_model` when unset) |
 | `hya/multi-agent` | `~/.config/hya/bundles/hya%2Fmulti-agent/config.yml` | `subagents: { max_concurrency: 100, per_run_budget: 1024, per_team_turn_budget: 1024, per_team_message_budget: 1024 }`, plus optional `agents:` pins |
 | `hya/workflow` | `~/.config/hya/bundles/hya%2Fworkflow/config.yml` | Optional `agents:` pins for workflow stage agents |
 

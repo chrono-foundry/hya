@@ -94,7 +94,6 @@ cli:
             help: Existing Session that owns the durable run; omitted creates a new Session.
           - { id: json, long: json, value: flag, help: Emit the shared Workflow command result as JSON instead of text. }
         routed_refuse:
-          - { arg: revision, reason: "`workflow run --revision` cannot be sent to it" }
           - { flag: pure, reason: "--pure cannot apply to it (it loaded its own context)" }
           - { flag: yolo, reason: "--yolo cannot apply to its Workflow runs" }
       - name: state

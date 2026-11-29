@@ -96,6 +96,10 @@ export function resolveGrpcOperation(method: string, path: string, body: unknown
     const bundle = decodeURIComponent((sessionScoped ? second : first)!)
     const tail = sessionScoped ? third : second
     if (body !== undefined && !isJson(body)) throw new Error("BundleApi request body must be JSON")
+    const query: Record<string, string> = {}
+    for (const [key, value] of url.searchParams) {
+      query[key] = Object.hasOwn(query, key) ? `${query[key]},${value}` : value
+    }
     return {
       service: match.row.service,
       method: match.row.rpcMethod,
@@ -104,7 +108,7 @@ export function resolveGrpcOperation(method: string, path: string, body: unknown
         ...(sessionScoped ? { session: decodeURIComponent(first!) } : {}),
         method: method.toUpperCase(),
         path: `/${tail}`,
-        query: Object.fromEntries(url.searchParams),
+        query,
         ...(body === undefined ? {} : { body: encodeJson(body) }),
       },
       streaming: false,
@@ -237,12 +241,40 @@ class NativeGrpcWire implements GrpcWire {
   close(): void { this.client.close() }
 }
 
+const GRPC_ERROR_CODE_HEADER = "x-hya-error-code"
+
 const httpStatusByGrpcCode: Record<number, number> = {
   [grpc.status.INVALID_ARGUMENT]: 400,
   [grpc.status.NOT_FOUND]: 404,
   [grpc.status.PERMISSION_DENIED]: 403,
   [grpc.status.FAILED_PRECONDITION]: 409,
+  [grpc.status.UNIMPLEMENTED]: 405,
   [grpc.status.UNAVAILABLE]: 503,
+}
+
+const httpStatusByWireCode: Record<string, number> = {
+  invalid_argument: 400,
+  bundle_api_bad_request: 400,
+  permission_denied: 403,
+  not_found: 404,
+  session_not_found: 404,
+  bundle_api_not_found: 404,
+  bundle_api_method_not_allowed: 405,
+  session_busy: 409,
+  failed_precondition: 409,
+  conflict: 409,
+  internal: 500,
+  bundle_api_failed: 502,
+  unavailable: 503,
+}
+
+function grpcWireErrorCode(error: { metadata?: { get?: (key: string) => unknown[] } }): string | undefined {
+  const values = error.metadata?.get?.(GRPC_ERROR_CODE_HEADER)
+  if (!Array.isArray(values) || values.length === 0) return undefined
+  const first = values[0]
+  if (typeof first === "string" && first.length > 0) return first
+  if (first instanceof Uint8Array && first.length > 0) return Buffer.from(first).toString("utf8")
+  return undefined
 }
 
 /** Reuse the TUI workflows while connecting to the separate gRPC listener. */
@@ -268,12 +300,18 @@ export class GrpcHyaClient extends HyaClient {
     try {
       response = await this.wire.unary(operation.service, operation.method, operation.request, signal)
     } catch (error) {
-      const serviceError = error as { code?: unknown; details?: unknown }
+      const serviceError = error as { code?: unknown; details?: unknown; metadata?: { get?: (key: string) => unknown[] } }
       if (typeof serviceError.code !== "number") throw error
-      const status = httpStatusByGrpcCode[serviceError.code] ?? 500
+      const wireCode = grpcWireErrorCode(serviceError)
+      const status = (wireCode ? httpStatusByWireCode[wireCode] : undefined)
+        ?? httpStatusByGrpcCode[serviceError.code]
+        ?? 500
       const detail = String(serviceError.details ?? error)
       const bundleMissing = status === 404 && operation.service === "BundleApi" && operation.method === "InvokeGlobalBundleApi"
-      throw new HttpError(status, method, path, bundleMissing ? `bundle_api_not_found: ${detail}` : detail)
+      const formatted = wireCode
+        ? `${wireCode}: ${detail}`
+        : bundleMissing ? `bundle_api_not_found: ${detail}` : detail
+      throw new HttpError(status, method, path, formatted)
     }
     if (operation.service !== "BundleApi" || !operation.method.startsWith("Invoke")) return response as T
     const reply = response as BundleApiResponse

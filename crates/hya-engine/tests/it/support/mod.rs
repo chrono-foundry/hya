@@ -49,9 +49,18 @@ pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> Skill
     discovery
 }
 
+/// Load a first-party bundle catalog with source preparation registered for
+/// isolated test processes (e.g. `cargo-nextest`).
+pub fn first_party_bundle(identity: &str) -> &'static hya_bundle::PreparedCatalog {
+    hya_bundle_prepare::install_source_preparer();
+    hya_bundle::first_party_bundle(identity).unwrap_or_else(|error| {
+        panic!("first-party `{identity}`: {error}");
+    })
+}
+
 /// The first-party `hya/core-agents` package (`hya-main`, `hya-title`).
 pub fn core_agents() -> &'static hya_bundle::PreparedCatalog {
-    hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents")
+    first_party_bundle("hya/core-agents")
 }
 
 /// `bundles` plus the first-party `hya/core-agents`.
@@ -126,6 +135,7 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
             requires: Vec::new(),
             default_agent: None,
             overrides: None,
+            tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
         })
         .collect::<Vec<_>>();
     let fixture_ids: std::collections::BTreeSet<&str> =
@@ -160,6 +170,7 @@ pub fn builtin_only_catalog() -> Arc<AgentCatalog> {
 }
 
 fn multi_agent_catalog() -> Arc<AgentCatalog> {
+    hya_bundle_prepare::install_source_preparer();
     let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").expect("hya/multi-agent");
     let bundles = BundleCatalog::from_verified_catalogs(&[core_agents(), multi_agent])
         .expect("multi-agent catalog");
@@ -297,14 +308,20 @@ pub async fn user_bash(
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(hya_proto::MessageId, hya_proto::FinishReason), hya_engine::CoreError> {
     engine
-        .run_user_tool_call(
+        .run_claimed_shell(
             session,
+            hya_proto::MessageId::new(),
             agent,
-            ToolName::new("bash"),
-            json!({ "command": command }),
+            None,
+            hya_engine::ClaimedUserTool {
+                tool: ToolName::new("bash"),
+                input: json!({ "command": command }),
+            },
             cancel,
+            None,
         )
         .await
+        .map(|outcome| (outcome.message, outcome.finish))
 }
 
 /// Run one fenced turn of `agent` on a new child of `parent` resolved under

@@ -86,3 +86,116 @@ async fn report_is_hidden_at_the_root_and_orchestration_at_the_depth_cap() {
         assert!(depth2.contains(name), "depth 2 lacks {name}: {depth2:?}");
     }
 }
+
+/// Gap 9 (row 142, `team_quick_reference_rules_tool_resolution_and_filtering`):
+/// Composed system prompts for root, child, and narrowed bundle agents resolve
+/// every referenced tool hint against the turn's actually offered tools and
+/// omit guidance for tools not offered to that turn.
+#[tokio::test]
+async fn composed_prompt_tool_hints_resolve_against_offered_tools_and_filter_narrow_sets() {
+    let mut h = Harness::new().await;
+    let narrow_pkg = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+        "narrow-prompt-check",
+        vec![hya_bundle::SourceFile::new(
+            "bundle.yaml",
+            "schema_version: 2\nkind: Bundle\nidentity: { id: acme/narrow-prompt, version: 1.0.0, publisher: acme }\nagents:\n  - id: narrow-worker\n    role: subagent\n    resource_view: { allow: [harness:tool/read, harness:tool/grep] }\n",
+        )],
+    ))
+    .unwrap();
+    h.publish_packages(&[narrow_pkg]);
+
+    let (child, child_handle) = h.spawn(vec![Round::unfinished("child idle")]).await;
+    h.idle(child, &child_handle).await;
+    let (narrow, narrow_handle) = h
+        .spawn_agent("narrow-worker", vec![Round::unfinished("narrow idle")])
+        .await;
+    h.idle(narrow, &narrow_handle).await;
+
+    let captured = h.provider.captured.lock().unwrap().clone();
+    h.shutdown().await;
+
+    let first_req = |session: SessionId| {
+        captured
+            .iter()
+            .find(|r| r.session == session && !r.completion.tools.is_empty())
+            .expect("captured completion request")
+            .clone()
+    };
+
+    let root_req = first_req(h.root);
+    let child_req = first_req(child);
+    let narrow_req = first_req(narrow);
+
+    let root_tools: BTreeSet<&str> = root_req
+        .completion
+        .tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    let child_tools: BTreeSet<&str> = child_req
+        .completion
+        .tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    let narrow_tools: BTreeSet<&str> = narrow_req
+        .completion
+        .tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+
+    // Verify tool-hint section in each composed prompt only names tools that
+    // are actually offered in `completion.tools`.
+    for (label, req, offered) in [
+        ("root", &root_req, &root_tools),
+        ("child", &child_req, &child_tools),
+        ("narrow", &narrow_req, &narrow_tools),
+    ] {
+        let system = req.completion.system.as_deref().unwrap_or("");
+        // Extract the `## Tool notes` / tool-hint section if present, or scan
+        // tool-hint lines starting with `- ` containing backticked tool names.
+        for line in system.lines() {
+            let Some(rest) = line.strip_prefix("- `") else {
+                continue;
+            };
+            let Some((tool_name, _)) = rest.split_once('`') else {
+                continue;
+            };
+            let tool_name = tool_name.trim();
+            if tool_name.is_empty()
+                || tool_name.contains(' ')
+                || tool_name.contains("://")
+                || tool_name.starts_with('#')
+                || tool_name.starts_with('^')
+            {
+                continue;
+            }
+            assert!(
+                offered.contains(tool_name),
+                "{label} composed prompt mentions unoffered tool `{tool_name}` (offered: {offered:?})\nline: {line}"
+            );
+        }
+    }
+
+    let root_system = root_req.completion.system.as_deref().unwrap_or("");
+    let child_system = child_req.completion.system.as_deref().unwrap_or("");
+    let narrow_system = narrow_req.completion.system.as_deref().unwrap_or("");
+
+    // Root does not receive `report` tool or `report` hint; child does.
+    assert!(!root_tools.contains("report"));
+    assert!(child_tools.contains("report"));
+    assert!(
+        child_system.contains("`report`"),
+        "child prompt must include report guidance: {child_system}"
+    );
+    assert!(
+        !root_system.contains("- `report`"),
+        "root prompt must not include `- `report`` hint: {root_system}"
+    );
+    // Narrow worker is not offered `task` or `archive` and its prompt must not hint them.
+    assert!(!narrow_tools.contains("task"));
+    assert!(!narrow_tools.contains("archive"));
+    assert!(!narrow_system.contains("- `task`"));
+    assert!(!narrow_system.contains("- `archive`"));
+}

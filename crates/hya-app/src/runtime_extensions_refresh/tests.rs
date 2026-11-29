@@ -364,7 +364,7 @@ for line in sys.stdin:
     h.engine.archive_session(s1).await?;
 
     // 2. A fenced child with HookedSidecar still delivers every event envelope exactly once to global hooks.
-    let prepared = hya_bundle::prepare_package(hya_bundle::BundleSource::new(
+    let prepared = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
         "child",
         vec![hya_bundle::SourceFile::new(
             "bundle.hya.md",

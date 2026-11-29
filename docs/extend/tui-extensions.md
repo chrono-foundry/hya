@@ -110,21 +110,37 @@ Set `tui.sdk: "2.1.0"` and include `tui.render` in `tui.permissions`. Add
 ships an `inspect` tool:
 
 ```ts
-api.registerToolRenderer({
-  id: "inspect-card",
-  tools: ["inspect"],
-  render(call) {
-    return {
-      summary: "Inspection",
-      statusChip: call.status === "completed" ? "Ready" : "Inspecting",
-      body: { kind: "text", text: typeof call.output === "string" ? call.output : "Waiting for results" },
-    }
+import { asRecord, defineTuiExtension, unwrapToolOutput } from "@hya/tui-sdk"
+
+export default defineTuiExtension({
+  activate(api) {
+    api.registerToolRenderer({
+      id: "inspect-card",
+      tools: ["inspect"],
+      render(call) {
+        const args = asRecord(call.input)
+        const output = unwrapToolOutput(call.output)
+        return {
+          summary: `Inspection · ${typeof args.target === "string" ? args.target : "workspace"}`,
+          statusChip: call.status === "completed" ? "Ready" : "Inspecting",
+          body: { kind: "text", text: typeof output === "string" ? output : "Waiting for results" },
+        }
+      },
+    })
   },
 })
 ```
 
 Click the card or use `/tools on` to expand the body. The tool name,
 execution state, elapsed time, and errors are drawn by the host.
+
+#### Pure tool-renderer caching and streaming behavior
+
+Tool-call renderers are treated as pure functions of `(ToolCallInput, resultJson, width)`:
+
+- **Stable per-call slot (stale-while-revalidate):** Each tool call is cached under a stable slot `renderer:<renderer-id>:<tool-call-id>` keyed by the hash of `(input, resultJson, width)`. While a streaming delta's updated `tui/render` RPC is in flight, the host continues displaying the previously rendered `ToolCardPresentation` so cards never flicker back to raw JSON.
+- **Decoupled from periodic `tui/context` updates:** `tui/context` ticks (every 200 ms) invalidate context-driven surfaces (panels, panes, status items, composer decorations, and formatters), **not** tool-call renderers. Completed tool cards trigger zero `tui/render` RPCs across `tui/context` ticks. Only extension start/reload/disable or an `invalidate: true` reply from a renderer's own `onAction` invalidates tool-call cards.
+- **Per-card reactivity and bounded LRU cache:** Tool-card renders notify only the affected tool call's reactive slot rather than re-evaluating every card in scrollback. Cached tool cards are bounded per extension with LRU eviction (default 500 entries) so active and recently-used cards are retained while older scrollback entries evict incrementally.
 
 ### Managing extensions, trust tiers, and `--bare`
 
@@ -201,6 +217,21 @@ export interface TuiExtensionApi {
 - **`api.registerCommand(command: SlashCommandOptions)`:** Registers a slash command `{ name, description, argumentHint?, execute, onResult? }`. `name` must match `/^[a-z0-9][a-z0-9._:-]{0,63}$/` and must not start with `skill:`.
 - **`api.bundleApi`:** Provides `request({ method, path, body?, query?, sessionId?, bundleId? })` and shorthand methods `get`, `post`, `put`, `patch`, `delete`. `method` is `"GET" | "POST" | "PUT" | "PATCH" | "DELETE"`.
 - **`api.extensionState`:** Provides `get<T>(bundleId?): T | undefined` (synchronous read from the latest pushed `context.extension_state`) and `read<T>({ sessionId?, bundleId? }?): Promise<T | undefined>` (asynchronous host query, optionally targeting a specific session).
+
+### Payload helpers (`@hya/tui-sdk`)
+
+`@hya/tui-sdk` exports two pure helpers for decoding tool-call inputs and result envelopes across tool renderers:
+
+```ts
+/** Return `value` as a plain string-keyed record, or `{}` if it is null, primitive, or an array. */
+export function asRecord(value: unknown): Record<string, unknown>
+
+/** Unwrap a tool result's `{ output: ... }` envelope when present, returning the raw value otherwise. */
+export function unwrapToolOutput(output: unknown): unknown
+```
+
+- `asRecord(call.input)` safely narrows JSON tool arguments or nested metadata without repeating null/array guards in every bundle.
+- `unwrapToolOutput(call.output)` returns `output.output` when `output` is a plain object carrying a defined `output` field, or `output` unchanged for raw strings, arrays, primitives, or un-enveloped objects.
 
 ### `ToolRendererOptions`
 
@@ -355,10 +386,10 @@ Under the v2 modular architecture ([ADR-0039](../adr/0039-hya-bare-and-v2-modula
 | Bundle | Runtime | Contributed Surfaces & Commands | Required Permissions |
 | --- | --- | --- | --- |
 | `hya/basic-tui-components` | `tui` | Panels replacing `projects`, `sessions`, `todos`, `context`, `context_line`, `project_view`, and `jobs` (`hya/basic-tui-components#jobs`) | `tui.panel`, `tui.action`, `tui.keys`, `tui.session.read`, `tui.sessions.read`, `tui.projects.read`, `tui.todos.read`, `tui.status.read`, `tui.session.control`, `tui.project.control` |
-| `hya/multi-agent` | `native` + `tui` | Dynamic panes `hya/multi-agent#subagents` (`SubagentsPane`) and `hya/multi-agent#subagent-viewer` (`SubagentViewer`, embedding `{ type: "transcript", sessionId }`), named cards for `task`, `list_agents`, `search_agent`, `archive`, and `wait`, plus `/subagents` calling `GET /members`, `POST /archive`, `POST /steer` | `tui.panel`, `tui.action`, `tui.keys`, `tui.session.read`, `tui.sessions.read`, `tui.bundle_api`, `tui.extension_state.read`, `tui.transcript.embed`, `tui.render`, `tui.transcript.read`, `tui.session.control` |
+| `hya/multi-agent` | `native` + `tui` | Dynamic panes `hya/multi-agent#subagents` (`SubagentsPane`) and `hya/multi-agent#subagent-viewer` (`SubagentViewer`, embedding `{ type: "transcript", sessionId }`), named cards for `task`, `report`, `list_agents`, `search_agent`, `archive`, and `wait`, plus `/subagents` calling `GET /members`, `POST /archive`, `POST /steer` | `tui.panel`, `tui.action`, `tui.keys`, `tui.session.read`, `tui.sessions.read`, `tui.bundle_api`, `tui.extension_state.read`, `tui.transcript.embed`, `tui.render`, `tui.transcript.read`, `tui.session.control` |
 | `hya/workflow` | `native` + `tui` | Dynamic pane `hya/workflow#workflows` (`WorkflowsPane`) a `workflow` tool card, plus `/workflow` and `/workflows` slash commands calling `GET /workflows`, `GET /state`, `POST /command` | `tui.panel`, `tui.action`, `tui.keys`, `tui.session.read`, `tui.workspace.read`, `tui.bundle_api`, `tui.extension_state.read`, `tui.render`, `tui.transcript.read` |
 | `hya/plan` | `native` + `tui` | `plan_exit` tool-call card renderer (`plan-exit-card`) and `Plan` status badge (`PLAN (read-only)` while active session runs `hya-plan`) | `tui.render`, `tui.status_item`, `tui.session.read`, `tui.transcript.read` |
-| `hya/agent-channels` | `native` + `tui` | `send` / `list_channel` / `report` tool-call renderers (`channel-tools`) and `Mail` unread status item (`unread-mail`, reading `extension_state["hya/agent-channels"]` with `GET /inbox` fallback) | `tui.render`, `tui.status_item`, `tui.session.read`, `tui.transcript.read`, `tui.bundle_api`, `tui.extension_state.read` |
+| `hya/agent-channels` | `native` + `tui` | `send` / `list_channel` tool-call renderers (`channel-tools`) and `Mail` unread status item (`unread-mail`, reading `extension_state["hya/agent-channels"]` with `GET /inbox` fallback) | `tui.render`, `tui.status_item`, `tui.session.read`, `tui.transcript.read`, `tui.bundle_api`, `tui.extension_state.read` |
 
 When any bundle is disabled (via `/extensions disable <bundle-id>`, `bundles.builtin.disable`, or `--bare`), its dynamic panes, status badges, slash commands, and custom tool-call renderers disappear cleanly from the live TUI.
 

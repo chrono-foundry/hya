@@ -3,14 +3,99 @@
 //! is coalesced into one follow-up turn.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use hya_proto::{ActorClaim, FinishCause, FinishReason, MessageId, Role, SessionId};
 use hya_runtime_abi::{
-    HostError, ResolvedModelRoute, TurnRouteOutcome, TurnStart, TurnStartRequest,
+    HostError, HostRuntime, ResolvedModelRoute, TurnAdmission, TurnRouteOutcome, TurnStart,
+    TurnStartRequest,
 };
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
+
+/// Match `SIDECAR_LOST` (with or without a `; sidecar did not stop: ...` suffix),
+/// returning the optional diagnostic suffix.
+fn sidecar_lost_suffix(message: &str) -> Option<&str> {
+    if message == hya_runtime_abi::SIDECAR_LOST {
+        Some("")
+    } else {
+        message
+            .strip_prefix(hya_runtime_abi::SIDECAR_LOST)
+            .filter(|rest| rest.starts_with("; "))
+    }
+}
+
+struct WakeAdmission {
+    team: Arc<Team>,
+    host: Arc<dyn HostRuntime>,
+    claim: Option<ActorClaim>,
+    root: SessionId,
+    session: SessionId,
+    handle: String,
+    cursor: u64,
+    inbox_len: u64,
+    prompt: WakePrompt,
+    task_label: String,
+    mark_running: bool,
+    started_ms: Option<u64>,
+    heartbeat: Option<hya_proto::Event>,
+    coalesced: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl TurnAdmission for WakeAdmission {
+    async fn admit(&self) -> Result<Option<MessageId>, HostError> {
+        // If newer mail arrived while `message.user.before` ran before acquiring
+        // the turn lease, yield without writing so the next iteration coalesces
+        // all queued mail into a single wake.
+        if self
+            .team
+            .lock()
+            .slots
+            .get(&self.session)
+            .is_some_and(|slot| {
+                slot.claim() == self.claim
+                    && slot.observed_inbox_len > self.inbox_len
+                    && slot.ending.is_none()
+            })
+        {
+            self.coalesced.store(true, Ordering::Release);
+            return Ok(None);
+        }
+        let Some(message) = store::begin_work(
+            self.host.as_ref(),
+            self.claim,
+            self.root,
+            self.session,
+            &self.handle,
+            (self.cursor, self.inbox_len),
+            &self.prompt,
+            &self.task_label,
+            self.mark_running,
+            self.heartbeat.as_ref(),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let mut state = self.team.lock();
+        let Some(slot) = state
+            .slots
+            .get_mut(&self.session)
+            .filter(|slot| slot.claim() == self.claim)
+        else {
+            return Ok(None);
+        };
+        slot.cursor = slot.cursor.max(self.inbox_len);
+        // Liveness moves only for an admitted turn.
+        if let Some(started_ms) = self.started_ms {
+            slot.last_activity = Some(started_ms);
+            slot.last_heartbeat = Some(Instant::now());
+        }
+        Ok(Some(message))
+    }
+}
 
 use super::ending::{Ending, finish_episode};
 use super::inbox::{self, wakes};
@@ -131,6 +216,9 @@ impl Drop for OwnTurn {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
     NotStarted,
+    /// Newer mail arrived while hooks ran; re-plan immediately without waiting
+    /// on a foreign turn.
+    Coalesce,
     /// Another turn holds the session; the work stays owed.
     Busy,
     Finished {
@@ -231,7 +319,7 @@ pub(crate) async fn episode_task(
                         // the stop ended the turn, and the next wake starts
                         // a fresh sidecar.
                         Err(HostError::Unavailable(message))
-                            if message == hya_runtime_abi::SIDECAR_LOST
+                            if sidecar_lost_suffix(&message).is_some()
                                 && team
                                     .lock()
                                     .slots
@@ -271,7 +359,7 @@ pub(crate) async fn episode_task(
                     // Idle before the roster says so: observers gate on it.
                     team.finish_run(session, claim);
                     match result {
-                        Ok(Outcome::NotStarted | Outcome::Busy) => {}
+                        Ok(Outcome::NotStarted | Outcome::Coalesce | Outcome::Busy) => {}
                         Ok(Outcome::Finished {
                             inbox_through,
                             heartbeat_ms,
@@ -314,9 +402,10 @@ pub(crate) async fn episode_task(
                             let Some(claim) = claim else { return };
                             let note = match error {
                                 HostError::Unavailable(message)
-                                    if message == hya_runtime_abi::SIDECAR_LOST =>
+                                    if sidecar_lost_suffix(&message).is_some() =>
                                 {
-                                    "activation sidecar lost".to_owned()
+                                    let suffix = sidecar_lost_suffix(&message).unwrap_or("");
+                                    format!("activation sidecar lost{suffix}")
                                 }
                                 error => format!("turn error: {error}"),
                             };
@@ -480,7 +569,11 @@ impl Team {
     }
 
     /// Run exactly one turn for `session`, coalescing every owed input.
-    async fn run_one_turn(&self, session: SessionId, plan: RunPlan) -> Result<Outcome, HostError> {
+    async fn run_one_turn(
+        self: &Arc<Self>,
+        session: SessionId,
+        plan: RunPlan,
+    ) -> Result<Outcome, HostError> {
         let supervisor = self.supervisor().ok_or(HostError::Cancelled)?;
         let host = supervisor.host()?;
         let RunPlan {
@@ -637,39 +730,23 @@ impl Team {
         };
         let started_ms = self.turn_start_heartbeat(session, claim);
         let heartbeat = started_ms.map(|heartbeat_ms| self.heartbeat(&handle, heartbeat_ms));
-        if store::begin_work(
-            host.as_ref(),
+        let coalesced = Arc::new(AtomicBool::new(false));
+        let admission: Arc<dyn TurnAdmission> = Arc::new(WakeAdmission {
+            team: Arc::clone(self),
+            host: Arc::clone(&host),
             claim,
-            self.root,
+            root: self.root,
             session,
-            &handle,
-            (cursor, inbox_len),
-            &prompt,
-            &task_label,
-            !is_main,
-            heartbeat.as_ref(),
-        )
-        .await?
-        .is_none()
-        {
-            return Ok(Outcome::Busy);
-        }
-        {
-            let mut state = self.lock();
-            let Some(slot) = state
-                .slots
-                .get_mut(&session)
-                .filter(|slot| slot.claim() == claim)
-            else {
-                return Ok(Outcome::NotStarted);
-            };
-            slot.cursor = slot.cursor.max(inbox_len);
-            // Liveness moves only for an admitted turn.
-            if let Some(started_ms) = started_ms {
-                slot.last_activity = Some(started_ms);
-                slot.last_heartbeat = Some(Instant::now());
-            }
-        }
+            handle: handle.clone(),
+            cursor,
+            inbox_len,
+            prompt,
+            task_label,
+            mark_running: !is_main,
+            started_ms,
+            heartbeat,
+            coalesced: Arc::clone(&coalesced),
+        });
         let request = TurnStartRequest {
             session,
             prompt: None,
@@ -682,7 +759,31 @@ impl Team {
             route,
             start: TurnStart::IfIdle,
         };
-        let finish = match host.turn_runner().run_turn(request, cancel).await {
+        let finish = match host
+            .turn_runner()
+            .run_turn_with_admission(request, admission, cancel)
+            .await
+        {
+            Ok(outcome)
+                if outcome.finish_reason.is_none()
+                    && outcome.message_id.is_none()
+                    && outcome.error.is_none() =>
+            {
+                let mut state = self.lock();
+                state.turns_used = state.turns_used.saturating_sub(1);
+                if coalesced.load(Ordering::Acquire) {
+                    return Ok(Outcome::Coalesce);
+                }
+                let owns = state
+                    .slots
+                    .get(&session)
+                    .is_some_and(|slot| slot.claim() == claim);
+                return Ok(if owns {
+                    Outcome::Busy
+                } else {
+                    Outcome::NotStarted
+                });
+            }
             Ok(outcome) => {
                 self.record_route_outcomes(session, claim, outcome.route_outcomes);
                 match outcome.error {
@@ -693,14 +794,19 @@ impl Team {
                 }
             }
             Err(HostError::Conflict(_)) => {
-                tracing::warn!(%session, "a foreign turn started after the wake was admitted");
+                let mut state = self.lock();
+                state.turns_used = state.turns_used.saturating_sub(1);
                 return Ok(Outcome::Busy);
             }
             Err(HostError::Cancelled) => FinishReason::Cancelled,
             Err(error) => return Err(error),
         };
         let heartbeat_ms = self.turn_finish_heartbeat(session, claim);
-        if finish == FinishReason::Stop && !is_main && inbox::report_allowed(policy) {
+        // Re-read the turn's admitted policy snapshot after `run_turn` so
+        // automatic final-answer reporting matches explicit `report` on turns
+        // whose channel policy changed at admission.
+        let post_turn_policy = inbox::policy(host.as_ref(), session);
+        if finish == FinishReason::Stop && !is_main && inbox::report_allowed(post_turn_policy) {
             self.report_final_answer(session, claim, &handle).await?;
         }
         if finish != FinishReason::Cancelled {

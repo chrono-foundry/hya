@@ -252,6 +252,186 @@ async fn a_superseded_fence_refuses_the_turn() {
     assert_eq!(fx.counts.started.load(Ordering::SeqCst), 0);
 }
 
+/// C9: Releasing a fence while its sidecar is awaiting readiness cancels the
+/// startup and never leaves an orphaned live sidecar behind.
+#[tokio::test]
+async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
+    struct GatedHandle {
+        started: Arc<tokio::sync::Notify>,
+        ready_gate: Arc<tokio::sync::Notify>,
+        terminated: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SidecarHandle for GatedHandle {
+        async fn ready(&mut self) -> Result<(), CoreError> {
+            self.started.notify_one();
+            self.ready_gate.notified().await;
+            Ok(())
+        }
+        async fn shutdown(&mut self) -> Result<(), CoreError> {
+            self.terminated.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn terminate(&mut self) -> Result<(), CoreError> {
+            self.terminated.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct GatedEnv {
+        started: Arc<tokio::sync::Notify>,
+        ready_gate: Arc<tokio::sync::Notify>,
+        terminated: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BoundSidecarFactory for GatedEnv {
+        async fn start(&self, _: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
+            Ok(Box::new(GatedHandle {
+                started: Arc::clone(&self.started),
+                ready_gate: Arc::clone(&self.ready_gate),
+                terminated: Arc::clone(&self.terminated),
+            }))
+        }
+    }
+
+    impl SidecarEnvironment for GatedEnv {
+        fn factory_for(
+            &self,
+            _: &crate::TurnBinding,
+            _: &str,
+        ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
+            Ok(Some(Arc::new(GatedEnv {
+                started: Arc::clone(&self.started),
+                ready_gate: Arc::clone(&self.ready_gate),
+                terminated: Arc::clone(&self.terminated),
+            })))
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let ready_gate = Arc::new(tokio::sync::Notify::new());
+    let terminated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store = hya_store::SessionStore::connect_memory().await.unwrap();
+    let owner = OwnerRunId::new();
+    let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+    let engine = Arc::new(
+        SessionEngine::new(
+            store.clone(),
+            Arc::new(
+                ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![
+                    FakeStep::Finish(FinishReason::Stop),
+                ]))),
+            ),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
+            permission,
+            EventBus::default(),
+        )
+        .with_sidecar_environment(Arc::new(GatedEnv {
+            started: Arc::clone(&started),
+            ready_gate: Arc::clone(&ready_gate),
+            terminated: Arc::clone(&terminated),
+        })),
+    );
+    let agent = AgentSpec {
+        name: AgentName::new("build"),
+        model: ModelRef::new("fake"),
+        system_prompt: String::new(),
+        workdir: std::path::PathBuf::from("."),
+        reasoning: None,
+    };
+    let root = engine
+        .create(CreateSession {
+            parent: None,
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: ".".into(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let child = engine
+        .create(CreateSession {
+            parent: Some(root),
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: ".".into(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &child.to_string(),
+            &owner.as_uuid().to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let claim = ActorClaim {
+        actor_id: child,
+        owner_run_id: owner,
+        epoch: ActorEpoch::from_storage(lease.epoch),
+    };
+    let binding = engine
+        .bind_session_runtime(child, std::path::Path::new("."))
+        .await
+        .unwrap();
+    let id = binding.agent_catalog().default_agent_id().to_string();
+    let agents = engine.agent_roster_for_binding(&binding, &id).unwrap();
+    let resources = engine
+        .agent_resource_policy_for_binding(&binding, &id)
+        .unwrap();
+    let sidecars = Arc::new(FencedSidecars::default());
+    let turn_task = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let sidecars = Arc::clone(&sidecars);
+        async move {
+            engine
+                .run_driven_turn_with_admission(
+                    child,
+                    DrivenTurn {
+                        agent,
+                        binding,
+                        resolved: Some((agents, resources)),
+                        claim: Some(claim),
+                        guidance: None,
+                        route: None,
+                        lease: None,
+                        admitted_prompt: None,
+                    },
+                    &sidecars,
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+        }
+    });
+    started.notified().await;
+    // Release the durable claim and sidecar while `ready()` is still blocked.
+    store.release_bundle_claim(&lease).await.unwrap();
+    sidecars.release(&claim).await;
+    let outcome = turn_task.await.unwrap();
+    assert!(
+        outcome.is_err(),
+        "released fence must abort in-flight startup: {outcome:?}"
+    );
+    assert_eq!(
+        terminated.load(Ordering::SeqCst),
+        1,
+        "in-flight sidecar must be terminated, never orphaned"
+    );
+    assert!(
+        sidecars.is_empty(),
+        "no sidecar slot may remain after release"
+    );
+}
+
 /// Records the depth `tool.visibility` and `model.stream.permit` see, and
 /// when the stream permit is dropped.
 struct DepthProbe(Arc<std::sync::Mutex<Vec<String>>>);

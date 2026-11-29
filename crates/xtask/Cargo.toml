@@ -25,7 +25,7 @@ hya-store = { workspace = true, features = ["lifecycle-bench"] }
 hya-tool = { workspace = true }
 hya-version = { workspace = true }
 pbjson-build = { workspace = true }
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { workspace = true }
 prost-types = { workspace = true }
 protoc-bin-vendored = { workspace = true }

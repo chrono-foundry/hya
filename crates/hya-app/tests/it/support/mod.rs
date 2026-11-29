@@ -116,6 +116,7 @@ pub fn test_runtime(
     tools: Arc<ToolRegistry>,
     agents: &[(&str, AgentRole, &[&str])],
 ) -> Arc<RuntimeRegistry> {
+    hya_bundle_prepare::install_source_preparer();
     let core_agents =
         hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
     let mut prepared = Vec::new();
@@ -151,7 +152,7 @@ pub fn test_runtime(
             SourceFile::new("bundle.yaml", manifest.into_bytes()),
         ];
         prepared.push(
-            hya_bundle::prepare_package(BundleSource::new(
+            hya_bundle_prepare::prepare_package(BundleSource::new(
                 format!("hya/app-tests-{stable_id}"),
                 files,
             ))

@@ -344,7 +344,20 @@ fn plan_supported(
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderPlanResult> {
     let protocol = &support.protocol;
-    let merged = merge_provider_models(provider, cached, kinds)?;
+    let merged_result = merge_provider_models(provider, cached, kinds)?;
+    let merged = merged_result.models;
+    let skipped = merged_result.skipped;
+    for entry in &skipped {
+        eprintln!("hya: skipped model `{}` — {}", entry.model_id, entry.reason);
+    }
+    if merged.is_empty() && !skipped.is_empty() {
+        let summary = skipped
+            .iter()
+            .map(|entry| entry.reason.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Ok(unsupported_plan(provider, credential, &summary));
+    }
     let auth = discovery.map_or_else(|| status_auth(credential), |discovery| discovery.auth);
     let source = if merged.is_empty() {
         ProviderCatalogSource::None
@@ -395,12 +408,28 @@ fn plan_supported(
     let mut models = Vec::new();
     for (kind, partition) in partitions {
         let route_protocol = kind_protocol(kinds, &provider.id, None, kind)?;
+        // Scope protocol-specific session headers (e.g. Grok `x-xai-*` /
+        // `x-grok-*` and Codex `chatgpt-account-id`) strictly to partitions
+        // matching the provider's configured kind or OAuth credential type so
+        // foreign mixed-gateway model overrides do not leak session headers.
+        let session_headers =
+            kind == protocol.kind() || credential.oauth_type.as_deref() == Some(kind);
+        let partition_credential = if session_headers {
+            credential.clone()
+        } else {
+            ProviderCredential {
+                token: credential.token.clone(),
+                account_id: None,
+                oauth_type: credential.oauth_type.clone(),
+            }
+        };
         let route = route_for_models(
             provider,
-            credential,
+            &partition_credential,
             route_protocol,
             support.auth_flow.as_ref(),
             &partition,
+            session_headers,
         )?;
         models.extend(hya_provider::Provider::catalog(&route));
         routes.push(route);

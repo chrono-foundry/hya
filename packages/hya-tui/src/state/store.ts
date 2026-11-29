@@ -83,6 +83,8 @@ export interface AppState {
   readonly sessions: SessionInfo[]
   readonly messages: MessageInfo[]
   readonly interactions: Interaction[]
+  /** Child/descendant session IDs observed on the open session's stream before `listSessions()` refreshes. */
+  readonly descendantIds: readonly string[]
   readonly agents: AgentSummary[]
   readonly models: ModelSummary[]
   /** `GET /v2/providers` (id, protocol, key source, auth, model count): the Provider View's list. */
@@ -326,6 +328,7 @@ function initialState(): { [K in keyof AppState]: AppState[K] } {
     sessions: [],
     messages: [],
     interactions: [],
+    descendantIds: [],
     agents: [],
     models: [],
     providers: [],
@@ -541,8 +544,18 @@ export function createAppStore() {
     if (state.interactions.some((row) => row.id === id)) set("interactions", state.interactions.filter((row) => row.id !== id))
   }
   /** A live ask frame (`permissionRequested` / `questionRequested` / `interactionResolved`), the open session's or a descendant's. */
-  const applyAsk = (event: StreamEvent): void => {
+  const applyAsk = (event: StreamEvent, options?: { readonly descendantOf?: string }): void => {
     const asked = event.permissionRequested?.interaction ?? event.questionRequested?.interaction
+    const askingSession = asked?.session || event.session
+    if (
+      options?.descendantOf
+      && state.selected?.id === options.descendantOf
+      && askingSession
+      && askingSession !== options.descendantOf
+      && !state.descendantIds.includes(askingSession)
+    ) {
+      set("descendantIds", [...state.descendantIds, askingSession])
+    }
     if (asked) upsertAsk({ ...asked, ...(asked.session ? {} : event.session ? { session: event.session } : {}), type: asked.type || (event.questionRequested ? "INTERACTION_TYPE_QUESTION" : "INTERACTION_TYPE_PERMISSION") })
     if (event.interactionResolved?.request) dropAsk(event.interactionResolved.request)
   }
@@ -597,6 +610,7 @@ export function createAppStore() {
         set("view", "chat")
         set("cursor", fold.lastSeq)
         set("messages", [])
+        set("descendantIds", [])
         set("overlay", [])
         set("queued", [])
         set("running", false)
@@ -638,6 +652,7 @@ export function createAppStore() {
         set("view", "chat")
         set("cursor", fold.lastSeq)
         set("messages", [])
+        set("descendantIds", [])
         set("overlay", [])
         set("queued", [])
         set("running", false)

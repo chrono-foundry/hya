@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use crate::apply_patch::parse::{Hunk, UpdateChunk};
-use crate::file_diff;
 use crate::utf8_bom;
+use hya_bundle_file_diff as file_diff;
 use hya_tool::ToolError;
 
 #[derive(Clone, Copy)]

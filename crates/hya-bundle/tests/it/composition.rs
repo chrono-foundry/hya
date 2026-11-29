@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 
 use hya_bundle::{
     Bundle, BundleCatalog, BundleError, BundleSource, PreparedCatalog, SourceFile,
-    missing_prerequisites, prepare_package,
+    missing_prerequisites,
 };
+use hya_bundle_prepare::prepare_package;
 
 fn prepare(id: &str, body: &str) -> Result<PreparedCatalog, BundleError> {
     let manifest = format!(

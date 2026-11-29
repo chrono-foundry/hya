@@ -72,9 +72,13 @@ pub use dev::DevProvider;
 pub use fake::{FakeProvider, FakeStep};
 pub use http::{AuthRefresher, BearerResolver, HttpProvider, ModelLimitOverride, RetryConfig};
 pub use kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds};
-pub use oauth::{OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow};
+pub use oauth::{
+    OAuthCredential, OAuthError, OAuthHttpClient, OAuthHttpResponse, OAuthLoginRequest,
+    ProviderAuthFlow, ReqwestOAuthHttpClient,
+};
 pub use openai::{OpenAiChatDecoder, OpenAiChatProtocol};
 pub use router::ProviderRouter;
+pub use secrecy::{ExposeSecret, SecretString};
 pub use wire::invalid_tool_arguments;
 
 /// SHA-256 of the source files that define the provider types crossing the
@@ -517,13 +521,31 @@ pub trait Provider: Send + Sync {
 
 /// Credential material a route authenticates with. `token` is never empty.
 ///
-/// Deliberately not [`Debug`], so the secret cannot reach diagnostics.
-#[derive(Clone, PartialEq, Eq)]
+/// Uses [`SecretString`] so secret material is zeroized on drop and deliberately
+/// does not implement [`Debug`], preventing secrets from reaching diagnostics.
+#[derive(Clone)]
 pub struct RouteCredential {
-    /// Bearer or API-key material.
-    pub token: String,
+    /// Bearer or API-key material (zeroized on drop).
+    pub token: SecretString,
     /// Account id that goes with the token (ChatGPT Codex), when known.
     pub account_id: Option<String>,
+}
+
+impl RouteCredential {
+    /// Build a route credential from raw token material and optional account id.
+    #[must_use]
+    pub fn new(token: impl Into<String>, account_id: Option<String>) -> Self {
+        Self {
+            token: SecretString::new(token.into()),
+            account_id,
+        }
+    }
+
+    /// Expose the raw secret token string for header construction.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        self.token.expose_secret()
+    }
 }
 
 /// Request a protocol builds headers for.
@@ -563,7 +585,7 @@ pub fn bearer_header(credential: Option<&RouteCredential>) -> Option<RequestHead
     credential.map(|credential| {
         RequestHeader::new(
             "authorization",
-            format!("Bearer {}", credential.token),
+            format!("Bearer {}", credential.token()),
             true,
         )
     })
@@ -619,6 +641,22 @@ pub trait Protocol: Send + Sync {
         _model: Option<&str>,
     ) -> Vec<RequestHeader> {
         bearer_header(credential).into_iter().collect()
+    }
+
+    /// Headers that authenticate one request when this protocol runs as a
+    /// mixed-protocol gateway partition (the provider's top-level `kind` and
+    /// saved OAuth credential do not match this protocol).
+    ///
+    /// Protocols with provider-specific CLI/session headers (such as Grok
+    /// `x-xai-*` / `x-grok-*` or Codex `chatgpt-account-id`) override this to
+    /// omit session headers on foreign gateway partitions.
+    fn gateway_auth_headers(
+        &self,
+        credential: Option<&RouteCredential>,
+        purpose: RequestPurpose,
+        model: Option<&str>,
+    ) -> Vec<RequestHeader> {
+        self.auth_headers(credential, purpose, model)
     }
 
     /// Native context compaction, when the protocol has it.

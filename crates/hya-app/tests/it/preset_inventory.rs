@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 #[test]
 fn builtin_skill_catalog_comes_from_prepared_core_skills_bundle() {
+    hya_bundle_prepare::install_source_preparer();
     let bytes = hya_engine::skill_catalog::core_skills_preset_bytes();
     let digest = format!("{:x}", Sha256::digest(bytes));
     let catalog = hya_bundle::PreparedCatalog::decode(bytes, &digest).expect("core Skill catalog");
@@ -26,6 +27,7 @@ fn builtin_skill_catalog_comes_from_prepared_core_skills_bundle() {
 
 #[test]
 fn inventory_lists_the_enabled_presets_generically() {
+    hya_bundle_prepare::install_source_preparer();
     let inventory = hya_app::trusted_preset_inventory().expect("trusted preset inventory");
     // `hya/goal`, `hya/loop`, `hya/workflow`, `hya/plan`,
     // `hya/basic-tui-components`, and `hya/workspace-files` are not presets:

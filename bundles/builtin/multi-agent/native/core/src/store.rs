@@ -51,8 +51,16 @@ pub async fn projection(
 }
 
 /// Read the folded team state of `root`.
+///
+/// Uses `read_extension_state` so the host's cached `Arc<Projection>` is
+/// dropped before returning and never held across JSON decoding or concurrent
+/// commits to `root`.
 pub async fn team(host: &dyn HostRuntime, root: SessionId) -> Result<TeamState, HostError> {
-    TeamState::of(&*projection(host, root).await?)
+    let value = host
+        .session_store()
+        .read_extension_state(root, crate::model::BUNDLE_ID)
+        .await?;
+    TeamState::from_extension(value.as_ref())
 }
 
 /// Commit `events` under `fence` in one batch.
@@ -208,16 +216,10 @@ pub async fn begin_work(
         let actor = projection(host, session).await?;
         let mut events = Vec::new();
         // Only this slot writes its own log between wakes; the lead's log is
-        // also the user's. A user turn admitted after this check appends its
-        // prompt before its first round: the expectation then refuses this
-        // write and the retry sees the turn.
+        // also the user's. The host turn lease is already held here, so only a
+        // concurrent cursor advance can supersede this wake.
         let expect = vec![(session, last_seq(&actor))];
-        if claim.is_none()
-            && (matches!(
-                host.turn_runner().turn_status(session).await?,
-                hya_runtime_abi::TurnStatus::Running
-            ) || TeamState::of(&actor)?.cursor(handle) > cursor)
-        {
+        if claim.is_none() && TeamState::of(&actor)?.cursor(handle) > cursor {
             return Ok(None);
         }
         let (admitted, text) = match prompt {
@@ -291,7 +293,7 @@ pub async fn begin_work(
             .into_event(root),
             None => Event::Extension {
                 session: root,
-                bundle: crate::model::CHANNELS_BUNDLE_ID.to_owned(),
+                bundle: crate::model::BUNDLE_ID.to_owned(),
                 kind: "mail_consumed".to_owned(),
                 payload: json!({ "handle": handle, "through": inbox_through }),
             },
@@ -325,7 +327,8 @@ async fn running(
     session: SessionId,
     parent: SessionId,
 ) -> Result<Option<(SessionId, Event)>, HostError> {
-    let row = TeamState::of(&*projection(host, parent).await?)?
+    let row = team(host, parent)
+        .await?
         .members
         .into_iter()
         .find(|row| row.child == Some(session));

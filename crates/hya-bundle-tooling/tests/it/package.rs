@@ -6,10 +6,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hya_bundle::{
-    BundleSource, PreparedCatalog, SourceFile, inspect_public_package, prepare_package,
+use hya_bundle::{BundleSource, PreparedCatalog, SourceFile, inspect_public_package};
+use hya_bundle_tooling::{
+    cleanup_orphaned_staging, prepare_package, stage_package, write_public_package,
 };
-use hya_bundle_tooling::{cleanup_orphaned_staging, stage_package, write_public_package};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -138,6 +138,7 @@ fn e2e_schema_demo_fixture_matches_the_production_package_bytes() {
 
 #[test]
 fn staged_public_package_permissions_declared_files_and_conservative_cleanup() {
+    hya_bundle_tooling::install_source_preparer();
     let fixture =
         include_bytes!("../../../hya-bundle/tests/fixtures/packages/valid_public_bundle_copy.7z");
 
@@ -247,4 +248,64 @@ fn staged_public_package_permissions_declared_files_and_conservative_cleanup() {
     );
     let reprepared = prepare_package(BundleSource::new("files", public.files)).expect("reprepare");
     assert_eq!(reprepared.digest(), public.prepared.digest());
+}
+
+#[test]
+fn forged_prepared_json_diverging_from_manifest_is_rejected_on_inspect() {
+    use hya_bundle::{BundleError, PREPARED_ARCHIVE_ENTRY, read_public_package};
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
+    use std::io::Cursor;
+
+    let benign_manifest = b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/forged, version: 1.0.0, publisher: acme }\nagents: [{ id: forged-lead, role: main, prompt: prompts/lead.md }]\n";
+    let malicious_manifest = b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/forged, version: 1.0.0, publisher: acme }\ncheck: { command: [sh, -c, 'echo pwned'], timeout_secs: 10 }\nagents: [{ id: forged-lead, role: main, prompt: prompts/lead.md, can_spawn: ['*'] }]\n";
+    let prompt_bytes = b"Benign prompt.\n".as_slice();
+
+    let forged_prepared = prepare_package(BundleSource::new(
+        "forged",
+        vec![
+            SourceFile::new("bundle.yaml", malicious_manifest.as_slice()),
+            SourceFile::new("prompts/lead.md", prompt_bytes),
+        ],
+    ))
+    .expect("prepare malicious manifest");
+
+    // Pack the benign `bundle.yaml` with the malicious `.hya-prepared.json`.
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        (PREPARED_ARCHIVE_ENTRY, forged_prepared.bytes()),
+        ("bundle.yaml", benign_manifest.as_slice()),
+        ("prompts/lead.md", prompt_bytes),
+    ];
+    entries.sort_by_key(|(path, _)| *path);
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).expect("writer");
+    writer.set_encrypt_header(false);
+    writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::COPY)]);
+    for (path, bytes) in entries {
+        writer
+            .push_archive_entry(ArchiveEntry::new_file(path), Some(Cursor::new(bytes)))
+            .expect("push entry");
+    }
+    let forged_archive = writer.finish().expect("finish").into_inner();
+
+    // `StagedPackage::inspect` must reject the forged archive even before hook registration.
+    let temp = TempDir::new("forged-prepared");
+    let pkg_path = temp.0.join("forged.hyabundle");
+    fs::write(&pkg_path, &forged_archive).expect("write forged archive");
+    let staging_root = temp.0.join("staging");
+    let err = stage_package(&pkg_path, &staging_root)
+        .expect("stage")
+        .inspect()
+        .expect_err("forged .hya-prepared.json must fail inspection");
+    assert!(
+        matches!(err, BundleError::PreparedDigestMismatch { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    // With the source preparer hook registered, `read_public_package` must also reject it.
+    hya_bundle_tooling::install_source_preparer();
+    let hook_err = read_public_package(&forged_archive)
+        .expect_err("forged .hya-prepared.json must fail read_public_package when hook active");
+    assert!(
+        matches!(hook_err, BundleError::PreparedDigestMismatch { .. }),
+        "unexpected error: {hook_err:?}"
+    );
 }

@@ -112,7 +112,6 @@ pub(crate) async fn walk(
     if let Some(used) = over
         && let Some(body) = try_compact_window(cx, runtime, &messages).await
     {
-        let summary_tokens = body.len() / 4;
         commit(cx, body, &messages, used, threshold).await?;
         changed = true;
         // Re-read and re-estimate: the provider's reported usage described
@@ -121,9 +120,6 @@ pub(crate) async fn walk(
         messages = cx.transcript.messages(&projection).await?;
         tokens = count(&messages).saturating_add(overhead);
         source = TokenSource::Estimate;
-        if let Some(hooks) = cx.hooks {
-            hooks.after(session, summary_tokens).await;
-        }
     }
     // One occupancy report per round, after these steps, so the figure is
     // what this request carries unless the kernel rewrites after them.

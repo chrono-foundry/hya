@@ -180,7 +180,7 @@ impl PermissionRequests {
             if entry.session != Some(session) {
                 return Ok(false);
             }
-            let action = entry.action;
+            let action = entry.action.clone();
             let remember = entry.remember.clone();
             let entry = pending.remove(id);
             let related = take_related_for_reply(&mut pending, session, reply, &remember, action);
@@ -327,14 +327,16 @@ fn take_related(
         .iter()
         .filter(|(_, entry)| {
             entry.session == Some(session)
-                && scope.is_none_or(|(remember, action)| match remember {
-                    RememberScope::LegacyAction => {
-                        entry.action == action && entry.remember == RememberScope::LegacyAction
-                    }
-                    RememberScope::Exact(_) | RememberScope::Scoped { .. } => {
-                        entry.remember == *remember
-                    }
-                })
+                && scope
+                    .as_ref()
+                    .is_none_or(|(remember, action)| match remember {
+                        RememberScope::LegacyAction => {
+                            entry.action == *action && entry.remember == RememberScope::LegacyAction
+                        }
+                        RememberScope::Exact(_) | RememberScope::Scoped { .. } => {
+                            entry.remember == **remember
+                        }
+                    })
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -347,7 +349,7 @@ fn permission_view(id: &str, entry: &PendingPermission) -> PermissionRequestView
     PermissionRequestView {
         id: id.to_owned(),
         session: entry.session,
-        action: action_name(entry.action),
+        action: action_name(entry.action.clone()),
         resource: entry.resource.pattern(),
         always: vec![entry.remember.pattern().to_owned()],
         message_id: entry.message_id,

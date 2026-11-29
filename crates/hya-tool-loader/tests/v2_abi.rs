@@ -789,17 +789,22 @@ async fn loads_provider_kind_and_bridges_auth_flow_login() -> Result<(), Box<dyn
 
     // Both async calls sleep on the bundle's Tokio timer, so they only
     // complete when the adapter enters the bundle runtime on every poll.
+    let http: Arc<dyn hya_provider::OAuthHttpClient> =
+        Arc::new(hya_provider::ReqwestOAuthHttpClient::new()?);
     let credential = flow
-        .login(OAuthLoginRequest {
-            loopback: true,
-            browser: None,
-            timeout: std::time::Duration::from_secs(5),
-        })
+        .login(
+            OAuthLoginRequest {
+                loopback: true,
+                browser: None,
+                timeout: std::time::Duration::from_secs(5),
+            },
+            Arc::clone(&http),
+        )
         .await?;
     assert_eq!(credential.oauth_type, "probe-oauth");
     assert_eq!(credential.access_token, "access-loopback-true");
     let refresh = flow
-        .refresh(&credential)
+        .refresh(&credential, http)
         .await
         .err()
         .ok_or("expected refresh to need a login")?;
@@ -853,6 +858,7 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
 fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "HYA_TEST_MISSING_NATIVE_LIBRARY_CHILD";
     if std::env::var_os(CHILD).is_some() {
+        hya_bundle_prepare::install_source_preparer();
         // The host's startup load path (`hya-app` runtime) for an enabled bundle.
         let Err(error) = hya_tool_loader::load_native_bundles(
             &ToolRegistry::default(),
@@ -920,7 +926,7 @@ resources:
     - {{ id: {id}, path: tools/{id}.json }}
 "
     );
-    Ok(hya_bundle::prepare_package(BundleSource::new(
+    Ok(hya_bundle_prepare::prepare_package(BundleSource::new(
         "acme-probe",
         vec![
             SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
@@ -1006,5 +1012,58 @@ fn library_tools_must_equal_the_declared_tools() -> Result<(), Box<dyn std::erro
         error.contains("other_tool") && error.contains("v2_probe"),
         "{error}"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dlopen_cache_reloads_when_library_is_replaced_in_place() -> Result<(), Box<dyn std::error::Error>>
+{
+    let good = std::fs::read(find_example_cdylib("test_v2_bundle")?)?;
+    let bad = std::fs::read(find_example_cdylib("wrong_abi_v2_bundle")?)?;
+    let dir = std::env::temp_dir().join(format!("hya-dlopen-cache-{}", SessionId::new()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("libreplaceable.so");
+
+    let write_atomic = |bytes: &[u8]| -> std::io::Result<()> {
+        let tmp = dir.join(format!("tmp-{}", SessionId::new()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)
+    };
+
+    // 1. Load valid library at `path`.
+    write_atomic(&good)?;
+    let regs = load_v2_from_path(
+        "acme/replaceable",
+        &path,
+        Arc::new(MockHostRuntime::default()),
+    )?;
+    assert!(!regs.tools.is_empty());
+
+    // 2. Replace the file at the exact same canonical path with a wrong-ABI library:
+    // the `(canonical_path, content_digest)` cache must NOT serve the stale handle.
+    write_atomic(&bad)?;
+    let err = load_v2_from_path(
+        "acme/replaceable",
+        &path,
+        Arc::new(MockHostRuntime::default()),
+    )
+    .err()
+    .ok_or("replacing library with mismatched ABI must fail")?;
+    assert!(
+        matches!(err, AbiError::DigestMismatch { .. }),
+        "expected DigestMismatch after in-place replacement, got {err:?}"
+    );
+
+    // 3. Replace back with valid bytes: loads cleanly again.
+    write_atomic(&good)?;
+    let regs2 = load_v2_from_path(
+        "acme/replaceable",
+        &path,
+        Arc::new(MockHostRuntime::default()),
+    )?;
+    assert!(!regs2.tools.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

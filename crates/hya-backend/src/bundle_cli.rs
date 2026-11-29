@@ -60,7 +60,6 @@ impl Database {
                     Value::Array(list) => !list.is_empty(),
                     _ => true,
                 },
-                (None, Some(CliGlobalFlag::Bare)) => cli.bare,
                 (None, Some(CliGlobalFlag::Pure)) => cli.pure,
                 (None, Some(CliGlobalFlag::Yolo)) => cli.yolo,
                 (None, None) => false,
@@ -96,6 +95,145 @@ pub(crate) enum Parsed {
     Bundle { cli: Cli, route: Route, args: Value },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlagScan {
+    bare: bool,
+    pure: bool,
+    ambiguous: bool,
+}
+
+fn takes_required_value(arg: &Arg) -> bool {
+    arg.get_action().takes_values()
+        && arg
+            .get_num_args()
+            .is_none_or(|range| range.min_values() >= 1)
+}
+
+fn find_long_arg<'a>(stack: &[&'a ClapCommand], name: &str) -> Option<&'a Arg> {
+    for (idx, cmd) in stack.iter().enumerate().rev() {
+        let is_active = idx + 1 == stack.len();
+        for arg in cmd.get_arguments() {
+            if !is_active && !arg.is_global_set() {
+                continue;
+            }
+            if arg.get_long() == Some(name)
+                || arg
+                    .get_all_aliases()
+                    .into_iter()
+                    .flatten()
+                    .any(|alias| alias == name)
+            {
+                return Some(arg);
+            }
+        }
+    }
+    None
+}
+
+fn find_short_arg<'a>(stack: &[&'a ClapCommand], ch: char) -> Option<&'a Arg> {
+    for (idx, cmd) in stack.iter().enumerate().rev() {
+        let is_active = idx + 1 == stack.len();
+        for arg in cmd.get_arguments() {
+            if !is_active && !arg.is_global_set() {
+                continue;
+            }
+            if arg.get_short() == Some(ch)
+                || arg
+                    .get_all_short_aliases()
+                    .into_iter()
+                    .flatten()
+                    .any(|alias| alias == ch)
+            {
+                return Some(arg);
+            }
+        }
+    }
+    None
+}
+
+/// Scan `argv` for genuine global `--bare` / `--pure` flags, stopping at `--`
+/// and never misreading values of preceding value-taking flags (such as
+/// `--target --bare` or `-p --bare`).
+fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
+    let mut scan = FlagScan::default();
+    let mut active: Vec<&ClapCommand> = vec![root];
+    let mut i = 1;
+    while i < argv.len() {
+        let Some(token) = argv[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if token == "--" {
+            break;
+        }
+        if token == "--bare" {
+            scan.bare = true;
+            i += 1;
+            continue;
+        }
+        if token == "--pure" {
+            scan.pure = true;
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("--") {
+            if rest.contains('=') {
+                i += 1;
+                continue;
+            }
+            if let Some(arg) = find_long_arg(&active, rest) {
+                if takes_required_value(arg) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                scan.ambiguous = true;
+                let next_is_global = argv
+                    .get(i + 1)
+                    .is_some_and(|next| next == "--bare" || next == "--pure");
+                i += if next_is_global { 2 } else { 1 };
+            }
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            let mut chars = token[1..].chars().peekable();
+            let mut advance = 1;
+            while let Some(ch) = chars.next() {
+                if let Some(arg) = find_short_arg(&active, ch) {
+                    if takes_required_value(arg) {
+                        if chars.peek().is_none() {
+                            advance = 2;
+                        }
+                        break;
+                    }
+                } else {
+                    scan.ambiguous = true;
+                    if chars.peek().is_none()
+                        && argv
+                            .get(i + 1)
+                            .is_some_and(|next| next == "--bare" || next == "--pure")
+                    {
+                        advance = 2;
+                    }
+                    break;
+                }
+            }
+            i += advance;
+            continue;
+        }
+        if let Some(current) = active.last().copied()
+            && let Some(sub) = current.get_subcommands().find(|sub| {
+                sub.get_name() == token || sub.get_all_aliases().any(|alias| alias == token)
+            })
+        {
+            active.push(sub);
+        }
+        i += 1;
+    }
+    scan
+}
+
 /// Parse `argv`. The core command line is tried first; bundle contributions
 /// are loaded only when it does not parse, when help is asked, or for `-p`.
 pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
@@ -103,10 +241,30 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
         Ok(cli) if cli.prompt.is_none() => Ok(Parsed::Core(cli)),
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => error.exit(),
         _ => {
-            let bare = argv.iter().skip(1).any(|arg| arg == "--bare");
-            let contributions = hya_app::cli_contributions(bare)
-                .await
-                .context("load bundle CLI contributions")?;
+            let initial = scan_global_flags(&argv, &Cli::command());
+            let contributions = if initial.ambiguous {
+                // Unknown flags preceded `--bare` or `--pure`; resolve against
+                // the full CLI schema (still respecting `initial.pure` so
+                // `--pure` never opens the installed bundle registry).
+                let candidate = hya_app::cli_contributions(false, initial.pure)
+                    .await
+                    .context("load bundle CLI contributions")?;
+                let refined = match build_command(&candidate) {
+                    Ok((full, _, _)) => scan_global_flags(&argv, &full),
+                    Err(_) => initial,
+                };
+                if refined.bare || (refined.pure && !initial.pure) {
+                    hya_app::cli_contributions(refined.bare, refined.pure)
+                        .await
+                        .context("load bundle CLI contributions")?
+                } else {
+                    candidate
+                }
+            } else {
+                hya_app::cli_contributions(initial.bare, initial.pure)
+                    .await
+                    .context("load bundle CLI contributions")?
+            };
             parse_with(argv, &contributions).map_err(|error| {
                 match error.downcast::<clap::Error>() {
                     Ok(clap) => clap.exit(),
@@ -117,7 +275,9 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
     }
 }
 
-fn parse_with(argv: Vec<OsString>, contributions: &[CliContribution]) -> anyhow::Result<Parsed> {
+fn build_command(
+    contributions: &[CliContribution],
+) -> anyhow::Result<(ClapCommand, Option<&CliContribution>, Vec<&CliContribution>)> {
     let mut command = Cli::command();
     let core_names: Vec<String> = command
         .get_subcommands()
@@ -137,7 +297,7 @@ fn parse_with(argv: Vec<OsString>, contributions: &[CliContribution]) -> anyhow:
                 }
                 prompt = Some(contribution);
                 for arg in &contribution.command.args {
-                    command = command.arg(clap_arg(arg));
+                    command = command.arg(clap_arg(arg).requires("prompt"));
                 }
             }
             CliCommandKind::Command => {
@@ -163,6 +323,11 @@ fn parse_with(argv: Vec<OsString>, contributions: &[CliContribution]) -> anyhow:
             }
         }
     }
+    Ok((command, prompt, commands))
+}
+
+fn parse_with(argv: Vec<OsString>, contributions: &[CliContribution]) -> anyhow::Result<Parsed> {
+    let (command, prompt, commands) = build_command(contributions)?;
     let mut matches = command.try_get_matches_from(argv)?;
     let bundle_command = matches.subcommand_name().and_then(|name| {
         commands
@@ -288,7 +453,7 @@ fn clap_arg(arg: &CliArg) -> Arg {
     clap = match arg.value {
         CliValue::Flag => clap.action(ArgAction::SetTrue),
         CliValue::List => clap.action(ArgAction::Append),
-        CliValue::Integer => clap.value_parser(clap::value_parser!(u64)),
+        CliValue::Integer => clap.value_parser(clap::value_parser!(u32)),
         CliValue::String | CliValue::Session => clap,
     };
     clap.required(arg.required)
@@ -300,7 +465,7 @@ fn collect_args(args: &[CliArg], matches: &ArgMatches) -> Value {
         let value = match arg.value {
             CliValue::Flag => Value::Bool(matches.get_flag(&arg.id)),
             CliValue::Integer => matches
-                .get_one::<u64>(&arg.id)
+                .get_one::<u32>(&arg.id)
                 .map_or(Value::Null, |value| Value::from(*value)),
             CliValue::String | CliValue::Session => matches
                 .get_one::<String>(&arg.id)
@@ -464,6 +629,7 @@ mod tests {
     }
 
     fn first_party(ids: &[&str]) -> Vec<CliContribution> {
+        hya_bundle_tooling::install_source_preparer();
         ids.iter()
             .flat_map(|id| {
                 let catalog = hya_bundle::first_party_bundle(id).unwrap();
@@ -543,5 +709,112 @@ mod tests {
     fn a_bundle_cannot_shadow_a_core_command() {
         let shadow = contributions("- { name: serve, driver: x }");
         assert!(parse_with(argv("hya serve"), &shadow).is_err());
+    }
+
+    #[test]
+    fn prompt_contributed_flags_require_prompt_and_validate_u32_bounds() {
+        let contributions = first_party(&["hya/goal", "hya/loop"]);
+        // Bare `hya`, core subcommands, and other bundle commands still parse
+        // cleanly even though `--max-iterations` has a default and requires `-p`.
+        assert!(matches!(
+            parse_with(argv("hya"), &contributions).unwrap(),
+            Parsed::Core(_)
+        ));
+        assert!(matches!(
+            parse_with(argv("hya models"), &contributions).unwrap(),
+            Parsed::Core(_)
+        ));
+        assert!(matches!(
+            parse_with(argv("hya loop --target x"), &contributions).unwrap(),
+            Parsed::Bundle { .. }
+        ));
+
+        // Passing `-p`-contributed flags without `-p` fails at clap parse time.
+        for rejected in [
+            "hya --max-iterations 3",
+            "hya --evaluator-model deep/o3-mini",
+            "hya --max-iterations 3 models",
+        ] {
+            let err = parse_with(argv(rejected), &contributions).err().unwrap();
+            let clap_err = err.downcast::<clap::Error>().unwrap();
+            assert_eq!(
+                clap_err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{rejected}: {clap_err}"
+            );
+        }
+
+        // `u32` overflow fails at clap parse time with exit code 2.
+        for overflow in [
+            "hya loop --target x --max-iterations 5000000000",
+            "hya loop --target x --budget 5000000000",
+            "hya -p ship --max-iterations 5000000000",
+        ] {
+            let err = parse_with(argv(overflow), &contributions).err().unwrap();
+            let clap_err = err.downcast::<clap::Error>().unwrap();
+            assert_eq!(
+                clap_err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{overflow}: {clap_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_global_flags_ignores_flag_values_and_post_double_dash_tokens() {
+        let contributions = first_party(&["hya/goal", "hya/loop", "hya/workflow"]);
+        let (full, _, _) = build_command(&contributions).unwrap();
+
+        // Flag value `--bare` for `--target` or `-p` is NOT global `--bare`.
+        assert_eq!(
+            scan_global_flags(&argv("hya loop --target --bare"), &full),
+            FlagScan {
+                bare: false,
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya -p --bare"), &full),
+            FlagScan {
+                bare: false,
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        // Arguments after `--` are never read as `--bare` / `--pure`.
+        assert_eq!(
+            scan_global_flags(&argv("hya loop --target ok -- --bare --pure"), &full),
+            FlagScan {
+                bare: false,
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        // Genuine global flags before or after boolean bundle flags ARE detected.
+        assert_eq!(
+            scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()),
+            FlagScan {
+                bare: true,
+                pure: true,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya workflow list --json --bare"), &full),
+            FlagScan {
+                bare: true,
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya --connect --bare"), &Cli::command()),
+            FlagScan {
+                bare: true,
+                pure: false,
+                ambiguous: false,
+            }
+        );
     }
 }

@@ -1335,6 +1335,7 @@ mod tests {
             },
             namespace: None,
             overrides: None,
+            tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
             digest: "test-only".into(),
             agents: vec![PreparedAgent {
                 private: false,

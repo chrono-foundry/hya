@@ -933,11 +933,19 @@ async fn code_mode_only_with_tools_and_default() {
     );
 }
 
-/// Upper-cases a `.txt` file in place: a formatter whose effect is visible in the bytes.
+/// Upper-cases and indents `.txt` files in place (changing line contents and
+/// hashes), and fails on `.fail` files so formatter warning propagation is
+/// verified end-to-end.
 const UPPERCASE_FORMATTER: &str = r#"formatter:
   upper:
     command: [sh, -c, 'v=$(tr a-z A-Z < "$1"); printf "%s\n" "$v" > "$1"', sh, "$FILE"]
     extensions: [.txt]
+  indent_reformat:
+    command: [sh, -c, 'tr a-z A-Z < "$1" | sed "s/^[[:space:]]*/    /" > "$1.tmp" && mv "$1.tmp" "$1"', sh, "$FILE"]
+    extensions: [.fmt]
+  failing:
+    command: [sh, -c, 'echo "synthetic formatter error" >&2; exit 1', sh, "$FILE"]
+    extensions: [.fail]
 lsp: false
 "#;
 
@@ -1020,12 +1028,163 @@ async fn coding_extras_formats_after_write_edit_and_apply_patch() {
         .await;
         assert_eq!(env.read_project_file("a.txt").unwrap(), "BETA\n");
         assert_eq!(env.read_project_file("b.txt").unwrap(), "GAMMA\n");
-        // `apply_patch` formats inline and the hook formats `write`/`edit`, both
-        // before the tool's file capture.
+        // `apply_patch` formats inline and `write`/`edit` run PostWritePlane in-lock,
+        // both before the tool's file capture.
         let external = externally_observed(&events, &["a.txt", "b.txt"]);
         assert!(
             external.is_empty(),
             "formatter output seen as external: {external:?}"
+        );
+
+        // 1b. In-lock formatting keeps `LINE#HASH` anchors synchronized across chained edits,
+        // reports divergence on `write`, surfaces formatter failures directly in tool `output`,
+        // preserves `apply_patch` mutated files on formatter failure, and skips `local://` handles.
+        let session = env.create_session().await.unwrap();
+        env.fake
+            .push_scripts([
+                tool_step(
+                    "write",
+                    json!({"path": "chained.fmt", "content": "alpha\n  beta\ngamma\n"}),
+                ),
+                tool_step(
+                    "edit",
+                    json!({
+                        "path": "chained.fmt",
+                        "edits": [{"op": "replace_text", "oldText": "    BETA", "newText": "beta_two"}]
+                    }),
+                ),
+                tool_step(
+                    "write",
+                    json!({"path": "local://scratch.fmt", "content": "keep_lower\n"}),
+                ),
+                tool_step("read", json!({"path": "local://scratch.fmt"})),
+                tool_step(
+                    "write",
+                    json!({"path": "broken.fail", "content": "raw\n"}),
+                ),
+                tool_step(
+                    "apply_patch",
+                    json!({"patchText": "*** Begin Patch\n*** Add File: patched.fail\n+hello\n*** End Patch\n"}),
+                ),
+                text_step("CHAIN_STEP_1"),
+            ])
+            .unwrap();
+        let turn1 = env
+            .prompt(session, "write and edit formatted files")
+            .await
+            .unwrap();
+        assert!(
+            turn1.error_message.is_empty(),
+            "turn1 error: {}",
+            turn1.error_message
+        );
+        let events1 = env.events(session, None).await.unwrap();
+        let tool_outputs: Vec<serde_json::Value> = events1
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .collect();
+        let tool_errors: Vec<String> = events1
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::ToolError { message_text, .. } => Some(message_text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            tool_errors.is_empty(),
+            "unexpected tool errors: {tool_errors:?}"
+        );
+
+        // `write` saw formatted bytes in-lock and reported content divergence.
+        let write_out = tool_outputs[0]["output"].as_str().unwrap();
+        assert!(
+            write_out.contains("The file on disk differs from the content you sent"),
+            "write must report formatter-induced divergence: {write_out}"
+        );
+        assert!(write_out.contains("    BETA"), "{write_out}");
+
+        // First `edit` returned post-format `LINE#HASH` anchor for line 2 (`2#<HASH>:    BETA_TWO`).
+        let edit1_out = tool_outputs[1]["output"].as_str().unwrap();
+        let anchor_line = edit1_out
+            .lines()
+            .find(|line| line.starts_with("2#") && line.contains("    BETA_TWO"))
+            .unwrap_or_else(|| {
+                panic!("expected post-format LINE#HASH anchor in edit output:\n{edit1_out}")
+            });
+        let anchor_from_first_edit = anchor_line.split(':').next().unwrap().to_string();
+
+        // `local://scratch.fmt` was NOT formatted (stayed lowercase).
+        let local_read_out = tool_outputs[3]["output"].as_str().unwrap();
+        assert!(
+            local_read_out.contains("keep_lower"),
+            "local:// scratch handle must not be formatted: {local_read_out}"
+        );
+        assert!(
+            !local_read_out.contains("KEEP_LOWER"),
+            "local:// scratch handle was wrongly formatted: {local_read_out}"
+        );
+
+        // Failing formatter warning appeared directly in `write` tool output text.
+        let fail_write_out = tool_outputs[4]["output"].as_str().unwrap();
+        assert!(
+            fail_write_out.contains("Formatter failed"),
+            "formatter warning must appear directly in write tool output: {fail_write_out}"
+        );
+
+        // Failing formatter in `apply_patch` preserved mutated file list AND surfaced warning.
+        let fail_patch_out = tool_outputs[5]["output"].as_str().unwrap();
+        assert!(
+            fail_patch_out.contains("patched.fail") && fail_patch_out.contains("Formatter failed"),
+            "apply_patch must report mutated files and formatter warning: {fail_patch_out}"
+        );
+        assert_eq!(env.read_project_file("patched.fail").unwrap(), "hello\n");
+
+        // Second `edit` uses the EXACT `LINE#HASH` anchor returned by the first `edit`:
+        // must succeed with zero `E_STALE_ANCHOR` errors!
+        env.fake
+            .push_scripts([
+                tool_step(
+                    "edit",
+                    json!({
+                        "path": "chained.fmt",
+                        "edits": [{
+                            "op": "replace",
+                            "pos": anchor_from_first_edit,
+                            "lines": ["beta_three"]
+                        }]
+                    }),
+                ),
+                text_step("CHAIN_STEP_2"),
+            ])
+            .unwrap();
+        let turn2 = env.prompt(session, "chained anchored edit").await.unwrap();
+        assert!(
+            turn2.error_message.is_empty(),
+            "turn2 error: {}",
+            turn2.error_message
+        );
+        let events2 = env.events(session, None).await.unwrap();
+        let all_errors: Vec<String> = events2
+            .iter()
+            .filter_map(|env| match &env.event {
+                Event::ToolError { message_text, .. } => Some(message_text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            all_errors.is_empty(),
+            "chained LINE#HASH edit must succeed with zero E_STALE_ANCHOR errors: {all_errors:?}"
+        );
+        assert_eq!(
+            env.read_project_file("chained.fmt").unwrap(),
+            "    ALPHA\n    BETA_THREE\n    GAMMA\n"
+        );
+        assert!(
+            externally_observed(&events2, &["chained.fmt"]).is_empty(),
+            "formatted chained.fmt must not be reported as external change"
         );
     }
 

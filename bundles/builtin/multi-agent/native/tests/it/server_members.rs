@@ -336,3 +336,173 @@ async fn archive_and_steer_refuse_non_members_alike_over_http_and_grpc() {
         );
     }
 }
+
+/// Gap 12 (row 167, `mail_errors_share_http_and_grpc_client_codes`) + C1 server
+/// verification: Mail (`hya/agent-channels`) and member (`hya/multi-agent`)
+/// BundleApi error routes return identical status codes and structured JSON
+/// error bodies over HTTP and gRPC, AND `Turn.CreateTurn` over gRPC carries
+/// `x-hya-error-code: session_busy` metadata when a turn is active.
+#[tokio::test]
+async fn mail_and_member_bundle_api_errors_and_session_busy_match_over_http_and_grpc() {
+    use pb::bundle_api_server::BundleApi as _;
+    use pb::turn_server::Turn as _;
+
+    let mut h = Harness::new().await;
+    let state = state(&h);
+    let app = router(state.clone());
+    let grpc = V2Grpc::new(state);
+    let (child_a, _handle_a) = h.spawn(vec![Round::unfinished("a idle")]).await;
+    let (_child_b, handle_b) = h.spawn(vec![Round::unfinished("b idle")]).await;
+    let outsider = h
+        .engine
+        .create(hya_engine::CreateSession {
+            parent: Some(h.root),
+            agent: hya_proto::AgentName::new("hya-scout"),
+            model: h.agent.model.clone(),
+            workdir: h.dir.to_string_lossy().into_owned(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await
+        .unwrap();
+
+    // 1. Mail (`hya/agent-channels`) and member (`hya/multi-agent`) BundleApi error parity.
+    let cases = [
+        // Unregistered sender cannot post mail (400 invalid_argument)
+        (
+            outsider,
+            "hya/agent-channels",
+            "POST",
+            "/send",
+            json!({"to": handle_b, "body": "hello"}),
+            400_u16,
+            Some("invalid_argument"),
+        ),
+        // Non-member sibling trying to DM another sibling (400 invalid_argument on /send)
+        (
+            child_a,
+            "hya/agent-channels",
+            "POST",
+            "/send",
+            json!({"to": handle_b, "body": "cross-sibling"}),
+            400_u16,
+            Some("invalid_argument"),
+        ),
+        // Unknown channel history read (404)
+        (
+            h.root,
+            "hya/agent-channels",
+            "GET",
+            "/channels/DM-doesnotexist/messages",
+            json!(null),
+            404_u16,
+            None,
+        ),
+        // Spoofed caller on `/members/spawn` (403 permission_denied)
+        (
+            outsider,
+            "hya/multi-agent",
+            "POST",
+            "/members/spawn",
+            json!({"caller": "hya-main", "agent": "hya-task", "label": "spoof"}),
+            403_u16,
+            Some("permission_denied"),
+        ),
+        // Unknown root-activity lease release (404 not_found)
+        (
+            h.root,
+            "hya/multi-agent",
+            "DELETE",
+            "/members/root-activity/nonexistent-lease",
+            json!(null),
+            404_u16,
+            Some("not_found"),
+        ),
+    ];
+
+    for (session, bundle, method, path, body, expected_status, expected_code) in cases {
+        let encoded_bundle = bundle.replace('/', "%2F");
+        let http_method = match method {
+            "GET" => Method::GET,
+            "DELETE" => Method::DELETE,
+            _ => Method::POST,
+        };
+        let http = call(
+            &app,
+            http_method,
+            &format!("/v2/sessions/{session}/bundles/{encoded_bundle}{path}"),
+            if body.is_null() {
+                json!({})
+            } else {
+                body.clone()
+            },
+        )
+        .await;
+        assert_eq!(
+            http.0.as_u16(),
+            expected_status,
+            "{bundle} {method} {path}: {http:?}"
+        );
+        if let Some(code) = expected_code {
+            assert_eq!(
+                http.1["error"]["code"], code,
+                "{bundle} {method} {path}: {http:?}"
+            );
+        } else {
+            assert!(
+                http.1["error"].is_string(),
+                "{bundle} {method} {path}: {http:?}"
+            );
+        }
+
+        let grpc_body_field = if body.is_null() {
+            None
+        } else {
+            Some(serde_json::from_value(body).unwrap())
+        };
+        let reply = grpc
+            .invoke_session_bundle_api(tonic::Request::new(pb::InvokeSessionBundleApiRequest {
+                session: session.to_string(),
+                bundle: bundle.into(),
+                method: method.into(),
+                path: path.into(),
+                query: Default::default(),
+                body: grpc_body_field,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let grpc_json = serde_json::to_value(reply.body.unwrap()).unwrap();
+        assert_eq!(
+            (reply.status, grpc_json),
+            (u32::from(http.0.as_u16()), http.1),
+            "HTTP/gRPC mismatch on {bundle} {method} {path}"
+        );
+    }
+
+    // 2. C1: Direct gRPC `Turn.CreateTurn` while a turn holds the lease returns
+    // `Code::FailedPrecondition` WITH `x-hya-error-code: session_busy` metadata.
+    let held_lease = h.engine.try_begin_turn(h.root).unwrap();
+    let status = grpc
+        .create_turn(tonic::Request::new(pb::CreateTurnRequest {
+            session: h.root.to_string(),
+            kind: Some(pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+                text: "must see session_busy".into(),
+                attachments: Vec::new(),
+            })),
+        }))
+        .await
+        .unwrap_err();
+    drop(held_lease);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        status
+            .metadata()
+            .get("x-hya-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("session_busy"),
+        "gRPC status must carry x-hya-error-code: session_busy, got metadata: {:?}",
+        status.metadata()
+    );
+    h.shutdown().await;
+}

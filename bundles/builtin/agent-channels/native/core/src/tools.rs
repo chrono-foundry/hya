@@ -79,10 +79,8 @@ async fn default_endpoint(
     runtime: &dyn HostRuntime,
     session: SessionId,
 ) -> Result<(MailEndpoint, MailKind), HostError> {
-    let root = AgentChannelsService::team_root(runtime, session).await?;
-    let from = AgentChannelsService::resolve_handle(runtime, root, session).await?;
-    let projection = runtime.session_store().read_projection(root).await?;
-    let group = crate::model::team_projection(&projection)?
+    let (_root, from, team) = AgentChannelsService::resolve_team_handle(runtime, session).await?;
+    let group = team
         .channels
         .into_iter()
         .find(|(_, channel)| {

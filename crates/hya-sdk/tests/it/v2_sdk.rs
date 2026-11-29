@@ -47,6 +47,7 @@ async fn state() -> AppState {
 
 /// Minimal runtime for the in-process engine: the builtin agent catalog.
 fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
+    hya_bundle_prepare::install_source_preparer();
     // `hya/core-agents` provides the default `hya-main` agent.
     let core_agents =
         hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");

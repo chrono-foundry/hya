@@ -13,16 +13,10 @@ use hya_bundle::BundleCatalog;
 /// Stable identity of the trusted first-party `hya/agent-channels` bundle.
 pub const AGENT_CHANNELS_PRESET_ID: &str = "hya/agent-channels";
 
-/// Bit index for [`ChannelCapability::Send`] in [`ChannelPolicySnapshot`].
-pub const BIT_SEND: u8 = 1 << 0;
-/// Bit index for [`ChannelCapability::Report`] in [`ChannelPolicySnapshot`].
-pub const BIT_REPORT: u8 = 1 << 1;
-/// Bit index for [`ChannelCapability::Steer`] in [`ChannelPolicySnapshot`].
-pub const BIT_STEER: u8 = 1 << 2;
-/// Bit index for [`ChannelCapability::FollowUp`] in [`ChannelPolicySnapshot`].
-pub const BIT_FOLLOW_UP: u8 = 1 << 3;
-/// Bit index for [`ChannelCapability::ResidentMail`] in [`ChannelPolicySnapshot`].
-pub const BIT_RESIDENT_MAIL: u8 = 1 << 4;
+/// Bit indices in [`ChannelPolicySnapshot`], shared via `hya-bundle-team-contract`.
+pub use hya_bundle_team_contract::{
+    BIT_FOLLOW_UP, BIT_REPORT, BIT_RESIDENT_MAIL, BIT_SEND, BIT_STEER,
+};
 
 /// Trusted defaults plus installed bundle restrictions for channel operations.
 #[derive(Clone, Debug)]

@@ -1537,4 +1537,199 @@ async fn prepare_decides_mail_for_a_pending_member_without_writing() {
     );
 }
 
+/// Gap 15 (`send_default_routes_by_role`): omitting `channel` on `send`
+/// routes a unit leader to its unit group channel (delivering to direct
+/// reports) and routes a leaf/child to its direct parent's DM inbox.
+#[tokio::test]
+async fn send_default_routes_by_role() {
+    let host = MockHost::new();
+    let root = SessionId::new();
+    let lead_1 = SessionId::new();
+    let worker_1 = SessionId::new();
+    host.register_session(root, None);
+    host.register_session(lead_1, Some(root));
+    host.register_session(worker_1, Some(lead_1));
+    host.set_active_claim(lead_1);
+    host.set_active_claim(worker_1);
+    host.set_policy(root, allow_all_policy());
+    host.set_policy(lead_1, allow_all_policy());
+    host.set_policy(worker_1, allow_all_policy());
+
+    let root_group = "announce-root1234";
+    let lead_group = "announce-lead1234";
+    let lead_dm = "DM-lead1234";
+    let worker_dm = "DM-work1234";
+    for event in [
+        ExtensionEvent::AgentRegistered {
+            session: root,
+            agent_session: root,
+            handle: "main".to_string(),
+            parent: None,
+            agent_type: AgentName::new("build"),
+            mode: SubagentMode::Transient,
+        },
+        ExtensionEvent::AgentRegistered {
+            session: root,
+            agent_session: lead_1,
+            handle: "lead-1".to_string(),
+            parent: Some("main".to_string()),
+            agent_type: AgentName::new("lead"),
+            mode: SubagentMode::Resident,
+        },
+        ExtensionEvent::AgentRegistered {
+            session: root,
+            agent_session: worker_1,
+            handle: "worker-1".to_string(),
+            parent: Some("main/lead-1".to_string()),
+            agent_type: AgentName::new("worker"),
+            mode: SubagentMode::Resident,
+        },
+        ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: root_group.to_string(),
+            kind: ChannelKind::Group,
+            unit: Some("main".to_string()),
+            members: vec!["main".to_string(), "main/lead-1".to_string()],
+        },
+        ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: lead_dm.to_string(),
+            kind: ChannelKind::Dm,
+            unit: None,
+            members: vec!["main".to_string(), "main/lead-1".to_string()],
+        },
+        ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: lead_group.to_string(),
+            kind: ChannelKind::Group,
+            unit: Some("main/lead-1".to_string()),
+            members: vec![
+                "main/lead-1".to_string(),
+                "main/lead-1/worker-1".to_string(),
+            ],
+        },
+        ExtensionEvent::ChannelCreated {
+            session: root,
+            channel: worker_dm.to_string(),
+            kind: ChannelKind::Dm,
+            unit: None,
+            members: vec![
+                "main/lead-1".to_string(),
+                "main/lead-1/worker-1".to_string(),
+            ],
+        },
+    ] {
+        host.push_extension(root, event);
+    }
+
+    let service = Arc::new(AgentChannelsService::with_runtime(
+        Arc::clone(&host) as Arc<dyn HostRuntime>
+    ));
+    let tool = SendTool::new(service);
+
+    // 1. Root omits `channel`: routes to unit group announcement, reaching direct reports.
+    let lead_out = tool
+        .execute(&tool_ctx(root), json!({ "body": "default all hands" }))
+        .await
+        .unwrap();
+    assert_eq!(lead_out["metadata"]["to"], format!("#{root_group}"));
+    assert!(lead_out["metadata"]["recipients"].as_u64().unwrap() >= 2);
+    let team = team_projection(&host.fold(root)).unwrap();
+    let lead_inbox: Vec<&str> = team
+        .inboxes
+        .get("main/lead-1")
+        .unwrap()
+        .iter()
+        .map(|&idx| team.mail[idx].body.as_str())
+        .collect();
+    assert_eq!(lead_inbox, ["default all hands"]);
+
+    // 2. Leaf child omits `channel`: routes to direct parent DM (`#DM-...`), reaching parent inbox.
+    let leaf_out = tool
+        .execute(&tool_ctx(worker_1), json!({ "body": "leaf default up" }))
+        .await
+        .unwrap();
+    assert!(
+        leaf_out["metadata"]["to"]
+            .as_str()
+            .unwrap()
+            .starts_with("#DM-"),
+        "leaf default must route to parent DM: {:?}",
+        leaf_out
+    );
+    assert_eq!(leaf_out["metadata"]["recipients"], 2);
+    let team = team_projection(&host.fold(root)).unwrap();
+    let lead_inbox: Vec<&str> = team
+        .inboxes
+        .get("main/lead-1")
+        .unwrap()
+        .iter()
+        .map(|&idx| team.mail[idx].body.as_str())
+        .collect();
+    assert_eq!(lead_inbox, ["default all hands", "leaf default up"]);
+}
+
+/// Evict transient channel policy and mail-consumed keys on `SessionEnd` when
+/// idle so long-lived daemons never leak per-session keys.
+#[tokio::test]
+async fn contract_hook_evicts_channel_policy_on_session_end() {
+    use hya_runtime_abi::{NativeHook as _, NativeSessionLifecycleInput};
+    let host = MockHost::new();
+    let session = SessionId::new();
+    host.register_session(session, None);
+    host.bundle_storage()
+        .set_transient_state(
+            crate::service::AGENT_CHANNELS_BUNDLE_ID,
+            session,
+            crate::contract::CHANNEL_POLICY_KEY,
+            Some(serde_json::to_value(allow_all_policy()).unwrap()),
+        )
+        .unwrap();
+    crate::team_contract::mail_consumed(host.as_ref(), session, 7, true);
+    assert!(
+        crate::team_contract::policy(host.as_ref(), session)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        host.bundle_storage()
+            .get_transient_state(
+                crate::service::AGENT_CHANNELS_BUNDLE_ID,
+                session,
+                crate::contract::MAIL_CONSUMED_KEY,
+            )
+            .unwrap()
+            .is_some()
+    );
+
+    let service = Arc::new(AgentChannelsService::with_runtime(
+        Arc::clone(&host) as Arc<dyn HostRuntime>
+    ));
+    let hook = crate::contract_hook::ContractHook::new(service);
+    assert!(
+        hook.hook_points()
+            .contains(&hya_runtime_abi::HookPoint::SessionEnd)
+    );
+    hook.session_end(NativeSessionLifecycleInput { session })
+        .await
+        .unwrap();
+    assert!(
+        crate::team_contract::policy(host.as_ref(), session)
+            .unwrap()
+            .is_none(),
+        "CHANNEL_POLICY_KEY must be evicted on SessionEnd"
+    );
+    assert!(
+        host.bundle_storage()
+            .get_transient_state(
+                crate::service::AGENT_CHANNELS_BUNDLE_ID,
+                session,
+                crate::contract::MAIL_CONSUMED_KEY,
+            )
+            .unwrap()
+            .is_none(),
+        "MAIL_CONSUMED_KEY must be evicted on SessionEnd"
+    );
+}
+
 mod channel_gaps;

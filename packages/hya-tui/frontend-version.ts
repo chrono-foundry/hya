@@ -1,8 +1,8 @@
 /** The unified hya release version. */
-export const frontendVersion = "0.51.0"
+export const frontendVersion = "0.52.0"
 
 /** The oldest backend release this frontend can use. */
-export const minimumBackendVersion = "0.46.0"
+export const minimumBackendVersion = "0.52.0"
 
 type ReleaseVersion = readonly [number, number, number]
 

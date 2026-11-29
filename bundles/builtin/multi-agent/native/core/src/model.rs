@@ -442,7 +442,8 @@ impl MailFact {
         }
     }
 
-    /// Decode an observed `hya/agent-channels` extension event.
+    /// Decode an observed `hya/agent-channels` extension event (or a
+    /// `hya/multi-agent`-emitted `mail_consumed` acknowledgement).
     #[must_use]
     pub fn from_event(event: &Event) -> Option<(SessionId, Self)> {
         match event {
@@ -451,7 +452,9 @@ impl MailFact {
                 bundle,
                 kind,
                 payload,
-            } if bundle == CHANNELS_BUNDLE_ID => {
+            } if bundle == CHANNELS_BUNDLE_ID
+                || (bundle == BUNDLE_ID && kind == "mail_consumed") =>
+            {
                 Self::decode(kind, payload).map(|fact| (*session, fact))
             }
             _ => None,
@@ -645,8 +648,9 @@ impl TeamState {
     ///
     /// # Errors
     /// [`HostError::Internal`] when the folded state does not decode.
-    pub fn of(projection: &Projection) -> Result<Self, HostError> {
-        projection.extensions.get(BUNDLE_ID).map_or_else(
+    /// Decode `TeamState` from the raw `hya/multi-agent` extension value.
+    pub fn from_extension(value: Option<&serde_json::Value>) -> Result<Self, HostError> {
+        value.map_or_else(
             || Ok(Self::default()),
             |value| {
                 Self::deserialize(value).map_err(|error| {
@@ -654,6 +658,11 @@ impl TeamState {
                 })
             },
         )
+    }
+
+    /// Decode `TeamState` from `projection`'s `hya/multi-agent` extension slot.
+    pub fn of(projection: &Projection) -> Result<Self, HostError> {
+        Self::from_extension(projection.extensions.get(BUNDLE_ID))
     }
 
     /// Inbox length of `handle`.

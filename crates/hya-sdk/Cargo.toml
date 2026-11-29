@@ -25,6 +25,7 @@ tokio = { workspace = true }
 hya-proto = { workspace = true }
 axum = { workspace = true }
 hya-bundle = { workspace = true }
+hya-bundle-prepare = { workspace = true }
 hya-engine = { workspace = true }
 hya-provider = { workspace = true, features = ["test-support"] }
 hya-server = { workspace = true }

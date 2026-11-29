@@ -23,7 +23,7 @@ use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, HttpProvider, Provider,
     ProviderError, ProviderRouter, RouteCredential,
 };
-use hya_runtime_abi::{HostError, SHELL_COMMAND, TurnOutcome};
+use hya_runtime_abi::{HostError, SHELL_COMMAND};
 use hya_store::SessionStore;
 use hya_tool::{
     Action, InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionPlane,
@@ -237,11 +237,9 @@ async fn direct_shell_runs_command_records_artifact_and_binding() {
     assert_eq!(bindings, vec![generation]);
 }
 
-/// Stands in for `hya/direct-shell`: claims the `!` command and runs its text
-/// as the user's own `bash` call.
+/// Stands in for `hya/direct-shell`: declaratively claims the `!` command as
+/// the user's own `bash` call.
 struct BangClaimer {
-    engine: std::sync::OnceLock<SessionEngine>,
-    agent: AgentSpec,
     seen: Mutex<Vec<NativeCommandBeforeInput>>,
 }
 
@@ -261,33 +259,10 @@ impl NativeHook for BangClaimer {
         if input.command != SHELL_COMMAND {
             return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
         }
-        let turn = self
-            .engine
-            .get()
-            .unwrap()
-            .run_user_tool_call(
-                input.session,
-                &self.agent,
-                hya_proto::ToolName::new("bash"),
-                json!({ "command": input.text }),
-                CancellationToken::new(),
-            )
-            .await
-            .map(|(message, finish)| TurnOutcome {
-                session: input.session,
-                message_id: Some(message),
-                finish_reason: Some(finish),
-                output_text: String::new(),
-                error: None,
-                route_outcomes: Vec::new(),
-            })
-            .map_err(|error| match error {
-                hya_engine::CoreError::TurnAlreadyActive { .. } => {
-                    HostError::Conflict(error.to_string())
-                }
-                other => HostError::Internal(other.to_string()),
-            });
-        Ok(NativeCommandBeforeOutcome::Handled { turn })
+        Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
+            tool: "bash".to_owned(),
+            input: json!({ "command": input.text }),
+        })
     }
 }
 
@@ -315,7 +290,7 @@ impl NativeHook for BangRewriter {
     }
 }
 
-/// Claims every command without running anything.
+/// Claims every command with an empty tool name.
 struct ClaimAll;
 
 #[async_trait]
@@ -328,17 +303,11 @@ impl NativeHook for ClaimAll {
     }
     async fn command_execute_before(
         &self,
-        input: NativeCommandBeforeInput,
+        _input: NativeCommandBeforeInput,
     ) -> Result<NativeCommandBeforeOutcome, HostError> {
-        Ok(NativeCommandBeforeOutcome::Handled {
-            turn: Ok(TurnOutcome {
-                session: input.session,
-                message_id: None,
-                finish_reason: None,
-                output_text: String::new(),
-                error: None,
-                route_outcomes: Vec::new(),
-            }),
+        Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
+            tool: String::new(),
+            input: Value::Null,
         })
     }
 }
@@ -348,13 +317,19 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
     let dir = support::TestDir::new("shell-claim");
     let rules = PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]);
     let provider = || Arc::new(FakeProvider::scripted(vec![]));
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
 
     // 1. Nothing claims `!`: the turn is refused before anything is admitted.
     let bare = support::engine_with_provider(provider(), rules.clone()).await;
     let session = support::create_root_session(&bare, "hya-main", "fake", dir.path()).await;
     let before = bare.replay(session).await.unwrap().len();
     let refused = bare
-        .run_shell(session, "printf no > unclaimed.txt".into())
+        .run_shell(
+            session,
+            &agent,
+            "printf no > unclaimed.txt".into(),
+            CancellationToken::new(),
+        )
         .await;
     assert!(
         matches!(&refused, Err(hya_engine::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
@@ -365,20 +340,23 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
 
     // 2. A claiming hook runs the text an earlier hook rewrote.
     let claimer = Arc::new(BangClaimer {
-        engine: std::sync::OnceLock::new(),
-        agent: support::agent_spec("hya-main", "fake", dir.path()),
         seen: Mutex::new(Vec::new()),
     });
     let engine = support::engine_with_provider(provider(), rules)
         .await
         .with_hooks(Arc::new(BangRewriter))
         .with_hooks(claimer.clone());
-    claimer.engine.set(engine.clone()).ok().unwrap();
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    let message = engine
-        .run_shell(session, "printf ran > ran.txt".into())
+    let outcome = engine
+        .run_shell(
+            session,
+            &agent,
+            "printf ran > ran.txt".into(),
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
+    assert_eq!(outcome.finish, FinishReason::Stop);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("ran.txt")).unwrap(),
         "ran"
@@ -397,13 +375,15 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
         }]
     );
     assert!(matches!(
-        shell_part_state(&engine, session, message).await,
+        shell_part_state(&engine, session, outcome.message).await,
         ToolPartState::Completed { .. }
     ));
 
     // 3. The claimed turn's busy refusal stays a busy refusal.
     let lease = engine.try_begin_turn(session).unwrap();
-    let busy = engine.run_shell(session, "true".into()).await;
+    let busy = engine
+        .run_shell(session, &agent, "true".into(), CancellationToken::new())
+        .await;
     assert!(
         matches!(busy, Err(hya_engine::CoreError::TurnAlreadyActive { .. })),
         "{busy:?}"
@@ -420,6 +400,7 @@ async fn a_claimed_slash_command_fails_its_admission() {
     .await
     .with_hooks(Arc::new(ClaimAll));
     let session = support::create_root_session(&engine, "hya-main", "fake", Path::new(".")).await;
+    let agent = support::agent_spec("hya-main", "fake", Path::new("."));
     let refused = engine
         .admit_command_prompt(session, "review".into(), String::new(), "Review".into())
         .await;
@@ -430,10 +411,12 @@ async fn a_claimed_slash_command_fails_its_admission() {
     let projection = engine.read_projection(session).await.unwrap();
     assert!(projection.session.messages.is_empty());
 
-    // A claim without a turn leaves `!` with no message to answer.
-    let refused = engine.run_shell(session, "true".into()).await;
+    // A claim with an empty tool name is rejected before running a turn.
+    let refused = engine
+        .run_shell(session, &agent, "true".into(), CancellationToken::new())
+        .await;
     assert!(
-        matches!(&refused, Err(hya_engine::CoreError::Invalid(message)) if message.contains("ran no turn")),
+        matches!(&refused, Err(hya_engine::CoreError::Invalid(message)) if message.contains("empty tool name")),
         "{refused:?}"
     );
 }
@@ -633,9 +616,9 @@ async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
         assert!(
             log.iter().any(|event| matches!(
                 event,
-                Event::StepStarted { message: m, view: Some(_), .. } if *m == message
+                Event::StepStarted { message: m, view: None, .. } if *m == message
             )),
-            "the call's round runs on the turn loop: {log:#?}"
+            "synthetic user-tool round must not attach a fake LLM ViewRef: {log:#?}"
         );
         let requested: Vec<&Value> = log
             .iter()
@@ -646,19 +629,23 @@ async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            requested,
-            vec![&json!({"command": "printf original > out.txt"})]
-        );
         let out = std::fs::read_to_string(dir.path().join("out.txt")).ok();
         if veto {
             assert_eq!(finish, FinishReason::Error);
+            assert!(
+                requested.is_empty(),
+                "vetoed shell call must not record ToolCallRequested: {requested:#?}"
+            );
             assert!(log.iter().any(
                 |event| matches!(event, Event::ToolError { message: m, .. } if *m == message)
             ));
             assert_eq!(out, None);
         } else {
             assert_eq!(finish, FinishReason::Stop);
+            assert_eq!(
+                requested,
+                vec![&json!({"command": "printf rewritten > out.txt"})]
+            );
             assert_eq!(out.as_deref(), Some("rewritten"));
         }
     }
@@ -855,10 +842,7 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
         "openai",
         Arc::new(hya_provider::OpenAiChatProtocol),
         &base_url,
-        Some(RouteCredential {
-            token: "test-token".into(),
-            account_id: None,
-        }),
+        Some(RouteCredential::new("test-token", None)),
         ["gpt-5.6-luna".to_string()],
     )
     .unwrap();
@@ -1052,4 +1036,67 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
     };
     let direct_out = output["output"].as_str().unwrap();
     assert!(direct_out.contains(&session_canon) && !direct_out.contains(&agent_canon));
+}
+
+#[tokio::test]
+async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_dir() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRewriter(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl hya_context::rewrite::Rewriter for CountingRewriter {
+        async fn before_round(
+            &self,
+            _cx: hya_context::rewrite::RewriteCtx<'_>,
+        ) -> Result<bool, hya_tool::ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+
+        async fn rewrite_now(
+            &self,
+            _cx: hya_context::rewrite::RewriteCtx<'_>,
+        ) -> Result<bool, hya_tool::ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+    }
+
+    let dir = support::TestDir::new("shell-no-rewriter");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook = Arc::new(OversizedDirectResultHook::default());
+    let engine = support::engine_with_provider(
+        Arc::new(FakeProvider::scripted(vec![])),
+        PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
+    )
+    .await
+    .with_rewriters(vec![Arc::new(CountingRewriter(Arc::clone(&calls)))])
+    .with_hooks(hook);
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
+
+    let (message, finish) = support::user_bash(
+        &engine,
+        session,
+        &agent,
+        "printf hello".into(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finish, FinishReason::Stop);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "synthetic user-tool round must skip LLM context rewriters"
+    );
+    assert!(
+        !dir.path().join(".hya").join("tool-output").exists(),
+        "direct shell output must cap in place without spilling to .hya/tool-output/"
+    );
+    assert!(matches!(
+        shell_part_state(&engine, session, message).await,
+        ToolPartState::Completed { output, .. } if output["metadata"].get("outputPath").is_none()
+    ));
 }

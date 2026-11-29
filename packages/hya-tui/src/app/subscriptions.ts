@@ -208,7 +208,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (!event) return
     const route = askFrameRoute(event, sessionId)
     if (route === "own") applyEvent(event)
-    else if (route === "descendantAsk") store.applyAsk(event)
+    else if (route === "descendantAsk") store.applyAsk(event, { descendantOf: sessionId })
   }
 
   function startStream(sessionId: string): void {

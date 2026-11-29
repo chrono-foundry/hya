@@ -279,3 +279,292 @@ async fn a_restore_turn_admitted_before_its_team_formed_wakes_the_lead_when_it_e
     .await;
     second.stop(FinishCause::Shutdown).await;
 }
+
+/// Per-root sharded supervisor write locks allow independent roots to acquire
+/// their write locks concurrently without blocking each other, while serializing
+/// writes for the same root.
+#[tokio::test]
+async fn per_root_write_locks_do_not_block_independent_roots() {
+    let host = FakeHost::new();
+    let root_a = host.root("build");
+    let root_b = host.root("build");
+    let supervisor = started(&host).await;
+
+    let guard_a = supervisor.lock_root_write(root_a).await;
+    // Different root acquires immediately while `root_a` is held.
+    let guard_b = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        supervisor.lock_root_write(root_b),
+    )
+    .await
+    .expect("independent root must not be blocked by another root's write lock");
+    drop(guard_b);
+
+    // Same root waits until `guard_a` is released.
+    let mut second_a = Box::pin(supervisor.lock_root_write(root_a));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), &mut second_a)
+            .await
+            .is_err(),
+        "same root must serialize"
+    );
+    drop(guard_a);
+    let _acquired = tokio::time::timeout(std::time::Duration::from_millis(200), second_a)
+        .await
+        .expect("same root acquires once first guard drops");
+
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+/// Corrupt or unreadable channel policy fails closed (`report_allowed == false`,
+/// optional wake denied), while deliberately absent policy (channels disabled)
+/// still allows reporting.
+#[test]
+fn corrupt_or_unreadable_policy_fails_closed_while_absent_allows_report() {
+    use crate::contract::CHANNEL_POLICY_KEY;
+    use crate::model::CHANNELS_BUNDLE_ID;
+    use crate::supervisor::PolicyState;
+    use hya_runtime_abi::HostRuntime as _;
+
+    let host = FakeHost::new();
+    let session = host.root("build");
+
+    // Absent (e.g. `agent-channels` disabled) -> Absent -> allowed.
+    assert_eq!(
+        crate::supervisor::inbox::policy(host.as_ref(), session),
+        PolicyState::Absent
+    );
+    assert!(crate::supervisor::inbox::report_allowed(
+        PolicyState::Absent
+    ));
+
+    // Corrupt JSON stored under CHANNEL_POLICY_KEY -> Corrupt -> fails closed.
+    host.bundle_storage()
+        .set_transient_state(
+            CHANNELS_BUNDLE_ID,
+            session,
+            CHANNEL_POLICY_KEY,
+            Some(serde_json::json!({"dm_child": "not-a-byte", "unexpected": 1})),
+        )
+        .unwrap();
+    assert_eq!(
+        crate::supervisor::inbox::policy(host.as_ref(), session),
+        PolicyState::Corrupt
+    );
+    assert!(!crate::supervisor::inbox::report_allowed(
+        PolicyState::Corrupt
+    ));
+
+    // Valid snapshot with report bit cleared -> Snapshot -> denied.
+    host.bundle_storage()
+        .set_transient_state(
+            CHANNELS_BUNDLE_ID,
+            session,
+            CHANNEL_POLICY_KEY,
+            Some(serde_json::json!({
+                "unit_leader": 0,
+                "unit_member": 0,
+                "dm_parent": 0,
+                "dm_child": 0,
+            })),
+        )
+        .unwrap();
+    let state = crate::supervisor::inbox::policy(host.as_ref(), session);
+    assert!(matches!(state, PolicyState::Snapshot(_)));
+    assert!(!crate::supervisor::inbox::report_allowed(state));
+}
+
+/// Per-member recovery isolation: when one recovered member fails to install
+/// during `start_recovered()`, remaining healthy recovered members STILL install
+/// AND the failed entry stays preserved in `recovered` for a later retry.
+#[tokio::test]
+async fn start_recovered_isolates_per_member_errors_and_preserves_pending_entries() {
+    use hya_runtime_abi::{HostError, HostSessionStore};
+
+    struct FailOneRoot {
+        inner: Arc<FakeHost>,
+        fail_root: SessionId,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl HostSessionStore for FailOneRoot {
+        async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
+            self.inner.session_exists(session).await
+        }
+        async fn read_events(
+            &self,
+            session: SessionId,
+            after_seq: Option<hya_proto::EventSeq>,
+            limit: Option<usize>,
+        ) -> Result<Vec<hya_proto::Envelope>, HostError> {
+            self.inner.read_events(session, after_seq, limit).await
+        }
+        async fn append_events(
+            &self,
+            session: SessionId,
+            claim: Option<hya_proto::ActorClaim>,
+            events: Vec<hya_proto::Event>,
+        ) -> Result<Vec<hya_proto::Envelope>, HostError> {
+            self.inner.append_events(session, claim, events).await
+        }
+        async fn append_extension_event(
+            &self,
+            session: SessionId,
+            bundle: &str,
+            kind: &str,
+            payload: serde_json::Value,
+            claim: Option<hya_proto::ActorClaim>,
+        ) -> Result<hya_proto::Envelope, HostError> {
+            self.inner
+                .append_extension_event(session, bundle, kind, payload, claim)
+                .await
+        }
+        async fn read_projection(
+            &self,
+            session: SessionId,
+        ) -> Result<Arc<hya_proto::Projection>, HostError> {
+            if session == self.fail_root && self.armed.load(Ordering::SeqCst) {
+                return Err(HostError::Storage(
+                    "injected read failure for root_a".into(),
+                ));
+            }
+            self.inner.read_projection(session).await
+        }
+        async fn read_extension_state(
+            &self,
+            session: SessionId,
+            bundle: &str,
+        ) -> Result<Option<serde_json::Value>, HostError> {
+            Ok(self
+                .read_projection(session)
+                .await?
+                .extensions
+                .get(bundle)
+                .cloned())
+        }
+        async fn session_metadata(
+            &self,
+            session: SessionId,
+        ) -> Result<Option<hya_runtime_abi::SessionSummaryMeta>, HostError> {
+            self.inner.session_metadata(session).await
+        }
+        async fn list_sessions(
+            &self,
+            filter: hya_runtime_abi::SessionListFilter,
+        ) -> Result<Vec<hya_runtime_abi::SessionSummaryMeta>, HostError> {
+            self.inner.list_sessions(filter).await
+        }
+        async fn append_batch(
+            &self,
+            batch: hya_runtime_abi::AppendBatch,
+        ) -> Result<hya_runtime_abi::AppendedBatch, HostError> {
+            self.inner.append_batch(batch).await
+        }
+        fn runtime_owner_id(&self) -> Option<hya_proto::OwnerRunId> {
+            self.inner.runtime_owner_id()
+        }
+    }
+
+    impl hya_runtime_abi::HostRuntime for FailOneRoot {
+        fn session_store(&self) -> &dyn HostSessionStore {
+            self
+        }
+        fn bundle_storage(&self) -> &dyn hya_runtime_abi::HostBundleStorage {
+            self.inner.bundle_storage()
+        }
+        fn turn_runner(&self) -> &dyn hya_runtime_abi::HostTurnRunner {
+            self.inner.turn_runner()
+        }
+        fn model_caller(&self) -> &dyn hya_runtime_abi::HostModelCaller {
+            self.inner.model_caller()
+        }
+        fn event_bus(&self) -> &dyn hya_runtime_abi::HostEventBus {
+            self.inner.event_bus()
+        }
+        fn catalog_reader(&self) -> &dyn hya_runtime_abi::HostCatalogReader {
+            self.inner.catalog_reader()
+        }
+        fn extension_registry(&self) -> &dyn hya_runtime_abi::HostExtensionRegistry {
+            self.inner.extension_registry()
+        }
+    }
+
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root_a = host.root("build");
+    let root_b = host.root("build");
+    let first = started(&host).await;
+    let member_a = first
+        .spawn_members(root_a, None, vec![spec("work a")])
+        .await
+        .unwrap()[0]
+        .clone();
+    let member_b = first
+        .spawn_members(root_b, None, vec![spec("work b")])
+        .await
+        .unwrap()[0]
+        .clone();
+    for m in [&member_a, &member_b] {
+        host.script(
+            m.session,
+            Script {
+                text: "idle".into(),
+                finish: FinishReason::Length,
+            },
+        );
+    }
+    host.until("both members idle", || {
+        team(&host, root_a)
+            .roster
+            .get(&member_a.handle)
+            .is_some_and(|e| e.status == RosterStatus::Idle)
+            && team(&host, root_b)
+                .roster
+                .get(&member_b.handle)
+                .is_some_and(|e| e.status == RosterStatus::Idle)
+    })
+    .await;
+    std::mem::forget(first);
+    host.restart();
+
+    let flaky = Arc::new(FailOneRoot {
+        inner: Arc::clone(&host),
+        fail_root: root_a,
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let second = crate::supervisor::Supervisor::new();
+    second
+        .start(
+            Arc::clone(&flaky) as Arc<dyn hya_runtime_abi::HostRuntime>,
+            crate::governor::SubagentLimits::default(),
+            1024,
+        )
+        .await
+        .unwrap();
+
+    // Inject transient failure on root_a during start_recovered().
+    flaky.armed.store(true, Ordering::SeqCst);
+    let first_try = second.runtime_restored().await;
+    assert!(first_try.is_err(), "root_a failure should be reported");
+    // Healthy member_b MUST already be installed despite root_a's failure!
+    assert!(
+        second.member_claim(member_b.session).is_some(),
+        "healthy member_b must still be installed when member_a fails"
+    );
+    assert!(
+        second.member_claim(member_a.session).is_none(),
+        "failed member_a is not installed yet"
+    );
+
+    // Clear fault and retry runtime_restored(): preserved member_a MUST install cleanly!
+    flaky.armed.store(false, Ordering::SeqCst);
+    let retry_count = second.runtime_restored().await.unwrap();
+    assert_eq!(retry_count, 1);
+    assert!(
+        second.member_claim(member_a.session).is_some(),
+        "preserved member_a must install on retry"
+    );
+
+    second.stop(FinishCause::Shutdown).await;
+}
