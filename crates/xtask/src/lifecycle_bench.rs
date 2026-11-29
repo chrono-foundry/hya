@@ -1,11 +1,172 @@
-//! Task lifecycle measurements and their baseline gate.
+//! Task lifecycle measurements through the real app composition, and their baseline gate.
 //!
-//! The sample drove the core resident supervisor, which CHR-43 moved into
-//! `hya/multi-agent`; until it is ported to the bundle (CHR-43 packet E),
-//! `lifecycle-bench` refuses to run instead of measuring nothing.
+//! `hya/multi-agent` and `hya/agent-channels` load from the libraries `cargo build-hya` builds,
+//! as in a product build; every lifecycle step is a tool call an offline scripted provider
+//! makes: the lead's `task` and `send`, the members' `read` and `report`.
 use anyhow::{Context, bail};
+use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
+use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
+use hya_engine::{AgentSpec, CreateSession, SessionEngine};
+use hya_proto::{AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId};
+use hya_provider::{
+    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
+    ProviderRouter,
+};
+use hya_store::{
+    SessionStore,
+    bench::{Counts, snapshot},
+};
+use hya_tool::PermissionModel;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+/// The handoff `hya/multi-agent` asks the model for when it archives a member.
+const HANDOFF: &str = "1. Goal\nAnswer\n2. Current state\nDone\n3. Files and code\nNone\n4. Decisions\nNone\n5. Pending tasks\nNone\n6. Next step\nnone";
+
+/// A provider request reached the bench's control point.
+enum Signal {
+    /// The lead's round after `task` or `send`.
+    Lead,
+    /// A member's work round (`read` plus a streamed answer), held by `work`.
+    Work,
+    /// A member's `report` round, held by `report`.
+    Report,
+}
+
+struct Script {
+    n: usize,
+    root: OnceLock<SessionId>,
+    calls: Mutex<HashMap<SessionId, usize>>,
+    work: Semaphore,
+    report: Semaphore,
+    signals: mpsc::UnboundedSender<Signal>,
+    /// Handles the lead's next round mails; set before `revive` is notified.
+    revive_handles: Mutex<Vec<String>>,
+    revive: Notify,
+}
+
+fn tool_round(calls: impl IntoIterator<Item = (&'static str, Value)>) -> Vec<FakeStep> {
+    let mut steps: Vec<FakeStep> = calls
+        .into_iter()
+        .map(|(name, input)| FakeStep::ToolCall {
+            name: name.into(),
+            input,
+        })
+        .collect();
+    steps.push(FakeStep::Finish(FinishReason::ToolCalls));
+    steps
+}
+
+impl Script {
+    fn signal(&self, signal: Signal) {
+        // The receiver lives until the measured phases end; later rounds are never awaited.
+        let _ = self.signals.send(signal);
+    }
+
+    async fn lead(&self, call: usize) -> Vec<FakeStep> {
+        if call == 0 {
+            let tasks = (0..self.n)
+                .map(|i| json!({"description": format!("worker {i:02}"), "prompt": "Read input.txt and answer.", "subagent_type": "bench-worker", "model": "fake"}))
+                .collect::<Vec<_>>();
+            return tool_round([("task", json!({ "tasks": tasks }))]);
+        }
+        self.signal(Signal::Lead);
+        if call > 1 {
+            std::future::pending::<()>().await;
+        }
+        self.revive.notified().await;
+        let handles = std::mem::take(
+            &mut *self
+                .revive_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        tool_round(handles.into_iter().map(|handle| {
+            (
+                "send",
+                json!({"channel": handle, "body": "Read input.txt and answer."}),
+            )
+        }))
+    }
+
+    async fn member(&self, call: usize) -> Result<Vec<FakeStep>, ProviderError> {
+        let work = call.is_multiple_of(2);
+        let (signal, gate) = if work {
+            (Signal::Work, &self.work)
+        } else {
+            (Signal::Report, &self.report)
+        };
+        self.signal(signal);
+        gate.acquire()
+            .await
+            .map_err(|e| ProviderError::Transport(e.to_string()))?
+            .forget();
+        Ok(if work {
+            let mut steps = vec![
+                FakeStep::Text("Measured ".into()),
+                FakeStep::Text("answer.".into()),
+            ];
+            steps.extend(tool_round([("read", json!({"path": "input.txt"}))]));
+            steps
+        } else {
+            tool_round([("report", json!({"result": "Measured answer."}))])
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Script {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
+        FakeProvider::scripted(vec![]).capabilities(model)
+    }
+    fn configured_identity_v1(&self) -> Option<Vec<u8>> {
+        Some(b"lifecycle-bench-v2".to_vec())
+    }
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        let steps = if request.tools.is_empty() {
+            vec![
+                FakeStep::Text(HANDOFF.into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ]
+        } else {
+            let call = {
+                let mut calls = self
+                    .calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let call = calls.entry(session).or_default();
+                *call += 1;
+                *call - 1
+            };
+            if self.root.get() == Some(&session) {
+                self.lead(call).await
+            } else {
+                self.member(call).await?
+            }
+        };
+        Ok(Box::pin(futures::stream::iter(
+            FakeProvider::materialize(&steps, session, message)
+                .into_iter()
+                .map(Ok),
+        )))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Row {
@@ -16,8 +177,244 @@ struct Row {
     wall_ms: f64,
     counts: BTreeMap<String, u64>,
 }
+fn row(scenario: &str, n: usize, phase: &str, start: Instant, before: Counts) -> Row {
+    let after = snapshot();
+    Row {
+        scenario: scenario.into(),
+        n,
+        phase: phase.into(),
+        wall_ms: start.elapsed().as_secs_f64() * 1000.,
+        counts: BTreeMap::from([
+            ("statements".into(), after.statements - before.statements),
+            (
+                "transactions".into(),
+                after.transactions - before.transactions,
+            ),
+            ("events".into(), after.events - before.events),
+            ("bytes".into(), after.bytes - before.bytes),
+            (
+                "projection_clones".into(),
+                after.projection_clones - before.projection_clones,
+            ),
+            (
+                "projection_clone_bytes".into(),
+                after.projection_clone_bytes - before.projection_clone_bytes,
+            ),
+            (
+                "mail_clone_bytes".into(),
+                after.mail_clone_bytes - before.mail_clone_bytes,
+            ),
+        ]),
+    }
+}
 fn sample(n: usize) -> anyhow::Result<Vec<Row>> {
-    bail!("lifecycle-bench (N={n}) has no sample: it is being ported to hya/multi-agent")
+    let dir = std::env::temp_dir().join(format!("hya-lifecycle-{}", SessionId::new()));
+    std::fs::create_dir(&dir)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(sample_in(n, &dir));
+    drop(runtime);
+    std::fs::remove_dir_all(&dir)?;
+    result
+}
+
+/// Publish the enabled first-party catalog plus a lead that may spawn `bench-worker`.
+fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
+    use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
+    let packages = [
+        ("bench-root", "main", "    can_spawn: [bench-worker]\n"),
+        ("bench-worker", "subagent", ""),
+    ]
+    .into_iter()
+    .map(|(id, role, extra)| {
+        hya_bundle::prepare_package(BundleSource::new(
+            format!("hya/{id}"),
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    format!("schema_version: 2\nkind: Bundle\nidentity:\n  id: hya/{id}\n  version: 0.0.0\n  publisher: hya\nagents:\n  - id: {id}\n    role: {role}\n    prompt: prompt.md\n{extra}").into_bytes(),
+                ),
+                SourceFile::new("prompt.md", b"Complete the task.".to_vec()),
+            ],
+        ))
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    let binding = engine.bind_runtime(dir)?;
+    let mut verified = binding
+        .bundle_catalog()
+        .bundles()
+        .iter()
+        .map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id))
+        .collect::<Result<Vec<_>, _>>()?;
+    verified.extend(packages.iter());
+    let catalog = BundleCatalog::from_verified_catalogs(&verified)?;
+    engine
+        .runtime_registry()
+        .publish_catalog(Arc::new(hya_engine::AgentCatalog::new(Arc::new(catalog))?))?;
+    Ok(())
+}
+
+/// What a phase has observed so far: control points reached and bus facts.
+#[derive(Default)]
+struct Tally {
+    lead: usize,
+    work: usize,
+    report: usize,
+    text_chunks: usize,
+    archived: BTreeSet<String>,
+}
+
+struct Observer {
+    root: SessionId,
+    signals: mpsc::UnboundedReceiver<Signal>,
+    events: broadcast::Receiver<Envelope>,
+}
+
+impl Observer {
+    /// Fold signals and bus events into a fresh tally until `done`; any tool error fails.
+    async fn until(&mut self, done: impl Fn(&Tally) -> bool) -> anyhow::Result<Tally> {
+        let mut tally = Tally::default();
+        while !done(&tally) {
+            tokio::select! {
+                signal = self.signals.recv() => match signal.context("provider dropped")? {
+                    Signal::Lead => tally.lead += 1,
+                    Signal::Work => tally.work += 1,
+                    Signal::Report => tally.report += 1,
+                },
+                envelope = self.events.recv() => match envelope?.event {
+                    Event::TextDelta { session, .. } if session != self.root => tally.text_chunks += 1,
+                    Event::ToolError { message_text, .. } => bail!("tool failed: {message_text}"),
+                    Event::Extension { bundle, kind, payload, .. }
+                        if bundle == "hya/multi-agent" && kind == "agent_archived" =>
+                    {
+                        let handle = payload["handle"].as_str().context("agent_archived handle")?;
+                        tally.archived.insert(handle.to_owned());
+                    }
+                    _ => {}
+                },
+            }
+        }
+        Ok(tally)
+    }
+}
+
+async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
+    std::fs::write(dir.join("input.txt"), "benchmark input\n")?;
+    let store =
+        SessionStore::connect(dir.join("events.db").to_str().context("database path")?).await?;
+    let (signals, signal_rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(Script {
+        n,
+        root: OnceLock::new(),
+        calls: Mutex::new(HashMap::new()),
+        work: Semaphore::new(0),
+        report: Semaphore::new(0),
+        signals,
+        revive_handles: Mutex::new(Vec::new()),
+        revive: Notify::new(),
+    });
+    let agent = AgentSpec {
+        name: AgentName::new("bench-root"),
+        model: ModelRef::new("fake"),
+        system_prompt: "Benchmark".into(),
+        workdir: dir.into(),
+        reasoning: None,
+    };
+    let mut settings = EngineSettings::default();
+    settings.set_builtin_bundles(BuiltinBundleSelection {
+        profile: BuiltinBundleProfile::Bare,
+        enable: vec!["hya/multi-agent".into(), "hya/agent-channels".into()],
+        disable: Vec::new(),
+    });
+    // `--pure`: no installed bundles, plugins, or skill directories of this machine.
+    let mut built = build_session_engine_pure(
+        store,
+        ProviderRouter::new().with(provider.clone()),
+        &agent,
+        BTreeMap::new(),
+        Vec::new(),
+        (
+            InvocationPolicy::default().with_model(PermissionModel::Danger),
+            settings,
+        ),
+    )
+    .await?;
+    let engine = built.engine();
+    publish_agents(&engine, dir)?;
+    let root = engine
+        .create(CreateSession {
+            parent: None,
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir: dir.to_string_lossy().into(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await?;
+    provider
+        .root
+        .set(root)
+        .map_err(|_| anyhow::anyhow!("root session set twice"))?;
+    hya_store::bench::warm(engine.store()).await?;
+    let mut observer = Observer {
+        root,
+        signals: signal_rx,
+        events: engine.bus().subscribe(),
+    };
+    let cancel = CancellationToken::new();
+    let lead_engine = engine.clone();
+    let lead_cancel = cancel.clone();
+    let mut rows = vec![];
+    let before = snapshot();
+    let start = Instant::now();
+    let lead = tokio::spawn(async move { lead_engine.run_turn(root, &agent, lead_cancel).await });
+    let measured = async {
+        observer.until(|t| t.work == n && t.lead == 1).await?;
+        rows.push(row("A", n, "spawn", start, before));
+        let mut handles = BTreeSet::new();
+        for scenario in ["A", "B"] {
+            if scenario == "B" {
+                let before = snapshot();
+                let start = Instant::now();
+                *provider
+                    .revive_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    handles.iter().cloned().collect();
+                provider.revive.notify_one();
+                observer.until(|t| t.work == n && t.lead == 1).await?;
+                rows.push(row(scenario, n, "revive", start, before));
+            }
+            let before = snapshot();
+            let start = Instant::now();
+            provider.work.add_permits(n);
+            let tally = observer.until(|t| t.report == n).await?;
+            rows.push(row(scenario, n, "work", start, before));
+            anyhow::ensure!(
+                tally.text_chunks == 2 * n,
+                "expected two streamed text chunks per member, got {}",
+                tally.text_chunks
+            );
+            let before = snapshot();
+            let start = Instant::now();
+            // One report at a time: `hya/multi-agent` orphans a member whose archive loses the
+            // root-log compare-and-swap to a concurrent archive ("terminal transition failed").
+            handles.clear();
+            for _ in 0..n {
+                provider.report.add_permits(1);
+                handles.append(&mut observer.until(|t| t.archived.len() == 1).await?.archived);
+            }
+            rows.push(row(scenario, n, "report+archive", start, before));
+        }
+        anyhow::Ok(())
+    };
+    let result = tokio::time::timeout(Duration::from_secs(120), measured).await;
+    cancel.cancel();
+    let _ = lead.await;
+    built.shutdown().await?;
+    result.context("lifecycle sample timed out")??;
+    Ok(rows)
 }
 
 pub fn run(args: Vec<String>) -> anyhow::Result<()> {
@@ -30,6 +427,13 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
             "--check" => baseline = Some(args.next().context("--check requires path")?),
             _ => bail!("usage: lifecycle-bench [--json] [--check baseline.json]"),
         }
+    }
+    // Counts must not depend on this machine's config, nor on random handle names.
+    let config = tempfile::tempdir()?;
+    // SAFETY: no other thread exists yet; every sample starts its runtime afterwards.
+    unsafe {
+        std::env::set_var("XDG_CONFIG_HOME", config.path());
+        std::env::set_var("HYA_HANDLE_SEED", "0");
     }
     let mut rows = vec![];
     for n in [1, 16, 64] {
@@ -71,7 +475,7 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A spawned member's first wake starts before `spawn_batch` returns, so its reads fall on either
+/// A spawned member's first wake starts before `task` returns, so its reads fall on either
 /// side of the spawn/work boundary. Only the sum is stable: it is checked on the work row.
 fn merge_spawn_statements(rows: &mut [Row]) {
     for i in 1..rows.len() {

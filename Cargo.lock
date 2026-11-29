@@ -5136,8 +5136,15 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "futures",
+ "hya-app",
  "hya-bundle",
+ "hya-engine",
  "hya-proto",
+ "hya-provider",
+ "hya-store",
+ "hya-tool",
  "hya-version",
  "pbjson-build",
  "proc-macro2",
@@ -5149,6 +5156,8 @@ dependencies = [
  "serde_norway",
  "syn 2.0.119",
  "tempfile",
+ "tokio",
+ "tokio-util",
  "toml",
  "tonic-build",
 ]
