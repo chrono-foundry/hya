@@ -34,7 +34,6 @@ pub mod effort;
 pub mod engine;
 /// Plugin/host hook dispatch contract and native payload types.
 pub mod hooks;
-pub(crate) mod project_activity;
 
 /// Session permission modes (`manual`, `yolo`, bundle-declared approvers).
 pub mod permission_mode;

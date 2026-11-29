@@ -289,7 +289,7 @@ impl HostSessionStore for EngineHostRuntime {
             model: s.model.clone(),
             workdir: s.workdir.clone(),
             title: s.title.clone(),
-            project: None,
+            project: s.project,
             archived: false,
             metadata: Value::Null,
             event_count: projection.last_seq,

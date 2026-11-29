@@ -522,9 +522,7 @@ impl SessionEngine {
                     match authorized {
                         Ok(permission) => {
                             let roster = agent_roster(binding, agent.name.as_str())?;
-                            let mut extensions = hya_tool::ExtensionPlanes::new()
-                                .with(self.project_activity.for_session(session))
-                                .with(roster);
+                            let mut extensions = hya_tool::ExtensionPlanes::new().with(roster);
                             if let Some(parent) = parent_session {
                                 extensions.insert(hya_tool::ParentSession(parent));
                             }

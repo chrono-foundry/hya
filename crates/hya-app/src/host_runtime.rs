@@ -17,7 +17,8 @@ use hya_engine::{
 };
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
-    OwnerRunId, PartProjection, Projection, Role, SessionId, SessionKind, TokenUsage,
+    OwnerRunId, PartProjection, ProjectChanges, ProjectId, ProjectSessionChange, Projection, Role,
+    SessionId, SessionKind, TokenUsage,
 };
 use hya_provider::{CompletionRequest, ProviderRouter, ReasoningEffort};
 use hya_runtime_abi::{
@@ -635,11 +636,41 @@ impl HostSessionStore for AppHostRuntime {
             model: projection.session.model.clone(),
             workdir: projection.session.workdir.clone(),
             title: projection.session.title.clone(),
-            project: None,
+            project: projection.session.project,
             archived: projection.session.archived.is_some(),
             metadata: Value::Null,
             event_count: projection.last_seq,
         }))
+    }
+
+    async fn project_changes(
+        &self,
+        project: ProjectId,
+        since_ms: i64,
+        limit: usize,
+        exclude: Option<SessionId>,
+    ) -> Result<ProjectChanges, HostError> {
+        self.on_host(async move {
+            let storage = |error: hya_store::StoreError| HostError::Storage(error.to_string());
+            let sessions = self
+                .store
+                .list_sessions_in_since(project, since_ms, limit, exclude)
+                .await
+                .map_err(storage)?
+                .into_iter()
+                .map(|row| ProjectSessionChange {
+                    session: row.session,
+                    updated_ms: row.updated_millis,
+                })
+                .collect();
+            let files = self
+                .store
+                .project_file_changes(project, since_ms, limit, exclude)
+                .await
+                .map_err(storage)?;
+            Ok(ProjectChanges { sessions, files })
+        })
+        .await
     }
 
     async fn list_sessions(

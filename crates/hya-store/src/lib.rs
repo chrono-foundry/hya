@@ -92,19 +92,6 @@ pub struct SessionInfo {
     /// Number of rows in `event_log` for this session.
     pub events: u64,
 }
-/// One durable file activity row extracted from a `FilesChanged` event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectActivityFile {
-    /// Changed path.
-    pub path: String,
-    /// Session that changed it.
-    pub session: SessionId,
-    /// Event timestamp.
-    pub changed_millis: i64,
-    /// Whether the path was absent before the change.
-    pub created: bool,
-}
-
 impl SessionStore {
     /// Set how many newly folded events make a projection read persist a
     /// durable snapshot (default 1024; `0` is treated as `1`, a snapshot on
@@ -873,13 +860,13 @@ impl SessionStore {
     /// One bounded query over `files_changed` rows: no projection replay. The
     /// change time is the event's append timestamp; `created` is true when the
     /// path did not exist before that change.
-    pub async fn project_activity_files(
+    pub async fn project_file_changes(
         &self,
         project: ProjectId,
         since_millis: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<Vec<ProjectActivityFile>, StoreError> {
+    ) -> Result<Vec<hya_proto::ProjectFileChange>, StoreError> {
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = sqlx::query(
             "SELECT session_id, ts, path, before_kind FROM ( \
@@ -911,10 +898,10 @@ impl SessionStore {
             let key: Vec<u8> = row.try_get("session_id")?;
             let session = decode_session_key(&key)?;
             let before_kind: Option<String> = row.try_get("before_kind")?;
-            out.push(ProjectActivityFile {
+            out.push(hya_proto::ProjectFileChange {
                 path: row.try_get("path")?,
                 session,
-                changed_millis: row.try_get("ts")?,
+                changed_ms: row.try_get("ts")?,
                 created: before_kind.as_deref() == Some("absent"),
             });
         }

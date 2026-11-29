@@ -151,9 +151,8 @@ impl TurnToolGate<'_> {
                     };
                     let result = match authorized {
                         Ok(permission) => {
-                            let mut extensions = hya_tool::ExtensionPlanes::new()
-                                .with(engine.project_activity.for_session(session))
-                                .with(agents.clone());
+                            let mut extensions =
+                                hya_tool::ExtensionPlanes::new().with(agents.clone());
                             if let Some(parent) = parent_session {
                                 extensions.insert(hya_tool::ParentSession(parent));
                             }
