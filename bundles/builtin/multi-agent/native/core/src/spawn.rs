@@ -370,10 +370,7 @@ impl Tool for TaskTool {
         let (batch, command, mut members) = parse_members(input)?;
         for member in &members {
             ctx.permission
-                .assert(
-                    Action::Task,
-                    Resource::Subagent(member.subagent_type.clone()),
-                )
+                .assert(Action::Task, Resource::Agent(member.subagent_type.clone()))
                 .await?;
         }
         let host = self
@@ -595,4 +592,41 @@ fn render_single(result: TaskResult) -> Value {
             result.session, model_attr, state, tag, result.summary, tag
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HANDLE_PREFIX_MAX_LEN, sanitize_handle_prefix};
+
+    /// Ported from `crates/hya-tool/src/spawn.rs`.
+    #[test]
+    fn sanitized_prefixes_are_always_valid() {
+        for raw in [
+            "hya-implementer",
+            "Dev Team/X",
+            "__",
+            "",
+            "acme/scout",
+            "Acme_Scout.v2",
+            "dév",
+            &"long-".repeat(20),
+        ] {
+            let prefix = sanitize_handle_prefix(raw);
+            assert!(
+                !prefix.is_empty()
+                    && prefix.len() <= HANDLE_PREFIX_MAX_LEN
+                    && prefix.bytes().all(|byte| byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'-')
+                    && !prefix.starts_with('-')
+                    && !prefix.ends_with('-')
+                    && !prefix.contains("--"),
+                "{raw:?} → {prefix:?}"
+            );
+        }
+        assert_eq!(sanitize_handle_prefix("Acme_Scout.v2"), "acme-scout-v2");
+        assert_eq!(sanitize_handle_prefix("hya-implementer"), "hya-implementer");
+        assert_eq!(sanitize_handle_prefix("Dev Team/X"), "dev-team-x");
+        assert_eq!(sanitize_handle_prefix("__"), "agent");
+    }
 }

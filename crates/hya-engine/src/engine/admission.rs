@@ -1,56 +1,13 @@
 use std::sync::Arc;
 
-use hya_proto::{
-    ActorClaim, AgentName, Envelope, Event, FinishReason, MessageId, PartId, Role, SessionId,
-};
-use hya_runtime_abi::{
-    HookPoint, HostError, NativeHook, NativeTurnAdmitInput, NativeTurnAdmitOutcome,
-};
+use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId};
+use hya_runtime_abi::{HookPoint, HostError, NativeTurnAdmitInput};
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use crate::error::CoreError;
 use crate::hooks::{NativeCommandBeforeInput, NativeMessageUserBeforeInput, activation_hook_for};
-use crate::store_bridge::{
-    RecoveredActorClaim, RecoveredResidentWork, ResidentArchive, ResidentArchiveOwner,
-    SessionStoreExt as _,
-};
 use crate::{HookChain, TurnBinding};
-
-// Keep the external-entry restriction until its bundle owns admission.
-struct ExternalTurnGuard(Vec<Envelope>);
-
-#[async_trait::async_trait]
-impl NativeHook for ExternalTurnGuard {
-    fn id(&self) -> &str {
-        "external-turn-guard"
-    }
-
-    fn hook_points(&self) -> &[HookPoint] {
-        &[HookPoint::TurnAdmit]
-    }
-
-    async fn turn_admit(
-        &self,
-        input: NativeTurnAdmitInput,
-    ) -> Result<NativeTurnAdmitOutcome, HostError> {
-        // Registration survives archive and revival.
-        if self.0.iter().any(|envelope| {
-            matches!(
-                hya_tool::extension::ExtensionEvent::from_event(&envelope.event),
-                Some(hya_tool::extension::ExtensionEvent::AgentRegistered {
-                    agent_session, ..
-                }) if agent_session == input.session
-            )
-        }) {
-            return Ok(NativeTurnAdmitOutcome::Refuse {
-                reason: "this subagent's episodes own its turns; steer this subagent with mail"
-                    .into(),
-            });
-        }
-        Ok(NativeTurnAdmitOutcome::Admit)
-    }
-}
 
 fn map_admission_error(error: HostError) -> CoreError {
     match error {
@@ -158,116 +115,40 @@ impl SessionEngine {
             .command_execute_before(input)
             .await
     }
-    pub(crate) async fn recover_resident_actor_durable(
-        &self,
-        recovered: &RecoveredActorClaim,
-        root: SessionId,
-        handle: &str,
-    ) -> Result<RecoveredResidentWork, CoreError> {
-        let outcome = self
-            .store
-            .recover_resident_actor(recovered, root, handle)
-            .await?;
-        for envelope in outcome.envelopes {
-            self.publish_envelope(envelope);
-        }
-        Ok(outcome.work)
-    }
-
-    /// Root teardown requests episode-owned endings, then reconciles orphans.
-    /// No failure reports are mailed to parents during teardown.
-    pub async fn force_archive_team(&self, root: SessionId) -> Result<(), CoreError> {
-        if let Some(supervisor) = self.archive_reviver() {
-            return supervisor.teardown_root(root).await;
-        }
-        // Without a supervisor there can be no in-memory episode. The store's
-        // runtime-owner check remains authoritative for orphan Takeover.
-        let projection = self.read_projection_shared(root).await?;
-        let mut members = hya_tool::extension::team_projection(&projection)
-            .roster
-            .iter()
-            .filter(|(path, _)| path.as_str() != hya_proto::ROOT_HANDLE)
-            .map(|(path, entry)| (path.clone(), entry.session))
-            .collect::<Vec<_>>();
-        drop(projection);
-        members.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
-        for (handle, member) in members {
-            let handoff = self.degraded_terminal_handoff(member).await;
-            let (_, envelopes) = self
-                .store
-                .finalize_resident_archive(
-                    ResidentArchiveOwner::Takeover,
-                    root,
-                    &handle,
-                    ResidentArchive {
-                        actor: member,
-                        generation: handoff.generation,
-                        doc: handoff.doc,
-                        degraded: handoff.degraded,
-                        reason: hya_tool::ArchiveReason::RootTeardown,
-                        note: "root turn teardown".into(),
-                        member_status: hya_proto::MemberRunStatus::Cancelled,
-                        report: None,
-                        check_gate: false,
-                        expected_work: None,
-                    },
-                )
-                .await?;
-            self.publish_resident_finalization(envelopes);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn publish_resident_finalization(&self, envelopes: Vec<Envelope>) {
-        for envelope in envelopes {
-            self.publish_envelope(envelope);
-        }
-    }
-
-    /// Close this episode's straggler before its owner drops the turn future.
-    pub(crate) async fn close_harness_turn(
-        &self,
-        claim: Option<&ActorClaim>,
-        session: SessionId,
-        cause: hya_proto::FinishCause,
-    ) -> Result<(), CoreError> {
-        if let Some(message) = self.turn_gate.message(session) {
-            self.close_turn_message(
-                claim,
-                session,
-                message,
-                FinishReason::Cancelled,
-                Some(cause),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// Refuse client turns and execution-state edits on registered team members.
-    /// Member episodes are controlled through mail, including after archival.
+    /// Let the `turn.admit` hooks refuse a client turn or execution-state
+    /// edit on a child session (input without an actor claim).
     ///
     /// # Errors
-    /// [`CoreError::Invalid`] with mail guidance for a team member; store failures.
+    /// [`CoreError::Invalid`] with a hook's refusal; store failures.
     pub async fn ensure_external_turn_allowed(&self, session: SessionId) -> Result<(), CoreError> {
         let (root, depth) = self.session_lineage(session).await?;
-        if depth > 0 {
-            let guard: Arc<dyn NativeHook> = Arc::new(ExternalTurnGuard(self.replay(root).await?));
-            let agent = self
-                .store
-                .with_projection(session, |projection| projection.session.agent.clone())
-                .await?;
-            HookChain::of_hooks([guard])
-                .turn_admit(NativeTurnAdmitInput {
-                    session,
-                    root,
-                    agent,
-                    actor_claim: None,
-                })
-                .await
-                .map_err(map_admission_error)?;
+        if depth == 0 {
+            return Ok(());
         }
+        let hooks = self.turn_admit_hooks(session);
+        if !hooks.handles(HookPoint::TurnAdmit) {
+            return Ok(());
+        }
+        let agent = self
+            .store
+            .with_projection(session, |projection| projection.session.agent.clone())
+            .await?;
+        hooks
+            .turn_admit(NativeTurnAdmitInput {
+                session,
+                root,
+                agent,
+                actor_claim: None,
+            })
+            .await
+            .map_err(map_admission_error)?;
         Ok(())
+    }
+
+    fn turn_admit_hooks(&self, session: SessionId) -> HookChain {
+        let global = self.global_hooks();
+        let scoped = activation_hook_for(session);
+        HookChain::concat([Some(&global), scoped.as_deref()].into_iter().flatten())
     }
 
     pub(super) async fn apply_turn_admission_hooks(
@@ -277,9 +158,7 @@ impl SessionEngine {
         claim: Option<&ActorClaim>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
-        let global = self.global_hooks();
-        let scoped = activation_hook_for(session);
-        let hooks = HookChain::concat([Some(&global), scoped.as_deref()].into_iter().flatten());
+        let hooks = self.turn_admit_hooks(session);
         if !hooks.handles(HookPoint::TurnAdmit) {
             return Ok(());
         }
@@ -466,9 +345,6 @@ impl SessionEngine {
         crate::attachments::validate_prompt_attachments(&mut attachments)
             .map_err(|error| CoreError::Invalid(error.to_string()))?;
         let (binding, stable_id) = self.admission_binding(session).await?;
-        let channel_policy = crate::channel_policy::from_binding(&binding)
-            .map_err(CoreError::bundle)?
-            .snapshot_for(&stable_id);
         let text = self
             .user_text_after_hooks(&binding, &stable_id, session, text)
             .await;
@@ -530,7 +406,6 @@ impl SessionEngine {
         for envelope in envelopes {
             self.publish_envelope(envelope);
         }
-        self.update_session_channel_policy(session, channel_policy);
         Ok(message)
     }
 
@@ -543,9 +418,6 @@ impl SessionEngine {
         binding: &TurnBinding,
         stable_id: &str,
     ) -> Result<MessageId, CoreError> {
-        let channel_policy = crate::channel_policy::from_binding(binding)
-            .map_err(CoreError::bundle)?
-            .snapshot_for(stable_id);
         let text = self
             .user_text_after_hooks(binding, stable_id, session, text)
             .await;
@@ -588,7 +460,6 @@ impl SessionEngine {
             ],
         )
         .await?;
-        self.update_session_channel_policy(session, channel_policy);
         Ok(message)
     }
 
@@ -690,6 +561,7 @@ mod tests {
 
     use super::*;
     use crate::{CreateSession, EventBus};
+    use hya_runtime_abi::{NativeHook, NativeTurnAdmitOutcome};
 
     struct TestAdmissionHook {
         outcome: std::sync::Mutex<Option<NativeTurnAdmitOutcome>>,

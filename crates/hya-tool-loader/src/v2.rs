@@ -20,19 +20,18 @@ use hya_context::rewrite::Rewriter;
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_runtime_abi::{
     AbiDigestFn, AbiError, DriverReport, DriverRequest, HookPoint, HostError, HostRuntime,
-    NativeAgentSpawnInput, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
-    NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
-    NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
-    NativeDriver, NativeHeadlessRunInput, NativeHook, NativeMessageUserBeforeInput,
-    NativeModelFallbackInput, NativePermissionApproveInput, NativePluginContext,
-    NativeRegistrations, NativeService, NativeSessionCloseInput, NativeSessionLifecycleInput,
-    NativeSessionRestoreInput, NativeStreamPermit, NativeStreamPermitInput,
-    NativeTextCompleteInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
-    NativeToolBeforeOutcome, NativeTurnAdmitInput, NativeTurnAdmitOutcome, NativeTurnStopInput,
-    RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2, SYMBOL_SHARE_DEADLINE_V2,
-    SYMBOL_WITH_RUNTIME_V2, ServiceHealth, ShareDeadlineFn, ToolVisibilityInput,
-    ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler, abi_digest_v2,
-    deadline_cell_v2,
+    NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply, NativeBundleApiRequest,
+    NativeChatParamsInput, NativeCommandBeforeInput, NativeCompactionAfterInput,
+    NativeCompactionBeforeInput, NativeCompactionDecision, NativeDriver, NativeHeadlessRunInput,
+    NativeHook, NativeMessageUserBeforeInput, NativeModelFallbackInput,
+    NativePermissionApproveInput, NativePluginContext, NativeRegistrations, NativeService,
+    NativeSessionCloseInput, NativeSessionLifecycleInput, NativeSessionRestoreInput,
+    NativeStreamPermit, NativeStreamPermitInput, NativeTextCompleteInput, NativeToolAfterInput,
+    NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeTurnAdmitInput,
+    NativeTurnAdmitOutcome, NativeTurnStopInput, RegisterV2Fn, SYMBOL_ABI_V2, SYMBOL_REGISTER_V2,
+    SYMBOL_SHARE_DEADLINE_V2, SYMBOL_WITH_RUNTIME_V2, ServiceHealth, ShareDeadlineFn,
+    ToolVisibilityInput, ToolVisibilityOutcome, UriContent, UriResolveCtx, UriSchemaHandler,
+    abi_digest_v2, deadline_cell_v2,
 };
 use hya_tool::{Action, Decision, Resource, Tool};
 use serde_json::Value;
@@ -216,10 +215,6 @@ impl NativeHook for NativeHookAdapter {
 
     async fn session_end(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
         poll_host_result(self.inner.session_end(input), self.with_runtime).await
-    }
-
-    async fn agent_spawn(&self, input: NativeAgentSpawnInput) -> Result<(), HostError> {
-        poll_host_result(self.inner.agent_spawn(input), self.with_runtime).await
     }
 
     async fn command_execute_before(

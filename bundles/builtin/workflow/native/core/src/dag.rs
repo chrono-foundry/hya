@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use hya_proto::{ActorClaim, AgentName, ModelRef, SessionId};
 use hya_runtime_abi::{
-    HostError, HostRuntime, ManagedMemberActivateRequest, ManagedMemberActivationStatus,
-    ManagedMemberHandle, ManagedMemberSpawnRequest, ModelRouteEntry, ResolvedModelRoute,
-    TurnRouteFailureClass, TurnRouteOutcome,
+    HostError, HostRuntime, ModelRouteEntry, ResolvedModelRoute, TurnRouteFailureClass,
+    TurnRouteOutcome,
 };
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +24,7 @@ use crate::model::{
     WorkflowStageStatus,
 };
 use crate::reducer::extension_event_parts;
+use members::{ActivationStatus, Member, MemberActivation, MemberSpawn};
 
 /// Terminal status of one workflow stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -163,8 +163,8 @@ impl PreparedWorkflowRun {
         let plan = workflow.plan();
         let name = workflow.definition().name();
         let mut reports: Vec<StageReport> = plan.stages().iter().map(pending_report).collect();
-        let mut actors: BTreeMap<String, ManagedMemberHandle> = BTreeMap::new();
-        let mut registered: Vec<ManagedMemberHandle> = Vec::new();
+        let mut actors: BTreeMap<String, Member> = BTreeMap::new();
+        let mut registered: Vec<Member> = Vec::new();
         let run_cancel = cancel.child_token();
         let mut running = tokio::task::JoinSet::new();
 
@@ -260,14 +260,13 @@ impl PreparedWorkflowRun {
                             };
                             let spawned = members::spawn(
                                 runtime.as_ref(),
-                                ManagedMemberSpawnRequest {
+                                MemberSpawn {
                                     parent: lead,
                                     caller: caller.clone(),
                                     agent: AgentName::new(stage.agent()),
                                     label,
                                     route: worker_routes[index].clone(),
                                     system_context: Some(rendered.system_context().to_string()),
-                                    actor_claim,
                                 },
                             )
                             .await
@@ -704,7 +703,7 @@ async fn activate_stage(
     runtime: &dyn HostRuntime,
     lead: SessionId,
     stage: &WorkflowStage,
-    member: &ManagedMemberHandle,
+    member: &Member,
     directive: String,
     system_context: String,
     route: Option<ResolvedModelRoute>,
@@ -723,14 +722,12 @@ async fn activate_stage(
     }
     let outcome = members::activate(
         runtime,
-        ManagedMemberActivateRequest {
+        MemberActivation {
             parent: lead,
             member: member.clone(),
-            agent: AgentName::new(stage.agent()),
             directive,
             system_context,
             route,
-            actor_claim,
         },
         cancel,
     )
@@ -752,9 +749,9 @@ async fn activate_stage(
                 .await?;
             }
             let status = match outcome.status {
-                ManagedMemberActivationStatus::Done => StageStatus::Done,
-                ManagedMemberActivationStatus::Failed => StageStatus::Failed,
-                ManagedMemberActivationStatus::Cancelled => StageStatus::Cancelled,
+                ActivationStatus::Done => StageStatus::Done,
+                ActivationStatus::Failed => StageStatus::Failed,
+                ActivationStatus::Cancelled => StageStatus::Cancelled,
             };
             let output = if status == StageStatus::Cancelled && outcome.output_text.is_empty() {
                 "Workflow activation cancelled".to_string()
@@ -800,7 +797,7 @@ async fn drive_loop_stage(
     directive: &str,
     system_context: &str,
     verification_condition: &str,
-    worker: &ManagedMemberHandle,
+    worker: &Member,
     worker_route: Option<ResolvedModelRoute>,
     verifier_route: Option<ResolvedModelRoute>,
     mut report: StageReport,
@@ -839,14 +836,12 @@ async fn drive_loop_stage(
             }
             let worker_outcome = members::activate(
                 runtime,
-                ManagedMemberActivateRequest {
+                MemberActivation {
                     parent: lead,
                     member: worker.clone(),
-                    agent: AgentName::new(stage.agent()),
                     directive: next_directive.clone(),
                     system_context: system_context.to_string(),
                     route: worker_route.clone(),
-                    actor_claim,
                 },
                 cancel.clone(),
             )
@@ -866,15 +861,15 @@ async fn drive_loop_stage(
                 .await?;
             }
             match worker_outcome.status {
-                ManagedMemberActivationStatus::Done => {
+                ActivationStatus::Done => {
                     latest_output = worker_outcome.output_text;
                 }
-                ManagedMemberActivationStatus::Cancelled => {
+                ActivationStatus::Cancelled => {
                     report.status = StageStatus::Cancelled;
                     report.output = format!("{}\n\n[loop cancelled]", clamp(latest_output));
                     return Ok(report);
                 }
-                ManagedMemberActivationStatus::Failed => {
+                ActivationStatus::Failed => {
                     report.status = StageStatus::Failed;
                     report.output = clamp(worker_outcome.output_text);
                     return Ok(report);
@@ -890,14 +885,13 @@ async fn drive_loop_stage(
         }
         let verifier_handle = members::spawn(
             runtime,
-            ManagedMemberSpawnRequest {
+            MemberSpawn {
                 parent: lead,
                 caller: caller.clone(),
                 agent: AgentName::new(verify.agent()),
                 label: format!("{label} verify"),
                 route: verifier_route.clone(),
                 system_context: Some(system_context.to_string()),
-                actor_claim,
             },
         )
         .await
@@ -929,14 +923,12 @@ async fn drive_loop_stage(
             );
             let outcome = members::activate(
                 runtime,
-                ManagedMemberActivateRequest {
+                MemberActivation {
                     parent: lead,
                     member: verifier_handle.clone(),
-                    agent: AgentName::new(verify.agent()),
                     directive: judge_directive,
                     system_context: system_context.to_string(),
                     route: verifier_route.clone(),
-                    actor_claim,
                 },
                 cancel.clone(),
             )
@@ -963,17 +955,17 @@ async fn drive_loop_stage(
 
         let verifier_outcome = verifier_result?;
         match verifier_outcome.status {
-            ManagedMemberActivationStatus::Cancelled => {
+            ActivationStatus::Cancelled => {
                 report.status = StageStatus::Cancelled;
                 report.output = format!("{}\n\n[loop cancelled]", clamp(latest_output));
                 return Ok(report);
             }
-            ManagedMemberActivationStatus::Failed => {
+            ActivationStatus::Failed => {
                 report.status = StageStatus::Failed;
                 report.output = clamp(verifier_outcome.output_text);
                 return Ok(report);
             }
-            ManagedMemberActivationStatus::Done => {}
+            ActivationStatus::Done => {}
         }
 
         let verdict = parse_verdict(&verifier_outcome.output_text);
@@ -1140,15 +1132,62 @@ pub(crate) mod members {
 
     use hya_bundle::ApiMethod;
     use hya_proto::SessionId;
+    use hya_proto::{AgentName, MemberId};
     use hya_runtime_abi::{
-        BundleApiInvocation, HostError, HostRuntime, ManagedMemberActivateRequest,
-        ManagedMemberActivationOutcome, ManagedMemberActivationStatus, ManagedMemberHandle,
-        ManagedMemberSpawnRequest,
+        BundleApiInvocation, HostError, HostRuntime, ResolvedModelRoute, TurnRouteOutcome,
     };
+    use serde::Deserialize;
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
 
     const MULTI_AGENT: &str = "hya/multi-agent";
+
+    /// A parked member `POST /members/spawn` created under the lead.
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    pub(crate) struct Member {
+        /// Member session.
+        pub(crate) session: SessionId,
+        /// Team handle.
+        pub(crate) handle: String,
+        /// Member row on the lead's log.
+        pub(crate) member: MemberId,
+    }
+
+    /// `POST /members/spawn` inputs.
+    pub(crate) struct MemberSpawn {
+        pub(crate) parent: SessionId,
+        pub(crate) caller: AgentName,
+        pub(crate) agent: AgentName,
+        pub(crate) label: String,
+        pub(crate) route: Option<ResolvedModelRoute>,
+        pub(crate) system_context: Option<String>,
+    }
+
+    /// `POST /members/{member}/activate` inputs.
+    pub(crate) struct MemberActivation {
+        pub(crate) parent: SessionId,
+        pub(crate) member: Member,
+        pub(crate) directive: String,
+        pub(crate) system_context: String,
+        pub(crate) route: Option<ResolvedModelRoute>,
+    }
+
+    /// How one activation ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum ActivationStatus {
+        Done,
+        Failed,
+        Cancelled,
+    }
+
+    /// `POST /members/{member}/activate` reply.
+    #[derive(Debug, Deserialize)]
+    pub(crate) struct ActivationOutcome {
+        pub(crate) status: ActivationStatus,
+        pub(crate) output_text: String,
+        pub(crate) route_outcomes: Vec<TurnRouteOutcome>,
+    }
 
     async fn call(
         runtime: &dyn HostRuntime,
@@ -1278,8 +1317,8 @@ pub(crate) mod members {
     /// `POST /members/spawn`: a parked member under the lead.
     pub(crate) async fn spawn(
         runtime: &dyn HostRuntime,
-        request: ManagedMemberSpawnRequest,
-    ) -> Result<ManagedMemberHandle, HostError> {
+        request: MemberSpawn,
+    ) -> Result<Member, HostError> {
         let body = json!({
             "caller": request.caller,
             "agent": request.agent,
@@ -1303,11 +1342,11 @@ pub(crate) mod members {
     /// result; a cancel ends the member.
     pub(crate) async fn activate(
         runtime: &dyn HostRuntime,
-        request: ManagedMemberActivateRequest,
+        request: MemberActivation,
         cancel: CancellationToken,
-    ) -> Result<ManagedMemberActivationOutcome, HostError> {
-        let cancelled = || ManagedMemberActivationOutcome {
-            status: ManagedMemberActivationStatus::Cancelled,
+    ) -> Result<ActivationOutcome, HostError> {
+        let cancelled = || ActivationOutcome {
+            status: ActivationStatus::Cancelled,
             output_text: String::new(),
             route_outcomes: Vec::new(),
         };
@@ -1334,7 +1373,7 @@ pub(crate) mod members {
     pub(crate) async fn end(
         runtime: &dyn HostRuntime,
         lead: SessionId,
-        member: &ManagedMemberHandle,
+        member: &Member,
     ) -> Result<(), HostError> {
         call(
             runtime,
@@ -1352,7 +1391,7 @@ pub(crate) mod members {
     pub(crate) async fn release(
         runtime: &dyn HostRuntime,
         lead: SessionId,
-        member: &ManagedMemberHandle,
+        member: &Member,
     ) -> Result<(), HostError> {
         call(
             runtime,

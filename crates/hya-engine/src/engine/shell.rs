@@ -521,21 +521,8 @@ impl SessionEngine {
                     };
                     match authorized {
                         Ok(permission) => {
-                            let channel_policy = crate::channel_policy::from_binding(binding)
-                                .map_err(CoreError::bundle)?
-                                .snapshot_for(agent.name.as_str());
                             let roster = agent_roster(binding, agent.name.as_str())?;
                             let mut extensions = hya_tool::ExtensionPlanes::new()
-                                .with(
-                                    self.spawner
-                                        .for_binding(binding)
-                                        .for_session_with_agents(session, roster.clone()),
-                                )
-                                .with(
-                                    self.lifecycle
-                                        .for_session(session)
-                                        .with_channel_policy(channel_policy),
-                                )
                                 .with(self.project_activity.for_session(session))
                                 .with(roster);
                             if let Some(parent) = parent_session {

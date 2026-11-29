@@ -217,7 +217,7 @@ fn projection_to_messages(projection: &Projection) -> Vec<Message> {
 
 /// Collect unread incoming mail for `session` from its team root projection.
 async fn unread_handoff_mail(runtime: &dyn HostRuntime, session: SessionId) -> Vec<String> {
-    let Ok(root) = crate::service::MultiAgentService::team_root(runtime, session).await else {
+    let Ok(root) = crate::service::team_root(runtime, session).await else {
         return Vec::new();
     };
     let Ok(projection) = runtime.session_store().read_projection(root).await else {

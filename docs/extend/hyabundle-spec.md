@@ -398,14 +398,14 @@ Aligned with Claude Code's `hooks/hooks.json` semantics:
 }
 ```
 
-#### The 16 Core Hook Events
+#### The 15 Core Hook Events
 
 | Category | Hook events |
 | --- | --- |
 | **Tools & Permissions (5)** | `tool.execute.before` *(always fail-closed)*, `tool.execute.after`, `tool.visibility`, `permission.ask`, `permission.approve` |
 | **Requests & Routing (4)** | `chat.params`, `model.fallback`, `message.user.before`, `command.execute.before` |
 | **Text & Context (3)** | `experimental.text.complete`, `compaction.before`, `compaction.after` |
-| **Lifecycle Observation (4)** | `session.start`, `session.end`, `agent.spawn`, `event` |
+| **Lifecycle Observation (3)** | `session.start`, `session.end`, `event` |
 
 A hook may also implement a **bundle-declared hook point**, named
 `<bundle-id>:<point>` (for example `hya/goal:evaluate` or `hya/loop:verifier`).
@@ -519,7 +519,7 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 | `skills/*/SKILL.md` | `resources.skills` |
 | `commands/*.md` | `resources.commands` |
 | `.mcp.json` | `resources.mcp` |
-| `hooks/hooks.json` | `PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart` → `session.start`, `SessionEnd` → `session.end`, `SubagentStart` → `agent.spawn` *(unsupported events fail import explicitly)* |
+| `hooks/hooks.json` | `PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart` → `session.start`, `SessionEnd` → `session.end`, `SubagentStart` → `hya/multi-agent:spawn` *(unsupported events fail import explicitly)* |
 
 ### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
 

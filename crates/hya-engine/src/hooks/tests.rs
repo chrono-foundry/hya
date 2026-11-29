@@ -188,12 +188,6 @@ async fn default_hook_methods_are_noops() {
         .await;
     chain.session_start(session).await;
     chain.session_end(session).await;
-    chain
-        .agent_spawn(NativeAgentSpawnInput {
-            parent: session,
-            child: SessionId::new(),
-        })
-        .await;
     assert!(!chain.declares("test/bundle:point"));
     assert_eq!(
         chain

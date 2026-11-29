@@ -145,7 +145,7 @@ impl ResourceCandidate {
     }
 
     /// The registry's [`ToolViewFlags`] for a Harness tool; none otherwise.
-    fn view(&self) -> ToolViewFlags {
+    pub(super) fn view(&self) -> ToolViewFlags {
         match self {
             Self::HarnessTool { view, .. } => *view,
             _ => ToolViewFlags::default(),

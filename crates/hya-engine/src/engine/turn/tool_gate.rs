@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hya_proto::{ActorClaim, MessageId, SessionId, ToolCallId, ToolSchema};
-use hya_tool::{AgentDef, ReportLatch, ToolCtx, ToolError};
+use hya_tool::{AgentDef, ToolCtx, ToolError};
 use tokio::sync::Mutex;
 
 use super::super::file_snapshot::{FileCapture, observation};
@@ -42,7 +42,6 @@ pub(super) struct TurnToolGate<'a> {
     pub(super) state: &'a mut ToolState,
     /// Engine handle for nested tool calls, cloned once per turn on first use.
     pub(super) nested_engine: &'a mut Option<Arc<SessionEngine>>,
-    pub(super) defer_steer: bool,
     pub(super) parent_session: Option<SessionId>,
     /// Tool schemas the round's request offered.
     pub(super) offered: &'a [ToolSchema],
@@ -53,7 +52,6 @@ pub(super) struct TurnToolGate<'a> {
 #[derive(Default)]
 pub(super) struct ToolState {
     pub(super) done: bool,
-    report_latch: ReportLatch,
 }
 
 impl TurnToolGate<'_> {
@@ -74,7 +72,6 @@ impl TurnToolGate<'_> {
             cancel,
             ref mut state,
             ref mut nested_engine,
-            ref mut defer_steer,
             parent_session,
             offered,
             depth,
@@ -123,7 +120,6 @@ impl TurnToolGate<'_> {
         let mut file_capture = FileCapture::default();
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
         let behind = hidden_behind(offered, engine.exclusive_tool.as_deref(), tc.name.as_str());
-        let wait_ack = hya_tool::WaitAckSlot::default();
         let mut ends_turn = false;
         let mut suppresses_notices = false;
         let collect_tool = async {
@@ -153,28 +149,7 @@ impl TurnToolGate<'_> {
                     };
                     let result = match authorized {
                         Ok(permission) => {
-                            let channel_policy = crate::channel_policy::from_binding(binding)
-                                .map_err(CoreError::bundle)?
-                                .snapshot_for(live_agent.name.as_str());
                             let mut extensions = hya_tool::ExtensionPlanes::new()
-                                .with(
-                                    engine
-                                        .spawner
-                                        .for_binding(binding)
-                                        .for_session_with_agents_and_guidance(
-                                            session,
-                                            agents.clone(),
-                                            guidance.clone(),
-                                        ),
-                                )
-                                .with(
-                                    engine
-                                        .lifecycle
-                                        .for_session_with_actor(session, actor_claim.copied())
-                                        .with_channel_policy(channel_policy)
-                                        .with_report_latch(state.report_latch.clone())
-                                        .with_wait_ack(wait_ack.clone()),
-                                )
                                 .with(engine.project_activity.for_session(session))
                                 .with(agents.clone());
                             if let Some(parent) = parent_session {
@@ -278,14 +253,7 @@ impl TurnToolGate<'_> {
                 };
                 let original_native = native.clone();
                 engine.open_staged_events(session);
-                engine.set_mail_steer_suppressed(
-                    session,
-                    state.report_latch.is_set()
-                        || *defer_steer
-                        || wait_ack.saw_wait()
-                        || ends_turn
-                        || suppresses_notices,
-                );
+                engine.set_mail_steer_suppressed(session, ends_turn || suppresses_notices);
                 native = apply_tool_execute_after_hooks(
                     tool_hooks.as_deref().unwrap_or(&HookChain::default()),
                     &hook_context,
@@ -325,18 +293,9 @@ impl TurnToolGate<'_> {
         }
         let mut stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
         stamps_by_path.extend(stamps.into_iter().map(|file| (file.path.clone(), file)));
-        let was_hook_replaced = replacement.is_some();
         let result = replacement.unwrap_or(result);
-        let wait_state = wait_ack.take_state();
-        let wait_ack = if wait_state.saw_wait {
-            let intact = result.is_ok() && !was_hook_replaced && !cancel.is_cancelled();
-            *defer_steer = !intact || wait_state.more_mail;
-            wait_state.ack.filter(|_| intact)
-        } else {
-            None
-        };
         let tool_succeeded = result.is_ok();
-        state.done |= state.report_latch.is_set() || (ends_turn && tool_succeeded);
+        state.done |= ends_turn && tool_succeeded;
         let (event, retains_artifact) = match result {
             Ok(mut output) => {
                 artifact_guard.remove_unowned_path(&mut output);
@@ -361,14 +320,7 @@ impl TurnToolGate<'_> {
                     && let Some(deadline) = hya_tool::deadline::current()
                 {
                     if let Some(stage) = deadline.take_notice(session) {
-                        let delivery = super::hooks::delivery_tool(
-                            engine,
-                            binding,
-                            live_agent,
-                            resources,
-                            parent_session,
-                            offered,
-                        )?;
+                        let delivery = super::hooks::delivery_tool(resources, offered);
                         let notice = deadline.notice(stage, delivery);
                         append_steer_notice(&mut output, &format!("\n\n{notice}"));
                     } else if let Some(clock) = deadline.take_clock(session) {
@@ -389,22 +341,15 @@ impl TurnToolGate<'_> {
                 )
             }
         };
-        // A wait ack takes precedence; staged events commit only with a
-        // successful result, and dropped ones take their callbacks with them.
-        let (extra, wait_mail, callbacks) = match wait_ack {
-            Some(ack) => (
-                vec![ack.event],
-                Some((ack.mark, ack.consumed_incoming)),
-                Vec::new(),
-            ),
-            None if tool_succeeded => {
-                let (extra, callbacks) = staged
-                    .into_iter()
-                    .map(|staged| (staged.event, staged.on_commit))
-                    .unzip();
-                (extra, None, callbacks)
-            }
-            None => (Vec::new(), None, Vec::new()),
+        // Staged events commit only with a successful result; dropped ones
+        // take their callbacks with them.
+        let (extra, callbacks): (Vec<_>, Vec<_>) = if tool_succeeded {
+            staged
+                .into_iter()
+                .map(|staged| (staged.event, staged.on_commit))
+                .unzip()
+        } else {
+            (Vec::new(), Vec::new())
         };
         let mut events = vec![event];
         events.extend(observation(
@@ -415,9 +360,6 @@ impl TurnToolGate<'_> {
         engine
             .emit_tool_result_with_staged(actor_claim, session, events, extra)
             .await?;
-        if let Some((mark, consumed_incoming)) = wait_mail {
-            engine.notify_mail_consumed(session, Some(mark), consumed_incoming);
-        }
         callbacks
             .into_iter()
             .flatten()

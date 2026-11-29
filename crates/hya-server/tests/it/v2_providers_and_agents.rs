@@ -6,19 +6,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use futures::FutureExt as _;
 use hya_api::v2 as pb;
-use hya_engine::{
-    AgentModelConfiguration, AgentSpec, CreateSession, EventBus, ResidentSupervisor, SessionEngine,
-    TurnBinding,
-};
+use hya_engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine, TurnBinding};
 use hya_proto::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, SubagentMode,
-    TokenUsage,
+    AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, ModelCatalogSource,
@@ -32,16 +27,16 @@ use hya_server::{
     AgentModelEffective, AgentModelIdentity, AgentModelSource, AgentModelState, AppState,
     PROVIDER_NOT_FOUND, ProviderChange, ProviderControl, ProviderControlError,
     ProviderControlFuture, ProviderDiscoveryReport, ProviderKeySource, ProviderModelOverride,
-    ProviderSettings, ProviderUpsert, V2Grpc, router,
+    ProviderSettings, ProviderUpsert, router,
 };
 use hya_store::{OwnerRunId, SessionStore};
 use hya_tool::{PermissionPlane, PermissionRules};
 use serde_json::{Value, json};
 
 use crate::harness::{
-    assert_err, collect_sse, create_session, create_session_id, default_caps, engine_on, get_json,
-    grpc_channel, grpc_code, grpc_json, id_str, ok_del, ok_get, ok_patch, ok_post, ok_put, patch,
-    post, put, run_prompt, send, state_of, state_with_provider,
+    assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel, grpc_code, grpc_json,
+    id_str, ok_del, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send, state_of,
+    state_with_provider,
 };
 use crate::support;
 
@@ -1102,286 +1097,4 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
         (&started["message"], &started["agent"], &started["model"]),
         (&assistants[1]["id"], &json!("plan"), &json!("fake/beta"))
     );
-}
-
-// ---- Member Turn Guards & Mail Authorization ----
-
-struct WaitingMemberProvider(tokio::sync::Notify);
-#[async_trait]
-impl Provider for WaitingMemberProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
-        Some(default_caps())
-    }
-    async fn stream(
-        &self,
-        _: CompletionRequest,
-        _: SessionId,
-        _: MessageId,
-    ) -> Result<EventStream, ProviderError> {
-        self.0.notify_one();
-        Ok(Box::pin(futures::stream::pending()))
-    }
-}
-
-async fn member_fixture() -> (AppState, Arc<ResidentSupervisor>, SessionId, SessionId) {
-    let provider = Arc::new(WaitingMemberProvider(tokio::sync::Notify::new()));
-    let (permission, _) = PermissionPlane::new(PermissionRules::default());
-    let engine = Arc::new(
-        SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
-            Arc::new(ProviderRouter::new().with(provider.clone())),
-            support::test_runtime(Arc::new(hya_tool_loader::builtins())),
-            permission,
-            EventBus::default(),
-        )
-        .with_legacy_coordination(),
-    );
-    let agent = Arc::new(AgentSpec {
-        name: AgentName::new("build"),
-        model: ModelRef::new("fake"),
-        system_prompt: String::new(),
-        workdir: std::env::temp_dir(),
-        reasoning: None,
-    });
-    let spec = || CreateSession {
-        parent: None,
-        agent: agent.name.clone(),
-        model: agent.model.clone(),
-        workdir: agent.workdir.to_string_lossy().into_owned(),
-        project: None,
-        kind: hya_proto::SessionKind::Project,
-    };
-    let root = engine.create(spec()).await.unwrap();
-    let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            ..spec()
-        })
-        .await
-        .unwrap();
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    let binding = engine.bind_runtime(&agent.workdir).unwrap();
-    let resources = binding.agent_resource_policy("build").unwrap();
-    supervisor
-        .ensure_main(
-            root,
-            (*agent).clone(),
-            (binding, Arc::from([]), resources),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    supervisor
-        .register_existing_resident(
-            root,
-            child,
-            "worker".into(),
-            (*agent).clone(),
-            Some("work".into()),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), provider.0.notified())
-        .await
-        .unwrap();
-    assert!(engine.cancel_user_turn(child));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while engine.turn_active(child) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    (AppState::new(engine, agent), supervisor, root, child)
-}
-
-#[tokio::test]
-async fn member_turns_mutations_and_mail_steering_refused_over_http_and_grpc() {
-    use pb::turn_server::Turn as _;
-
-    let (state, supervisor, root, child) = member_fixture().await;
-    let app = router(state.clone());
-    let grpc = V2Grpc::new(state.clone());
-    let turn_bodies = [
-        json!({"prompt": {"text": "no"}}),
-        json!({"command": {"command": "custom", "text": "no", "model": "other"}}),
-        json!({"command": {"command": "workflow", "arguments": "invalid-operation", "model": "other"}}),
-        json!({"shell": {"command": "echo no"}}),
-    ];
-    for archived in [false, true] {
-        if archived {
-            supervisor.end_member(root, "main/worker").await.unwrap();
-        }
-        let before = state.engine.replay(child).await.unwrap().len();
-        for body in &turn_bodies {
-            let (s, resp) = post(&app, &format!("/v2/sessions/{child}/turns"), body.clone()).await;
-            assert_eq!(
-                (s, &resp["error"]["code"]),
-                (StatusCode::BAD_REQUEST, &json!("invalid_argument"))
-            );
-            assert!(
-                resp["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("steer this subagent with mail")
-            );
-            let mut req: pb::CreateTurnRequest = serde_json::from_value(body.clone()).unwrap();
-            req.session = child.to_string();
-            let err = grpc
-                .create_turn(tonic::Request::new(req))
-                .await
-                .unwrap_err();
-            assert!(
-                err.code() == tonic::Code::InvalidArgument
-                    && err.message().contains("steer this subagent with mail")
-            );
-        }
-        for p in [
-            json!({"model": "other", "title": "no"}),
-            json!({"agent": "other", "title": "no"}),
-        ] {
-            let (s, resp) = patch(&app, &format!("/v2/sessions/{child}"), p).await;
-            assert_eq!(
-                (s, &resp["error"]["code"]),
-                (StatusCode::BAD_REQUEST, &json!("invalid_argument"))
-            );
-            assert!(
-                resp["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("steer this subagent with mail")
-            );
-        }
-        for undo in [false, true] {
-            assert_err(
-                post(
-                    &app,
-                    &format!("/v2/sessions/{child}/revert"),
-                    json!({"undo": undo}),
-                )
-                .await,
-                StatusCode::BAD_REQUEST,
-                "invalid_argument",
-            );
-        }
-        assert_eq!(state.engine.replay(child).await.unwrap().len(), before);
-    }
-
-    // Steer mail authorization rejections map to 403 / PermissionDenied on HTTP & gRPC.
-    let mail_state = state_with_provider(FakeProvider::scripted(vec![])).await;
-    let mail_app = router(mail_state.clone());
-    let root2: SessionId = create_session(&mail_app, &std::env::temp_dir())
-        .await
-        .parse()
-        .unwrap();
-    let child2: SessionId = create_session_id(
-        &mail_app,
-        json!({"parent": root2.to_string(), "workdir": std::env::temp_dir().to_string_lossy()}),
-    )
-    .await
-    .parse()
-    .unwrap();
-    for event in [
-        hya_tool::extension::ExtensionEvent::AgentRegistered {
-            session: root2,
-            agent_session: root2,
-            handle: "main".into(),
-            parent: None,
-            agent_type: AgentName::new("build"),
-            mode: SubagentMode::Transient,
-        }
-        .into_event(),
-        hya_tool::extension::ExtensionEvent::AgentRegistered {
-            session: root2,
-            agent_session: child2,
-            handle: "worker-1".into(),
-            parent: Some("main".into()),
-            agent_type: AgentName::new("build"),
-            mode: SubagentMode::Resident,
-        }
-        .into_event(),
-        hya_tool::extension::ExtensionEvent::ChannelCreated {
-            session: root2,
-            channel: "DM-12345678".into(),
-            kind: hya_proto::ChannelKind::Dm,
-            unit: None,
-            members: vec!["main".into(), "main/worker-1".into()],
-        }
-        .into_event(),
-    ] {
-        mail_state
-            .engine
-            .store()
-            .append_event(root2, &event)
-            .await
-            .unwrap();
-    }
-    let before = mail_state.engine.replay(root2).await.unwrap().len();
-    let (s, body) = post(
-        &mail_app,
-        &format!("/v2/sessions/{child2}/bundles/hya%2Fmulti-agent/steer"),
-        json!({"text": "continue"}),
-    )
-    .await;
-    assert_eq!(
-        (s, &body["error"]["code"]),
-        (StatusCode::FORBIDDEN, &json!("permission_denied"))
-    );
-    let msg = body["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("main -> DM-12345678"), "unexpected: {msg}");
-    let reply = pb::bundle_api_server::BundleApi::invoke_session_bundle_api(
-        &V2Grpc::new(mail_state.clone()),
-        tonic::Request::new(pb::InvokeSessionBundleApiRequest {
-            session: child2.to_string(),
-            bundle: "hya/multi-agent".into(),
-            method: "POST".into(),
-            path: "/steer".into(),
-            query: Default::default(),
-            body: Some(serde_json::from_value(json!({"text": "continue"})).unwrap()),
-        }),
-    )
-    .await
-    .unwrap()
-    .into_inner();
-    let grpc_body = serde_json::to_value(reply.body.unwrap()).unwrap();
-    assert_eq!((reply.status, grpc_body), (403, body));
-    assert_eq!(mail_state.engine.replay(root2).await.unwrap().len(), before);
-}
-
-#[tokio::test]
-async fn member_fork_copies_snapshot_without_mutating_source() {
-    let (state, supervisor, root, child) = member_fixture().await;
-    let app = router(state.clone());
-    for archived in [false, true] {
-        if archived {
-            supervisor.end_member(root, "main/worker").await.unwrap();
-        }
-        let before = state.engine.replay(child).await.unwrap().len();
-        let fork: SessionId = ok_post(&app, &format!("/v2/sessions/{child}/fork"), json!({})).await
-            ["session"]["id"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(
-            state
-                .engine
-                .read_projection(fork)
-                .await
-                .unwrap()
-                .session
-                .parent
-                .is_none()
-        );
-        state
-            .engine
-            .admit_user_prompt(fork, "independent root".into())
-            .await
-            .unwrap();
-        assert_eq!(state.engine.replay(child).await.unwrap().len(), before);
-    }
 }

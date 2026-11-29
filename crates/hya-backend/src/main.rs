@@ -52,7 +52,7 @@ use stop_signals::{StopSignals, exit_if_stopped, run_until_stopped, start_headle
 pub use hya_app::{
     InvocationPolicy, RuntimeConfig, agent_base_with_model, agent_with_model,
     agent_with_model_pure, discover_context_files, host_info, offline_router, open_store,
-    resolve_headless_agent_name, resolve_runtime, spawn_team_supervisor, today,
+    resolve_headless_agent_name, resolve_runtime, today,
 };
 
 pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {

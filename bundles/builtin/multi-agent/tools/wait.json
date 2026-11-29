@@ -3,7 +3,7 @@
   "name": "wait",
   "description": "Block until your subagents finish or new mail arrives for you.",
   "permission": "read_only",
-  "prompt_hint": "block until your subagents finish or new mail arrives",
+  "prompt_hint": "block until your subagents finish or, with the channel tools, new mail arrives (each message once); call it once, optionally naming targets, any/all, and a timeout. A subagent finishes when it reports (a final answer that ends its turn counts as a done report) or is archived. One listed stalled ended its turn with nothing delivered: mail it to continue or `archive` it, waiting again will not restart it. One listed `[stopped by the user]` must not be restarted: tell the user what you need from it. Never loop on status tools to wait.",
   "view": { "inject": "always" },
   "parameters": {
     "type": "object",

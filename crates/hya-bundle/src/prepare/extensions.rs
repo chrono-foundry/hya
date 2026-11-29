@@ -1029,6 +1029,12 @@ pub(super) fn validate_prepared_runtime(bundle: &Bundle) -> bool {
     }
 }
 
+/// A point another bundle declares: `<bundle-id>:<point>`.
+fn is_declared_point(name: &str) -> bool {
+    name.split_once(':')
+        .is_some_and(|(bundle, point)| bundle.contains('/') && !point.is_empty())
+}
+
 pub(crate) fn validate_hook_local_id(bundle_id: &str, local_id: &str) -> Result<(), BundleError> {
     if matches!(
         local_id,
@@ -1050,9 +1056,9 @@ pub(crate) fn validate_hook_local_id(bundle_id: &str, local_id: &str) -> Result<
             | "compaction.after"
             | "session.start"
             | "session.end"
-            | "agent.spawn"
             | "model.fallback"
-    ) {
+    ) || is_declared_point(local_id)
+    {
         return Ok(());
     }
     Err(BundleError::UnsupportedBundleFeature {

@@ -5,7 +5,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::support;
-use support::resident::{ResidentTurn, run_residents};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,8 +24,7 @@ use hya_engine::hooks::{
 };
 use hya_engine::{
     AgentCatalog, CreateSession, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry,
-    RuntimeSource, RuntimeSourceId, SessionEngine, SummarizeOptions, Summarizer,
-    TerminalHandoffOptions,
+    RuntimeSource, RuntimeSourceId, SessionEngine,
 };
 use hya_proto::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
@@ -188,7 +186,7 @@ fn approver_runtime(seen: Arc<Mutex<Vec<NativePermissionApproveInput>>>) -> Arc<
 #[tokio::test]
 async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     let dir = support::TestDir::new("perm-modes");
-    let rt = || support::builtin_test_runtime().runtime;
+    let rt = || support::builtin_test_runtime();
 
     // 1. Default model starts manual; yolo skips asks; switching back to manual asks again.
     let (engine, mut asks) = mode_engine(
@@ -273,7 +271,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
 #[tokio::test]
 async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
     let dir = support::TestDir::new("perm-inherit");
-    let rt = || support::builtin_test_runtime().runtime;
+    let rt = || support::builtin_test_runtime();
 
     // 1. Subagent mode change writes to root and child inherits it.
     let (engine, mut asks) = mode_engine(&["printf child"], PermissionModel::Default, rt()).await;
@@ -1170,7 +1168,6 @@ impl NativeHook for CompactionTestHook {
             hya_runtime_abi::HookPoint::CompactionAfter,
             hya_runtime_abi::HookPoint::SessionStart,
             hya_runtime_abi::HookPoint::SessionEnd,
-            hya_runtime_abi::HookPoint::AgentSpawn,
         ]
     }
 
@@ -1221,30 +1218,6 @@ impl NativeHook for CompactionTestHook {
             .unwrap()
             .push(format!("session.end:{}", input.session));
         Ok(())
-    }
-
-    async fn agent_spawn(
-        &self,
-        input: hya_engine::hooks::NativeAgentSpawnInput,
-    ) -> Result<(), hya_runtime_abi::HostError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("agent.spawn:{}:{}", input.parent, input.child));
-        Ok(())
-    }
-}
-
-struct NoSummarizer;
-
-#[async_trait]
-impl Summarizer for NoSummarizer {
-    async fn summarize(
-        &self,
-        _messages: &[hya_proto::Message],
-        _options: SummarizeOptions,
-    ) -> Result<String, hya_engine::CoreError> {
-        Err(hya_engine::CoreError::Invalid("no summarizer".into()))
     }
 }
 
@@ -1343,7 +1316,7 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
 }
 
 #[tokio::test]
-async fn session_lifecycle_and_agent_spawn_hooks_fire_best_effort() {
+async fn session_lifecycle_hooks_fire_best_effort() {
     let dir = support::TestDir::new("lifecycle-hooks");
     let hooks = Arc::new(CompactionTestHook::default());
     let engine = Arc::new(
@@ -1355,34 +1328,10 @@ async fn session_lifecycle_and_agent_spawn_hooks_fire_best_effort() {
             PermissionRules::default(),
         )
         .await
-        .with_terminal_handoff(Arc::new(NoSummarizer), TerminalHandoffOptions::default())
         .with_hooks(hooks.clone()),
     );
     let lead = support::create_root_session(&engine, "hya-task", "fake", dir.path()).await;
     assert!(hooks.calls().contains(&format!("session.start:{lead}")));
-
-    let agent = support::agent_spec("hya-task", "fake", dir.path());
-    let turn = ResidentTurn {
-        agent: agent.clone(),
-        binding: engine.bind_runtime(&agent.workdir).unwrap(),
-        agents: Arc::from([]),
-        resources: None,
-        guidance: None,
-        directive: "small task".into(),
-        description: String::new(),
-        sidecar_factory: None,
-        tool_call: None,
-    };
-    run_residents(engine.clone(), lead, vec![turn], CancellationToken::new()).await;
-    let child =
-        hya_tool::extension::members_projection(&engine.read_projection(lead).await.unwrap())[0]
-            .child
-            .unwrap();
-    assert!(
-        hooks
-            .calls()
-            .contains(&format!("agent.spawn:{lead}:{child}"))
-    );
 
     engine.archive_session(lead).await.unwrap();
     assert!(hooks.calls().contains(&format!("session.end:{lead}")));
@@ -1436,7 +1385,7 @@ async fn compaction_commit_is_atomic_single_transaction() {
                 FakeStep::Finish(FinishReason::Stop),
             ]]))),
         ),
-        support::builtin_test_runtime().runtime,
+        support::builtin_test_runtime(),
         perm,
         EventBus::default(),
     );

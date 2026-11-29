@@ -138,7 +138,6 @@ impl SessionEngine {
             &workdir,
             Some(&initial_context),
             &tools,
-            depth,
             binding.tools(),
         );
         let recorded_digests = prompt_digests(&system, &tools)?;
@@ -151,13 +150,6 @@ impl SessionEngine {
         });
         self.emit_batch_for_actor(actor_claim, session, events)
             .await?;
-        // Keep the session's channel policy synced with the admitted turn binding
-        // so the `hya/agent-channels` `UnreadMailSteerHook` sees the exact
-        // binding-pinned policy on every tool call.
-        let steer_policy = crate::channel_policy::from_binding(&binding)
-            .map_err(CoreError::bundle)?
-            .snapshot_for(agent.name.as_str());
-        self.update_session_channel_policy(session, steer_policy);
         let emit = TurnEmit {
             engine: self,
             actor_claim,
@@ -192,7 +184,6 @@ impl SessionEngine {
             actor_claim,
             cancel,
             depth,
-            defer_steer: false,
             recorded_digests,
             tool_state: ToolState::default(),
             nested_engine: None,
@@ -253,7 +244,6 @@ struct EngineHarness<'a> {
     actor_claim: Option<&'a ActorClaim>,
     cancel: &'a CancellationToken,
     depth: u32,
-    defer_steer: bool,
     /// Prompt digests last recorded in `TurnBindingRecorded`.
     recorded_digests: (String, String),
     tool_state: ToolState,
@@ -376,10 +366,6 @@ impl EngineHarness<'_> {
         self.resources = compiled;
         let hooks = (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)));
         replace_activation_hooks(session, hooks);
-        let channel_policy = crate::channel_policy::from_binding(&self.binding)
-            .map_err(CoreError::bundle)?
-            .snapshot_for(self.live_agent.name.as_str());
-        engine.update_session_channel_policy(session, channel_policy);
         Ok(())
     }
 }
@@ -402,13 +388,11 @@ impl ToolGate for EngineHarness<'_> {
             cancel: self.cancel,
             state: &mut self.tool_state,
             nested_engine: &mut self.nested_engine,
-            defer_steer: self.defer_steer,
             parent_session: self.parent_session,
             offered: &self.offered,
             depth: self.depth,
         };
         gate.call(call).await?;
-        self.defer_steer = gate.defer_steer;
         Ok(())
     }
 }
@@ -417,7 +401,6 @@ impl ToolGate for EngineHarness<'_> {
 impl Harness for EngineHarness<'_> {
     /// Prepare the runtime and reduce context before the next model call.
     async fn before_round(&mut self, projection: &Projection) -> Result<bool, CoreError> {
-        self.defer_steer = false;
         let engine = self.engine;
         for entry in &mut self.entries {
             entry.before_round().await?;
@@ -466,7 +449,6 @@ impl Harness for EngineHarness<'_> {
                 &workdir,
                 projection.session.initial_context.as_deref(),
                 &tools,
-                self.depth,
                 self.binding.tools(),
             )),
             &tools,
@@ -538,7 +520,6 @@ impl Harness for EngineHarness<'_> {
             &session_workdir(&self.live_agent, view.projection),
             view.projection.session.initial_context.as_deref(),
             &tools,
-            self.depth,
             self.binding.tools(),
         );
         let digests = prompt_digests(&system, &tools)?;
@@ -794,14 +775,7 @@ impl Harness for EngineHarness<'_> {
     }
 
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError> {
-        turn_hooks::delivery_tool(
-            self.engine,
-            &self.binding,
-            &self.live_agent,
-            &self.resources,
-            self.parent_session,
-            &self.offered,
-        )
+        Ok(turn_hooks::delivery_tool(&self.resources, &self.offered))
     }
 
     fn served_route(

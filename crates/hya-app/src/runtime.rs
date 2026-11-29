@@ -11,15 +11,9 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use hya_bundle::BundleCatalog;
 use hya_engine::agent_catalog::AgentCatalog;
-#[cfg(test)]
-use hya_engine::resident::resolve_spawn_member;
-use hya_engine::resident::{
-    ResolveSpawnMemberCtx, resolve_main_activation_context, resolve_spawn_member_with_catalog,
-};
 use hya_engine::{
-    AgentSpec, BoundSpawnRequest, CategoryRegistry, CoreError, DRAIN_DEADLINE, EventBus,
-    ModelSummarizer, ResidentSupervisor, RuntimeRegistry, RuntimeSourceKind, SessionEngine,
-    Summarizer, TerminalHandoffOptions, TokenAccounting, TurnDrainReport,
+    AgentSpec, CategoryRegistry, CoreError, DRAIN_DEADLINE, EventBus, RuntimeRegistry,
+    RuntimeSourceKind, SessionEngine, TokenAccounting, TurnDrainReport,
 };
 
 // Single discovery/date implementation lives in hya-engine; re-export for callers.
@@ -32,8 +26,7 @@ use hya_provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, Reasoni
 use hya_store::SessionStore;
 use hya_tool::{
     Action, AliasVisibility, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel,
-    PermissionPlane, PermissionRules, QuestionRequest, Rule, SpawnError, ToolPermission,
-    ToolRegistry,
+    PermissionPlane, PermissionRules, QuestionRequest, Rule, ToolPermission, ToolRegistry,
 };
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -679,140 +672,6 @@ where
     }
 }
 
-/// Spawn the background task that admits multi-agent team/member spawn requests.
-///
-/// Keep the returned owner alive; call its `shutdown().await` before teardown.
-pub fn spawn_team_supervisor(
-    rx: tokio::sync::mpsc::Receiver<BoundSpawnRequest>,
-    engine: Arc<SessionEngine>,
-    base: AgentSpec,
-    categories: Arc<CategoryRegistry>,
-    resident_supervisor: Arc<ResidentSupervisor>,
-) -> RuntimeTaskOwner {
-    let owner = RuntimeTaskOwner::new();
-    let sidecar_environment =
-        Arc::new(BundleSidecarEnvironment::production(owner.io_tasks.clone()));
-    let lifecycle = spawn_team_supervisor_with_environment(
-        rx,
-        engine.clone(),
-        base,
-        categories,
-        resident_supervisor.clone(),
-        sidecar_environment,
-        RuntimeTaskOwner::new(),
-    );
-    // The standalone owner must perform the same ordered teardown as a built engine.
-    let stop = owner.stop.clone();
-    let io_tasks = owner.io_tasks.clone();
-    owner.tasks.spawn(async move {
-        stop.cancelled().await;
-        engine.begin_drain(FinishCause::Shutdown);
-        lifecycle.shutdown().await;
-        resident_supervisor
-            .drain(FinishCause::Shutdown, DRAIN_DEADLINE)
-            .await;
-        engine.runtime_registry().shutdown_sources().await;
-        io_tasks.close();
-        io_tasks.wait().await;
-    });
-    owner
-}
-
-fn spawn_team_supervisor_with_environment(
-    mut rx: tokio::sync::mpsc::Receiver<BoundSpawnRequest>,
-    engine: Arc<SessionEngine>,
-    base: AgentSpec,
-    categories: Arc<CategoryRegistry>,
-    resident_supervisor: Arc<ResidentSupervisor>,
-    sidecar_environment: Arc<BundleSidecarEnvironment>,
-    lifecycle: RuntimeTaskOwner,
-) -> RuntimeTaskOwner {
-    let stop_child = lifecycle.stop.clone();
-    let tasks = lifecycle.tasks.clone();
-    lifecycle.tasks.spawn(async move {
-        loop {
-            let bound_request = tokio::select! {
-                biased;
-                _ = stop_child.cancelled() => break,
-                bound_request = rx.recv() => match bound_request {
-                    Some(request) => request,
-                    None => break,
-                },
-            };
-            let (binding, req) = bound_request.into_parts();
-            let parent = match engine.read_projection_shared(req.parent).await {
-                Ok(parent) => parent,
-                Err(error) => {
-                    eprintln!("hya: failed to resolve spawn parent ({error})");
-                    let _ = req.reply.send(Err(SpawnError::Unavailable));
-                    continue;
-                }
-            };
-            let Some(caller) = parent.session.agent.as_ref() else {
-                let _ = req.reply.send(Err(SpawnError::Unavailable));
-                continue;
-            };
-            let providers = engine.provider_snapshot();
-            let is_servable = |model: &ModelRef| providers.router().resolve(model).is_some();
-            // Guidance is request-scoped: one Arc cloned to every resolved member.
-            let request_guidance = req.guidance.clone();
-            // Scope the ctx so the non-Sync `is_servable` borrow ends before any await.
-            let resolved = {
-                let resolve_ctx = ResolveSpawnMemberCtx {
-                    engine: &engine,
-                    binding: &binding,
-                    base: &base,
-                    caller: caller.as_str(),
-                    allowed_agents: &req.agents,
-                    categories: &categories,
-                    is_servable: &is_servable,
-                    guidance: request_guidance.clone(),
-                    sidecar_environment: sidecar_environment.as_ref(),
-                };
-                req.members
-                    .iter()
-                    .cloned()
-                    .map(|member| {
-                        resolve_spawn_member_with_catalog(&resolve_ctx, member, providers.catalog())
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            };
-            let resolved = match resolved {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    let _ = req.reply.send(Err(error));
-                    continue;
-                }
-            };
-            // Every batch needs team-root main activation context resolved from
-            // the same captured TurnBinding before any durable admission
-            // (ADR-0015: all members are residents). Nested callers must not
-            // supply their own roster/resource policy for main.
-            let main_activation = {
-                match resolve_main_activation_context(
-                    &engine,
-                    &binding,
-                    &base,
-                    req.parent,
-                    request_guidance.clone(),
-                )
-                .await
-                {
-                    Ok(context) => context,
-                    Err(error) => {
-                        let _ = req.reply.send(Err(error));
-                        continue;
-                    }
-                }
-            };
-            resident_supervisor
-                .dispatch_spawn(req, resolved, main_activation, stop_child.clone(), &tasks)
-                .await;
-        }
-    });
-    lifecycle
-}
-
 /// When true (default), MCP connect runs after the engine is built so HTTP can
 /// listen without waiting on child process handshakes. Set `HYA_DEFER_SIDEPLANES=0`
 /// to restore the classic await-before-listen path.
@@ -1169,13 +1028,10 @@ async fn build_session_engine_with_mcp_defer(
     let sidecar_environment = Arc::new(BundleSidecarEnvironment::production(
         lifecycle.io_tasks.clone(),
     ));
-    let context_settings = settings.context()?;
+    let token_accounting = settings.token_accounting()?;
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
         .with_rewriters(std::mem::take(&mut native.registrations.rewriters));
-    let summarizer: Arc<dyn Summarizer> =
-        Arc::new(ModelSummarizer::for_engine(&engine, agent.model.clone()));
     let engine_builder = engine
-        .with_base_system_prompt(agent.system_prompt.clone())
         .with_pure_context(options.pure)
         .with_hook_list(std::mem::take(&mut native.registrations.hooks))
         .with_uri_schema_handlers(
@@ -1193,13 +1049,7 @@ async fn build_session_engine_with_mcp_defer(
         // plane so turn-time pre-stream failures advance through the ordered
         // candidates instead of failing the whole turn.
         .with_model_fallbacks(category_model_fallbacks(&categories))
-        .with_terminal_handoff(
-            summarizer,
-            TerminalHandoffOptions {
-                max_output_tokens: context_settings.summary_max_tokens,
-            },
-        )
-        .with_token_accounting(TokenAccounting::new(context_settings.token_accounting))
+        .with_token_accounting(TokenAccounting::new(token_accounting))
         .with_exclusive_tool(
             (settings.code_mode() == config::CodeMode::Only)
                 .then(|| config::CodeMode::TOOL.to_string()),

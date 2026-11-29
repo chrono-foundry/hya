@@ -81,9 +81,5 @@ pub use runtime::{
     builtin_agent_catalog_for, builtin_selection, compose_builtin_tool_registry,
     discover_context_files, host_info, offline_router, offline_runtime, open_runtime_store,
     open_runtime_store_or_memory, open_store, open_store_or_memory, resolve_headless_agent_name,
-    resolve_runtime, spawn_team_supervisor, today, with_built_session_engine,
+    resolve_runtime, today, with_built_session_engine,
 };
-
-#[cfg(test)]
-#[path = "../../hya-engine/tests/it/support/resident.rs"]
-mod resident_fixture;

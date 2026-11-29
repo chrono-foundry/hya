@@ -6,7 +6,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::support;
-use support::resident::{ResidentTurn, run_residents};
 use support::{
     MarkerTool, TestDir, ZERO_RETRY_WAITS, agent_spec, builtin_only_catalog, builtin_test_runtime,
     builtin_test_runtime_with_catalog, create_root_session, discover_local_skills,
@@ -39,17 +38,17 @@ use hya_engine::{
     AgentSpec, ApiMethod, ApiPathTemplate, ApiScope, BoundSidecarFactory, BundleApiCall,
     BundleApiError, BundleApiProvider, BundleApiReply, BundleApiRequest, CatalogScope,
     CatalogScopeCacheConfig, CategoryEntry, CategoryRegistry, CoreError, CreateSession, EventBus,
-    HookChain, MAX_BUNDLE_API_BODY_BYTES, ModelSummarizer, NativeHook, RuntimeCandidate,
-    RuntimeCatalogRefresh, RuntimePermissionMode, RuntimeRefreshError, RuntimeRegistry,
-    RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, RuntimeSourceOwner,
-    ScopeKey, ScopeOverlay, SessionEngine, SidecarEnvironment, SidecarHandle, SidecarLifecycle,
-    SidecarStart, SourceApi, SourceApis, SourceSchema, Summarizer, TerminalHandoffOptions,
-    TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
+    HookChain, MAX_BUNDLE_API_BODY_BYTES, NativeHook, RuntimeCandidate, RuntimeCatalogRefresh,
+    RuntimePermissionMode, RuntimeRefreshError, RuntimeRegistry, RuntimeSource,
+    RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind, RuntimeSourceOwner, ScopeKey,
+    ScopeOverlay, SessionEngine, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
+    SourceApi, SourceApis, SourceSchema, TurnBinding, apply_agent_model_preference,
+    resolve_configured_agent_model,
 };
 use hya_proto::{
     AgentName, CompactionStrategy, ConfigGeneration, Envelope, Event, FinishReason, MessageId,
     ModelRef, PartId, PartProjection, ProjectId, Role, SessionId, SessionKind, TokenUsage,
-    ToolCallId, ToolName, ToolPartState, ToolSchema, UsagePurpose,
+    ToolName, ToolPartState, ToolSchema, UsagePurpose,
 };
 use hya_provider::{
     Capabilities, CompactedWindow, CompletionRequest, EventStream, FakeProvider, FakeStep,
@@ -1042,13 +1041,8 @@ async fn fixed_system_native_compact_and_manual_compaction_turn_lease() {
         json!({ "role": "user", "content": "native-compacted-window" }),
     );
     let router = Arc::new(ProviderRouter::new().with(provider.clone()));
-    let summarizer: Arc<dyn Summarizer> = Arc::new(ModelSummarizer::new(
-        router.clone(),
-        ModelRef::new("summarizer-fallback"),
-    ));
     let engine = engine_with_router_and_runtime(router, builtin_test_runtime(), allow_all())
         .await
-        .with_terminal_handoff(summarizer, TerminalHandoffOptions::default())
         .with_rewriters(support::compaction_rewriters(1));
 
     let sess = create_root_session(&engine, "hya-main", "session-model", dir.path()).await;
@@ -1458,7 +1452,7 @@ async fn agent_effort_precedence_between_round_updates_and_corrupt_propagation()
     let roster_eng = SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new()),
-        builtin_test_runtime().runtime,
+        builtin_test_runtime(),
         perm,
         EventBus::default(),
     );
@@ -2091,7 +2085,7 @@ fn agent_model_preferences_snapshot_and_resolution_precedence() {
 }
 
 #[tokio::test]
-async fn category_routing_resolution_failover_and_resident_execution() {
+async fn category_routing_resolution_failover_and_child_execution() {
     let cats = [
         ("quick", "gw/quick-model"),
         ("deep", "gw/deep-model"),
@@ -2143,33 +2137,24 @@ async fn category_routing_resolution_failover_and_resident_execution() {
 
     let provider = RecordingProvider::new();
     let engine = Arc::new(eng_with(builtin_only_catalog(), provider.clone()).await);
-    let dir = TestDir::new("category-residents");
+    let dir = TestDir::new("category-children");
     let lead = create_root_session(&engine, "hya-main", "base", dir.path()).await;
     let base = agent_spec("hya-main", "base", dir.path());
     let binding = engine.bind_runtime(dir.path()).unwrap();
-    let specs: Vec<ResidentTurn> = cats
-        .iter()
-        .map(|(cat, _)| ResidentTurn {
-            agent: AgentSpec {
-                model: reg.resolve(cat).unwrap().model.clone(),
-                ..base.clone()
-            },
-            binding: binding.clone(),
-            agents: Arc::from([]),
-            resources: None,
-            guidance: None,
-            directive: format!("work as {cat}"),
-            description: String::new(),
-            sidecar_factory: None,
-            tool_call: None,
-        })
-        .collect();
-    assert_eq!(
-        run_residents(engine, lead, specs, CancellationToken::new())
-            .await
-            .len(),
-        4
-    );
+    for (cat, _) in &cats {
+        let agent = AgentSpec {
+            model: reg.resolve(cat).unwrap().model.clone(),
+            ..base.clone()
+        };
+        support::run_fenced_child(
+            &engine,
+            lead,
+            &agent,
+            binding.clone(),
+            &format!("work as {cat}"),
+        )
+        .await;
+    }
     let seen: HashSet<_> = provider
         .requests()
         .into_iter()
@@ -3898,7 +3883,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
             && (gens[1], gens[2]) == (published, published)
     );
 
-    // Part B: bound resident member rounds do not trigger another refresh.
+    // Part B: a fenced child's rounds on its resolved runtime trigger no refresh.
     let tools_m = hya_tool_loader::builtins();
     tools_m.register(MarkerTool::new("marker")).unwrap();
     let (pm, cm) = (
@@ -3917,24 +3902,16 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     .await;
     let lead = create_root_session(&em, "hya-task", "fake", dir.path()).await;
     let em = Arc::new(em.with_catalog_refresh(FnRefresh::new(cm.clone(), |_, _| Ok(false))));
-    let rspec = ResidentTurn {
-        agent: agent_spec("hya-task", "fake", dir.path()),
-        binding: em.bind_runtime(dir.path()).unwrap(),
-        agents: Arc::from([]),
-        resources: None,
-        guidance: None,
-        directive: "two rounds".into(),
-        description: String::new(),
-        sidecar_factory: None,
-        tool_call: Some(ToolCallId::new()),
-    };
-    assert_eq!(
-        run_residents(em, lead, vec![rspec], CancellationToken::new())
-            .await
-            .len(),
-        1
-    );
-    assert_eq!((cm.load(Ordering::SeqCst), pm.requests().len()), (1, 2));
+    support::run_fenced_child(
+        &em,
+        lead,
+        &agent_spec("hya-task", "fake", dir.path()),
+        em.bind_runtime(dir.path()).unwrap(),
+        "two rounds",
+    )
+    .await;
+    // Both rounds ran on the captured binding: no catalog refresh.
+    assert_eq!((cm.load(Ordering::SeqCst), pm.requests().len()), (0, 2));
 
     // Part C: root round 2 adopts a newly published bundle hook when round 1 had none.
     let pkg = prepare_package(BundleSource::new(

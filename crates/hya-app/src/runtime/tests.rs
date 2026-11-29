@@ -16,8 +16,8 @@ use hya_bundle::{
 };
 use hya_engine::CategoryEntry;
 use hya_engine::CreateSession;
-use hya_engine::resident::ResolvedSpawnMember;
 use hya_engine::{SidecarEnvironment, SidecarLifecycle, SidecarStart};
+use hya_engine::{SpawnModelContext, SpawnModelError, SpawnModelRequest, resolve_spawn_model};
 use hya_plugin::PluginContributionSet;
 use hya_plugin::config::ProcessLaunch;
 use hya_plugin::messages::{
@@ -26,17 +26,13 @@ use hya_plugin::messages::{
 };
 use hya_plugin::protocol::Frame;
 use hya_plugin::{PluginHost, PreparedPlugin};
-use hya_proto::{
-    Event, FinishReason, MailEndpoint, MailKind, MessageId, OwnerRunId, RosterStatus, ToolName,
-    ToolSchema,
-};
+use hya_proto::{Event, FinishReason, MessageId, OwnerRunId, ToolName, ToolSchema};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
 };
-use hya_tool::extension::ExtensionEvent;
 use hya_tool::{
-    AgentDef, InlineAgent, InteractionPlane, Mode, PermissionModel, PermissionPlane,
-    PermissionRules, Rule, SpawnMember, Tool, ToolCtx, ToolError, ToolOperation, ToolPermission,
+    AgentDef, InteractionPlane, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule,
+    Tool, ToolCtx, ToolError, ToolOperation, ToolPermission,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -400,7 +396,6 @@ fn precedence_categories() -> CategoryRegistry {
     let mut entries = HashMap::new();
     for (name, candidate) in [
         ("bundle-cat", "cat/bundle-model"),
-        ("inline-cat", "cat/inline-model"),
         ("spawn-cat", "cat/spawn-model"),
     ] {
         entries.insert(
@@ -1759,6 +1754,14 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
     let _env = StableEnvGuard::new();
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
+    // The `hya/multi-agent` service binds a scope at start (its channels
+    // probe), which takes registry generations; without it the count below
+    // is the startup's own publications.
+    let mut settings = config::EngineSettings::default();
+    settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
+        disable: vec!["hya/multi-agent".into()],
+        ..hya_bundle::BuiltinBundleSelection::full()
+    });
     let mut built = build_session_engine_with_mcp_defer(
         SessionStore::connect_memory().await.unwrap(),
         router,
@@ -1780,10 +1783,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
             plugin_dir: None,
             launch: Default::default(),
         }],
-        (
-            InvocationPolicy::default(),
-            config::EngineSettings::default(),
-        ),
+        (InvocationPolicy::default(), settings),
         EngineBuildOptions {
             defer_mcp: false,
             pure: false,
@@ -1982,55 +1982,6 @@ async fn initial_context_backfills_and_survives_runtime_restart() {
 }
 
 #[tokio::test]
-async fn recovered_resident_resolution_and_workdir_invariants() {
-    let _env = StableEnvGuard::new();
-    let session_dir = tempdir();
-    let base_dir = tempdir();
-    let base = AgentSpec {
-        name: AgentName::new("build"),
-        model: ModelRef::new("base-model"),
-        system_prompt: "lead base".into(),
-        workdir: base_dir.clone(),
-        reasoning: None,
-    };
-
-    // Missing definition fails closed without synthesizing `general`/`build`.
-    let empty_engine = engine_with_catalog(catalog_with_agents(&[])).await;
-    let err = match empty_engine.resolve_resident_runtime(
-        empty_engine.bind_runtime(&session_dir).unwrap(),
-        &base,
-        &AgentName::new("legacy-resident-only"),
-    ) {
-        Ok(_) => panic!("missing resident definition must fail"),
-        Err(err) => err,
-    };
-    assert!(matches!(
-        &err,
-        CoreError::AgentDefinitionMissing { agent_id } if agent_id == "legacy-resident-only"
-    ));
-    assert!(err.to_string().contains("AGENT_DEFINITION_MISSING"));
-    assert!(!err.to_string().contains("`general`") && !err.to_string().contains("`build`"));
-
-    // Exact lookup preserves recorded id without `can_spawn`, and uses session workdir over base.
-    let engine = engine_with_catalog(catalog_with_agents(&["resident-helper"])).await;
-    let (resolved, _) = engine
-        .resolve_resident_runtime(
-            engine.bind_runtime(&session_dir).unwrap(),
-            &base,
-            &AgentName::new("resident-helper"),
-        )
-        .unwrap();
-    assert_eq!(resolved.name.as_str(), "resident-helper");
-    assert_eq!(resolved.workdir, session_dir);
-    assert_ne!(resolved.workdir, base_dir);
-    assert!(
-        resolved
-            .system_prompt
-            .contains("resident-helper recovery prompt")
-    );
-}
-
-#[tokio::test]
 async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
     let _env = StableEnvGuard::new();
     let workdir = tempdir();
@@ -2053,57 +2004,47 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
     };
     let sidecar_environment =
         BundleSidecarEnvironment::from_command(vec!["bun".into(), "sidecar.js".into()], tempdir());
+    let request =
+        |model: Option<&str>, category: Option<&str>, effort: Option<&str>| SpawnModelRequest {
+            agent: "worker".into(),
+            model: model.map(str::to_string),
+            category: category.map(str::to_string),
+            effort: effort.map(str::to_string),
+        };
 
-    // 1. Precedence ladder (lowest -> highest).
+    // 1. Precedence ladder (lowest -> highest): base, bundle category, bundle
+    // model, request category, request model.
     let cases = [
-        ("base", None, None, None, None, None, None, "base/model"),
+        ("base", None, None, None, None, "base/model"),
         (
             "bundle-cat",
             None,
             Some("bundle-cat"),
             None,
             None,
-            None,
-            None,
             "cat/bundle-model",
-        ),
-        (
-            "inline-cat",
-            None,
-            Some("bundle-cat"),
-            None,
-            Some("inline-cat"),
-            None,
-            None,
-            "cat/inline-model",
         ),
         (
             "bundle-model",
             Some("bundle/model"),
             Some("bundle-cat"),
             None,
-            Some("inline-cat"),
-            None,
             None,
             "bundle/model",
-        ),
-        (
-            "inline-model",
-            Some("bundle/model"),
-            Some("bundle-cat"),
-            Some("hya/offline"),
-            Some("inline-cat"),
-            None,
-            None,
-            "hya/offline",
         ),
         (
             "spawn-cat",
             Some("bundle/model"),
             Some("bundle-cat"),
-            Some("inline/model"),
-            Some("inline-cat"),
             None,
+            Some("spawn-cat"),
+            "cat/spawn-model",
+        ),
+        (
+            "unresolvable-model-defers",
+            Some("bundle/model"),
+            Some("bundle-cat"),
+            Some("inline/model"),
             Some("spawn-cat"),
             "cat/spawn-model",
         ),
@@ -2111,14 +2052,12 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
             "spawn-model",
             Some("bundle/model"),
             Some("bundle-cat"),
-            Some("inline/model"),
-            Some("inline-cat"),
             Some("offline"),
             Some("spawn-cat"),
             "hya/offline",
         ),
     ];
-    for (label, b_mod, b_cat, i_mod, i_cat, s_mod, s_cat, expected) in cases {
+    for (label, b_mod, b_cat, s_mod, s_cat, expected) in cases {
         let engine = engine_with_catalog(catalog_with_worker_policy(ModelPolicy {
             model: b_mod.map(str::to_string),
             category: b_cat.map(str::to_string),
@@ -2126,9 +2065,8 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
         }))
         .await;
         let binding = engine.bind_runtime(&workdir).unwrap();
-        let has_inline = i_mod.is_some() || i_cat.is_some();
-        let resolved = resolve_spawn_member(
-            &ResolveSpawnMemberCtx {
+        let model = resolve_spawn_model(
+            &SpawnModelContext {
                 engine: &engine,
                 binding: &binding,
                 base: &base,
@@ -2136,28 +2074,12 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
                 allowed_agents: &allowed,
                 categories: &categories,
                 is_servable: &is_servable,
-                guidance: None,
                 sidecar_environment: &sidecar_environment,
             },
-            SpawnMember {
-                description: label.into(),
-                prompt: "resolve".into(),
-                subagent_type: "worker".into(),
-                model: s_mod.map(str::to_string),
-                category: s_cat.map(str::to_string),
-                effort: None,
-                inline_agent: has_inline.then(|| InlineAgent {
-                    name: "overlay".into(),
-                    prompt: "overlay".into(),
-                    model: i_mod.map(str::to_string),
-                    category: i_cat.map(str::to_string),
-                    ..InlineAgent::default()
-                }),
-            },
+            request(s_mod, s_cat, None),
         )
         .unwrap_or_else(|e| panic!("{label}: {e}"));
-        assert_eq!(resolved.agent.model.as_str(), expected, "{label}");
-        assert_eq!(resolved.authorized_target.as_str(), "worker");
+        assert_eq!(model.as_str(), expected, "{label}");
     }
 
     // 2. Remembered preference + effort suffix + invalid effort rejection.
@@ -2168,28 +2090,22 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
             .collect(),
     );
     let binding = engine.bind_runtime(&workdir).unwrap();
+    let no_categories = CategoryRegistry::default();
     let resolve = |model: Option<&str>, effort: Option<&str>| {
-        resolve_spawn_member(
-            &ResolveSpawnMemberCtx {
+        resolve_spawn_model(
+            &SpawnModelContext {
                 engine: &engine,
                 binding: &binding,
                 base: &base,
                 caller: "build",
                 allowed_agents: &allowed,
-                categories: &CategoryRegistry::default(),
+                categories: &no_categories,
                 is_servable: &is_servable,
-                guidance: None,
                 sidecar_environment: &sidecar_environment,
             },
-            SpawnMember {
-                prompt: "effort".into(),
-                subagent_type: "worker".into(),
-                model: model.map(str::to_string),
-                effort: effort.map(str::to_string),
-                ..SpawnMember::default()
-            },
+            request(model, None, effort),
         )
-        .map(|r| r.agent.model.to_string())
+        .map(|model| model.to_string())
     };
     assert_eq!(resolve(None, None).unwrap(), "remembered/model");
     assert_eq!(
@@ -2210,7 +2126,23 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
     );
     assert!(matches!(
         resolve(None, Some("ludicrous")),
-        Err(SpawnError::InvalidEffort { effort, .. }) if effort == "ludicrous"
+        Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "ludicrous"
+    ));
+    assert!(matches!(
+        resolve_spawn_model(
+            &SpawnModelContext {
+                engine: &engine,
+                binding: &binding,
+                base: &base,
+                caller: "build",
+                allowed_agents: &[],
+                categories: &no_categories,
+                is_servable: &is_servable,
+                sidecar_environment: &sidecar_environment,
+            },
+            request(None, None, None),
+        ),
+        Err(SpawnModelError::AgentSpawnNotAllowed { .. })
     ));
 
     // 3. Category fallback suffix chains.
@@ -2240,32 +2172,32 @@ async fn resolve_spawn_member_model_precedence_effort_and_sidecar_capture() {
     );
     assert!(!fallbacks.contains_key(&ModelRef::new("provider/only")));
 
-    // 4. Executable spawn captures sidecar factory before admission.
+    // 4. An executable agent's sidecar resolves before the child exists.
     let exec_engine = engine_with_catalog(Arc::new(to_agent_catalog(
         BundleCatalog::from_prepared(&agent_bundles([materialized_bundle("exec")])).unwrap(),
     )))
     .await;
     let exec_binding = exec_engine.bind_runtime(&workdir).unwrap();
-    let exec_resolved = resolve_spawn_member(
-        &ResolveSpawnMemberCtx {
+    assert!(
+        sidecar_environment
+            .factory_for(&exec_binding, "worker")
+            .unwrap()
+            .is_some()
+    );
+    resolve_spawn_model(
+        &SpawnModelContext {
             engine: &exec_engine,
             binding: &exec_binding,
             base: &base,
             caller: "build",
             allowed_agents: &allowed,
-            categories: &CategoryRegistry::default(),
+            categories: &no_categories,
             is_servable: &is_servable,
-            guidance: None,
             sidecar_environment: &sidecar_environment,
         },
-        SpawnMember {
-            prompt: "pre-admission".into(),
-            subagent_type: "worker".into(),
-            ..SpawnMember::default()
-        },
+        request(None, None, None),
     )
     .unwrap();
-    assert!(exec_resolved.sidecar_factory.is_some());
 }
 
 #[test]
@@ -3150,7 +3082,7 @@ export default {
 }
 
 #[tokio::test]
-async fn resident_bun_bundle_reuses_one_sidecar_across_two_mailbox_turns() {
+async fn fenced_bun_bundle_member_reuses_one_sidecar_across_two_turns() {
     let _env = StableEnvGuard::new();
     let canonical = "bundle:hya/materialized/tool/echo";
     let mut bundle = materialized_bun_bundle("bun-resident");
@@ -3204,31 +3136,47 @@ export default {
         canonical,
         Mode::Allow,
     )]));
-    let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
-        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        Arc::new(RuntimeRegistry::new(hya_tool_loader::builtins(), catalog)),
-        permission,
-        EventBus::default(),
-    ));
-    let workdir = tempdir();
-    let lead = engine
-        .create(CreateSession {
-            parent: None,
-            agent: AgentName::new("build"),
-            model: ModelRef::new("fake"),
-            workdir: workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_proto::SessionKind::Project,
-        })
-        .await
-        .unwrap();
-    let binding = engine.bind_runtime(&workdir).unwrap();
     let staging_root = tempdir();
     let environment = BundleSidecarEnvironment::from_command(
         plugins::bundle_sidecar_command().expect("Bun must be available"),
         staging_root.clone(),
     );
+    let engine = SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        Arc::new(RuntimeRegistry::new(hya_tool_loader::builtins(), catalog)),
+        permission,
+        EventBus::default(),
+    )
+    .with_sidecar_environment(Arc::new(environment));
+    let workdir = tempdir();
+    let create = |parent| CreateSession {
+        parent,
+        agent: AgentName::new("worker"),
+        model: ModelRef::new("fake"),
+        workdir: workdir.to_string_lossy().into_owned(),
+        project: None,
+        kind: hya_proto::SessionKind::Project,
+    };
+    let lead = engine.create(create(None)).await.unwrap();
+    let child = engine.create(create(Some(lead))).await.unwrap();
+    let owner = OwnerRunId::new();
+    let fence = engine
+        .store()
+        .acquire_bundle_claim(
+            hya_proto::SESSION_FENCE_CLAIMS,
+            &child.to_string(),
+            &owner.as_uuid().to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let claim = hya_proto::ActorClaim {
+        actor_id: child,
+        epoch: hya_proto::ActorEpoch::from_storage(fence.epoch),
+        owner_run_id: owner,
+    };
     let base = AgentSpec {
         name: AgentName::new("build"),
         model: ModelRef::new("fake"),
@@ -3236,83 +3184,39 @@ export default {
         workdir: workdir.clone(),
         reasoning: None,
     };
-    let allowed = [AgentDef {
-        name: "worker".into(),
-        description: None,
-        category: None,
-        mode: "subagent".into(),
-        effort: None,
-        effort_source: None,
-    }];
-    let categories = CategoryRegistry::default();
-    let is_servable = |_: &ModelRef| true;
-    let ResolvedSpawnMember {
-        agent,
-        binding,
-        agents,
-        resources,
-        sidecar_factory,
-        ..
-    } = resolve_spawn_member(
-        &ResolveSpawnMemberCtx {
-            engine: &engine,
-            binding: &binding,
-            base: &base,
-            caller: "build",
-            allowed_agents: &allowed,
-            categories: &categories,
-            is_servable: &is_servable,
-            guidance: None,
-            sidecar_environment: &environment,
-        },
-        SpawnMember {
-            subagent_type: "worker".into(),
-            ..SpawnMember::default()
-        },
-    )
-    .unwrap();
-    let _lead_turn = engine.try_begin_turn(lead).unwrap();
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    let (child, handle) = supervisor
-        .spawn_resident(
-            lead,
-            agent,
-            (binding, agents, resources, sidecar_factory),
-            String::new(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    let mut bus = engine.bus().subscribe();
-
-    for mail in ["resident mail one", "resident mail two"] {
+    let sidecars = hya_engine::FencedSidecars::default();
+    // Two fenced turns of one member, as `hya/multi-agent` drives two wakes.
+    for prompt in ["resident mail one", "resident mail two"] {
+        let binding = engine.bind_runtime(&workdir).unwrap();
+        let agent = engine
+            .agent_spec_for_binding(&binding, &base, "worker")
+            .unwrap();
+        let agents = engine.agent_roster_for_binding(&binding, "worker").unwrap();
+        let resources = engine
+            .agent_resource_policy_for_binding(&binding, "worker")
+            .unwrap();
+        let admitted = engine
+            .admit_user_prompt_with_binding(Some(&claim), child, prompt.into(), &binding, "worker")
+            .await
+            .unwrap();
         engine
-            .mail_send(
-                lead,
-                MailEndpoint::Handle(handle.clone()),
-                MailKind::Message,
-                mail.into(),
+            .run_driven_turn(
+                child,
+                hya_engine::DrivenTurn {
+                    agent,
+                    binding,
+                    resolved: Some((agents, resources)),
+                    claim: Some(claim),
+                    guidance: None,
+                    route: None,
+                    lease: None,
+                    admitted_prompt: Some(admitted),
+                },
+                &sidecars,
+                CancellationToken::new(),
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let envelope = bus.recv().await.unwrap();
-                if matches!(
-                    ExtensionEvent::from_event(&envelope.event),
-                    Some(ExtensionEvent::AgentActivityChanged {
-                        handle: ref h,
-                        status: RosterStatus::Idle,
-                        ..
-                    }) if h == &handle
-                ) {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
     }
     let events = engine.store().replay(child).await.unwrap();
     let outputs: Vec<_> = events
@@ -3328,7 +3232,7 @@ export default {
     assert_eq!(pid1, pid2);
     assert_eq!((c1, c2), ("1", "2"));
 
-    supervisor.team_cancel(lead).unwrap().cancel();
+    sidecars.release(&claim).await;
     std::fs::remove_dir_all(staging_root).unwrap();
     std::fs::remove_dir_all(workdir).unwrap();
 }

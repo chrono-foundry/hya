@@ -352,7 +352,6 @@ impl std::fmt::Display for OperationId {
     }
 }
 
-uuid_id!(TeamRunId, "team", "Team-run identity (`team_` + UUIDv7).");
 uuid_id!(
     MemberId,
     "mbr",

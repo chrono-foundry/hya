@@ -7,10 +7,6 @@
 //! - [`MultiAgentHooks`] (`NativeHook`)
 //! - [`SupervisorApiHandler`]: `/members`, `/archive`, `/steer`, and the
 //!   member endpoints other bundles call
-//!
-//! [`MultiAgentService`], [`MultiAgentLifecycleHook`],
-//! [`MultiAgentBundleApiHandler`] and [`MultiAgentProjectionReducer`] are not
-//! registered; `hya-engine` fixtures wire them until CHR-43 C.
 //! - [`fold::TeamReducer`] (`ProjectionReducer`, observing `hya/agent-channels`)
 //! - Bounded [`SubagentGovernor`], [`HandleNamer`], [`claims`], and [`handoff`]
 //!
@@ -34,17 +30,13 @@ pub mod governor;
 pub mod handle_naming;
 /// Model-backed and deterministic degraded terminal handoff generation.
 pub mod handoff;
-/// Session-lifecycle hook over [`MultiAgentService`] (engine fixtures).
-pub mod hook;
 /// The supervisor's hook points.
 pub mod hooks;
 /// `report`, `archive`, and `wait` over the supervisor.
 pub mod lifecycle;
 /// Durable payloads and folded team state owned by this bundle.
 pub mod model;
-/// Durable `Event::Extension` projection reducer for `hya/multi-agent`.
-pub mod reducer;
-/// Managed [`hya_runtime_abi::NativeService`] owning multi-agent supervision.
+/// The registered [`hya_runtime_abi::NativeService`] and shared team reads.
 pub mod service;
 /// Member spawning and the `task` tool.
 pub mod spawn;
@@ -57,7 +49,7 @@ pub mod tools;
 /// `wait` parsing and rendering; the `archive` receipt.
 pub mod wait;
 
-pub use api::{MultiAgentBundleApiHandler, SupervisorApiHandler};
+pub use api::SupervisorApiHandler;
 pub use claims::{
     FencedActorLease, MULTI_AGENT_BUNDLE_ID, TeamCheckpoint, acquire_actor_claim,
     lease_root_session, lease_to_actor_claim, list_active_actor_claims, live_member_claim_count,
@@ -74,14 +66,9 @@ pub use handoff::{
     build_handoff_messages, degraded_handoff_doc, degraded_terminal_handoff,
     generate_terminal_handoff,
 };
-pub use hook::{MULTI_AGENT_LIFECYCLE_HOOK_ID, MultiAgentLifecycleHook};
 pub use hooks::MultiAgentHooks;
 pub use lifecycle::{ArchiveTool, ReportTool, WaitTool};
-pub use reducer::{MultiAgentProjectionReducer, decode_multi_agent_projection};
-pub use service::{
-    ArchivedAgentRow, MULTI_AGENT_SERVICE_ID, MemberTarget, MembersSnapshot, MultiAgentService,
-    SupervisorService, resolve_member_target,
-};
+pub use service::{ArchivedAgentRow, MULTI_AGENT_SERVICE_ID, MembersSnapshot, SupervisorService};
 pub use spawn::TaskTool;
 pub use supervisor::{Supervisor, USER_STEER_PREFIX};
 pub use tools::{ListAgentsTool, SearchAgentTool};

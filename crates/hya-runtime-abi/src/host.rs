@@ -13,9 +13,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hya_bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
 use hya_proto::{
-    ActorClaim, AgentName, ChannelPolicySnapshot, Envelope, Event, EventSeq, FinishReason,
-    MemberId, Message, MessageId, ModelRef, OwnerRunId, ProjectId, Projection, SessionId,
-    TokenUsage, ToolCallId, ToolName, ToolSchema, UsagePurpose,
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
+    OwnerRunId, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName, ToolSchema,
+    UsagePurpose,
 };
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ use crate::error::HostError;
 pub struct SessionSummaryMeta {
     /// Session identifier.
     pub session: SessionId,
-    /// Parent session id when spawned as a subagent/child.
+    /// Parent session id when spawned as a child session.
     pub parent: Option<SessionId>,
     /// Bound agent id, if known.
     pub agent: Option<AgentName>,
@@ -514,99 +514,6 @@ pub struct TurnRouteOutcome {
     pub failure_class: TurnRouteFailureClass,
 }
 
-/// Handle to a parked managed resident child member spawned under a parent session.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedMemberHandle {
-    /// Child session identifier.
-    pub session: SessionId,
-    /// Resident supervisor handle within the parent's root team.
-    pub handle: String,
-    /// Durable member identifier.
-    pub member: MemberId,
-}
-
-/// Request to spawn a parked managed resident child member.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ManagedMemberSpawnRequest {
-    /// Parent session spawning the member.
-    pub parent: SessionId,
-    /// Caller agent id authorizing the spawn (used for scope/policy validation).
-    pub caller: AgentName,
-    /// Target agent id to run inside the member.
-    pub agent: AgentName,
-    /// Human-readable display label for the spawned member.
-    pub label: String,
-    /// Optional explicit model route resolved via [`HostModelCaller::resolve_model_route`].
-    pub route: Option<ResolvedModelRoute>,
-    /// Optional initial system context guidance attached to the member.
-    pub system_context: Option<String>,
-    /// Optional actor claim fencing parent mutations.
-    pub actor_claim: Option<ActorClaim>,
-}
-
-/// Request to activate a parked managed resident child member for one episode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ManagedMemberActivateRequest {
-    /// Parent session owning the member.
-    pub parent: SessionId,
-    /// Previously spawned member handle.
-    pub member: ManagedMemberHandle,
-    /// Target agent id bound to the member.
-    pub agent: AgentName,
-    /// Directive prompt delivered to the member.
-    pub directive: String,
-    /// System context guidance for this activation.
-    pub system_context: String,
-    /// Optional explicit model route for this activation.
-    pub route: Option<ResolvedModelRoute>,
-    /// Optional actor claim fencing parent mutations.
-    pub actor_claim: Option<ActorClaim>,
-}
-
-/// Terminal disposition of one managed resident member activation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManagedMemberActivationStatus {
-    /// Member settled or reported `Done`.
-    Done,
-    /// Member failed or reported a non-`Done` outcome.
-    Failed,
-    /// Activation was cancelled cooperatively.
-    Cancelled,
-}
-
-/// Result of activating a managed resident child member.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedMemberActivationOutcome {
-    /// Terminal disposition.
-    pub status: ManagedMemberActivationStatus,
-    /// Final assistant output or error note.
-    pub output_text: String,
-    /// Ordered route attempt outcomes finalized during this activation.
-    pub route_outcomes: Vec<TurnRouteOutcome>,
-}
-
-/// Request to revive an archived direct child member and deliver mail to its DM.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemberMailRevivalRequest {
-    /// Team root session owning the channel log.
-    pub root: SessionId,
-    /// Sender session requesting delivery.
-    pub from_session: SessionId,
-    /// Canonical handle of the sender.
-    pub from_handle: String,
-    /// Canonical handle of the archived direct child.
-    pub target_handle: String,
-    /// Minted DM channel id between sender and target.
-    pub channel: String,
-    /// Message kind (`"message"` or `"announcement"`).
-    pub kind: hya_proto::MailKind,
-    /// Message body text.
-    pub body: String,
-    /// Optional actor claim fencing the sender's mutations.
-    pub actor_claim: Option<ActorClaim>,
-}
-
 /// Result of archiving a session subtree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionTreeArchive {
@@ -674,124 +581,6 @@ pub trait HostTurnRunner: Send + Sync {
     /// Services read it in [`crate::NativeService::stop`].
     fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
         None
-    }
-
-    /// Preflight team depth and capacity budget for `wanted` activations under `parent`.
-    // Adapter: removed in CHR-47.
-    async fn preflight_member_capacity(
-        &self,
-        _parent: SessionId,
-        _wanted: u64,
-    ) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    /// Acquire a root-session driver activity guard keeping the resident team active
-    /// until the returned handle is dropped.
-    // Adapter: removed in CHR-47.
-    async fn begin_root_activity(
-        &self,
-        _parent: SessionId,
-    ) -> Result<Arc<dyn Send + Sync>, HostError> {
-        Ok(Arc::new(()))
-    }
-
-    /// Spawn a parked managed resident child member under `request.parent`.
-    // Adapter: removed in CHR-47.
-    async fn spawn_managed_member(
-        &self,
-        _request: ManagedMemberSpawnRequest,
-    ) -> Result<ManagedMemberHandle, HostError> {
-        Err(HostError::Unavailable(
-            "managed resident member execution is unavailable in this runtime".into(),
-        ))
-    }
-
-    /// Activate a parked managed resident child member and await settlement.
-    // Adapter: removed in CHR-47.
-    async fn activate_managed_member(
-        &self,
-        _request: ManagedMemberActivateRequest,
-        _cancel: CancellationToken,
-    ) -> Result<ManagedMemberActivationOutcome, HostError> {
-        Err(HostError::Unavailable(
-            "managed resident member execution is unavailable in this runtime".into(),
-        ))
-    }
-
-    /// End a managed resident child member and release its live capacity slot.
-    // Adapter: removed in CHR-47.
-    async fn end_managed_member(&self, _parent: SessionId, _handle: &str) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    /// Resolve the effective channel policy snapshot for `session`, if any.
-    // Adapter: removed in CHR-47.
-    async fn session_channel_policy(
-        &self,
-        _session: SessionId,
-    ) -> Result<Option<ChannelPolicySnapshot>, HostError> {
-        Ok(None)
-    }
-
-    /// Return the in-memory acknowledged inbox watermark for `session`, if tracked.
-    // Adapter: removed in CHR-47.
-    fn mail_mark(&self, _session: SessionId) -> Option<u64> {
-        None
-    }
-
-    /// Advance the in-memory mail watermark for `session` and notify listeners.
-    // Adapter: removed in CHR-47.
-    fn notify_mail_consumed(&self, _session: SessionId, _mark: u64, _consumed_incoming: bool) {}
-
-    /// Return `true` when `handle` under `root` is currently parked by an explicit
-    /// user stop/cancellation and should not receive in-flight resident wakeups.
-    // Adapter: removed in CHR-47.
-    fn is_member_stopped_by_user(&self, _root: SessionId, _handle: &str) -> bool {
-        false
-    }
-
-    /// Return the active fenced actor claim for the running turn on `session`, if any.
-    // Adapter: removed in CHR-47.
-    fn active_actor_claim(&self, _session: SessionId) -> Option<ActorClaim> {
-        None
-    }
-
-    /// Revive an archived direct child member and deliver its pending DM mail.
-    ///
-    /// Returns the delivered recipient count (`1`) on success.
-    // Adapter: removed in CHR-47.
-    async fn revive_archived_member_with_mail(
-        &self,
-        _request: MemberMailRevivalRequest,
-    ) -> Result<usize, HostError> {
-        Err(HostError::Unavailable(
-            "archived member revival is unavailable in this runtime".into(),
-        ))
-    }
-
-    /// Archive a subagent session on the user's behalf, cancelling any active
-    /// turn and archiving live descendants first.
-    // Adapter: removed in CHR-47.
-    async fn archive_subagent(
-        &self,
-        _child: SessionId,
-    ) -> Result<hya_tool::ArchiveReceipt, HostError> {
-        Err(HostError::InvalidInput(
-            "subagents are not supervised by this process".into(),
-        ))
-    }
-
-    /// Steer a subagent session with a user message delivered on its parent DM.
-    // Adapter: removed in CHR-47.
-    async fn steer_subagent(
-        &self,
-        _child: SessionId,
-        _text: &str,
-    ) -> Result<hya_tool::MailReceipt, HostError> {
-        Err(HostError::Unavailable(
-            "subagent steering is unavailable in this runtime".into(),
-        ))
     }
 }
 

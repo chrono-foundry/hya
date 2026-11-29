@@ -1,17 +1,16 @@
 //! Registry invariants: canonical names, hidden aliases, bundle ownership,
-//! namespacing, `wait` override precedence, output spill, and native ABI replacement.
+//! namespacing, output spill, and native ABI replacement.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{SessionId, ToolName, ToolSchema};
+use hya_proto::{ToolName, ToolSchema};
 use hya_tool::handle::ArtifactStore;
 use hya_tool::{
-    DuplicateName, LifecyclePlane, LifecycleRequest, MAX_TOOL_OUTPUT_CHARS, Tool, ToolCtx,
-    ToolError, ToolPermission, ToolRegistry, ToolResultPolicy, WaitOutcome, WaitWake,
-    cap_tool_output_spilling, namespace_of, namespaced_name,
+    DuplicateName, MAX_TOOL_OUTPUT_CHARS, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+    ToolResultPolicy, cap_tool_output_spilling, namespace_of, namespaced_name,
 };
 use serde_json::{Value, json};
 
@@ -251,94 +250,6 @@ fn builtin_bundle_ownership_and_removed_kill_tool() {
     assert!(schema.contains("\"target\"") && schema.contains("wakes it again"));
 }
 
-async fn requested_mail_wake(registry: &ToolRegistry) -> bool {
-    let tool = registry.get("wait").expect("wait registered");
-    let (plane, mut rx) = LifecyclePlane::new();
-    let ctx = ctx_with(vec![], std::path::PathBuf::from("."))
-        .with_extension(plane.for_session(SessionId::new()));
-    let call = tokio::spawn(async move { tool.execute(&ctx, json!({"timeout_secs": 5})).await });
-    let Some(LifecycleRequest::Wait { spec, reply, .. }) = rx.recv().await else {
-        panic!("wait must send lifecycle wait request");
-    };
-    reply
-        .send(Ok(WaitOutcome {
-            woke_by: WaitWake::NothingToWaitFor,
-            finished: Vec::new(),
-            already_finished: Vec::new(),
-            running: Vec::new(),
-            mail: Vec::new(),
-            more_mail: false,
-            waited_ms: 0,
-        }))
-        .unwrap();
-    let result = call.await.unwrap().unwrap();
-    assert_eq!(result["metadata"]["woke_by"], "nothing_to_wait_for");
-    spec.wake_on_mail
-}
-
-#[tokio::test]
-async fn wait_override_selects_mail_aware_or_member_only_variant() {
-    let full = hya_tool_loader::builtins();
-    assert_eq!(
-        full.builtin_bundle_origin("wait"),
-        Some("hya/agent-channels")
-    );
-    assert_eq!(
-        full.resolve("wait").unwrap().permission,
-        ToolPermission::ReadOnly
-    );
-    assert!(
-        full.resolve("wait")
-            .unwrap()
-            .tool
-            .schema()
-            .description
-            .contains("mail arrives")
-    );
-    assert_eq!(
-        full.schemas()
-            .iter()
-            .filter(|s| s.name.as_str() == "wait")
-            .count(),
-        1
-    );
-    assert!(requested_mail_wake(&full).await);
-    // The prompt line and the file-operations rule come with the loaded families.
-    assert_eq!(
-        full.snapshot().prompt_line("wait"),
-        Some("block until your subagents finish or new mail arrives")
-    );
-    assert!(
-        full.snapshot()
-            .file_operations_rule(|t| t == "ls")
-            .is_some()
-    );
-
-    let without_channels = hya_tool_loader::from_tool_families(&[
-        "hya/coding-extras",
-        "hya/multi-agent",
-        "hya/network",
-    ]);
-    assert!(without_channels.get("send").is_none());
-    assert_eq!(
-        without_channels.builtin_bundle_origin("wait"),
-        Some("hya/multi-agent")
-    );
-    assert!(!requested_mail_wake(&without_channels).await);
-    // One descriptor: without the channel tools no mail can arrive.
-    assert_eq!(
-        without_channels.snapshot().prompt_line("wait"),
-        Some("block until your subagents finish or new mail arrives")
-    );
-
-    let channel_only = hya_tool_loader::from_tool_families(&["hya/agent-channels"]);
-    assert_eq!(
-        channel_only.builtin_bundle_origin("wait"),
-        Some("hya/agent-channels")
-    );
-    assert_eq!(channel_only.snapshot().file_operations_rule(|_| true), None);
-}
-
 #[test]
 fn prompt_lines_and_file_operations_rules_are_recorded_with_registration() {
     let alpha: Arc<dyn Tool> = Arc::new(NamedTestTool("alpha"));
@@ -437,8 +348,9 @@ fn replacement_child() {
         return;
     };
     if mode == "wrong" {
-        let panic =
-            std::panic::catch_unwind(|| hya_tool_loader::from_tool_families(&["hya/multi-agent"]));
+        let panic = std::panic::catch_unwind(|| {
+            hya_tool_loader::from_tool_families(&["hya/agent-channels"])
+        });
         let error = panic.err().expect("wrong ABI must be rejected");
         let message = error
             .downcast_ref::<String>()
@@ -451,8 +363,8 @@ fn replacement_child() {
         );
         return;
     }
-    let registry = hya_tool_loader::from_tool_families(&["hya/multi-agent"]);
-    let tool = registry.resolve("list_agents").unwrap();
+    let registry = hya_tool_loader::from_tool_families(&["hya/agent-channels"]);
+    let tool = registry.resolve("send").unwrap();
     let ctx = ctx_with(vec![], std::env::current_dir().unwrap());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let result = runtime
@@ -468,10 +380,10 @@ fn replacement_child() {
         .unwrap();
     assert_eq!(result["budgetSeconds"], 8);
     assert_eq!(result["cappedSeconds"], hya_tool::deadline::MIN_TOOL_SECS);
-    let _ = hya_tool_loader::from_tool_families(&["hya/multi-agent"]);
+    let _ = hya_tool_loader::from_tool_families(&["hya/agent-channels"]);
     assert_eq!(
-        registry.builtin_bundle_origin("list_agents"),
-        Some("hya/multi-agent")
+        registry.builtin_bundle_origin("send"),
+        Some("hya/agent-channels")
     );
 }
 
@@ -498,7 +410,7 @@ fn native_family_can_be_replaced_and_wrong_abi_is_rejected() {
             std::env::consts::DLL_SUFFIX
         );
         let dst = format!(
-            "{}hya_multi_agent{}",
+            "{}hya_agent_channels{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         );

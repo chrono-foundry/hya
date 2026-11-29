@@ -236,7 +236,7 @@ hya bundle install --claude ./my-claude-plugin
 hya bundle install --claude './marketplace#code-review'
 ```
 
-Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart`/`SessionEnd`, `SubagentStart` → `agent.spawn`) into a deterministic `.hyabundle`. Unsupported Claude hook events (such as `Stop` or `UserPromptSubmit`) fail import with a clear message rather than being silently ignored.
+Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart`/`SessionEnd`, `SubagentStart` → the `hya/multi-agent:spawn` point) into a deterministic `.hyabundle`. Unsupported Claude hook events (such as `Stop` or `UserPromptSubmit`) fail import with a clear message rather than being silently ignored.
 
 ---
 

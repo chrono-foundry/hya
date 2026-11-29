@@ -4,7 +4,7 @@ use hya_proto::{
     AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
 };
 
-use super::{AgentSpec, DRAIN_DEADLINE, SessionEngine};
+use super::{AgentSpec, SessionEngine};
 use crate::error::CoreError;
 
 impl SessionEngine {
@@ -311,29 +311,19 @@ impl SessionEngine {
         Ok(id)
     }
 
-    /// Refuse deletion of a registered member, whose identity remains revivable
-    /// on its root even after archival. Delete the root to remove the whole team.
+    /// Let the `session.close.before` hooks refuse deleting a child session
+    /// before any of its work is cancelled; [`Self::delete_session`] runs
+    /// them for every session it deletes.
     ///
     /// # Errors
-    /// Returns an invalid-operation error for members, or store failures.
+    /// [`CoreError::Invalid`] with the refusing hook's reason; store failures.
     pub async fn ensure_session_delete_allowed(&self, session: SessionId) -> Result<(), CoreError> {
-        let (root, depth) = self.session_lineage(session).await?;
-        if depth > 0
-            && self.replay(root).await?.iter().any(|envelope| {
-                matches!(
-                    hya_tool::extension::ExtensionEvent::from_event(&envelope.event),
-                    Some(hya_tool::extension::ExtensionEvent::AgentRegistered {
-                        agent_session, ..
-                    }) if agent_session == session
-                )
-            })
-        {
-            return Err(CoreError::Invalid(
-                "cannot delete a team member session; archive the subagent or delete the root"
-                    .into(),
-            ));
+        let (_, depth) = self.session_lineage(session).await?;
+        if depth == 0 {
+            return Ok(());
         }
-        Ok(())
+        self.before_session_close(session, crate::hooks::SessionCloseKind::Delete)
+            .await
     }
 
     /// Run the `session.close.before` hooks for closing `session`'s tree.
@@ -361,19 +351,8 @@ impl SessionEngine {
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
         self.before_session_close(session, crate::hooks::SessionCloseKind::Delete)
             .await?;
-        self.ensure_session_delete_allowed(session).await?;
-        // Root-turn teardown (ADR-0015 §1): deleting a team root force-archives
-        // every live descendant (claims release, roster exits) before the log
-        // goes away. A failed ending must not leave tasks writing a deleted log.
-        if let Ok((root, 0)) = self.session_lineage(session).await {
-            tokio::time::timeout(DRAIN_DEADLINE, self.force_archive_team(root)).await
-                .map_err(|_| CoreError::Invalid("session deletion timed out waiting for resident endings; no sessions were deleted".into()))??;
-        }
         let deleted = self.store.delete_session(session).await?;
         if deleted {
-            if let Some(supervisor) = self.resident_supervisor() {
-                supervisor.forget_wait_stalls(session);
-            }
             self.notify_session_lifecycle(session, false).await;
         }
         Ok(deleted)

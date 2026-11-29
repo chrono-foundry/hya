@@ -48,7 +48,6 @@ fn every_hook_keeps_its_wire_shape() {
             }
             HookName::CompactionAfter => check!(CompactionAfterParams, Value),
             HookName::SessionStart | HookName::SessionEnd => check!(SessionLifecycleParams, Value),
-            HookName::AgentSpawn => check!(AgentSpawnParams, Value),
             HookName::ModelFallback => check!(ModelFallbackParams, ModelFallbackOutcomeWire),
         }
     }

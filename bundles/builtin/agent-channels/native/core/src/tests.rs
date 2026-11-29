@@ -530,32 +530,6 @@ impl HostTurnRunner for MockHost {
     async fn turn_status(&self, _session: SessionId) -> Result<TurnStatus, HostError> {
         Ok(TurnStatus::Idle)
     }
-
-    async fn session_channel_policy(
-        &self,
-        session: SessionId,
-    ) -> Result<Option<ChannelPolicySnapshot>, HostError> {
-        Ok(self.policies.lock().unwrap().get(&session).copied())
-    }
-
-    fn mail_mark(&self, session: SessionId) -> Option<u64> {
-        self.marks.lock().unwrap().get(&session).copied()
-    }
-
-    fn notify_mail_consumed(&self, session: SessionId, mark: u64, consumed_incoming: bool) {
-        self.notified
-            .lock()
-            .unwrap()
-            .push((session, mark, consumed_incoming));
-    }
-
-    fn is_member_stopped_by_user(&self, root: SessionId, handle: &str) -> bool {
-        self.stopped_by_user
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(r, h)| *r == root && h == handle)
-    }
 }
 
 #[async_trait]

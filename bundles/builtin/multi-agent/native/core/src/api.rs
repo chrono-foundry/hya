@@ -2,8 +2,8 @@
 //!
 //! Exposes `/members`, `/archive`, and `/steer` on both session-scoped
 //! (`/v2/sessions/{id}/bundles/hya%2Fmulti-agent/...`) and global-scoped
-//! (`/v2/bundles/hya%2Fmulti-agent/api/...`) mounts, replacing the temporary
-//! in-tree `builtin_bundle_apis.rs` shim in `hya-server`.
+//! (`/v2/bundles/hya%2Fmulti-agent/api/...`) mounts, plus the member
+//! endpoints other bundles call.
 
 use std::sync::Arc;
 
@@ -15,24 +15,6 @@ use hya_runtime_abi::{
     NativeBundleApiRequest,
 };
 use serde_json::{Value, json};
-
-use crate::claims::MULTI_AGENT_BUNDLE_ID;
-use crate::service::MultiAgentService;
-
-/// Native [`NativeBundleApiHandler`] serving `/members`, `/archive`, and `/steer`.
-pub struct MultiAgentBundleApiHandler {
-    service: Arc<MultiAgentService>,
-    endpoints: Vec<NativeApiEndpoint>,
-}
-
-impl MultiAgentBundleApiHandler {
-    /// Construct the bundle API handler bound to `service`.
-    #[must_use]
-    pub fn new(service: Arc<MultiAgentService>) -> Self {
-        let endpoints = user_endpoints();
-        Self { service, endpoints }
-    }
-}
 
 /// `/members`, `/archive`, and `/steer`, session-scoped and global.
 fn user_endpoints() -> Vec<NativeApiEndpoint> {
@@ -129,76 +111,6 @@ fn host_error_reply(error: HostError) -> NativeBundleApiReply {
         HostError::Cancelled => error_reply(499, "cancelled", "cancelled"),
         HostError::Storage(message) | HostError::Internal(message) => {
             error_reply(500, "internal", &message)
-        }
-    }
-}
-
-#[async_trait]
-impl NativeBundleApiHandler for MultiAgentBundleApiHandler {
-    fn id(&self) -> &str {
-        MULTI_AGENT_BUNDLE_ID
-    }
-
-    fn endpoints(&self) -> &[NativeApiEndpoint] {
-        &self.endpoints
-    }
-
-    async fn handle(
-        &self,
-        request: NativeBundleApiRequest,
-    ) -> Result<NativeBundleApiReply, HostError> {
-        let session = match resolve_target_session(&request) {
-            Ok(session) => session,
-            Err(reply) => return Ok(reply),
-        };
-        let runtime = self.service.runtime()?;
-
-        match request.api.as_str() {
-            "list_members" | "list_members_global" => {
-                match MultiAgentService::list_members(runtime.as_ref(), session).await {
-                    Ok(snapshot) => Ok(NativeBundleApiReply {
-                        status: 200,
-                        body: json!({
-                            "session": snapshot.session,
-                            "root": snapshot.root,
-                            "members": snapshot.members,
-                            "roster": snapshot.roster,
-                            "archived": snapshot.archived,
-                        }),
-                    }),
-                    Err(error) => Ok(host_error_reply(error)),
-                }
-            }
-            "archive_subagent" | "archive_subagent_global" => {
-                match MultiAgentService::archive_subagent(runtime.as_ref(), session).await {
-                    Ok(receipt) => Ok(NativeBundleApiReply {
-                        status: 200,
-                        body: json!({
-                            "handle": receipt.handle,
-                            "cancelledTurn": receipt.cancelled_turn,
-                            "descendants": receipt.descendants,
-                        }),
-                    }),
-                    Err(error) => Ok(host_error_reply(error)),
-                }
-            }
-            "steer_subagent" | "steer_subagent_global" => {
-                let text = request
-                    .body
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                match MultiAgentService::steer_subagent(runtime.as_ref(), session, text).await {
-                    Ok(receipt) => Ok(NativeBundleApiReply {
-                        status: 200,
-                        body: json!({ "from": receipt.from }),
-                    }),
-                    Err(error) => Ok(host_error_reply(error)),
-                }
-            }
-            other => Err(HostError::NotFound(format!(
-                "unknown multi-agent endpoint `{other}`"
-            ))),
         }
     }
 }
@@ -491,7 +403,7 @@ impl SupervisorApiHandler {
             }
             "list_members" | "list_members_global" => {
                 let host = supervisor.host()?;
-                let snapshot = MultiAgentService::list_members(host.as_ref(), session).await?;
+                let snapshot = crate::service::list_members(host.as_ref(), session).await?;
                 Ok(json!({
                     "session": snapshot.session,
                     "root": snapshot.root,

@@ -13,7 +13,7 @@
 //! store's replay-consistent projection cache); there is no parallel read
 //! model.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -171,7 +171,7 @@ impl HostSessionReads for StoreSessionReads {
 
 /// Fold a usage report for `session` from the replayed projections.
 ///
-/// `tree` walks `members[].child` spawn edges recorded on each parent log,
+/// `tree` walks the session tree (`SessionCreated{parent}` edges)
 /// breadth-first, visiting each session once; `root` first walks the
 /// `SessionCreated{parent}` chain to the lineage root.
 ///
@@ -189,6 +189,19 @@ pub async fn session_usage_report(
         UsageScope::Root => lineage_root(store, session).await?,
         UsageScope::Session | UsageScope::Tree => session,
     };
+    let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
+    if scope != UsageScope::Session {
+        for envelope in store.replay_tree(root).await? {
+            if let hya_proto::Event::SessionCreated {
+                session,
+                parent: Some(parent),
+                ..
+            } = envelope.event
+            {
+                children.entry(parent).or_default().push(session);
+            }
+        }
+    }
     let mut queue = VecDeque::from([root]);
     let mut seen = BTreeSet::from([root]);
     let mut sessions = Vec::new();
@@ -201,14 +214,9 @@ pub async fn session_usage_report(
         }
         let projection = store.read_projection_shared(current).await?;
         let state = &projection.session;
-        if scope != UsageScope::Session {
-            for child in hya_tool::extension::members_projection(&projection)
-                .iter()
-                .filter_map(|member| member.child)
-            {
-                if seen.insert(child) {
-                    queue.push_back(child);
-                }
+        for &child in children.get(&current).into_iter().flatten() {
+            if seen.insert(child) {
+                queue.push_back(child);
             }
         }
         merged.merge(&state.usage);

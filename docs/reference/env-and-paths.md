@@ -52,7 +52,6 @@ Inside any repository registered as a Project root, Hya discovers:
 | Variable | Default | Overrides |
 | --- | --- | --- |
 | `HYA_COMPACTION_KEEP_RECENT` | `6` | `compaction.keep_recent` in `hya/compaction`'s `config.yml` (read by the bundle) |
-| `HYA_COMPACTION_SUMMARY_MAX_TOKENS` | `4096` | `compaction.summary_max_tokens` in `hya/compaction`'s `config.yml` |
 | `HYA_TOKEN_ACCOUNTING` | `auto` | `config.yaml` `context.token_accounting` (`auto \| provider \| estimate`); an unknown value is ignored |
 | `HYA_SUBAGENT_MAX_CONCURRENCY` | `100` | `subagents.max_concurrency` |
 | `HYA_SUBAGENT_BUDGET` | `1024` | `subagents.per_run_budget` |

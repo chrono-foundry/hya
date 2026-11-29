@@ -13,7 +13,6 @@ export const HOOK_NAMES = [
   "compaction.after",
   "session.start",
   "session.end",
-  "agent.spawn",
   "model.fallback",
 ] as const
 export type HookName = (typeof HOOK_NAMES)[number]
@@ -32,7 +31,6 @@ export const HOOK_METHODS = {
   CompactionAfter: "hook/compaction.after",
   SessionStart: "hook/session.start",
   SessionEnd: "hook/session.end",
-  AgentSpawn: "hook/agent.spawn",
   ModelFallback: "hook/model.fallback",
 } as const
 
@@ -50,7 +48,6 @@ export type HookParams = {
   readonly "compaction.after": CompactionAfterParams
   readonly "session.start": SessionLifecycleParams
   readonly "session.end": SessionLifecycleParams
-  readonly "agent.spawn": AgentSpawnParams
   readonly "model.fallback": ModelFallbackParams
 }
 
@@ -68,7 +65,6 @@ export type HookReplies = {
   readonly "compaction.after": Readonly<Record<string, never>>
   readonly "session.start": Readonly<Record<string, never>>
   readonly "session.end": Readonly<Record<string, never>>
-  readonly "agent.spawn": Readonly<Record<string, never>>
   readonly "model.fallback": ModelFallbackOutcomeWire
 }
 
@@ -88,11 +84,6 @@ export type Action = ("tool") |
 ("externaldirectory")
 
 export type AgentName = string
-
-export type AgentSpawnParams = {
-  readonly parent: SessionId
-  readonly child: SessionId
-}
 
 export type ChatParamsOutcomeWire = ({ readonly outcome: "continue" } & {
   readonly request: WireCompletionRequest
@@ -599,8 +590,6 @@ export type StepCut = {
   readonly kept_head: MessageId
 }
 
-export type TeamRunId = string
-
 export type TextCompleteOutcomeWire = ({ readonly outcome: "continue" } & {
   readonly text: string
 })
@@ -773,10 +762,6 @@ export function isAction(value: unknown): value is Action {
 }
 
 export function isAgentName(value: unknown): value is AgentName { return typeof value === "string" }
-
-export function isAgentSpawnParams(value: unknown): value is AgentSpawnParams {
-  return isRecord(value) && ("parent" in value && isSessionId(value["parent"])) && ("child" in value && isSessionId(value["child"]))
-}
 
 export function isChatParamsOutcomeWire(value: unknown): value is ChatParamsOutcomeWire {
   return (isRecord(value) && value["outcome"] === "continue" && isRecord(value) && ("request" in value && isWireCompletionRequest(value["request"])))
@@ -1020,8 +1005,6 @@ export function isStepCut(value: unknown): value is StepCut {
   return isRecord(value) && ("through_part" in value && isPartId(value["through_part"])) && ("kept_head" in value && isMessageId(value["kept_head"]))
 }
 
-export function isTeamRunId(value: unknown): value is TeamRunId { return typeof value === "string" }
-
 export function isTextCompleteOutcomeWire(value: unknown): value is TextCompleteOutcomeWire {
   return (isRecord(value) && value["outcome"] === "continue" && isRecord(value) && ("text" in value && typeof value["text"] === "string"))
 }
@@ -1127,7 +1110,6 @@ export const HOOK_PARAM_GUARDS = {
   "compaction.after": isCompactionAfterParams,
   "session.start": isSessionLifecycleParams,
   "session.end": isSessionLifecycleParams,
-  "agent.spawn": isAgentSpawnParams,
   "model.fallback": isModelFallbackParams,
 } as const
 export function isHookParams<K extends HookName>(name: K, value: unknown): value is HookParams[K] {

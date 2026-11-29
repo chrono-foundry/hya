@@ -115,8 +115,6 @@ pub enum HookPoint {
     SessionStart,
     /// Observe session closure/archive (`session.end`).
     SessionEnd,
-    /// Observe child subagent registration (`agent.spawn`).
-    AgentSpawn,
     /// Rewrite shell command text before execution (`command.execute.before`).
     CommandExecuteBefore,
     /// Rewrite user prompt text before admission (`message.user.before`).
@@ -151,7 +149,7 @@ pub enum HookPoint {
 
 impl HookPoint {
     /// Every core hook point, in dispatch-table order.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 22] = [
         Self::ToolExecuteBefore,
         Self::ToolExecuteAfter,
         Self::ToolVisibility,
@@ -159,7 +157,6 @@ impl HookPoint {
         Self::CompactionAfter,
         Self::SessionStart,
         Self::SessionEnd,
-        Self::AgentSpawn,
         Self::CommandExecuteBefore,
         Self::MessageUserBefore,
         Self::TurnAdmit,
@@ -188,7 +185,6 @@ impl HookPoint {
             Self::CompactionAfter => "compaction.after",
             Self::SessionStart => "session.start",
             Self::SessionEnd => "session.end",
-            Self::AgentSpawn => "agent.spawn",
             Self::CommandExecuteBefore => "command.execute.before",
             Self::MessageUserBefore => "message.user.before",
             Self::TurnAdmit => "turn.admit",
@@ -386,15 +382,6 @@ pub struct NativeCompactionAfterInput {
 pub struct NativeSessionLifecycleInput {
     /// Affected session identifier.
     pub session: SessionId,
-}
-
-/// Input passed to `agent.spawn` native hooks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeAgentSpawnInput {
-    /// Parent session identifier.
-    pub parent: SessionId,
-    /// Newly registered child session identifier.
-    pub child: SessionId,
 }
 
 /// Input passed to `command.execute.before` native hooks.
@@ -650,11 +637,6 @@ pub trait NativeHook: Send + Sync {
 
     /// Notified on session end (`session.end`).
     async fn session_end(&self, _input: NativeSessionLifecycleInput) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    /// Notified on child subagent spawn (`agent.spawn`).
-    async fn agent_spawn(&self, _input: NativeAgentSpawnInput) -> Result<(), HostError> {
         Ok(())
     }
 
@@ -925,7 +907,7 @@ pub trait ProjectionReducer: Send + Sync {
 pub struct UriResolveCtx<'a> {
     /// Session id requesting the handle, if known.
     pub session: Option<SessionId>,
-    /// Optional actor claim fencing resident/subagent side effects.
+    /// Optional actor claim fencing the session's side effects.
     pub actor_claim: Option<ActorClaim>,
     /// Session working directory.
     pub workdir: &'a Path,

@@ -29,8 +29,8 @@ pub use abi::{
 pub use error::{AbiError, HostError};
 pub use extensions::{
     DriverReport, DriverRequest, DriverRunOutcome, ExtensionEventContext, HeadlessRunPhase,
-    HookPoint, NativeAgentSpawnInput, NativeApiEndpoint, NativeBundleApiHandler,
-    NativeBundleApiReply, NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
+    HookPoint, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
+    NativeBundleApiRequest, NativeChatParamsInput, NativeCommandBeforeInput,
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
     NativeCompactionTrigger, NativeDriver, NativeHeadlessRunInput, NativeHook,
     NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
@@ -46,9 +46,7 @@ pub use host::{
     AgentModelRequest, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
     BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
     HostBundleStorage, HostCatalogReader, HostEventBus, HostExtensionRegistry, HostModelCaller,
-    HostRuntime, HostSessionStore, HostTurnRunner, ManagedMemberActivateRequest,
-    ManagedMemberActivationOutcome, ManagedMemberActivationStatus, ManagedMemberHandle,
-    ManagedMemberSpawnRequest, MemberMailRevivalRequest, ModelCallRequest, ModelCallResponse,
+    HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest, ModelCallResponse,
     ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo, ResolvedModelRoute,
     ResolvedModelRouteCandidate, SIDECAR_LOST, ScopeCatalogSnapshot, SessionListFilter,
     SessionSummaryMeta, SessionTreeArchive, TurnOutcome, TurnRouteFailureClass, TurnRouteOutcome,

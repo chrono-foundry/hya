@@ -102,8 +102,6 @@ plugin_hooks! {
     SessionStart: "session.start" => SessionLifecycleParams => (),
     /// Notified when a session is closed (archived or deleted).
     SessionEnd: "session.end" => SessionLifecycleParams => (),
-    /// Notified when a subagent is registered under its parent.
-    AgentSpawn: "agent.spawn" => AgentSpawnParams => (),
     /// Choose the next model after a provider failed before any stream
     /// existed: `retry{model}` or `give_up`. First `retry` wins; fail-open.
     ModelFallback: "model.fallback" => ModelFallbackParams => ModelFallbackOutcomeWire,
@@ -744,9 +742,10 @@ pub enum WireResource {
         /// Command string.
         value: String,
     },
-    /// Subagent identity resource.
-    Subagent {
-        /// Subagent name or id.
+    /// Agent identity resource.
+    #[serde(rename = "subagent")]
+    Agent {
+        /// Agent name or id.
         value: String,
     },
     /// URL resource.
@@ -1033,15 +1032,6 @@ pub struct CompactionAfterParams {
 pub struct SessionLifecycleParams {
     /// Session that was created or closed.
     pub session: SessionId,
-}
-
-/// Params for `hook/agent.spawn`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentSpawnParams {
-    /// Session of the parent (the roster-owning team root).
-    pub parent: SessionId,
-    /// Session of the freshly registered child.
-    pub child: SessionId,
 }
 
 /// Class of a pre-stream provider failure in `hook/model.fallback`.

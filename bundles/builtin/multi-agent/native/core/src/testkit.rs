@@ -111,6 +111,11 @@ pub struct FakeHost {
     /// Sessions whose wake text passed [`HostTurnRunner::user_text`], which
     /// appends ` [hooked]`.
     pub hooked: Mutex<Vec<SessionId>>,
+    /// Agents whose manifest asks for a model-written handoff; the others
+    /// are `deterministic`.
+    pub model_handoff: Mutex<HashSet<String>>,
+    /// Requests of [`HostModelCaller::complete`], which answers `HANDOFF`.
+    pub completes: Mutex<Vec<ModelCallRequest>>,
 }
 
 impl FakeHost {
@@ -137,6 +142,8 @@ impl FakeHost {
             denied: Mutex::new(HashSet::new()),
             drain: Mutex::new(None),
             hooked: Mutex::new(Vec::new()),
+            model_handoff: Mutex::new(HashSet::new()),
+            completes: Mutex::new(Vec::new()),
         })
     }
 
@@ -301,7 +308,7 @@ impl FakeHost {
     }
 }
 
-fn prepared(name: &AgentName) -> PreparedAgent {
+fn prepared(name: &AgentName, model_handoff: bool) -> PreparedAgent {
     serde_json::from_value(json!({
         "id": name,
         "description": null,
@@ -314,7 +321,7 @@ fn prepared(name: &AgentName) -> PreparedAgent {
         "workdir": null,
         "resource_view": {},
         "can_spawn": [],
-        "handoff": "deterministic",
+        "handoff": if model_handoff { "model" } else { "deterministic" },
         "hook_refs": [],
     }))
     .unwrap()
@@ -714,10 +721,22 @@ impl HostTurnRunner for FakeHost {
 impl HostModelCaller for FakeHost {
     async fn complete(
         &self,
-        _request: ModelCallRequest,
+        request: ModelCallRequest,
         _cancel: CancellationToken,
     ) -> Result<ModelCallResponse, HostError> {
-        Err(HostError::Unavailable("no model in tests".into()))
+        let model = request
+            .model
+            .clone()
+            .unwrap_or_else(|| ModelRef::new("fake/model"));
+        self.completes.lock().unwrap().push(request);
+        Ok(ModelCallResponse {
+            model,
+            text: "HANDOFF".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            finish_reason: hya_proto::FinishReason::Stop,
+            usage: None,
+        })
     }
 
     async fn stream(
@@ -774,7 +793,8 @@ impl HostCatalogReader for FakeHost {
         name: &AgentName,
         _session: Option<SessionId>,
     ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok((name.as_str() != "missing").then(|| prepared(name)))
+        let model_handoff = self.model_handoff.lock().unwrap().contains(name.as_str());
+        Ok((name.as_str() != "missing").then(|| prepared(name, model_handoff)))
     }
 
     async fn list_skills(

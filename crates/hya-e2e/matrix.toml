@@ -521,15 +521,15 @@ reason = "never defined — same as T1.1; the tier list it came from was not com
 
 [[retired]]
 id = "T2.10"
-reason = "the explicit swarm `join` tool was removed by ADR-0016's simplified channel plane; channel membership rules live in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs)"
+reason = "the explicit swarm `join` tool was removed by ADR-0016's simplified channel plane; channel membership rules live in Track I (bundles/builtin/multi-agent/native/tests/it/team_mail.rs)"
 
 [[retired]]
 id = "T2.11"
-reason = "the explicit swarm `leave` tool was removed by ADR-0016's simplified channel plane; channel delivery and policy denial live in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs) and Track P T2.25"
+reason = "the explicit swarm `leave` tool was removed by ADR-0016's simplified channel plane; channel delivery and policy denial live in Track I (bundles/builtin/multi-agent/native/tests/it/mail_routing.rs) and Track P T2.25"
 
 [[retired]]
 id = "T2.12"
-reason = "cross-unit channel isolation is enforced and exhaustively tested in Track I (crates/hya-engine/tests/it/subagent_lifecycle.rs); Track P covers installed channel policy enforcement in T2.25"
+reason = "cross-unit channel isolation is enforced and exhaustively tested in Track I (bundles/builtin/multi-agent/native/tests/it/mail_routing.rs); Track P covers installed channel policy enforcement in T2.25"
 
 [[retired]]
 id = "T2.18"

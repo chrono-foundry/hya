@@ -156,11 +156,11 @@ impl Transcript for TurnTranscript<'_> {
     }
 }
 
-/// What `/summarize` folds: the session's current episode.
-pub(in crate::engine) struct EpisodeTranscript;
+/// What `/summarize` folds: the session's current context window.
+pub(in crate::engine) struct WindowTranscript;
 
 #[async_trait]
-impl Transcript for EpisodeTranscript {
+impl Transcript for WindowTranscript {
     async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError> {
         summary_messages(projection).map_err(|error| ToolError::Other(error.to_string()))
     }

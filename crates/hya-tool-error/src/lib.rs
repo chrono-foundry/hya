@@ -25,7 +25,7 @@ pub enum Action {
     Grep,
     /// Bash command execution (`bash`).
     Bash,
-    /// Subagent spawn (`task`).
+    /// Agent spawn (`task`).
     Task,
     /// MCP tool call (`mcp__…`).
     Mcp,
@@ -56,8 +56,8 @@ pub enum Resource {
     Glob(String),
     /// Shell command text, or namespaced MCP tool name.
     Command(String),
-    /// Subagent / agent type id.
-    Subagent(String),
+    /// Agent id (an agent run or spawn target).
+    Agent(String),
     /// Fetched URL.
     Url(String),
     /// Web-search query string.
@@ -77,7 +77,7 @@ impl Resource {
             | Resource::Path(s)
             | Resource::Glob(s)
             | Resource::Command(s)
-            | Resource::Subagent(s)
+            | Resource::Agent(s)
             | Resource::Url(s)
             | Resource::WebSearch(s)
             | Resource::Skill(s) => s.clone(),

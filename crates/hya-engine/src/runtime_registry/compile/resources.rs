@@ -136,6 +136,9 @@ pub(crate) struct CompiledResourceView {
     pub(super) tools: BTreeMap<String, ResolvedTool>,
     schemas: Vec<ToolSchema>,
     advertise: BTreeSet<String>,
+    /// Tools whose bundle marks them `view.undeniable`: offered even when
+    /// `advertise` lists a subset.
+    undeniable: BTreeSet<String>,
     skills: Arc<Vec<SkillCatalogEntry>>,
     canonical_hook_ids: Arc<[String]>,
     /// Whether the selected view includes the canonical harness skill facade
@@ -475,6 +478,7 @@ impl TurnBinding {
         }
 
         let mut tools = BTreeMap::new();
+        let mut undeniable = BTreeSet::new();
         let mut mcp_expansions = BTreeMap::new();
         for (public_name, canonical_id) in tool_public.iter().chain(mcp_public.iter()) {
             let (kind, candidates) = if partitions.tool.contains_key(canonical_id) {
@@ -572,6 +576,9 @@ impl TurnBinding {
                 }
                 ResourceCandidate::HarnessTool { resolved, .. }
                 | ResourceCandidate::HarnessMcp { resolved, .. } => {
+                    if candidate.view().undeniable {
+                        undeniable.insert(public_name.clone());
+                    }
                     tools.insert(public_name.clone(), resolved.clone());
                 }
                 ResourceCandidate::BundleLocalSkill { .. }
@@ -693,6 +700,7 @@ impl TurnBinding {
             tools,
             schemas,
             advertise: policy.advertise.clone(),
+            undeniable,
             skills: Arc::new(skills),
             canonical_hook_ids: Arc::clone(&policy.canonical_hook_ids),
             skill_facade_selected,
@@ -760,7 +768,7 @@ impl TurnBinding {
 
 impl CompiledResourceView {
     pub(crate) fn advertises(&self, name: &str) -> bool {
-        self.advertise.is_empty() || self.advertise.contains(name)
+        self.advertise.is_empty() || self.advertise.contains(name) || self.undeniable.contains(name)
     }
 
     pub(crate) fn tool_schemas(&self) -> Vec<ToolSchema> {

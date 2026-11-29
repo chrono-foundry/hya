@@ -428,15 +428,6 @@ impl HookChain {
         }
     }
 
-    /// `agent.spawn` observers.
-    pub async fn agent_spawn(&self, input: NativeAgentSpawnInput) {
-        for hook in self.matching(HookPoint::AgentSpawn) {
-            if let Err(error) = hook.agent_spawn(input.clone()).await {
-                warn(hook.as_ref(), "agent.spawn", &error);
-            }
-        }
-    }
-
     /// `model.stream.permit`: every entry's guard, held together.
     pub async fn model_stream_permit(
         &self,

@@ -180,7 +180,7 @@ async fn retry_fixture(
     let mut engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        support::builtin_test_runtime().runtime,
+        support::builtin_test_runtime(),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     );

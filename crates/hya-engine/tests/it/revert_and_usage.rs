@@ -490,7 +490,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
                     json!({"path": "a.txt", "content": "after"}),
                 )))),
             ),
-            support::builtin_test_runtime().runtime,
+            support::builtin_test_runtime(),
             perm.clone(),
             EventBus::default(),
         );
@@ -531,7 +531,7 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
     let engine = SessionEngine::new(
         slow_store,
         Arc::new(ProviderRouter::new()),
-        support::builtin_test_runtime().runtime,
+        support::builtin_test_runtime(),
         perm,
         EventBus::default(),
     );

@@ -99,9 +99,8 @@ impl ErasedPlane {
 /// Type-indexed container of optional domain planes attached to [`ToolCtx`].
 ///
 /// Core `hya-bare` passes an empty [`ExtensionPlanes`]. Extension bundles and
-/// host adapters attach domain planes (such as [`crate::SpawnerPlane`],
-/// [`crate::LifecyclePlane`], [`crate::ProjectActivityPlane`], agent rosters,
-/// or [`ParentSession`])
+/// host adapters attach domain planes (such as
+/// [`crate::ProjectActivityPlane`], agent rosters, or [`ParentSession`])
 /// without coupling [`ToolCtx`] to domain subsystems (ADR-0039).
 #[derive(Clone, Default)]
 pub struct ExtensionPlanes {

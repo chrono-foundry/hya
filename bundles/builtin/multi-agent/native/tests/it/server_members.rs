@@ -1,14 +1,18 @@
 //! A member session over the public HTTP and gRPC surfaces: client turns
 //! and session mutations are refused (members are steered with mail), a fork
 //! is an independent root, and deleting a member is refused while deleting
-//! the root ends the team.
+//! the root ends the team; `/archive` and `/steer` refuse a session that is
+//! no member the same way over both transports.
 //!
 //! Moved from `crates/hya-server/tests/it/v2_providers_and_agents.rs`
 //! (`member_turns_mutations_and_mail_steering_refused_over_http_and_grpc`,
 //! `member_fork_copies_snapshot_without_mutating_source`) and
 //! `crates/hya-server/tests/it/v2_streaming_and_shutdown.rs`
 //! (`delete_session_enforces_team_ownership_and_joins_live_episodes`), where
-//! the members were registered on the core supervisor.
+//! the members were registered on the core supervisor, and
+//! `crates/hya-server/tests/it/v2_grpc_parity.rs`
+//! (`subagent_control_refusals_match_over_http_and_grpc`), which served
+//! `/archive` and `/steer` from the core adapters.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -267,5 +271,68 @@ async fn deleting_a_member_is_refused_and_deleting_the_root_ends_the_team() {
         child_gate.release();
         leaf_gate.release();
         h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn archive_and_steer_refuse_non_members_alike_over_http_and_grpc() {
+    use pb::bundle_api_server::BundleApi as _;
+    let h = Harness::new().await;
+    let state = state(&h);
+    let app = router(state.clone());
+    let grpc = V2Grpc::new(state);
+    let stranger = h
+        .engine
+        .create(hya_engine::CreateSession {
+            parent: Some(h.root),
+            agent: h.agent.name.clone(),
+            model: h.agent.model.clone(),
+            workdir: h.dir.to_string_lossy().into_owned(),
+            project: None,
+            kind: hya_proto::SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    for (session, path, body) in [
+        (h.root, "/archive", json!({})),
+        (h.root, "/steer", json!({"text": "hello"})),
+        (stranger, "/archive", json!({})),
+        (stranger, "/steer", json!({"text": "hello"})),
+    ] {
+        let http = call(
+            &app,
+            Method::POST,
+            &format!("/v2/sessions/{session}/bundles/hya%2Fmulti-agent{path}"),
+            body.clone(),
+        )
+        .await;
+        assert!(http.0.is_client_error(), "{path} on {session}: {http:?}");
+        if session == h.root {
+            assert_eq!(http.0, StatusCode::BAD_REQUEST);
+            assert!(
+                http.1["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not a subagent"),
+                "{http:?}"
+            );
+        }
+        let reply = grpc
+            .invoke_session_bundle_api(tonic::Request::new(pb::InvokeSessionBundleApiRequest {
+                session: session.to_string(),
+                bundle: "hya/multi-agent".into(),
+                method: "POST".into(),
+                path: path.into(),
+                query: Default::default(),
+                body: Some(serde_json::from_value(body).unwrap()),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let grpc_body = serde_json::to_value(reply.body.unwrap()).unwrap();
+        assert_eq!(
+            (reply.status, grpc_body),
+            (u32::from(http.0.as_u16()), http.1)
+        );
     }
 }

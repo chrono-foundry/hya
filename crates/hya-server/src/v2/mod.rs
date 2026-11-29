@@ -225,10 +225,6 @@ impl From<hya_engine::CoreError> for V2Error {
         let code = match &error {
             hya_engine::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
             hya_engine::CoreError::Invalid(_) => Code::InvalidArgument,
-            hya_engine::CoreError::CapacityExceeded { .. }
-            | hya_engine::CoreError::MailboxRejected(_)
-            | hya_engine::CoreError::MailRevivalRequired { .. } => Code::FailedPrecondition,
-            hya_engine::CoreError::MailAuthorizationRejected { .. } => Code::PermissionDenied,
             _ => Code::Internal,
         };
         Self::new(code, error.to_string())
@@ -509,50 +505,6 @@ mod workflow_error_regression {
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
                 json!({"error": {"code": wire_code, "message": "failure"}}),
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod mail_error_tests {
-    use super::*;
-
-    #[test]
-    fn mail_errors_share_http_and_grpc_client_codes() {
-        for (error, expected, http, grpc) in [
-            (
-                hya_engine::CoreError::MailAuthorizationRejected {
-                    sender: "main/outsider".into(),
-                    channel: "DM-test1234".into(),
-                    reason: "sender is not a channel member".into(),
-                },
-                Code::PermissionDenied,
-                403,
-                tonic::Code::PermissionDenied,
-            ),
-            (
-                hya_engine::CoreError::MailboxRejected("report gate is closed".into()),
-                Code::FailedPrecondition,
-                409,
-                tonic::Code::FailedPrecondition,
-            ),
-            (
-                hya_engine::CoreError::MailRevivalRequired {
-                    sender: "main".into(),
-                    channel: "direct:main/worker".into(),
-                    target: "main/worker".into(),
-                },
-                Code::FailedPrecondition,
-                409,
-                tonic::Code::FailedPrecondition,
-            ),
-        ] {
-            let message = error.to_string();
-            let mapped = ApiError::from(error);
-            assert_eq!(mapped.code, expected);
-            assert_eq!(mapped.grpc_status().code(), grpc);
-            assert_eq!(mapped.grpc_status().message(), message);
-            assert_eq!(mapped.into_response().status().as_u16(), http);
         }
     }
 }

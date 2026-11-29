@@ -57,11 +57,7 @@ impl SessionEngine {
         events: Vec<Event>,
     ) -> Result<(), CoreError> {
         let envelopes = match actor_claim {
-            Some(claim) => {
-                self.store
-                    .commit_resident_mutation(claim, session, events)
-                    .await?
-            }
+            Some(claim) => self.store.commit_fenced(claim, session, events).await?,
             None => self.store.append_events(session, events).await?,
         };
         self.publish_envelopes(envelopes);
@@ -128,7 +124,7 @@ impl SessionEngine {
     ) -> Result<(), CoreError> {
         match actor_claim {
             Some(claim) => {
-                self.commit_resident_mutation(claim, session, vec![event])
+                self.emit_batch_for_actor(Some(claim), session, vec![event])
                     .await
             }
             None => self.emit(session, event).await,
@@ -143,19 +139,6 @@ impl SessionEngine {
             self.store.validate_actor_claim(claim).await?;
         }
         Ok(())
-    }
-
-    /// Commit resident-owned canonical events only while the supplied actor
-    /// capability is current. Publication happens after the SQLite transaction,
-    /// so a stale completion cannot advance live observers or replay state.
-    pub async fn commit_resident_mutation(
-        &self,
-        claim: &ActorClaim,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> Result<(), CoreError> {
-        self.emit_batch_for_actor(Some(claim), session, events)
-            .await
     }
 
     pub(super) fn publish_live(&self, event: Event) {

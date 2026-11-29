@@ -100,10 +100,7 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
         std::fs::write(loc.file(), body).unwrap();
     };
     write_bundle_cfg("hya/coding-extras", "lsp: false\n");
-    write_bundle_cfg(
-        "hya/compaction",
-        "compaction:\n  keep_recent: 12\n  summary_max_tokens: 8192\n",
-    );
+    write_bundle_cfg("hya/compaction", "compaction:\n  keep_recent: 12\n");
     write_bundle_cfg(
         "hya/network",
         "webfetch:\n  enabled: false\nwebsearch:\n  provider: parallel\n  endpoint: https://search.example/mcp\n  key: secret\n  enabled: false\n",
@@ -128,35 +125,29 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     );
     assert_eq!(net_json["websearch"]["enabled"], false);
 
-    let ctx = settings.context().unwrap();
     assert_eq!(
-        (ctx.summary_max_tokens, ctx.token_accounting),
-        (8_192, TokenAccountingMode::Estimate)
+        settings.token_accounting().unwrap(),
+        TokenAccountingMode::Estimate
     );
-    assert_eq!(
-        resolve_context_settings(None, None).token_accounting,
-        TokenAccountingMode::Auto
-    );
+    assert_eq!(resolve_token_accounting(None), TokenAccountingMode::Auto);
 
-    env.set("HYA_COMPACTION_SUMMARY_MAX_TOKENS", "2048");
     env.set("HYA_TOKEN_ACCOUNTING", "provider");
-    let ctx_over = settings.context().unwrap();
     assert_eq!(
-        (ctx_over.summary_max_tokens, ctx_over.token_accounting),
-        (2_048, TokenAccountingMode::Provider)
+        settings.token_accounting().unwrap(),
+        TokenAccountingMode::Provider
     );
     env.set("HYA_TOKEN_ACCOUNTING", "banana");
     assert_eq!(
-        settings.context().unwrap().token_accounting,
+        settings.token_accounting().unwrap(),
         TokenAccountingMode::Estimate
     );
 
     // The key moved out of the compaction bundle's file; leaving it there fails startup.
     write_bundle_cfg(
         "hya/compaction",
-        "compaction:\n  summary_max_tokens: 8192\n  token_accounting: estimate\n",
+        "compaction:\n  token_accounting: estimate\n",
     );
-    let moved = settings.context().unwrap_err().to_string();
+    let moved = settings.token_accounting().unwrap_err().to_string();
     assert!(
         moved.contains("config.yaml `context.token_accounting`"),
         "{moved}"

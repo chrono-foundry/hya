@@ -103,7 +103,6 @@ async fn admit(
             attachments,
         } => {
             super::session::unarchive_for_turn(st, session).await?;
-            st.engine.resume_after_user_stop(session);
             st.engine
                 .admit_user_prompt_with_attachments(session, message, text, attachments)
                 .await?
@@ -115,7 +114,6 @@ async fn admit(
             text,
         } => {
             super::session::unarchive_for_turn(st, session).await?;
-            st.engine.resume_after_user_stop(session);
             if let Some(model) = &turn.explicit_model {
                 st.engine.switch_model(session, model.clone()).await?;
             }

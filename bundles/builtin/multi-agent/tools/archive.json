@@ -3,7 +3,7 @@
   "name": "archive",
   "description": "Stop one of your subagents and archive it.",
   "permission": "task",
-  "prompt_hint": "stop a live subagent and archive it",
+  "prompt_hint": "stop a LIVE subagent you no longer need (by handle or session id) and archive it. Archiving is not deletion: an archived agent keeps its handle and session, `send` to its handle wakes it again, and `search_agent` finds archived agents.",
   "view": { "inject": "spawn_rights" },
   "parameters": {
     "type": "object",

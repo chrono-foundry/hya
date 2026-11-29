@@ -30,10 +30,7 @@ pub mod extension;
 pub mod handle;
 /// Human interaction channel for structured questions and free-text asks.
 pub mod interaction;
-/// Subagent lifecycle requests (`report`, `archive`, `wait`) to the supervisor.
-pub mod lifecycle;
 pub mod literal_span;
-mod mail;
 pub mod media;
 /// Namespaced tool names (`namespace__local`) and namespaced registration.
 pub mod namespace;
@@ -52,24 +49,15 @@ pub mod project_activity;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).
 pub mod project_scope;
 mod skill;
-/// Subagent spawn plane and request types used by the `task` tool.
-pub mod spawn;
 /// Tool trait, registry, and permission class metadata.
 pub mod tool;
 
 pub use agents::AgentDef;
-pub use hya_proto::mail::ChannelPolicySnapshot;
+pub use extension::{ArchiveReason, ReportOutcome};
 pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,
     QuestionPrompt, QuestionReply, QuestionRequest,
 };
-pub use lifecycle::{
-    ArchiveReason, ArchiveReceipt, LifecyclePlane, LifecycleRequest, REPORT_ALREADY_ACCEPTED,
-    ReportLatch, ReportOutcome, WAIT_DEFAULT_TIMEOUT_SECS, WAIT_MAX_TIMEOUT_SECS,
-    WAIT_OUTPUT_BUDGET_CHARS, WaitAckSlot, WaitMail, WaitMailAck, WaitMember, WaitMemberState,
-    WaitMode, WaitOutcome, WaitSpec, WaitWake, wait_tool_schema,
-};
-pub use mail::MailReceipt;
 pub use namespace::{InvalidNamespacedName, NAMESPACE_SEPARATOR, namespace_of, namespaced_name};
 pub use nested::{NestedToolPlane, NestedTools};
 pub use output_cap::{
@@ -92,10 +80,6 @@ pub use skill::{
     MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, ParsedSkill, SkillCatalogEntry,
     SkillCatalogOrigin, SkillDiagnostic, SkillDiagnosticKind, SkillDiscovery, SkillError,
     SkillInfo, SkillParseError, SkillPlane, is_embedded_skill, skill_name_problem, skills_section,
-};
-pub use spawn::{
-    HANDLE_PREFIX_MAX_LEN, InlineAgent, MemberOutcome, SpawnError, SpawnMember, SpawnRequest,
-    SpawnRequestSendError, SpawnRequestSink, SpawnerPlane, sanitize_handle_prefix,
 };
 pub use tool::{
     AliasVisibility, DuplicateName, ExtensionPlanes, NamedTool, ParentSession,

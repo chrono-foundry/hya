@@ -28,7 +28,7 @@ Then run fmt, clippy, and tests for the touched crate(s):
 ```sh
 cargo fmt --all --check
 cargo clippy -p hya-engine -p hya-server --all-targets -- -D warnings
-cargo test -p hya-engine --test it subagent_lifecycle::   # fast iteration on one module
+cargo test -p hya-engine --test it turn_loop::           # fast iteration on one module
 cargo test -p hya-engine -p hya-server                   # full crate tests before finishing
 ```
 

@@ -15,7 +15,33 @@ use hya_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::lifecycle::{ArchiveReason, ReportOutcome};
+/// Terminal subagent report outcome (ADR-0015).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportOutcome {
+    /// Task completed successfully.
+    Done,
+    /// Task failed; the report carries the blocker.
+    Failed,
+}
+
+/// Why an agent left the live roster (ADR-0015). Archive is the sole exit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveReason {
+    /// Terminal report accepted (model-issued or engine-synthesized).
+    Reported,
+    /// Legacy (before 0.41.0): parent `kill` tool. Kept so old logs decode.
+    Killed,
+    /// Root-turn teardown force-archive.
+    RootTeardown,
+    /// The parent (or an ancestor) archived the member with the `archive`
+    /// tool; any in-flight turn was cancelled first.
+    ArchivedByParent,
+    /// A graceful stop (end of a one-shot run, SIGINT/SIGTERM, `serve`
+    /// shutdown) archived the member so a later run can wake it with mail.
+    Shutdown,
+}
 
 /// Bundle id owning channel/mailbox extension events and projection state.
 pub const BUNDLE_CHANNELS: &str = "hya/agent-channels";

@@ -271,6 +271,107 @@ async fn wait_returns_the_report_of_a_member_finishing_during_the_call() {
     supervisor.stop(FinishCause::Shutdown).await;
 }
 
+/// Ported from `crates/hya-engine/tests/it/report_and_wait.rs`
+/// (`wait_times_out_and_aborts_promptly_on_cancellation`).
+#[tokio::test]
+async fn wait_times_out_on_a_working_member_and_aborts_promptly_on_cancellation() {
+    use hya_tool::{PermissionPlane, PermissionRules, Tool as _, ToolCtx, ToolError};
+
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("work")])
+        .await
+        .unwrap()[0]
+        .clone();
+    host.until("the member's turn runs", || {
+        host.running.lock().unwrap().contains(&member.session)
+    })
+    .await;
+
+    let started_at = std::time::Instant::now();
+    let (outcome, _) = supervisor
+        .wait_for_members(
+            root,
+            crate::wait::WaitSpec {
+                targets: Vec::new(),
+                mode: crate::wait::WaitMode::All,
+                timeout: std::time::Duration::from_millis(25),
+                wake_on_mail: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(started_at.elapsed() >= std::time::Duration::from_millis(20));
+    assert_eq!(outcome.woke_by, crate::wait::WaitWake::Timeout);
+    assert_eq!(outcome.running[0].handle, member.handle);
+    assert_eq!(
+        outcome.running[0].state,
+        crate::wait::WaitMemberState::Working
+    );
+    assert!(outcome.finished.is_empty());
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut ctx = ToolCtx::new(
+        std::env::temp_dir(),
+        PermissionPlane::new(PermissionRules::new(Vec::new())).0,
+        cancel.clone(),
+    );
+    ctx.session = Some(root);
+    let waiting = {
+        let tool = crate::lifecycle::WaitTool::new(Arc::clone(&supervisor));
+        tokio::spawn(async move { tool.execute(&ctx, json!({ "timeout_secs": 30 })).await })
+    };
+    tokio::task::yield_now().await;
+    cancel.cancel();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(ToolError::Cancelled)
+    ));
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
+/// Ported from `crates/hya-engine/tests/it/report_and_wait.rs`
+/// (`handoff_policy_deterministic_skips_summarizer_while_default_invokes_it`).
+#[tokio::test]
+async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() {
+    let host = FakeHost::new();
+    host.model_handoff.lock().unwrap().insert("writer".into());
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let writer = MemberSpec {
+        agent: AgentName::new("writer"),
+        subagent_type: "writer".into(),
+        ..spec("write")
+    };
+    let members = supervisor
+        .spawn_members(root, None, vec![writer, spec("look")])
+        .await
+        .unwrap();
+    for member in &members {
+        host.script(member.session, Script::answer("done"));
+    }
+    host.until("both members archive", || {
+        let state = team(&host, root);
+        members
+            .iter()
+            .all(|member| state.archived.contains_key(&member.handle))
+    })
+    .await;
+    // Only the `model` agent's report asks the model for its handoff.
+    assert_eq!(host.completes.lock().unwrap().len(), 1);
+    let handoff = |session| hya_tool::extension::handoff_projection(&host.fold(session)).unwrap();
+    let (written, deterministic) = (handoff(members[0].session), handoff(members[1].session));
+    assert_eq!((written.doc.as_str(), written.degraded), ("HANDOFF", false));
+    assert!(deterministic.degraded);
+    supervisor.stop(FinishCause::Shutdown).await;
+}
+
 #[tokio::test]
 async fn client_turns_on_members_are_refused_and_stops_follow_the_user() {
     let host = FakeHost::new();

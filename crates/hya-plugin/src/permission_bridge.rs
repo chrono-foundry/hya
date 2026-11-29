@@ -194,7 +194,7 @@ impl From<&Resource> for WireResource {
             Resource::Command(value) => WireResource::Command {
                 value: value.clone(),
             },
-            Resource::Subagent(value) => WireResource::Subagent {
+            Resource::Agent(value) => WireResource::Agent {
                 value: value.clone(),
             },
             Resource::Url(value) => WireResource::Url {

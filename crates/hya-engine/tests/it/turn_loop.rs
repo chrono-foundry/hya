@@ -7,20 +7,17 @@ use crate::support;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_engine::{
-    AgentSpec, CoreError, CreateSession, EventBus, ResidentSupervisor, SessionEngine,
-    SubagentGovernor, SubagentLimits, Summarizer, TerminalHandoffOptions,
-};
+use hya_engine::{AgentSpec, CoreError, CreateSession, EventBus, SessionEngine};
 use hya_proto::{
-    AgentName, Envelope, Event, FinishReason, MailEndpoint, MailKind, Message, MessageId,
-    MessageProjection, ModelRef, Part, PartId, PartProjection, Projection, Role, RosterStatus,
-    SessionId, SessionProjection, TodoItem, TodoStatus, TokenUsage, ToolPartState,
+    AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
+    Part, PartId, PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem,
+    TodoStatus, TokenUsage, ToolPartState,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
@@ -29,21 +26,8 @@ use hya_provider::{
 use hya_store::SessionStore;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::json;
-use tokio::sync::{Barrier, Notify, broadcast};
+use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
-
-struct NoSummarizer;
-
-#[async_trait]
-impl Summarizer for NoSummarizer {
-    async fn summarize(
-        &self,
-        _messages: &[Message],
-        _options: hya_engine::SummarizeOptions,
-    ) -> Result<String, CoreError> {
-        Err(CoreError::Invalid("no summarizer in this test".into()))
-    }
-}
 
 fn rewrite_count(envelopes: &[Envelope]) -> usize {
     envelopes
@@ -439,7 +423,6 @@ async fn tool_output_eviction_avoids_rewrite_sticks_and_matches_after_restart() 
                 EventBus::default(),
             )
             .await
-            .with_terminal_handoff(Arc::new(NoSummarizer), TerminalHandoffOptions::default())
             .with_rewriters(support::compaction_rewriters(1))
         }
     };
@@ -606,8 +589,7 @@ async fn context_status_reports_round_occupancy_and_accounting_mode() {
         ]])),
         PermissionRules::default(),
     )
-    .await
-    .with_terminal_handoff(Arc::new(NoSummarizer), TerminalHandoffOptions::default());
+    .await;
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
         .admit_user_prompt(session, "hello".into())
@@ -721,7 +703,6 @@ async fn stale_tool_outputs_spill_mid_turn_and_escalate_to_rewrite_when_needed()
     .with_max_context(30_000);
     let engine = support::engine_with_provider(Arc::new(provider), read_rules())
         .await
-        .with_terminal_handoff(Arc::new(NoSummarizer), TerminalHandoffOptions::default())
         .with_rewriters(support::compaction_rewriters(1));
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
@@ -774,7 +755,6 @@ async fn stale_tool_outputs_spill_mid_turn_and_escalate_to_rewrite_when_needed()
     };
     let engine = support::engine_with_provider(Arc::new(route), read_rules())
         .await
-        .with_terminal_handoff(Arc::new(NoSummarizer), TerminalHandoffOptions::default())
         .with_rewriters(support::compaction_rewriters(2));
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     let agent = support::agent_spec("build", "fake", dir.path());
@@ -913,7 +893,6 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
         PermissionRules::new(vec![Rule::new(Action::Read, "/**", Mode::Allow)]),
     )
     .await
-    .with_terminal_handoff(Arc::new(NoSummarizer), TerminalHandoffOptions::default())
     .with_rewriters(support::compaction_rewriters(1));
     let session = support::create_root_session(&engine, "build", "fake", dir.path()).await;
     engine
@@ -1556,7 +1535,7 @@ async fn forked_reasoning_provider_data_reaches_next_request() {
 }
 
 // ---------------------------------------------------------------------------
-// Single-active-turn serialization & deferred wakes
+// Single-active-turn serialization
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -1565,8 +1544,6 @@ struct GateProvider {
     entered: Notify,
     release: Notify,
     streams: Mutex<HashMap<SessionId, usize>>,
-    rendezvous: Mutex<Option<(HashSet<SessionId>, Arc<Barrier>)>>,
-    rendezvous_met: AtomicBool,
 }
 
 impl GateProvider {
@@ -1608,23 +1585,6 @@ impl Provider for GateProvider {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        let barrier = self
-            .rendezvous
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(members, _)| members.contains(&session))
-            .map(|(_, b)| Arc::clone(b));
-        if let Some(barrier) = barrier {
-            match tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await {
-                Ok(_) => self.rendezvous_met.store(true, Ordering::SeqCst),
-                Err(_) => {
-                    return Err(ProviderError::Decode(
-                        "members never streamed concurrently".into(),
-                    ));
-                }
-            }
-        }
         let events = FakeProvider::materialize(
             &[
                 FakeStep::Text("ok".into()),
@@ -1639,11 +1599,8 @@ impl Provider for GateProvider {
 
 async fn gate_engine() -> (Arc<SessionEngine>, AgentSpec, Arc<GateProvider>) {
     let provider = Arc::new(GateProvider::default());
-    let engine = Arc::new(
-        support::engine_with_provider(provider.clone(), PermissionRules::default())
-            .await
-            .with_governor(SubagentGovernor::new(SubagentLimits::default())),
-    );
+    let engine =
+        Arc::new(support::engine_with_provider(provider.clone(), PermissionRules::default()).await);
     let agent = support::agent_spec("hya-task", "hya/offline", "/tmp");
     (engine, agent, provider)
 }
@@ -1664,31 +1621,6 @@ async fn make_team_session(
         })
         .await
         .unwrap()
-}
-
-async fn register_main(
-    supervisor: &ResidentSupervisor,
-    engine: &SessionEngine,
-    agent: &AgentSpec,
-    root: SessionId,
-) {
-    let binding = engine.bind_runtime(&agent.workdir).unwrap();
-    let agents = engine
-        .agent_roster_for_binding(&binding, "hya-main")
-        .unwrap();
-    let resources = engine
-        .agent_resource_policy_for_binding(&binding, "hya-main")
-        .unwrap();
-    supervisor
-        .ensure_main(
-            root,
-            agent.clone(),
-            (binding, agents, resources),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
 }
 
 fn max_open_assistant(events: &[Envelope], session: SessionId) -> usize {
@@ -1719,22 +1651,6 @@ fn max_open_assistant(events: &[Envelope], session: SessionId) -> usize {
     max
 }
 
-async fn has_quiesced(engine: &SessionEngine, root: SessionId) -> bool {
-    engine
-        .read_projection(root)
-        .await
-        .unwrap()
-        .session
-        .messages
-        .iter()
-        .any(|m| {
-            m.role == Role::User
-                && m.parts
-                    .iter()
-                    .any(|p| matches!(p, PartProjection::Text { text, .. } if text.contains("TEAM QUIESCED")))
-        })
-}
-
 async fn assistant_count(engine: &SessionEngine, session: SessionId, finished: bool) -> usize {
     engine
         .replay(session)
@@ -1752,298 +1668,7 @@ async fn assistant_count(engine: &SessionEngine, session: SessionId, finished: b
 }
 
 #[tokio::test]
-async fn quiescence_and_mail_queue_behind_leads_active_turn() {
-    for trigger_mail in [false, true] {
-        let (engine, agent, provider) = gate_engine().await;
-        let root = make_team_session(&engine, None, "hya-main").await;
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        provider.gate(root);
-        engine.admit_user_prompt(root, "lead".into()).await.unwrap();
-        let lead = {
-            let e = engine.clone();
-            let a = agent.clone();
-            tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
-        };
-        tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
-            .await
-            .unwrap();
-
-        register_main(&supervisor, &engine, &agent, root).await;
-        let scout = make_team_session(&engine, Some(root), "hya-task").await;
-        supervisor
-            .register_existing_resident(
-                root,
-                scout,
-                "scout".into(),
-                agent.clone(),
-                (!trigger_mail).then(|| "scout the repo".into()),
-            )
-            .await
-            .unwrap();
-        if trigger_mail {
-            engine
-                .mail_send(
-                    scout,
-                    MailEndpoint::Handle("main".into()),
-                    MailKind::Message,
-                    "findings".into(),
-                )
-                .await
-                .unwrap();
-        } else {
-            assert!(
-                support::poll_until(Duration::from_secs(5), || async {
-                    provider.streams_for(scout) == 1
-                        && hya_tool::extension::team_projection(
-                            &engine.read_projection(root).await.unwrap(),
-                        )
-                        .roster
-                        .get("main/scout")
-                        .map(|e| e.status)
-                            == Some(RosterStatus::Idle)
-                })
-                .await
-            );
-        }
-
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(assistant_count(&engine, root, false).await, 1);
-        assert!(!has_quiesced(&engine, root).await);
-
-        provider.release.notify_one();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), lead)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-            FinishReason::Stop
-        );
-        assert!(
-            support::poll_until(Duration::from_secs(5), || async {
-                assistant_count(&engine, root, true).await == 2
-                    && (trigger_mail || has_quiesced(&engine, root).await)
-            })
-            .await
-        );
-        let events = engine.replay(root).await.unwrap();
-        assert_eq!(max_open_assistant(&events, root), 1);
-        if !trigger_mail {
-            let first_finish = events
-                .iter()
-                .position(|e| matches!(&e.event, Event::MessageFinished { session, role: Role::Assistant, .. } if *session == root))
-                .unwrap();
-            let notice = events
-                .iter()
-                .position(|e| matches!(&e.event, Event::TextDelta { delta, .. } if delta.contains("TEAM QUIESCED")))
-                .unwrap();
-            assert!(notice > first_finish);
-        }
-    }
-}
-
-#[tokio::test]
-async fn consumed_results_suppress_redundant_synthesis_while_unseen_mail_wakes() {
-    #[derive(Clone, Copy)]
-    enum ModeCase {
-        ChannelRead,
-        Wait,
-        LateMailAfterRead,
-        OtherChannelUnseen,
-    }
-    for case in [
-        ModeCase::ChannelRead,
-        ModeCase::Wait,
-        ModeCase::LateMailAfterRead,
-        ModeCase::OtherChannelUnseen,
-    ] {
-        let (engine, agent, provider) = gate_engine().await;
-        let root = make_team_session(&engine, None, "hya-main").await;
-        let supervisor = ResidentSupervisor::start(engine.clone());
-        provider.gate(root);
-        engine.admit_user_prompt(root, "lead".into()).await.unwrap();
-        let lead = {
-            let e = engine.clone();
-            let a = agent.clone();
-            tokio::spawn(async move { e.run_turn(root, &a, CancellationToken::new()).await })
-        };
-        tokio::time::timeout(Duration::from_secs(5), provider.entered.notified())
-            .await
-            .unwrap();
-
-        register_main(&supervisor, &engine, &agent, root).await;
-        let scout = make_team_session(&engine, Some(root), "hya-task").await;
-        supervisor
-            .register_existing_resident(root, scout, "scout".into(), agent.clone(), None)
-            .await
-            .unwrap();
-        engine
-            .mail_send(
-                scout,
-                MailEndpoint::Handle("^parent".into()),
-                MailKind::Message,
-                "findings ready".into(),
-            )
-            .await
-            .unwrap();
-        if matches!(case, ModeCase::OtherChannelUnseen) {
-            let other = make_team_session(&engine, Some(root), "hya-task").await;
-            supervisor
-                .register_existing_resident(root, other, "other".into(), agent.clone(), None)
-                .await
-                .unwrap();
-            engine
-                .mail_send(
-                    other,
-                    MailEndpoint::Handle("^parent".into()),
-                    MailKind::Message,
-                    "other report".into(),
-                )
-                .await
-                .unwrap();
-        }
-        assert!(
-            support::poll_until(Duration::from_secs(2), || async {
-                hya_engine::TurnBoundaryObserver::mail_mark(supervisor.as_ref(), root).unwrap_or(0)
-                    >= if matches!(case, ModeCase::OtherChannelUnseen) {
-                        2
-                    } else {
-                        1
-                    }
-            })
-            .await
-        );
-
-        match case {
-            ModeCase::Wait => {
-                let (lifecycle, rx) = hya_tool::LifecyclePlane::new();
-                let svc = tokio::spawn(hya_engine::run_lifecycle_service(
-                    engine.clone(),
-                    supervisor.clone(),
-                    rx,
-                    CancellationToken::new(),
-                ));
-                let out = lifecycle
-                    .for_session(root)
-                    .wait(
-                        hya_tool::WaitSpec::parse(&json!({"timeout_secs": 0}), true).unwrap(),
-                        &CancellationToken::new(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(out.mail.len(), 1);
-                svc.abort();
-            }
-            _ => {
-                let read = support::read_channel(&engine, root, "scout", None)
-                    .await
-                    .unwrap();
-                assert_eq!(read.messages[0].1, "findings ready");
-            }
-        }
-        if matches!(case, ModeCase::LateMailAfterRead) {
-            engine
-                .mail_send(
-                    scout,
-                    MailEndpoint::Handle("^parent".into()),
-                    MailKind::Message,
-                    "late".into(),
-                )
-                .await
-                .unwrap();
-            assert!(
-                support::poll_until(Duration::from_secs(2), || async {
-                    hya_engine::TurnBoundaryObserver::mail_mark(supervisor.as_ref(), root)
-                        .unwrap_or(0)
-                        >= 2
-                })
-                .await
-            );
-        }
-
-        provider.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), lead)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if matches!(
-            case,
-            ModeCase::LateMailAfterRead | ModeCase::OtherChannelUnseen
-        ) {
-            assert!(
-                support::poll_until(Duration::from_secs(5), || async {
-                    provider.streams_for(root) == 2
-                })
-                .await
-            );
-        } else {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            assert!(provider.streams_for(root) <= 1 && !has_quiesced(&engine, root).await);
-        }
-    }
-
-    // Outgoing directive on another DM does not retain synthesis once incoming mail is read.
-    let (engine, agent, provider) = gate_engine().await;
-    let root = make_team_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    let lease = engine.try_begin_turn(root).unwrap();
-    register_main(&supervisor, &engine, &agent, root).await;
-    let scout = make_team_session(&engine, Some(root), "hya-task").await;
-    let other = make_team_session(&engine, Some(root), "hya-task").await;
-    supervisor
-        .register_existing_resident(root, scout, "scout".into(), agent.clone(), None)
-        .await
-        .unwrap();
-    supervisor
-        .register_existing_resident(root, other, "other".into(), agent.clone(), None)
-        .await
-        .unwrap();
-    let other_dm =
-        hya_tool::extension::team_projection(&engine.read_projection(root).await.unwrap())
-            .channels
-            .iter()
-            .find(|(_, c)| c.kind == hya_proto::ChannelKind::Dm && c.members.contains("main/other"))
-            .unwrap()
-            .0
-            .clone();
-    engine
-        .mail_send(
-            root,
-            MailEndpoint::Channel(other_dm),
-            MailKind::Message,
-            "outgoing".into(),
-        )
-        .await
-        .unwrap();
-    engine
-        .mail_send(
-            scout,
-            MailEndpoint::Handle("^parent".into()),
-            MailKind::Message,
-            "incoming".into(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        support::poll_until(Duration::from_secs(2), || async {
-            hya_engine::TurnBoundaryObserver::mail_mark(supervisor.as_ref(), root).unwrap_or(0) >= 2
-        })
-        .await
-    );
-    support::read_channel(&engine, root, "scout", None)
-        .await
-        .unwrap();
-    drop(lease);
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(!has_quiesced(&engine, root).await && provider.streams_for(root) == 0);
-    supervisor
-        .drain(hya_proto::FinishCause::Shutdown, Duration::from_secs(2))
-        .await;
-}
-
-#[tokio::test]
-async fn concurrent_turns_serialize_queued_cancel_claim_error_and_sibling_concurrency() {
+async fn concurrent_turns_serialize_queued_cancel_and_claim_error() {
     // 1. Duplicate try_begin_turn is typed TurnAlreadyActive; distinct sessions stay independent.
     let (engine, agent, provider) = gate_engine().await;
     let root = make_team_session(&engine, None, "hya-main").await;
@@ -2103,31 +1728,6 @@ async fn concurrent_turns_serialize_queued_cancel_claim_error_and_sibling_concur
     let events = engine.replay(root).await.unwrap();
     assert_eq!(assistant_count(&engine, root, false).await, 2);
     assert_eq!(max_open_assistant(&events, root), 1);
-
-    // 3. Separate member sessions stream concurrently.
-    let (engine, agent, provider) = gate_engine().await;
-    let root = make_team_session(&engine, None, "hya-main").await;
-    let supervisor = ResidentSupervisor::start(engine.clone());
-    register_main(&supervisor, &engine, &agent, root).await;
-    let a = make_team_session(&engine, Some(root), "hya-task").await;
-    let b = make_team_session(&engine, Some(root), "hya-task").await;
-    *provider.rendezvous.lock().unwrap() = Some((HashSet::from([a, b]), Arc::new(Barrier::new(2))));
-    for (s, h) in [(a, "worker-a"), (b, "worker-b")] {
-        supervisor
-            .register_existing_resident(root, s, h.into(), agent.clone(), Some("work".into()))
-            .await
-            .unwrap();
-    }
-    assert!(
-        support::poll_until(Duration::from_secs(5), || async {
-            let team =
-                hya_tool::extension::team_projection(&engine.read_projection(root).await.unwrap());
-            team.roster.get("main/worker-a").map(|e| e.status) == Some(RosterStatus::Idle)
-                && team.roster.get("main/worker-b").map(|e| e.status) == Some(RosterStatus::Idle)
-        })
-        .await
-    );
-    assert!(provider.rendezvous_met.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

@@ -44,10 +44,6 @@ use crate::catalog_scope::ScopeKey;
 use crate::hooks::{HookChain, NativeHook, activation_hook_for};
 use crate::runtime_registry::{BoundAgentHook, TurnBinding};
 
-#[cfg(test)]
-#[path = "session_hooks_registration_tests.rs"]
-mod registration_tests;
-
 /// Identity of one captured chain entry. The `Weak` pins the allocation
 /// (never the process), so a later dispatcher cannot reuse its address.
 struct CapturedIdentity {
@@ -245,10 +241,6 @@ impl SessionEngine {
         ])
     }
 
-    pub(crate) async fn notify_session_start(&self, session: SessionId) {
-        self.global_hooks().session_start(session).await;
-    }
-
     /// Notify session lifecycle hooks. Best-effort by contract: implementors
     /// log their own failures, and the engine never propagates them.
     pub(super) async fn notify_session_lifecycle(&self, session: SessionId, start: bool) {
@@ -261,10 +253,6 @@ impl SessionEngine {
         let bundle_hooks = if start {
             self.captured_session_hooks(session)
         } else {
-            self.session_channel_policies
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&session);
             self.remove_captured_session_hooks(session)
         };
         if let Some(hooks) = bundle_hooks {
@@ -278,7 +266,7 @@ impl SessionEngine {
 
     /// `session.end` for a session whose turn is still running (archived
     /// mid-turn): fires the global and captured bundle hooks but keeps the
-    /// captured hooks and channel policy the turn still reads.
+    /// captured hooks the turn still reads.
     pub(super) async fn notify_session_end_keeping_state(&self, session: SessionId) {
         self.global_hooks().session_end(session).await;
         if let Some(hooks) = self.captured_session_hooks(session) {
@@ -286,48 +274,17 @@ impl SessionEngine {
         }
     }
 
-    /// Record `session`'s channel policy and make its captured lifecycle/event
-    /// hooks `binding`'s chain for `stable_agent_id` (creating the record on a
-    /// first capture; see [`self`] for the swap contract).
+    /// Make `session`'s captured lifecycle/event hooks `binding`'s chain for
+    /// `stable_agent_id` (creating the record on a first capture; see
+    /// [`self`] for the swap contract).
     pub async fn capture_session_bundle_hooks(
         &self,
         session: SessionId,
         binding: &TurnBinding,
         stable_agent_id: &str,
     ) {
-        let channel_policy = crate::channel_policy::from_binding(binding)
-            .map(|policy| policy.snapshot_for(stable_agent_id))
-            .unwrap_or_default();
-        self.session_channel_policies
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session, channel_policy);
         self.swap_session_hooks(session, binding, stable_agent_id)
             .await;
-    }
-
-    /// Return the channel policy snapshot captured for `session`, if any.
-    #[must_use]
-    pub fn session_channel_policy(
-        &self,
-        session: SessionId,
-    ) -> Option<hya_tool::ChannelPolicySnapshot> {
-        self.session_channel_policies
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&session)
-            .copied()
-    }
-
-    pub(crate) fn update_session_channel_policy(
-        &self,
-        session: SessionId,
-        policy: hya_tool::ChannelPolicySnapshot,
-    ) {
-        self.session_channel_policies
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session, policy);
     }
 
     /// Hooks for out-of-turn dispatch on `session`: the global chain, then the

@@ -16,7 +16,7 @@ When a prompt, slash command, or shell turn enters `SessionEngine`:
 
 ## 2. Episodic Resident Subagents (`hya/multi-agent`)
 
-Since `0.41.0` ([ADR-0015](../adr/0015-unified-resident-subagent-lifecycle.md)), Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (`MAX_SUBAGENT_DEPTH = 2`), packaged in `bundles/builtin/multi-agent` over Lockstep Native ABI v2.
+Since `0.41.0` ([ADR-0015](../adr/0015-unified-resident-subagent-lifecycle.md)), Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), packaged in `bundles/builtin/multi-agent` over Lockstep Native ABI v2. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
 
 ```mermaid
 stateDiagram-v2
@@ -58,6 +58,6 @@ Inter-agent mail ([ADR-0016](../adr/0016-channel-communication-plane.md)) is eve
 
 1. Fence new turn/Workflow admissions and close open SSE/gRPC streams with `serverStopping { reason }`.
 2. Cancel in-flight root and subagent turns (5s `DRAIN_DEADLINE`), recording `pending_resume` rows on graceful server stops.
-3. Join `ResidentSupervisor`, mailbox/lifecycle workers, and Workflow tasks.
+3. Stop the native services together (the `hya/multi-agent` supervisor ends its members, Workflow joins its runs) within the same drain deadline.
 4. Gracefully shut down (`shutdown` RPC) and reap all MCP and plugin child processes and their tracked I/O tasks.
 5. Flush queued store writes (`EXIT_DRAIN_TIMEOUT` = 30s) and release `<db>.runtime-owner.lock`.

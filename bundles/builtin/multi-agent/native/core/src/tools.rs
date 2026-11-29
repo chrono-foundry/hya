@@ -10,7 +10,6 @@ use hya_tool::{AgentDef, Tool, ToolCtx, ToolError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::MultiAgentService;
 use crate::supervisor::Supervisor;
 
 /// List available agent definitions that the caller can spawn via `task`.
@@ -130,7 +129,7 @@ impl Tool for SearchAgentTool {
             .session
             .ok_or_else(|| ToolError::Input("search_agent runs only inside a session".into()))?;
         let runtime = self.supervisor.host()?;
-        let rows = MultiAgentService::search_archived(&*runtime, session, &input.query).await?;
+        let rows = crate::service::search_archived(&*runtime, session, &input.query).await?;
         let rendered: Vec<String> = rows
             .iter()
             .map(|row| {
