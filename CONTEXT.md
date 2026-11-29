@@ -134,7 +134,7 @@ by `hya/workflow`) and channel templates (`channels/<id>.yaml`, read by
 (one Workflow + reachable Agent closure).
 
 **First-party bundle (Preset)**:
-One of the fourteen trusted bundles under `bundles/builtin/` shipped with the
+One of the twenty-one trusted bundles under `bundles/builtin/` shipped with the
 backend (`FIRST_PARTY_BUNDLES`, ADR-0039). Loaded from in-tree sources in Cargo
 builds or `<prefix>/bundles/hya-*.hyabundle` in installed layouts, through the
 same Native ABI v2 and `@hya/tui-sdk` v2 path as an installed bundle. No core

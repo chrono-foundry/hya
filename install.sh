@@ -24,7 +24,7 @@ Options:
 Installs the release layout:
   bin/hya                   unified CLI: exec, serve, login, bundles, models, update, ...
   bin/hya-migration         standalone v1-to-v2 migration and SHA-256 rollback CLI
-  bundles/hya-*.hyabundle   the twenty trusted first-party bundles it loads at startup
+  bundles/hya-*.hyabundle   the twenty-one trusted first-party bundles it loads at startup
   lib/hya/bun-adapter       Bun adapter for JavaScript bundle extensions
   lib/hya/claude-adapter    Claude Code plugin import and runtime adapter
   lib/hya/code-mode         core Code Mode VM runtime

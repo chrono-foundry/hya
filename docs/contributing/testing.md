@@ -43,7 +43,7 @@ Bundles are not Cargo dependencies of the core ([ADR-0040](../adr/0040-context-k
 
 ```sh
 cargo build-hya
-cargo test -p hya-app -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow
+cargo test -p hya-app -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-agent-channels -p hya-network -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell
 ```
 
 ---
