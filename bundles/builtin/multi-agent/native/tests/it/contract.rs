@@ -84,7 +84,8 @@ async fn send_to_an_archived_member_revives_it_through_the_supervisor() {
     let receipt = support::send(&h.engine, h.root, &handle, &marker)
         .await
         .expect("send to an archived direct child");
-    assert_eq!(receipt["recipients"], 1, "{receipt}");
+    // The mail is decided after the revival like any DM: both live members count.
+    assert_eq!(receipt["recipients"], 2, "{receipt}");
     h.idle(child, &handle).await;
 
     let root = h.engine.read_projection(h.root).await.unwrap();
