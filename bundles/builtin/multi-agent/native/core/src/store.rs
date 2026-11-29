@@ -310,6 +310,8 @@ pub async fn begin_work(
             events.extend(running(host, session, parent).await?);
         }
         events.extend(heartbeat.map(|event| (root, event.clone())));
+        // The commit would copy a projection still held here.
+        drop(actor);
         commit(host, claim, expect, events).await?;
         Ok(Some(message))
     };
@@ -462,6 +464,8 @@ async fn register_once(
         events.extend(prepared.events.into_iter().map(|event| (root, event)));
         expect.push((root, seq));
     }
+    // The commit would copy a projection still held here.
+    drop(root_projection);
     host.session_store()
         .append_batch(AppendBatch {
             fence: parent_claim,
@@ -526,6 +530,8 @@ pub async fn revive(
     let (_, message) = text_message(claim.actor_id, Role::System, boundary);
     events.extend(message.into_iter().map(|event| (claim.actor_id, event)));
     let cursor = team.inbox_len(handle);
+    // The commit would copy projections still held here.
+    drop((root_projection, actor));
     commit(host, parent_claim, Vec::new(), events).await?;
     Ok(cursor)
 }
@@ -700,7 +706,10 @@ pub async fn finalize(
         let archive = archive.clone();
         async move {
             let root_projection = projection(host, root).await?;
+            let root_seq = last_seq(&root_projection);
             let team = TeamState::of(&root_projection)?;
+            // Commits below would copy a projection still held here.
+            drop(root_projection);
             let Some(entry) = team.roster.get(handle) else {
                 if team
                     .archived
@@ -755,7 +764,7 @@ pub async fn finalize(
                         &[(parent_handle.to_owned(), text.clone())],
                     )
                     .await?;
-                    if prepared.expect != (root, last_seq(&root_projection)) {
+                    if prepared.expect != (root, root_seq) {
                         return Err(HostError::Conflict(format!(
                             "the root log of `{root}` moved while `{handle}`'s report mail was decided"
                         )));
@@ -764,9 +773,13 @@ pub async fn finalize(
                 }
                 _ => Vec::new(),
             };
-            let parent_projection = projection(host, parent).await?;
-            let rows: Vec<MemberProjection> = TeamState::of(&parent_projection)?
-                .members
+            // The lead's member rows are on the root state the gate read.
+            let parent_rows = if parent == root {
+                team.members
+            } else {
+                TeamState::of(&*projection(host, parent).await?)?.members
+            };
+            let rows: Vec<MemberProjection> = parent_rows
                 .into_iter()
                 .filter(|row| row.child == Some(claim.actor_id))
                 .collect();
@@ -776,6 +789,7 @@ pub async fn finalize(
                     .into_iter()
                     .map(|event| (claim.actor_id, event))
                     .collect();
+            drop(actor);
             match &archive.report {
                 Some((outcome, report)) => {
                     let row = rows.last().ok_or_else(|| {
@@ -859,7 +873,7 @@ pub async fn finalize(
                     // root state; forced endings decide on nothing another
                     // writer can change.
                     expect: if archive.check_gate || !mail.is_empty() {
-                        vec![(root, last_seq(&root_projection))]
+                        vec![(root, root_seq)]
                     } else {
                         Vec::new()
                     },
