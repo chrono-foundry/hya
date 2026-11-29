@@ -73,7 +73,7 @@ fn refused_as_member((status, body): &(StatusCode, Value)) {
 #[tokio::test]
 async fn member_turns_and_mutations_are_refused_over_http_and_grpc() {
     use pb::turn_server::Turn as _;
-    let mut h = Harness::new().await;
+    let mut h = Harness::with_bundles(&["hya/workflow"]).await;
     let (child, handle) = h.spawn(vec![Round::unfinished("worker idle")]).await;
     h.idle(child, &handle).await;
     let state = state(&h);

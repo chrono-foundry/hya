@@ -32,7 +32,7 @@ fn offered(h: &Harness, session: SessionId) -> BTreeSet<String> {
 #[tokio::test]
 async fn report_is_hidden_at_the_root_and_orchestration_at_the_depth_cap() {
     assert_eq!(hya_multi_agent::MAX_SUBAGENT_DEPTH, 2);
-    let mut h = Harness::new().await;
+    let mut h = Harness::with_bundles(&["hya/workflow"]).await;
     let leaf = h.provider.script(vec![Round::unfinished("leaf idle")]);
     let (child, handle) = h
         .spawn(vec![
@@ -72,11 +72,11 @@ async fn report_is_hidden_at_the_root_and_orchestration_at_the_depth_cap() {
     let depth2 = offered(&h, grandchild);
     h.shutdown().await;
 
-    for name in ["task", "archive", "wait", "list_agents", "bash"] {
+    for name in ["task", "archive", "wait", "list_agents", "workflow", "bash"] {
         assert!(root.contains(name), "root lacks {name}: {root:?}");
     }
     assert!(!root.contains("report"), "{root:?}");
-    for name in ["report", "task", "archive", "wait", "bash"] {
+    for name in ["report", "task", "archive", "wait", "workflow", "bash"] {
         assert!(depth1.contains(name), "depth 1 lacks {name}: {depth1:?}");
     }
     for name in ["task", "list_agents", "search_agent", "archive", "workflow"] {
