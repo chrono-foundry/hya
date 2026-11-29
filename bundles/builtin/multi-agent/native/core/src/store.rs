@@ -178,10 +178,11 @@ pub enum WakePrompt {
 
 /// Admit one wake: the prompt on the member's log plus the work marker
 /// (members) or the inbox acknowledgement (the lead) and the busy activity
-/// on the root log, in one batch. `None` when the lead's own log holds a
-/// turn (a user's), or a turn read the lead's mail past `cursor` (the
-/// cursor the wake was planned on) since: nothing is written, the wake
-/// waits for that turn or is planned again.
+/// on the root log, then (`mark_running`) the member row on its parent log
+/// turned `running` and the turn's `heartbeat`, in one batch. `None` when
+/// the lead's own log holds a turn (a user's), or a turn read the lead's
+/// mail past `cursor` (the cursor the wake was planned on) since: nothing
+/// is written, the wake waits for that turn or is planned again.
 #[allow(clippy::too_many_arguments)]
 pub async fn begin_work(
     host: &dyn HostRuntime,
@@ -192,6 +193,8 @@ pub async fn begin_work(
     (cursor, inbox_through): (u64, u64),
     prompt: &WakePrompt,
     current_task: &str,
+    mark_running: bool,
+    heartbeat: Option<&Event>,
 ) -> Result<Option<MessageId>, HostError> {
     let attempt = || async {
         let actor = projection(host, session).await?;
@@ -295,10 +298,39 @@ pub async fn begin_work(
             })
             .into_event(root),
         ));
+        if mark_running && let Some(parent) = actor.session.parent {
+            events.extend(running(host, session, parent).await?);
+        }
+        events.extend(heartbeat.map(|event| (root, event.clone())));
         commit(host, claim, expect, events).await?;
         Ok(Some(message))
     };
     retry_conflicts(attempt).await
+}
+
+/// `session`'s member row on its `parent` log turned `running`, unless it
+/// already is.
+async fn running(
+    host: &dyn HostRuntime,
+    session: SessionId,
+    parent: SessionId,
+) -> Result<Option<(SessionId, Event)>, HostError> {
+    let row = TeamState::of(&*projection(host, parent).await?)?
+        .members
+        .into_iter()
+        .find(|row| row.child == Some(session));
+    Ok(row
+        .filter(|row| row.status != MemberRunStatus::Running)
+        .map(|row| {
+            (
+                parent,
+                Fact::MemberStatusChanged(MemberStatusChanged {
+                    member: row.member,
+                    status: MemberRunStatus::Running,
+                })
+                .into_event(parent),
+            )
+        }))
 }
 
 /// One member of a registration batch.
@@ -909,36 +941,4 @@ pub async fn recover_member(
     Ok(Recovered::Aborted {
         queued_after: team.unread(handle, work.inbox_through).next().is_some(),
     })
-}
-
-/// Mark `session`'s member row on its parent `running`, unless it already is.
-pub async fn mark_running(
-    host: &dyn HostRuntime,
-    claim: Option<ActorClaim>,
-    session: SessionId,
-) -> Result<(), HostError> {
-    let Some(parent) = projection(host, session).await?.session.parent else {
-        return Ok(());
-    };
-    let Some(row) = TeamState::of(&*projection(host, parent).await?)?
-        .members
-        .into_iter()
-        .find(|row| row.child == Some(session))
-    else {
-        return Ok(());
-    };
-    if row.status == MemberRunStatus::Running {
-        return Ok(());
-    }
-    record(
-        host,
-        claim,
-        parent,
-        Fact::MemberStatusChanged(MemberStatusChanged {
-            member: row.member,
-            status: MemberRunStatus::Running,
-        }),
-    )
-    .await
-    .map(drop)
 }
