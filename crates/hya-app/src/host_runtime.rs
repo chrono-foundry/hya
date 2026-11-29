@@ -1015,35 +1015,38 @@ impl HostBundleStorage for AppHostRuntime {
 #[async_trait]
 impl HostTurnRunner for AppHostRuntime {
     async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError> {
-        let engine = self.engine()?;
-        let parent_meta = match request.parent {
-            Some(parent) => self.session_metadata(parent).await.ok().flatten(),
-            None => None,
-        };
-        let workdir = request
-            .workdir
-            .or_else(|| {
-                parent_meta
-                    .as_ref()
-                    .and_then(|meta| meta.workdir.as_ref())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| self.default_agent.workdir.clone());
-        let model = request
-            .model
-            .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
-            .unwrap_or_else(|| self.default_agent.model.clone());
-        engine
-            .create(CreateSession {
-                parent: request.parent,
-                agent: request.agent,
-                model,
-                workdir: workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: SessionKind::Project,
-            })
-            .await
-            .map_err(map_core_error)
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let parent_meta = match request.parent {
+                Some(parent) => self.session_metadata(parent).await.ok().flatten(),
+                None => None,
+            };
+            let workdir = request
+                .workdir
+                .or_else(|| {
+                    parent_meta
+                        .as_ref()
+                        .and_then(|meta| meta.workdir.as_ref())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| self.default_agent.workdir.clone());
+            let model = request
+                .model
+                .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
+                .unwrap_or_else(|| self.default_agent.model.clone());
+            engine
+                .create(CreateSession {
+                    parent: request.parent,
+                    agent: request.agent,
+                    model,
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    project: None,
+                    kind: SessionKind::Project,
+                })
+                .await
+                .map_err(map_core_error)
+        })
+        .await
     }
 
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, HostError> {
@@ -1078,120 +1081,124 @@ impl HostTurnRunner for AppHostRuntime {
         request: TurnStartRequest,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, HostError> {
-        if cancel.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        let engine = self.engine()?;
-        let session = request.session;
-        let meta = self.session_metadata(session).await?;
-        let workdir = meta
-            .as_ref()
-            .and_then(|m| m.workdir.as_deref())
-            .filter(|w| !w.is_empty())
-            .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
-        let agent_name = request
-            .agent
-            .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
-            .unwrap_or_else(|| self.default_agent.name.clone());
-        let (binding, spec, resolved) = match request.actor_claim {
-            // A fenced turn runs as a child of its parent's binding.
-            Some(_) => {
-                let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
-                    HostError::InvalidInput(format!(
-                        "fenced turn on `{session}`, which has no parent session"
-                    ))
-                })?;
-                let parent_binding = engine
-                    .bind_session_runtime(parent, &workdir)
-                    .await
-                    .map_err(map_core_error)?;
-                let (mut spec, (binding, roster, resources, _)) = self
-                    .resolve_managed_member_runtime(
-                        &engine,
-                        &parent_binding,
-                        &workdir,
-                        None,
-                        &agent_name,
-                        request.route.as_ref(),
-                    )?;
-                if let Some(system) = request.system_override {
-                    spec.system_prompt = system;
-                }
-                if let Some(model) = request.model {
-                    spec.model = model;
-                }
-                (binding, spec, Some((roster, resources)))
+        // Bundles call from their own runtime; the turn runs on the host's.
+        self.on_host(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled);
             }
-            None => {
-                let binding = engine
-                    .bind_session_runtime(session, &workdir)
-                    .await
-                    .map_err(map_core_error)?;
-                let model = request
-                    .model
-                    .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
-                    .unwrap_or_else(|| self.default_agent.model.clone());
-                let spec = AgentSpec {
-                    name: agent_name.clone(),
-                    model,
-                    system_prompt: request
-                        .system_override
-                        .unwrap_or_else(|| self.default_agent.system_prompt.clone()),
-                    workdir,
-                    reasoning: self.default_agent.reasoning,
-                };
-                (binding, spec, None)
+            let engine = self.engine()?;
+            let session = request.session;
+            let meta = self.session_metadata(session).await?;
+            let workdir = meta
+                .as_ref()
+                .and_then(|m| m.workdir.as_deref())
+                .filter(|w| !w.is_empty())
+                .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
+            let agent_name = request
+                .agent
+                .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
+                .unwrap_or_else(|| self.default_agent.name.clone());
+            let (binding, spec, resolved) = match request.actor_claim {
+                // A fenced turn runs as a child of its parent's binding.
+                Some(_) => {
+                    let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
+                        HostError::InvalidInput(format!(
+                            "fenced turn on `{session}`, which has no parent session"
+                        ))
+                    })?;
+                    let parent_binding = engine
+                        .bind_session_runtime(parent, &workdir)
+                        .await
+                        .map_err(map_core_error)?;
+                    let (mut spec, (binding, roster, resources, _)) = self
+                        .resolve_managed_member_runtime(
+                            &engine,
+                            &parent_binding,
+                            &workdir,
+                            None,
+                            &agent_name,
+                            request.route.as_ref(),
+                        )?;
+                    if let Some(system) = request.system_override {
+                        spec.system_prompt = system;
+                    }
+                    if let Some(model) = request.model {
+                        spec.model = model;
+                    }
+                    (binding, spec, Some((roster, resources)))
+                }
+                None => {
+                    let binding = engine
+                        .bind_session_runtime(session, &workdir)
+                        .await
+                        .map_err(map_core_error)?;
+                    let model = request
+                        .model
+                        .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
+                        .unwrap_or_else(|| self.default_agent.model.clone());
+                    let spec = AgentSpec {
+                        name: agent_name.clone(),
+                        model,
+                        system_prompt: request
+                            .system_override
+                            .unwrap_or_else(|| self.default_agent.system_prompt.clone()),
+                        workdir,
+                        reasoning: self.default_agent.reasoning,
+                    };
+                    (binding, spec, None)
+                }
+            };
+            let lease = match request.start {
+                TurnStart::Always => None,
+                TurnStart::IfIdle => Some(engine.try_begin_turn(session).map_err(|_| {
+                    HostError::Conflict(format!("session `{session}` has an active turn"))
+                })?),
+            };
+            let admitted_prompt = match request.prompt {
+                Some(prompt) => Some(
+                    engine
+                        .admit_user_prompt_with_binding(
+                            request.actor_claim.as_ref(),
+                            session,
+                            prompt,
+                            &binding,
+                            agent_name.as_str(),
+                        )
+                        .await
+                        .map_err(map_turn_error)?,
+                ),
+                None => None,
+            };
+            let fenced = request.actor_claim.is_some();
+            let end = engine
+                .run_driven_turn(
+                    session,
+                    DrivenTurn {
+                        agent: spec,
+                        binding,
+                        resolved,
+                        claim: request.actor_claim,
+                        guidance: request.guidance.map(Arc::from),
+                        route: request.route.as_ref().map(explicit_route_from_resolved),
+                        lease,
+                        // A fenced turn answers its prompt however it ends.
+                        admitted_prompt: admitted_prompt.filter(|_| fenced),
+                    },
+                    &self.fenced_sidecars,
+                    cancel,
+                )
+                .await
+                .map_err(map_turn_error)?;
+            if end == DrivenTurnEnd::SidecarLost {
+                return Err(HostError::Unavailable("sidecar lost".into()));
             }
-        };
-        let lease = match request.start {
-            TurnStart::Always => None,
-            TurnStart::IfIdle => Some(engine.try_begin_turn(session).map_err(|_| {
-                HostError::Conflict(format!("session `{session}` has an active turn"))
-            })?),
-        };
-        let admitted_prompt = match request.prompt {
-            Some(prompt) => Some(
-                engine
-                    .admit_user_prompt_with_binding(
-                        request.actor_claim.as_ref(),
-                        session,
-                        prompt,
-                        &binding,
-                        agent_name.as_str(),
-                    )
-                    .await
-                    .map_err(map_turn_error)?,
-            ),
-            None => None,
-        };
-        let fenced = request.actor_claim.is_some();
-        let end = engine
-            .run_driven_turn(
-                session,
-                DrivenTurn {
-                    agent: spec,
-                    binding,
-                    resolved,
-                    claim: request.actor_claim,
-                    guidance: request.guidance.map(Arc::from),
-                    route: request.route.as_ref().map(explicit_route_from_resolved),
-                    lease,
-                    // A fenced turn answers its prompt however it ends.
-                    admitted_prompt: admitted_prompt.filter(|_| fenced),
-                },
-                &self.fenced_sidecars,
-                cancel,
-            )
-            .await
-            .map_err(map_turn_error)?;
-        if end == DrivenTurnEnd::SidecarLost {
-            return Err(HostError::Unavailable("sidecar lost".into()));
-        }
-        let projection = engine
-            .read_projection_shared(session)
-            .await
-            .map_err(map_core_error)?;
-        Ok(extract_turn_outcome(session, &projection))
+            let projection = engine
+                .read_projection_shared(session)
+                .await
+                .map_err(map_core_error)?;
+            Ok(extract_turn_outcome(session, &projection))
+        })
+        .await
     }
 
     async fn spawn_session_and_run(
@@ -1585,11 +1592,14 @@ impl HostModelCaller for AppHostRuntime {
         request: ModelCallRequest,
         cancel: CancellationToken,
     ) -> Result<ModelCallResponse, HostError> {
-        let router = self
-            .engine()
-            .map(|engine| engine.provider_snapshot().router().clone())
-            .unwrap_or_else(|_| (*self.router).clone());
-        complete_with_router(&router, &self.default_agent.model, request, cancel).await
+        self.on_host(async move {
+            let router = self
+                .engine()
+                .map(|engine| engine.provider_snapshot().router().clone())
+                .unwrap_or_else(|_| (*self.router).clone());
+            complete_with_router(&router, &self.default_agent.model, request, cancel).await
+        })
+        .await
     }
 
     async fn stream(
