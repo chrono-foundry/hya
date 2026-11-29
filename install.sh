@@ -295,7 +295,7 @@ for index in "${!lib_names[@]}"; do
 done
 
 verify_home="${TMPDIR:-/tmp}/hya-install-verify.$$"
-first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components)
+first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components workspace-files session-title provider-anthropic provider-google provider-openai provider-grok direct-shell)
 if [[ "$dry_run" -eq 0 ]]; then
   "$bin_dir/hya" --version >/dev/null
   "$bin_dir/hya" --help >/dev/null
