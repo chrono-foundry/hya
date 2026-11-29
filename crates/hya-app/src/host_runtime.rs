@@ -147,11 +147,6 @@ impl AppHostRuntime {
         let _ = self.engine.set(Arc::downgrade(engine));
     }
 
-    /// Attach the constructed [`ResidentSupervisor`] via a weak reference.
-    pub(crate) fn attach_resident_supervisor(&self, supervisor: &Arc<ResidentSupervisor>) {
-        let _ = self.resident_supervisor.set(Arc::downgrade(supervisor));
-    }
-
     /// Attach the sidecar environment used when spawning bundle-owned agents.
     pub(crate) fn attach_sidecar_environment(&self, sidecar: Arc<BundleSidecarEnvironment>) {
         let _ = self.sidecar_environment.set(sidecar);

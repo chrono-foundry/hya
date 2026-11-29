@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use hya_bundle::BuiltinBundleSelection;
-use hya_engine::{
-    CategoryEntry, CategoryRegistry, SubagentLimits, TerminalHandoffOptions, TokenAccountingMode,
-};
+use hya_engine::{CategoryEntry, CategoryRegistry, TerminalHandoffOptions, TokenAccountingMode};
 use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginEntry;
 use hya_provider::ReasoningEffort;
@@ -120,13 +118,6 @@ impl EngineSettings {
 
     pub(crate) fn categories(&self) -> CategoryRegistry {
         resolve_categories(&self.file)
-    }
-
-    pub(crate) fn subagents(&self) -> SubagentLimits {
-        let block = self
-            .read_bundle_config_value(&["hya/multi-agent", "hya/extended-tools"])
-            .and_then(|val| decode_bundle_section::<SubagentLimitsFile>(&val, Some("subagents")));
-        resolve_subagent_limits(block.as_ref())
     }
 
     /// The terminal handoff cap and the token-accounting mode.
@@ -322,24 +313,6 @@ impl From<PermissionModeConfig> for Mode {
             PermissionModeConfig::Ask => Self::Ask,
         }
     }
-}
-
-/// File shape of the `subagents:` block. Every field is optional so a partial
-/// block keeps the [`SubagentLimits`] default for the fields it omits.
-/// Recursion depth is deliberately absent: it is the hardcoded engine
-/// constant `MAX_SUBAGENT_DEPTH` (ADR-0015), not a config knob.
-#[derive(Debug, Default, Deserialize)]
-struct SubagentLimitsFile {
-    #[serde(default)]
-    max_concurrency: Option<usize>,
-    #[serde(default)]
-    per_run_budget: Option<u64>,
-    /// Per-team resident turn budget (ADR-0002); a runaway re-wake trips it.
-    #[serde(default)]
-    per_team_turn_budget: Option<u64>,
-    /// Per-team mail message budget (ADR-0002); a message loop trips it.
-    #[serde(default)]
-    per_team_message_budget: Option<u64>,
 }
 
 /// The keys hya-app reads from the `compaction:` block of `hya/compaction`'s
@@ -541,48 +514,6 @@ pub(super) fn resolve_mcp(file: &FileConfig) -> anyhow::Result<BTreeMap<String, 
         out.insert(id.clone(), server.clone());
     }
     Ok(out)
-}
-
-/// Resolve subagent caps from an optional file block, then apply per-field
-/// `HYA_SUBAGENT_*` env overrides (env wins). Unset file fields and unparseable
-/// env values fall back to the [`SubagentLimits`] default.
-fn resolve_subagent_limits(file: Option<&SubagentLimitsFile>) -> SubagentLimits {
-    let defaults = SubagentLimits::default();
-    let mut limits = SubagentLimits {
-        max_concurrency: file
-            .and_then(|f| f.max_concurrency)
-            .unwrap_or(defaults.max_concurrency),
-        per_run_budget: file
-            .and_then(|f| f.per_run_budget)
-            .unwrap_or(defaults.per_run_budget),
-        per_team_turn_budget: file
-            .and_then(|f| f.per_team_turn_budget)
-            .unwrap_or(defaults.per_team_turn_budget),
-        per_team_message_budget: file
-            .and_then(|f| f.per_team_message_budget)
-            .unwrap_or(defaults.per_team_message_budget),
-    };
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_MAX_CONCURRENCY")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.max_concurrency = parsed;
-    }
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_BUDGET")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.per_run_budget = parsed;
-    }
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_TURN_BUDGET")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.per_team_turn_budget = parsed;
-    }
-    if let Ok(v) = std::env::var("HYA_SUBAGENT_MESSAGE_BUDGET")
-        && let Ok(parsed) = v.trim().parse()
-    {
-        limits.per_team_message_budget = parsed;
-    }
-    limits
 }
 
 /// Resolve the live EventBus capacity: `HYA_EVENT_BUS_CAPACITY` if set and valid,

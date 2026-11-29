@@ -101,10 +101,6 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     };
     write_bundle_cfg("hya/coding-extras", "lsp: false\n");
     write_bundle_cfg(
-        "hya/multi-agent",
-        "subagents:\n  max_concurrency: 200\n  per_run_budget: 1000\n  per_team_turn_budget: 700\n  per_team_message_budget: 800\n",
-    );
-    write_bundle_cfg(
         "hya/compaction",
         "compaction:\n  keep_recent: 12\n  summary_max_tokens: 8192\n",
     );
@@ -131,30 +127,6 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
         "https://search.example/mcp"
     );
     assert_eq!(net_json["websearch"]["enabled"], false);
-
-    let sub = settings.subagents();
-    assert_eq!(
-        (
-            sub.max_concurrency,
-            sub.per_run_budget,
-            sub.per_team_turn_budget,
-            sub.per_team_message_budget
-        ),
-        (200, 1000, 700, 800)
-    );
-    assert_eq!(resolve_subagent_limits(None).per_run_budget, 1024);
-
-    env.set("HYA_SUBAGENT_MESSAGE_BUDGET", "5");
-    env.set("HYA_SUBAGENT_MAX_CONCURRENCY", "64");
-    let over = settings.subagents();
-    assert_eq!(
-        (
-            over.max_concurrency,
-            over.per_team_message_budget,
-            over.per_team_turn_budget
-        ),
-        (64, 5, 700)
-    );
 
     let ctx = settings.context().unwrap();
     assert_eq!(
