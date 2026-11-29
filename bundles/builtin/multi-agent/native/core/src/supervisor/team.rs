@@ -498,22 +498,14 @@ impl Team {
         .into_event(self.root)
     }
 
-    /// The heartbeat a turn's start records, with the slot marked active
-    /// now; `None` when `session`'s slot no longer runs under `claim`.
+    /// The heartbeat a turn's start records: now, while `session`'s slot
+    /// still runs under `claim`. The slot shows it once the turn is admitted.
     pub(crate) fn turn_start_heartbeat(
         &self,
         session: SessionId,
         claim: Option<ActorClaim>,
     ) -> Option<u64> {
-        let heartbeat_ms = now_ms();
-        let mut state = self.lock();
-        let slot = state
-            .slots
-            .get_mut(&session)
-            .filter(|slot| slot.claim() == claim)?;
-        slot.last_activity = Some(heartbeat_ms);
-        slot.last_heartbeat = Some(Instant::now());
-        Some(heartbeat_ms)
+        self.owns_slot(session, claim).then(now_ms)
     }
 
     /// The heartbeat a turn's end records: the slot's last activity.

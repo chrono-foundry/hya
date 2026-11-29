@@ -635,9 +635,8 @@ impl Team {
             },
             None => WakePrompt::Text(text),
         };
-        let heartbeat = self
-            .turn_start_heartbeat(session, claim)
-            .map(|heartbeat_ms| self.heartbeat(&handle, heartbeat_ms));
+        let started_ms = self.turn_start_heartbeat(session, claim);
+        let heartbeat = started_ms.map(|heartbeat_ms| self.heartbeat(&handle, heartbeat_ms));
         if store::begin_work(
             host.as_ref(),
             claim,
@@ -655,9 +654,6 @@ impl Team {
         {
             return Ok(Outcome::Busy);
         }
-        if !self.owns_slot(session, claim) {
-            return Ok(Outcome::NotStarted);
-        }
         {
             let mut state = self.lock();
             let Some(slot) = state
@@ -668,6 +664,11 @@ impl Team {
                 return Ok(Outcome::NotStarted);
             };
             slot.cursor = slot.cursor.max(inbox_len);
+            // Liveness moves only for an admitted turn.
+            if let Some(started_ms) = started_ms {
+                slot.last_activity = Some(started_ms);
+                slot.last_heartbeat = Some(Instant::now());
+            }
         }
         let request = TurnStartRequest {
             session,
