@@ -1298,6 +1298,7 @@ dependencies = [
  "rand_core 0.9.5",
  "serde",
  "serde_json",
+ "serde_norway",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1472,11 +1473,16 @@ name = "hya-compaction"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "futures",
  "hya-bundle",
  "hya-context",
+ "hya-engine",
  "hya-proto",
+ "hya-provider",
  "hya-runtime-abi",
+ "hya-store",
  "hya-tool",
+ "hya-tool-loader",
  "serde",
  "serde_json",
  "tokio",
@@ -1552,19 +1558,13 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "hya-bundle",
- "hya-coding-extras",
- "hya-compaction",
  "hya-context",
  "hya-core",
- "hya-hashline",
- "hya-network",
- "hya-plan",
  "hya-proto",
  "hya-provider",
  "hya-runtime-abi",
  "hya-store",
  "hya-tool",
- "hya-tool-loader",
  "libc",
  "serde",
  "serde_json",
@@ -1600,9 +1600,11 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "hya-engine",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
+ "hya-tool-loader",
  "image",
  "libc",
  "regex",
@@ -1672,6 +1674,16 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+]
+
+[[package]]
+name = "hya-mini-agents-example"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "hya-runtime-abi",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1748,9 +1760,14 @@ name = "hya-plan"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "hya-bundle",
+ "hya-engine",
  "hya-proto",
+ "hya-provider",
  "hya-runtime-abi",
+ "hya-store",
  "hya-tool",
+ "hya-tool-loader",
  "serde",
  "serde_json",
  "tokio",
@@ -1885,7 +1902,6 @@ dependencies = [
  "hya-server",
  "hya-store",
  "hya-tool",
- "hya-tool-loader",
  "pbjson-types",
  "reqwest",
  "serde",
@@ -1960,12 +1976,8 @@ name = "hya-tool"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "futures",
- "hya-context",
  "hya-proto",
- "hya-runtime-abi",
  "hya-tool-error",
- "hya-tool-loader",
  "hya-version",
  "image",
  "libc",
@@ -1993,16 +2005,8 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
- "hya-agent-channels",
  "hya-bundle",
- "hya-coding-extras",
  "hya-context",
- "hya-goal",
- "hya-hashline",
- "hya-loop",
- "hya-multi-agent",
- "hya-network",
- "hya-plan",
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
