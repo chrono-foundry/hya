@@ -1,10 +1,10 @@
 import { beforeAll, expect, test } from "bun:test";
 import { join } from "node:path";
-import { ExtensionVm, bundleExtension } from "../../../../packages/hya-tui-sdk/src/host";
-import type { TuiMethod, TuiMethodMap } from "../../../../packages/hya-tui-sdk/src/protocol";
+import { ExtensionVm, bundleExtension } from "../../../../../packages/hya-tui-sdk/src/host";
+import type { TuiMethod, TuiMethodMap } from "../../../../../packages/hya-tui-sdk/src/protocol";
 
 let script = "";
-beforeAll(async () => { script = await bundleExtension(join(import.meta.dir, "main.ts")); });
+beforeAll(async () => { script = await bundleExtension(join(import.meta.dir, "..", "main.ts")); });
 
 test("the task card embeds the child session's transcript", async () => {
   const vm = await ExtensionVm.create(script, { hostCall: async () => null });
