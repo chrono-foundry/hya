@@ -317,6 +317,12 @@ impl Harness {
             workdir: dir.clone(),
             reasoning: None,
         };
+        // A title call would be one more provider request than the tests count.
+        let mut settings = hya_app::config::EngineSettings::default();
+        settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
+            disable: vec!["hya/session-title".into()],
+            ..hya_bundle::BuiltinBundleSelection::full()
+        });
         let built = build_session_engine_pure(
             store,
             ProviderRouter::new().with(provider.clone()),
@@ -325,7 +331,7 @@ impl Harness {
             plugins,
             (
                 InvocationPolicy::default().with_model(PermissionModel::Danger),
-                hya_app::config::EngineSettings::default(),
+                settings,
             ),
         )
         .await

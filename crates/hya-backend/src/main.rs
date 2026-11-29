@@ -1022,16 +1022,19 @@ mod tests {
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model_pure("hya/offline", None);
+        // The root prompt's title call would take one of the two awaited requests.
+        let mut settings = config::EngineSettings::default();
+        settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
+            disable: vec!["hya/session-title".into()],
+            ..hya_bundle::BuiltinBundleSelection::full()
+        });
         let mut built = hya_app::build_session_engine_pure(
             SessionStore::connect_memory().await.unwrap(),
             router,
             &agent,
             Default::default(),
             Vec::new(),
-            (
-                InvocationPolicy::default(),
-                config::EngineSettings::default(),
-            ),
+            (InvocationPolicy::default(), settings),
         )
         .await
         .unwrap();
