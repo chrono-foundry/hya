@@ -106,6 +106,8 @@ pub struct FakeHost {
     pub staged: Mutex<Vec<(SessionId, Value)>>,
     pub channels: AtomicBool,
     pub denied: Mutex<HashSet<String>>,
+    /// The host's drain cause ([`HostTurnRunner::drain_cause`]).
+    pub drain: Mutex<Option<hya_proto::FinishCause>>,
 }
 
 impl FakeHost {
@@ -130,6 +132,7 @@ impl FakeHost {
             staged: Mutex::new(Vec::new()),
             channels: AtomicBool::new(false),
             denied: Mutex::new(HashSet::new()),
+            drain: Mutex::new(None),
         })
     }
 
@@ -615,6 +618,10 @@ impl HostBundleStorage for FakeHost {
 
 #[async_trait]
 impl HostTurnRunner for FakeHost {
+    fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
+        *self.drain.lock().unwrap()
+    }
+
     async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
         Err(HostError::Unavailable("unused".into()))
     }

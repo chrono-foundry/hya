@@ -1315,6 +1315,10 @@ impl HostTurnRunner for AppHostRuntime {
         .await
     }
 
+    fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
+        self.engine().ok()?.drain_cause()
+    }
+
     // Adapter: removed in CHR-47.
     async fn preflight_member_capacity(
         &self,

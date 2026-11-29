@@ -1098,7 +1098,15 @@ impl NativeService for SupervisorService {
     }
 
     async fn stop(&self) -> Result<(), HostError> {
-        self.supervisor.stop(hya_proto::FinishCause::Shutdown).await;
+        // Members end with the host's drain cause: a failed lead or a user
+        // interrupt reads differently from a plain shutdown.
+        let cause = self
+            .supervisor
+            .host()
+            .ok()
+            .and_then(|host| host.turn_runner().drain_cause())
+            .unwrap_or(hya_proto::FinishCause::Shutdown);
+        self.supervisor.stop(cause).await;
         Ok(())
     }
 

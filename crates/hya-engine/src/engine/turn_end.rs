@@ -311,6 +311,12 @@ impl SessionEngine {
         self.turn_gate.begin_drain(cause)
     }
 
+    /// The cause of the drain [`begin_drain`](Self::begin_drain) started, if any.
+    #[must_use]
+    pub fn drain_cause(&self) -> Option<FinishCause> {
+        self.turn_gate.draining()
+    }
+
     /// Gracefully stop every in-flight turn in every session.
     ///
     /// Refuses new turns from now on, cancels each active turn with `cause`

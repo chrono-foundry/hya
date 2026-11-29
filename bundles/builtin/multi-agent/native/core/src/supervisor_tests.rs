@@ -757,3 +757,44 @@ async fn stop_returns_at_the_drain_deadline_when_a_turn_never_ends() {
         "the unfinished episode keeps its claim for recovery"
     );
 }
+
+/// The service stops members with the host's drain cause: after a failed
+/// headless lead their rows read that, not a plain shutdown.
+#[tokio::test]
+async fn the_service_stop_ends_members_with_the_drain_cause() {
+    use hya_runtime_abi::NativeService as _;
+    let host = FakeHost::new();
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("work")])
+        .await
+        .unwrap()[0]
+        .clone();
+    // A length-cut answer delivers nothing: the member stays live and idle.
+    host.script(
+        member.session,
+        Script {
+            text: "still working".into(),
+            finish: hya_proto::FinishReason::Length,
+        },
+    );
+    host.until("the member is idle", || {
+        team(&host, root)
+            .roster
+            .get(&member.handle)
+            .is_some_and(|entry| entry.status == crate::model::RosterStatus::Idle)
+    })
+    .await;
+    *host.drain.lock().unwrap() = Some(FinishCause::LeaderFailed);
+    crate::SupervisorService::new(Arc::clone(&supervisor))
+        .stop()
+        .await
+        .unwrap();
+    let team = team(&host, root);
+    assert_eq!(
+        team.archived[&member.handle].reason,
+        ArchiveReason::Shutdown
+    );
+    assert_eq!(team.members[0].summary, "stopped: the team lead failed");
+}

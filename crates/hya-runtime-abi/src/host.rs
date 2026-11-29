@@ -662,6 +662,13 @@ pub trait HostTurnRunner: Send + Sync {
     /// Query the current turn status of `session`.
     async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError>;
 
+    /// The cause the host drains with once it began stopping (a failed
+    /// headless lead, a user interrupt, a shutdown); `None` while it runs.
+    /// Services read it in [`crate::NativeService::stop`].
+    fn drain_cause(&self) -> Option<hya_proto::FinishCause> {
+        None
+    }
+
     /// Preflight team depth and capacity budget for `wanted` activations under `parent`.
     // Adapter: removed in CHR-47.
     async fn preflight_member_capacity(
