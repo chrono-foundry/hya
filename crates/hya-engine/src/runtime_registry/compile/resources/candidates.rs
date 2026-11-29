@@ -627,10 +627,10 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
 }
 
 /// Whether `reference` is `harness:tool/<id>` for a tool id some first-party
-/// bundle manifest declares, enabled or not, that no candidate of any kind
-/// answers to by its canonical name, short name, or alias. Any other unknown
-/// reference (a misspelling, an alias, another kind's spelling of a present
-/// resource) still fails.
+/// bundle manifest declares, enabled or not, that no Harness tool answers to by
+/// its short name or alias (a bundle-local tool of that name is not what a
+/// `harness:` deny removes). Any other unknown reference (a misspelling, an
+/// alias, another kind's spelling of a present resource) still fails.
 fn names_an_uncomposed_first_party_tool(
     reference: &str,
     partitions: &CandidatePartitions,
@@ -638,15 +638,12 @@ fn names_an_uncomposed_first_party_tool(
     let Some(name) = reference.strip_prefix("harness:tool/") else {
         return Ok(false);
     };
-    let answered = [&partitions.tool, &partitions.skill, &partitions.mcp]
-        .into_iter()
-        .flat_map(|candidates| candidates.iter())
-        .any(|(id, candidate)| {
-            id.strip_prefix("harness:")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(_, canonical)| canonical == name)
-                || candidate.short_name() == name
-                || candidate.aliases().iter().any(|alias| alias == name)
+    let answered = partitions
+        .tool
+        .iter()
+        .filter(|(id, _)| id.starts_with("harness:tool/"))
+        .any(|(_, candidate)| {
+            candidate.short_name() == name || candidate.aliases().iter().any(|alias| alias == name)
         });
     if answered {
         return Ok(false);

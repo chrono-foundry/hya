@@ -485,7 +485,7 @@ resource_view:
 You are a read-only codebase scout. Return concise findings with `path:line` evidence.
 ```
 
-`resource_view.allow` and `advertise` entries must name a resource the agent's plane holds when the view is built; a missing one fails the agent. A `resource_view.deny` entry `harness:tool/<id>` whose `<id>` a first-party bundle manifest declares under `resources.tools`, but which the current composition does not register, is satisfied as is, so a deny never requires the first-party bundle that registers its tool: `hya-scout` denies `harness:tool/apply_patch` and resolves with `hya/coding-extras` disabled. Any other deny that names nothing still fails: a misspelt or wrong-case tool name, an absent skill or MCP server, a present resource named by an alias or under the wrong kind, or a malformed reference.
+`resource_view.allow` and `advertise` entries must name a resource the agent's plane holds when the view is built; a missing one fails the agent. A `resource_view.deny` entry `harness:tool/<id>` whose `<id>` a first-party bundle manifest declares under `resources.tools`, but which the current composition does not register as a Harness tool (a bundle-local tool of the same name does not count), is satisfied as is, so a deny never requires the first-party bundle that registers its tool: `hya-scout` denies `harness:tool/apply_patch` and resolves with `hya/coding-extras` disabled. Any other deny that names nothing still fails: a misspelt or wrong-case tool name, an absent skill or MCP server, a present resource named by an alias or under the wrong kind, or a malformed reference.
 
 ### 4.5 Skill & Command Descriptors
 

@@ -2398,6 +2398,37 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
             "{denied}: {err:?}"
         );
     }
+
+    // A bundle-local `apply_patch` is not what `harness:tool/apply_patch`
+    // removes, so the deny of the absent Harness tool still has nothing to do.
+    let patcher = prepare_package(BundleSource::new(
+        "patcher",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "schema_version: 2\nkind: Bundle\nidentity: { id: acme/patcher, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [fixture] }\nresources:\n  tools: [{ id: apply_patch, path: apply_patch.json }]\nagents:\n  - { id: patcher, role: main, resource_view: { deny: [harness:tool/apply_patch] } }\n",
+            ),
+            SourceFile::new("apply_patch.json", "{}"),
+        ],
+    ))
+    .unwrap();
+    let reg = reg_with(without_patch(), verified_catalog(&[&patcher]));
+    reg.refresh(|c| {
+        c.upsert_sources(vec![RuntimeSource::new(
+            RuntimeSourceId::bundle("acme/patcher"),
+            [3; 32],
+            Arc::new(()),
+            vec![export(
+                "apply_patch",
+                "patcher__apply_patch",
+                &[],
+                ToolPermission::Tool,
+            )],
+        )])
+    })
+    .unwrap();
+    let patcher_view = basic(&bind(&reg), "patcher");
+    assert!(patcher_view.resolve_tool("apply_patch").is_some());
 }
 
 struct PrivateProcessHook;
