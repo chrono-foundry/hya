@@ -361,16 +361,7 @@ impl Harness {
 
     /// Publish the current (first-party) catalog plus one test bundle per
     /// `(id, role, can_spawn)` agent; each agent's prompt is `"<id> prompt"`.
-    /// The catalog is built from verified packages, so it keeps the semantic
-    /// identity scope-catalog reads require.
     pub fn publish_agents(&self, agents: &[(&str, &str, &[&str])]) {
-        let binding = self.engine.bind_runtime(&self.dir).unwrap();
-        let first_party: Vec<&hya_bundle::PreparedCatalog> = binding
-            .bundle_catalog()
-            .bundles()
-            .iter()
-            .map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id).unwrap())
-            .collect();
         let mut packages = Vec::new();
         for (id, role, can_spawn) in agents {
             let mut manifest = format!(
@@ -392,7 +383,20 @@ impl Harness {
             .unwrap();
             packages.push(package);
         }
-        let mut verified = first_party;
+        self.publish_packages(&packages);
+    }
+
+    /// Publish the current (first-party) catalog plus `packages`, built from
+    /// verified packages so it keeps the semantic identity scope-catalog
+    /// reads require.
+    pub fn publish_packages(&self, packages: &[hya_bundle::PreparedCatalog]) {
+        let binding = self.engine.bind_runtime(&self.dir).unwrap();
+        let mut verified: Vec<&hya_bundle::PreparedCatalog> = binding
+            .bundle_catalog()
+            .bundles()
+            .iter()
+            .map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id).unwrap())
+            .collect();
         verified.extend(packages.iter());
         let catalog = hya_engine::AgentCatalog::new(Arc::new(
             hya_bundle::BundleCatalog::from_verified_catalogs(&verified).unwrap(),

@@ -358,14 +358,9 @@ async fn promptless_catalog_agent_keeps_host_base_after_revive() {
         )],
     ))
     .unwrap();
-    let catalog = hya_engine::AgentCatalog::new(Arc::new(
-        hya_bundle::BundleCatalog::from_verified_catalogs(&[&package]).unwrap(),
-    ))
-    .unwrap();
-    h.engine
-        .runtime_registry()
-        .publish_catalog(Arc::new(catalog))
-        .unwrap();
+    // Mail to the member goes through `hya/agent-channels`, so the first-party
+    // bundles stay in the catalog next to the promptless agent.
+    h.publish_packages(&[package]);
     assert!(
         h.engine
             .bind_runtime(&h.dir)
