@@ -9,7 +9,6 @@
 //! binary; `core::` is `hya-multi-agent-core`, `channels::` is
 //! `hya-agent-channels-core`, `engine::`/`app::`/`server::` the core crates).
 //! `gone:` marks a test of a core mechanism that no longer exists, with why.
-//! `gap:` marks behaviour the bundle still has but no test pins yet.
 //!
 //! `hya-engine/tests/it/report_and_wait.rs`
 //! - accepted_report_ends_turn_after_batch_rejects_duplicate_and_revives -> accepted_report_ends_the_turn_refuses_a_duplicate_archives_and_revives

@@ -2,18 +2,10 @@
 //! invariants of `hya/multi-agent` in the real app composition.
 //!
 //! Moved from `crates/hya-app/tests/it/resident_lifecycle.rs`. Sidecar loss
-//! is driven by killing the real activation process (`SidecarControl`). Not
-//! ported, because each needs the loss placed at an exact point inside the
-//! host that a process kill cannot reach: the late loss while the sidecar is
-//! being stopped and the forced-end diagnostic of a failing stop (part 2 of
-//! `sidecar_death_after_user_cancel_keeps_episode_held_and_forced_end_keeps_diagnostic`),
-//! `completed_turn_loss_preserves_done_report_and_live_episode` (loss between
-//! the final round and the post-turn health check; earlier is the running
-//! case, later the idle case below), `root_teardown_during_loss_sidecar_stop_wins_without_report_mail`
-//! (teardown while a lost sidecar's stop is held open), and
-//! `sidecar_default_health_and_cached_loss_replacement` (the default health
-//! probe and a cached handle's loss token). Part 1 of the user-cancel case is
-//! `contract::user_stop_holds_the_member_and_publishes_it_as_user_stopped`.
+//! is driven by killing the real activation process (`SidecarControl`). A
+//! loss placed at a point inside the host that a process kill cannot reach is
+//! tested on the in-memory host (`hya-multi-agent-core` `sidecar_tests`); the
+//! header of `main.rs` maps every moved test.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
