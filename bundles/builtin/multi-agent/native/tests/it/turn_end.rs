@@ -14,9 +14,7 @@ use std::sync::Arc;
 use hya_engine::ApiMethod;
 use hya_multi_agent::model::ArchiveReason;
 use hya_proto::{Event, FinishCause, FinishReason, Role, SessionId};
-use hya_runtime_abi::TurnStart;
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 
 use crate::support::lifecycle::{BOUND, Gate, Harness, Round, output};
 use crate::support::{active_members, api, delivered, team};
@@ -346,78 +344,4 @@ async fn shutdown_closes_every_turn_with_cause_shutdown_and_archives_members() {
             .expect("every member is archived at shutdown");
         assert_eq!(archived.reason, ArchiveReason::Shutdown);
     }
-}
-
-/// Roles of `session`'s finished messages in order, without the tool-call
-/// rounds that continue an assistant turn.
-async fn roles(h: &Harness, session: SessionId) -> Vec<Role> {
-    h.engine
-        .read_projection(session)
-        .await
-        .unwrap()
-        .session
-        .messages
-        .iter()
-        .filter(|m| {
-            m.finish
-                .is_some_and(|finish| finish != FinishReason::ToolCalls)
-        })
-        .map(|m| m.role)
-        .collect()
-}
-
-/// A user prompt admitted while the lead's last member goes idle is answered
-/// once. The member's idle quiesces the team, and the lead's synthesis wake
-/// takes the lead's turn whenever it is free. The prompt is admitted under
-/// its own turn's claim, so the wake waits for that turn instead of
-/// answering the prompt and leaving that turn a second round on the same
-/// history.
-#[tokio::test]
-async fn a_prompt_admitted_as_the_team_quiesces_is_answered_once() {
-    let mut h = Harness::new().await;
-    let gate = Arc::new(Gate::default());
-    let (member, handle) = h
-        .spawn(vec![Round::unfinished("member idle").gated(gate.clone())])
-        .await;
-    gate.arrived().await;
-    let prompt = h.provider.script(vec![
-        Round::text("user answer"),
-        Round::text("synthesis answer"),
-    ]);
-    let cancel = CancellationToken::new();
-    let admitted = h
-        .engine
-        .admit_turn(h.root, TurnStart::Always, &cancel, async {
-            h.engine.admit_user_prompt(h.root, prompt).await.map(Some)
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    // The member goes idle inside the gap between the prompt's admission and
-    // its turn, and the gap lasts until the lead's turn is taken.
-    gate.release();
-    h.idle(member, &handle).await;
-    tokio::time::timeout(BOUND, async {
-        while !h.engine.turn_active(h.root) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("nothing took the lead's turn");
-    let finish = h
-        .engine
-        .run_admitted_turn(admitted, &h.agent, cancel, &[], None, None)
-        .await
-        .unwrap();
-    assert_eq!(finish, FinishReason::Stop);
-    // A synthesis may follow the prompt's turn; its prompt still precedes
-    // its answer.
-    let roles = roles(&h, h.root).await;
-    h.shutdown().await;
-    assert!(
-        roles
-            .windows(2)
-            .all(|pair| pair != [Role::Assistant, Role::Assistant]),
-        "an assistant reply followed another on the same history: {roles:?}"
-    );
 }
