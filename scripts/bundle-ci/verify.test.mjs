@@ -207,6 +207,31 @@ assets:
     });
   });
 
+  test("rejects the removed goal.evaluate and loop.* core hook names", () => {
+    for (const id of ["goal.evaluate", "loop.verifier", "loop.planner", "loop.should_stop"]) {
+      withTempDir((dir) => {
+        writeFiles(dir, {
+          "bundle.yaml": `kind: Bundle
+schema_version: 2
+identity:
+  id: acme/legacy-hook
+  version: 1.0.0
+  publisher: acme
+runtime:
+  kind: static
+resources:
+  hooks:
+    - id: ${id}
+      path: hooks/hook.md
+`,
+          "hooks/hook.md": "legacy\n",
+        });
+        const res = validateBundleStatic(dir);
+        expect(res.errors).toContain(`bundle.yaml: unsupported hook id \`${id}\``);
+      });
+    }
+  });
+
   test("rejects reserved namespace, unknown top-level key, and bad version_ref", () => {
     withTempDir((dir) => {
       writeFiles(dir, {
