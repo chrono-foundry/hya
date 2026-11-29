@@ -12,7 +12,8 @@ use hya_proto::{
     UsagePurpose,
 };
 use hya_runtime_abi::{HostRuntime, ModelCallRequest};
-use hya_tool::extension::{handoff_projection, team_projection};
+
+use crate::model::{HandoffProjection, TeamState};
 use tokio_util::sync::CancellationToken;
 
 /// Section structure of a terminal handoff document (ADR-0015).
@@ -30,6 +31,12 @@ empty. Record only current state — never narrate how it came to be:
 
 Preserve exact file paths, identifiers, signatures, and command lines. Prefer \
 terse bullets over paragraphs.";
+
+/// The member's previous handoff; an undecodable state counts as none, so
+/// the next handoff degrades instead of failing the archive.
+fn handoff_projection(projection: &Projection) -> Option<HandoffProjection> {
+    TeamState::of(projection).ok()?.handoff
+}
 
 /// Output token cap used when no explicit override is supplied.
 pub const DEFAULT_HANDOFF_MAX_TOKENS: u32 = 4_096;
@@ -246,11 +253,13 @@ async fn unread_handoff_mail(runtime: &dyn HostRuntime, session: SessionId) -> V
     let Ok(projection) = runtime.session_store().read_projection(root).await else {
         return Vec::new();
     };
-    let team = team_projection(&projection);
+    let Ok(team) = TeamState::of(&projection) else {
+        return Vec::new();
+    };
     let Some(entry) = team.roster.values().find(|entry| entry.session == session) else {
         return Vec::new();
     };
-    team.unread_incoming_mail(&entry.handle, entry.resident_cursor)
+    team.unread(&entry.handle, team.cursor(&entry.handle))
         .map(|mail| format!("[mail from {}] {}", mail.from, mail.body))
         .collect()
 }

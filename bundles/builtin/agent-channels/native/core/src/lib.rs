@@ -27,10 +27,10 @@ pub mod contract_hook;
 pub mod hook;
 /// Mail address, channel id, preview, and history types.
 pub mod mail;
+/// The folded team state and the event payloads it folds.
+pub mod model;
 /// Declarative AgentSet channel policy evaluation and topology helpers.
 pub mod policy;
-/// Durable `Event::Extension` projection reducer for `hya/agent-channels`.
-pub mod reducer;
 /// `POST /send`: the send path for other bundles.
 pub mod send;
 /// Managed [`hya_runtime_abi::NativeService`] owning mailbox & channel operations.
@@ -49,14 +49,13 @@ pub use hook::{UNREAD_MAIL_STEER_HOOK_ID, UnreadMailSteerHook, append_steer_noti
 pub use mail::{
     CHANNEL_RANDOM_LEN, ChannelHistoryRead, ChannelKind, ChannelPolicySnapshot, ChannelRow,
     MAIL_PREVIEW_CHARS, MAIN_HANDLE, MailEndpoint, MailKind, MemberStatusRow, SteeredMail,
-    dm_channel_between, is_minted_channel_id, mail_preview, mint_channel_id,
+    is_minted_channel_id, mail_preview, mint_channel_id,
 };
 pub use policy::{
     AGENT_CHANNELS_PRESET_ID, BIT_FOLLOW_UP, BIT_REPORT, BIT_RESIDENT_MAIL, BIT_SEND, BIT_STEER,
     ChannelPolicy, allows_steer_message, channel_topology, mail_recipient_handles,
     snapshot_allows_bit, snapshot_allows_steer,
 };
-pub use reducer::{AgentChannelsProjectionReducer, decode_channels_projection};
 pub use service::{
     AGENT_CHANNELS_BUNDLE_ID, AGENT_CHANNELS_SERVICE_ID, AgentChannelsService, InboxSummary,
     PreparedSteerNotice, channel_kind_template, format_steer_notice, host_error_to_tool_error,

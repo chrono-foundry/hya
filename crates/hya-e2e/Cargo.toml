@@ -18,7 +18,6 @@ axum = { workspace = true }
 hya-api = { path = "../hya-api" }
 hya-sdk = { path = "../hya-sdk" }
 hya-proto = { workspace = true }
-hya-tool = { path = "../hya-tool" }
 libc = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

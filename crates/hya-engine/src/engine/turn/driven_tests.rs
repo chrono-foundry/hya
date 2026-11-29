@@ -57,7 +57,10 @@ impl SidecarHandle for FakeHandle {
 #[async_trait]
 impl BoundSidecarFactory for FakeSidecars {
     async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        assert_eq!(start.lifecycle, crate::sidecar::SidecarLifecycle::Resident);
+        assert_eq!(
+            start.lifecycle,
+            crate::sidecar::SidecarLifecycle::Persistent
+        );
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeHandle {
             counts: Arc::clone(&self.counts),

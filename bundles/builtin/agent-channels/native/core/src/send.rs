@@ -5,14 +5,17 @@
 
 use std::sync::Arc;
 
+use crate::mail::{ChannelKind, MailEndpoint, MailKind, mint_channel_id};
+use crate::model::{
+    ExtensionEvent, RosterEntry, SubagentMode, TeamProjection, scope, team_projection,
+};
 use async_trait::async_trait;
 use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::{ChannelKind, EventSeq, MailEndpoint, MailKind, SessionId, SubagentMode, scope};
+use hya_proto::{EventSeq, SessionId};
 use hya_runtime_abi::{
     HostError, HostRuntime, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
     NativeBundleApiRequest, SESSION_FENCE_CLAIMS,
 };
-use hya_tool::extension::{ExtensionEvent, RosterEntry, TeamProjection, team_projection};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -67,7 +70,7 @@ fn missing_channels(
     if !has_dm {
         events.push(ExtensionEvent::ChannelCreated {
             session: root,
-            channel: hya_proto::mint_channel_id(ChannelKind::Dm),
+            channel: mint_channel_id(ChannelKind::Dm),
             kind: ChannelKind::Dm,
             unit: None,
             members: pair.to_vec(),
@@ -88,7 +91,7 @@ fn missing_channels(
         }),
         None if team.roster.contains_key(child) => events.push(ExtensionEvent::ChannelCreated {
             session: root,
-            channel: hya_proto::mint_channel_id(ChannelKind::Group),
+            channel: mint_channel_id(ChannelKind::Group),
             kind: ChannelKind::Group,
             unit: Some(parent.to_owned()),
             members: pair.to_vec(),
@@ -173,7 +176,7 @@ async fn attempt(
     revived: bool,
 ) -> Result<Attempt, HostError> {
     let projection = host.session_store().read_projection(root).await?;
-    let mut team = team_projection(&projection);
+    let mut team = team_projection(&projection)?;
     let (events, reply) = match decide(host, root, from_session, from, &mut team, request).await? {
         Decision::Mail { events, reply } => (events, reply),
         Decision::Revive { target, channel } if !revived => {
@@ -311,7 +314,7 @@ pub async fn prepare(
 ) -> Result<Value, HostError> {
     let root = AgentChannelsService::team_root(host, from_session).await?;
     let projection = host.session_store().read_projection(root).await?;
-    let mut team = team_projection(&projection);
+    let mut team = team_projection(&projection)?;
     for entry in request.pending {
         team.roster.insert(entry.handle.clone(), entry);
     }
@@ -365,7 +368,7 @@ async fn notice(
     handle: &str,
     body: String,
 ) -> Result<Value, HostError> {
-    let team = team_projection(&*host.session_store().read_projection(root).await?);
+    let team = team_projection(&*host.session_store().read_projection(root).await?)?;
     let reject =
         |reason: String| mail_rejected(scope::HARNESS_HANDLE, &format!("direct:{handle}"), &reason);
     let entry = team

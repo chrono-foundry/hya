@@ -1,13 +1,13 @@
 //! This bundle's side of the team contract: the policy snapshot published
 //! at admission, and the lead's unread mail as headless pending work.
 
+use crate::model::{scope, team_projection};
 use async_trait::async_trait;
-use hya_proto::{SessionId, scope};
+use hya_proto::SessionId;
 use hya_runtime_abi::{
     HeadlessRunPhase, HookPoint, HostError, NativeHeadlessRunInput, NativeHook,
     NativeTurnAdmitInput, NativeTurnAdmitOutcome,
 };
-use hya_tool::extension::team_projection;
 
 use crate::service::AgentChannelsService;
 use crate::team_contract;
@@ -18,15 +18,18 @@ pub const CONTRACT_HOOK_ID: &str = "agent-channels-contract";
 const POINTS: &[HookPoint] = &[HookPoint::TurnAdmit, HookPoint::HeadlessRun];
 
 /// Unread mail of the lead (`main`) on `root`'s log.
-#[must_use]
-pub fn unread_root_mail(projection: &hya_proto::Projection) -> u64 {
-    let team = team_projection(projection);
+///
+/// # Errors
+/// [`HostError::Internal`] when the folded team state does not decode.
+pub fn unread_root_mail(projection: &hya_proto::Projection) -> Result<u64, HostError> {
+    let team = team_projection(projection)?;
     let cursor = team
         .roster
         .get(scope::ROOT_HANDLE)
         .map_or(0, |entry| entry.resident_cursor);
-    team.unread_incoming_mail(scope::ROOT_HANDLE, cursor)
-        .count() as u64
+    Ok(team
+        .unread_incoming_mail(scope::ROOT_HANDLE, cursor)
+        .count() as u64)
 }
 
 /// The `run.headless` line for the lead's unread mail.
@@ -87,6 +90,6 @@ impl NativeHook for ContractHook {
         }
         Ok(unread_mail_line(unread_root_mail(
             &*host.session_store().read_projection(root).await?,
-        )))
+        )?))
     }
 }

@@ -451,7 +451,7 @@ async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_with_bounded_stde
             },
             ActivationMetadata {
                 activation_id: "activation-test".to_string(),
-                lifecycle: ActivationLifecycle::Resident,
+                lifecycle: ActivationLifecycle::Persistent,
             },
         )
         .await
@@ -785,7 +785,7 @@ async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_h
             },
             ActivationMetadata {
                 activation_id: "activation-resident".to_string(),
-                lifecycle: ActivationLifecycle::Resident,
+                lifecycle: ActivationLifecycle::Persistent,
             },
         )
         .await

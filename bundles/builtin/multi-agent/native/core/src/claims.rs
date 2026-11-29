@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Canonical bundle id owning multi-agent storage state and extension events.
-pub const MULTI_AGENT_BUNDLE_ID: &str = hya_tool::extension::BUNDLE_MULTI_AGENT;
+pub const MULTI_AGENT_BUNDLE_ID: &str = crate::model::BUNDLE_ID;
 
 /// Active actor claim lease paired with its typed [`ActorClaim`] fence token.
 #[derive(Clone, Debug, PartialEq, Eq)]

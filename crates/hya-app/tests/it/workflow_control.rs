@@ -14,7 +14,6 @@ use hya_app::{InvocationPolicy, agent_with_model, build_session_engine, offline_
 use hya_engine::{ApiMethod, BundleApiCall, CreateSession, SessionEngine};
 use hya_proto::{SessionId, ToolCallId};
 use hya_store::SessionStore;
-use hya_tool::extension::ExtensionEvent;
 use hya_tool::{
     InteractionPlane, PermissionModel, PermissionPlane, PermissionRules, ToolCtx, ToolOperation,
 };
@@ -345,10 +344,9 @@ async fn run_is_idempotent_by_tool_operation_and_rejects_changed_inputs() {
     let start_idx = events
         .iter()
         .position(|e| {
-            matches!(
-                ExtensionEvent::from_event(&e.event),
-                Some(ExtensionEvent::ResidentWorkStarted { .. } | ExtensionEvent::MailSent { .. })
-            )
+            matches!(&e.event, hya_proto::Event::Extension { bundle, kind, .. }
+                if (bundle == "hya/multi-agent" && kind == "resident_work_started")
+                    || (bundle == "hya/agent-channels" && kind == "mail_sent"))
         })
         .unwrap();
     assert!(link_idx < start_idx);

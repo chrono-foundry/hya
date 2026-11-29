@@ -399,16 +399,10 @@ fn session_list_event(event: &hya_proto::Event) -> ListEvent {
                 ListEvent::Never
             }
         }
-        hya_proto::Event::Extension { .. } => {
-            match hya_tool::extension::ExtensionEvent::from_event(event) {
-                Some(
-                    hya_tool::extension::ExtensionEvent::AgentArchived { .. }
-                    | hya_tool::extension::ExtensionEvent::AgentRestarted { .. },
-                ) => ListEvent::Always,
-                _ => ListEvent::Never,
-            }
-        }
-        hya_proto::Event::SessionTitled { session, .. }
+        // A bundle's facts on a root session (a team's member archived or
+        // revived) change what clients show for that session tree.
+        hya_proto::Event::Extension { session, .. }
+        | hya_proto::Event::SessionTitled { session, .. }
         | hya_proto::Event::AgentSwitched { session, .. }
         | hya_proto::Event::ModelSwitched { session, .. }
         | hya_proto::Event::SessionPermissionModeSet { session, .. }

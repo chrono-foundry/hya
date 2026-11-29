@@ -3,12 +3,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
+use crate::mail::{ChannelKind, ChannelPolicySnapshot, MailEndpoint};
+use crate::model::{TeamProjection, scope};
 use hya_bundle::{
     BundleCatalog, BundleError, ChannelCapability, ChannelParticipantRole, ChannelTemplateKind,
     PreparedChannelParticipant, PreparedChannelTemplate, first_party_bundle_optional,
 };
-use hya_proto::{ChannelKind, ChannelPolicySnapshot, MailEndpoint, scope};
-use hya_tool::extension::TeamProjection;
 
 /// Stable identity of the trusted first-party `hya/agent-channels` bundle.
 pub const AGENT_CHANNELS_PRESET_ID: &str = "hya/agent-channels";

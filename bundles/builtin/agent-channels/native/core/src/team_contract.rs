@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use hya_bundle::{ApiMethod, BundleCatalog};
-use hya_proto::{AgentName, ChannelPolicySnapshot, SessionId};
+use hya_proto::{AgentName, SessionId};
+
+use crate::mail::ChannelPolicySnapshot;
 use hya_runtime_abi::{BundleApiInvocation, HostError, HostRuntime};
 use serde_json::{Value, json};
 

@@ -23,8 +23,6 @@
 mod agents;
 /// Wall-clock budget and staged notices for a headless run.
 pub mod deadline;
-/// Domain extension event codecs, projection structs, and reducers (v2 bridge).
-pub mod extension;
 /// Internal resource URLs (`artifact://`, `skill://`, `local://`) for
 /// agent-owned payloads. Ordinary filesystem paths are unaffected.
 pub mod handle;
@@ -53,7 +51,6 @@ mod skill;
 pub mod tool;
 
 pub use agents::AgentDef;
-pub use extension::{ArchiveReason, ReportOutcome};
 pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,
     QuestionPrompt, QuestionReply, QuestionRequest,

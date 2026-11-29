@@ -8,7 +8,7 @@ use hya_bundle::{Bundle, PreparedAgent};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     OwnerRunId, PartId, Projection, ProjectionReducerRegistry, Role, SessionId, SessionKind,
-    SubagentMode, now_millis,
+    now_millis,
 };
 use hya_runtime_abi::{
     BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
@@ -19,14 +19,15 @@ use hya_runtime_abi::{
     SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
     TurnStatus,
 };
-use hya_tool::extension::{BUNDLE_MULTI_AGENT, ExtensionEvent};
-use hya_tool::{
-    AgentDef, ArchiveReason, PermissionModel, PermissionPlane, PermissionRules, Tool, ToolCtx,
-};
+use hya_tool::{AgentDef, PermissionModel, PermissionPlane, PermissionRules, Tool, ToolCtx};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::model::{
+    AgentArchived, AgentRegistered, ArchiveReason, BUNDLE_ID as BUNDLE_MULTI_AGENT, Fact,
+    HandoffCommitted, SubagentMode,
+};
 use crate::{
     ArchiveTool, ArchivedAgentRow, HandleNamer, HandleRng, ListAgentsTool, MAX_SUBAGENT_DEPTH,
     SearchAgentTool, SubagentGovernor, SubagentLimits, TaskTool, TeamCheckpoint,
@@ -865,15 +866,14 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
     ] {
         host.push_event(
             root,
-            ExtensionEvent::AgentRegistered {
-                session: root,
+            Fact::AgentRegistered(AgentRegistered {
                 agent_session,
                 handle: handle.into(),
                 parent: Some(parent.into()),
                 agent_type: AgentName::new(agent),
                 mode: SubagentMode::Resident,
-            }
-            .into_event(),
+            })
+            .into_event(root),
         );
     }
     for (child, handle) in [
@@ -883,26 +883,24 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
     ] {
         host.push_event(
             root,
-            ExtensionEvent::AgentArchived {
-                session: root,
+            Fact::AgentArchived(AgentArchived {
                 handle: handle.into(),
                 child,
                 reason: ArchiveReason::Reported,
-            }
-            .into_event(),
+            })
+            .into_event(root),
         );
     }
     host.push_event(
         worker,
-        ExtensionEvent::HandoffCommitted {
-            session: worker,
+        Fact::HandoffCommitted(HandoffCommitted {
             handle: "main/hya-task-amiya".into(),
             generation: 1,
             doc: "1. Goal\nFix the quartz parser\n2. Current state\nhalf done\n3. Pending tasks\nwire tests\n"
                 .into(),
             degraded: false,
-        }
-        .into_event(),
+        })
+        .into_event(worker),
     );
 
     let worker_row = ArchivedAgentRow {

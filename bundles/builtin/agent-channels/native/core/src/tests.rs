@@ -10,8 +10,8 @@ use hya_bundle::{
     PreparedAgent,
 };
 use hya_proto::{
-    ActorClaim, AgentName, ChannelKind, ChannelPolicySnapshot, Envelope, Event, EventSeq,
-    MailEndpoint, MailKind, MessageId, ModelRef, Projection, SessionId, SubagentMode, ToolCallId,
+    ActorClaim, AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, Projection, SessionId,
+    ToolCallId,
 };
 use hya_runtime_abi::{
     BundleApiInvocation, BundleApiResult, BundleCatalogSummary, BundleClaimLease,
@@ -24,7 +24,6 @@ use hya_runtime_abi::{
     SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus, UriResolveCtx,
     UriSchemaHandler,
 };
-use hya_tool::extension::{BUNDLE_CHANNELS, ExtensionEvent, team_projection};
 use hya_tool::{
     AgentDef, InteractionPlane, PermissionPlane, PermissionRules, SkillCatalogEntry, Tool, ToolCtx,
     ToolError,
@@ -33,10 +32,12 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::mail::{ChannelKind, ChannelPolicySnapshot, MailEndpoint, MailKind};
+use crate::model::{BUNDLE_CHANNELS, ExtensionEvent, SubagentMode, team_projection};
+use crate::team_reducer::ChannelsTeamReducer;
 use crate::{
-    AgentChannelsBundleApiHandler, AgentChannelsProjectionReducer, AgentChannelsService,
-    ChannelPolicy, ChannelUriSchemaHandler, ListChannelTool, SendTool, UnreadMailSteerHook,
-    append_steer_notice, decode_channels_projection, parse_channel_uri,
+    AgentChannelsBundleApiHandler, AgentChannelsService, ChannelPolicy, ChannelUriSchemaHandler,
+    ListChannelTool, SendTool, UnreadMailSteerHook, append_steer_notice, parse_channel_uri,
 };
 
 /// One `stage_extension_event` call; the test plays the host's commit.
@@ -130,9 +131,10 @@ impl MockHost {
         );
     }
 
+    /// Fold `session`'s log as the host does with this bundle's reducer,
+    /// which also observes `hya/multi-agent`.
     fn fold(&self, session: SessionId) -> Projection {
         let mut projection = Projection::default();
-        let reducers = hya_tool::extension::projection_reducers();
         let log = self
             .events
             .lock()
@@ -141,7 +143,36 @@ impl MockHost {
             .cloned()
             .unwrap_or_default();
         for env in &log {
-            projection.apply_with(env, &reducers);
+            let Event::Extension {
+                session,
+                bundle,
+                kind,
+                payload,
+            } = &env.event
+            else {
+                projection.apply(env);
+                continue;
+            };
+            projection.last_seq = projection.last_seq.max(env.seq.0);
+            if bundle == BUNDLE_CHANNELS || bundle == crate::contract::MULTI_AGENT_BUNDLE_ID {
+                let state = projection
+                    .extensions
+                    .entry(BUNDLE_CHANNELS.to_owned())
+                    .or_insert(Value::Null);
+                ChannelsTeamReducer
+                    .apply(
+                        state,
+                        &ExtensionEventContext {
+                            session: *session,
+                            seq: env.seq,
+                            ts_millis: env.ts_millis,
+                            bundle: bundle.clone(),
+                            kind: kind.clone(),
+                            payload: payload.clone(),
+                        },
+                    )
+                    .unwrap();
+            }
         }
         projection
     }
@@ -653,7 +684,7 @@ impl HostExtensionRegistry for MockHost {
             // Play the supervisor's revival: the member is back on the roster.
             let root = invocation.session.unwrap();
             let handle = invocation.body["handle"].as_str().unwrap().to_owned();
-            let entry = team_projection(&self.fold(root)).archived[&handle].clone();
+            let entry = team_projection(&self.fold(root)).unwrap().archived[&handle].clone();
             // The supervisor's revival takes a fresh claim for the member.
             self.set_active_claim(entry.session);
             self.push_extension(
@@ -661,9 +692,9 @@ impl HostExtensionRegistry for MockHost {
                 ExtensionEvent::AgentRegistered {
                     session: root,
                     agent_session: entry.session,
-                    handle: hya_proto::scope::leaf(&handle).to_owned(),
-                    parent: hya_proto::scope::parent_path(&handle).map(str::to_owned),
-                    agent_type: entry.agent_type,
+                    handle: crate::model::scope::leaf(&handle).to_owned(),
+                    parent: crate::model::scope::parent_path(&handle).map(str::to_owned),
+                    agent_type: AgentName::new("hya-task"),
                     mode: SubagentMode::Resident,
                 },
             );
@@ -791,7 +822,7 @@ fn setup_team() -> (Arc<MockHost>, SessionId, SessionId, String, String) {
 
 #[test]
 fn projection_reducer_folds_channels_mail_and_cursors() {
-    let reducer = AgentChannelsProjectionReducer;
+    let reducer = ChannelsTeamReducer;
     let session = SessionId::new();
     let mut state = reducer.initial_state();
 
@@ -872,7 +903,7 @@ fn projection_reducer_folds_channels_mail_and_cursors() {
     projection
         .extensions
         .insert(BUNDLE_CHANNELS.to_string(), state);
-    let decoded = decode_channels_projection(&projection);
+    let decoded = team_projection(&projection).unwrap();
     assert_eq!(decoded.mail.len(), 1);
     assert_eq!(decoded.inboxes["main"], vec![0]);
     assert_eq!(decoded.cursors["main"], 1);
@@ -1061,7 +1092,6 @@ async fn send_enforces_policy_user_stop_claim_and_revival() {
             session: root,
             handle: "main/scout-1".to_string(),
             child,
-            reason: hya_tool::ArchiveReason::Reported,
         },
     );
     // A full team refuses the revival: an overload, asked once.
@@ -1092,7 +1122,7 @@ async fn send_enforces_policy_user_stop_claim_and_revival() {
     assert_eq!(calls[0].path, crate::contract::REVIVE_PATH);
     assert_eq!(calls[0].body["handle"], "main/scout-1");
     drop(calls);
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     assert_eq!(team.mail.last().unwrap().body, "revive now");
 }
 
@@ -1247,7 +1277,7 @@ async fn bundle_api_serves_read_only_channels_messages_inbox_and_team_status() {
         .unwrap();
     assert_eq!(inbox_reply.status, 200);
     assert_eq!(inbox_reply.body["unread"].as_array().unwrap().len(), 1);
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     assert_eq!(team.roster["main"].resident_cursor, 0);
 }
 
@@ -1318,7 +1348,7 @@ async fn contract_send_creates_the_pair_channels_and_delivers() {
         .unwrap();
     assert_eq!(receipt["from"], "main");
     assert_eq!(receipt["recipients"], 2);
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     let kinds: Vec<_> = team.channels.values().map(|channel| channel.kind).collect();
     assert!(
         kinds.contains(&ChannelKind::Dm) && kinds.contains(&ChannelKind::Group),
@@ -1333,7 +1363,7 @@ async fn contract_send_creates_the_pair_channels_and_delivers() {
     crate::send::send(host.as_ref(), root, send_request("scout-1", "more"))
         .await
         .unwrap();
-    assert_eq!(team_projection(&host.fold(root)).channels.len(), 2);
+    assert_eq!(team_projection(&host.fold(root)).unwrap().channels.len(), 2);
 }
 
 #[tokio::test]
@@ -1344,7 +1374,7 @@ async fn contract_send_retries_on_a_concurrent_first_send_without_duplicating_ch
         root,
         ExtensionEvent::ChannelCreated {
             session: root,
-            channel: hya_proto::mint_channel_id(ChannelKind::Dm),
+            channel: crate::mail::mint_channel_id(ChannelKind::Dm),
             kind: ChannelKind::Dm,
             unit: None,
             members: pair.clone(),
@@ -1353,7 +1383,7 @@ async fn contract_send_retries_on_a_concurrent_first_send_without_duplicating_ch
     crate::send::send(host.as_ref(), root, send_request("main/scout-1", "look"))
         .await
         .unwrap();
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     let dms: Vec<_> = team
         .channels
         .iter()
@@ -1409,7 +1439,7 @@ async fn contract_send_honours_user_stops_harness_notices_and_revival() {
         .await
         .unwrap();
     assert_eq!(receipt["from"], "harness");
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     assert!(team.mail.iter().any(|mail| mail.from == "harness"
         && mail.to == MailEndpoint::Handle("main/scout-1".to_string())));
 
@@ -1419,7 +1449,6 @@ async fn contract_send_honours_user_stops_harness_notices_and_revival() {
             session: root,
             handle: "main/scout-1".to_string(),
             child,
-            reason: hya_tool::ArchiveReason::Reported,
         },
     );
     crate::send::send(
@@ -1434,7 +1463,7 @@ async fn contract_send_honours_user_stops_harness_notices_and_revival() {
     assert_eq!(calls[0].bundle, "hya/multi-agent");
     assert_eq!(calls[0].path, crate::contract::REVIVE_PATH);
     assert_eq!(calls[0].body["handle"], "main/scout-1");
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     assert_eq!(team.mail.last().unwrap().body, "come back");
 }
 
@@ -1465,7 +1494,7 @@ async fn send_still_delivers_after_the_service_stopped() {
         )
         .await
         .unwrap();
-    let team = team_projection(&host.fold(root));
+    let team = team_projection(&host.fold(root)).unwrap();
     assert_eq!(team.mail.last().unwrap().body, "late report");
 }
 

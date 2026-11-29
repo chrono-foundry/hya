@@ -377,7 +377,7 @@ async fn the_agents_handoff_policy_decides_whether_a_model_writes_the_handoff() 
     let completes = host.completes.lock().unwrap().clone();
     assert_eq!(completes.len(), 1);
     assert_eq!(completes[0].max_tokens, Some(1500));
-    let handoff = |session| hya_tool::extension::handoff_projection(&host.fold(session)).unwrap();
+    let handoff = |session| TeamState::of(&host.fold(session)).unwrap().handoff.unwrap();
     let (written, deterministic) = (handoff(members[0].session), handoff(members[1].session));
     assert_eq!((written.doc.as_str(), written.degraded), ("HANDOFF", false));
     assert!(deterministic.degraded);

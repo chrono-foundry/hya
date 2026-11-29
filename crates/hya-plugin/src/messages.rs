@@ -122,8 +122,9 @@ pub struct InitializeParams {
 pub enum ActivationLifecycle {
     /// Activation ends with the turn / binding.
     Transient,
-    /// Activation stays resident across turns.
-    Resident,
+    /// Activation stays alive across turns (wire name `resident`).
+    #[serde(rename = "resident")]
+    Persistent,
 }
 
 /// Extra initialize fields for Bundle activation handshakes.
@@ -131,7 +132,7 @@ pub enum ActivationLifecycle {
 pub struct ActivationMetadata {
     /// Host-assigned activation identifier.
     pub activation_id: String,
-    /// Transient vs resident lifecycle for this activation.
+    /// One-shot or kept-alive lifecycle for this activation.
     pub lifecycle: ActivationLifecycle,
 }
 

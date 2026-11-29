@@ -375,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn o1_headless_start_recovers_crashed_members_without_root_turns() -> anyhow::Result<()> {
-        use hya_proto::{MailEndpoint, MailKind, Role, SessionId};
+        use hya_proto::{Role, SessionId};
         let test = "startup::tests::o1_headless_start_recovers_crashed_members_without_root_turns";
         let mode = std::env::var("HYA_TEST_RECOVERY_CHILD").unwrap_or_default();
         if mode.is_empty() {
@@ -456,14 +456,17 @@ mod tests {
                     .store()
                     .append_event(
                         headless.session,
-                        &hya_tool::extension::ExtensionEvent::MailSent {
+                        &hya_proto::Event::Extension {
                             session: headless.session,
-                            from: "harness".into(),
-                            to: MailEndpoint::Handle(target),
-                            kind: MailKind::Message,
-                            body: "RECOVER_HEADLESS_WORK".into(),
-                        }
-                        .into_event(),
+                            bundle: "hya/agent-channels".into(),
+                            kind: "mail_sent".into(),
+                            payload: serde_json::json!({
+                                "from": "harness",
+                                "to": {"kind": "handle", "id": target},
+                                "kind": "message",
+                                "body": "RECOVER_HEADLESS_WORK",
+                            }),
+                        },
                     )
                     .await?;
             }
@@ -476,13 +479,13 @@ mod tests {
             .run(async |headless| {
                 let mut bus = engine.bus().subscribe();
                 let projection = engine.read_projection(root).await?;
-                let team = hya_tool::extension::team_projection(&projection);
-                let child = team
-                    .roster
-                    .values()
-                    .find(|entry| entry.session != root)
-                    .ok_or_else(|| anyhow::anyhow!("recovered member missing"))?
-                    .session;
+                let child: SessionId = projection.extensions["hya/multi-agent"]["roster"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|members| members.values())
+                    .filter_map(|entry| entry["session"].as_str()?.parse().ok())
+                    .find(|session| *session != root)
+                    .ok_or_else(|| anyhow::anyhow!("recovered member missing"))?;
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
                         let p = engine.read_projection(child).await?;

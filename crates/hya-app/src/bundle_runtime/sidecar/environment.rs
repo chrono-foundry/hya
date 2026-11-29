@@ -169,7 +169,7 @@ impl BoundSidecarFactory for BundleSidecarFactory {
                 ]);
                 let lifecycle = match start.lifecycle {
                     SidecarLifecycle::Transient => ActivationLifecycle::Transient,
-                    SidecarLifecycle::Resident => ActivationLifecycle::Resident,
+                    SidecarLifecycle::Persistent => ActivationLifecycle::Persistent,
                 };
                 Ok(PluginSpec {
                     id: self.stable_agent_id.clone(),

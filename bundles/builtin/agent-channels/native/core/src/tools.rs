@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{ChannelKind, MailEndpoint, MailKind, SessionId, ToolSchema};
+use hya_proto::{SessionId, ToolSchema};
+
+use crate::mail::{ChannelKind, MailEndpoint, MailKind};
 use hya_runtime_abi::{HostError, HostRuntime};
 use hya_tool::tool::obj_schema;
 use hya_tool::{Tool, ToolCtx, ToolError};
@@ -80,7 +82,7 @@ async fn default_endpoint(
     let root = AgentChannelsService::team_root(runtime, session).await?;
     let from = AgentChannelsService::resolve_handle(runtime, root, session).await?;
     let projection = runtime.session_store().read_projection(root).await?;
-    let group = hya_tool::extension::team_projection(&projection)
+    let group = crate::model::team_projection(&projection)?
         .channels
         .into_iter()
         .find(|(_, channel)| {
@@ -90,7 +92,7 @@ async fn default_endpoint(
     if let Some(group) = group {
         return Ok((MailEndpoint::Channel(group), MailKind::Announcement));
     }
-    match hya_proto::scope::parent_path(&from) {
+    match crate::model::scope::parent_path(&from) {
         Some(parent) => Ok((MailEndpoint::Handle(parent.to_string()), MailKind::Message)),
         None => Err(HostError::InvalidInput(
             "no default channel: you neither lead a unit nor report to one; address a channel explicitly with `#channel` or a peer handle"
@@ -254,7 +256,7 @@ impl Tool for ListChannelTool {
                 };
                 format!(
                     "  {} · {} · {freshness}",
-                    hya_proto::scope::leaf(&row.handle),
+                    crate::model::scope::leaf(&row.handle),
                     row.status
                 )
             })

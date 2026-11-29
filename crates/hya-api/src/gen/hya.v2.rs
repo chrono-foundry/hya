@@ -6721,8 +6721,8 @@ pub struct StreamGlobalEventsRequest {
     /// frames of root sessions — durable `sessionStarted` and `sessionUpdated`
     /// (title, agent, model, permission mode, archived), live
     /// `sessionUpdated.busy`, live `sessionDeleted`, and durable
-    /// `extensionEvent` notices for team-root lifecycle transitions.
-    /// Every other engine
+    /// `extensionEvent` notices of root sessions (a bundle's facts there, such
+    /// as a team member archived or revived). Every other engine
     /// event (text, tools, messages, and any child session's list changes) is
     /// skipped. A `resync` frame means session-list frames were lost: list the
     /// sessions again. For a client that follows one session on its session

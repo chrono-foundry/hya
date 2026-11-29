@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use hya_proto::{Event, SessionId, now_millis};
 use hya_store::SessionStore;
-use hya_tool::extension::{BUNDLE_CHANNELS, BUNDLE_MULTI_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
@@ -25,6 +24,11 @@ use crate::backup::{
     atomic_swap_file, remove_sqlite_sidecars, sqlite_sidecar_paths, unique_temp_path,
 };
 use crate::error::{MigrationError, Result};
+
+/// Bundle owning the v2 mail and channel events.
+const BUNDLE_CHANNELS: &str = "hya/agent-channels";
+/// Bundle owning the v2 team, member, and handoff events.
+const BUNDLE_MULTI_AGENT: &str = "hya/multi-agent";
 
 /// Status of `sessions.db` returned by [`check_db`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

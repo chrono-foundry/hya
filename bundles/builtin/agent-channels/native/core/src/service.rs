@@ -6,16 +6,15 @@
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
+use crate::mail::{ChannelKind, ChannelPolicySnapshot, MailKind};
+use crate::model::{
+    BUNDLE_CHANNELS, ChannelProjection, ExtensionEvent, RosterStatus, SubagentMode, TeamProjection,
+    scope, team_projection,
+};
 use async_trait::async_trait;
 use hya_bundle::ChannelTemplateKind;
-use hya_proto::{
-    ActorClaim, AgentName, ChannelKind, ChannelPolicySnapshot, Event, MailKind, RosterStatus,
-    SessionId, SubagentMode, scope,
-};
+use hya_proto::{ActorClaim, AgentName, Event, SessionId};
 use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
-use hya_tool::extension::{
-    BUNDLE_CHANNELS, ChannelProjection, ExtensionEvent, TeamProjection, team_projection,
-};
 
 use crate::mail::{
     ChannelHistoryRead, ChannelRow, MAIN_HANDLE, MemberStatusRow, SteeredMail, mail_preview,
@@ -126,7 +125,7 @@ impl AgentChannelsService {
         actor_claim: Option<ActorClaim>,
     ) -> Result<String, HostError> {
         let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection);
+        let team = team_projection(&projection)?;
         if let Some(entry) = team.roster.values().find(|entry| entry.session == root) {
             return Ok(entry.handle.clone());
         }
@@ -155,7 +154,7 @@ impl AgentChannelsService {
         session: SessionId,
     ) -> Result<String, HostError> {
         let projection = runtime.session_store().read_projection(root).await?;
-        if let Some(entry) = team_projection(&projection)
+        if let Some(entry) = team_projection(&projection)?
             .roster
             .values()
             .find(|entry| entry.session == session)
@@ -179,7 +178,7 @@ impl AgentChannelsService {
         let root = Self::team_root(runtime, session).await?;
         let handle = Self::resolve_handle(runtime, root, session).await?;
         let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection);
+        let team = team_projection(&projection)?;
         let cursor = effective_cursor(&team, &handle);
         let unread_indices: HashSet<_> = team
             .inboxes
@@ -243,7 +242,7 @@ impl AgentChannelsService {
         let projection = runtime.session_store().read_projection(root).await?;
         let now = u64::try_from(hya_proto::now_millis()).unwrap_or(0);
         let mut rows = Vec::new();
-        for (path, entry) in &team_projection(&projection).roster {
+        for (path, entry) in &team_projection(&projection)?.roster {
             if scope::parent_path(path) != Some(handle.as_str()) {
                 continue;
             }
@@ -266,7 +265,7 @@ impl AgentChannelsService {
         let root = Self::team_root(runtime, session).await?;
         let handle = Self::resolve_handle(runtime, root, session).await?;
         let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection);
+        let team = team_projection(&projection)?;
         let cursor = effective_cursor(&team, &handle);
         let total = team.inboxes.get(&handle).map_or(0, Vec::len);
         let unread = team
@@ -296,7 +295,7 @@ impl AgentChannelsService {
         let root = Self::team_root(runtime, session).await?;
         let handle = Self::resolve_handle(runtime, root, session).await?;
         let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection);
+        let team = team_projection(&projection)?;
         let (normalized, channel_state, warning) = resolve_channel_read(&team, &handle, channel)?;
         let last_n = last.unwrap_or(20).clamp(1, 100);
         let messages = recent_channel_messages(&team, &channel_state, last_n);
@@ -324,7 +323,7 @@ impl AgentChannelsService {
         // Taken before the projection snapshot: mail arriving later stays owed.
         let mark = crate::team_contract::mail_mark(runtime, session)?;
         let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection);
+        let team = team_projection(&projection)?;
         let (normalized, channel_state, warning) = resolve_channel_read(&team, &handle, channel)?;
         let last_n = last.unwrap_or(1).clamp(1, 50);
         let messages = recent_channel_messages(&team, &channel_state, last_n);
@@ -381,7 +380,7 @@ impl AgentChannelsService {
         };
         let mark = crate::team_contract::mail_mark(runtime, session)?.unwrap_or(0);
         let projection = runtime.session_store().read_projection(root).await?;
-        let team = team_projection(&projection);
+        let team = team_projection(&projection)?;
         let Some(entry) = team.roster.values().find(|entry| entry.session == session) else {
             return Ok(None);
         };

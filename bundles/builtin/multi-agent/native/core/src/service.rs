@@ -6,14 +6,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_proto::{SessionId, scope};
+use hya_proto::SessionId;
 use hya_runtime_abi::{HostError, HostRuntime, NativeService, ServiceHealth};
-use hya_tool::extension::{
-    ArchivedEntry, MemberProjection, RosterEntry, handoff_projection, members_projection,
-    team_projection,
-};
 
 use crate::claims::MULTI_AGENT_BUNDLE_ID;
+use crate::model::{ArchivedEntry, MemberProjection, RosterEntry, TeamState, scope};
 
 /// Canonical service id registered with ABI v2.
 pub const MULTI_AGENT_SERVICE_ID: &str = "multi-agent";
@@ -92,13 +89,13 @@ pub async fn list_members(
     }
     let root = team_root(runtime, session).await?;
     let session_proj = runtime.session_store().read_projection(session).await?;
-    let members = members_projection(&session_proj);
+    let members = TeamState::of(&session_proj)?.members;
     let root_proj = if root == session {
         session_proj
     } else {
         runtime.session_store().read_projection(root).await?
     };
-    let team = team_projection(&root_proj);
+    let team = TeamState::of(&root_proj)?;
     Ok(MembersSnapshot {
         session,
         root,
@@ -119,7 +116,7 @@ pub async fn search_archived(
 ) -> Result<Vec<ArchivedAgentRow>, HostError> {
     let store = runtime.session_store();
     let root = team_root(runtime, session).await?;
-    let team = team_projection(&*store.read_projection(root).await?);
+    let team = TeamState::of(&*store.read_projection(root).await?)?;
     let handle = match team.roster.values().find(|entry| entry.session == session) {
         Some(entry) => entry.handle.as_str(),
         None if session == root => scope::ROOT_HANDLE,
@@ -137,7 +134,7 @@ pub async fn search_archived(
             continue;
         }
         let child = store.read_projection(entry.session).await?;
-        let (goal, pending, degraded) = match handoff_projection(&child) {
+        let (goal, pending, degraded) = match TeamState::of(&child)?.handoff {
             Some(handoff) => (
                 handoff_section(&handoff.doc, "Goal"),
                 handoff_section(&handoff.doc, "Pending tasks"),

@@ -219,9 +219,6 @@ impl SessionEngine {
         permission: PermissionPlane,
         bus: EventBus,
     ) -> Self {
-        if store.projection_reducers().is_empty() {
-            store.set_projection_reducers(hya_tool::extension::projection_reducers());
-        }
         let (interaction, _rx) = InteractionPlane::new();
         let (project_activity, activity_rx) = hya_tool::ProjectActivityPlane::new();
         let runtime_owner = hya_proto::OwnerRunId::new();

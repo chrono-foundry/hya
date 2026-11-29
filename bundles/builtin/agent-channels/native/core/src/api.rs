@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
+use crate::mail::ChannelKind;
 use async_trait::async_trait;
 use hya_bundle::{ApiMethod, ApiScope};
-use hya_proto::ChannelKind;
 use hya_runtime_abi::{
     HostError, NativeApiEndpoint, NativeBundleApiHandler, NativeBundleApiReply,
     NativeBundleApiRequest,

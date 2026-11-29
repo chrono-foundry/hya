@@ -59,7 +59,7 @@ pub use claims::{
 pub use governor::{MAX_SUBAGENT_DEPTH, SubagentGovernor, SubagentLimits};
 pub use handle_naming::{
     HANDLE_SEED_ENV, HandleNamer, HandleReservation, HandleRng, PAIR_NAME_ATTEMPTS,
-    SINGLE_NAME_ATTEMPTS, SplitMix64, mint_leaf, operator_names, team_leaves,
+    SINGLE_NAME_ATTEMPTS, SplitMix64, mint_leaf, operator_names,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_TOKENS, STATE_HANDOFF_TEMPLATE, TerminalHandoff, TerminalHandoffOptions,
