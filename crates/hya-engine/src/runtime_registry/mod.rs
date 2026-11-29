@@ -111,6 +111,9 @@ pub struct RuntimeRegistry {
     native_bundle_apis: Arc<RwLock<BTreeMap<String, crate::bundle_apis::SourceApis>>>,
     /// Native URI schemes the engine's `read` resolves (scheme → description).
     uri_schemes: RwLock<Arc<BTreeMap<String, String>>>,
+    /// Tool ids known bundles declare under `resources.tools`, as the host
+    /// supplies them (see [`Self::set_known_bundle_tools`]).
+    known_bundle_tools: RwLock<Arc<BTreeSet<String>>>,
 }
 
 struct SessionSources {
@@ -334,6 +337,7 @@ impl RuntimeRegistry {
             source_owners: Mutex::new(Vec::new()),
             native_bundle_apis,
             uri_schemes: RwLock::default(),
+            known_bundle_tools: RwLock::default(),
         }
     }
 
@@ -485,6 +489,12 @@ impl RuntimeRegistry {
                 uri_schemes: Arc::clone(
                     &self
                         .uri_schemes
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+                known_bundle_tools: Arc::clone(
+                    &self
+                        .known_bundle_tools
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 ),
@@ -709,6 +719,18 @@ impl RuntimeRegistry {
     /// Model-facing tool schemas from this snapshot or view.
     pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.active().tools.schemas()
+    }
+
+    /// Replace the tool ids known bundles declare under `resources.tools`
+    /// (every bundle the host knows, enabled or not), for bindings made from
+    /// now on. A `resource_view.deny` of `harness:tool/<id>` that no Harness
+    /// tool answers is satisfied as is when `<id>` is in this set or declared
+    /// by a bundle of the bound catalog.
+    pub fn set_known_bundle_tools(&self, tools: BTreeSet<String>) {
+        *self
+            .known_bundle_tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(tools);
     }
 
     /// Replace the native URI schemes (scheme → model-facing description)

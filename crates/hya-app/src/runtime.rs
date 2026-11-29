@@ -877,18 +877,22 @@ async fn build_session_engine_with_mcp_defer(
     }
     // Installed native bundles load the same way as first-party ones
     // (`--pure` loads no installed extensions).
-    let installed = if options.pure {
-        Vec::new()
+    let (installed, disabled) = if options.pure {
+        Default::default()
     } else {
-        crate::bundle_registry::BundleRegistry::enabled_catalogs(
+        crate::bundle_registry::BundleRegistry::installed_catalogs(
             &crate::installed_bundle_refresh::bundle_registry_path(),
         )
         .await
         .context("read installed bundles")?
     };
+    let known_bundle_tools = crate::installed_bundle_refresh::known_bundle_tools(&installed)?;
     let installed = match crate::installed_bundle_refresh::retain_satisfied(
         &builtins,
-        installed.iter().collect(),
+        installed
+            .iter()
+            .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id))
+            .collect(),
     ) {
         Ok((kept, unsatisfied)) => {
             for (bundle_id, warning) in unsatisfied {
@@ -959,6 +963,7 @@ async fn build_session_engine_with_mcp_defer(
         runtime_registry.with_skill_discovery(hya_engine::skill_catalog::discover_native, Vec::new)
     };
     let runtime = Arc::new(runtime_registry.with_pure_skills(options.pure));
+    runtime.set_known_bundle_tools(known_bundle_tools);
     if !static_sources.is_empty() {
         runtime.refresh(|candidate| {
             candidate.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)

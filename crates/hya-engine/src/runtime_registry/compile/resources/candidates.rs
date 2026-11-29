@@ -78,6 +78,8 @@ impl TurnBinding {
             tool: tool_candidates,
             skill: skill_candidates,
             mcp: mcp_candidates,
+            known_bundle_tools: Arc::clone(&self.place.known_bundle_tools),
+            catalog: Arc::clone(bundles),
         })
     }
 }
@@ -167,6 +169,10 @@ pub(in crate::runtime_registry::compile) struct CandidatePartitions {
     pub(in crate::runtime_registry::compile) tool: BTreeMap<String, ResourceCandidate>,
     pub(in crate::runtime_registry::compile) skill: BTreeMap<String, ResourceCandidate>,
     pub(in crate::runtime_registry::compile) mcp: BTreeMap<String, ResourceCandidate>,
+    /// Tool ids the host's known bundles declare.
+    known_bundle_tools: Arc<BTreeSet<String>>,
+    /// The bound catalog, whose bundles are known too.
+    catalog: Arc<BundleCatalog>,
 }
 
 pub(in crate::runtime_registry::compile) struct SelectedIds {
@@ -572,10 +578,10 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
     for reference in &view.deny {
         let hit = match resolve_global_reference(policy, reference, partitions) {
             Ok(hit) => hit,
-            // A first-party tool this composition does not register leaves
+            // A known bundle's tool this composition does not register leaves
             // nothing to deny: a deny never requires its tool's bundle.
             Err(BundleError::UnknownResourceReference { .. })
-                if names_an_uncomposed_first_party_tool(reference, partitions)? =>
+                if names_an_uncomposed_known_tool(reference, partitions) =>
             {
                 continue;
             }
@@ -626,17 +632,15 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
     Ok(selected)
 }
 
-/// Whether `reference` is `harness:tool/<id>` for a tool id some first-party
-/// bundle manifest declares, enabled or not, that no Harness tool answers to by
+/// Whether `reference` is `harness:tool/<id>` for a tool id a known bundle
+/// declares under `resources.tools` (the host's known bundles, enabled or not,
+/// and every bundle of the bound catalog) that no Harness tool answers to by
 /// its short name or alias (a bundle-local tool of that name is not what a
 /// `harness:` deny removes). Any other unknown reference (a misspelling, an
 /// alias, another kind's spelling of a present resource) still fails.
-fn names_an_uncomposed_first_party_tool(
-    reference: &str,
-    partitions: &CandidatePartitions,
-) -> Result<bool, BundleError> {
+fn names_an_uncomposed_known_tool(reference: &str, partitions: &CandidatePartitions) -> bool {
     let Some(name) = reference.strip_prefix("harness:tool/") else {
-        return Ok(false);
+        return false;
     };
     let answered = partitions
         .tool
@@ -645,20 +649,13 @@ fn names_an_uncomposed_first_party_tool(
         .any(|(_, candidate)| {
             candidate.short_name() == name || candidate.aliases().iter().any(|alias| alias == name)
         });
-    if answered {
-        return Ok(false);
-    }
-    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
-        let catalog = hya_bundle::first_party_bundle(identity)?;
-        if catalog
-            .bundles()
-            .iter()
-            .any(|bundle| bundle.tools().iter().any(|tool| tool.local_id == name))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    !answered
+        && (partitions.known_bundle_tools.contains(name)
+            || partitions
+                .catalog
+                .bundles()
+                .iter()
+                .any(|bundle| bundle.tools().iter().any(|tool| tool.local_id == name)))
 }
 
 /// Ids of the `view.inject` tools to add to `policy`'s view: each one in the

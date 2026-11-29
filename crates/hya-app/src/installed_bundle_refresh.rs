@@ -65,6 +65,30 @@ pub fn first_party_catalogs_for(
     Ok(catalogs)
 }
 
+/// Tool ids every known bundle declares under `resources.tools`: each
+/// first-party manifest, enabled or not, and each of `installed` (every
+/// readable registry row, enabled or not). The engine reads them to judge a
+/// `resource_view.deny` of a tool this composition does not register.
+pub(crate) fn known_bundle_tools<'a>(
+    installed: impl IntoIterator<Item = &'a PreparedCatalog>,
+) -> Result<BTreeSet<String>, CoreError> {
+    let mut first_party = Vec::new();
+    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
+        if let Some(catalog) = hya_bundle::first_party_bundle_optional(identity)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?
+        {
+            first_party.push(catalog);
+        }
+    }
+    Ok(first_party
+        .into_iter()
+        .chain(installed)
+        .flat_map(PreparedCatalog::bundles)
+        .flat_map(Bundle::tools)
+        .map(|tool| tool.local_id.clone())
+        .collect())
+}
+
 /// One `(bundle_id, warning)` per bundle left out for a missing prerequisite.
 pub(crate) type Unsatisfied = Vec<(String, String)>;
 
@@ -651,7 +675,9 @@ impl InstalledBundleRefresh {
         let installed = snapshot
             .into_iter()
             .flat_map(|snapshot| snapshot.bundles)
-            .map(|loaded| Arc::new(loaded.prepared));
+            .map(|loaded| Arc::new(loaded.prepared))
+            .collect::<Vec<_>>();
+        let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref))?;
         let first_party = first_party_catalogs_for(&self.builtin_selection)?
             .into_iter()
             .map(Arc::new)
@@ -766,6 +792,7 @@ impl InstalledBundleRefresh {
             watched,
         };
         let static_sources = composition.runtime_sources();
+        runtime.set_known_bundle_tools(known_tools);
         let agent_catalog = Arc::new(
             hya_engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,

@@ -93,3 +93,14 @@ pub(crate) fn first_party_catalog(id: &str) -> &'static hya_bundle::PreparedCata
     };
     catalog
 }
+
+/// Tool ids every first-party manifest declares, as hya-app hands them to
+/// [`RuntimeRegistry::set_known_bundle_tools`].
+pub(crate) fn first_party_declared_tools() -> std::collections::BTreeSet<String> {
+    hya_bundle::FIRST_PARTY_BUNDLES
+        .iter()
+        .flat_map(|id| first_party_catalog(id).bundles())
+        .flat_map(Bundle::tools)
+        .map(|tool| tool.local_id.clone())
+        .collect()
+}

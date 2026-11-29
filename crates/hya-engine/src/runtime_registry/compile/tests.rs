@@ -2333,14 +2333,16 @@ fn builtin_agent_views_enforce_read_only_and_coordination_sets() {
     }
 }
 
-/// A deny naming a Harness tool no enabled bundle registers has nothing to
-/// remove: without `hya/coding-extras` (`apply_patch`) the first-party agents
-/// that deny it still resolve and lack every tool they deny. An allow of the
-/// absent tool, a deny spelling a present tool answers to, and a deny no
-/// first-party manifest declares (a misspelt or wrong-case name, any skill or
-/// MCP name) still refuse.
+/// A deny naming a Harness tool no composed bundle registers has nothing to
+/// remove when a known bundle declares that tool: without `hya/coding-extras`
+/// (`apply_patch`) the first-party agents that deny it still resolve and lack
+/// every tool they deny, once the host has handed over the tools its known
+/// bundles declare. Without that data the same deny names nothing and fails.
+/// An allow of the absent tool, a deny spelling a present tool answers to, and
+/// a deny no known bundle declares (a misspelt, wrong-case, or never-installed
+/// name, any skill or MCP name) still refuse.
 #[test]
-fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
+fn deny_of_an_uncomposed_known_tool_needs_no_bundle_to_register_it() {
     let without_patch = || {
         crate::test_support::standard_with_stand_ins(&[
             "hya/multi-agent",
@@ -2348,13 +2350,15 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
             "hya/plan",
         ])
     };
-    let b = bind(&reg_with(
-        without_patch(),
+    let first_party = || {
         verified_catalog(&[
             crate::test_support::first_party_catalog("hya/plan"),
             crate::test_support::first_party_catalog("hya/multi-agent"),
-        ]),
-    ));
+        ])
+    };
+    let reg = reg_with(without_patch(), first_party());
+    reg.set_known_bundle_tools(crate::test_support::first_party_declared_tools());
+    let b = bind(&reg);
     for id in ["hya-plan", "hya-scout", "hya-reviewer"] {
         let names = schema_names(&basic(&b, id));
         assert!(
@@ -2365,6 +2369,14 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
             "{id}: {names:?}"
         );
     }
+    let unknown = reg_with(without_patch(), first_party());
+    let err = compile_on(&bind(&unknown), "hya-scout", None)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BundleError::UnknownResourceReference { reference, .. } if reference == "harness:tool/apply_patch"),
+        "{err:?}"
+    );
 
     let allow_err = compile_bundle_agent(
         without_patch(),
@@ -2380,6 +2392,7 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
         "harness:tool/patch",
         "harness:tool/wirte",
         "harness:tool/Write",
+        "harness:tool/never_installed",
         "harness:skill/read",
         "harness:skill/no-such-skill",
         "harness:mcp/no-such-server",
@@ -2393,6 +2406,7 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
             view(&[], &[denied]),
             Vec::new(),
         )]);
+        reg.set_known_bundle_tools(crate::test_support::first_party_declared_tools());
         let err = compile_on(&bind(&reg), "misspelt-deny", Some(AgentToolPlane::Full))
             .err()
             .unwrap();
@@ -2402,8 +2416,24 @@ fn deny_of_an_unregistered_harness_tool_needs_no_bundle_to_register_it() {
         );
     }
 
-    // A bundle-local `apply_patch` is not what `harness:tool/apply_patch`
-    // removes, so the deny of the absent Harness tool still has nothing to do.
+    // A tool an installed bundle declares counts whether that bundle is
+    // enabled or not: the host hands its id over with the rest.
+    let reg = reg_for(&[one(
+        "hya/installed-deny",
+        "installed-deny",
+        view(&[], &["harness:tool/acme_lint"]),
+        Vec::new(),
+    )]);
+    reg.set_known_bundle_tools(BTreeSet::from(["acme_lint".to_owned()]));
+    let names = schema_names(&compile_on(&bind(&reg), "installed-deny", None).unwrap());
+    assert!(
+        names.contains("read") && !names.contains("acme_lint"),
+        "{names:?}"
+    );
+
+    // A bundle of the bound catalog is known, but its bundle-local
+    // `apply_patch` is not what `harness:tool/apply_patch` removes: the deny of
+    // the absent Harness tool has nothing to do and the local tool stays.
     let patcher = prepare_package(BundleSource::new(
         "patcher",
         vec![
