@@ -98,3 +98,36 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
     .to_string();
     assert!(err.contains("PEM private key"), "{err}");
 }
+
+#[tokio::test]
+async fn strict_verify_rejects_empty_descriptor_in_markdown_manifest() {
+    // Manifests a `schema_version: 2` line scan misses: Markdown front matter
+    // and YAML flow style.
+    let body = "kind: Bundle, schema_version: 2, identity: { id: acme/empty-tool, version: 1.0.0, publisher: acme }, runtime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }, assets: [{ id: runtime, path: runtime.py }], resources: { tools: [{ id: echo, path: tools/echo.json }] }";
+    for (name, manifest) in [
+        ("bundle.hya.md", format!("---\n{{{body}}}\n---\n")),
+        ("bundle.yaml", format!("{{{body}}}\n")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tools")).unwrap();
+        std::fs::write(dir.path().join(name), manifest).unwrap();
+        std::fs::write(dir.path().join("runtime.py"), "print('fixture')\n").unwrap();
+        std::fs::write(dir.path().join("tools/echo.json"), "{}").unwrap();
+        let verify = |strict| {
+            crate::cli::verify::verify(
+                dir.path(),
+                hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+                crate::cli::Scope::User,
+                strict,
+                false,
+            )
+        };
+
+        verify(false).await.unwrap();
+        let err = verify(true).await.unwrap_err().to_string();
+        assert!(
+            err.contains("tool descriptor `tools/echo.json` must not be an empty `{}` placeholder"),
+            "{name}: {err}"
+        );
+    }
+}

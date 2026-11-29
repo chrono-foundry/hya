@@ -26,43 +26,22 @@ pub(super) fn verify_strict_bundle(
         )
     })?;
 
-    // Check if the manifest declares schema_version: 2 so we can forbid empty `{}` placeholders.
-    let manifest_text = if let Some(dir) = source_dir {
-        let yaml = dir.join("bundle.yaml");
-        if yaml.is_file() {
-            fs::read_to_string(&yaml).ok()
-        } else {
-            None
+    // Prepare accepts only `schema_version: 2` manifests, so no descriptor may be
+    // an empty `{}` placeholder.
+    for tool in bundle.tools() {
+        if is_empty_json_object(&tool.content) {
+            anyhow::bail!(
+                "strict check failed: schema_version 2 tool descriptor `{}` must not be an empty `{{}}` placeholder",
+                tool.source_path
+            );
         }
-    } else {
-        packaged_files
-            .iter()
-            .find(|f| f.path() == "bundle.yaml")
-            .and_then(|f| std::str::from_utf8(f.bytes()).ok().map(String::from))
-    };
-    let is_schema_v2 = manifest_text.as_deref().is_some_and(|text| {
-        text.lines().any(|line| {
-            let trimmed = line.trim();
-            trimmed == "schema_version: 2" || trimmed.starts_with("schema_version: 2 ")
-        })
-    });
-
-    if is_schema_v2 {
-        for tool in bundle.tools() {
-            if is_empty_json_object(&tool.content) {
-                anyhow::bail!(
-                    "strict check failed: schema_version 2 tool descriptor `{}` must not be an empty `{{}}` placeholder",
-                    tool.source_path
-                );
-            }
-        }
-        for hook in bundle.hooks() {
-            if is_empty_json_object(&hook.content) {
-                anyhow::bail!(
-                    "strict check failed: schema_version 2 hook descriptor `{}` must not be an empty `{{}}` placeholder",
-                    hook.source_path
-                );
-            }
+    }
+    for hook in bundle.hooks() {
+        if is_empty_json_object(&hook.content) {
+            anyhow::bail!(
+                "strict check failed: schema_version 2 hook descriptor `{}` must not be an empty `{{}}` placeholder",
+                hook.source_path
+            );
         }
     }
 
@@ -97,6 +76,19 @@ pub(super) fn verify_strict_bundle(
     }
 
     // Secret hygiene scan across all text files in the bundle.
+    let manifest_text = if let Some(dir) = source_dir {
+        let yaml = dir.join("bundle.yaml");
+        if yaml.is_file() {
+            fs::read_to_string(&yaml).ok()
+        } else {
+            None
+        }
+    } else {
+        packaged_files
+            .iter()
+            .find(|f| f.path() == "bundle.yaml")
+            .and_then(|f| std::str::from_utf8(f.bytes()).ok().map(String::from))
+    };
     let mut scan_targets: Vec<(String, String)> = Vec::new();
     if let Some(text) = manifest_text {
         scan_targets.push(("bundle.yaml".to_string(), text));
