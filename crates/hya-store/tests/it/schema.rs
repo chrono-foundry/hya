@@ -221,7 +221,7 @@ async fn fresh_schema_reopens_and_contains_only_current_tables() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
     let claim_columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('bundle_claim')")
             .fetch_all(&pool)
@@ -260,10 +260,14 @@ async fn session_fence_claims_leave_the_multi_agent_namespace_once() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 3")
+        .execute(&pool)
+        .await
+        .unwrap();
     for (bundle, key) in [("hya/multi-agent", "fenced"), ("acme/other", "kept")] {
         sqlx::query(
             "INSERT INTO bundle_claim (bundle, claim_key, owner, epoch, metadata, acquired_at, updated_at, state)
-             VALUES (?, ?, 'owner', 3, '{}', 0, 0, 'active')",
+             VALUES (?, ?, 'owner', 3, '{\"root_session_id\":\"r\"}', 0, 0, 'active')",
         )
         .bind(bundle)
         .bind(key)
@@ -276,16 +280,28 @@ async fn session_fence_claims_leave_the_multi_agent_namespace_once() {
     for _ in 0..2 {
         drop(SessionStore::connect(&db.0).await.unwrap());
         let pool = db.pool().await;
-        let claims: Vec<(String, String, i64)> =
-            sqlx::query_as("SELECT bundle, claim_key, epoch FROM bundle_claim ORDER BY claim_key")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let claims: Vec<(String, String, i64, String)> = sqlx::query_as(
+            "SELECT bundle, claim_key, epoch, metadata FROM bundle_claim ORDER BY claim_key",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // The moved fences name `hya/multi-agent` as their holder.
         assert_eq!(
             claims,
             vec![
-                (hya_proto::SESSION_FENCE_CLAIMS.into(), "fenced".into(), 3),
-                ("acme/other".into(), "kept".into(), 3),
+                (
+                    hya_proto::SESSION_FENCE_CLAIMS.into(),
+                    "fenced".into(),
+                    3,
+                    r#"{"root_session_id":"r","holder":"hya/multi-agent"}"#.into()
+                ),
+                (
+                    "acme/other".into(),
+                    "kept".into(),
+                    3,
+                    r#"{"root_session_id":"r"}"#.into()
+                ),
             ]
         );
         pool.close().await;

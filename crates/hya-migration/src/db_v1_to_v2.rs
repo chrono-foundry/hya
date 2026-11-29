@@ -816,7 +816,8 @@ async fn run_db_migration(
             let claim_key = decode_session_id_blob(&actor_blob)?;
             let root_str = decode_session_id_blob(&root_blob)?;
             let owner = decode_owner_run_id_blob(&owner_blob)?;
-            let metadata = json!({ "root_session_id": root_str }).to_string();
+            let metadata =
+                json!({ "root_session_id": root_str, "holder": BUNDLE_MULTI_AGENT }).to_string();
 
             sqlx::query(
                 "INSERT OR REPLACE INTO bundle_claim (bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at, state)

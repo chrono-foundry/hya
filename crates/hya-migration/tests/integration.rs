@@ -1138,6 +1138,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
             active_claim.metadata["root_session_id"],
             json!(seeded.root_session.to_string())
         );
+        assert_eq!(active_claim.metadata["holder"], json!(BUNDLE_MULTI_AGENT));
 
         let provenance = store
             .get_bundle_state_json(BUNDLE_MULTI_AGENT, "migration/v1_resident_claims")

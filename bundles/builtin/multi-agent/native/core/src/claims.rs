@@ -1,8 +1,9 @@
 //! Actor lease/fence claim and state persistence via [`HostBundleStorage`].
 //!
 //! Member fences are claims in the host's session fence namespace
-//! ([`SESSION_FENCE_CLAIMS`]); team supervisor checkpoints live in
-//! `bundle_state` under bundle id `"hya/multi-agent"`.
+//! ([`SESSION_FENCE_CLAIMS`]), marked with this bundle as their `holder` so
+//! recovery and capacity act only on its own; team supervisor checkpoints
+//! live in `bundle_state` under bundle id `"hya/multi-agent"`.
 
 use hya_proto::{ActorClaim, ActorEpoch, OwnerRunId, SessionId};
 use hya_runtime_abi::{
@@ -69,6 +70,14 @@ pub fn lease_to_actor_claim(lease: &BundleClaimLease) -> Result<ActorClaim, Host
     })
 }
 
+/// Metadata key naming the bundle that holds a session fence.
+pub const FENCE_HOLDER_KEY: &str = "holder";
+
+/// Whether this bundle holds `lease` (a fence another bundle took is not a member's).
+fn held_here(lease: &BundleClaimLease) -> bool {
+    lease.metadata.get(FENCE_HOLDER_KEY).and_then(Value::as_str) == Some(MULTI_AGENT_BUNDLE_ID)
+}
+
 /// Extract the `root_session_id` metadata field from a [`BundleClaimLease`].
 #[must_use]
 pub fn lease_root_session(lease: &BundleClaimLease) -> Option<SessionId> {
@@ -97,7 +106,10 @@ pub async fn acquire_actor_claim(
             resource_key: actor.to_string(),
             owner_id: owner.as_uuid().to_string(),
             ttl_millis,
-            metadata: json!({ "root_session_id": root.to_string() }),
+            metadata: json!({
+                "root_session_id": root.to_string(),
+                FENCE_HOLDER_KEY: MULTI_AGENT_BUNDLE_ID,
+            }),
         })
         .await?;
     let claim = lease_to_actor_claim(&lease)?;
@@ -160,7 +172,8 @@ pub async fn read_actor_claim(
     Ok(Some(FencedActorLease { root, claim, lease }))
 }
 
-/// List all active session fences, optionally filtered to one team root.
+/// List the active session fences this bundle holds, optionally filtered to
+/// one team root.
 pub async fn list_active_actor_claims(
     runtime: &dyn HostRuntime,
     root_filter: Option<SessionId>,
@@ -170,7 +183,7 @@ pub async fn list_active_actor_claims(
         .list_claims(SESSION_FENCE_CLAIMS)
         .await?;
     let mut out = Vec::new();
-    for lease in leases {
+    for lease in leases.into_iter().filter(held_here) {
         let root = lease_root_session(&lease);
         if let Some(expected) = root_filter
             && root != Some(expected)

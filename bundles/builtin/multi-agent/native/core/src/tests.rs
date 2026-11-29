@@ -970,3 +970,45 @@ async fn search_archived_lists_own_archived_direct_children_by_query() {
         Err(HostError::InvalidInput(_))
     ));
 }
+
+/// A session fence another bundle took is not a member: recovery leaves it
+/// alone and capacity does not count it.
+#[tokio::test]
+async fn recovery_and_capacity_ignore_fences_another_bundle_holds() {
+    let host = Arc::new(MockHost::new());
+    let root = SessionId::new();
+    let foreign = host
+        .bundle_storage()
+        .acquire_claim(hya_runtime_abi::BundleClaimRequest {
+            bundle: hya_runtime_abi::SESSION_FENCE_CLAIMS.to_string(),
+            resource_key: SessionId::new().to_string(),
+            owner_id: OwnerRunId::new().as_uuid().to_string(),
+            ttl_millis: 0,
+            metadata: json!({ "root_session_id": root.to_string(), "holder": "acme/other" }),
+        })
+        .await
+        .unwrap();
+    let member = acquire_actor_claim(host.as_ref(), root, SessionId::new(), OwnerRunId::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(member.lease.metadata["holder"], json!(BUNDLE_MULTI_AGENT));
+    assert_eq!(
+        crate::claims::live_member_claim_count(host.as_ref(), root)
+            .await
+            .unwrap(),
+        1
+    );
+    let recovered = recover_stale_actor_claims(host.as_ref(), OwnerRunId::new())
+        .await
+        .unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].0.claim.actor_id, member.claim.actor_id);
+    let still = host
+        .bundle_storage()
+        .read_claim(hya_runtime_abi::SESSION_FENCE_CLAIMS, &foreign.resource_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.owner_id, foreign.owner_id);
+    assert_eq!(still.epoch, foreign.epoch);
+}
