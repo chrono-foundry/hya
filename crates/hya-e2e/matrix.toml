@@ -455,7 +455,7 @@ path = "bundles/builtin/multi-agent/native/tests/it/nested_spawn_tree.rs"
 id = "I.subagent"
 title = "subagent/resident core"
 track = "I"
-path = "crates/hya-engine/tests/it/subagent_lifecycle.rs"
+path = "bundles/builtin/multi-agent/native/tests/it/resident_lifecycle.rs"
 
 [[scenario]]
 id = "I.v2_api"
