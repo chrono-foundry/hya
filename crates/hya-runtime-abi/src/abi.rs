@@ -186,7 +186,9 @@ impl<E: Display> IntoRegistrationResult for Result<(), E> {
 /// - `std::env::consts::OS` and `std::env::consts::ARCH`,
 /// - `hya_tool::native_bundle::abi_digest_v1()`,
 /// - sizes and alignments of every ABI-crossing context, registration, and trait object type,
-/// - raw source bytes of every `hya-runtime-abi`, `hya-tool-error`, and `hya-context` ABI file.
+/// - raw source bytes of every `hya-runtime-abi`, `hya-tool-error`, and `hya-context` ABI file
+///   (not `state.rs`: [`crate::StateEdit`] edits a bundle's own reducer state and crosses no
+///   boundary).
 #[must_use]
 pub fn abi_digest_v2() -> [u8; 32] {
     let mut hash = Sha256::new();

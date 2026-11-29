@@ -158,15 +158,6 @@ impl<'a> StateEdit<'a> {
             .transpose()
     }
 
-    /// Length of the array `field`.
-    #[must_use]
-    pub fn len(&self, field: &str) -> usize {
-        self.fields
-            .get(field)
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len)
-    }
-
     /// Items of the array `field`, as stored.
     #[must_use]
     pub fn items(&self, field: &str) -> &[Value] {
@@ -216,14 +207,6 @@ impl<'a> StateEdit<'a> {
         let items = self.array_mut(field);
         items.push(value);
         Ok(items.len() - 1)
-    }
-
-    /// The single-value field `field`, decoded.
-    ///
-    /// # Errors
-    /// [`HostError::Internal`] when the field does not decode as `T`.
-    pub fn field<T: DeserializeOwned>(&self, field: &str) -> Result<Option<T>, HostError> {
-        self.fields.get(field).map(decode).transpose()
     }
 
     /// Set the single-value field `field`.
