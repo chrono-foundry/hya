@@ -143,11 +143,10 @@ pub async fn send(
     if request.harness {
         return notice(host, root, &request.to, request.body).await;
     }
-    let from = AgentChannelsService::resolve_handle(host, root, from_session).await?;
     let mut revived = false;
     let mut conflicts = 0;
     loop {
-        match attempt(host, root, from_session, &from, &request, revived).await {
+        match attempt(host, root, from_session, &request, revived).await {
             Ok(Attempt::Sent(reply)) => return Ok(reply),
             Ok(Attempt::Revived) => revived = true,
             Ok(Attempt::Refused(error)) => return Err(error),
@@ -171,14 +170,27 @@ async fn attempt(
     host: &dyn HostRuntime,
     root: SessionId,
     from_session: SessionId,
-    from: &str,
     request: &SendRequest,
     revived: bool,
 ) -> Result<Attempt, HostError> {
     let projection = host.session_store().read_projection(root).await?;
+    let seq = EventSeq(projection.last_seq);
     let mut team = team_projection(&projection)?;
+    // The commit would copy a projection still held here.
+    drop(projection);
+    let Some(from) = team
+        .roster
+        .values()
+        .find(|entry| entry.session == from_session)
+        .map(|entry| entry.handle.clone())
+    else {
+        // Registers the lead on first use (its mail is then decided on the
+        // log that has it) or refuses a session without a handle.
+        AgentChannelsService::resolve_handle(host, root, from_session).await?;
+        return Err(HostError::Conflict("the team lead was registered".into()));
+    };
     let (events, reply) =
-        match decide(host, root, from_session, from, &mut team, request, &[]).await? {
+        match decide(host, root, from_session, &from, &mut team, request, &[]).await? {
             Decision::Mail { events, reply } => (events, reply),
             Decision::Revive { target, channel } if !revived => {
                 return Ok(
@@ -196,7 +208,7 @@ async fn attempt(
         };
     host.session_store()
         .append_batch(AppendBatch {
-            expect: vec![(root, EventSeq(projection.last_seq))],
+            expect: vec![(root, seq)],
             events: events
                 .into_iter()
                 .map(|event| (root, event.into_event()))
