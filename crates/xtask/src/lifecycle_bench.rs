@@ -3,6 +3,16 @@
 //! `hya/multi-agent` and `hya/agent-channels` load from the libraries `cargo build-hya` builds,
 //! as in a product build; every lifecycle step is a tool call an offline scripted provider
 //! makes: the lead's `task` and `send`, the members' `read` and `report`.
+//!
+//! The baseline was re-recorded when the bench moved onto the bundles (CHR-43). Statements,
+//! transactions, and events at N=64 (old core-supervisor bench -> bundle bench):
+//!
+//! | phase | statements | transactions | events | why |
+//! | --- | --- | --- | --- | --- |
+//! | spawn | 4094 -> 6042 | 395 -> 393 | 1162 -> 1227 | members register in fenced `append_batch` writes that also mail their directives; reads go through the host runtime |
+//! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which the old phase ran as its final answer |
+//! | report+archive | 1344 -> 4861 | 64 -> 576 | 320 -> 896 | the member's `report` round, the archive batch, and the model-written handoff; the old bench called the supervisor's `submit_report` |
+//! | revive | 5121 -> 7031 | 448 -> 642 | 1280 -> 1474 | the lead's `send` round through `hya/agent-channels` and `/members/revive`; the old bench called `mail_send` |
 use anyhow::{Context, bail};
 use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
@@ -440,14 +450,7 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
         rows.extend(sample(n)?);
     }
     if let Some(path) = baseline {
-        let expected: Vec<Row> = serde_json::from_slice(&std::fs::read(path)?)?;
-        anyhow::ensure!(expected.len() == rows.len(), "baseline row count differs");
-        let (mut actual_rows, mut expected_rows) = (rows.clone(), expected);
-        merge_spawn_statements(&mut actual_rows);
-        merge_spawn_statements(&mut expected_rows);
-        for (a, b) in actual_rows.iter().zip(expected_rows.iter()) {
-            check_row(a, b)?;
-        }
+        check(&rows, serde_json::from_slice(&std::fs::read(path)?)?)?;
     }
     if json_output {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -471,6 +474,18 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
                 r.counts["mail_clone_bytes"]
             );
         }
+    }
+    Ok(())
+}
+
+/// Check `rows` against the `expected` baseline rows.
+fn check(rows: &[Row], expected: Vec<Row>) -> anyhow::Result<()> {
+    anyhow::ensure!(expected.len() == rows.len(), "baseline row count differs");
+    let (mut actual_rows, mut expected_rows) = (rows.to_vec(), expected);
+    merge_spawn_statements(&mut actual_rows);
+    merge_spawn_statements(&mut expected_rows);
+    for (a, b) in actual_rows.iter().zip(expected_rows.iter()) {
+        check_row(a, b)?;
     }
     Ok(())
 }
@@ -523,6 +538,39 @@ fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bench runs through the real composition at `n = 1` and matches the
+    /// baseline's `n = 1` rows. It runs in a child process of this test
+    /// binary, which gets the fixed handle seed and empty config directory
+    /// `run` sets for itself.
+    #[test]
+    fn one_member_lifecycle_matches_the_baseline() -> anyhow::Result<()> {
+        if std::env::var_os("HYA_HANDLE_SEED").is_none() {
+            let config = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "lifecycle_bench::tests::one_member_lifecycle_matches_the_baseline",
+                    "--nocapture",
+                ])
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HYA_HANDLE_SEED", "0")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the n = 1 bench failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let rows = sample(1)?;
+        let baseline: Vec<Row> = serde_json::from_str(include_str!("../lifecycle-baseline.json"))?;
+        check(
+            &rows,
+            baseline.into_iter().filter(|row| row.n == 1).collect(),
+        )
+    }
 
     #[test]
     fn baseline_gates_counts_with_documented_noise_but_ignores_time() -> anyhow::Result<()> {
