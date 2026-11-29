@@ -203,7 +203,14 @@ pub fn report(root: &Path, rings: &Rings) -> anyhow::Result<String> {
             .rows
             .iter()
             .find(|(_, files)| files.iter().any(|f| f == path))
-            .map_or_else(|| places[dir].label().to_owned(), |(row, _)| row.clone());
+            .map_or_else(
+                // Each client (TUI, WebUI, SDKs) gets its own row.
+                || match places[dir] {
+                    Place::Client => format!("client {dir}"),
+                    place => place.label().to_owned(),
+                },
+                |(row, _)| row.clone(),
+            );
         let text =
             std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"))?;
         let entry = rows.entry(row).or_default();
