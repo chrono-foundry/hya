@@ -798,7 +798,10 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
     let unknown_err = load_native_bundles(&["hya/unknown-family"], runtime)
         .err()
         .ok_or("expected a load error for an unknown bundle")?;
-    assert!(unknown_err.contains("load hya/unknown-family"), "{unknown_err}");
+    assert!(
+        unknown_err.contains("load hya/unknown-family"),
+        "{unknown_err}"
+    );
     Ok(())
 }
 

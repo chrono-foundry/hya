@@ -194,7 +194,10 @@ fn register_declared(
         let Some(text) = &tool.file_operations_rule else {
             continue;
         };
-        match file_operations_rules.iter_mut().find(|(known, _)| known == text) {
+        match file_operations_rules
+            .iter_mut()
+            .find(|(known, _)| known == text)
+        {
             Some((_, tools)) => tools.push(tool.name.clone()),
             None => file_operations_rules.push((text.clone(), vec![tool.name.clone()])),
         }
