@@ -78,6 +78,8 @@ struct MockState {
     deny_agent: Option<String>,
     project_roots: Vec<PathBuf>,
     diagnostics: Vec<String>,
+    /// Root-activity leases released with `DELETE /members/root-activity/{id}`.
+    released_activities: Vec<String>,
 }
 
 struct MockHostRuntime {
@@ -576,6 +578,14 @@ impl HostExtensionRegistry for MockHostRuntime {
                 "output_text": reply,
                 "route_outcomes": route_outcomes,
             }));
+        }
+        if let Some(id) = path.strip_prefix("/members/root-activity/") {
+            assert_eq!(invocation.method, hya_bundle::ApiMethod::Delete);
+            self.state
+                .lock()
+                .unwrap()
+                .released_activities
+                .push(id.to_owned());
         }
         ok(json!({ "id": "lease" }))
     }
@@ -1326,4 +1336,32 @@ async fn cli_list_and_info_read_project_roots_from_a_subdirectory_and_print_diag
     );
     service.stop().await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A run whose future is dropped (a cancelled turn) still releases the
+/// lead's root-activity lease; an ended one releases it once.
+#[tokio::test]
+async fn a_dropped_root_activity_releases_the_lead() {
+    let mock = Arc::new(MockHostRuntime::new(std::env::temp_dir()));
+    let runtime: Arc<dyn HostRuntime> = mock.clone();
+    let lead = SessionId::new();
+    let ended = crate::dag::members::root_activity(&runtime, lead)
+        .await
+        .unwrap();
+    ended.end().await;
+    drop(
+        crate::dag::members::root_activity(&runtime, lead)
+            .await
+            .unwrap(),
+    );
+    for _ in 0..100 {
+        if mock.state.lock().unwrap().released_activities.len() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        mock.state.lock().unwrap().released_activities,
+        ["lease", "lease"]
+    );
 }

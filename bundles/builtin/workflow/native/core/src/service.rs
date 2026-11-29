@@ -624,11 +624,11 @@ impl WorkflowService {
         prepared: PreparedWorkflowRun,
         cancel: CancellationToken,
     ) -> Result<WorkflowRunResult, WorkflowControlError> {
-        let activity = crate::dag::members::root_activity(runtime.as_ref(), session).await?;
+        let activity = crate::dag::members::root_activity(runtime, session).await?;
         let result = self
             .finish_driven_run(runtime, session, run, prepared, cancel)
             .await;
-        activity.end(runtime.as_ref()).await;
+        activity.end().await;
         result
     }
 

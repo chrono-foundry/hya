@@ -158,7 +158,7 @@ impl PreparedWorkflowRun {
         let worker_routes: Arc<[Option<ResolvedModelRoute>]> = Arc::from(worker_routes);
         let verifier_routes: Arc<[Option<ResolvedModelRoute>]> = Arc::from(verifier_routes);
 
-        let activity = members::root_activity(runtime.as_ref(), lead).await?;
+        let activity = members::root_activity(&runtime, lead).await?;
 
         let plan = workflow.plan();
         let name = workflow.definition().name();
@@ -482,7 +482,7 @@ impl PreparedWorkflowRun {
             .into_iter()
             .collect::<Result<(), HostError>>()
         };
-        activity.end(runtime.as_ref()).await;
+        activity.end().await;
         settled?;
         result
     }
@@ -1136,6 +1136,7 @@ fn parse_verdict(text: &str) -> Verdict {
 /// through (session scope = the lead; the lead's fence is its own claim).
 pub(crate) mod members {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use hya_bundle::ApiMethod;
     use hya_proto::SessionId;
@@ -1209,30 +1210,52 @@ pub(crate) mod members {
         .map(drop)
     }
 
-    /// A root-activity lease; [`RootActivity::end`] releases it.
+    /// A root-activity lease; [`RootActivity::end`] releases it, and so does
+    /// dropping it (a cancelled run's future is dropped mid-await).
     pub(crate) struct RootActivity {
+        runtime: Arc<dyn HostRuntime>,
         lead: SessionId,
-        id: String,
+        id: Option<String>,
+        spawner: tokio::runtime::Handle,
+    }
+
+    async fn release_root_activity(runtime: &dyn HostRuntime, lead: SessionId, id: &str) {
+        let path = format!("/members/root-activity/{id}");
+        if let Err(error) = call(runtime, lead, ApiMethod::Delete, path, Value::Null).await {
+            tracing::warn!(%lead, %error, "Workflow root activity not released");
+        }
     }
 
     impl RootActivity {
         /// `DELETE /members/root-activity/{id}`.
-        pub(crate) async fn end(self, runtime: &dyn HostRuntime) {
-            let path = format!("/members/root-activity/{}", self.id);
-            if let Err(error) = call(runtime, self.lead, ApiMethod::Delete, path, Value::Null).await
-            {
-                tracing::warn!(lead = %self.lead, %error, "Workflow root activity not released");
+        pub(crate) async fn end(mut self) {
+            if let Some(id) = self.id.take() {
+                release_root_activity(self.runtime.as_ref(), self.lead, &id).await;
+            }
+        }
+    }
+
+    impl Drop for RootActivity {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.take() {
+                let runtime = Arc::clone(&self.runtime);
+                let lead = self.lead;
+                // A handle spawns without a runtime context: the drop may
+                // run on a host thread outside this library's bridge.
+                self.spawner.spawn(async move {
+                    release_root_activity(runtime.as_ref(), lead, &id).await;
+                });
             }
         }
     }
 
     /// `POST /members/root-activity`: hold root progress while a run drives it.
     pub(crate) async fn root_activity(
-        runtime: &dyn HostRuntime,
+        runtime: &Arc<dyn HostRuntime>,
         lead: SessionId,
     ) -> Result<RootActivity, HostError> {
         let reply = call(
-            runtime,
+            runtime.as_ref(),
             lead,
             ApiMethod::Post,
             "/members/root-activity".into(),
@@ -1244,7 +1267,12 @@ pub(crate) mod members {
             .and_then(Value::as_str)
             .ok_or_else(|| HostError::Internal("root-activity reply without `id`".into()))?
             .to_owned();
-        Ok(RootActivity { lead, id })
+        Ok(RootActivity {
+            runtime: Arc::clone(runtime),
+            lead,
+            id: Some(id),
+            spawner: tokio::runtime::Handle::current(),
+        })
     }
 
     /// `POST /members/spawn`: a parked member under the lead.
