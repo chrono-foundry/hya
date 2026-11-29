@@ -92,7 +92,7 @@ When Hya needs to inspect 20 files or run several tools back-to-back, calling on
 
 ### Usage & Configuration
 
-Enable it in `~/.config/hya/config.yaml` (then run `hya serve restart`):
+Enable it in `~/.config/hya/config.yaml` (then run `hya server restart`):
 
 ```yaml
 tools:
