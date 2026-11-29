@@ -178,7 +178,7 @@ async fn user_stop_holds_the_member_and_publishes_it_as_user_stopped() {
         .await;
     control.started().await;
     gate.arrived().await;
-    assert!(h.engine.cancel_user_turn(h.root));
+    assert!(h.engine.stop_user_turn(h.root).await);
     control.die().await;
     let stopped = tokio::time::timeout(BOUND, async {
         loop {

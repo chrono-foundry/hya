@@ -170,8 +170,11 @@ impl SessionEngine {
         cancelled
     }
 
-    /// [`cancel_user_turn`](Self::cancel_user_turn) after the `turn.stop`
-    /// hooks for `session` have run, so a hook sees the turns still live.
+    /// The user stops `session`: the `turn.stop` hooks run first, so a hook
+    /// (`hya/multi-agent` holding its members) sees the turns still live,
+    /// then `session`'s turn and every active turn of a session below it are
+    /// cancelled with `cause: user_cancel`. `false` when no turn was active
+    /// and no stop took effect.
     pub async fn stop_user_turn(&self, session: SessionId) -> bool {
         if let Some(hooks) = self.session_hook_dispatcher(session) {
             hooks
@@ -181,7 +184,35 @@ impl SessionEngine {
                 })
                 .await;
         }
-        self.cancel_user_turn(session)
+        let mut cancelled = self.cancel_user_turn(session);
+        for active in self.turn_gate.active_sessions() {
+            if active != session && self.descends_from(active, session).await {
+                cancelled |= self.cancel_turn(active, FinishCause::UserCancel);
+            }
+        }
+        cancelled
+    }
+
+    /// Whether `ancestor` is a parent, grandparent, ... of `session`.
+    async fn descends_from(&self, session: SessionId, ancestor: SessionId) -> bool {
+        let mut current = session;
+        // Bounded like `session_lineage`: a corrupt parent cycle ends here.
+        for _ in 0..1024 {
+            match self
+                .store
+                .with_projection(current, |projection| projection.session.parent)
+                .await
+            {
+                Ok(Some(parent)) if parent == ancestor => return true,
+                Ok(Some(parent)) => current = parent,
+                Ok(None) => return false,
+                Err(error) => {
+                    tracing::warn!(%session, %error, "user stop could not read a session's parent");
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     /// The `run.headless` pending-work lines for `session` at `phase`.

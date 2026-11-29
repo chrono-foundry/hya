@@ -552,7 +552,7 @@ impl ServerState {
             .ok_or_else(crate::ApiError::session_busy)?;
         let settle = async {
             for session in &sessions {
-                self.cancel_run(*session);
+                self.cancel_run(*session).await;
             }
             self.runs.wait_sessions_idle(&sessions).await;
             // A reserved native-service request (such as a Workflow) may have
@@ -565,7 +565,7 @@ impl ServerState {
                 self.engine.wait_service_work_idle(*session).await?;
             }
             for session in &sessions {
-                self.engine.cancel_user_turn(*session);
+                self.engine.stop_user_turn(*session).await;
                 if !self
                     .engine
                     .wait_turn_idle(*session, hya_engine::DRAIN_DEADLINE)
@@ -588,8 +588,8 @@ impl ServerState {
     /// (recording `cause: user_cancel` on its closing `MessageFinished`) along
     /// with every subagent's below it, which stay stopped until the user acts
     /// on them again, then the parent-model run and the bundle service run.
-    pub(crate) fn cancel_run(&self, session: hya_proto::SessionId) -> bool {
-        let turn = self.engine.cancel_user_turn(session);
+    pub(crate) async fn cancel_run(&self, session: hya_proto::SessionId) -> bool {
+        let turn = self.engine.stop_user_turn(session).await;
         let model = self.runs.cancel(session);
         let service = self.engine.cancel_service_work(session);
         turn || model || service
