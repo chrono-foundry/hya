@@ -55,9 +55,10 @@ What stays in `crates/` when every bundle is disabled (ADR-0040): the context
 kernel (event log, Projection, View, the three primitives, turn loop,
 providers), the standard tools, the tool registry and permission plane, MCP,
 Code Mode, the plugin host, skills, the extension host with its `HookChain`,
-the `RuntimeRegistry`, the Native ABI, and the bundle loader. It names no
-bundle and no bundle concept; it knows the first-party bundles only as data
-(`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES` in `hya-bundle`).
+the `RuntimeRegistry`, the Native ABI, and the bundle loader. It knows the
+first-party bundles as data (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES` in
+`hya-bundle`); two reads by id remain, `hya/core-skills` and
+`hya/core-commands`, left to a follow-up (ADR-0040).
 _Avoid_: host (unqualified), base
 
 **Registration shape**:
@@ -136,8 +137,10 @@ by `hya/workflow`) and channel templates (`channels/<id>.yaml`, read by
 One of the fourteen trusted bundles under `bundles/builtin/` shipped with the
 backend (`FIRST_PARTY_BUNDLES`, ADR-0039). Loaded from in-tree sources in Cargo
 builds or `<prefix>/bundles/hya-*.hyabundle` in installed layouts, through the
-same Native ABI v2 and `@hya/tui-sdk` v2 path as an installed bundle; no core
-code branches on its id. `bundles/examples/mini-agents` shows the point: built
+same Native ABI v2 and `@hya/tui-sdk` v2 path as an installed bundle. No core
+code branches on its id except the reads of `hya/core-skills` and
+`hya/core-commands`, left to a follow-up (ADR-0040).
+`bundles/examples/mini-agents` shows the point: built
 against `hya-runtime-abi` and `@hya/tui-sdk` alone, it replaces
 `hya/multi-agent`'s `task` under `--bare`.
 
