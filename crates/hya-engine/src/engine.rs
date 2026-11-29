@@ -913,41 +913,46 @@ impl AbiV2ProjectionReducerAdapter {
         }
     }
 
+    /// `mirror`: no reducer observes this bundle, so the legacy cross-bundle
+    /// mirror below applies; an observer folds these events itself.
     fn fold_owned(
         inner: &dyn hya_runtime_abi::ProjectionReducer,
         projection: &mut hya_proto::Projection,
         session: SessionId,
         kind: &str,
         payload: &Value,
+        mirror: bool,
     ) {
         let bundle_id = inner.bundle_id();
-        let multi_reviving_path =
-            if bundle_id == hya_tool::extension::BUNDLE_MULTI_AGENT && kind == "agent_registered" {
-                let handle = payload.get("handle").and_then(Value::as_str);
-                let parent = payload.get("parent").and_then(Value::as_str);
-                handle.map(|handle| {
-                    let path = match parent {
-                        Some(parent) => hya_proto::scope::join_path(parent, handle),
-                        None => handle.to_string(),
-                    };
-                    let prev = projection
-                        .extensions
-                        .get(bundle_id)
-                        .and_then(|val| {
-                            serde_json::from_value::<hya_tool::extension::MultiAgentExtensionState>(
-                                val.clone(),
-                            )
-                            .ok()
-                        })
-                        .unwrap_or_default();
-                    let was_reviving =
-                        prev.archived.contains_key(&path) && !prev.roster.contains_key(&path);
-                    let is_new = !prev.roster.contains_key(&path);
-                    (path, parent.map(str::to_string), was_reviving, is_new)
-                })
-            } else {
-                None
-            };
+        let multi_reviving_path = if mirror
+            && bundle_id == hya_tool::extension::BUNDLE_MULTI_AGENT
+            && kind == "agent_registered"
+        {
+            let handle = payload.get("handle").and_then(Value::as_str);
+            let parent = payload.get("parent").and_then(Value::as_str);
+            handle.map(|handle| {
+                let path = match parent {
+                    Some(parent) => hya_proto::scope::join_path(parent, handle),
+                    None => handle.to_string(),
+                };
+                let prev = projection
+                    .extensions
+                    .get(bundle_id)
+                    .and_then(|val| {
+                        serde_json::from_value::<hya_tool::extension::MultiAgentExtensionState>(
+                            val.clone(),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                let was_reviving =
+                    prev.archived.contains_key(&path) && !prev.roster.contains_key(&path);
+                let is_new = !prev.roster.contains_key(&path);
+                (path, parent.map(str::to_string), was_reviving, is_new)
+            })
+        } else {
+            None
+        };
         let state = projection
             .extensions
             .entry(bundle_id.to_string())
@@ -965,7 +970,7 @@ impl AbiV2ProjectionReducerAdapter {
         }
         // Mirror `hya/multi-agent` registration and archive events into
         // `hya/agent-channels` group membership and initial inbox cursor.
-        if bundle_id == hya_tool::extension::BUNDLE_MULTI_AGENT {
+        if mirror && bundle_id == hya_tool::extension::BUNDLE_MULTI_AGENT {
             if let Some((path, parent, was_reviving, is_new)) = multi_reviving_path
                 && let Some(channels_val) = projection
                     .extensions
@@ -1053,7 +1058,7 @@ impl AbiV2ProjectionReducerAdapter {
         }
         // Bridge `hya/agent-channels` mail events with `hya/multi-agent` roster state
         // (cursor synchronization and terminal-resident inbox filtering) until CHR-30.
-        if bundle_id == hya_tool::extension::BUNDLE_CHANNELS {
+        if mirror && bundle_id == hya_tool::extension::BUNDLE_CHANNELS {
             if kind == "mail_consumed"
                 && let (Some(handle), Some(through)) = (
                     payload.get("handle").and_then(Value::as_str),
@@ -1136,7 +1141,14 @@ impl hya_proto::ProjectionReducer for AbiV2ProjectionReducerAdapter {
         payload: &Value,
     ) {
         if let Some(inner) = &self.inner {
-            Self::fold_owned(inner.as_ref(), projection, session, kind, payload);
+            Self::fold_owned(
+                inner.as_ref(),
+                projection,
+                session,
+                kind,
+                payload,
+                self.observers.is_empty(),
+            );
         }
         let ctx = hya_runtime_abi::ExtensionEventContext {
             session,
