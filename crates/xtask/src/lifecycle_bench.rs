@@ -13,6 +13,20 @@
 //! | work | 4485 -> 3136 | 832 -> 448 | 1152 -> 768 | ends when a member asks for its `report` round, which the old phase ran as its final answer |
 //! | report+archive | 1344 -> 4861 | 64 -> 576 | 320 -> 896 | the member's `report` round, the archive batch, and the model-written handoff; the old bench called the supervisor's `submit_report` |
 //! | revive | 5121 -> 7031 | 448 -> 642 | 1280 -> 1474 | the lead's `send` round through `hya/agent-channels` and `/members/revive`; the old bench called `mail_send` |
+//!
+//! It was re-recorded again after the CHR-43 write-path fixes (bundle bench at 19aca19c -> now),
+//! at N=64; every row writes the same events as before:
+//!
+//! | phase | statements | transactions | events | why |
+//! | --- | --- | --- | --- | --- |
+//! | spawn | 6042 -> 5393 | 393 -> 265 | 1227 -> 1227 | the members' fences are taken in the registration batch, and a wake's member-row status and heartbeat commit with its work marker |
+//! | work | 3136 -> 3136 | 448 -> 448 | 768 -> 768 | unchanged |
+//! | report+archive | 4861 -> 4480 | 576 -> 512 | 896 -> 896 | the turn's closing heartbeat commits with its work completion, the archive batch releases the member's fence, and the archive reads its member rows from the root state its gate read |
+//! | revive | 7031 -> 6252 | 642 -> 450 | 1474 -> 1474 | the mail that wakes a member commits in its revival's batch, plus the wake batching of `spawn` |
+//!
+//! Statements are the median of five runs. Transactions and events must match exactly;
+//! statements may drift by `2 + N/16`, and by 2·N on the rows that end while woken members still
+//! read (`revive`, and `spawn` merged into the following `work`); bytes by `3·(N+1)`.
 use anyhow::{Context, bail};
 use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
@@ -482,17 +496,19 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
 fn check(rows: &[Row], expected: Vec<Row>) -> anyhow::Result<()> {
     anyhow::ensure!(expected.len() == rows.len(), "baseline row count differs");
     let (mut actual_rows, mut expected_rows) = (rows.to_vec(), expected);
-    merge_spawn_statements(&mut actual_rows);
+    let merged = merge_spawn_statements(&mut actual_rows);
     merge_spawn_statements(&mut expected_rows);
-    for (a, b) in actual_rows.iter().zip(expected_rows.iter()) {
-        check_row(a, b)?;
+    for ((a, b), merged) in actual_rows.iter().zip(expected_rows.iter()).zip(merged) {
+        check_row(a, b, merged || a.phase == "revive")?;
     }
     Ok(())
 }
 
 /// A spawned member's first wake starts before `task` returns, so its reads fall on either
 /// side of the spawn/work boundary. Only the sum is stable: it is checked on the work row.
-fn merge_spawn_statements(rows: &mut [Row]) {
+/// Returns which rows took a spawn row's statements.
+fn merge_spawn_statements(rows: &mut [Row]) -> Vec<bool> {
+    let mut merged = vec![false; rows.len()];
     for i in 1..rows.len() {
         if rows[i - 1].phase == "spawn" && rows[i].phase == "work" {
             let spawn = rows[i - 1]
@@ -500,11 +516,16 @@ fn merge_spawn_statements(rows: &mut [Row]) {
                 .insert("statements".into(), 0)
                 .unwrap_or(0);
             *rows[i].counts.entry("statements".into()).or_default() += spawn;
+            merged[i] = true;
         }
     }
+    merged
 }
 
-fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
+/// `racing` rows (`revive`, and `spawn` merged into the following `work`) end while woken
+/// members still read: how many of those reads land inside varies run to run, so their
+/// statements may drift by 2·N.
+fn check_row(actual: &Row, expected: &Row, racing: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         (actual.n, &actual.scenario, &actual.phase)
             == (expected.n, &expected.scenario, &expected.phase),
@@ -515,9 +536,11 @@ fn check_row(actual: &Row, expected: &Row) -> anyhow::Result<()> {
             .counts
             .get(metric)
             .with_context(|| format!("missing metric {metric}"))?;
+        let n = actual.n as u64;
         let tolerance = match metric.as_str() {
-            "statements" => 2 + actual.n as u64 / 16,
-            "bytes" => 3 * (actual.n as u64 + 1),
+            "statements" if racing => 2 * n,
+            "statements" => 2 + n / 16,
+            "bytes" => 3 * (n + 1),
             _ => 0,
         };
         anyhow::ensure!(
@@ -591,7 +614,7 @@ mod tests {
         actual.counts.insert("statements".into(), 12);
         actual.counts.insert("bytes".into(), 106);
         actual.counts.insert("projection_clones".into(), 10);
-        check_row(&actual, &expected)?;
+        check_row(&actual, &expected, false)?;
         for (metric, value) in [
             ("bytes", 107),
             ("statements", 13),
@@ -601,7 +624,7 @@ mod tests {
             let mut changed: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
             changed.counts.insert(metric.into(), value);
             assert!(
-                check_row(&changed, &expected).is_err(),
+                check_row(&changed, &expected, false).is_err(),
                 "{metric} regression must fail"
             );
         }
@@ -609,24 +632,55 @@ mod tests {
     }
 
     #[test]
-    fn statement_tolerance_scales_with_fanout() -> anyhow::Result<()> {
-        for (n, tolerance) in [(1, 2), (16, 3), (64, 6)] {
+    fn statement_tolerance_scales_with_fanout_and_widens_on_racing_rows() -> anyhow::Result<()> {
+        for (n, racing, tolerance) in [
+            (1, false, 2),
+            (16, false, 3),
+            (64, false, 6),
+            (1, true, 2),
+            (16, true, 32),
+            (64, true, 128),
+        ] {
             let expected = Row {
                 scenario: "B".into(),
                 n,
                 phase: "work".into(),
                 wall_ms: 0.0,
-                counts: BTreeMap::from([("statements".into(), 100)]),
+                counts: BTreeMap::from([("statements".into(), 1000)]),
             };
             let mut actual: Row = serde_json::from_value(serde_json::to_value(&expected)?)?;
-            actual.counts.insert("statements".into(), 100 + tolerance);
-            check_row(&actual, &expected)?;
-            actual.counts.insert("statements".into(), 101 + tolerance);
+            for value in [1000 + tolerance, 1000 - tolerance] {
+                actual.counts.insert("statements".into(), value);
+                check_row(&actual, &expected, racing)?;
+            }
+            actual.counts.insert("statements".into(), 1001 + tolerance);
             assert!(
-                check_row(&actual, &expected).is_err(),
-                "N={n} must reject SQL beyond {tolerance}"
+                check_row(&actual, &expected, racing).is_err(),
+                "N={n} racing={racing} must reject SQL beyond {tolerance}"
             );
         }
+        // Spawn statements count on the following work row, a racing row.
+        let mut rows = vec![
+            Row {
+                scenario: "A".into(),
+                n: 16,
+                phase: "spawn".into(),
+                wall_ms: 0.0,
+                counts: BTreeMap::from([("statements".into(), 900)]),
+            },
+            Row {
+                scenario: "A".into(),
+                n: 16,
+                phase: "work".into(),
+                wall_ms: 0.0,
+                counts: BTreeMap::from([("statements".into(), 100)]),
+            },
+        ];
+        let expected = rows.clone();
+        rows[0].counts.insert("statements".into(), 870);
+        check(&rows, expected.clone())?;
+        rows[0].counts.insert("statements".into(), 867);
+        assert!(check(&rows, expected).is_err());
         Ok(())
     }
 }
