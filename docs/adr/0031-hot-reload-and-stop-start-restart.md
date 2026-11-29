@@ -123,9 +123,9 @@ A prompt is owned by the turn that admitted it, and that turn closes it with
 an assistant `MessageStarted` and `MessageFinished` pair however it ends:
 cancellation or failure during preparation, refusal by a draining engine, or a
 drain deadline that closes the turn on its behalf. Ownership is explicit: the
-turn request carries the id of the prompt it admitted
-(`run_turn_with_external_dirs_and_guidance(.., admitted_prompt)`), and only
-such a turn emits a pair for a message that never started. A turn that admitted
+prompt is admitted under the turn's lease (`SessionEngine::admit_turn`), the
+turn request carries it (`run_admitted_turn`), and only such a turn emits a
+pair for a message that never started. A turn that admitted
 nothing (a second caller queued behind the owner, an internal turn, a turn
 after a background message) never answers a prompt, so one prompt never gets
 two answers. A turn the user cancels before its assistant starts therefore

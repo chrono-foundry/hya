@@ -1080,23 +1080,26 @@ mod tests {
             format!("/members/{child}/activate"),
             serde_json::json!({ "directive": "member work" }),
         ));
-        let prompt = engine
-            .admit_user_prompt(root, "root work".into())
+        let admitted = engine
+            .admit_turn(
+                root,
+                hya_runtime_abi::TurnStart::Always,
+                &CancellationToken::new(),
+                async {
+                    engine
+                        .admit_user_prompt(root, "root work".into())
+                        .await
+                        .map(Some)
+                },
+            )
             .await
+            .unwrap()
             .unwrap();
         let turn = tokio::spawn({
             let engine = engine.clone();
             async move {
                 engine
-                    .run_turn_with_external_dirs_and_guidance(
-                        root,
-                        &agent,
-                        CancellationToken::new(),
-                        &[],
-                        None,
-                        None,
-                        Some(prompt),
-                    )
+                    .run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None)
                     .await
             }
         });

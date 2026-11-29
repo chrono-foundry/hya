@@ -8,6 +8,8 @@
 //! (non-blocking claims) or waits for the active turn to end (queued
 //! `run_turn*` calls). Separate sessions hold separate leases and stream
 //! concurrently.
+//! A prompt is admitted under the claim of the turn that answers it
+//! ([`SessionEngine::admit_turn`]), so no other turn can answer it first.
 //! A turn that admitted its prompt owns it: a refused turn closes that prompt
 //! with an empty assistant start/finish pair without executing or acquiring a
 //! lease, and a lease records the ownership so a closer acting for the turn
@@ -26,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hya_proto::{FinishCause, MessageId, SessionId};
+use hya_runtime_abi::TurnStart;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -352,6 +355,30 @@ impl Drop for TurnLease {
     }
 }
 
+/// A prompt admitted under its session's turn claim
+/// ([`SessionEngine::admit_turn`]); the turn that runs on the claim answers
+/// it however it ends.
+#[must_use = "dropping an admitted turn ends its claim and leaves its prompt unanswered"]
+#[derive(Debug)]
+pub struct AdmittedTurn {
+    pub(crate) lease: TurnLease,
+    pub(crate) prompt: MessageId,
+}
+
+impl AdmittedTurn {
+    /// The admitted prompt.
+    #[must_use]
+    pub fn prompt(&self) -> MessageId {
+        self.prompt
+    }
+
+    /// The claim and the prompt, for a turn that decides itself whether it
+    /// answers the prompt ([`crate::DrivenTurn`]).
+    pub fn into_parts(self) -> (TurnLease, MessageId) {
+        (self.lease, self.prompt)
+    }
+}
+
 /// Run `future` with `session` recorded as held by the current task.
 pub(crate) async fn scope_held_turn<F: std::future::Future>(
     session: SessionId,
@@ -388,5 +415,36 @@ impl SessionEngine {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<TurnLease>, CoreError> {
         self.turn_gate.acquire(session, cancel).await
+    }
+
+    /// Claim `session`'s turn, then run `admit` under the claim: the one way
+    /// a prompt is admitted for the turn that answers it. No other turn (a
+    /// resident wake) can start between the prompt's append and its turn, so
+    /// none answers the prompt first and leaves the prompt's own turn a round
+    /// on the same history.
+    ///
+    /// `start` queues the claim behind an active turn ([`TurnStart::Always`])
+    /// or refuses a busy session ([`TurnStart::IfIdle`]). `admit` returns the
+    /// prompt it admitted. `Ok(None)`: `cancel` fired or a drain began while
+    /// the claim queued, or `admit` admitted nothing; nothing is held.
+    ///
+    /// # Errors
+    /// [`CoreError::TurnAlreadyActive`] for `IfIdle` on a busy session,
+    /// [`CoreError::Cancelled`] for `IfIdle` while draining, or `admit`'s.
+    pub async fn admit_turn<E: From<CoreError>>(
+        &self,
+        session: SessionId,
+        start: TurnStart,
+        cancel: &tokio_util::sync::CancellationToken,
+        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
+    ) -> Result<Option<AdmittedTurn>, E> {
+        let lease = match start {
+            TurnStart::Always => match self.begin_turn(session, cancel).await? {
+                Some(lease) => lease,
+                None => return Ok(None),
+            },
+            TurnStart::IfIdle => self.try_begin_turn(session)?,
+        };
+        Ok(admit.await?.map(|prompt| AdmittedTurn { lease, prompt }))
     }
 }

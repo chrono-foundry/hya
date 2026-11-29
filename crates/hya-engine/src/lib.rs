@@ -72,8 +72,8 @@ pub use category::{
 };
 pub use effort::{AgentEffortSource, EffectiveEffort, EffortSource, agent_effort, resolve_effort};
 pub use engine::{
-    AgentSpec, BundleRefresh, CatalogScopeCacheConfig, CreateSession, DRAIN_DEADLINE, DrivenTurn,
-    DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
+    AdmittedTurn, AgentSpec, BundleRefresh, CatalogScopeCacheConfig, CreateSession, DRAIN_DEADLINE,
+    DrivenTurn, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute,
     FencedSidecars, ForkAt, ForkError, MAX_DIRTY_BYTES, MAX_DIRTY_FILES, MAX_FILE_BYTES,
     MAX_SESSION_BLOB_BYTES, MODEL_PROBE_PROMPT, ModelProbeReply, ProviderSnapshot, RevertError,
     RevertOutcome, RevertTarget, RuntimeCatalogRefresh, SessionEngine, TurnDrainReport, TurnLease,

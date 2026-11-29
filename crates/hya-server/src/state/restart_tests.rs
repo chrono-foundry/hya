@@ -182,12 +182,18 @@ async fn cancel_before_spawn_keeps_user_cause_even_if_shutdown_follows() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         if shutdown {
-            // The engine drain alone: the server's own stop refuses the
-            // admission instead (`stop_while_a_run_is_reserved_...`).
+            // The engine drain alone refuses the prompt's turn claim, so
+            // nothing is admitted, as under the server's own stop
+            // (`stop_while_a_run_is_reserved_...`).
             engine
                 .stop_for_restart(Duration::from_secs(1))
                 .await
                 .unwrap();
+            barrier.wait().await;
+            assert_eq!(request.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(messages(&store.read_projection(session).await.unwrap()).is_empty());
+            assert!(store.list_pending_resumes().await.unwrap().is_empty());
+            continue;
         }
         barrier.wait().await;
         assert_eq!(request.await.unwrap(), StatusCode::OK);

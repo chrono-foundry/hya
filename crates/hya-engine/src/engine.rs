@@ -102,7 +102,7 @@ pub use revert::{RevertError, RevertOutcome, RevertTarget};
 pub use scope_binding::{BundleRefresh, CatalogScopeCacheConfig};
 pub use turn::advertise_tool;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
-pub use turn_gate::TurnLease;
+pub use turn_gate::{AdmittedTurn, TurnLease};
 
 /// Central session runtime: persistence, providers, tools, and turn execution.
 ///
