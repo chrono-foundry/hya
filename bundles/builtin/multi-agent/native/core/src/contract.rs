@@ -19,6 +19,12 @@ pub const CHANNEL_POLICY_KEY: &str = "channel_policy";
 /// session's team; reply `{from, to, recipients}`.
 pub const SEND_PATH: &str = "/send";
 
+/// `hya/agent-channels` session-scoped endpoint deciding mail as the session
+/// without sending it: body `{pending, mails}` (`pending`: roster entries
+/// the caller's batch registers; `mails`: `/send` bodies), reply
+/// `{events, expect}` for the caller's own `append_batch`.
+pub const SEND_PREPARE_PATH: &str = "/send/prepare";
+
 /// Channel policy bit: `report`.
 pub const BIT_REPORT: u8 = 1 << 1;
 /// Channel policy bit: `follow_up`.

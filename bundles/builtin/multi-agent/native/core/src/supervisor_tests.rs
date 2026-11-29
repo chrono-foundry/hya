@@ -622,15 +622,19 @@ async fn with_channels_the_directive_is_mailed_by_the_parent() {
         .await
         .unwrap()[0]
         .clone();
+    // The directive is decided for the registration's own batch, with the
+    // new member counted live.
     let calls = host.api_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].bundle, crate::model::CHANNELS_BUNDLE_ID);
-    assert_eq!(calls[0].path, crate::contract::SEND_PATH);
+    assert_eq!(calls[0].path, crate::contract::SEND_PREPARE_PATH);
     assert_eq!(calls[0].session, Some(root));
     assert_eq!(
-        calls[0].body,
-        json!({ "to": member.handle, "kind": "message", "body": "look" })
+        calls[0].body["mails"],
+        json!([{ "to": member.handle, "kind": "message", "body": "look" }])
     );
+    assert_eq!(calls[0].body["pending"][0]["handle"], json!(member.handle));
+    assert_eq!(calls[0].body["pending"][0]["session"], json!(member.session));
     assert!(
         host.turns.lock().unwrap().is_empty(),
         "the mail, not the spawn, wakes the member"

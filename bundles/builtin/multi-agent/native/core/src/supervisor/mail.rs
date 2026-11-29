@@ -8,7 +8,9 @@ use hya_proto::SessionId;
 use hya_runtime_abi::{BundleApiInvocation, HostError, HostRuntime};
 use serde_json::{Value, json};
 
-use crate::contract::SEND_PATH;
+use hya_proto::{Event, EventSeq};
+
+use crate::contract::{SEND_PATH, SEND_PREPARE_PATH};
 use crate::model::CHANNELS_BUNDLE_ID;
 
 /// Whether `hya/agent-channels` is loaded.
@@ -23,13 +25,22 @@ async fn post_send(
     session: SessionId,
     body: Value,
 ) -> Result<Value, HostError> {
+    post(host, session, SEND_PATH, body).await
+}
+
+async fn post(
+    host: &dyn HostRuntime,
+    session: SessionId,
+    path: &str,
+    body: Value,
+) -> Result<Value, HostError> {
     let reply = host
         .extension_registry()
         .invoke_bundle_api(BundleApiInvocation {
             bundle: CHANNELS_BUNDLE_ID.to_owned(),
             method: ApiMethod::Post,
             session: Some(session),
-            path: SEND_PATH.to_owned(),
+            path: path.to_owned(),
             query: BTreeMap::new(),
             body,
         })
@@ -95,4 +106,43 @@ pub async fn steer(
         json!({ "to": to, "kind": "message", "body": body, "user_steer": true }),
     )
     .await
+}
+
+/// Mail decided by `hya/agent-channels` for the caller's own batch.
+pub struct Prepared {
+    /// Root-log events sending the mail.
+    pub events: Vec<Event>,
+    /// The root sequence the mail was decided on.
+    pub expect: (SessionId, EventSeq),
+}
+
+/// Decide `mails` (`(to, body)`) from `from` without sending them; members
+/// in `pending` (roster entries `{handle, session, mode}`) count as live.
+pub async fn prepare(
+    host: &dyn HostRuntime,
+    from: SessionId,
+    pending: Vec<Value>,
+    mails: &[(String, String)],
+) -> Result<Prepared, HostError> {
+    let mails: Vec<Value> = mails
+        .iter()
+        .map(|(to, body)| json!({ "to": to, "kind": "message", "body": body }))
+        .collect();
+    let reply = post(
+        host,
+        from,
+        SEND_PREPARE_PATH,
+        json!({ "pending": pending, "mails": mails }),
+    )
+    .await?;
+    let decode = |error: serde_json::Error| {
+        HostError::Internal(format!("hya/agent-channels prepared mail: {error}"))
+    };
+    let events = serde_json::from_value(reply["events"].clone()).map_err(decode)?;
+    let (root, seq): (SessionId, u64) =
+        serde_json::from_value(reply["expect"][0].clone()).map_err(decode)?;
+    Ok(Prepared {
+        events,
+        expect: (root, EventSeq(seq)),
+    })
 }

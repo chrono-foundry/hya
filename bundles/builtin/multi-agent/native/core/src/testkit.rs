@@ -830,11 +830,18 @@ impl HostExtensionRegistry for FakeHost {
         &self,
         call: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
+        // `/send/prepare` decides nothing here, on the root's current log.
+        let body = if call.path == crate::contract::SEND_PREPARE_PATH {
+            let mut root = call.session.unwrap();
+            while let Some(parent) = self.fold(root).session.parent {
+                root = parent;
+            }
+            json!({ "events": [], "expect": [[root, self.fold(root).last_seq]] })
+        } else {
+            json!({})
+        };
         self.api_calls.lock().unwrap().push(call);
-        Ok(BundleApiResult {
-            status: 200,
-            body: json!({}),
-        })
+        Ok(BundleApiResult { status: 200, body })
     }
 
     async fn invoke_tool(

@@ -147,12 +147,6 @@ pub(crate) async fn commit_ending(
     }
     let channels = mail::channels_loaded(host.as_ref()).await?;
     let parent = scope::parent_path(&handle).unwrap_or(scope::ROOT_HANDLE);
-    if let Some((_, text)) = &report
-        && channels
-        && let Err(error) = mail::send(host.as_ref(), child, parent, text).await
-    {
-        tracing::warn!(%child, %error, "report mail not delivered");
-    }
     let parent_session = root_team
         .roster
         .get(parent)
@@ -171,6 +165,7 @@ pub(crate) async fn commit_ending(
             note,
             member_status,
             report,
+            report_mail: channels,
             check_gate,
             expected_work,
         },
@@ -592,6 +587,7 @@ impl Supervisor {
                 note,
                 member_status,
                 report: None,
+                report_mail: false,
                 check_gate: false,
                 expected_work: None,
             },

@@ -288,6 +288,7 @@ pub async fn begin_work(
 }
 
 /// One member of a registration batch.
+#[derive(Clone)]
 pub struct Registration {
     /// The member's new session.
     pub session: SessionId,
@@ -301,15 +302,48 @@ pub struct Registration {
     pub agent: hya_proto::AgentName,
 }
 
+/// Directive mail a registration batch sends: `(handle, body)` from the
+/// parent session `from`, decided by `hya/agent-channels`.
+pub struct Directives {
+    /// The parent session the members register under.
+    pub from: SessionId,
+    /// `(member handle, directive)`.
+    pub mails: Vec<(String, String)>,
+}
+
 /// Commit a registration batch: the lead's roster row (once), then each
-/// member's session, member row, and roster row.
+/// member's session, member row, and roster row, then the `directives`
+/// mail, all or nothing.
 pub async fn register(
     host: &dyn HostRuntime,
     parent_claim: Option<ActorClaim>,
     root: SessionId,
     members: Vec<Registration>,
+    directives: Option<Directives>,
+) -> Result<Vec<Envelope>, HostError> {
+    retry_conflicts(|| register_once(host, parent_claim, root, members.clone(), directives.as_ref()))
+        .await
+}
+
+async fn register_once(
+    host: &dyn HostRuntime,
+    parent_claim: Option<ActorClaim>,
+    root: SessionId,
+    members: Vec<Registration>,
+    directives: Option<&Directives>,
 ) -> Result<Vec<Envelope>, HostError> {
     let root_projection = projection(host, root).await?;
+    let pending: Vec<serde_json::Value> = members
+        .iter()
+        .map(|member| {
+            json!({
+                "handle": scope::join_path(&member.parent_handle, &member.leaf),
+                "session": member.session,
+                "agent_type": member.agent,
+                "mode": SubagentMode::Resident,
+            })
+        })
+        .collect();
     let mut events = Vec::new();
     if !TeamState::of(&root_projection)?
         .roster
@@ -346,8 +380,23 @@ pub async fn register(
             .into_event(root),
         ));
     }
-    // Callers hold the supervisor's write lock; no expectation is needed.
-    commit(host, parent_claim, Vec::new(), events).await
+    // Callers hold the supervisor's write lock; only the mail, decided on
+    // the root's current state, needs it unchanged.
+    let mut expect = Vec::new();
+    if let Some(directives) = directives.filter(|directives| !directives.mails.is_empty()) {
+        let prepared =
+            crate::supervisor::mail::prepare(host, directives.from, pending, &directives.mails)
+                .await?;
+        let seq = last_seq(&root_projection);
+        if prepared.expect != (root, seq) {
+            return Err(HostError::Conflict(format!(
+                "the root log of `{root}` moved while directives were decided"
+            )));
+        }
+        events.extend(prepared.events.into_iter().map(|event| (root, event)));
+        expect.push((root, seq));
+    }
+    commit(host, parent_claim, expect, events).await
 }
 
 /// Revive an archived member under a fresh claim: roster row, restart
@@ -509,6 +558,9 @@ pub struct Archive {
     pub member_status: MemberRunStatus,
     /// Outcome and report delivered to the parent.
     pub report: Option<(ReportOutcome, String)>,
+    /// Also mail the report to the parent (`hya/agent-channels` is loaded),
+    /// in the archive's batch.
+    pub report_mail: bool,
     /// Re-check the report gate (unread mail, live children).
     pub check_gate: bool,
     /// Cursor and work observed before preparing the handoff.
@@ -611,6 +663,27 @@ pub async fn finalize(
                 .roster
                 .get(parent_handle)
                 .map_or(root, |entry| entry.session);
+            // The report mail is decided on the root state the gate read and
+            // commits with the archive: a refused or failed archive delivers
+            // nothing.
+            let mail = match (&archive.report, archive.report_mail) {
+                (Some((_, text)), true) => {
+                    let prepared = crate::supervisor::mail::prepare(
+                        host,
+                        claim.actor_id,
+                        Vec::new(),
+                        &[(parent_handle.to_owned(), text.clone())],
+                    )
+                    .await?;
+                    if prepared.expect != (root, last_seq(&root_projection)) {
+                        return Err(HostError::Conflict(format!(
+                            "the root log of `{root}` moved while `{handle}`'s report mail was decided"
+                        )));
+                    }
+                    prepared.events
+                }
+                _ => Vec::new(),
+            };
             let parent_projection = projection(host, parent).await?;
             let rows: Vec<MemberProjection> = TeamState::of(&parent_projection)?
                 .members
@@ -639,6 +712,7 @@ pub async fn finalize(
                         })
                         .into_event(parent),
                     ));
+                    events.extend(mail.iter().cloned().map(|event| (root, event)));
                 }
                 None => events.extend(rows.iter().map(|row| {
                     (
@@ -688,9 +762,10 @@ pub async fn finalize(
             commit(
                 host,
                 Some(claim),
-                // The report gate decided on this root state; forced
-                // endings decide on nothing another writer can change.
-                if archive.check_gate {
+                // The report gate and the report mail decided on this root
+                // state; forced endings decide on nothing another writer can
+                // change.
+                if archive.check_gate || !mail.is_empty() {
                     vec![(root, last_seq(&root_projection))]
                 } else {
                     Vec::new()

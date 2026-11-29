@@ -45,13 +45,15 @@ fn string_contracts_match_between_the_bundles() {
     let send = hya_agent_channels::send::SendApiHandler::new(Arc::new(
         hya_agent_channels::AgentChannelsService::new(),
     ));
-    assert!(
-        send.endpoints()
-            .iter()
-            .any(|endpoint| endpoint.path == multi::SEND_PATH),
-        "hya/agent-channels does not serve `{}`",
-        multi::SEND_PATH
-    );
+    for path in [multi::SEND_PATH, multi::SEND_PREPARE_PATH] {
+        assert!(
+            send.endpoints()
+                .iter()
+                .any(|endpoint| endpoint.path == path),
+            "hya/agent-channels does not serve `{path}`"
+        );
+    }
+    assert_eq!(channels::SEND_PREPARE_PATH, multi::SEND_PREPARE_PATH);
 }
 
 async fn transient(

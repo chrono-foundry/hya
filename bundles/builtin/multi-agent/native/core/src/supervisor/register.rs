@@ -218,7 +218,14 @@ impl Supervisor {
         }
         let mut registrations = Vec::with_capacity(prepared.len());
         let mut installs = Vec::with_capacity(prepared.len());
+        let mut directives = Vec::new();
         for ((registration, member, spec), lease) in prepared.into_iter().zip(leases) {
+            if channels && spec.deliver && !spec.directive.trim().is_empty() {
+                directives.push((
+                    scope::join_path(&parent_path, &registration.leaf),
+                    spec.directive.clone(),
+                ));
+            }
             installs.push((
                 registration.session,
                 registration.leaf.clone(),
@@ -228,7 +235,20 @@ impl Supervisor {
             ));
             registrations.push(registration);
         }
-        if let Err(error) = store::register(host.as_ref(), parent_claim, root, registrations).await
+        // The directives are mailed in the registration's batch: a failed
+        // mail registers nobody.
+        let directives = store::Directives {
+            from: parent,
+            mails: directives,
+        };
+        if let Err(error) = store::register(
+            host.as_ref(),
+            parent_claim,
+            root,
+            registrations,
+            Some(directives),
+        )
+        .await
         {
             for (_, _, _, _, lease) in &installs {
                 super::ending::release(host.as_ref(), lease).await;
@@ -237,7 +257,6 @@ impl Supervisor {
         }
         drop(reservations);
         let mut spawned = Vec::with_capacity(installs.len());
-        let mut directives = Vec::new();
         for (session, leaf, member, spec, lease) in installs {
             let handle = scope::join_path(&parent_path, &leaf);
             let mut slot = Slot::new(handle.clone(), spec.agent.clone(), Some(lease));
@@ -246,7 +265,8 @@ impl Supervisor {
             slot.system = spec.system;
             if spec.deliver && !spec.directive.trim().is_empty() {
                 if channels {
-                    directives.push((handle.clone(), spec.directive.clone()));
+                    // The mail committed before the slot existed: wake on it.
+                    slot.pending = true;
                 } else {
                     slot.initial = Some((parent_path.clone(), spec.directive.clone()));
                 }
@@ -272,9 +292,6 @@ impl Supervisor {
             {
                 tracing::warn!(child = %member.session, %error, "spawn point dispatch failed");
             }
-        }
-        for (handle, directive) in directives {
-            mail::send(host.as_ref(), parent, &handle, &directive).await?;
         }
         Ok(spawned)
     }
