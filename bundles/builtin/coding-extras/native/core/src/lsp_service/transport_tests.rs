@@ -120,7 +120,9 @@ fn config(mode: &str) -> ServerConfig {
 fn provider(servers: BTreeMap<String, ServerConfig>) -> ProcessLspProvider {
     ProcessLspProvider {
         servers,
-        clients: Mutex::new(BTreeMap::new()),
+        clients: Mutex::new(crate::lsp_service::ClientPool::new(
+            crate::lsp_service::DEFAULT_MAX_CLIENTS,
+        )),
         updates: watch::channel(0).0,
     }
 }

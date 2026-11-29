@@ -212,6 +212,16 @@ pub trait HostSessionStore: Send + Sync {
             "project changes are unavailable".into(),
         ))
     }
+
+    /// Registered project roots and active (non-archived) session working
+    /// directories known to the host.
+    ///
+    /// Bundles serving filesystem or language-server endpoints use this list
+    /// with [`hya_tool::ProjectScope`] to enforce workspace containment before
+    /// reading or mutating host paths.
+    async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
+        Ok(Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -911,6 +921,26 @@ pub trait HostCatalogReader: Send + Sync {
         _agent: &AgentName,
     ) -> Result<(), HostError> {
         Ok(())
+    }
+
+    /// Authorize a non-interactive resource action against the host's active
+    /// permission policy (for example `Action::LanguageServer` in a `BundleApi`
+    /// handler).
+    ///
+    /// Fails closed by default (`HostError::PermissionDenied`) when a host
+    /// runtime does not provide permission evaluation, and returns
+    /// [`HostError::PermissionDenied`] when denied or requiring interactive
+    /// approval without a matching grant.
+    async fn authorize_permission(
+        &self,
+        _action: hya_tool::Action,
+        _resource: hya_tool::Resource,
+        _tool: Option<&str>,
+        _read_only: bool,
+    ) -> Result<(), HostError> {
+        Err(HostError::PermissionDenied(
+            "permission authorization unavailable".into(),
+        ))
     }
 }
 

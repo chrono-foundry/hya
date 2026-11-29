@@ -831,6 +831,46 @@ impl HostSessionStore for AppHostRuntime {
         })
         .await
     }
+
+    async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
+        self.on_host(async move {
+            let mut roots = BTreeSet::new();
+            let projects = self
+                .store
+                .list_projects()
+                .await
+                .map_err(|error| HostError::Storage(error.to_string()))?;
+            for summary in projects {
+                for root in summary.project.roots {
+                    let path = PathBuf::from(root);
+                    if path.is_absolute() {
+                        roots.insert(path);
+                    }
+                }
+            }
+            let sessions = self
+                .store
+                .list_sessions()
+                .await
+                .map_err(|error| HostError::Storage(error.to_string()))?;
+            for info in sessions {
+                let Ok(projection) = self.store.read_projection_shared(info.session).await else {
+                    continue;
+                };
+                if projection.session.is_archived() {
+                    continue;
+                }
+                if let Some(workdir) = projection.session.workdir.as_deref() {
+                    let path = PathBuf::from(workdir);
+                    if path.is_absolute() {
+                        roots.insert(path);
+                    }
+                }
+            }
+            Ok(roots.into_iter().collect())
+        })
+        .await
+    }
 }
 
 fn scoped_state_key(scope: &str, key: &str) -> String {
@@ -1716,7 +1756,26 @@ impl HostCatalogReader for AppHostRuntime {
     }
 
     async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
+        if self
+            .engine()
+            .ok()
+            .is_some_and(|engine| engine.is_pure_context())
+        {
+            return Ok(Value::Null);
+        }
+        self.on_host(async move {
+            let Ok(yaml) = tokio::fs::read_to_string(&self.config_file).await else {
+                return Ok(Value::Null);
+            };
+            if yaml.trim().is_empty() {
+                return Ok(Value::Null);
+            }
+            Ok(serde_norway::from_str::<serde_norway::Value>(&yaml)
+                .ok()
+                .and_then(|value| serde_json::to_value(value).ok())
+                .unwrap_or(Value::Null))
+        })
+        .await
     }
 
     async fn resolve_scope_catalog(
@@ -1905,6 +1964,31 @@ impl HostCatalogReader for AppHostRuntime {
         })
         .await
     }
+
+    async fn authorize_permission(
+        &self,
+        action: hya_tool::Action,
+        resource: hya_tool::Resource,
+        tool: Option<&str>,
+        read_only: bool,
+    ) -> Result<(), HostError> {
+        let tool = tool.map(str::to_owned);
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let fallback = if read_only {
+                hya_tool::Mode::Allow
+            } else {
+                hya_tool::Mode::Ask
+            };
+            let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
+            engine
+                .permission_plane()
+                .check_non_interactive(action, &resource, invocation.as_ref())
+                .await
+                .map_err(|error| HostError::PermissionDenied(error.to_string()))
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -2035,5 +2119,79 @@ impl HostRuntime for AppHostRuntime {
 
     fn extension_registry(&self) -> &dyn HostExtensionRegistry {
         self
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use hya_engine::{AgentCatalog, EventBus, RuntimeRegistry};
+    use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
+
+    #[tokio::test]
+    async fn global_config_reads_yaml_and_suppresses_ambient_config_in_pure_mode() {
+        let dir = std::env::temp_dir().join(format!("hya-app-host-runtime-{}", SessionId::new()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let config_file = dir.join("config.yaml");
+        tokio::fs::write(
+            &config_file,
+            "schema_version: 2\nreferences:\n  docs:\n    path: ./docs\n",
+        )
+        .await
+        .unwrap();
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(ProviderRouter::new());
+        let categories = Arc::new(CategoryRegistry::default());
+        let agent = AgentSpec {
+            name: AgentName::new("build"),
+            model: ModelRef::new("offline/echo"),
+            system_prompt: String::new(),
+            workdir: dir.clone(),
+            reasoning: None,
+        };
+
+        let build_host = |pure: bool| {
+            let host = Arc::new(AppHostRuntime::new(
+                store.clone(),
+                OwnerRunId::new(),
+                config_file.clone(),
+                Arc::clone(&router),
+                agent.clone(),
+                Arc::clone(&categories),
+            ));
+            let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
+            let engine = Arc::new(
+                SessionEngine::new(
+                    store.clone(),
+                    Arc::clone(&router),
+                    Arc::new(RuntimeRegistry::from_snapshot(
+                        ToolRegistry::default().snapshot(),
+                        Arc::new(
+                            AgentCatalog::new(Arc::new(
+                                hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
+                            ))
+                            .unwrap(),
+                        ),
+                    )),
+                    permission,
+                    EventBus::default(),
+                )
+                .with_pure_context(pure),
+            );
+            host.attach_engine(&engine);
+            (host, engine)
+        };
+
+        let (normal_host, _normal_engine) = build_host(false);
+        let loaded = normal_host.catalog_reader().global_config().await.unwrap();
+        assert_eq!(loaded["references"]["docs"]["path"], "./docs");
+
+        let (pure_host, _pure_engine) = build_host(true);
+        let suppressed = pure_host.catalog_reader().global_config().await.unwrap();
+        assert_eq!(suppressed, Value::Null);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

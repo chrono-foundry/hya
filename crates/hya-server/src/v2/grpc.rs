@@ -25,6 +25,7 @@ use crate::{AppState, Origin};
 #[derive(Clone)]
 pub struct V2Grpc {
     state: crate::ServerState,
+    hosts: std::sync::Arc<crate::HostPolicy>,
     router: axum::Router,
 }
 
@@ -52,8 +53,10 @@ impl V2Grpc {
     /// from the same `AppState` (or a clone) shares it.
     #[must_use]
     pub fn new(app: AppState) -> Self {
+        let hosts = std::sync::Arc::new(app.allowed_hosts());
         Self {
             state: app.server_state(),
+            hosts,
             router: crate::router(app),
         }
     }
@@ -221,12 +224,12 @@ impl Call {
             .or_else(|| request.remote_addr());
         let metadata = request.metadata().clone().into_headers();
         let mut headers = axum::http::HeaderMap::new();
-        let host = extensions
-            .get::<crate::host::GrpcAuthority>()
-            .map(|authority| authority.0.clone())
-            .or_else(|| metadata.get(axum::http::header::HOST).cloned());
-        if let Some(host) = host {
-            headers.insert(axum::http::header::HOST, host);
+        if let Some(authority) = extensions.get::<crate::host::GrpcAuthority>() {
+            headers.append(axum::http::header::HOST, authority.0.clone());
+        } else {
+            for host in metadata.get_all(axum::http::header::HOST) {
+                headers.append(axum::http::header::HOST, host.clone());
+            }
         }
         for name in FORWARDED_HEADERS {
             if let Some(value) = metadata.get(name) {
@@ -395,11 +398,29 @@ fn bundle_api_call(
 }
 
 impl V2Grpc {
+    /// Enforce the same host allowlist, relay browser refusal, and removed
+    /// `x-hya-directory` header guard that `self.router` runs on HTTP and
+    /// `V2Grpc::dispatch` calls.
+    fn admit_call(&self, ctx: &Call) -> Result<(), Status> {
+        let mut extensions = axum::http::Extensions::new();
+        if ctx.relay {
+            extensions.insert(Origin::Relay);
+        }
+        if let Some(peer) = ctx.peer {
+            extensions.insert(axum::extract::ConnectInfo(peer));
+        }
+        let uri = axum::http::Uri::from_static("/v2/bundle-api");
+        crate::host::admit(&self.hosts, &ctx.headers, &uri, &extensions)
+            .map_err(|error| error.grpc_status())?;
+        super::removed_directory_header(&ctx.headers).map_err(|error| error.grpc_status())
+    }
+
     async fn special_invoke_session_bundle_api(
         &self,
         request: GrpcRequest<pb::InvokeSessionBundleApiRequest>,
     ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
-        let inner = request.into_inner();
+        let (ctx, inner) = split(request);
+        self.admit_call(&ctx)?;
         self.invoke_bundle_api(bundle_api_call(
             inner.bundle,
             Some(&inner.session),
@@ -415,7 +436,8 @@ impl V2Grpc {
         &self,
         request: GrpcRequest<pb::InvokeGlobalBundleApiRequest>,
     ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
-        let inner = request.into_inner();
+        let (ctx, inner) = split(request);
+        self.admit_call(&ctx)?;
         self.invoke_bundle_api(bundle_api_call(
             inner.bundle,
             None,

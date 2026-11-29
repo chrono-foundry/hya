@@ -43,18 +43,12 @@ async fn prepare_turn(
     session: SessionId,
     explicit_model: Option<ModelRef>,
 ) -> Result<PreparedTurn, V2Error> {
-    let turn = crate::support::reference::session_agent_with_guidance(
-        st,
-        session,
-        explicit_model.as_ref(),
-    )
-    .await?;
-    let external_dirs =
-        crate::support::reference::external_directories_at(st, &turn.agent.workdir).await;
+    let agent =
+        crate::support::session_turn::session_agent(st, session, explicit_model.as_ref()).await?;
     Ok(PreparedTurn {
-        agent: turn.agent,
-        guidance: turn.guidance,
-        external_dirs,
+        agent,
+        guidance: None,
+        external_dirs: Vec::new(),
         explicit_model,
     })
 }
@@ -408,7 +402,7 @@ async fn create_turn(
             Ok(Json(running_turn(session, &message.to_string())))
         }
         Some(Kind::Shell(shell)) => {
-            crate::support::reference::keep_shell_model(&st, session, &shell).await?;
+            crate::support::session_turn::keep_shell_model(&st, session, &shell).await?;
             let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
             // The task owns the shell turn from its note's admission to its
             // closing pair; the handler only waits for the outcome. The bundle

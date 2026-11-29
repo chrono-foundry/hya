@@ -13,23 +13,50 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::NetworkPlane;
+use crate::ssrf::{self, SsrfPolicy};
 
 const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const RESPONSE_TOO_LARGE: &str = "response too large (exceeds 5MB limit)";
 const DEFAULT_TIMEOUT_SECS: f64 = 30.0;
 const MAX_TIMEOUT_SECS: f64 = 120.0;
+const MAX_REDIRECTS: usize = 10;
 
 /// Built-in `webfetch` tool owned by `hya/network`.
 pub struct WebFetchTool {
     plane: Arc<NetworkPlane>,
     runtime: Option<Arc<dyn HostRuntime>>,
+    #[cfg(test)]
+    policy_override: Option<SsrfPolicy>,
 }
 
 impl WebFetchTool {
     /// Construct a `webfetch` tool backed by `plane` and optional `runtime`.
     #[must_use]
     pub fn new(plane: Arc<NetworkPlane>, runtime: Option<Arc<dyn HostRuntime>>) -> Self {
-        Self { plane, runtime }
+        Self {
+            plane,
+            runtime,
+            #[cfg(test)]
+            policy_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_policy(mut self, policy: SsrfPolicy) -> Self {
+        self.policy_override = Some(policy);
+        self
+    }
+
+    fn effective_policy(&self, allow_private_networks: bool) -> SsrfPolicy {
+        #[cfg(test)]
+        if let Some(policy) = &self.policy_override {
+            return policy.clone();
+        }
+        if allow_private_networks {
+            SsrfPolicy::AllowPrivate
+        } else {
+            SsrfPolicy::FailClosed
+        }
     }
 }
 
@@ -91,9 +118,12 @@ impl Tool for WebFetchTool {
         }
         let input: WebFetchInput =
             serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
-        let url = parse_url(&input.url)?;
+        let mut current_url = parse_url(&input.url)?;
         ctx.permission
-            .assert(Action::WebFetch, Resource::Url(url.as_str().to_string()))
+            .assert(
+                Action::WebFetch,
+                Resource::Url(current_url.as_str().to_string()),
+            )
             .await?;
 
         let timeout_secs = input
@@ -101,13 +131,66 @@ impl Tool for WebFetchTool {
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(0.0, MAX_TIMEOUT_SECS);
         let timeout = Duration::from_secs_f64(timeout_secs);
-        let mut response = crate::http_client()?
-            .get(url.clone())
-            .timeout(timeout)
-            .header(reqwest::header::ACCEPT, accept_header(input.format))
-            .send()
-            .await
-            .map_err(|e| ToolError::Other(e.to_string()))?;
+        let policy = self.effective_policy(cfg.webfetch.allow_private_networks);
+
+        let mut response = {
+            let mut hop = 0usize;
+            loop {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                let pinned =
+                    ssrf::resolve_and_validate(&current_url, &policy, &ctx.cancel, timeout).await?;
+                let client = build_hop_client(pinned.as_ref())?;
+                let send_fut = client
+                    .get(current_url.clone())
+                    .timeout(timeout)
+                    .header(reqwest::header::ACCEPT, accept_header(input.format))
+                    .send();
+                let resp = tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                    res = send_fut => res.map_err(|e| ssrf::sanitize_transport_error("webfetch", e, &[]))?,
+                };
+                if resp.status().is_redirection() {
+                    if hop >= MAX_REDIRECTS {
+                        return Err(ToolError::Other(
+                            "webfetch exceeded maximum redirects".to_string(),
+                        ));
+                    }
+                    let Some(location) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|value| value.to_str().ok())
+                    else {
+                        return Err(ToolError::Other(format!(
+                            "webfetch redirect HTTP {} missing Location header",
+                            resp.status()
+                        )));
+                    };
+                    let next_url = current_url
+                        .join(location)
+                        .map_err(|e| ToolError::Other(format!("invalid redirect url: {e}")))?;
+                    let next_url = parse_url(next_url.as_str())?;
+                    // Re-check SSRF before checking or following the redirect target.
+                    ssrf::resolve_and_validate(&next_url, &policy, &ctx.cancel, timeout).await?;
+                    // Re-check Action::WebFetch permission on cross-origin redirects.
+                    if ssrf::origin_key(&next_url) != ssrf::origin_key(&current_url) {
+                        ctx.permission
+                            .assert(
+                                Action::WebFetch,
+                                Resource::Url(next_url.as_str().to_string()),
+                            )
+                            .await?;
+                    }
+                    current_url = next_url;
+                    hop += 1;
+                    continue;
+                }
+                break resp;
+            }
+        };
+
         let status = response.status();
         if !status.is_success() {
             return Err(ToolError::Other(format!(
@@ -126,11 +209,15 @@ impl Tool for WebFetchTool {
             .unwrap_or("")
             .to_string();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| ToolError::Other(e.to_string()))?
-        {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                next = response.chunk() => next.map_err(|e| ssrf::sanitize_transport_error("webfetch", e, &[]))?,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
             if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
                 return Err(ToolError::Other(RESPONSE_TOO_LARGE.to_string()));
             }
@@ -138,7 +225,7 @@ impl Tool for WebFetchTool {
         }
         if let Some(mime) = image_attachment_mime(&content_type) {
             return Ok(json!({
-                "title": format!("{} ({content_type})", url.as_str()),
+                "title": format!("{} ({content_type})", current_url.as_str()),
                 "output": "Image fetched successfully",
                 "metadata": {},
                 "attachments": [{
@@ -168,11 +255,26 @@ impl Tool for WebFetchTool {
         };
 
         Ok(json!({
-            "url": url.as_str(),
+            "url": current_url.as_str(),
             "status": status.as_u16(),
             "content_type": content_type,
             "output": output,
         }))
+    }
+}
+
+fn build_hop_client(
+    pinned: Option<&(String, Vec<std::net::SocketAddr>)>,
+) -> Result<reqwest::Client, ToolError> {
+    if let Some((domain, addrs)) = pinned {
+        reqwest::Client::builder()
+            .user_agent("hya")
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(domain, addrs)
+            .build()
+            .map_err(|error| ssrf::sanitize_transport_error("webfetch", error, &[]))
+    } else {
+        Ok(crate::http_client()?.clone())
     }
 }
 

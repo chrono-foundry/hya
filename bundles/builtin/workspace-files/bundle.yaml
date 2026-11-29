@@ -9,4 +9,4 @@ runtime:
   kind: native
   abi_version: 2
   crate_dir: native
-  capabilities: [apis]
+  capabilities: [apis, hooks]

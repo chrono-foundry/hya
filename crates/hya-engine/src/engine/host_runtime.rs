@@ -136,8 +136,9 @@ pub(super) fn subscribe_transient(
         .subscribe()
 }
 
-/// Minimal [`HostRuntime`] exposing store, bus, bundle claims, and turn-runner
-/// mailbox hooks directly from `SessionEngine`'s shared `Arc` fields.
+/// Minimal [`HostRuntime`] exposing store, bus, bundle claims, permission
+/// checks, and turn-runner mailbox hooks directly from `SessionEngine`'s shared
+/// `Arc` fields.
 pub(crate) struct EngineHostRuntime {
     pub(crate) store: SessionStore,
     pub(crate) bus: EventBus,
@@ -145,6 +146,7 @@ pub(crate) struct EngineHostRuntime {
     pub(super) transient_state: TransientState,
     pub(super) staged_events: StagedEvents,
     pub(crate) turn_gate: Arc<TurnGate>,
+    pub(crate) permission: hya_tool::PermissionPlane,
 }
 
 impl EngineHostRuntime {
@@ -382,6 +384,43 @@ impl HostSessionStore for EngineHostRuntime {
             payload,
             on_commit,
         )
+    }
+
+    async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
+        let mut roots = std::collections::BTreeSet::new();
+        let projects = self
+            .store
+            .list_projects()
+            .await
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        for summary in projects {
+            for root in summary.project.roots {
+                let path = std::path::PathBuf::from(root);
+                if path.is_absolute() {
+                    roots.insert(path);
+                }
+            }
+        }
+        let sessions = self
+            .store
+            .list_sessions()
+            .await
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        for info in sessions {
+            let Ok(projection) = self.store.read_projection_shared(info.session).await else {
+                continue;
+            };
+            if projection.session.is_archived() {
+                continue;
+            }
+            if let Some(workdir) = projection.session.workdir.as_deref() {
+                let path = std::path::PathBuf::from(workdir);
+                if path.is_absolute() {
+                    roots.insert(path);
+                }
+            }
+        }
+        Ok(roots.into_iter().collect())
     }
 }
 
@@ -742,6 +781,25 @@ impl HostCatalogReader for EngineHostRuntime {
 
     async fn global_config(&self) -> Result<Value, HostError> {
         Ok(Value::Null)
+    }
+
+    async fn authorize_permission(
+        &self,
+        action: hya_tool::Action,
+        resource: hya_tool::Resource,
+        tool: Option<&str>,
+        read_only: bool,
+    ) -> Result<(), HostError> {
+        let fallback = if read_only {
+            hya_tool::Mode::Allow
+        } else {
+            hya_tool::Mode::Ask
+        };
+        let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
+        self.permission
+            .check_non_interactive(action, &resource, invocation.as_ref())
+            .await
+            .map_err(|error| HostError::PermissionDenied(error.to_string()))
     }
 }
 
@@ -1145,5 +1203,150 @@ mod tests {
                 serde_json::json!({"t/owner": 1, "t/absent": 1, "t/observer": 1})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn engine_host_runtime_authorize_permission_enforces_deny_and_ask_for_lsp() {
+        let resource = hya_tool::Resource::Path("/tmp/workspace".into());
+
+        // Deny rule rejects even read-only LanguageServer check.
+        let (deny_plane, _rx) =
+            hya_tool::PermissionPlane::new(hya_tool::PermissionRules::new(vec![hya_tool::Rule {
+                action: hya_tool::Action::LanguageServer,
+                resource_pattern: "*".into(),
+                mode: hya_tool::Mode::Deny,
+            }]));
+        let deny_engine = crate::SessionEngine::new(
+            SessionStore::connect_memory().await.unwrap(),
+            Arc::new(hya_provider::ProviderRouter::new()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            deny_plane,
+            EventBus::default(),
+        );
+        let deny_err = deny_engine
+            .host_runtime()
+            .catalog_reader()
+            .authorize_permission(
+                hya_tool::Action::LanguageServer,
+                resource.clone(),
+                Some("lsp"),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(deny_err, HostError::PermissionDenied(_)),
+            "expected PermissionDenied for Deny rule, got {deny_err:?}"
+        );
+
+        // Ask rule without an interactive grant rejects non-interactive callers.
+        let (ask_plane, _rx) =
+            hya_tool::PermissionPlane::new(hya_tool::PermissionRules::new(vec![hya_tool::Rule {
+                action: hya_tool::Action::LanguageServer,
+                resource_pattern: "*".into(),
+                mode: hya_tool::Mode::Ask,
+            }]));
+        let ask_engine = crate::SessionEngine::new(
+            SessionStore::connect_memory().await.unwrap(),
+            Arc::new(hya_provider::ProviderRouter::new()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            ask_plane,
+            EventBus::default(),
+        );
+        let ask_err = ask_engine
+            .host_runtime()
+            .catalog_reader()
+            .authorize_permission(
+                hya_tool::Action::LanguageServer,
+                resource.clone(),
+                Some("lsp"),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(ask_err, HostError::PermissionDenied(_)),
+            "expected PermissionDenied for Ask rule, got {ask_err:?}"
+        );
+
+        // Explicit Allow rule passes.
+        let (allow_plane, _rx) =
+            hya_tool::PermissionPlane::new(hya_tool::PermissionRules::new(vec![hya_tool::Rule {
+                action: hya_tool::Action::LanguageServer,
+                resource_pattern: "*".into(),
+                mode: hya_tool::Mode::Allow,
+            }]));
+        let allow_engine = crate::SessionEngine::new(
+            SessionStore::connect_memory().await.unwrap(),
+            Arc::new(hya_provider::ProviderRouter::new()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
+            allow_plane,
+            EventBus::default(),
+        );
+        allow_engine
+            .host_runtime()
+            .catalog_reader()
+            .authorize_permission(
+                hya_tool::Action::LanguageServer,
+                resource,
+                Some("lsp"),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_catalog_reader_authorize_permission_fails_closed() {
+        struct MinimalCatalog;
+
+        #[async_trait]
+        impl HostCatalogReader for MinimalCatalog {
+            async fn list_agents(
+                &self,
+                _session: Option<SessionId>,
+            ) -> Result<Vec<AgentDef>, HostError> {
+                Ok(Vec::new())
+            }
+            async fn get_agent(
+                &self,
+                _name: &AgentName,
+                _session: Option<SessionId>,
+            ) -> Result<Option<PreparedAgent>, HostError> {
+                Ok(None)
+            }
+            async fn list_skills(
+                &self,
+                _session: Option<SessionId>,
+            ) -> Result<Vec<SkillCatalogEntry>, HostError> {
+                Ok(Vec::new())
+            }
+            async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
+                Ok(Vec::new())
+            }
+            async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
+                Ok(None)
+            }
+            async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
+                Ok(Value::Null)
+            }
+            async fn global_config(&self) -> Result<Value, HostError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let err = MinimalCatalog
+            .authorize_permission(
+                hya_tool::Action::LanguageServer,
+                hya_tool::Resource::Path("/tmp/workspace".into()),
+                Some("lsp"),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HostError::PermissionDenied(_)),
+            "expected default authorize_permission to fail closed, got {err:?}"
+        );
     }
 }

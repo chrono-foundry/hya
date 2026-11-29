@@ -7,6 +7,7 @@
 
 mod config;
 mod service;
+mod ssrf;
 mod webfetch;
 mod websearch;
 
@@ -23,8 +24,12 @@ pub use webfetch::WebFetchTool;
 pub use websearch::WebSearchTool;
 
 fn http_client() -> Result<&'static reqwest::Client, ToolError> {
-    static CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> =
-        LazyLock::new(|| reqwest::Client::builder().user_agent("hya").build());
+    static CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .user_agent("hya")
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    });
     CLIENT
         .as_ref()
         .map_err(|error| ToolError::Other(error.to_string()))
@@ -573,7 +578,9 @@ mod tests {
     #[tokio::test]
     async fn webfetch_text_markdown_images_timeout_and_permissions() {
         let runtime: Arc<dyn HostRuntime> = TestHostRuntime::with_config(json!({}));
-        let plane = NetworkPlane::configured(NetworkConfig::default());
+        let mut cfg = NetworkConfig::default();
+        cfg.webfetch.allow_private_networks = true;
+        let plane = NetworkPlane::configured(cfg);
         let tool = WebFetchTool::new(plane, Some(runtime));
 
         assert_eq!(
@@ -678,7 +685,9 @@ mod tests {
             let _ = socket.write_all(b"1\r\nx\r\n").await;
             let _ = socket.read(&mut req).await;
         });
-        let tool = WebFetchTool::new(NetworkPlane::configured(NetworkConfig::default()), None);
+        let mut cfg = NetworkConfig::default();
+        cfg.webfetch.allow_private_networks = true;
+        let tool = WebFetchTool::new(NetworkPlane::configured(cfg), None);
         let ctx = ctx_with(
             vec![Rule::new(
                 Action::WebFetch,
@@ -750,7 +759,12 @@ mod tests {
         assert_eq!(out["metadata"]["provider"], "exa");
         assert_eq!(sent["params"]["name"], "web_search_exa");
         assert_eq!(sent["params"]["arguments"]["numResults"], 3);
-        assert!(raw.starts_with("POST /mcp?exaApiKey=secret HTTP/1.1\r\n"));
+        assert!(raw.starts_with("POST /mcp HTTP/1.1\r\n"));
+        assert!(!raw.contains("exaApiKey"));
+        assert!(
+            raw.to_ascii_lowercase()
+                .contains("\r\nx-api-key: secret\r\n")
+        );
 
         // Parallel with bearer token & session_id after live reload via NetworkService.
         let (url2, req_h2) =
@@ -797,5 +811,264 @@ mod tests {
         };
         assert!(!air_gapped.is_enabled(BUNDLE_ID));
         assert!(!air_gapped.enabled_identities().contains(&BUNDLE_ID));
+    }
+
+    #[tokio::test]
+    async fn webfetch_blocks_loopback_imds_and_private_ips_by_default() {
+        let tool = WebFetchTool::new(NetworkPlane::configured(NetworkConfig::default()), None);
+        let ctx = ctx_with(vec![Rule::new(Action::WebFetch, "*", Mode::Allow)], None);
+
+        for blocked in [
+            "http://127.0.0.1:8080/secret",
+            "http://[::1]:8080/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/admin",
+            "http://[fe80::1]/link-local",
+            "http://[fc00::1]/ula",
+            "http://[::ffff:127.0.0.1]:8080/mapped",
+            "http://localhost:8080/local",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let err = tool
+                .execute(&ctx, json!({ "url": blocked, "format": "text" }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("blocked"),
+                "expected SSRF block for {blocked}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn webfetch_blocks_redirect_to_loopback_and_rechecks_permission_on_cross_origin_redirect()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Target server that must NEVER be contacted.
+        let secret_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_addr = secret_listener.local_addr().unwrap();
+        let secret_hit = Arc::new(AtomicBool::new(false));
+        let hit_flag = Arc::clone(&secret_hit);
+        let secret_task = tokio::spawn(async move {
+            if secret_listener.accept().await.is_ok() {
+                hit_flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        // Redirector 1: returns 302 -> secret_addr (loopback not in allowlist).
+        let redir1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir1_addr = redir1.local_addr().unwrap();
+        let loc1 = format!("http://{secret_addr}/secret");
+        tokio::spawn(async move {
+            let (mut socket, _) = redir1.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc1}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        // Only redir1's port is exempt; redirect target secret_addr must fail SSRF check.
+        let tool = WebFetchTool::new(NetworkPlane::configured(NetworkConfig::default()), None)
+            .with_test_policy(ssrf::SsrfPolicy::AllowLoopbackPorts(vec![
+                redir1_addr.port(),
+            ]));
+        let allow_all = ctx_with(vec![Rule::new(Action::WebFetch, "*", Mode::Allow)], None);
+        let err = tool
+            .execute(
+                &allow_all,
+                json!({ "url": format!("http://{redir1_addr}/start") }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("blocked"), "{err}");
+        assert!(
+            !secret_hit.load(Ordering::SeqCst),
+            "redirect target must never be contacted"
+        );
+
+        // Redirector 2: returns 302 -> secret_addr (cross-origin port), with SSRF allowing both
+        // ports so we verify Action::WebFetch permission is re-checked on cross-origin redirect!
+        let redir2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir2_addr = redir2.local_addr().unwrap();
+        let loc2 = format!("http://{secret_addr}/cross-origin");
+        tokio::spawn(async move {
+            let (mut socket, _) = redir2.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc2}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let tool_perm = WebFetchTool::new(NetworkPlane::configured(NetworkConfig::default()), None)
+            .with_test_policy(ssrf::SsrfPolicy::AllowLoopbackPorts(vec![
+                redir2_addr.port(),
+                secret_addr.port(),
+            ]));
+        let scoped_ctx = ctx_with(
+            vec![
+                Rule::new(
+                    Action::WebFetch,
+                    format!("http://{redir2_addr}/*"),
+                    Mode::Allow,
+                ),
+                Rule::new(
+                    Action::WebFetch,
+                    format!("http://{secret_addr}/*"),
+                    Mode::Deny,
+                ),
+            ],
+            None,
+        );
+        let perm_err = tool_perm
+            .execute(
+                &scoped_ctx,
+                json!({ "url": format!("http://{redir2_addr}/start") }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(perm_err, ToolError::Permission(_)),
+            "expected Permission error on cross-origin redirect, got: {perm_err}"
+        );
+        assert!(
+            !secret_hit.load(Ordering::SeqCst),
+            "denied cross-origin redirect target must never be contacted"
+        );
+        secret_task.abort();
+    }
+
+    #[tokio::test]
+    async fn websearch_scrubs_api_key_from_transport_errors_and_caps_oversized_response() {
+        // Bind then drop a listener to guarantee a deterministic connection-refused transport error.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let secret = "super-secret-exa-token-999";
+        let mut cfg = NetworkConfig::default();
+        cfg.websearch.provider = WebSearchProvider::Exa;
+        cfg.websearch.endpoint = Some(format!("http://{closed_addr}/mcp?debug=1&token={secret}"));
+        cfg.websearch.key = Some(secret.to_string());
+        let tool = WebSearchTool::new(NetworkPlane::configured(cfg), None);
+        let ctx = ctx_with(vec![Rule::new(Action::WebSearch, "*", Mode::Allow)], None);
+
+        let err = tool
+            .execute(&ctx, json!({ "query": "test" }))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains(secret), "secret leaked in error: {msg}");
+        assert!(
+            !msg.contains("exaApiKey"),
+            "exaApiKey leaked in error: {msg}"
+        );
+        assert!(
+            !msg.contains("debug=1"),
+            "query string leaked in error: {msg}"
+        );
+
+        // Oversized chunked response (>5 MiB) is rejected before EOF.
+        const CHUNK_BYTES: usize = 64 * 1024;
+        const MAX_BYTES: usize = 5 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0; 1024];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            let mut chunk = format!("{CHUNK_BYTES:x}\r\n").into_bytes();
+            chunk.extend(std::iter::repeat_n(b'x', CHUNK_BYTES));
+            chunk.extend_from_slice(b"\r\n");
+            for _ in 0..MAX_BYTES / CHUNK_BYTES {
+                if socket.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"1\r\nx\r\n").await;
+            let _ = socket.read(&mut req).await;
+        });
+
+        let mut big_cfg = NetworkConfig::default();
+        big_cfg.websearch.endpoint = Some(format!("http://{addr}/mcp"));
+        let big_tool = WebSearchTool::new(NetworkPlane::configured(big_cfg), None);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            big_tool.execute(&ctx, json!({ "query": "big" })),
+        )
+        .await;
+        server.abort();
+        let err = res.expect("rejected before EOF").unwrap_err();
+        assert!(err.to_string().contains("exceeds 5MB limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn webfetch_and_websearch_honor_cancellation_during_network_io() {
+        let stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = stall.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _keep_open = socket;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        // webfetch cancellation
+        let mut cfg = NetworkConfig::default();
+        cfg.webfetch.allow_private_networks = true;
+        cfg.websearch.endpoint = Some(format!("http://{stall_addr}/mcp"));
+        let plane = NetworkPlane::configured(cfg);
+        let fetch_tool = WebFetchTool::new(Arc::clone(&plane), None);
+        let search_tool = WebSearchTool::new(plane, None);
+
+        let fetch_ctx = ctx_with(vec![Rule::new(Action::WebFetch, "*", Mode::Allow)], None);
+        let cancel_fetch = fetch_ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_fetch.cancel();
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch_tool.execute(
+                &fetch_ctx,
+                json!({ "url": format!("http://{stall_addr}/slow") }),
+            ),
+        )
+        .await
+        .expect("webfetch cancelled promptly");
+        assert!(matches!(res, Err(ToolError::Cancelled)), "{res:?}");
+
+        // websearch cancellation
+        let search_ctx = ctx_with(vec![Rule::new(Action::WebSearch, "*", Mode::Allow)], None);
+        let cancel_search = search_ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_search.cancel();
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            search_tool.execute(&search_ctx, json!({ "query": "slow" })),
+        )
+        .await
+        .expect("websearch cancelled promptly");
+        assert!(matches!(res, Err(ToolError::Cancelled)), "{res:?}");
+
+        server.abort();
     }
 }

@@ -20,6 +20,14 @@ test("maps a frontend request to the v2 gRPC operation and protobuf fields", () 
     service: "BundleApi", method: "InvokeGlobalBundleApi", streaming: false,
     request: { bundle: "hya/workspace-files", method: "DELETE", path: "/worktrees/%2Ftmp%2Fw", query: { directory: "/work" } },
   })
+  expect(resolveGrpcOperation("GET", "/v2/bundles/acme%2Ftools/api/items?tag=alpha&tag=beta&tag=gamma&limit=10", undefined, "/unused")).toEqual({
+    service: "BundleApi", method: "InvokeGlobalBundleApi", streaming: false,
+    request: { bundle: "acme/tools", method: "GET", path: "/items", query: { tag: "alpha,beta,gamma", limit: "10" } },
+  })
+  expect(resolveGrpcOperation("GET", "/v2/sessions/hysec_1/bundles/acme%2Ftools/items?filter=a&filter=b", undefined, "/unused")).toEqual({
+    service: "BundleApi", method: "InvokeSessionBundleApi", streaming: false,
+    request: { bundle: "acme/tools", session: "hysec_1", method: "GET", path: "/items", query: { filter: "a,b" } },
+  })
 })
 
 test("reads workspace files through the gRPC BundleApi envelope", async () => {

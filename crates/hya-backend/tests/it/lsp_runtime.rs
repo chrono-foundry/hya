@@ -60,9 +60,16 @@ async fn symbols_response(
         Err(std::io::Error::other("backend exited before readiness"))
     })
     .await??;
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .build()?
+        .build()?;
+    client
+        .post(format!("{url}/v2/projects/ensure"))
+        .json(&json!({ "path": project.to_string_lossy() }))
+        .send()
+        .await?
+        .error_for_status()?;
+    let response = client
         .get(format!(
             "{url}/v2/bundles/hya%2Fcoding-extras/api/lsp/symbols"
         ))

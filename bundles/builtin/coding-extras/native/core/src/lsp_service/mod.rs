@@ -18,7 +18,73 @@ pub use plane::{LspError, LspOperation, LspPlane, LspProvider, LspRequest};
 pub(crate) use transport::uri_to_file_path;
 use transport::{Client, file_uri};
 
+type ClientKey = (String, PathBuf);
 type ClientSlot = Arc<OnceCell<Result<Arc<Client>, String>>>;
+
+/// Default upper bound on concurrently cached language server subprocesses.
+pub const DEFAULT_MAX_CLIENTS: usize = 32;
+
+/// LRU-bounded pool of `(server_id, root)` language server slots.
+struct ClientPool {
+    entries: BTreeMap<ClientKey, (u64, ClientSlot)>,
+    tick: u64,
+    max_clients: usize,
+}
+
+impl ClientPool {
+    fn new(max_clients: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            tick: 0,
+            max_clients: max_clients.max(1),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    /// Return the slot for `key`, updating its recency tick and evicting the
+    /// least-recently-used entry if inserting exceeds `max_clients`.
+    fn get_or_insert(&mut self, key: ClientKey) -> (ClientSlot, Vec<ClientSlot>) {
+        let now = self.next_tick();
+        if let Some((last_used, slot)) = self.entries.get_mut(&key) {
+            *last_used = now;
+            return (Arc::clone(slot), Vec::new());
+        }
+        let mut evicted = Vec::new();
+        while self.entries.len() >= self.max_clients {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, slot)) = self.entries.remove(&oldest_key) {
+                evicted.push(slot);
+            }
+        }
+        let slot = Arc::new(OnceCell::new());
+        self.entries.insert(key, (now, Arc::clone(&slot)));
+        (slot, evicted)
+    }
+
+    fn contains_same_slot(&self, key: &ClientKey, slot: &ClientSlot) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, slot))
+    }
+
+    fn drain_all(&mut self) -> Vec<ClientSlot> {
+        std::mem::take(&mut self.entries)
+            .into_values()
+            .map(|(_, slot)| slot)
+            .collect()
+    }
+}
 
 /// Build an [`LspPlane`] and optional concrete [`ProcessLspProvider`] handle
 /// from `selection`.
@@ -34,7 +100,7 @@ pub fn from_selection(
     }
     let provider = Arc::new(ProcessLspProvider {
         servers,
-        clients: Mutex::new(BTreeMap::new()),
+        clients: Mutex::new(ClientPool::new(DEFAULT_MAX_CLIENTS)),
         updates: watch::channel(0).0,
     });
     Ok((
@@ -46,23 +112,20 @@ pub fn from_selection(
 /// Process-backed LSP provider managing stdio language server subprocesses.
 pub struct ProcessLspProvider {
     pub(crate) servers: BTreeMap<String, ServerConfig>,
-    clients: Mutex<BTreeMap<(String, PathBuf), ClientSlot>>,
+    clients: Mutex<ClientPool>,
     pub(crate) updates: watch::Sender<u64>,
 }
 
 impl ProcessLspProvider {
     /// Stop and release all currently spawned language server subprocesses.
     pub async fn shutdown_all(&self) {
-        let drained: Vec<ClientSlot> = {
-            let mut clients = self.clients.lock().await;
-            std::mem::take(&mut *clients).into_values().collect()
+        let drained = {
+            let mut pool = self.clients.lock().await;
+            pool.drain_all()
         };
-        for slot in drained {
-            if let Some(Ok(client)) = slot.get() {
-                client.shutdown();
-            }
-        }
+        shutdown_slots(drained);
     }
+
     async fn clients_for(&self, file: &Path) -> Result<Vec<Arc<Client>>, LspError> {
         let directory = file.is_dir();
         let mut clients = Vec::new();
@@ -73,6 +136,7 @@ impl ProcessLspProvider {
                     .clients
                     .lock()
                     .await
+                    .entries
                     .keys()
                     .filter(|(known, root)| {
                         known == id && (file.starts_with(root) || root.starts_with(file))
@@ -92,13 +156,12 @@ impl ProcessLspProvider {
                 continue;
             };
             for root in roots {
-                let slot = self
-                    .clients
-                    .lock()
-                    .await
-                    .entry((id.clone(), root.clone()))
-                    .or_default()
-                    .clone();
+                let key = (id.clone(), root.clone());
+                let (slot, evicted) = {
+                    let mut pool = self.clients.lock().await;
+                    pool.get_or_insert(key.clone())
+                };
+                shutdown_slots(evicted);
                 let initializing = slot.get().is_none();
                 let result = slot
                     .get_or_init(|| async {
@@ -107,8 +170,15 @@ impl ProcessLspProvider {
                             .map_err(|error| error.to_string())
                     })
                     .await;
-                // The initialized slot is visible before subscribers query its status.
+                // If evicted while starting up, shut down immediately so no process leaks.
                 if initializing {
+                    let retained = self.clients.lock().await.contains_same_slot(&key, &slot);
+                    if !retained {
+                        if let Ok(client) = result {
+                            client.shutdown();
+                        }
+                        continue;
+                    }
                     self.updates
                         .send_modify(|generation| *generation = generation.wrapping_add(1));
                 }
@@ -193,7 +263,7 @@ impl ProcessLspProvider {
         request: &LspRequest,
         method: &str,
     ) -> Result<Vec<Value>, LspError> {
-        if !request.file.is_dir() {
+        if !request.file.is_dir() && request.operation != LspOperation::WorkspaceSymbol {
             Self::sync_document(client, &request.file, "read").await?;
         }
         let uri = file_uri(&request.file)?;
@@ -225,6 +295,14 @@ impl ProcessLspProvider {
             Ok(results)
         } else {
             Ok(result_items(prepared))
+        }
+    }
+}
+
+fn shutdown_slots(slots: Vec<ClientSlot>) {
+    for slot in slots {
+        if let Some(Ok(client)) = slot.get() {
+            client.shutdown();
         }
     }
 }
@@ -297,9 +375,9 @@ impl LspProvider for ProcessLspProvider {
     }
 
     async fn diagnostics(&self, workdir: &Path, targets: &[&Path]) -> Result<Value, LspError> {
-        let clients = self.clients.lock().await;
+        let pool = self.clients.lock().await;
         let mut merged = serde_json::Map::new();
-        for ((_, root), slot) in clients.iter() {
+        for ((_, root), (_, slot)) in &pool.entries {
             if !workdir.starts_with(root)
                 && !root.starts_with(workdir)
                 && !targets.iter().any(|target| target.starts_with(root))
@@ -332,9 +410,9 @@ impl LspProvider for ProcessLspProvider {
     }
 
     async fn status(&self, workdir: &Path) -> Result<Vec<Value>, LspError> {
-        let clients = self.clients.lock().await;
+        let pool = self.clients.lock().await;
         let mut rows = Vec::new();
-        for ((id, root), slot) in clients.iter() {
+        for ((id, root), (_, slot)) in &pool.entries {
             if !workdir.starts_with(root) && !root.starts_with(workdir) {
                 continue;
             }
@@ -378,5 +456,39 @@ fn language_id(file: &Path) -> &str {
         "sh" | "bash" => "shellscript",
         "cc" | "cpp" | "hpp" => "cpp",
         extension => extension,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_pool_enforces_lru_eviction_cap() {
+        let mut pool = ClientPool::new(2);
+        let key_a = ("ts".to_string(), PathBuf::from("/a"));
+        let key_b = ("ts".to_string(), PathBuf::from("/b"));
+        let key_c = ("ts".to_string(), PathBuf::from("/c"));
+
+        let (slot_a, evicted) = pool.get_or_insert(key_a.clone());
+        assert!(evicted.is_empty());
+        let (slot_b, evicted) = pool.get_or_insert(key_b.clone());
+        assert!(evicted.is_empty());
+        assert_eq!(pool.entries.len(), 2);
+
+        // Touch A so B becomes least recently used.
+        let (slot_a_again, evicted) = pool.get_or_insert(key_a.clone());
+        assert!(evicted.is_empty());
+        assert!(Arc::ptr_eq(&slot_a, &slot_a_again));
+
+        // Inserting C evicts B and keeps A and C.
+        let (slot_c, evicted) = pool.get_or_insert(key_c.clone());
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &slot_b));
+        assert_eq!(pool.entries.len(), 2);
+        assert!(pool.contains_same_slot(&key_a, &slot_a));
+        assert!(!pool.contains_same_slot(&key_b, &slot_b));
+        assert!(pool.contains_same_slot(&key_c, &slot_c));
     }
 }

@@ -23,6 +23,8 @@
 mod agents;
 /// Wall-clock budget and staged notices for a headless run.
 pub mod deadline;
+/// Shared Git subprocess helpers for VCS operations and bundles.
+pub mod git;
 /// Internal resource URLs (`artifact://`, `skill://`, `local://`) for
 /// agent-owned payloads. Ordinary filesystem paths are unaffected.
 pub mod handle;

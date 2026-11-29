@@ -96,6 +96,10 @@ export function resolveGrpcOperation(method: string, path: string, body: unknown
     const bundle = decodeURIComponent((sessionScoped ? second : first)!)
     const tail = sessionScoped ? third : second
     if (body !== undefined && !isJson(body)) throw new Error("BundleApi request body must be JSON")
+    const query: Record<string, string> = {}
+    for (const [key, value] of url.searchParams) {
+      query[key] = Object.hasOwn(query, key) ? `${query[key]},${value}` : value
+    }
     return {
       service: match.row.service,
       method: match.row.rpcMethod,
@@ -104,7 +108,7 @@ export function resolveGrpcOperation(method: string, path: string, body: unknown
         ...(sessionScoped ? { session: decodeURIComponent(first!) } : {}),
         method: method.toUpperCase(),
         path: `/${tail}`,
-        query: Object.fromEntries(url.searchParams),
+        query,
         ...(body === undefined ? {} : { body: encodeJson(body) }),
       },
       streaming: false,

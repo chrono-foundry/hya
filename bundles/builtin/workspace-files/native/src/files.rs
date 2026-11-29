@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -8,6 +9,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 type Query = BTreeMap<String, String>;
+
+/// Default maximum bytes read when `maxBytes` is omitted or `0` (prevents OOM).
+pub(super) const DEFAULT_MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
+/// Hard ceiling on `maxBytes` even when a caller supplies a larger value.
+pub(super) const HARD_MAX_READ_BYTES: u64 = 25 * 1024 * 1024;
+/// Per-file size limit for `search_text` (files larger than this are skipped).
+pub(super) const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 fn text<'a>(query: &'a Query, key: &str) -> &'a str {
     query.get(key).map_or("", String::as_str)
@@ -23,17 +31,21 @@ fn number<T: Default + FromStr>(query: &Query, key: &str) -> Result<T, HostError
         .map_err(|_| HostError::InvalidInput(format!("invalid numeric parameter `{key}`: {value}")))
 }
 
-fn root(query: &Query) -> Result<&Path, HostError> {
-    super::directory(query.get("directory").map(String::as_str))
-}
-
 fn limit(query: &Query, default: u32, cap: u32) -> Result<usize, HostError> {
     let n = number::<u32>(query, "limit")?;
     Ok(if n == 0 { default } else { n.min(cap) } as usize)
 }
 
-pub(super) async fn read(query: &Query) -> Result<Value, HostError> {
-    let path = resolve_under(root(query)?, text(query, "path"))?;
+pub(super) async fn read(root: &Path, query: &Query) -> Result<Value, HostError> {
+    let path = resolve_under(root, text(query, "path"))?;
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+    if !meta.is_file() {
+        return Err(HostError::InvalidInput(
+            "path must refer to a regular file".into(),
+        ));
+    }
     let cap = number::<u64>(
         query,
         if query.contains_key("maxBytes") {
@@ -52,8 +64,8 @@ pub(super) async fn read(query: &Query) -> Result<Value, HostError> {
     }))
 }
 
-pub(super) async fn list(query: &Query) -> Result<Value, HostError> {
-    let dir = resolve_under(root(query)?, text(query, "path"))?;
+pub(super) async fn list(root: &Path, query: &Query) -> Result<Value, HostError> {
+    let dir = resolve_under(root, text(query, "path"))?;
     let mut entries = Vec::new();
     let mut read_dir = tokio::fs::read_dir(&dir)
         .await
@@ -63,14 +75,14 @@ pub(super) async fn list(query: &Query) -> Result<Value, HostError> {
         .await
         .map_err(|error| HostError::Internal(error.to_string()))?
     {
-        let metadata = entry
-            .metadata()
+        let metadata = tokio::fs::symlink_metadata(entry.path())
             .await
             .map_err(|error| HostError::Internal(error.to_string()))?;
-        let kind = if metadata.is_dir() {
-            "DIR_ENTRY_KIND_DIRECTORY"
-        } else if metadata.is_symlink() {
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_symlink() {
             "DIR_ENTRY_KIND_SYMLINK"
+        } else if file_type.is_dir() {
+            "DIR_ENTRY_KIND_DIRECTORY"
         } else {
             "DIR_ENTRY_KIND_FILE"
         };
@@ -102,22 +114,34 @@ struct DirectoryEntry {
     time_modified: pbjson_types::Timestamp,
 }
 
-pub(super) fn find(query: &Query) -> Result<Value, HostError> {
-    let root = root(query)?;
+pub(super) async fn find(root: PathBuf, query: &Query) -> Result<Value, HostError> {
     let limit = limit(query, 500, 2000)?;
     let matcher = GlobMatcher::new(text(query, "pattern"))?;
-    let mut paths = Vec::new();
-    walk(root, &mut |path| {
-        if paths.len() >= limit {
-            return WalkControl::Stop;
-        }
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        if matcher.matches(&relative.to_string_lossy()) {
-            paths.push(relative.to_string_lossy().into_owned());
-        }
-        WalkControl::Continue
-    });
-    paths.sort();
+    let paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>, HostError> {
+        let canonical_root = canonical_dir(&root)?;
+        let mut paths = Vec::new();
+        walk(&canonical_root, &mut |path, _is_file| {
+            if paths.len() >= limit {
+                return WalkControl::Stop;
+            }
+            let Ok(canonical) = path.canonicalize() else {
+                return WalkControl::Continue;
+            };
+            if !canonical.starts_with(&canonical_root) {
+                return WalkControl::Continue;
+            }
+            let relative = path.strip_prefix(&canonical_root).unwrap_or(path);
+            let rel_str = relative.to_string_lossy();
+            if matcher.matches(&rel_str) {
+                paths.push(rel_str.into_owned());
+            }
+            WalkControl::Continue
+        });
+        paths.sort();
+        Ok(paths)
+    })
+    .await
+    .map_err(|error| HostError::Internal(format!("find task failed: {error}")))??;
     Ok(json!({ "paths": paths }))
 }
 
@@ -129,44 +153,84 @@ struct TextMatch {
     text: String,
 }
 
-pub(super) fn search_text(query: &Query) -> Result<Value, HostError> {
-    let root = root(query)?;
+pub(super) async fn search_text(root: PathBuf, query: &Query) -> Result<Value, HostError> {
     let limit = limit(query, 200, 1000)?;
     let glob = text(query, "glob");
     let glob = (!glob.is_empty())
         .then(|| GlobMatcher::new(glob))
         .transpose()?;
-    let needle = text(query, "query");
-    let mut matches = Vec::new();
-    walk(root, &mut |path| {
-        if matches.len() >= limit {
-            return WalkControl::Stop;
-        }
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        let relative = relative.to_string_lossy().into_owned();
-        if let Some(glob) = &glob
-            && !glob.matches(&relative)
-        {
-            return WalkControl::Continue;
-        }
-        if let Ok(content) = std::fs::read_to_string(path) {
-            for (index, line) in content.lines().enumerate() {
-                if line.contains(needle) {
-                    matches.push(TextMatch {
-                        path: relative.clone(),
-                        line_number: (index + 1) as u32,
-                        text: line.chars().take(400).collect(),
-                    });
-                    if matches.len() >= limit {
-                        break;
+    let needle = text(query, "query").to_owned();
+    let matches = tokio::task::spawn_blocking(move || -> Result<Vec<TextMatch>, HostError> {
+        let canonical_root = canonical_dir(&root)?;
+        let mut matches = Vec::new();
+        walk(&canonical_root, &mut |path, is_file| {
+            if matches.len() >= limit {
+                return WalkControl::Stop;
+            }
+            if !is_file {
+                return WalkControl::Continue;
+            }
+            let relative = path.strip_prefix(&canonical_root).unwrap_or(path);
+            let relative = relative.to_string_lossy().into_owned();
+            if let Some(glob) = &glob
+                && !glob.matches(&relative)
+            {
+                return WalkControl::Continue;
+            }
+            let Ok(canonical) = path.canonicalize() else {
+                return WalkControl::Continue;
+            };
+            if !canonical.starts_with(&canonical_root) {
+                return WalkControl::Continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&canonical) else {
+                return WalkControl::Continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+                return WalkControl::Continue;
+            }
+            if let Some(content) = read_utf8_bounded(&canonical, MAX_SEARCH_FILE_BYTES) {
+                for (index, line) in content.lines().enumerate() {
+                    if line.contains(&needle) {
+                        matches.push(TextMatch {
+                            path: relative.clone(),
+                            line_number: (index + 1) as u32,
+                            text: line.chars().take(400).collect(),
+                        });
+                        if matches.len() >= limit {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        WalkControl::Continue
-    });
-    matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.line_number.cmp(&b.line_number)));
+            WalkControl::Continue
+        });
+        matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.line_number.cmp(&b.line_number)));
+        Ok(matches)
+    })
+    .await
+    .map_err(|error| HostError::Internal(format!("search task failed: {error}")))??;
     Ok(json!({ "matches": matches }))
+}
+
+fn read_utf8_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn canonical_dir(root: &Path) -> Result<PathBuf, HostError> {
+    let canonical = root
+        .canonicalize()
+        .map_err(|error| HostError::InvalidInput(format!("directory not found: {error}")))?;
+    if !canonical.is_dir() {
+        return Err(HostError::InvalidInput(format!(
+            "directory scope is not a directory: {}",
+            root.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 /// Resolve `path` under `root`, rejecting traversal outside it.
@@ -179,9 +243,7 @@ fn resolve_under(root: &Path, path: &str) -> Result<PathBuf, HostError> {
     let canonical = joined
         .canonicalize()
         .map_err(|_| HostError::InvalidInput(format!("path not found: {path}")))?;
-    let root = root
-        .canonicalize()
-        .map_err(|error| HostError::Internal(error.to_string()))?;
+    let root = canonical_dir(root)?;
     if canonical.starts_with(&root) {
         Ok(canonical)
     } else {
@@ -191,15 +253,18 @@ fn resolve_under(root: &Path, path: &str) -> Result<PathBuf, HostError> {
     }
 }
 
-/// The file's bytes, at most `max_bytes` of them (0 = the whole file).
+/// The file's bytes, capped at `max_bytes` (defaulting to [`DEFAULT_MAX_READ_BYTES`]
+/// when `0` and always bounded by [`HARD_MAX_READ_BYTES`]).
 async fn read_capped(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt as _;
-    if max_bytes == 0 {
-        return tokio::fs::read(path).await;
-    }
+    let effective = if max_bytes == 0 {
+        DEFAULT_MAX_READ_BYTES
+    } else {
+        max_bytes.min(HARD_MAX_READ_BYTES)
+    };
     let file = tokio::fs::File::open(path).await?;
     let mut bytes = Vec::new();
-    file.take(max_bytes).read_to_end(&mut bytes).await?;
+    file.take(effective).read_to_end(&mut bytes).await?;
     Ok(bytes)
 }
 
@@ -208,9 +273,13 @@ enum WalkControl {
     Stop,
 }
 
-/// Bounded recursive walk skipping VCS/build directories.
-fn walk(root: &Path, visit: &mut dyn FnMut(&Path) -> WalkControl) {
-    fn recurse(dir: &Path, depth: usize, visit: &mut dyn FnMut(&Path) -> WalkControl) -> bool {
+/// Bounded recursive walk skipping symlinks and VCS/build directories.
+fn walk(root: &Path, visit: &mut dyn FnMut(&Path, bool) -> WalkControl) {
+    fn recurse(
+        dir: &Path,
+        depth: usize,
+        visit: &mut dyn FnMut(&Path, bool) -> WalkControl,
+    ) -> bool {
         if depth > 12 {
             return true;
         }
@@ -218,13 +287,20 @@ fn walk(root: &Path, visit: &mut dyn FnMut(&Path) -> WalkControl) {
             return true;
         };
         for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // Never follow symlinks during recursive walks.
+            if file_type.is_symlink() {
+                continue;
+            }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = path.is_dir();
+            let is_dir = file_type.is_dir();
             if is_dir && matches!(name.as_str(), ".git" | "target" | "node_modules" | ".cache") {
                 continue;
             }
-            if matches!(visit(&path), WalkControl::Stop) {
+            if matches!(visit(&path, file_type.is_file()), WalkControl::Stop) {
                 return false;
             }
             if is_dir && !recurse(&path, depth + 1, visit) {
@@ -250,16 +326,21 @@ impl GlobMatcher {
                 '*' => {
                     if chars.peek() == Some(&'*') {
                         chars.next();
-                        let _: Option<char> = chars.next(); // consume '/'
-                        escaped.push_str("(.*/)?");
+                        if chars.peek() == Some(&'/') {
+                            chars.next();
+                            escaped.push_str("(.*/)?");
+                        } else {
+                            escaped.push_str(".*");
+                        }
                     } else {
                         escaped.push_str("[^/]*");
                     }
                 }
                 '?' => escaped.push_str("[^/]"),
                 other => {
-                    if regex::escape(&other.to_string()).len() > 1 {
-                        escaped.push_str(&regex::escape(&other.to_string()));
+                    let quoted = regex::escape(&other.to_string());
+                    if quoted.len() > 1 {
+                        escaped.push_str(&quoted);
                     } else {
                         escaped.push(other);
                     }
@@ -278,6 +359,7 @@ impl GlobMatcher {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -292,31 +374,122 @@ mod tests {
         std::fs::write(scratch.path().join("outside"), "outside the scope")?;
 
         let query = |params: &[(&str, &str)]| -> Query {
-            std::iter::once(("directory".to_owned(), root.to_string_lossy().into_owned()))
-                .chain(params.iter().map(|(k, v)| ((*k).into(), (*v).into())))
+            params
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
                 .collect()
         };
-        let file = read(&query(&[("path", "binary.png"), ("maxBytes", "2")])).await?;
+        let file = read(&root, &query(&[("path", "binary.png"), ("maxBytes", "2")])).await?;
         assert_eq!(
             file,
             json!({ "content": "/wA=", "text": false, "mime": "image/png" })
         );
         assert!(matches!(
-            read(&query(&[("path", "../outside")])).await,
+            read(&root, &query(&[("path", "../outside")])).await,
             Err(HostError::InvalidInput(message)) if message.contains("escapes the directory scope")
         ));
-        let entries = list(&query(&[])).await?;
+        let entries = list(&root, &query(&[])).await?;
         assert_eq!(entries["entries"][0]["name"], "binary.png");
         assert_eq!(entries["entries"][0]["size"], "4");
         assert_eq!(entries["entries"][1]["kind"], "DIR_ENTRY_KIND_DIRECTORY");
         assert_eq!(
-            find(&query(&[("pattern", "**/*.rs")]))?,
+            find(root.clone(), &query(&[("pattern", "**/*.rs")])).await?,
             json!({ "paths": ["src/a.rs"] })
         );
         assert_eq!(
-            search_text(&query(&[("query", "needle"), ("glob", "**/*.rs")]))?,
+            search_text(
+                root.clone(),
+                &query(&[("query", "needle"), ("glob", "**/*.rs")])
+            )
+            .await?,
             json!({ "matches": [{ "path": "src/a.rs", "lineNumber": 2, "text": "needle" }] })
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn find_and_search_text_do_not_follow_symlinks_outside_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("scope");
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(root.join("inside.txt"), "inside_marker\n")?;
+        std::fs::write(outside.join("secret.txt"), "secret_marker\n")?;
+        std::os::unix::fs::symlink(&outside, root.join("link-dir"))?;
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link-file.txt"))?;
+
+        let found = find(
+            root.clone(),
+            &BTreeMap::from([("pattern".into(), "**/*".into())]),
+        )
+        .await?;
+        assert_eq!(found, json!({ "paths": ["inside.txt"] }));
+
+        let searched = search_text(
+            root.clone(),
+            &BTreeMap::from([("query".into(), "secret_marker".into())]),
+        )
+        .await?;
+        assert_eq!(searched, json!({ "matches": [] }));
+
+        // list reports symlinks without crashing or misclassifying.
+        let listed = list(&root, &BTreeMap::new()).await?;
+        let entries = listed["entries"].as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["name"] == "link-dir" && e["kind"] == "DIR_ENTRY_KIND_SYMLINK")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_capped_caps_zero_max_bytes_and_search_skips_oversized_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("scope");
+        std::fs::create_dir_all(&root)?;
+
+        let huge_path = root.join("huge.bin");
+        let huge = vec![b'a'; (DEFAULT_MAX_READ_BYTES as usize) + 64];
+        std::fs::write(&huge_path, &huge)?;
+        let bytes = read_capped(&huge_path, 0).await?;
+        assert_eq!(bytes.len(), DEFAULT_MAX_READ_BYTES as usize);
+
+        let large_text = root.join("large.txt");
+        let mut content = vec![b'x'; (MAX_SEARCH_FILE_BYTES as usize) + 16];
+        content.extend_from_slice(b"needle_in_huge\n");
+        std::fs::write(&large_text, &content)?;
+        let searched = search_text(
+            root.clone(),
+            &BTreeMap::from([("query".into(), "needle_in_huge".into())]),
+        )
+        .await?;
+        assert_eq!(searched, json!({ "matches": [] }));
+        Ok(())
+    }
+
+    #[test]
+    fn glob_matcher_double_star_preserves_following_non_slash_char() {
+        let matcher = GlobMatcher::new("**a").unwrap();
+        assert!(matcher.matches("a"));
+        assert!(matcher.matches("src/a"));
+        assert!(matcher.matches("foo/bar/ba"));
+        assert!(!matcher.matches("foo/b"));
+        assert!(!matcher.matches("src/a.rs"));
+
+        let slash = GlobMatcher::new("**/*.rs").unwrap();
+        assert!(slash.matches("a.rs"));
+        assert!(slash.matches("src/a.rs"));
+        assert!(slash.matches("src/sub/a.rs"));
+        assert!(!slash.matches("src/a.ts"));
+
+        let trailing = GlobMatcher::new("src/**").unwrap();
+        assert!(trailing.matches("src/a.rs"));
+        assert!(trailing.matches("src/sub/b.rs"));
+        assert!(!trailing.matches("other/a.rs"));
     }
 }

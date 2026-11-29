@@ -208,7 +208,7 @@ async fn model_binding(
             if !st.engine.session_exists(session).await? {
                 return Err(V2Error::session_not_found(&session.to_string()));
             }
-            let workdir = crate::support::reference::session_workdir(st, session).await?;
+            let workdir = crate::support::session_turn::session_workdir(st, session).await?;
             Ok(st.engine.bind_session_runtime(session, &workdir).await?)
         }
         None => Ok(catalog_scope(st, directory).await?.bind(st).await?),

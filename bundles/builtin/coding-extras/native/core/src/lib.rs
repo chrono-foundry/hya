@@ -94,8 +94,10 @@ pub fn register_bundle(
             Arc::clone(&runtime),
         )));
     out.services.push(coding_extras_service(Arc::clone(&state)));
-    out.api_handlers
-        .push(Arc::new(LspApi::new(Arc::clone(&state))));
+    out.api_handlers.push(Arc::new(LspApi::with_runtime(
+        Arc::clone(&state),
+        Arc::clone(&runtime),
+    )));
     out.post_write_normalizers
         .push(Arc::new(PostWriteFormatter::new(Arc::clone(&state))));
     out.hooks.extend(coding_extras_hooks(state, Some(runtime)));

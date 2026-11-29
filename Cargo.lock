@@ -2218,6 +2218,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "hya-bundle",
  "hya-runtime-abi",
  "mime_guess",
  "pbjson-types",
@@ -2226,6 +2227,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

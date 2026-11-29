@@ -47,11 +47,17 @@ impl WebSearchProvider {
 pub struct WebFetchConfig {
     /// When false, `webfetch` is hidden and refused.
     pub enabled: bool,
+    /// When true, allow fetching loopback, link-local, and RFC 1918 / ULA private
+    /// IP addresses. Defaults to `false` (fail-closed SSRF protection).
+    pub allow_private_networks: bool,
 }
 
 impl Default for WebFetchConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            allow_private_networks: false,
+        }
     }
 }
 

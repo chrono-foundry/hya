@@ -929,6 +929,82 @@ impl PermissionPlane {
         self.ask(action, resource, remember).await
     }
 
+    /// Evaluate policy for a non-interactive caller (such as a `BundleApi`
+    /// handler) without blocking on an interactive ask channel.
+    ///
+    /// Honors `Danger`, explicit `snapshot` `Allow`/`Deny` rules, optional
+    /// `invocation` policy rules, and persisted grants; any remaining `Ask`
+    /// fails closed with [`PermissionError::Denied`].
+    ///
+    /// # Errors
+    /// Returns [`PermissionError::Denied`] when the policy denies or requires
+    /// interactive approval without a matching grant.
+    pub async fn check_non_interactive(
+        &self,
+        action: Action,
+        resource: &Resource,
+        invocation: Option<&Invocation>,
+    ) -> Result<(), PermissionError> {
+        let model = self.invocation_policy.as_ref().map(|policy| policy.model);
+        if model == Some(PermissionModel::Danger) {
+            return Ok(());
+        }
+        match self.snapshot.evaluate(action, resource) {
+            Mode::Allow => return Ok(()),
+            Mode::Deny => {
+                return Err(PermissionError::Denied {
+                    action,
+                    resource: resource.clone(),
+                    feedback: None,
+                });
+            }
+            Mode::Ask => {}
+        }
+        if let Some(policy) = &self.invocation_policy {
+            if let Some(invocation) = invocation {
+                let decision = policy.evaluate(invocation);
+                match decision.mode {
+                    Mode::Allow => return Ok(()),
+                    Mode::Deny => {
+                        return Err(PermissionError::Denied {
+                            action,
+                            resource: resource.clone(),
+                            feedback: None,
+                        });
+                    }
+                    Mode::Ask => {
+                        if self.native_grants.lock().await.contains(&decision.subject)
+                            || self.persistent.lock().await.grants(action, resource)
+                        {
+                            return Ok(());
+                        }
+                        return Err(PermissionError::Denied {
+                            action,
+                            resource: resource.clone(),
+                            feedback: Some(
+                                "permission requires interactive approval or an explicit allow rule"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
+            }
+            if model == Some(PermissionModel::Allow) {
+                return Ok(());
+            }
+        }
+        if self.persistent.lock().await.grants(action, resource) {
+            return Ok(());
+        }
+        Err(PermissionError::Denied {
+            action,
+            resource: resource.clone(),
+            feedback: Some(
+                "permission requires interactive approval or an explicit allow rule".to_string(),
+            ),
+        })
+    }
+
     async fn ask(
         &self,
         action: Action,

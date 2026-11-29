@@ -300,6 +300,12 @@ impl SessionEngine {
         self
     }
 
+    /// Whether this engine suppresses ambient project/user context (`--pure`).
+    #[must_use]
+    pub fn is_pure_context(&self) -> bool {
+        self.pure_context
+    }
+
     /// Install the process-wide reasoning fallback.
     #[must_use]
     pub fn with_global_reasoning(mut self, reasoning: Option<ReasoningEffort>) -> Self {
@@ -447,7 +453,7 @@ impl SessionEngine {
     }
 
     /// Build a lightweight [`hya_runtime_abi::HostRuntime`] backed by this
-    /// engine's store, bus, and turn gate.
+    /// engine's store, bus, permission plane, and turn gate.
     #[must_use]
     pub fn host_runtime(&self) -> Arc<dyn hya_runtime_abi::HostRuntime> {
         Arc::new(host_runtime::EngineHostRuntime {
@@ -457,6 +463,7 @@ impl SessionEngine {
             transient_state: Arc::clone(&self.transient_state),
             staged_events: Arc::clone(&self.staged_events),
             turn_gate: Arc::clone(&self.turn_gate),
+            permission: self.permission.clone(),
         })
     }
 

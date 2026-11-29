@@ -232,14 +232,20 @@ async fn workspace_files_bundle_reads_scoped_bytes_over_http_and_grpc() {
             Ok(())
         })
         .unwrap();
-    let runtime = Arc::new(hya_tool_loader::MinimalHostRuntime::empty());
+    let runtime = state.engine.host_runtime();
     let regs = hya_tool_loader::load_v2(BUNDLE, runtime).unwrap();
     registry
         .register_native_bundle_apis(BUNDLE, regs.api_handlers)
         .unwrap();
     let grpc = hya_server::V2Grpc::new(state.clone());
-    let app = router(state);
+    let app = router(state.clone());
     let root = support::tempdir("workspace-files");
+    state
+        .engine
+        .store()
+        .create_project("workspace-files", &[root.to_string_lossy().into_owned()])
+        .await
+        .unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/a.rs"), "fn alpha() {}\n").unwrap();
     std::fs::write(root.join("notes.txt"), "hello scope probe\n").unwrap();
@@ -334,6 +340,11 @@ async fn workspace_files_bundle_reads_scoped_bytes_over_http_and_grpc() {
             "invalid_argument",
         );
     }
+    assert_err(
+        get_json(&app, &format!("{BASE}/fs/list?directory={}", enc("/etc"))).await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    );
     let reply = grpc
         .invoke_global_bundle_api(tonic::Request::new(InvokeGlobalBundleApiRequest {
             bundle: BUNDLE.into(),
@@ -352,6 +363,88 @@ async fn workspace_files_bundle_reads_scoped_bytes_over_http_and_grpc() {
     assert_eq!(reply.status, 200);
     assert_eq!(serde_json::to_value(reply.body.unwrap()).unwrap(), bin);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
+    use hya_api::v2::{
+        InvokeGlobalBundleApiRequest, InvokeSessionBundleApiRequest,
+        bundle_api_server::BundleApi as _,
+    };
+
+    let state = hello_state().await;
+    let grpc = hya_server::V2Grpc::new(state);
+
+    let global_req = || InvokeGlobalBundleApiRequest {
+        bundle: "hya/workspace-files".into(),
+        method: "GET".into(),
+        path: "/fs/list".into(),
+        query: std::collections::HashMap::new(),
+        body: None,
+    };
+    let session_req = || InvokeSessionBundleApiRequest {
+        session: hya_proto::SessionId::new().to_string(),
+        bundle: "hya/workspace-files".into(),
+        method: "GET".into(),
+        path: "/fs/list".into(),
+        query: std::collections::HashMap::new(),
+        body: None,
+    };
+
+    // x-hya-directory metadata is refused identically to HTTP directory_header_guard.
+    let mut g_dir = tonic::Request::new(global_req());
+    g_dir
+        .metadata_mut()
+        .insert("x-hya-directory", "/tmp".parse().unwrap());
+    let err = grpc.invoke_global_bundle_api(g_dir).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("x-hya-directory"));
+
+    let mut s_dir = tonic::Request::new(session_req());
+    s_dir
+        .metadata_mut()
+        .insert("x-hya-directory", "/tmp".parse().unwrap());
+    let err = grpc.invoke_session_bundle_api(s_dir).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("x-hya-directory"));
+
+    // Disallowed Host metadata is refused with PermissionDenied.
+    let mut g_host = tonic::Request::new(global_req());
+    g_host
+        .metadata_mut()
+        .insert("host", "evil.example:8080".parse().unwrap());
+    let err = grpc.invoke_global_bundle_api(g_host).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let mut s_host = tonic::Request::new(session_req());
+    s_host
+        .metadata_mut()
+        .insert("host", "evil.example:8080".parse().unwrap());
+    let err = grpc.invoke_session_bundle_api(s_host).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // Relay-origin browser requests (Origin / Sec-Fetch-*) are refused with PermissionDenied.
+    let mut g_relay = tonic::Request::new(global_req());
+    g_relay.extensions_mut().insert(hya_server::Origin::Relay);
+    g_relay
+        .metadata_mut()
+        .insert("host", "127.0.0.1:8080".parse().unwrap());
+    g_relay
+        .metadata_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    let err = grpc.invoke_global_bundle_api(g_relay).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let mut s_relay = tonic::Request::new(session_req());
+    s_relay.extensions_mut().insert(hya_server::Origin::Relay);
+    s_relay
+        .metadata_mut()
+        .insert("host", "127.0.0.1:8080".parse().unwrap());
+    s_relay
+        .metadata_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    let err = grpc.invoke_session_bundle_api(s_relay).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
 }
 
 #[derive(Default)]

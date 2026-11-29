@@ -1,15 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::process::Command;
-
+use hya_runtime_abi::hya_tool::git::{is_inside_work_tree_async, run_async};
 use hya_runtime_abi::{HostError, NativeBundleApiRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct WriteRequest {
+pub(super) struct WriteRequest {
     directory: String,
     name: String,
     // These fields were accepted by the original API; the path identifies
@@ -20,58 +19,81 @@ struct WriteRequest {
     _worktree: String,
 }
 
-pub(super) async fn call(request: &NativeBundleApiRequest) -> Result<Value, HostError> {
+pub(super) fn parse_request(
+    request: &NativeBundleApiRequest,
+) -> Result<(WriteRequest, Option<String>), HostError> {
     let body = if request.body.is_null() {
         WriteRequest::default()
     } else {
         serde_json::from_value(request.body.clone())
             .map_err(|error| HostError::InvalidInput(error.to_string()))?
     };
+    let body_dir = (!body.directory.trim().is_empty()).then(|| body.directory.clone());
+    let query_dir = request
+        .query
+        .get("directory")
+        .filter(|value| !value.trim().is_empty())
+        .cloned();
     let directory = match request.api.as_str() {
-        "create-worktree" | "reset-worktree" => Some(body.directory.as_str()),
-        _ => request.query.get("directory").map(String::as_str),
+        "create-worktree" | "reset-worktree" | "delete-worktree" => body_dir.or(query_dir),
+        _ => query_dir.or(body_dir),
     };
-    let source = super::directory(directory)?;
+    Ok((body, directory))
+}
+
+pub(super) async fn call(
+    request: &NativeBundleApiRequest,
+    source: &Path,
+    body: WriteRequest,
+) -> Result<Value, HostError> {
     let value = match request.api.as_str() {
         "list-worktrees" => {
-            let worktrees = infos(source).await.map_err(HostError::Internal)?;
+            let worktrees = infos(source).await?;
             json!({ "worktrees": worktrees })
         }
         "create-worktree" => {
             let name = (!body.name.is_empty()).then_some(body.name.as_str());
-            create(source, name).await.map_err(HostError::Internal)?
+            create(source, name).await?
         }
         "delete-worktree" => {
-            remove(source, &request.path_params["worktree"])
-                .await
-                .map_err(HostError::Internal)?;
+            let id = request
+                .path_params
+                .get("worktree")
+                .map(String::as_str)
+                .unwrap_or_default();
+            remove(source, id).await?;
             json!({})
         }
         "reset-worktree" => {
-            let id = &request.path_params["worktree"];
-            reset(source, id).await.map_err(HostError::Internal)?;
-            worktree(id, None)
+            let id = request
+                .path_params
+                .get("worktree")
+                .map(String::as_str)
+                .unwrap_or_default();
+            reset(source, id).await?
         }
         _ => unreachable!("the BundleApi router selects a declared worktree endpoint"),
     };
     Ok(value)
 }
 
-fn worktree(path: &str, branch: Option<&str>) -> Value {
-    let mut value = json!({ "id": path, "path": path });
-    if let Some(branch) = branch {
-        value["branch"] = json!(branch);
-    }
-    value
+fn worktree(path: &str, branch: Option<&str>, head: Option<&str>) -> Value {
+    json!({
+        "id": path,
+        "path": path,
+        "branch": branch.unwrap_or_default(),
+        "head": head.unwrap_or_default(),
+    })
 }
 
 struct Entry {
     path: String,
+    head: Option<String>,
     branch: Option<String>,
 }
 
-async fn infos(source: &Path) -> Result<Vec<Value>, String> {
-    if !is_git_source(source).await {
+async fn infos(source: &Path) -> Result<Vec<Value>, HostError> {
+    if !is_inside_work_tree_async(source).await {
         return Ok(Vec::new());
     }
     let primary = canonical_text(source);
@@ -84,12 +106,12 @@ async fn infos(source: &Path) -> Result<Vec<Value>, String> {
         })
         .map(|entry| {
             let branch = entry.branch.as_deref().and_then(branch_name);
-            worktree(&entry.path, branch.as_deref())
+            worktree(&entry.path, branch.as_deref(), entry.head.as_deref())
         })
         .collect())
 }
 
-async fn create(source: &Path, requested: Option<&str>) -> Result<Value, String> {
+async fn create(source: &Path, requested: Option<&str>) -> Result<Value, HostError> {
     ensure_git_source(source).await?;
     let slug = requested.map_or_else(fallback_name, |name| {
         let slug = slugify(name);
@@ -101,114 +123,95 @@ async fn create(source: &Path, requested: Option<&str>) -> Result<Value, String>
     });
     let directory = worktree_root(source).join(&slug);
     if directory.exists() {
-        return Err(format!(
+        return Err(HostError::InvalidInput(format!(
             "Worktree destination already exists: {}",
             directory.to_string_lossy()
-        ));
+        )));
     }
     if let Some(parent) = directory.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
+            HostError::Internal(format!(
                 "Worktree directory unavailable: {} ({e})",
                 parent.to_string_lossy()
-            )
+            ))
         })?;
     }
     let branch = format!("compat/{slug}");
     let directory_text = directory.to_string_lossy().into_owned();
     run_git(
         source,
-        vec![
-            "worktree".to_string(),
-            "add".to_string(),
-            "-b".to_string(),
-            branch.clone(),
-            directory_text.clone(),
-            "HEAD".to_string(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            "--",
+            &directory_text,
+            "HEAD",
         ],
     )
     .await?;
-    Ok(worktree(&directory_text, Some(&branch)))
+    let head = run_git(Path::new(&directory_text), &["rev-parse", "HEAD"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string());
+    Ok(worktree(&directory_text, Some(&branch), head.as_deref()))
 }
 
-async fn remove(source: &Path, directory: &str) -> Result<(), String> {
+async fn remove(source: &Path, directory: &str) -> Result<(), HostError> {
     ensure_git_source(source).await?;
+    if canonical_text(Path::new(directory)) == canonical_text(source) {
+        return Err(HostError::InvalidInput(
+            "Cannot remove the primary workspace".to_string(),
+        ));
+    }
     let Some(entry) = locate(source, directory).await? else {
         return Ok(());
     };
     run_git(
         source,
-        vec![
-            "worktree".to_string(),
-            "remove".to_string(),
-            "--force".to_string(),
-            entry.path.clone(),
-        ],
+        &["worktree", "remove", "--force", "--", &entry.path],
     )
     .await?;
     if let Some(branch) = entry.branch.and_then(|branch| branch_name(&branch)) {
-        run_git(source, vec!["branch".to_string(), "-D".to_string(), branch]).await?;
+        run_git(source, &["branch", "-D", "--", &branch]).await?;
     }
     Ok(())
 }
 
-async fn reset(source: &Path, directory: &str) -> Result<(), String> {
+async fn reset(source: &Path, directory: &str) -> Result<Value, HostError> {
     ensure_git_source(source).await?;
     if canonical_text(Path::new(directory)) == canonical_text(source) {
-        return Err("Cannot reset the primary workspace".to_string());
+        return Err(HostError::InvalidInput(
+            "Cannot reset the primary workspace".to_string(),
+        ));
     }
     let entry = locate(source, directory)
         .await?
-        .ok_or_else(|| "Worktree not found".to_string())?;
-    let head = run_git(source, vec!["rev-parse".to_string(), "HEAD".to_string()]).await?;
-    run_git(
-        Path::new(&entry.path),
-        vec![
-            "reset".to_string(),
-            "--hard".to_string(),
-            head.trim().to_string(),
-        ],
-    )
-    .await?;
-    run_git(
-        Path::new(&entry.path),
-        vec!["clean".to_string(), "-ffdx".to_string()],
-    )
-    .await?;
-    Ok(())
+        .ok_or_else(|| HostError::NotFound("Worktree not found".to_string()))?;
+    let head = run_git(source, &["rev-parse", "HEAD"]).await?;
+    let head = head.trim();
+    run_git(Path::new(&entry.path), &["reset", "--hard", head]).await?;
+    run_git(Path::new(&entry.path), &["clean", "-ffdx"]).await?;
+    let branch = entry.branch.as_deref().and_then(branch_name);
+    Ok(worktree(&entry.path, branch.as_deref(), Some(head)))
 }
 
-async fn ensure_git_source(source: &Path) -> Result<(), String> {
-    if !is_git_source(source).await {
-        return Err("Worktrees are only supported for git projects".to_string());
+async fn ensure_git_source(source: &Path) -> Result<(), HostError> {
+    if !is_inside_work_tree_async(source).await {
+        return Err(HostError::InvalidInput(
+            "Worktrees are only supported for git projects".to_string(),
+        ));
     }
     Ok(())
 }
 
-async fn is_git_source(source: &Path) -> bool {
-    source.exists()
-        && run_git(
-            source,
-            vec!["rev-parse".to_string(), "--is-inside-work-tree".to_string()],
-        )
-        .await
-        .is_ok()
-}
-
-async fn entries(source: &Path) -> Result<Vec<Entry>, String> {
-    let text = run_git(
-        source,
-        vec![
-            "worktree".to_string(),
-            "list".to_string(),
-            "--porcelain".to_string(),
-        ],
-    )
-    .await?;
+async fn entries(source: &Path) -> Result<Vec<Entry>, HostError> {
+    let text = run_git(source, &["worktree", "list", "--porcelain"]).await?;
     Ok(parse_entries(&text))
 }
 
-async fn locate(source: &Path, directory: &str) -> Result<Option<Entry>, String> {
+async fn locate(source: &Path, directory: &str) -> Result<Option<Entry>, HostError> {
     let requested = canonical_text(Path::new(directory));
     Ok(entries(source)
         .await?
@@ -222,8 +225,13 @@ fn parse_entries(text: &str) -> Vec<Entry> {
         if let Some(path) = line.strip_prefix("worktree ") {
             out.push(Entry {
                 path: path.trim().to_string(),
+                head: None,
                 branch: None,
             });
+        } else if let Some(head) = line.strip_prefix("HEAD ")
+            && let Some(entry) = out.last_mut()
+        {
+            entry.head = Some(head.trim().to_string());
         } else if let Some(branch) = line.strip_prefix("branch ")
             && let Some(entry) = out.last_mut()
         {
@@ -233,31 +241,8 @@ fn parse_entries(text: &str) -> Vec<Entry> {
     out
 }
 
-async fn run_git(cwd: &Path, args: Vec<String>) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(&args)
-        .current_dir(cwd)
-        .output()
-        .await
-        .map_err(|e| format!("git spawn failed: {e}"))?;
-    if !output.status.success() {
-        return Err(git_error(&args, &output));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn git_error(args: &[String], output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    if !detail.is_empty() {
-        return format!("git {args:?} failed: {detail}");
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = stdout.trim();
-    if !detail.is_empty() {
-        return format!("git {args:?} failed: {detail}");
-    }
-    format!("git {args:?} failed")
+async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, HostError> {
+    run_async(cwd, args).await.map_err(HostError::Internal)
 }
 
 fn worktree_root(source: &Path) -> PathBuf {
@@ -312,19 +297,21 @@ fn fallback_name() -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
 
-    #[tokio::test]
-    async fn creates_lists_resets_and_removes_a_linked_worktree()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let scratch = tempfile::tempdir()?;
-        let source = scratch.path().join("repo");
-        std::fs::create_dir(&source)?;
-        run_git(&source, vec!["init".into()]).await?;
+    use hya_runtime_abi::{ApiMethod, ApiScope, NativeBundleApiHandler};
+
+    use super::*;
+    use crate::{WorkspaceApi, tests::StubHost};
+
+    async fn init_repo(source: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(source)?;
+        run_git(source, &["init"]).await?;
         run_git(
-            &source,
-            [
+            source,
+            &[
                 "-c",
                 "user.name=Test",
                 "-c",
@@ -333,26 +320,167 @@ mod tests {
                 "--allow-empty",
                 "-m",
                 "initial",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
+            ],
         )
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn creates_lists_resets_and_removes_a_linked_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let source = scratch.path().join("repo");
+        init_repo(&source).await?;
 
         let created = create(&source, Some("My feature")).await?;
         let path = created["path"].as_str().ok_or("missing worktree path")?;
         assert_eq!(created["id"], path);
         assert_eq!(created["branch"], "compat/my-feature");
+        assert!(created["head"].as_str().is_some_and(|h| h.len() >= 7));
         assert_eq!(infos(&source).await?, vec![created.clone()]);
 
         let untracked = Path::new(path).join("untracked");
         std::fs::write(&untracked, "discard me")?;
-        reset(&source, path).await?;
+        let reset_reply = reset(&source, path).await?;
         assert!(!untracked.exists());
+        assert_eq!(reset_reply["id"], path);
+        assert_eq!(reset_reply["path"], path);
+        assert_eq!(reset_reply["branch"], "compat/my-feature");
+        assert_eq!(reset_reply["head"], created["head"]);
+
+        // Primary workspace removal and reset are rejected with 400 InvalidInput.
+        assert!(matches!(
+            remove(&source, &source.to_string_lossy()).await,
+            Err(HostError::InvalidInput(msg)) if msg.contains("primary workspace")
+        ));
+        assert!(matches!(
+            reset(&source, &source.to_string_lossy()).await,
+            Err(HostError::InvalidInput(msg)) if msg.contains("primary workspace")
+        ));
+
+        // Missing worktree returns 404 NotFound.
+        assert!(matches!(
+            reset(&source, "/nonexistent/worktree").await,
+            Err(HostError::NotFound(msg)) if msg.contains("Worktree not found")
+        ));
 
         remove(&source, path).await?;
         assert!(!Path::new(path).exists());
         assert!(infos(&source).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_worktree_accepts_query_directory_fallback_and_returns_typed_http_codes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let source = scratch.path().join("repo");
+        let non_git = scratch.path().join("plain");
+        init_repo(&source).await?;
+        std::fs::create_dir_all(&non_git)?;
+
+        let created = create(&source, Some("Feature")).await?;
+        let wt_path = created["path"].as_str().unwrap().to_string();
+
+        let api = WorkspaceApi::new(StubHost::with_roots(vec![source.clone(), non_git.clone()]));
+
+        // Reset with directory in query and null body succeeds and includes branch + head.
+        let reset_ok = api
+            .handle(NativeBundleApiRequest {
+                api: "reset-worktree".into(),
+                method: ApiMethod::Post,
+                scope: ApiScope::Global,
+                path: format!("/worktrees/{wt_path}/reset"),
+                path_params: BTreeMap::from([("worktree".into(), wt_path.clone())]),
+                query: BTreeMap::from([(
+                    "directory".into(),
+                    source.to_string_lossy().into_owned(),
+                )]),
+                body: Value::Null,
+                session: None,
+            })
+            .await?;
+        assert_eq!(reset_ok.status, 200);
+        assert_eq!(reset_ok.body["id"], wt_path);
+        assert_eq!(reset_ok.body["branch"], "compat/feature");
+        assert!(
+            reset_ok.body["head"]
+                .as_str()
+                .is_some_and(|h| !h.is_empty())
+        );
+
+        // Reset missing worktree -> 404 not_found (not 500!).
+        let not_found = api
+            .handle(NativeBundleApiRequest {
+                api: "reset-worktree".into(),
+                method: ApiMethod::Post,
+                scope: ApiScope::Global,
+                path: "/worktrees/missing/reset".into(),
+                path_params: BTreeMap::from([("worktree".into(), "/missing".into())]),
+                query: BTreeMap::from([(
+                    "directory".into(),
+                    source.to_string_lossy().into_owned(),
+                )]),
+                body: Value::Null,
+                session: None,
+            })
+            .await?;
+        assert_eq!(not_found.status, 404);
+        assert_eq!(not_found.body["error"]["code"], "not_found");
+
+        // Create worktree on non-git project -> 400 invalid_argument (not 500!).
+        let non_git_reply = api
+            .handle(NativeBundleApiRequest {
+                api: "create-worktree".into(),
+                method: ApiMethod::Post,
+                scope: ApiScope::Global,
+                path: "/worktrees".into(),
+                path_params: BTreeMap::new(),
+                query: BTreeMap::new(),
+                body: json!({ "directory": non_git.to_string_lossy() }),
+                session: None,
+            })
+            .await?;
+        assert_eq!(non_git_reply.status, 400);
+        assert_eq!(non_git_reply.body["error"]["code"], "invalid_argument");
+
+        // Delete primary workspace -> 400 invalid_argument.
+        let del_primary = api
+            .handle(NativeBundleApiRequest {
+                api: "delete-worktree".into(),
+                method: ApiMethod::Delete,
+                scope: ApiScope::Global,
+                path: "/worktrees/primary".into(),
+                path_params: BTreeMap::from([(
+                    "worktree".into(),
+                    source.to_string_lossy().into_owned(),
+                )]),
+                query: BTreeMap::from([(
+                    "directory".into(),
+                    source.to_string_lossy().into_owned(),
+                )]),
+                body: Value::Null,
+                session: None,
+            })
+            .await?;
+        assert_eq!(del_primary.status, 400);
+        assert_eq!(del_primary.body["error"]["code"], "invalid_argument");
+
+        // Clean up linked worktree via body directory fallback.
+        let del_wt = api
+            .handle(NativeBundleApiRequest {
+                api: "delete-worktree".into(),
+                method: ApiMethod::Delete,
+                scope: ApiScope::Global,
+                path: format!("/worktrees/{wt_path}"),
+                path_params: BTreeMap::from([("worktree".into(), wt_path)]),
+                query: BTreeMap::new(),
+                body: json!({ "directory": source.to_string_lossy() }),
+                session: None,
+            })
+            .await?;
+        assert_eq!(del_wt.status, 200);
         Ok(())
     }
 }
