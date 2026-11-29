@@ -250,7 +250,7 @@ hya bundle pack . acme-metrics-pack.hyabundle
 
 ### Host loading (`crates/hya-tool-loader`)
 
-Every native bundle, first-party or installed, loads through one path in `hya-tool-loader` (`load_native_bundle`): the library comes from beside the executable for a first-party bundle (`load_v2`) or from the installed package (`load_v2_from_path`), and the tools it exports are registered from the bundle's own `resources.tools` descriptors (permission, aliases, prompt hint, view, `overrides`, protected). No bundle id selects a different branch. Loading runs in four strict steps:
+Every native bundle, first-party or installed, loads through one path in `hya-tool-loader` (`load_native_bundle`): the library comes from beside the executable for a first-party bundle (`load_v2`) or from the installed package (`load_v2_from_path`), and the tools it exports are registered from the bundle's own `resources.tools` descriptors (permission, aliases, prompt hint, view, `overrides`, protected, `file_operations_rule`). No bundle id selects a different branch. Loading runs in four strict steps:
 
 1. `dlopen(RTLD_NOW | RTLD_LOCAL)` the verified dynamic library.
 2. Call `hya_native_abi_v2` and compare its 32-byte digest against `hya_runtime_abi::abi_digest_v2()` (mismatches abort immediately with `AbiError::DigestMismatch` before any Rust object crosses FFI).
