@@ -661,11 +661,13 @@ impl Supervisor {
         Ok(())
     }
 
-    /// `session.close.before` for an archived or deleted root: end every
-    /// episode of the team, then archive members no episode owns.
+    /// `session.close.before` for a deleted root: end every episode of the
+    /// team, then archive members no episode owns.
     ///
     /// # Errors
-    /// Store failures while reconciling.
+    /// [`HostError::Unavailable`] when the episodes have not ended by the
+    /// drain deadline (nothing is deleted then); store failures while
+    /// reconciling.
     pub async fn teardown_root(&self, root: SessionId) -> Result<(), HostError> {
         let mut done = match self.team(root) {
             Some(team) => team.kill(Ending::Teardown).await,
@@ -682,7 +684,18 @@ impl Supervisor {
                 done.extend(team.kill(Ending::Teardown).await);
             }
         }
-        let results = futures::future::join_all(done.into_iter().map(await_episode)).await;
+        // A member turn that does not unwind must not hold the deletion open.
+        let results = tokio::time::timeout(
+            super::DRAIN_DEADLINE,
+            futures::future::join_all(done.into_iter().map(await_episode)),
+        )
+        .await
+        .map_err(|_| {
+            HostError::Unavailable(
+                "session deletion timed out waiting for resident endings; no sessions were deleted"
+                    .into(),
+            )
+        })?;
         self.reconcile_root(root, Ending::Teardown).await?;
         for result in results {
             if let Err(error) = result {

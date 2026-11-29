@@ -1055,3 +1055,39 @@ async fn a_wait_ack_follows_its_call_under_any_name_and_an_error_drops_it() {
     assert_eq!(host.staged.lock().unwrap().len(), 1);
     supervisor.stop(FinishCause::Shutdown).await;
 }
+
+/// Deleting a team root whose member turn never unwinds is refused at the
+/// drain deadline instead of waiting forever; nothing is torn down then.
+#[tokio::test(start_paused = true)]
+async fn root_deletion_is_refused_at_the_drain_deadline_when_a_turn_never_ends() {
+    let host = FakeHost::new();
+    host.hold_turns.store(true, Ordering::SeqCst);
+    host.ignore_cancel.store(true, Ordering::SeqCst);
+    let root = host.root("build");
+    let supervisor = started(&host).await;
+    let hooks = MultiAgentHooks::new(Arc::clone(&supervisor));
+    let member = supervisor
+        .spawn_members(root, None, vec![spec("work")])
+        .await
+        .unwrap()[0]
+        .clone();
+    host.until("the member's turn runs", || {
+        host.running.lock().unwrap().contains(&member.session)
+    })
+    .await;
+    let started_at = tokio::time::Instant::now();
+    let refused = hooks
+        .session_close(NativeSessionCloseInput { session: root })
+        .await
+        .unwrap_err();
+    assert!(started_at.elapsed() < std::time::Duration::from_secs(6));
+    assert!(
+        refused
+            .to_string()
+            .contains("timed out waiting for resident endings"),
+        "{refused}"
+    );
+    assert!(team(&host, root).roster.contains_key(&member.handle));
+    assert!(host.claim_of(member.session).is_some());
+    supervisor.stop(FinishCause::Shutdown).await;
+}
