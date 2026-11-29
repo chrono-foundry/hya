@@ -905,7 +905,8 @@ runtime:
   kind: native
   abi_version: 2
   library: native/libprobe.so
-  capabilities: [tools]
+  # The fixture library also registers a provider kind.
+  capabilities: [tools, providers]
 resources:
   tools:
     - {{ id: {id}, path: tools/{id}.json }}
