@@ -11,7 +11,7 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: &str) -> anyhow::Result<(
     if changes.binary_changed {
         // Run the installed binary: current_exe still refers to the old image.
         let status = tokio::process::Command::new(&changes.executable)
-            .args(["--db", db, "serve", "restart"])
+            .args(["--db", db, "server", "restart"])
             .status()
             .await
             .context("restart the daemon with the installed backend")?;

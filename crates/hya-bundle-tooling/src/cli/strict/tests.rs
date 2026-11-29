@@ -22,6 +22,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         crate::cli::Scope::User,
         true,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -34,6 +35,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
         crate::cli::Scope::User,
         true,
+        false,
         false,
     )
     .await
@@ -50,6 +52,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
         crate::cli::Scope::User,
         true,
+        false,
         false,
     )
     .await
@@ -68,6 +71,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
         crate::cli::Scope::User,
         true,
+        false,
         false,
     )
     .await
@@ -91,6 +95,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
         hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
         crate::cli::Scope::User,
         true,
+        false,
         false,
     )
     .await
@@ -121,6 +126,7 @@ async fn strict_verify_scans_either_manifest_for_secrets_in_source_and_package()
                 hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
                 crate::cli::Scope::User,
                 true,
+                false,
                 false,
             )
             .await
@@ -155,6 +161,7 @@ async fn strict_verify_rejects_empty_descriptor_in_markdown_manifest() {
                 hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
                 crate::cli::Scope::User,
                 strict,
+                false,
                 false,
             )
         };

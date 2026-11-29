@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use hya_server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
 use serde_json::{Value, json};
 
-use crate::cli_args::{RelayFlags, ServeRelayAction};
+use crate::cli_args::{RelayCommand, RelayFlags};
 use crate::db_lock::{self, DiscoveredRelay};
 
 /// Exit status of `hya serve relay …` when no server runs or an rpc fails.
@@ -130,7 +130,7 @@ pub(crate) fn restart_flags(explicit: RelayFlags, old: Option<&DiscoveredRelay>)
 pub(crate) fn print_link(link: &str) {
     eprintln!("{LINK_MARKER} {link}");
     eprintln!(
-        "hya: the relay link is a secret: anyone holding it controls this backend (rotate it with `hya serve relay rotate`)"
+        "hya: the relay link is a secret: anyone holding it controls this backend (rotate it with `hya relay rotate`)"
     );
 }
 
@@ -205,7 +205,7 @@ pub(crate) fn status_lines(status: &Value) -> Vec<String> {
     }
     if let Some(link) = text("redactedLink") {
         lines.push(format!(
-            "  link       {link}#… (secret part hidden: `hya serve relay link`)"
+            "  link       {link}#… (secret part hidden: `hya relay link`)"
         ));
     }
     if let Some(transport) = text("transport") {
@@ -237,18 +237,18 @@ pub(crate) fn status_lines(status: &Value) -> Vec<String> {
     lines
 }
 
-/// `hya serve relay …` against the running backend of `db`.
-pub(crate) async fn run(action: ServeRelayAction, db: &str) -> anyhow::Result<()> {
+/// `hya relay connect|disconnect|status|link|rotate` against the running backend of `db`.
+pub(crate) async fn run(action: RelayCommand, db: &str) -> anyhow::Result<()> {
     let url = running_url(db).await;
     let outcome = match action {
-        ServeRelayAction::Connect {
+        RelayCommand::Connect {
             proxy_url,
             transport,
-            relay_ca,
+            ca,
             ephemeral,
             json,
         } => {
-            let ca = relay_ca.as_deref().map(absolute).transpose()?;
+            let ca = ca.as_deref().map(absolute).transpose()?;
             let body = json!({
                 "proxyUrl": proxy_url,
                 "transport": transport,
@@ -271,7 +271,7 @@ pub(crate) async fn run(action: ServeRelayAction, db: &str) -> anyhow::Result<()
                     }
                 })
         }
-        ServeRelayAction::Disconnect { json } => call(
+        RelayCommand::Disconnect { json } => call(
             &url,
             reqwest::Method::POST,
             "/v2/relay/disconnect",
@@ -285,7 +285,7 @@ pub(crate) async fn run(action: ServeRelayAction, db: &str) -> anyhow::Result<()
                 println!("relay {}", state_word(&value));
             }
         }),
-        ServeRelayAction::Status { json } => {
+        RelayCommand::Status { json } => {
             call(&url, reqwest::Method::GET, "/v2/relay/status", None)
                 .await
                 .map(|value| {
@@ -298,10 +298,16 @@ pub(crate) async fn run(action: ServeRelayAction, db: &str) -> anyhow::Result<()
                     }
                 })
         }
-        ServeRelayAction::Link => call(&url, reqwest::Method::GET, "/v2/relay/link", None)
+        RelayCommand::Link { json } => call(&url, reqwest::Method::GET, "/v2/relay/link", None)
             .await
-            .map(|value| println!("{}", value["link"].as_str().unwrap_or(""))),
-        ServeRelayAction::Rotate { json } => call(
+            .map(|value| {
+                if json {
+                    println!("{value}");
+                } else {
+                    println!("{}", value["link"].as_str().unwrap_or(""));
+                }
+            }),
+        RelayCommand::Rotate { json } => call(
             &url,
             reqwest::Method::POST,
             "/v2/relay/rotate",
@@ -320,15 +326,18 @@ pub(crate) async fn run(action: ServeRelayAction, db: &str) -> anyhow::Result<()
                         );
                     }
                     None => println!(
-                        "rotated the relay key (not connected to a relay: `hya serve relay connect <url>` prints the new link)"
+                        "rotated the relay key (not connected to a relay: `hya relay connect <url>` prints the new link)"
                     ),
                 }
             }
         }),
+        RelayCommand::Proxy(_) | RelayCommand::Bridge(_) | RelayCommand::Doctor(_) => {
+            unreachable!("standalone relay tools are dispatched before serve_relay::run")
+        }
     };
     if let Err(error) = outcome {
         eprintln!(
-            "hya serve relay: {}",
+            "hya relay: {}",
             hya_server::display_text(&format!("{error:#}"))
         );
         std::process::exit(EXIT_RELAY_FAILED);

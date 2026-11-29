@@ -63,7 +63,7 @@ pub(crate) fn unroutable_message(
     reason: &str,
 ) -> String {
     format!(
-        "hya {command}: database {db} is in use by hya server pid {} at {}, and {reason}; stop it (`hya serve stop --db {db}`) or pass another --db",
+        "hya {command}: database {db} is in use by hya server pid {} at {}, and {reason}; stop it (`hya server stop --db {db}`) or pass another --db",
         server.pid, server.url
     )
 }
@@ -106,6 +106,6 @@ mod tests {
         };
         let message = unroutable_message("exec", "/d/s.db", &server, "--pure cannot apply to it");
         assert!(message.contains("pid 7 at http://127.0.0.1:5"), "{message}");
-        assert!(message.contains("hya serve stop --db /d/s.db"), "{message}");
+        assert!(message.contains("hya server stop --db /d/s.db"), "{message}");
     }
 }

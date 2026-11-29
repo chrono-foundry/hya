@@ -73,6 +73,7 @@ for line in sys.stdin:
         crate::cli::Scope::User,
         true,
         true,
+        false,
     )
     .await
     .unwrap();
@@ -86,6 +87,7 @@ for line in sys.stdin:
         crate::cli::Scope::User,
         true,
         true,
+        false,
     )
     .await
     .unwrap();
@@ -99,6 +101,7 @@ for line in sys.stdin:
         crate::cli::Scope::User,
         false,
         true,
+        false,
     )
     .await
     .unwrap_err()

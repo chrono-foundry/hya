@@ -218,7 +218,7 @@ fn daemon_dir(home: Option<std::ffi::OsString>) -> PathBuf {
 fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -> Command {
     let mut command = Command::new(&spec.exe);
     command
-        .args(["serve", "--bind", "127.0.0.1:0", "--db", &spec.db])
+        .args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
         .current_dir(dir);
     if let Some(model) = &spec.model {
         command.args(["--model", model]);

@@ -8,10 +8,35 @@ use hya_app::bundle_registry::BundleRegistryError;
 use hya_bundle::Bundle;
 use hya_server::BundleListing;
 
-use super::{Scope, hex_digest, installed_record_if_exists, project_bundles_dir, project_dir};
+use super::{Scope, ScopeFilter, hex_digest, installed_record_if_exists, project_bundles_dir, project_dir};
 use crate::admin as bundle_admin;
 
-pub(super) fn info_file(package: &Path) -> anyhow::Result<()> {
+pub(super) fn info_file(package: &Path, json: bool) -> anyhow::Result<()> {
+    if json {
+        bundle_admin::validate_package_path(package)?;
+        let inspection = bundle_admin::inspect_package(package)?;
+        let [bundle] = inspection.prepared.bundles() else {
+            anyhow::bail!("public package must contain exactly one bundle")
+        };
+        let identity = bundle.identity();
+        let value = bundle_info_json(
+            bundle,
+            "package",
+            None,
+            "public-v1",
+            "inspected",
+            false,
+            None,
+            Some(hex_digest(&inspection.source_digest)),
+            inspection.prepared.digest(),
+            inspection.prepared.bundle_schemas(&identity.id),
+            inspection.prepared.bundle_process(&identity.id),
+            inspection.prepared.bundle_apis(&identity.id),
+            inspection.prepared.bundle_permission_modes(&identity.id),
+        );
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
     print!("{}", format_info_file(package)?);
     Ok(())
 }
@@ -51,20 +76,21 @@ fn format_info_file(package: &Path) -> anyhow::Result<String> {
 }
 
 /// Every bundle across scopes as a `bundle list` row plus its search
-/// metadata ([`bundle_admin::listings`]: project bundles shadow
-/// user-installed ones by id or namespace, and first-party bundles hide
-/// behind any active user or project bundle). Shared by `list` and `search`
-/// so both always cover the same bundles.
+/// metadata ([`bundle_admin::listings`]).
 async fn catalog_entries(
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    pure: bool,
 ) -> anyhow::Result<Vec<SearchEntry>> {
+    let project_dir = (!pure).then(project_bundles_dir).flatten();
     let raw = match selection {
-        Some(selection) => {
-            bundle_admin::listings_for(project_bundles_dir().as_deref(), selection).await?
-        }
-        None => bundle_admin::listings(project_bundles_dir().as_deref()).await?,
+        Some(selection) => bundle_admin::listings_for(project_dir.as_deref(), selection).await?,
+        None => bundle_admin::listings(project_dir.as_deref()).await?,
     };
-    let mut rows = raw.into_iter().map(search_entry).collect::<Vec<_>>();
+    let mut rows = raw
+        .into_iter()
+        .map(search_entry)
+        .filter(|entry| !pure || entry.row.scope == BUILTIN_SCOPE)
+        .collect::<Vec<_>>();
     rows.sort_by(|left, right| {
         (left.row.name.as_bytes(), left.row.scope)
             .cmp(&(right.row.name.as_bytes(), right.row.scope))
@@ -74,20 +100,31 @@ async fn catalog_entries(
 
 /// Catalog entries narrowed to one scope, or all of them.
 async fn scoped_entries(
-    filter: Option<Scope>,
+    filter: Option<ScopeFilter>,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    pure: bool,
 ) -> anyhow::Result<Vec<SearchEntry>> {
-    let mut entries = catalog_entries(selection).await?;
+    let mut entries = catalog_entries(selection, pure).await?;
     entries.retain(|entry| filter.is_none_or(|scope| entry.row.scope == scope.as_str()));
     Ok(entries)
 }
 
 pub(super) async fn list(
-    filter: Option<Scope>,
+    filter: Option<ScopeFilter>,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    pure: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter, selection).await?;
-    print_list_rows(entries.iter().map(|entry| &entry.row));
+    let entries = scoped_entries(filter, selection, pure).await?;
+    if json {
+        let rows: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| entry.row.to_json())
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        print_list_rows(entries.iter().map(|entry| &entry.row));
+    }
     Ok(())
 }
 
@@ -95,9 +132,6 @@ pub(super) async fn list(
 /// first-party bundles).
 const BUILTIN_SCOPE: &str = "builtin";
 
-/// One listed bundle as a CLI row plus its lowercased search metadata: the
-/// bundle id and every agent, skill, and tool id it declares. An unreadable
-/// registry row keeps only its id and version.
 fn search_entry(listing: BundleListing) -> SearchEntry {
     let components = &listing.components;
     let mut haystack = listing.id.to_lowercase();
@@ -152,6 +186,19 @@ struct BundleListRow {
     scope: &'static str,
 }
 
+impl BundleListRow {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "version": self.version,
+            "agents": self.agents,
+            "state": self.state,
+            "kind": self.kind,
+            "scope": self.scope,
+        })
+    }
+}
+
 /// One searchable catalog entry: the lowercased metadata a query matches
 /// against and the `bundle list` row printed when it matches.
 struct SearchEntry {
@@ -159,7 +206,6 @@ struct SearchEntry {
     row: BundleListRow,
 }
 
-/// Print the `bundle list` header plus one line per row.
 fn print_list_rows<'a>(rows: impl Iterator<Item = &'a BundleListRow>) {
     print!("{}", format_list_rows(rows));
 }
@@ -196,19 +242,27 @@ fn filter_search_entries<'a>(
     }
 }
 
-/// Search every scope (or one, with `--user`/`--project`): a
-/// case-insensitive substring query over bundle ids, agent ids, and skill ids
-/// prints matching bundles as `bundle list` rows, with the same scope and
-/// state `list` reports. When no metadata matches — a query naming a
-/// subcommand like `schema` rather than bundle metadata — every bundle in the
-/// searched scope prints instead and the fallback is explained on stderr.
 pub(super) async fn search(
     query: &str,
-    filter: Option<Scope>,
+    filter: Option<ScopeFilter>,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    pure: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter, selection).await?;
+    let entries = scoped_entries(filter, selection, pure).await?;
     let (rows, fallback) = filter_search_entries(&entries, query)?;
+    if json {
+        let json_rows: Vec<serde_json::Value> = rows.iter().map(|row| row.to_json()).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "query": query,
+                "fallback": fallback,
+                "bundles": json_rows,
+            }))?
+        );
+        return Ok(());
+    }
     if fallback {
         eprintln!("hya: no bundle metadata matched `{query}`; listing every bundle instead");
     }
@@ -216,7 +270,11 @@ pub(super) async fn search(
     Ok(())
 }
 
-pub(super) async fn info(bundle_id: &str, filter: Option<Scope>) -> anyhow::Result<()> {
+pub(super) async fn info(
+    bundle_id: &str,
+    filter: Option<ScopeFilter>,
+    json: bool,
+) -> anyhow::Result<()> {
     let not_found = || -> anyhow::Error {
         BundleRegistryError::BundleNotFound {
             bundle_id: bundle_id.to_string(),
@@ -224,47 +282,34 @@ pub(super) async fn info(bundle_id: &str, filter: Option<Scope>) -> anyhow::Resu
         .into()
     };
     match filter {
-        Some(Scope::User) => {
-            return if info_installed(bundle_id).await? {
+        Some(ScopeFilter::Builtin) => {
+            if info_preset(bundle_id, json)? {
+                return Ok(());
+            }
+            return info_first_party(bundle_id, json);
+        }
+        Some(ScopeFilter::User) => {
+            return if info_installed(bundle_id, json).await? {
                 Ok(())
             } else {
                 Err(not_found())
             };
         }
-        Some(Scope::Project) => {
+        Some(ScopeFilter::Project) => {
             let bundle = bundle_admin::project_bundle(&project_dir()?, bundle_id)?;
-            info_project(&bundle);
+            info_project(&bundle, json)?;
             return Ok(());
         }
         None => {}
     }
-    if let Some(preset) = hya_app::trusted_preset_inventory()
-        .context("decode trusted presets")?
-        .into_iter()
-        .find(|preset| preset.id == bundle_id)
-    {
-        println!("name={}", preset.id);
-        println!("version={}", preset.version);
-        println!("origin=preset");
-        println!("scope={BUILTIN_SCOPE}");
-        println!("state=active");
-        println!("immutable={}", preset.immutable);
-        println!("installable={}", preset.installable);
-        println!("prepared_digest={}", preset.digest);
-        println!("kind={}", preset.kind);
-        for agent in preset.agent_ids {
-            println!("agent={agent}");
-        }
-        for resource in preset.resource_ids {
-            println!("resource={resource}");
-        }
+    if info_preset(bundle_id, json)? {
         return Ok(());
     }
     if let Ok(bundle) = find_project_bundle(&project_dir()?, bundle_id) {
-        info_project(&bundle);
+        info_project(&bundle, json)?;
         return Ok(());
     }
-    if info_installed(bundle_id).await? {
+    if info_installed(bundle_id, json).await? {
         return Ok(());
     }
     if hya_app::first_party_catalogs()
@@ -277,20 +322,83 @@ pub(super) async fn info(bundle_id: &str, filter: Option<Scope>) -> anyhow::Resu
                 .any(|bundle| bundle.identity().id == bundle_id)
         })
     {
-        return info_first_party(bundle_id);
+        return info_first_party(bundle_id, json);
     }
     Err(not_found())
 }
 
-/// Print a user-installed bundle; `false` when the registry has no such id.
-async fn info_installed(bundle_id: &str) -> anyhow::Result<bool> {
+fn info_preset(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
+    let Some(preset) = hya_app::trusted_preset_inventory()
+        .context("decode trusted presets")?
+        .into_iter()
+        .find(|preset| preset.id == bundle_id)
+    else {
+        return Ok(false);
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": preset.id,
+                "version": preset.version,
+                "origin": "preset",
+                "scope": BUILTIN_SCOPE,
+                "state": "active",
+                "immutable": preset.immutable,
+                "installable": preset.installable,
+                "prepared_digest": preset.digest,
+                "kind": preset.kind,
+                "agents": preset.agent_ids,
+                "resources": preset.resource_ids,
+            }))?
+        );
+        return Ok(true);
+    }
+    println!("name={}", preset.id);
+    println!("version={}", preset.version);
+    println!("origin=preset");
+    println!("scope={BUILTIN_SCOPE}");
+    println!("state=active");
+    println!("immutable={}", preset.immutable);
+    println!("installable={}", preset.installable);
+    println!("prepared_digest={}", preset.digest);
+    println!("kind={}", preset.kind);
+    for agent in preset.agent_ids {
+        println!("agent={agent}");
+    }
+    for resource in preset.resource_ids {
+        println!("resource={resource}");
+    }
+    Ok(true)
+}
+
+async fn info_installed(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
     let Some((loaded, enabled)) = installed_record_if_exists(bundle_id).await? else {
         return Ok(false);
     };
     let record = &loaded.record;
     let prepared = &loaded.prepared;
     let bundle = &prepared.bundles()[0];
-
+    let state = if enabled { "active" } else { "disabled" };
+    if json {
+        let value = bundle_info_json(
+            bundle,
+            "installed",
+            Some("user"),
+            "public-v1",
+            state,
+            false,
+            None,
+            Some(hex_digest(&record.source_digest)),
+            &record.prepared_digest,
+            prepared.bundle_schemas(bundle_id),
+            prepared.bundle_process(bundle_id),
+            prepared.bundle_apis(bundle_id),
+            prepared.bundle_permission_modes(bundle_id),
+        );
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(true);
+    }
     let identity = bundle.identity();
     println!("name={}", identity.id);
     println!("version={}", identity.version);
@@ -298,7 +406,7 @@ async fn info_installed(bundle_id: &str) -> anyhow::Result<bool> {
     println!("origin=installed");
     println!("scope=user");
     println!("format=public-v1");
-    println!("state={}", if enabled { "active" } else { "disabled" });
+    println!("state={state}");
     println!("immutable=false");
     println!("source_digest={}", hex_digest(&record.source_digest));
     println!("prepared_digest={}", record.prepared_digest);
@@ -313,11 +421,29 @@ async fn info_installed(bundle_id: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Print a project bundle read from its source directory.
-fn info_project(bundle: &ProjectBundle) {
+fn info_project(bundle: &ProjectBundle, json: bool) -> anyhow::Result<()> {
     let prepared = bundle.prepared();
     let prepared_bundle = bundle.bundle();
     let identity = prepared_bundle.identity();
+    if json {
+        let value = bundle_info_json(
+            prepared_bundle,
+            "project",
+            Some("project"),
+            "source",
+            "active",
+            false,
+            Some(bundle.dir().display().to_string()),
+            None,
+            prepared.digest(),
+            prepared.bundle_schemas(&identity.id),
+            prepared.bundle_process(&identity.id),
+            prepared.bundle_apis(&identity.id),
+            prepared.bundle_permission_modes(&identity.id),
+        );
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
     println!("name={}", identity.id);
     println!("version={}", identity.version);
     println!("publisher={}", identity.publisher);
@@ -336,10 +462,10 @@ fn info_project(bundle: &ProjectBundle) {
         prepared.bundle_apis(&identity.id),
         prepared.bundle_permission_modes(&identity.id),
     );
+    Ok(())
 }
 
-/// Print metadata for the immutable first-party bundles.
-fn info_first_party(bundle_id: &str) -> anyhow::Result<()> {
+fn info_first_party(bundle_id: &str, json: bool) -> anyhow::Result<()> {
     let catalogs = hya_app::first_party_catalogs().context("load first-party bundles")?;
     for prepared in &catalogs {
         let [bundle] = prepared.bundles() else {
@@ -349,6 +475,25 @@ fn info_first_party(bundle_id: &str) -> anyhow::Result<()> {
             continue;
         }
         let identity = bundle.identity();
+        if json {
+            let value = bundle_info_json(
+                bundle,
+                "first-party",
+                Some(BUILTIN_SCOPE),
+                &format!("prepared-v{}", bundle.format_version),
+                "active",
+                true,
+                None,
+                None,
+                prepared.digest(),
+                prepared.bundle_schemas(&identity.id),
+                prepared.bundle_process(&identity.id),
+                prepared.bundle_apis(&identity.id),
+                prepared.bundle_permission_modes(&identity.id),
+            );
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            return Ok(());
+        }
         println!("name={}", identity.id);
         println!("version={}", identity.version);
         println!("publisher={}", identity.publisher);
@@ -374,9 +519,59 @@ fn info_first_party(bundle_id: &str) -> anyhow::Result<()> {
     .into())
 }
 
-/// Print the static metadata of one prepared bundle, including its declared
-/// schemas, optional `extensions.process` declaration, API endpoints, and
-/// mcp entries. The declaration lines print only when non-empty.
+#[allow(clippy::too_many_arguments)]
+fn bundle_info_json(
+    bundle: &Bundle,
+    origin: &str,
+    scope: Option<&str>,
+    format: &str,
+    state: &str,
+    immutable: bool,
+    path: Option<String>,
+    source_digest: Option<String>,
+    prepared_digest: &str,
+    schemas: &[hya_bundle::PreparedSchema],
+    process: Option<&hya_bundle::PreparedProcessExtension>,
+    apis: &[hya_bundle::PreparedApi],
+    permission_modes: &[hya_bundle::PreparedPermissionMode],
+) -> serde_json::Value {
+    let identity = bundle.identity();
+    serde_json::json!({
+        "name": identity.id,
+        "version": identity.version,
+        "publisher": identity.publisher,
+        "origin": origin,
+        "scope": scope,
+        "format": format,
+        "path": path,
+        "state": state,
+        "immutable": immutable,
+        "source_digest": source_digest,
+        "prepared_digest": prepared_digest,
+        "kind": bundle.kind().as_str(),
+        "agents": bundle.agents().iter().map(|a| &a.id).collect::<Vec<_>>(),
+        "skills": bundle.skills().iter().map(|s| &s.stable_id).collect::<Vec<_>>(),
+        "commands": bundle.commands().iter().map(|c| &c.stable_id).collect::<Vec<_>>(),
+        "tools": bundle.tools().iter().map(|t| &t.stable_id).collect::<Vec<_>>(),
+        "mcp": bundle.mcp().iter().map(|m| &m.stable_id).collect::<Vec<_>>(),
+        "hooks": bundle.hooks().iter().map(|h| &h.stable_id).collect::<Vec<_>>(),
+        "extensions": bundle.extensions().iter().map(|e| &e.stable_id).collect::<Vec<_>>(),
+        "schemas": schemas.iter().map(|s| serde_json::json!({
+            "scheme": s.scheme, "tool": s.tool, "writable": s.writable
+        })).collect::<Vec<_>>(),
+        "process": process.map(|p| serde_json::json!({
+            "kind": p.kind.as_str(), "command": p.command
+        })),
+        "apis": apis.iter().map(|a| serde_json::json!({
+            "id": a.id, "method": a.method.to_string(), "scope": a.scope.to_string(),
+            "path": a.path.as_str(), "description": a.description
+        })).collect::<Vec<_>>(),
+        "permission_modes": permission_modes.iter().map(|m| serde_json::json!({
+            "id": m.id, "title": m.title, "description": m.description
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn print_static_info(
     bundle: &Bundle,
     separator: &str,
@@ -447,9 +642,6 @@ fn write_static_info(
             command = process.command.join(" ")
         );
     }
-    // One line per endpoint: `api=<METHOD> <scope> <path> id=<id>` plus the
-    // optional schema paths and (last, since it may contain spaces) the
-    // description.
     for api in apis {
         let mut line = format!(
             "api{separator}{method} {scope} {path} id={id}",
@@ -469,8 +661,6 @@ fn write_static_info(
         }
         let _ = writeln!(out, "{line}");
     }
-    // One line per mode: `permission_mode=<bundle-id>/<id> title=<title>`
-    // plus (last, since it may contain spaces) the description.
     for mode in permission_modes {
         let mut line = format!(
             "permission_mode{separator}{bundle}/{id} title={title}",

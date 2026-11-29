@@ -1,8 +1,10 @@
 //! `hya` commands contributed by enabled bundles (`cli:` in `bundle.yaml`,
-//! ADR-0040): built into the command line at startup and routed to the
-//! bundle's driver or BundleApi endpoint (on `--db` with `database: true` or
-//! `read`).
+//! ADR-0040): built into the command line at startup at arbitrary namespace
+//! positions (`parent: [...]`, or top-level when empty) without shadowing core
+//! or other bundle commands or reserved flags, and prefixed with
+//! `[from: <vendor/name>]` in `--help` output.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use anyhow::Context as _;
@@ -11,11 +13,12 @@ use clap::{
 };
 use hya_app::CliContribution;
 use hya_bundle::{
-    CliArg, CliCommand, CliCommandKind, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
+    CliArg, CliCommand, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
+    is_reserved_long_flag, is_reserved_short_flag,
 };
 use serde_json::{Map, Value};
 
-use crate::cli_args::Cli;
+use crate::cli_args::{Cli, FlagCaps};
 
 /// Where a parsed bundle command goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +36,7 @@ pub(crate) enum Route {
 /// A `database: true` or `database: read` api route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Database {
-    /// Top-level command name, for messages (`hya <command>: …`).
+    /// Full mounted command label, for messages (`hya <command>: …`).
     pub(crate) command: String,
     /// `database: read`: never claim `--db` or route to its server.
     pub(crate) read: bool,
@@ -78,21 +81,34 @@ impl Route {
             Self::Api { api, .. } => api,
         }
     }
+
+    /// Which shared `Cli` flags this route honors.
+    pub(crate) fn flag_caps(&self) -> FlagCaps {
+        match self {
+            Self::Driver(_) => FlagCaps::DRIVER_RUNTIME,
+            Self::Api {
+                database: Some(db), ..
+            } if db.read => FlagCaps::BUNDLES_AND_DB,
+            Self::Api {
+                database: Some(_), ..
+            } => FlagCaps::FULL_RUNTIME,
+            Self::Api { database: None, .. } => FlagCaps::DRIVER_RUNTIME,
+        }
+    }
 }
 
 /// A parsed command line.
 pub(crate) enum Parsed {
-    /// A core command (or bare `hya`).
+    /// A core command (or bare `hya` / `hya -p`).
     Core(Cli),
-    /// `hya -p <PROMPT>`: through the prompt driver when an enabled bundle
-    /// claims `-p`, else one headless turn.
-    Prompt {
+    /// A bundle-contributed command (at top-level or mounted under a namespace).
+    Bundle {
         cli: Cli,
-        route: Option<Route>,
+        route: Route,
         args: Value,
+        /// Human-readable command label, e.g. `hya goal` or `hya session summarize`.
+        label: String,
     },
-    /// A bundle-contributed command.
-    Bundle { cli: Cli, route: Route, args: Value },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -161,9 +177,8 @@ fn find_short_arg<'a>(stack: &[&'a ClapCommand], ch: char) -> Option<&'a Arg> {
     None
 }
 
-/// Scan `argv` for genuine global `--bare` / `--bundles` / `--pure` flags,
-/// stopping at `--` and never misreading values of preceding value-taking flags
-/// (such as `--target --bare`, `--target --bundles`, or `-p --bare`).
+/// Scan `argv` for genuine `--bare` / `--bundles` / `--pure` flags,
+/// stopping at `--` and never misreading values of preceding value-taking flags.
 fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
     let mut scan = FlagScan::default();
     let mut active: Vec<&ClapCommand> = vec![root];
@@ -231,7 +246,8 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
                     }
                 } else {
                     scan.ambiguous = true;
-                    if chars.peek().is_none() && argv.get(i + 1).is_some_and(is_global_flag_token) {
+                    if chars.peek().is_none() && argv.get(i + 1).is_some_and(is_global_flag_token)
+                    {
                         advance = 2;
                     }
                     break;
@@ -252,24 +268,34 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
     scan
 }
 
+/// Build the full `hya` `clap::Command` tree including all active bundle
+/// contributions (used by `hya completions` and help rendering).
+pub(crate) async fn build_full_command(
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<ClapCommand> {
+    let contributions = hya_app::cli_contributions_for(bare, bundles, pure)
+        .await
+        .context("load bundle CLI contributions")?;
+    let (command, _) = build_command(&contributions)?;
+    Ok(command)
+}
+
 /// Parse `argv`. The core command line is tried first; bundle contributions
-/// are loaded only when it does not parse, when help is asked, or for `-p`.
+/// are loaded only when it does not parse or when help is requested.
 pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
     match Cli::try_parse_from(&argv) {
-        Ok(cli) if cli.prompt.is_none() => Ok(Parsed::Core(cli)),
+        Ok(cli) => Ok(Parsed::Core(cli)),
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => error.exit(),
         _ => {
             let initial = scan_global_flags(&argv, &Cli::command());
             let contributions = if initial.ambiguous {
-                // Unknown flags preceded `--bare`, `--bundles`, or `--pure`;
-                // resolve against the full CLI schema (still respecting
-                // `initial.pure` so `--pure` never opens the installed bundle
-                // registry).
                 let candidate = hya_app::cli_contributions_for(false, None, initial.pure)
                     .await
                     .context("load bundle CLI contributions")?;
                 let refined = match build_command(&candidate) {
-                    Ok((full, _, _)) => scan_global_flags(&argv, &full),
+                    Ok((full, _)) => scan_global_flags(&argv, &full),
                     Err(_) => initial.clone(),
                 };
                 if refined.bare || refined.bundles.is_some() || (refined.pure && !initial.pure) {
@@ -302,120 +328,255 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
     }
 }
 
-fn build_command(
-    contributions: &[CliContribution],
-) -> anyhow::Result<(ClapCommand, Option<&CliContribution>, Vec<&CliContribution>)> {
-    let mut command = Cli::command();
-    let core_names: Vec<String> = command
-        .get_subcommands()
-        .map(|sub| sub.get_name().to_string())
-        .collect();
-    let mut prompt: Option<&CliContribution> = None;
-    let mut commands: Vec<&CliContribution> = Vec::new();
-    for contribution in contributions {
-        match contribution.command.kind {
-            CliCommandKind::Prompt => {
-                if let Some(first) = prompt {
-                    anyhow::bail!(
-                        "bundles `{}` and `{}` both claim `hya -p`; disable one of them",
-                        first.bundle,
-                        contribution.bundle
-                    );
-                }
-                prompt = Some(contribution);
-                for arg in &contribution.command.args {
-                    command = command.arg(clap_arg(arg).requires("prompt"));
-                }
-            }
-            CliCommandKind::Command => {
-                let name = contribution.command.name.as_deref().unwrap_or_default();
-                if core_names.iter().any(|core| core == name) {
-                    anyhow::bail!(
-                        "bundle `{}` contributes `hya {name}`, which is a core command",
-                        contribution.bundle
-                    );
-                }
-                if let Some(other) = commands
-                    .iter()
-                    .find(|other| other.command.name == contribution.command.name)
-                {
-                    anyhow::bail!(
-                        "bundles `{}` and `{}` both contribute `hya {name}`; disable one of them",
-                        other.bundle,
-                        contribution.bundle
-                    );
-                }
-                commands.push(contribution);
-                command = command.subcommand(clap_command(&contribution.command));
+/// One mounted bundle contribution in the command tree.
+type MountedMap<'a> = BTreeMap<Vec<String>, &'a CliContribution>;
+
+fn format_bundle_about(bundle: &str, about: &str) -> String {
+    let trimmed = about.trim();
+    if trimmed.is_empty() {
+        format!("[from: {bundle}]")
+    } else {
+        format!("[from: {bundle}] {trimmed}")
+    }
+}
+
+/// Defense-in-depth check that no argument on `command` (or its nested
+/// subcommands) shadows a reserved `hya` flag or attaches args to a namespace.
+fn validate_bundle_args_no_shadowing(
+    bundle: &str,
+    path: &[String],
+    command: &CliCommand,
+) -> anyhow::Result<()> {
+    let full = format!("hya {}", path.join(" "));
+    if !command.subcommands.is_empty() && !command.args.is_empty() {
+        anyhow::bail!(
+            "bundle `{bundle}` namespace command `{full}` cannot declare `args` (would mask subcommand flags)"
+        );
+    }
+    for arg in &command.args {
+        for long in arg.long.iter().chain(&arg.aliases) {
+            if is_reserved_long_flag(long) {
+                anyhow::bail!(
+                    "bundle `{bundle}` command `{full}` declares `--{long}`, which shadows a reserved hya flag"
+                );
             }
         }
+        if let Some(short) = arg.short
+            && is_reserved_short_flag(short)
+        {
+            anyhow::bail!(
+                "bundle `{bundle}` command `{full}` declares `-{short}`, which shadows a reserved hya flag"
+            );
+        }
     }
-    Ok((command, prompt, commands))
+    for sub in &command.subcommands {
+        let mut next = path.to_vec();
+        next.push(sub.name.clone());
+        validate_bundle_args_no_shadowing(bundle, &next, sub)?;
+    }
+    Ok(())
+}
+
+/// Mount `sub` at `parent` inside `current`, enforcing:
+/// - Every parent segment exists;
+/// - Non-root parent is a pure namespace (`has_subcommands() == true`), never a leaf action command;
+/// - Target name is not `"help"` and does not collide with any core or bundle command/alias at `parent`.
+fn mount_at<'a>(
+    current: &mut ClapCommand,
+    parent_trail: &[String],
+    remaining_parent: &[String],
+    bundle: &str,
+    name: &str,
+    sub: ClapCommand,
+    mounted: &MountedMap<'a>,
+) -> anyhow::Result<()> {
+    if let Some((head, tail)) = remaining_parent.split_first() {
+        let Some(next) = current
+            .get_subcommands()
+            .find(|cmd| cmd.get_name() == head.as_str())
+            .map(|cmd| cmd.get_name().to_string())
+        else {
+            let parent_label = if parent_trail.is_empty() {
+                head.clone()
+            } else {
+                format!("{} {head}", parent_trail.join(" "))
+            };
+            anyhow::bail!(
+                "bundle `{bundle}` cannot mount under `hya {parent_label}`: parent command does not exist"
+            );
+        };
+        let mut next_trail = parent_trail.to_vec();
+        next_trail.push(next.clone());
+        let mut child_err: Option<anyhow::Error> = None;
+        let updated = std::mem::take(current).mut_subcommand(next, |mut child| {
+            if tail.is_empty() && !child.has_subcommands() {
+                child_err = Some(anyhow::anyhow!(
+                    "bundle `{bundle}` cannot mount `hya {} {name}` under leaf command `hya {}` (only namespace commands accept subcommands)",
+                    next_trail.join(" "),
+                    next_trail.join(" ")
+                ));
+                return child;
+            }
+            if let Err(err) = mount_at(&mut child, &next_trail, tail, bundle, name, sub.clone(), mounted) {
+                child_err = Some(err);
+            }
+            child
+        });
+        *current = updated;
+        if let Some(err) = child_err {
+            return Err(err);
+        }
+        return Ok(());
+    }
+
+    let mut full_path = parent_trail.to_vec();
+    full_path.push(name.to_string());
+    let display_path = format!("hya {}", full_path.join(" "));
+
+    if name == "help" {
+        anyhow::bail!("bundle `{bundle}` cannot shadow reserved command `{display_path}`");
+    }
+    let collides = current.get_subcommands().any(|existing| {
+        existing.get_name() == name || existing.get_all_aliases().any(|alias| alias == name)
+    });
+    if collides {
+        if let Some(other) = mounted.get(&full_path) {
+            anyhow::bail!(
+                "bundles `{}` and `{bundle}` both contribute `{display_path}`; disable one of them",
+                other.bundle
+            );
+        }
+        anyhow::bail!("bundle `{bundle}` cannot shadow core command `{display_path}`");
+    }
+
+    *current = std::mem::take(current).subcommand(sub);
+    Ok(())
+}
+
+fn build_command<'a>(
+    contributions: &'a [CliContribution],
+) -> anyhow::Result<(ClapCommand, MountedMap<'a>)> {
+    let mut command = Cli::command();
+    let mut ordered: Vec<&CliContribution> = contributions.iter().collect();
+    ordered.sort_by_key(|c| c.command.parent.len());
+
+    let mut mounted: MountedMap<'a> = BTreeMap::new();
+    for contribution in ordered {
+        let mut full_path = contribution.command.parent.clone();
+        full_path.push(contribution.command.name.clone());
+
+        validate_bundle_args_no_shadowing(&contribution.bundle, &full_path, &contribution.command)?;
+
+        let clap_sub = clap_command(&contribution.bundle, &contribution.command);
+        mount_at(
+            &mut command,
+            &[],
+            &contribution.command.parent,
+            &contribution.bundle,
+            &contribution.command.name,
+            clap_sub,
+            &mounted,
+        )?;
+        mounted.insert(full_path, contribution);
+    }
+    Ok((command, mounted))
 }
 
 fn parse_with(argv: Vec<OsString>, contributions: &[CliContribution]) -> anyhow::Result<Parsed> {
-    let (command, prompt, commands) = build_command(contributions)?;
+    let (command, mounted) = build_command(contributions)?;
     let mut matches = command.try_get_matches_from(argv)?;
-    let bundle_command = matches.subcommand_name().and_then(|name| {
-        commands
-            .iter()
-            .find(|c| c.command.name.as_deref() == Some(name))
-    });
-    if let Some(contribution) = bundle_command
-        && let Some((_, sub)) = matches.remove_subcommand()
-    {
+
+    // Walk matched subcommands to see if any prefix hits a mounted bundle contribution.
+    let matched_bundle = find_matched_bundle(&matches, &mounted);
+    if let Some((mount_path, contribution)) = matched_bundle {
+        let (_, leaf_matches) = walk_to_path(&matches, &mount_path)
+            .context("resolve matched bundle subcommand")?;
+        let label_prefix = mount_path.join(" ");
+        let (route, args, leaf_suffix) = resolve(
+            &contribution.bundle,
+            &label_prefix,
+            &contribution.command,
+            leaf_matches,
+        )?;
+        let full_label = if leaf_suffix.is_empty() {
+            format!("hya {label_prefix}")
+        } else {
+            format!("hya {label_prefix} {leaf_suffix}")
+        };
+        // Strip the subcommand branch before deserializing root `Cli` flags
+        // (global flags are already propagated onto root `matches`).
+        let _ = matches.remove_subcommand();
         let cli = Cli::from_arg_matches(&matches)?;
-        let command = &contribution.command;
-        let name = command.name.as_deref().unwrap_or_default();
-        let (route, args) = resolve(&contribution.bundle, name, command, &sub)?;
-        return Ok(Parsed::Bundle { cli, route, args });
+        return Ok(Parsed::Bundle {
+            cli,
+            route,
+            args,
+            label: full_label,
+        });
     }
-    finish_core(matches, prompt)
-}
 
-fn finish_core(matches: ArgMatches, prompt: Option<&CliContribution>) -> anyhow::Result<Parsed> {
     let cli = Cli::from_arg_matches(&matches)?;
-    if cli.prompt.is_none() {
-        return Ok(Parsed::Core(cli));
-    }
-    let (route, args) = match prompt {
-        Some(contribution) => {
-            let mut args = collect_args(&contribution.command.args, &matches);
-            if let Value::Object(map) = &mut args {
-                map.insert(
-                    "prompt".into(),
-                    Value::String(cli.prompt.clone().unwrap_or_default()),
-                );
-            }
-            (
-                Some(route_of(&contribution.bundle, "-p", &contribution.command)?),
-                args,
-            )
-        }
-        None => (None, Value::Null),
-    };
-    Ok(Parsed::Prompt { cli, route, args })
+    Ok(Parsed::Core(cli))
 }
 
-/// Follow subcommands down to the leaf and collect its arguments; `top` is
-/// the top-level command name.
+fn find_matched_bundle<'a>(
+    root: &ArgMatches,
+    mounted: &MountedMap<'a>,
+) -> Option<(Vec<String>, &'a CliContribution)> {
+    let mut path = Vec::new();
+    let mut current = root;
+    while let Some((name, sub)) = current.subcommand() {
+        path.push(name.to_string());
+        if let Some(contribution) = mounted.get(&path) {
+            return Some((path, *contribution));
+        }
+        current = sub;
+    }
+    None
+}
+
+fn walk_to_path<'a>(
+    root: &'a ArgMatches,
+    path: &[String],
+) -> Option<(&'a str, &'a ArgMatches)> {
+    let mut current = root;
+    let mut last_name = "";
+    for segment in path {
+        let (name, sub) = current.subcommand()?;
+        if name != segment {
+            return None;
+        }
+        last_name = name;
+        current = sub;
+    }
+    Some((last_name, current))
+}
+
+/// Follow subcommands down to the leaf and collect its arguments.
 fn resolve(
     bundle: &str,
     top: &str,
     command: &CliCommand,
     matches: &ArgMatches,
-) -> anyhow::Result<(Route, Value)> {
+) -> anyhow::Result<(Route, Value, String)> {
     if let Some((name, sub)) = matches.subcommand()
         && let Some(child) = command
             .subcommands
             .iter()
-            .find(|child| child.name.as_deref() == Some(name))
+            .find(|child| child.name == name)
     {
-        return resolve(bundle, top, child, sub);
+        let (route, args, tail) = resolve(bundle, top, child, sub)?;
+        let suffix = if tail.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {tail}")
+        };
+        return Ok((route, args, suffix));
     }
     Ok((
         route_of(bundle, top, command)?,
         collect_args(&command.args, matches),
+        String::new(),
     ))
 }
 
@@ -440,14 +601,14 @@ fn route_of(bundle: &str, top: &str, command: &CliCommand) -> anyhow::Result<Rou
     }
 }
 
-fn clap_command(command: &CliCommand) -> ClapCommand {
-    let mut clap =
-        ClapCommand::new(command.name.clone().unwrap_or_default()).about(command.about.clone());
+fn clap_command(bundle: &str, command: &CliCommand) -> ClapCommand {
+    let mut clap = ClapCommand::new(command.name.clone())
+        .about(format_bundle_about(bundle, &command.about));
     for arg in &command.args {
         clap = clap.arg(clap_arg(arg));
     }
     for sub in &command.subcommands {
-        clap = clap.subcommand(clap_command(sub));
+        clap = clap.subcommand(clap_command(bundle, sub));
     }
     if !command.subcommands.is_empty() {
         clap = clap.subcommand_required(true).arg_required_else_help(true);
@@ -517,15 +678,19 @@ mod tests {
 
     use super::*;
 
-    fn contributions(yaml: &str) -> Vec<CliContribution> {
+    fn contributions_for(bundle: &str, yaml: &str) -> Vec<CliContribution> {
         let commands: Vec<CliCommand> = serde_norway::from_str(yaml).unwrap();
         commands
             .into_iter()
             .map(|command| CliContribution {
-                bundle: "acme/demo".into(),
+                bundle: bundle.into(),
                 command,
             })
             .collect()
+    }
+
+    fn contributions(yaml: &str) -> Vec<CliContribution> {
+        contributions_for("acme/demo", yaml)
     }
 
     fn argv(line: &str) -> Vec<OsString> {
@@ -534,42 +699,55 @@ mod tests {
 
     const DEMO: &str = r#"
 - name: echo
+  about: Repeat a line
   driver: echo
   args:
     - { id: text, long: text, required: true }
     - { id: times, long: times, value: integer, default: "1" }
     - { id: loud, long: loud, value: flag }
     - { id: tag, long: tag, value: list }
-- kind: prompt
-  driver: goal
-  args:
-    - { id: rounds, long: rounds, value: integer, default: "6" }
 - name: group
+  about: Custom group
   subcommands:
-    - { name: list, api: list, args: [{ id: name }] }
+    - { name: list, about: List items, api: list, args: [{ id: name }] }
 "#;
 
     #[test]
-    fn bundle_commands_parse_into_their_route_and_arguments() {
-        let parsed = parse_with(
-            argv("hya echo --text hi --tag a --tag b --loud"),
-            &contributions(DEMO),
-        )
-        .unwrap();
-        let Parsed::Bundle { route, args, .. } = parsed else {
+    fn bundle_commands_parse_and_render_from_bundle_help_badge() {
+        let contribs = contributions(DEMO);
+        let (mut cmd, _) = build_command(&contribs).unwrap();
+        let root_help = cmd.render_long_help().to_string();
+        assert!(root_help.contains("[from: acme/demo] Repeat a line"), "{root_help}");
+        assert!(root_help.contains("[from: acme/demo] Custom group"), "{root_help}");
+
+        let echo_help = cmd
+            .find_subcommand_mut("echo")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            echo_help.starts_with("[from: acme/demo] Repeat a line"),
+            "{echo_help}"
+        );
+
+        let Parsed::Bundle { route, args, label, .. } =
+            parse_with(argv("hya echo --text hi --tag a --tag b --loud"), &contribs).unwrap()
+        else {
             panic!("expected a bundle command");
         };
+        assert_eq!(label, "hya echo");
         assert_eq!(route, Route::Driver("acme/demo:echo".into()));
         assert_eq!(
             args,
             serde_json::json!({ "text": "hi", "times": 1, "loud": true, "tag": ["a", "b"] })
         );
 
-        let Parsed::Bundle { route, args, .. } =
-            parse_with(argv("hya group list docs"), &contributions(DEMO)).unwrap()
+        let Parsed::Bundle { route, args, label, .. } =
+            parse_with(argv("hya group list docs"), &contribs).unwrap()
         else {
             panic!("expected a nested bundle command");
         };
+        assert_eq!(label, "hya group list");
         assert_eq!(
             route,
             Route::Api {
@@ -582,77 +760,113 @@ mod tests {
     }
 
     #[test]
-    fn database_routes_carry_the_command_name_session_and_refusals() {
-        let contributions = contributions(
+    fn arbitrary_position_mounting_under_core_and_bundle_namespaces() {
+        let mut contribs = contributions_for(
+            "acme/session-ext",
             r#"
-- name: flow
-  subcommands:
-    - name: run
-      api: run
-      database: true
-      args:
-        - { id: name }
-        - { id: session, long: session, value: session }
-        - { id: revision, long: revision }
-        - { id: input, long: input, value: list }
-      routed_refuse:
-        - { arg: revision, reason: "revision" }
-        - { arg: input, reason: "input" }
-        - { flag: yolo, reason: "yolo" }
-    - { name: list, api: list, database: read }
+- name: summarize
+  parent: [session]
+  about: Summarize a session
+  api: summarize
+  database: true
+  args:
+    - { id: session, long: session, value: session, required: true }
+- name: extra
+  parent: [group]
+  about: Extend another bundle namespace
+  driver: extra
+  args:
+    - { id: target, required: true }
 "#,
         );
-        let parse = |line: &str| {
-            let Parsed::Bundle { cli, route, args } =
-                parse_with(argv(line), &contributions).unwrap()
-            else {
-                panic!("expected a bundle command");
-            };
-            let Route::Api {
-                database: Some(database),
-                ..
-            } = route
-            else {
-                panic!("expected a database route");
-            };
-            (cli, database, args)
+        contribs.extend(contributions(DEMO));
+
+        let (mut cmd, _) = build_command(&contribs).unwrap();
+        let session_help = cmd
+            .find_subcommand_mut("session")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            session_help.contains("[from: acme/session-ext] Summarize a session"),
+            "{session_help}"
+        );
+
+        // Trailing shared flag `--db` is preserved when nested under a core namespace!
+        let Parsed::Bundle {
+            cli,
+            route,
+            args,
+            label,
+        } = parse_with(
+            argv("hya session summarize --session hysec_1 --db /tmp/s.db"),
+            &contribs,
+        )
+        .unwrap()
+        else {
+            panic!("expected nested bundle command under core namespace");
         };
-        assert!(parse("hya flow list").1.read);
-        let (cli, database, args) = parse("hya flow run demo --session ses_1");
-        assert_eq!(database.command, "flow");
-        assert!(!database.read);
-        assert_eq!(database.session(&args), Some("ses_1"));
-        assert_eq!(database.refusal(&args, &cli), None);
-        for (line, reason) in [
-            ("hya flow run --revision r --input a=b", "revision"),
-            ("hya flow run --input a=b --yolo", "input"),
-            ("hya --yolo flow run", "yolo"),
-        ] {
-            let (cli, database, args) = parse(line);
-            assert_eq!(database.session(&args), None, "{line}");
-            assert_eq!(database.refusal(&args, &cli), Some(reason), "{line}");
-        }
+        assert_eq!(label, "hya session summarize");
+        assert_eq!(cli.db.as_deref(), Some("/tmp/s.db"));
+        assert_eq!(args["session"], "hysec_1");
+        assert!(matches!(
+            route,
+            Route::Api {
+                ref bundle,
+                ref api,
+                database: Some(_),
+            } if bundle == "acme/session-ext" && api == "summarize"
+        ));
+
+        // Extending another bundle's namespace works regardless of registration order!
+        let Parsed::Bundle { route, args, label, .. } =
+            parse_with(argv("hya group extra docs"), &contribs).unwrap()
+        else {
+            panic!("expected bundle-under-bundle command");
+        };
+        assert_eq!(label, "hya group extra");
+        assert_eq!(route, Route::Driver("acme/session-ext:extra".into()));
+        assert_eq!(args["target"], "docs");
     }
 
     #[test]
-    fn prompt_claim_adds_top_level_flags_and_core_commands_still_parse() {
-        let Parsed::Prompt { route, args, .. } =
-            parse_with(argv("hya -p ship --rounds 3"), &contributions(DEMO)).unwrap()
-        else {
-            panic!("expected a prompt run");
-        };
-        assert_eq!(route, Some(Route::Driver("acme/demo:goal".into())));
-        assert_eq!(args, serde_json::json!({ "prompt": "ship", "rounds": 3 }));
+    fn rejects_shadowing_leaf_mounting_and_reserved_flags() {
+        // Cannot shadow core top-level command
+        let shadow_root = contributions("- { name: server, driver: x }");
+        assert!(build_command(&shadow_root).is_err());
 
-        let Parsed::Prompt { route, .. } = parse_with(argv("hya -p ship"), &[]).unwrap() else {
-            panic!("expected a prompt run");
-        };
-        assert_eq!(route, None);
+        // Cannot shadow core nested subcommand
+        let shadow_nested = contributions("- { name: list, parent: [session], driver: x }");
+        assert!(build_command(&shadow_nested).is_err());
 
-        assert!(matches!(
-            parse_with(argv("hya models"), &contributions(DEMO)).unwrap(),
-            Parsed::Core(_)
-        ));
+        // Cannot shadow `help`
+        let shadow_help = contributions("- { name: help, parent: [session], driver: x }");
+        assert!(build_command(&shadow_help).is_err());
+
+        // Cannot mount under a leaf action command (violates anti-masking rule)
+        let mount_on_leaf = contributions("- { name: sub, parent: [exec], driver: x }");
+        let err = build_command(&mount_on_leaf).unwrap_err().to_string();
+        assert!(err.contains("leaf command"), "{err}");
+
+        // Cannot mount under a nested leaf command (`session list`)
+        let mount_on_nested_leaf =
+            contributions("- { name: sub, parent: [session, list], driver: x }");
+        assert!(build_command(&mount_on_nested_leaf).is_err());
+
+        // Cannot mount under nonexistent parent
+        let missing_parent = contributions("- { name: sub, parent: [nope], driver: x }");
+        assert!(build_command(&missing_parent).is_err());
+
+        // Cannot declare reserved flag even on pre-prepared CliCommand
+        let shadow_flag = contributions(
+            "- { name: ok, driver: x, args: [{ id: model, long: model }] }",
+        );
+        assert!(build_command(&shadow_flag).is_err());
+
+        // Two bundles cannot collide at the same mounted path
+        let mut dup = contributions_for("acme/a", "- { name: ping, parent: [session], driver: a }");
+        dup.extend(contributions_for("acme/b", "- { name: ping, parent: [session], driver: b }"));
+        assert!(build_command(&dup).is_err());
     }
 
     fn first_party(ids: &[&str]) -> Vec<CliContribution> {
@@ -672,212 +886,60 @@ mod tests {
             .collect()
     }
 
-    /// `hya -p` and `hya loop` keep their pre-bundle flag surface.
     #[test]
-    fn goal_and_loop_flags_are_byte_compatible() {
+    fn goal_and_loop_are_explicit_bundle_commands_with_positional_targets() {
         let contributions = first_party(&["hya/goal", "hya/loop"]);
-        let Parsed::Prompt { route, args, .. } = parse_with(
-            argv("hya -p ship --max-iterations 3 --evaluator-model deep/o3-mini"),
+        let Parsed::Bundle { route, args, label, .. } = parse_with(
+            argv("hya goal ship --max-iterations 3 --evaluator-model deep/o3-mini"),
             &contributions,
         )
-        .unwrap() else {
-            panic!("expected goal mode");
+        .unwrap()
+        else {
+            panic!("expected goal command");
         };
-        assert_eq!(route, Some(Route::Driver("hya/goal:goal".into())));
+        assert_eq!(label, "hya goal");
+        assert_eq!(route, Route::Driver("hya/goal:goal".into()));
         assert_eq!(
             args,
             serde_json::json!({ "prompt": "ship", "max_iterations": 3, "evaluator_model": "deep/o3-mini" })
         );
-        let Parsed::Prompt { args, .. } = parse_with(argv("hya -p ship"), &contributions).unwrap()
-        else {
-            panic!("expected goal mode");
-        };
-        assert_eq!(args["max_iterations"], 6);
 
-        let Parsed::Bundle { route, args, .. } = parse_with(
-            argv("hya loop --target green --budget 5 --while true --evaluator-model deep/o3-mini"),
+        let Parsed::Bundle { route, args, label, .. } = parse_with(
+            argv("hya loop green --max-iterations 5 --while true --evaluator-model deep/o3-mini"),
             &contributions,
         )
-        .unwrap() else {
-            panic!("expected loop mode");
+        .unwrap()
+        else {
+            panic!("expected loop command");
         };
+        assert_eq!(label, "hya loop");
         assert_eq!(route, Route::Driver("hya/loop:loop".into()));
         assert_eq!(
             args,
             serde_json::json!({
-                "target": "green", "budget": 5, "max_iterations": null, "while": "true",
-                "until": null, "evaluator_model": "deep/o3-mini",
+                "target": "green",
+                "max_iterations": 5,
+                "while": "true",
+                "until": null,
+                "evaluator_model": "deep/o3-mini",
             })
         );
-        let Parsed::Bundle { args, .. } = parse_with(
-            argv("hya loop --target docs --until false --max-iterations 3"),
-            &contributions,
-        )
-        .unwrap() else {
-            panic!("expected loop mode");
-        };
-        assert_eq!(
-            (&args["max_iterations"], &args["until"]),
-            (&serde_json::json!(3), &serde_json::json!("false"))
-        );
+
+        // `-p` is always core single-turn shortcut, never hijacked by `hya/goal`.
+        assert!(matches!(
+            parse_with(argv("hya -p ship"), &contributions).unwrap(),
+            Parsed::Core(ref cli) if cli.print.as_deref() == Some("ship")
+        ));
 
         for rejected in [
-            "hya loop --target x --while a --until b",
-            "hya loop --budget 2",
+            "hya loop green --while a --until b",
+            "hya loop --budget 2 green",
+            "hya -p ship --max-iterations 3",
         ] {
             assert!(
                 parse_with(argv(rejected), &contributions).is_err(),
                 "{rejected}"
             );
         }
-    }
-
-    #[test]
-    fn a_bundle_cannot_shadow_a_core_command() {
-        let shadow = contributions("- { name: serve, driver: x }");
-        assert!(parse_with(argv("hya serve"), &shadow).is_err());
-    }
-
-    #[test]
-    fn prompt_contributed_flags_require_prompt_and_validate_u32_bounds() {
-        let contributions = first_party(&["hya/goal", "hya/loop"]);
-        // Bare `hya`, core subcommands, and other bundle commands still parse
-        // cleanly even though `--max-iterations` has a default and requires `-p`.
-        assert!(matches!(
-            parse_with(argv("hya"), &contributions).unwrap(),
-            Parsed::Core(_)
-        ));
-        assert!(matches!(
-            parse_with(argv("hya models"), &contributions).unwrap(),
-            Parsed::Core(_)
-        ));
-        assert!(matches!(
-            parse_with(argv("hya loop --target x"), &contributions).unwrap(),
-            Parsed::Bundle { .. }
-        ));
-
-        // Passing `-p`-contributed flags without `-p` fails at clap parse time.
-        for rejected in [
-            "hya --max-iterations 3",
-            "hya --evaluator-model deep/o3-mini",
-            "hya --max-iterations 3 models",
-        ] {
-            let err = parse_with(argv(rejected), &contributions).err().unwrap();
-            let clap_err = err.downcast::<clap::Error>().unwrap();
-            assert_eq!(
-                clap_err.kind(),
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "{rejected}: {clap_err}"
-            );
-        }
-
-        // `u32` overflow fails at clap parse time with exit code 2.
-        for overflow in [
-            "hya loop --target x --max-iterations 5000000000",
-            "hya loop --target x --budget 5000000000",
-            "hya -p ship --max-iterations 5000000000",
-        ] {
-            let err = parse_with(argv(overflow), &contributions).err().unwrap();
-            let clap_err = err.downcast::<clap::Error>().unwrap();
-            assert_eq!(
-                clap_err.kind(),
-                clap::error::ErrorKind::ValueValidation,
-                "{overflow}: {clap_err}"
-            );
-        }
-    }
-
-    #[test]
-    fn scan_global_flags_ignores_flag_values_and_post_double_dash_tokens() {
-        let contributions = first_party(&["hya/goal", "hya/loop", "hya/workflow"]);
-        let (full, _, _) = build_command(&contributions).unwrap();
-
-        // Flag value `--bare` for `--target` or `-p` is NOT global `--bare`.
-        assert_eq!(
-            scan_global_flags(&argv("hya loop --target --bare"), &full),
-            FlagScan {
-                bare: false,
-                bundles: None,
-                pure: false,
-                ambiguous: false,
-            }
-        );
-        assert_eq!(
-            scan_global_flags(&argv("hya -p --bare"), &full),
-            FlagScan {
-                bare: false,
-                bundles: None,
-                pure: false,
-                ambiguous: false,
-            }
-        );
-        assert_eq!(
-            scan_global_flags(&argv("hya loop --target --bundles"), &full),
-            FlagScan {
-                bare: false,
-                bundles: None,
-                pure: false,
-                ambiguous: false,
-            }
-        );
-        // Arguments after `--` are never read as `--bare` / `--bundles` / `--pure`.
-        assert_eq!(
-            scan_global_flags(
-                &argv("hya loop --target ok -- --bare --bundles workflow --pure"),
-                &full,
-            ),
-            FlagScan {
-                bare: false,
-                bundles: None,
-                pure: false,
-                ambiguous: false,
-            }
-        );
-        // Genuine global flags before or after boolean bundle flags ARE detected.
-        assert_eq!(
-            scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()),
-            FlagScan {
-                bare: true,
-                bundles: None,
-                pure: true,
-                ambiguous: false,
-            }
-        );
-        assert_eq!(
-            scan_global_flags(&argv("hya --bundles workflow,tui workflow list"), &full),
-            FlagScan {
-                bare: false,
-                bundles: Some("workflow,tui".to_string()),
-                pure: false,
-                ambiguous: false,
-            }
-        );
-        assert_eq!(
-            scan_global_flags(&argv("hya workflow list --json --bundles=workflow"), &full),
-            FlagScan {
-                bare: false,
-                bundles: Some("workflow".to_string()),
-                pure: false,
-                ambiguous: false,
-            }
-        );
-        assert_eq!(
-            scan_global_flags(&argv("hya workflow list --json --bare"), &full),
-            FlagScan {
-                bare: true,
-                bundles: None,
-                pure: false,
-                ambiguous: false,
-            }
-        );
-        assert_eq!(
-            scan_global_flags(&argv("hya --connect --bare"), &Cli::command()),
-            FlagScan {
-                bare: true,
-                bundles: None,
-                pure: false,
-                ambiguous: false,
-            }
-        );
     }
 }

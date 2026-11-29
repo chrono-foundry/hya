@@ -76,22 +76,20 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long open connections may finish after a stop was requested.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
-/// `hya bridge` flags.
-#[derive(clap::Args, Debug, Clone)]
+/// `hya relay bridge` flags.
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BridgeArgs {
     /// The relay link (`hya://…#…`, the credential). `-` reads it from stdin
     /// (recommended: an argument is visible in process listings); without
     /// it, `$HYA_RELAY_LINK`.
     #[arg(value_name = "LINK")]
     pub(crate) link: Option<String>,
-    /// Loopback address to listen on (`127.0.0.1:PORT`, `[::1]:PORT`,
-    /// `localhost:PORT`, or a port). Other addresses are refused: the
-    /// bridge gives full control of the remote backend to anyone who can
-    /// connect to it.
-    #[arg(long, default_value = DEFAULT_LISTEN, value_name = "ADDR")]
+    /// Loopback address to bind (`127.0.0.1:PORT`, `[::1]:PORT`,
+    /// `localhost:PORT`, or a port). Non-loopback addresses are refused.
+    #[arg(long = "bind", default_value = DEFAULT_LISTEN, value_name = "ADDR")]
     pub(crate) listen: String,
     /// Extra trusted CA certificates (PEM) for a relay behind a private CA.
-    #[arg(long, value_name = "PEM")]
+    #[arg(long = "ca", value_name = "PEM")]
     pub(crate) relay_ca: Option<PathBuf>,
     /// Relay binding, overriding the link's `t=`.
     #[arg(long, value_parser = ["auto", "grpc", "ws"])]

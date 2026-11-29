@@ -47,26 +47,22 @@ fn schema_rows_confirmation_prompts_and_scope_helpers() {
     }
     assert_eq!(
         (
-            crate::cli::ScopeArgs::default().target(),
-            crate::cli::ScopeArgs::default().filter()
+            crate::cli::Scope::from(crate::cli::WriteScope::default()),
+            crate::cli::ReadScope::default().filter()
         ),
         (crate::cli::Scope::User, None)
     );
     assert_eq!(
-        crate::cli::ScopeArgs {
-            project: true,
-            user: false
-        }
-        .target(),
+        crate::cli::Scope::from(crate::cli::WriteScope::Project),
         crate::cli::Scope::Project
     );
     assert_eq!(
-        crate::cli::ScopeArgs {
-            project: false,
-            user: true
-        }
-        .filter(),
-        Some(crate::cli::Scope::User)
+        crate::cli::ReadScope::User.filter(),
+        Some(crate::cli::ScopeFilter::User)
+    );
+    assert_eq!(
+        crate::cli::ReadScope::Builtin.filter(),
+        Some(crate::cli::ScopeFilter::Builtin)
     );
     assert_eq!(
         super::action_label(&hya_app::bundle_registry::BundleInstallAction::Replace {
