@@ -61,7 +61,7 @@ const BRIDGE_TOKEN_HEADER: &str = "x-hya-bridge-token";
 /// The bridge's 503 message when the proxy says the room is not there: an
 /// offline backend, or a rotated or wrong link (the proxy answers both
 /// alike).
-const OFFLINE_MESSAGE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya serve relay link`)";
+const OFFLINE_MESSAGE: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya relay link`)";
 
 /// The token of the bridge `url` points at, if it is one.
 fn bridge_token(url: &str) -> Option<String> {
@@ -135,7 +135,7 @@ struct Proxy {
 impl Proxy {
     async fn start(tls: Option<&Tls>) -> Self {
         let mut command = Command::new(hya_bin());
-        command.args(["proxy", "--host", "127.0.0.1", "--port", "0"]);
+        command.args(["relay", "proxy", "--bind", "127.0.0.1:0"]);
         if let Some(tls) = tls {
             command
                 .arg("--tls-cert")
@@ -316,9 +316,9 @@ impl Bridge {
     /// `hya bridge - --json --exit-with-stdin`, the link on stdin (never in argv).
     async fn start(link: &str, ca: Option<&Path>) -> Self {
         let mut command = Command::new(hya_bin());
-        command.args(["bridge", "-", "--json", "--exit-with-stdin"]);
+        command.args(["relay", "bridge", "-", "--json", "--exit-with-stdin"]);
         if let Some(ca) = ca {
-            command.arg("--relay-ca").arg(ca);
+            command.arg("--ca").arg(ca);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -371,10 +371,10 @@ fn link_of(env: &E2eEnv) -> String {
     line.strip_prefix("hya relay link: ").unwrap().to_owned()
 }
 
-/// `hya --db <db> serve relay <args>` on the backend's loopback; stdout JSON.
+/// `hya --db <db> relay <args>` on the backend's loopback; stdout JSON.
 fn relay_cli(env: &E2eEnv, args: &[&str]) -> Value {
     let db = env.backend.db.display().to_string();
-    let mut argv = vec!["--db", db.as_str(), "serve", "relay"];
+    let mut argv = vec!["--db", db.as_str(), "relay"];
     argv.extend_from_slice(args);
     let output = tokio::task::block_in_place(|| env.backend.cli(&argv)).expect("hya serve relay");
     assert!(

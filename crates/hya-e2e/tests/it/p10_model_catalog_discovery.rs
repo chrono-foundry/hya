@@ -84,7 +84,7 @@ fn write_yaml(root: &Path, yaml: &str) -> PathBuf {
 
 fn run_models(binary: &Path, root: &Path) -> std::process::Output {
     Command::new(binary)
-        .arg("models")
+        .args(["model", "list"])
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_STATE_HOME", root.join("state"))
@@ -114,7 +114,7 @@ async fn start_backend(binary: &Path, root: &Path) -> RunningBackend {
     let mut child = TokioCommand::new(binary)
         .args(["--yolo", "--db"])
         .arg(root.join("server.db"))
-        .args(["serve", "--bind", "127.0.0.1:0"])
+        .args(["server", "run", "--bind", "127.0.0.1:0"])
         .current_dir(root)
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
