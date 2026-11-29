@@ -636,8 +636,11 @@ pub(in crate::runtime_registry::compile) fn select_candidates_globally(
 /// declares under `resources.tools` (the host's known bundles, enabled or not,
 /// and every bundle of the bound catalog) that no Harness tool answers to by
 /// its short name or alias (a bundle-local tool of that name is not what a
-/// `harness:` deny removes). Any other unknown reference (a misspelling, an
-/// alias, another kind's spelling of a present resource) still fails.
+/// `harness:` deny removes). The agent's own bundle counts too: a native
+/// bundle's agents compile even when its tool library registered nothing, so
+/// a `harness:` deny of its own bundle-local tool is also satisfied as is. Any
+/// other unknown reference (a misspelling, an alias, another kind's spelling
+/// of a present resource) still fails.
 fn names_an_uncomposed_known_tool(reference: &str, partitions: &CandidatePartitions) -> bool {
     let Some(name) = reference.strip_prefix("harness:tool/") else {
         return false;
