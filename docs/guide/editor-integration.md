@@ -34,7 +34,7 @@ Open a project folder in Zed, open the Agent panel, pick **hya**, and start chat
 ## 2. How `hya acp` works
 
 - **Stdio JSON-RPC 2.0:** Your editor talks to `hya acp` over newline-delimited JSON-RPC on `stdin`/`stdout` (logs go to `stderr`).
-- **One prompt at a time per session:** Closing the editor tab or `stdin` cancels any active turn, stops editor-launched MCP servers for that session, and leaves your Hya background daemon and saved chat history intact.
+- **One prompt at a time per session:** A prompt that meets another turn on the session (another client's, or a multi-agent lead's own wake) waits for it: `hya acp` retries `CreateTurn` on `session_busy` with a short backoff (100 ms rising to 1 s, about 6 s in all), then again after each turn end on the session stream, until the prompt is admitted or `session/cancel` ends the wait with `stopReason: "cancelled"`. Closing the editor tab or `stdin` cancels any active turn, stops editor-launched MCP servers for that session, and leaves your Hya background daemon and saved chat history intact.
 - **Permission prompts in your editor:** When Hya wants to run a command or edit an outside file, it sends `session/request_permission` so you can click **Allow** or **Deny** directly inside your editor (each choice applies once; multi-question `ask_user` prompts are declined automatically since ACP v1 only models tool permissions).
 
 ---
@@ -63,7 +63,7 @@ Example `session/prompt` request with a file link:
 | --- | --- |
 | `-32602` | Invalid parameters (e.g. relative `cwd` or malformed MCP server name). |
 | `-32002` | Unknown or already-closed `sessionId`. |
-| `-32010` | Session already has an active turn running. |
+| `-32010` | The editor sent a prompt while its previous prompt on that session is still running. |
 | `-32000` (`auth_required`) | Model provider rejected credentials (`error.data.code == "provider_auth"`, e.g. expired OAuth or HTTP `401`/`403`). |
 | `-32011` | Any other backend turn failure (`error.data.code` carries the Hya error code). |
 
