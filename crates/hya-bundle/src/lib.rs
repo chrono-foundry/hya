@@ -41,7 +41,8 @@ pub use model::{
 };
 pub use package::{
     PackageFormat, PublicPackageInspection, StagedPackage, cleanup_orphaned_staging,
-    detect_package_format, inspect_public_package, stage_package, write_public_package,
+    detect_package_format, inspect_public_package, package_closure, read_public_package,
+    stage_package, write_public_package,
 };
 pub use prepare::{prepare_package, read_bundle_identity};
 pub use prerequisites::missing_prerequisites;

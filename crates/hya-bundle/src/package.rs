@@ -286,78 +286,104 @@ pub fn detect_package_format(bytes: &[u8]) -> Result<PackageFormat, BundleError>
 
 /// Write a validated source tree as a deterministic public `.hyabundle` archive.
 ///
-/// Only the manifest and files referenced by the prepared payload are emitted.
-/// Entries are sorted by normalized path and use the fixed COPY codec with no
-/// archive metadata, so repeated writes of identical source bytes are equal.
+/// Only [`package_closure`] is emitted. Entries are sorted by normalized path
+/// and use the fixed COPY codec with no archive metadata, so repeated writes of
+/// identical source bytes are equal.
 ///
 /// # Errors
 ///
-/// Returns a typed preparation or archive error when the source is invalid or
-/// the archive cannot be encoded.
+/// Returns a typed preparation error when the source is invalid, or
+/// [`BundleError::Io`] when the archive cannot be encoded.
 pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleError> {
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).map_err(encode_error)?;
+    writer.set_encrypt_header(false);
+    writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::COPY)]);
+    for file in package_closure(source)? {
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file(file.path()),
+                Some(Cursor::new(file.bytes())),
+            )
+            .map_err(encode_error)?;
+    }
+    writer
+        .finish()
+        .map(Cursor::into_inner)
+        .map_err(encode_error)
+}
+
+fn encode_error(error: impl std::fmt::Display) -> BundleError {
+    BundleError::Io {
+        path: "public-package".to_string(),
+        detail: error.to_string(),
+    }
+}
+
+/// The declared closure of `source`: its manifest plus every file the
+/// prepared payload references (agent prompts and resource sources), with
+/// normalized paths, sorted by path. A public package holds exactly these
+/// files: [`read_public_package`] rejects an archive whose files differ.
+///
+/// # Errors
+///
+/// The source does not prepare, repeats a normalized path, or lacks a
+/// referenced file.
+pub fn package_closure(source: &BundleSource) -> Result<Vec<SourceFile>, BundleError> {
     let prepared = prepare_package(source.clone())?;
-    let (_, source_files) = source.clone().into_parts();
-    let mut source_files_by_path = BTreeMap::new();
-    for file in source_files {
+    let (_, files) = source.clone().into_parts();
+    let mut by_path = BTreeMap::new();
+    for file in files {
         let (path, bytes) = file.into_parts();
         let path = normalize_source_path("public-package", &path)?;
-        if source_files_by_path.insert(path.clone(), bytes).is_some() {
+        if by_path.insert(path.clone(), bytes).is_some() {
             return Err(BundleError::DuplicateSourcePath {
                 source_name: "public-package".to_string(),
                 path,
             });
         }
     }
-    let mut paths = BTreeSet::new();
-    if source_files_by_path.contains_key("bundle.yaml") {
-        paths.insert("bundle.yaml".to_string());
+    let manifest = if by_path.contains_key("bundle.yaml") {
+        "bundle.yaml"
     } else {
-        paths.insert("bundle.hya.md".to_string());
-    }
-    for bundle in prepared.bundles() {
-        for agent in bundle.agents() {
-            if let Some(prompt_source) = &agent.prompt_source {
-                paths.insert(prompt_source.clone());
-            }
-        }
-        for resource in bundle
-            .tools()
-            .iter()
-            .chain(bundle.skills())
-            .chain(bundle.commands())
-            .chain(bundle.mcp())
-            .chain(bundle.hooks())
-            .chain(bundle.extensions())
-        {
-            paths.insert(resource.source_path.clone());
-        }
-    }
-
-    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).map_err(map_archive_error)?;
-    writer.set_encrypt_header(false);
-    writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::COPY)]);
-    for path in paths {
-        let bytes =
-            source_files_by_path
-                .get(&path)
+        "bundle.hya.md"
+    };
+    closure_paths(&prepared, manifest)
+        .into_iter()
+        .map(|path| {
+            let bytes = by_path
+                .remove(&path)
                 .ok_or_else(|| BundleError::MissingReference {
                     bundle_id: "public-package".to_string(),
                     path: path.clone(),
                 })?;
-        writer
-            .push_archive_entry(
-                ArchiveEntry::new_file(&path),
-                Some(Cursor::new(bytes.as_slice())),
-            )
-            .map_err(map_archive_error)?;
-    }
-    writer
-        .finish()
-        .map(|output| output.into_inner())
-        .map_err(|error| BundleError::Io {
-            path: "public-package".to_string(),
-            detail: error.to_string(),
+            Ok(SourceFile::new(path, bytes))
         })
+        .collect()
+}
+
+/// `manifest` plus every path the prepared payload references.
+fn closure_paths(prepared: &PreparedCatalog, manifest: &str) -> BTreeSet<String> {
+    let mut paths = BTreeSet::from([manifest.to_string()]);
+    for bundle in prepared.bundles() {
+        paths.extend(
+            bundle
+                .agents()
+                .iter()
+                .filter_map(|agent| agent.prompt_source.clone()),
+        );
+        paths.extend(
+            bundle
+                .tools()
+                .iter()
+                .chain(bundle.skills())
+                .chain(bundle.commands())
+                .chain(bundle.mcp())
+                .chain(bundle.hooks())
+                .chain(bundle.extensions())
+                .map(|resource| resource.source_path.clone()),
+        );
+    }
+    paths
 }
 
 /// Strictly validates, decodes, and prepares an untrusted public package.
@@ -371,8 +397,14 @@ pub fn inspect_public_package(bytes: &[u8]) -> Result<PreparedCatalog, BundleErr
 }
 
 /// [`inspect_public_package`] that also returns the archive's source files:
-/// exactly the declared closure prepare consumed, sorted by path.
-fn read_public_package(bytes: &[u8]) -> Result<(PreparedCatalog, Vec<SourceFile>), BundleError> {
+/// exactly the declared closure prepare consumed ([`package_closure`]), sorted
+/// by path.
+///
+/// # Errors
+/// The same as [`inspect_public_package`].
+pub fn read_public_package(
+    bytes: &[u8],
+) -> Result<(PreparedCatalog, Vec<SourceFile>), BundleError> {
     if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
         return Err(BundleError::PackageLimitExceeded {
             limit: "archive bytes",
@@ -626,31 +658,12 @@ fn read_public_package(bytes: &[u8]) -> Result<(PreparedCatalog, Vec<SourceFile>
 
     source_files.sort_by(|left, right| left.path().cmp(right.path()));
     let prepared = prepare_package(BundleSource::new("public-package", source_files.clone()))?;
-    let mut prepared_paths = BTreeSet::new();
-    if archive_paths.contains("bundle.yaml") {
-        prepared_paths.insert("bundle.yaml".to_string());
+    let manifest = if archive_paths.contains("bundle.yaml") {
+        "bundle.yaml"
     } else {
-        prepared_paths.insert("bundle.hya.md".to_string());
-    }
-    for bundle in prepared.bundles() {
-        for agent in bundle.agents() {
-            if let Some(prompt_source) = &agent.prompt_source {
-                prepared_paths.insert(prompt_source.clone());
-            }
-        }
-        for resource in bundle
-            .tools()
-            .iter()
-            .chain(bundle.skills())
-            .chain(bundle.commands())
-            .chain(bundle.mcp())
-            .chain(bundle.hooks())
-            .chain(bundle.extensions())
-        {
-            prepared_paths.insert(resource.source_path.clone());
-        }
-    }
-    if prepared_paths != archive_paths {
+        "bundle.hya.md"
+    };
+    if closure_paths(&prepared, manifest) != archive_paths {
         return Err(BundleError::UnsafePackage);
     }
     Ok((prepared, source_files))

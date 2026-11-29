@@ -9,13 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hya_bundle::{
     BundleError, BundleSource, PackageFormat, PreparedCatalog, SourceFile,
-    cleanup_orphaned_staging, detect_package_format, inspect_public_package, prepare_package,
-    stage_package, write_public_package,
+    cleanup_orphaned_staging, detect_package_format, inspect_public_package, package_closure,
+    prepare_package, read_public_package, stage_package, write_public_package,
 };
 use sevenz_rust2::{
     ArchiveEntry, ArchiveReader, ArchiveReaderOptions, ArchiveWriter, EncoderConfiguration,
     EncoderMethod, Password,
 };
+
+use crate::support::{build_archive, closure_archive, public_copy_archive};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -149,25 +151,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn build_archive(methods: Vec<EncoderConfiguration>, entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).expect("writer");
-    writer.set_encrypt_header(false);
-    writer.set_content_methods(methods);
-    for (name, bytes) in entries {
-        writer
-            .push_archive_entry(ArchiveEntry::new_file(name), Some(Cursor::new(*bytes)))
-            .expect("push entry");
-    }
-    writer.finish().expect("finish").into_inner()
-}
-
-fn public_copy_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    build_archive(
-        vec![EncoderConfiguration::new(EncoderMethod::COPY)],
-        entries,
-    )
 }
 
 #[test]
@@ -538,6 +521,40 @@ fn strict_reader_profile_accepts_copy_lzma2_and_rejects_malformed_headers() {
             ArchiveReaderOptions::strict()
         )
         .is_err()
+    );
+}
+
+#[test]
+fn package_closure_is_exactly_what_the_reader_accepts() {
+    let manifest = b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/closure, version: 1.0.0, publisher: hya }\nagents: [{ id: closure-lead, role: main, prompt: prompts/lead.md }]\n";
+    let undeclared: (&str, &[u8]) = ("notes/undeclared.txt", b"not packaged\n");
+    let source = BundleSource::new(
+        "closure",
+        vec![
+            SourceFile::new("bundle.yaml", manifest.as_slice()),
+            SourceFile::new("prompts/lead.md", b"Lead.\n".as_slice()),
+            SourceFile::new(undeclared.0, undeclared.1),
+        ],
+    );
+    let closure = package_closure(&source).expect("closure");
+    let paths: Vec<_> = closure.iter().map(SourceFile::path).collect();
+    assert_eq!(paths, ["bundle.yaml", "prompts/lead.md"]);
+
+    let (prepared, files) = read_public_package(&closure_archive(&source)).expect("read closure");
+    assert_eq!(
+        prepared.digest(),
+        prepare_package(source).expect("prepare").digest()
+    );
+    assert_eq!(
+        files.iter().map(SourceFile::path).collect::<Vec<_>>(),
+        paths
+    );
+
+    let mut entries: Vec<(&str, &[u8])> = closure.iter().map(|f| (f.path(), f.bytes())).collect();
+    entries.push(undeclared);
+    assert_eq!(
+        read_public_package(&public_copy_archive(&entries)).map(|_| ()),
+        Err(BundleError::UnsafePackage)
     );
 }
 
