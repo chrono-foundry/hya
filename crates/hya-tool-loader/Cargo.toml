@@ -30,7 +30,7 @@ tokio-util = { workspace = true }
 [dev-dependencies]
 hya-bundle-prepare = { workspace = true }
 hya-tool-error = { workspace = true }
-hya-provider = { workspace = true, features = ["test-support"] }
+hya-provider-test-support = { workspace = true }
 
 [[example]]
 name = "test_v2_bundle"

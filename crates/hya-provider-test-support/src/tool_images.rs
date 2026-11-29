@@ -4,9 +4,8 @@
 use hya_proto::{
     AgentName, Message, MessageId, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState,
 };
+use hya_provider::{CompletionRequest, Protocol};
 use serde_json::{Value, json};
-
-use crate::{CompletionRequest, Protocol};
 
 /// A tiny PNG data URL.
 pub const PNG: &str = "data:image/png;base64,iVBORw0KGgo=";

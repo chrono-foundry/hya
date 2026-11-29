@@ -27,7 +27,8 @@ axum = { workspace = true }
 hya-bundle = { workspace = true }
 hya-bundle-prepare = { workspace = true }
 hya-engine = { workspace = true }
-hya-provider = { workspace = true, features = ["test-support"] }
+hya-provider = { workspace = true }
+hya-provider-test-support = { workspace = true }
 hya-server = { workspace = true }
 hya-store = { workspace = true }
 hya-tool = { workspace = true }

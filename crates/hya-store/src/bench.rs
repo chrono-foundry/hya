@@ -1,8 +1,47 @@
-//! Opt-in lifecycle benchmark instrumentation; absent from product builds.
+//! Runtime-gated lifecycle benchmark instrumentation (disabled by default).
 use std::ffi::{CStr, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use libsqlite3_sys as ffi;
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable SQLite trace and projection-clone benchmark instrumentation.
+///
+/// Must be enabled before [`crate::SessionStore::connect`] so newly opened pool
+/// connections install the SQLite trace hook.
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
+    hya_proto::bench::set_enabled(enabled);
+}
+
+/// Return whether benchmark instrumentation is currently enabled.
+#[inline]
+#[must_use]
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Scoped guard that enables benchmark instrumentation and restores the prior
+/// state on drop.
+pub struct BenchGuard {
+    prev: bool,
+}
+
+impl Drop for BenchGuard {
+    fn drop(&mut self) {
+        set_enabled(self.prev);
+    }
+}
+
+/// Enable benchmark instrumentation until the returned [`BenchGuard`] is dropped.
+#[must_use]
+pub fn enable() -> BenchGuard {
+    let prev = ENABLED.swap(true, Ordering::Relaxed);
+    hya_proto::bench::set_enabled(true);
+    BenchGuard { prev }
+}
 
 /// Counts since process start. Only one benchmark may measure at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -154,6 +193,7 @@ mod tests {
     async fn counts_committed_payloads_and_discards_rollbacks()
     -> Result<(), Box<dyn std::error::Error>> {
         let _guard = crate::file_store_test_lock().await;
+        let _bench = super::enable();
         let path =
             std::env::temp_dir().join(format!("hya-counter-{}.db", hya_proto::SessionId::new()));
         let store = crate::SessionStore::connect(path.to_str().ok_or("path")?).await?;
@@ -190,6 +230,33 @@ mod tests {
         let rolled_back = super::snapshot();
         assert_eq!(rolled_back.events, after.events);
         assert_eq!(rolled_back.bytes, after.bytes);
+        store.writer_pool.close().await;
+        store.read_pool.close().await;
+        drop(store);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_by_default_skips_tracing_and_projection_clone_counting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = crate::file_store_test_lock().await;
+        assert!(!super::is_enabled());
+        assert!(!hya_proto::bench::is_enabled());
+        let before = super::snapshot();
+        let _cloned = hya_proto::Projection::default().clone();
+        let path = std::env::temp_dir().join(format!(
+            "hya-counter-disabled-{}.db",
+            hya_proto::SessionId::new()
+        ));
+        let store = crate::SessionStore::connect(path.to_str().ok_or("path")?).await?;
+        super::warm(&store).await?;
+        sqlx::raw_sql("SELECT 1;")
+            .execute(&store.writer_pool)
+            .await?;
+        let after = super::snapshot();
+        assert_eq!(after.statements, before.statements);
+        assert_eq!(after.projection_clones, before.projection_clones);
         store.writer_pool.close().await;
         store.read_pool.close().await;
         drop(store);

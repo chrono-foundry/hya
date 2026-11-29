@@ -5,12 +5,12 @@ use hya_proto::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolCallId,
     ToolName, ToolPartState,
 };
-use hya_provider::test_support::{
+use hya_provider::{CompletionRequest, Protocol, ReasoningEffort, ReasoningReplayPolicy};
+use hya_provider_anthropic::{AnthropicMessagesProtocol, anthropic_budget, anthropic_effort};
+use hya_provider_test_support::{
     assert_canonical_text_tool_usage, assistant_tool_request, decode_frames as decode_with,
     finished_tokens, request as req, requested_call, summarize,
 };
-use hya_provider::{CompletionRequest, Protocol, ReasoningEffort, ReasoningReplayPolicy};
-use hya_provider_anthropic::{AnthropicMessagesProtocol, anthropic_budget, anthropic_effort};
 use serde_json::{Value, json};
 
 #[test]

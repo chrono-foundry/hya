@@ -1,8 +1,21 @@
-//! Copy work performed by the real reducer/cache during lifecycle benchmarks.
-use std::sync::atomic::{AtomicU64, Ordering};
+//! Runtime-gated copy counters for lifecycle benchmarks (disabled by default).
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+static ENABLED: AtomicBool = AtomicBool::new(false);
 static PROJECTION_CLONES: AtomicU64 = AtomicU64::new(0);
 static PROJECTION_CLONE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Enable or disable projection clone counting for lifecycle benchmarks.
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Return whether projection clone counting is currently enabled.
+#[inline]
+#[must_use]
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
 
 /// Cumulative (projection clones, logical projection bytes copied, mail body bytes copied).
 /// Projection bytes use JSON encoded length as a stable payload-size proxy, not heap size.
@@ -14,6 +27,7 @@ pub fn snapshot() -> (u64, u64, u64) {
     )
 }
 
+#[cold]
 pub(crate) fn projection_clone(projection: &crate::Projection) {
     struct Bytes(u64);
     impl std::io::Write for Bytes {

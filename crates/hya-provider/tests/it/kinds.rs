@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_provider::test_support::stub_protocol;
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow, ProviderKindEntry,
     ProviderKinds,
 };
+use hya_provider_test_support::stub_protocol;
 
 struct Flow(&'static str);
 

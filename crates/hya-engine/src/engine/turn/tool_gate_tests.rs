@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hya_proto::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
-use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_runtime_abi::{
     HookPoint, HostError, HostRuntime, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
 };

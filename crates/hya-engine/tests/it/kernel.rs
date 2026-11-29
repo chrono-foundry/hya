@@ -22,10 +22,10 @@ use hya_proto::{
     ToolPartState, ToolSchema,
 };
 use hya_provider::{
-    COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep,
-    OpenAiChatProtocol, Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort,
-    ReasoningReplayPolicy,
+    COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest, EventStream, OpenAiChatProtocol,
+    Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort, ReasoningReplayPolicy,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::deadline::{self, Stage};
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError};

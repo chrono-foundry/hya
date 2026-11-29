@@ -18,9 +18,9 @@ use hya_proto::{
     AgentName, FinishReason, MessageId, ModelRef, PartProjection, SessionId, ToolPartState,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-    ProviderRouter,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_runtime_abi::TurnStart;
 use hya_store::SessionStore;
 use hya_tool::PermissionModel;

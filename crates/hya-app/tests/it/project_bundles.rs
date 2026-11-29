@@ -15,9 +15,10 @@ use hya_engine::{
 };
 use hya_proto::{ModelRef, ProjectId};
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-    ProviderRouter, ReasoningEffort,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    ReasoningEffort,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::AgentModelControl as _;
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};

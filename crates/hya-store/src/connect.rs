@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
-#[cfg(feature = "lifecycle-bench")]
 use crate::bench;
 use crate::runtime_owner::{
     RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock, runtime_owner_lock_error,
@@ -174,11 +173,12 @@ impl SessionStore {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(FILE_POOL_WAIT_TIMEOUT)
             .foreign_keys(true);
-        let writer_pool_options =
+        let mut writer_pool_options =
             Self::writer_pool_options().acquire_timeout(FILE_POOL_WAIT_TIMEOUT);
-        #[cfg(feature = "lifecycle-bench")]
-        let writer_pool_options =
-            writer_pool_options.after_connect(|connection, _| Box::pin(bench::install(connection)));
+        if bench::is_enabled() {
+            writer_pool_options = writer_pool_options
+                .after_connect(|connection, _| Box::pin(bench::install(connection)));
+        }
         let writer_pool = writer_pool_options.connect_with(writer_opts).await?;
         let db_display = paths.database.display().to_string();
         Self::migrate(&writer_pool, &db_display).await?;
@@ -188,15 +188,16 @@ impl SessionStore {
             .read_only(true)
             .create_if_missing(false)
             .busy_timeout(FILE_POOL_WAIT_TIMEOUT);
-        let read_pool_options = SqlitePoolOptions::new()
+        let mut read_pool_options = SqlitePoolOptions::new()
             .max_connections(4)
             .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
             // Closing the last connection of a WAL database checkpoints under an exclusive lock.
             .max_lifetime(None)
             .idle_timeout(None);
-        #[cfg(feature = "lifecycle-bench")]
-        let read_pool_options =
-            read_pool_options.after_connect(|connection, _| Box::pin(bench::install(connection)));
+        if bench::is_enabled() {
+            read_pool_options = read_pool_options
+                .after_connect(|connection, _| Box::pin(bench::install(connection)));
+        }
         let read_pool = read_pool_options.connect_lazy_with(read_opts);
 
         let projections = Arc::new(ProjectionCache::new());

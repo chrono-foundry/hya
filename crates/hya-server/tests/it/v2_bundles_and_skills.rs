@@ -18,7 +18,8 @@ use hya_engine::{
     EventBus, RuntimeSource, RuntimeSourceId, SessionEngine, SourceApi,
 };
 use hya_proto::SessionId;
-use hya_provider::{FakeProvider, ProviderRouter};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::FakeProvider;
 use hya_server::{AppState, V2Grpc, router};
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};

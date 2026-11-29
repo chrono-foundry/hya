@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use hya_multi_agent::model::{ArchiveReason, ChannelKind, Fact, ReportOutcome};
 use hya_proto::{Event, FinishReason, PartProjection, Role, SessionId, ToolPartState};
-use hya_provider::FakeStep;
+use hya_provider_test_support::FakeStep;
 use serde_json::{Value, json};
 
 use crate::support::lifecycle::{Gate, Harness, Round, output};

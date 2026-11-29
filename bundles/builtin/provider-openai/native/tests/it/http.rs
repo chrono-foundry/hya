@@ -11,15 +11,15 @@ use hya_proto::{
     PartProjection, Projection, Role, SessionId, SessionKind, TokenUsage, ToolCallId, ToolName,
     ToolPartState,
 };
-use hya_provider::test_support::{
-    captured_request, catalog_headers, credential, fast_retry, request as req, sse_ok,
-    start_scripted_server, start_sse_server,
-};
 use hya_provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
     Provider as _, ProviderError, ReasoningEffort, discover_models,
 };
 use hya_provider_openai::{OpenAiCodexProtocol, OpenAiResponsesProtocol};
+use hya_provider_test_support::{
+    captured_request, catalog_headers, credential, fast_retry, request as req, sse_ok,
+    start_scripted_server, start_sse_server,
+};
 use serde_json::{Value, json};
 
 fn kind(label: &str) -> Arc<dyn Protocol> {

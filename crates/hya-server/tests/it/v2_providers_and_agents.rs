@@ -16,11 +16,11 @@ use hya_proto::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, ModelCatalogSource,
-    Provider, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
-    ProviderCatalogSource, ProviderCatalogState, ProviderError, ProviderModel, ProviderRouter,
-    ReasoningEffort,
+    Capabilities, CompletionRequest, EventStream, ModelCatalogSource, Provider, ProviderAuthState,
+    ProviderCatalogResult, ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState,
+    ProviderError, ProviderModel, ProviderRouter, ReasoningEffort,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::{
     AGENT_MODEL_CONFIGURED, AGENT_MODEL_CONTROL_FAILURE, AGENT_MODEL_UNAVAILABLE,
     AGENT_MODEL_UNKNOWN_AGENT, AgentModelControl, AgentModelControlError, AgentModelControlFuture,

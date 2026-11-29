@@ -5,11 +5,11 @@ use hya_proto::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolName,
     ToolPartState,
 };
-use hya_provider::test_support::{
-    assistant_tool_request, decode_frames as decode_with, request as req, requested_call,
-};
 use hya_provider::{CompletionRequest, Protocol};
 use hya_provider_openai::OpenAiResponsesProtocol;
+use hya_provider_test_support::{
+    assistant_tool_request, decode_frames as decode_with, request as req, requested_call,
+};
 use serde_json::{Value, json};
 
 #[test]

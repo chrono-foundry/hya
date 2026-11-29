@@ -28,4 +28,4 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
-hya-provider = { workspace = true, features = ["test-support"] }
+hya-provider-test-support = { workspace = true }

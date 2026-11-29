@@ -5,12 +5,12 @@ use hya_proto::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, ToolCallId,
     ToolName, ToolPartState, ToolSchema,
 };
-use hya_provider::test_support::{
+use hya_provider::{CompletionRequest, Protocol, ReasoningEffort};
+use hya_provider_google::GoogleProtocol;
+use hya_provider_test_support::{
     assert_canonical_text_tool_usage, assistant_tool_request, decode_frames as decode_with,
     request as req, summarize,
 };
-use hya_provider::{CompletionRequest, Protocol, ReasoningEffort};
-use hya_provider_google::GoogleProtocol;
 use serde_json::json;
 
 #[test]

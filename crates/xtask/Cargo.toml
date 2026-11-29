@@ -20,8 +20,9 @@ hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }
 hya-engine = { workspace = true }
 hya-proto = { workspace = true }
-hya-provider = { workspace = true, features = ["test-support"] }
-hya-store = { workspace = true, features = ["lifecycle-bench"] }
+hya-provider = { workspace = true }
+hya-provider-test-support = { workspace = true }
+hya-store = { workspace = true }
 hya-tool = { workspace = true }
 hya-version = { workspace = true }
 pbjson-build = { workspace = true }

@@ -373,17 +373,17 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     // permission Ask channel (never `approving_own_call()`).
     let mut agent = agent_with_model("fake/model", None);
     agent.workdir = std::env::temp_dir();
-    let provider = hya_provider::FakeProvider::scripted_turns(vec![
+    let provider = hya_provider_test_support::FakeProvider::scripted_turns(vec![
         vec![
-            hya_provider::FakeStep::ToolCall {
+            hya_provider_test_support::FakeStep::ToolCall {
                 name: "bash".into(),
                 input: serde_json::json!({ "command": "git push" }),
             },
-            hya_provider::FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
+            hya_provider_test_support::FakeStep::Finish(hya_proto::FinishReason::ToolCalls),
         ],
         vec![
-            hya_provider::FakeStep::Text("denied".into()),
-            hya_provider::FakeStep::Finish(hya_proto::FinishReason::Stop),
+            hya_provider_test_support::FakeStep::Text("denied".into()),
+            hya_provider_test_support::FakeStep::Finish(hya_proto::FinishReason::Stop),
         ],
     ]);
     let mut built = build_session_engine_pure(

@@ -645,11 +645,10 @@ impl HttpProvider {
         caps
     }
 
-    /// The JSON body this route sends for `req` (feature `test-support`).
+    /// The JSON body this route sends for `req`.
     ///
     /// # Errors
     /// Same as a completion request: unknown model or encoding failure.
-    #[cfg(feature = "test-support")]
     pub fn encoded_body(&self, req: CompletionRequest) -> Result<Value, ProviderError> {
         self.prepare_request(req).map(|(_, body)| body)
     }

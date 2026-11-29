@@ -466,7 +466,7 @@ hya_runtime_abi::export_native_bundle_v2!(|ctx, out| {
     out.uri_schema_handlers.push(Arc::new(TestV2UriHandler));
     out.drivers.push(Arc::new(TestV2Driver));
     out.providers.push(ProviderKindEntry {
-        protocol: hya_provider::test_support::stub_protocol("probe-kind"),
+        protocol: hya_provider_test_support::stub_protocol("probe-kind"),
         auth_flow: Some(Arc::new(TestV2AuthFlow)),
     });
     let _unused: BTreeMap<String, String> = BTreeMap::new();

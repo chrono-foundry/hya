@@ -19,7 +19,8 @@ use hya_engine::{
     RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeOverlay, SessionEngine, SourceApi,
 };
 use hya_proto::FinishReason;
-use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::{AppState, V2Grpc, build, router};
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules};

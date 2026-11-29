@@ -20,9 +20,10 @@ use hya_proto::{
     ToolPartState,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, HttpProvider, Provider,
-    ProviderError, ProviderRouter, RouteCredential,
+    Capabilities, CompletionRequest, EventStream, HttpProvider, Provider, ProviderError,
+    ProviderRouter, RouteCredential,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_runtime_abi::{HostError, SHELL_COMMAND};
 use hya_store::SessionStore;
 use hya_tool::{

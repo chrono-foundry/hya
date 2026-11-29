@@ -11,7 +11,8 @@ use hya_engine::{
     AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
 };
 use hya_proto::{AgentName, FinishReason, ModelRef, SessionKind};
-use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+use hya_provider::ProviderRouter;
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::{InteractionPlane, PermissionPlane, PermissionRules};
 use tokio_util::sync::CancellationToken;

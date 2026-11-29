@@ -14,7 +14,7 @@ use std::sync::Arc;
 use hya_agent_channels::AgentChannelsService;
 use hya_multi_agent::model::{ArchiveReason, MailFact};
 use hya_proto::{ActorClaim, ActorEpoch, FinishReason, PartProjection, SessionId, ToolPartState};
-use hya_provider::FakeStep;
+use hya_provider_test_support::FakeStep;
 use serde_json::{Value, json};
 
 use crate::support::lifecycle::{Gate, Harness, Round, isolated_config_in, output};

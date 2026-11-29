@@ -27,9 +27,8 @@ use hya_plugin::messages::{
 use hya_plugin::protocol::Frame;
 use hya_plugin::{PluginHost, PreparedPlugin};
 use hya_proto::{Event, FinishReason, MessageId, OwnerRunId, ToolName, ToolSchema};
-use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, FakeStep, Provider, ProviderError,
-};
+use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::{
     InteractionPlane, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx,
     ToolError, ToolOperation, ToolPermission,

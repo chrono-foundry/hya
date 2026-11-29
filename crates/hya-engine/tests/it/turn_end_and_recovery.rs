@@ -24,9 +24,10 @@ use hya_proto::{
     ToolSchema,
 };
 use hya_provider::{
-    Capabilities, CompletionRequest, DevProvider, EventStream, FakeProvider, FakeStep, Provider,
-    ProviderError, ProviderRouter,
+    Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
+    ProviderRouter,
 };
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_runtime_abi::TurnStart;
 use hya_store::{OwnerRunId, SessionStore, StoreError};
 use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolRegistry};

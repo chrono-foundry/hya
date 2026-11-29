@@ -619,8 +619,9 @@ mod shutdown_order_tests {
     use axum::{body::Body, http::Request};
     use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
     use hya_proto::{AgentName, FinishCause, FinishReason, ModelRef, Role};
+    use hya_provider::ProviderRouter;
     use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
-    use hya_provider::{FakeProvider, FakeStep, ProviderRouter};
+    use hya_provider_test_support::{FakeProvider, FakeStep};
     use hya_tool::{Mode, PermissionPlane, PermissionRules, Rule};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

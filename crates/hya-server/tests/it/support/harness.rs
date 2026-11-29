@@ -17,9 +17,9 @@ use http_body_util::BodyExt;
 use hya_engine::{AgentSpec, EventBus, SessionEngine};
 use hya_proto::{AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId};
 use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, Provider, ProviderError,
-    ProviderRouter,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
+use hya_provider_test_support::FakeProvider;
 use hya_server::{AppState, Server, build};
 use hya_store::SessionStore;
 use hya_tool::permission::AskRequest;

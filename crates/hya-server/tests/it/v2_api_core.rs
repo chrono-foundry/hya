@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use hya_proto::FinishReason;
-use hya_provider::{FakeProvider, FakeStep};
+use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;

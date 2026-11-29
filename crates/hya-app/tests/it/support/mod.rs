@@ -6,9 +6,8 @@ use std::sync::{Arc, OnceLock};
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
 use hya_engine::RuntimeRegistry;
 use hya_proto::{MessageId, ModelRef, SessionId};
-use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, FakeProvider, Provider, ProviderError,
-};
+use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
+use hya_provider_test_support::FakeProvider;
 use hya_tool::ToolRegistry;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
