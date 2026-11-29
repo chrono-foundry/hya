@@ -815,50 +815,7 @@ impl Drop for CrashChild {
 }
 
 pub async fn crashed_team(test: &str) -> Harness {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let dir = std::env::temp_dir().join(format!("hya-m4-crash-{}", SessionId::new()));
-    std::fs::create_dir(&dir).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let log = std::fs::File::create(dir.join("seed.log")).unwrap();
-    let mut child = CrashChild(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("resident_lifecycle::{test}"),
-                "--include-ignored",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env("HYA_M4_CRASH_SEED", test)
-            .env("HYA_M4_CRASH_DIR", &dir)
-            .env(
-                "HYA_M4_CRASH_READY",
-                listener.local_addr().unwrap().to_string(),
-            )
-            .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    );
-    std::fs::write(dir.join("seed.pid"), child.0.id().to_string()).unwrap();
-    let root = tokio::time::timeout(Duration::from_secs(20), async {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut line = String::new();
-        BufReader::new(socket).read_line(&mut line).await.unwrap();
-        line.trim().parse::<SessionId>().unwrap()
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "crash fixture did not become ready: {}",
-            std::fs::read_to_string(dir.join("seed.log")).unwrap()
-        )
-    });
-    child.0.kill().unwrap();
-    child.0.wait().unwrap();
-    drop(child);
-    Harness::open(dir, Some(root), Vec::new()).await
+    crashed_team_in("resident_lifecycle", test).await
 }
 
 /// The public installed-Bundle route supplies a real executable sidecar.
@@ -1101,6 +1058,7 @@ pub async fn crashed_team_in(module: &str, test: &str) -> Harness {
             .spawn()
             .unwrap(),
     );
+    std::fs::write(dir.join("seed.pid"), child.0.id().to_string()).unwrap();
     let root = tokio::time::timeout(Duration::from_secs(20), async {
         let (socket, _) = listener.accept().await.unwrap();
         let mut line = String::new();
