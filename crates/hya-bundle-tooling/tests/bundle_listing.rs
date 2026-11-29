@@ -16,7 +16,7 @@ async fn each_first_party_bundle_is_listed_once() {
     // SAFETY: the only test in this binary; no other thread reads the environment.
     unsafe { std::env::set_var("XDG_DATA_HOME", &data_home) };
 
-    let rows = hya_app::bundle_admin::listings_for(None, &BuiltinBundleSelection::full())
+    let rows = hya_bundle_tooling::admin::listings_for(None, &BuiltinBundleSelection::full())
         .await
         .unwrap();
     let mut counts = BTreeMap::<&str, usize>::new();

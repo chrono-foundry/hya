@@ -644,7 +644,7 @@ scripts/bundle-ci/
 
 ### 8.1 `builtin-bundles` Workflow (`.github/workflows/builtin-bundles.yml`)
 
-Scoped strictly to `bundles/builtin/**` (plus bundle core/loader crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
+Scoped strictly to `bundles/builtin/**` (plus the bundle core, loader, and tooling crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
 
 1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (15 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
 2. **`validate`** — runs `scripts/bundle-ci/verify.mjs` static schema and descriptor validation across all 21 built-in bundles.

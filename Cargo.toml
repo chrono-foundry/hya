@@ -42,6 +42,7 @@ hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }
 hya-bundle = { path = "crates/hya-bundle" }
+hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
 hya-proto = { path = "crates/hya-proto" }
 hya-provider = { path = "crates/hya-provider", default-features = false }
 hya-tool = { path = "crates/hya-tool" }

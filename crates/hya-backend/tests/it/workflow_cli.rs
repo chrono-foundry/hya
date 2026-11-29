@@ -8,7 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use hya_bundle::{BundleSource, write_public_package};
+use hya_bundle::BundleSource;
+use hya_bundle_tooling::write_public_package;
 use serde_json::Value;
 
 use crate::common::{

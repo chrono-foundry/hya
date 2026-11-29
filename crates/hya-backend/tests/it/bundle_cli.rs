@@ -8,7 +8,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use hya_bundle::{BundleSource, SourceFile, write_public_package};
+use hya_bundle::{BundleSource, SourceFile};
+use hya_bundle_tooling::write_public_package;
 
 use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin};
 

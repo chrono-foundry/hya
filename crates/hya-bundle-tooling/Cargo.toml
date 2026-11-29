@@ -1,0 +1,21 @@
+[package]
+name = "hya-bundle-tooling"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-app = { workspace = true }
+hya-bundle = { workspace = true }
+hya-engine = { workspace = true }
+hya-proto = { workspace = true }
+hya-server = { workspace = true }
+sevenz-rust2 = { workspace = true, features = ["compress"] }
+sha2 = { workspace = true }
+tokio = { workspace = true }

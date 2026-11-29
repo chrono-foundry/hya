@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_bundle::{BundleSource, SourceFile, write_public_package};
+use hya_bundle::{BundleSource, SourceFile};
+use hya_bundle_tooling::write_public_package;
 use hya_e2e::{
     E2eEnv, E2eEnvBuilder, default_backend_bin, fake_requests_from, materialize_public_bundle,
     mcp_echo_script, text_step, tool_step, unique_temp_dir,

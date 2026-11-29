@@ -5,6 +5,7 @@ on:
     paths:
       - "bundles/builtin/**"
       - "crates/hya-bundle/**"
+      - "crates/hya-bundle-tooling/**"
       - "crates/hya-runtime-abi/**"
       - "crates/hya-tool-loader/**"
       - "crates/xtask/src/package_bundle.rs"
@@ -14,6 +15,7 @@ on:
     paths:
       - "bundles/builtin/**"
       - "crates/hya-bundle/**"
+      - "crates/hya-bundle-tooling/**"
       - "crates/hya-runtime-abi/**"
       - "crates/hya-tool-loader/**"
       - "crates/xtask/src/package_bundle.rs"

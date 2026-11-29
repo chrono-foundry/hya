@@ -7,16 +7,17 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
-use hya_app::bundle_admin::{self, InstallTarget, Removed, SelfCheck};
 use hya_app::bundle_registry::{
     BundleInstallAction, BundleInstallPlan, BundleRegistry, BundleRegistryError,
     LoadedBundleRegistryRecord, NamespaceInstallPolicy,
 };
 use hya_app::project_bundles::{ProjectBundle, find_project_bundle, plan_project_install};
 use hya_bundle::{
-    Bundle, BundleSource, PreparedCatalog, PreparedProcessKind, PublicPackageInspection,
-    SourceFile, inspect_public_package, prepare_package, write_public_package,
+    Bundle, BundleSource, PreparedCatalog, PreparedProcessKind, SourceFile, inspect_public_package,
+    prepare_package,
 };
+use hya_bundle_tooling::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
+use hya_bundle_tooling::{PublicPackageInspection, write_public_package};
 use hya_server::BundleListing;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -416,8 +417,7 @@ async fn stage_claude_source(source: &Path) -> anyhow::Result<PathBuf> {
     let bundle_source = hya_bundle::BundleSource::new(source.display().to_string(), files);
     // `write_public_package` runs the canonical prepare pipeline, so namespace,
     // digest, and identity validation is shared with every other install path.
-    let bytes =
-        hya_bundle::write_public_package(&bundle_source).context("prepare claude plugin bundle")?;
+    let bytes = write_public_package(&bundle_source).context("prepare claude plugin bundle")?;
 
     let registry_path = hya_app::bundle_registry_path();
     let registry_parent = registry_path
@@ -2426,7 +2426,7 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
             ],
         );
         let pkg = dir.join("decl-demo.hyabundle");
-        let bytes = hya_bundle::write_public_package(&source).unwrap();
+        let bytes = hya_bundle_tooling::write_public_package(&source).unwrap();
         std::fs::write(&pkg, &bytes).unwrap();
 
         let info = super::format_info_file(&pkg).unwrap();

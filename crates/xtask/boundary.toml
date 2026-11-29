@@ -47,7 +47,7 @@ r1 = ["crates/hya-runtime-abi", "crates/hya-tool-loader", "crates/hya-bundle", "
 r2 = ["crates/hya-server", "crates/hya-api", "crates/hya-app", "crates/hya-relay", "crates/hya-updater", "proto"]
 entry = ["crates/hya-backend"]
 clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
-bundle_tooling = []
+bundle_tooling = ["crates/hya-bundle-tooling"]
 repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-migration"]
 # The five standard tools are counted on their own row.
 rows = { "standard tools" = ["crates/hya-core/src/kernel/tools/read.rs", "crates/hya-core/src/kernel/tools/write.rs", "crates/hya-core/src/kernel/tools/edit.rs", "crates/hya-core/src/kernel/tools/bash.rs", "crates/hya-core/src/kernel/tools/grep.rs"] }

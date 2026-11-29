@@ -1376,6 +1376,7 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-tooling",
  "hya-engine",
  "hya-plugin-claude",
  "hya-proto",
@@ -1416,6 +1417,20 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "hya-bundle-tooling"
+version = "0.0.0"
+dependencies = [
+ "hya-app",
+ "hya-bundle",
+ "hya-engine",
+ "hya-proto",
+ "hya-server",
+ "sevenz-rust2",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]
@@ -1547,6 +1562,7 @@ dependencies = [
  "futures",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-tooling",
  "hya-proto",
  "hya-sdk",
  "hya-store",
@@ -5254,6 +5270,7 @@ dependencies = [
  "futures",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-tooling",
  "hya-engine",
  "hya-proto",
  "hya-provider",
