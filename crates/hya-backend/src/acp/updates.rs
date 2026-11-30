@@ -5,7 +5,7 @@ use hya_api::v2 as pb;
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub(super) struct Updates {
@@ -163,13 +163,29 @@ struct ToolView {
 impl ToolView {
     fn new(tool: &str, input: Option<&Value>, workdir: &Path) -> Self {
         let field = |name: &str| input.and_then(|i| i[name].as_str());
-        let path = field("path").map(|path| workdir.join(path));
-        let shown = path.as_deref().map(|path| {
-            path.strip_prefix(workdir)
-                .unwrap_or(path)
-                .display()
-                .to_string()
+        let raw_path = field("path");
+        let path = raw_path.filter(|raw| !raw.contains("://")).map(|raw| {
+            let mut normalized = PathBuf::new();
+            for component in workdir.join(raw).components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            normalized
         });
+        let shown = match &path {
+            Some(path) => Some(
+                path.strip_prefix(workdir)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string(),
+            ),
+            None => raw_path.map(str::to_owned),
+        };
         let (kind, title) = match (tool, field("command"), field("pattern")) {
             ("read", ..) => (
                 acp::ToolKind::Read,
@@ -300,5 +316,25 @@ mod tests {
             (Some("x"), "y")
         );
         assert!(updates.message(&message(vec![part])).is_empty());
+    }
+
+    #[test]
+    fn edits_on_handles_have_no_file_location_or_diff() {
+        let input = serde_json::json!({"path": "local://handle-1", "old": "x", "new": "y"});
+        let view = ToolView::new("edit", Some(&input), Path::new("/repo/sub"));
+        assert_eq!(view.title, "Edit local://handle-1");
+        assert!(view.locations.is_empty());
+        assert!(view.diff.is_none());
+    }
+
+    #[test]
+    fn edit_locations_fold_parent_components() {
+        let input = serde_json::json!({"path": "../outside.rs", "new": "y"});
+        let view = ToolView::new("edit", Some(&input), Path::new("/repo/sub"));
+        assert_eq!(view.locations[0].path, Path::new("/repo/outside.rs"));
+        let Some(acp::ToolCallContent::Diff(diff)) = view.diff else {
+            panic!("expected a diff");
+        };
+        assert_eq!(diff.path, Path::new("/repo/outside.rs"));
     }
 }
