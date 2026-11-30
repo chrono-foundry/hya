@@ -145,16 +145,26 @@ Adapt Hya to your workflow from lightweight Markdown up to compiled Rust extensi
 
 - **Zero-code customization:** Project rules in `AGENTS.md`, on-demand domain playbooks in `SKILL.md`, reusable `.hya/commands/<name>.md` slash commands, MCP servers in `config.toml`, and multi-stage `.hya/workflows/*.hya.md` DAGs.
 - **Bundles (`.hyabundle`):** Package agents, tools, hooks, custom `/v2` HTTP/gRPC endpoints (`BundleApi`), CLI subcommands, and sandboxed `@hya/tui-sdk` v2 UI panels into a single verifiable package. Your bundles use the exact same Lockstep Native ABI v2 and TUI SDK entry points as Hya's own first-party bundles.
-- **Composable runtime profiles:** Run `--bare` for the minimal 8-tool core (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), `--pure` to ignore external project/user context, or `--bundles <SPEC>` to pick an exact subset:
+- **Profiles (Distribution & Configuration):**
+  - **Distribution profiles** install or mirror a curated bundle set from a registry in one command — `default` (all 21 first-party bundles), `minimal`, `providers`, or `tui` — via `hya bundle install --profile <name> -y` or `hya bundle mirror --profile <name>`.
+  - **Configuration profiles** (`profiles/*.toml` beside `config.toml`) are standalone, composable presets supporting `extends` inheritance (e.g. `extends = "default"`). Switch models, roles, enabled/disabled bundles, MCP servers, or `permission_preset` per workflow with `--profile <name>` or `HYA_PROFILE`, and inspect the merged result with `hya profile list` or `hya config show --profile <name> --effective` ([Profiles reference](docs/reference/configuration.md#profiles-and-registered-projects)).
+- **Per-run bundle selection (`--bare`, `--pure`, `--bundles`):** Override bundle composition for a single run without editing config — run `--bare` for the minimal 8-tool core (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), `--pure` to ignore external project/user context, or `--bundles <SPEC>` to pick an exact subset:
 
 ```sh
+# Install a named registry distribution profile
+hya bundle install --profile minimal -y
+
+# Run with a standalone configuration profile (e.g., profiles/review.toml)
+hya --profile review
+hya config show --profile review --effective
+
 # Pure kernel run with zero bundles
 hya --bare --pure --model hya/offline exec --ephemeral "hello"
 
 # Compose only workflow, TUI presets, and the OpenAI provider
 hya --bundles workflow,tui,provider-openai
 
-# Full profile minus network and multi-agent bundles
+# Full bundle set minus network and multi-agent bundles
 hya --bundles full,-network,-multi-agent
 ```
 
