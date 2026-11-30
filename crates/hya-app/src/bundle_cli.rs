@@ -50,7 +50,7 @@ pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<Cli
 /// [`cli_contributions`] with an explicit `--bundles <SPEC>` override.
 ///
 /// Precedence matches [`crate::builtin_selection_for`], except malformed
-/// `config.yaml` falls back to default built-ins so `hya --help` and read-only
+/// `config.toml` falls back to default built-ins so `hya --help` and read-only
 /// inspection keep working. Explicit `--bundles` or `HYA_BUILTIN_BUNDLES`
 /// syntax errors are still returned so typos surface immediately.
 ///
@@ -88,7 +88,7 @@ fn resolve_cli_selection(
             .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV));
     }
     // CLI subcommand discovery (`hya --help`, read-only `hya workflow info`)
-    // must keep working even when `config.yaml` is malformed; runtime and
+    // must keep working even when `config.toml` is malformed; runtime and
     // provider/OAuth commands surface `configured_builtin_bundles()` errors.
     Ok(crate::config::configured_builtin_bundles().unwrap_or_default())
 }
@@ -159,7 +159,7 @@ pub async fn invoke_read_only_bundle_api_for(
     pure: bool,
 ) -> anyhow::Result<Option<NativeBundleApiReply>> {
     // Read-only catalog inspection must remain usable even when runtime
-    // `config.yaml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
+    // `config.toml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
     // errors still surface.
     let selection = resolve_cli_selection(bare, bundles)?;
     let active = resolve_active_bundles(&selection, pure)
@@ -509,10 +509,12 @@ impl HostCatalogReader for ReadOnlyCliHostRuntime {
     }
 
     async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
-        Ok(crate::config::read_bundle_config_json(
-            &self.config_file,
-            bundle_id,
-        ))
+        crate::bundle_config::BundleConfigResolver::new(
+            self.config_file.clone(),
+            Default::default(),
+        )
+        .read(bundle_id)
+        .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
     }
 
     async fn global_config(&self) -> Result<Value, HostError> {

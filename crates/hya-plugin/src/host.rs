@@ -862,6 +862,7 @@ for line in sys.stdin:
             ],
             timeout_ms: Some(timeout_ms),
             env: Default::default(),
+            config: Default::default(),
             plugin_dir: None,
             launch: crate::config::ProcessLaunch::Bundle {
                 root: std::env::current_dir().unwrap(),
@@ -896,7 +897,7 @@ for line in sys.stdin:
  else: result={}
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
 "#.into()],
-            timeout_ms: Some(1000), env: Default::default(), plugin_dir: None, launch: Default::default(),
+            timeout_ms: Some(1000), env: Default::default(), config: Default::default(), plugin_dir: None, launch: Default::default(),
         };
         let conn = super::connection::connect_one(
             spec,

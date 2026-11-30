@@ -1,5 +1,5 @@
 //! `hya model list|default`: inspect the effective model catalog and read/set
-//! `default_model` in `config.yaml`.
+//! `default_model` in `config.toml`.
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -20,7 +20,7 @@ pub(crate) enum ModelCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show or set `default_model` in `config.yaml`.
+    /// Show or set `default_model` in `config.toml`.
     Default {
         /// New default model (`provider/model` or `provider/model#effort`). Omit to display current.
         #[arg(id = "default_model", value_name = "MODEL")]
@@ -138,6 +138,9 @@ fn model_json(model: &ProviderModel) -> serde_json::Value {
     }
     if model.capabilities.max_output > 0 {
         entry["output"] = serde_json::json!(model.capabilities.max_output);
+    }
+    if let Some(cost) = model.capabilities.cost {
+        entry["cost"] = serde_json::json!(cost);
     }
     if let Some(reasoning) = model.reasoning {
         entry["reasoning"] = serde_json::json!(reasoning);

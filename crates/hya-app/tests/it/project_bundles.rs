@@ -341,7 +341,11 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
     let empty_root = temp_path("cache-empty");
     write_project_bundle(&root_a, "live", "hya/live", "Version one");
     write_project_bundle(&root_b, "other", "hya/other", "Other");
-    std::fs::write(root_a.join(".hya/bundles/live/config.yml"), "agents: {}\n").unwrap();
+    std::fs::write(
+        root_a.join(".hya/bundles/live/config.toml"),
+        "label = \"fixture\"\n",
+    )
+    .unwrap();
 
     let h = Harness::new(&state).await;
     let scope_a = project(&[&root_a]);
@@ -367,7 +371,7 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
         for rel in [
             "bundle.hya.md",
             "resources/skills/live-skill.md",
-            "config.yml",
+            "config.toml",
         ] {
             let path = CString::new(
                 root_a
@@ -635,13 +639,13 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
     assert_eq!(prompt_of(&before, "readable-agent"), "R");
     assert!(before.resolve_agent("old-agent").is_none());
 
-    // Invalid manifest + unreadable config.yml retain `kept` while updating `other`.
+    // Invalid manifest + unreadable config.toml retain `kept` while updating `other`.
     std::fs::write(
         bad.join(".hya/bundles/kept/bundle.hya.md"),
         "---\nkind: invalid\n---\n",
     )
     .unwrap();
-    std::fs::create_dir(bad.join(".hya/bundles/kept/config.yml")).unwrap();
+    std::fs::create_dir(bad.join(".hya/bundles/kept/config.toml")).unwrap();
     write_project_bundle(&good, "other", "acme/other", "AFTER-1");
     assert!(
         h.refresh
@@ -740,7 +744,7 @@ async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retr
 }
 
 #[tokio::test]
-async fn project_bundle_model_config_isolation_save_and_request_routing() {
+async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     let _env = crate::support::env_read_lock().await;
     struct Recording(std::sync::Mutex<Vec<CompletionRequest>>);
     #[async_trait::async_trait]
@@ -787,10 +791,11 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
     let root_b = temp_path("model-b");
     write_project_bundle(&root_a, "tools", "acme/tools", "Tools A.");
     write_project_bundle(&root_b, "tools", "acme/tools", "Tools B.");
-    let config_a = root_a.join(".hya/bundles/tools/config.yml");
+    let user_config = state.join("config-home/hya/config.toml");
+    std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();
     std::fs::write(
-        &config_a,
-        "agents:\n  tools-agent:\n    model: p/project-a\n    reasoning: high\n",
+        &user_config,
+        "schema_version = 3\n[agents.tools-agent]\nmodel = 'p/configured'\nreasoning = 'high'\n",
     )
     .unwrap();
 
@@ -798,15 +803,6 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
 
-    let a = h.bind(&scope_a).await;
-    let b = h.bind(&scope_b).await;
-    assert_eq!(
-        a.configured_agent_model("tools-agent"),
-        Some(&ModelRef::new("p/project-a"))
-    );
-    assert_eq!(b.configured_agent_model("tools-agent"), None);
-
-    // Project model & effort beat user-level defaults on actual provider requests.
     let provider = Arc::new(Recording(Default::default()));
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = hya_proto::OwnerRunId::new();
@@ -826,11 +822,28 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
         )
         .with_catalog_refresh(h.refresh.clone()),
     );
-    h.runtime
-        .publish_agent_effort_configuration(std::collections::BTreeMap::from([(
-            "tools-agent".into(),
-            ReasoningEffort::Low,
-        )]));
+    let control = hya_app::PersistentAgentModelControl::load(
+        store.clone(),
+        owner,
+        Arc::clone(&h.runtime),
+        engine.clone(),
+    )
+    .await
+    .unwrap()
+    .with_configuration(hya_app::agent_model_config::AgentModelConfigFiles::new(
+        user_config.clone(),
+    ))
+    .await
+    .unwrap();
+    let a = h.bind(&scope_a).await;
+    assert_eq!(
+        a.configured_agent_model("tools-agent"),
+        Some(&ModelRef::new("p/configured"))
+    );
+    assert_eq!(
+        h.bind(&scope_b).await.configured_agent_model("tools-agent"),
+        Some(&ModelRef::new("p/configured"))
+    );
     let registered = store
         .create_project("effort", &[root_a.display().to_string()])
         .await
@@ -860,22 +873,10 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
         .unwrap();
     {
         let captured = provider.0.lock().unwrap();
-        assert_eq!(captured[0].model.as_str(), "p/project-a");
+        assert_eq!(captured[0].model.as_str(), "p/configured");
         assert_eq!(captured[0].reasoning, Some(ReasoningEffort::High));
     }
 
-    // Saving through AgentModelControl writes only to Project A's config.yml, never user scope or Project B.
-    let user_config = state.join("config-home/hya/config.yaml");
-    let control =
-        hya_app::PersistentAgentModelControl::load(store, owner, Arc::clone(&h.runtime), engine)
-            .await
-            .unwrap()
-            .with_configuration(hya_app::agent_model_config::AgentModelConfigFiles::new(
-                user_config.clone(),
-            ))
-            .await
-            .unwrap();
-    let project_file = std::path::absolute(&config_a).unwrap();
     let row = control
         .save_configuration(
             a,
@@ -887,10 +888,10 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
         .unwrap();
     assert_eq!(
         row.configuration_path.as_deref(),
-        Some(project_file.to_string_lossy().as_ref())
+        Some(user_config.to_string_lossy().as_ref())
     );
     assert!(
-        std::fs::read_to_string(&project_file)
+        std::fs::read_to_string(&user_config)
             .unwrap()
             .contains("hya/offline")
     );
@@ -901,7 +902,7 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
     );
     assert_eq!(
         h.bind(&scope_b).await.configured_agent_model("tools-agent"),
-        None
+        Some(&ModelRef::new("hya/offline"))
     );
 }
 

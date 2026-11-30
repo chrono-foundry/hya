@@ -471,6 +471,16 @@ async fn list_models(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListModelsResponse>, V2Error> {
     let request: pb::ListModelsRequest = super::query_request(&[], &query)?;
+    match st.provider_control.reload_catalog().await {
+        Ok(true) => st.notify_catalog_updated(),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "live catalog reload failed during ListModels; serving last valid snapshot"
+            );
+        }
+    }
     let mut models = model_rows(&st.engine.provider_catalog_snapshot());
     if !request.provider_id.is_empty() {
         models.retain(|model| model.provider_id == request.provider_id);
@@ -544,6 +554,16 @@ async fn list_providers(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListProvidersResponse>, V2Error> {
     let request: pb::ListProvidersRequest = super::query_request(&[], &query)?;
+    match st.provider_control.reload_catalog().await {
+        Ok(true) => st.notify_catalog_updated(),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "live catalog reload failed during ListProviders; serving last valid snapshot"
+            );
+        }
+    }
     let snapshot = st.engine.provider_catalog_snapshot();
     let providers = provider_rows(&st, &snapshot).await;
     let (providers, page) = paginate(providers, &request.page)?;

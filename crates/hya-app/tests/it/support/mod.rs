@@ -50,6 +50,14 @@ impl EnvVarGuard {
         // SAFETY: callers hold the process-wide `env_lock` gate.
         unsafe { std::env::set_var(key, value) };
     }
+
+    pub fn remove(&mut self, key: &'static str) {
+        if !self.saved.iter().any(|(existing, _)| *existing == key) {
+            self.saved.push((key, std::env::var_os(key)));
+        }
+        // SAFETY: callers hold the process-wide `env_lock` gate.
+        unsafe { std::env::remove_var(key) };
+    }
 }
 
 impl Drop for EnvVarGuard {

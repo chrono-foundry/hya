@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 
 /// [`HostRuntime`] backed by `hya-app`'s [`SessionStore`], [`ProviderRouter`],
-/// active `config.yaml` path, and late-attached [`SessionEngine`] + native drivers.
+/// active `config.toml` path, and late-attached [`SessionEngine`] + native drivers.
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
@@ -1580,10 +1580,24 @@ impl HostCatalogReader for AppHostRuntime {
     }
 
     async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
-        Ok(crate::config::read_bundle_config_json(
-            &self.config_file,
-            bundle_id,
-        ))
+        self.on_host(async move {
+            let project = if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
+                let workdir = &self.default_agent.workdir;
+                let scope = engine.catalog_scope_for_directory(Some(workdir)).await;
+                engine
+                    .runtime_registry()
+                    .scope_overlay(&scope.key())
+                    .map_or_else(Default::default, |overlay| {
+                        overlay.project_bundle_dirs.clone()
+                    })
+            } else {
+                Default::default()
+            };
+            crate::bundle_config::BundleConfigResolver::new(self.config_file.clone(), project)
+                .read(bundle_id)
+                .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
+        })
+        .await
     }
 
     async fn global_config(&self) -> Result<Value, HostError> {
@@ -1601,7 +1615,7 @@ impl HostCatalogReader for AppHostRuntime {
             if yaml.trim().is_empty() {
                 return Ok(Value::Null);
             }
-            Ok(serde_norway::from_str::<serde_norway::Value>(&yaml)
+            Ok(toml::from_str::<toml::Table>(&yaml)
                 .ok()
                 .and_then(|value| serde_json::to_value(value).ok())
                 .unwrap_or(Value::Null))
@@ -1918,13 +1932,13 @@ mod tests {
     use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
     #[tokio::test]
-    async fn global_config_reads_yaml_and_suppresses_ambient_config_in_pure_mode() {
+    async fn global_config_reads_toml_and_suppresses_ambient_config_in_pure_mode() {
         let dir = std::env::temp_dir().join(format!("hya-app-host-runtime-{}", SessionId::new()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let config_file = dir.join("config.yaml");
+        let config_file = dir.join("config.toml");
         tokio::fs::write(
             &config_file,
-            "schema_version: 2\nreferences:\n  docs:\n    path: ./docs\n",
+            "schema_version = 3\n[references.docs]\npath = \"./docs\"\n",
         )
         .await
         .unwrap();

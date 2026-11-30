@@ -5,11 +5,12 @@ use std::io::Write as _;
 
 use sha2::{Digest as _, Sha256};
 
-const ABI_SOURCES: [&str; 4] = [
+const ABI_SOURCES: [&str; 5] = [
     "src/lib.rs",
     "src/kinds.rs",
     "src/oauth.rs",
     "src/catalog_discovery.rs",
+    "src/registry.rs",
 ];
 
 fn main() -> std::io::Result<()> {

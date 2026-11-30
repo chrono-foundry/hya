@@ -13,6 +13,7 @@ test("tuiConfigPath: HYA_TUI_TOML, then next to HYA_TUI_CONFIG, then XDG, then ~
   expect(tuiConfigPath({ HYA_TUI_TOML: "/x/a.toml", HYA_TUI_CONFIG: "/y/tui.json" })).toBe("/x/a.toml")
   expect(tuiConfigPath({ HYA_TUI_CONFIG: "/y/tui.json", XDG_CONFIG_HOME: "/xdg" })).toBe("/y/tui.toml")
   expect(tuiConfigPath({ XDG_CONFIG_HOME: "/xdg", HOME: "/home/u" })).toBe("/xdg/hya/tui.toml")
+  expect(tuiConfigPath({ HYA_TUI_STATE: "/other/state.json", HYA_HOME: "/hya" })).toBe("/hya/config/tui.toml")
   expect(tuiConfigPath({ HOME: "/home/u" })).toBe("/home/u/.config/hya/tui.toml")
 })
 
@@ -94,7 +95,7 @@ test("unknown presets, cycles, and chains deeper than 8 fall back to the default
 
 test("bad items are ignored one by one; later-version keys say so; the rest applies", () => {
   const resolved = resolveTuiConfig(parse([
-    "version = 2",
+    "version = 3",
     "colour = 1",
     "[statusline]",
     'enabled = "yes"',
@@ -121,10 +122,9 @@ test("bad items are ignored one by one; later-version keys say so; the rest appl
   expect(resolved.structure.statusline).toEqual({ enabled: true, segments: ["model"], placement: "band" })
   expect(resolved.structure.composer.style).toBe("box")
   expect(resolved.warnings).toEqual([
-    "version 2 is newer than this TUI (1); reading the keys it knows",
+    "version 3 is newer than this TUI (2); reading the keys it knows",
     "Unknown key colour; ignored",
     "[layout] is not supported in this version; ignored",
-    "[keys] is not supported in this version; ignored",
     "startup.sections: unknown section nope; ignored",
     "todos.max_rows: expected an integer from 1 to 6; ignored",
     "statusline.enabled: expected true or false; ignored",
@@ -132,6 +132,7 @@ test("bad items are ignored one by one; later-version keys say so; the rest appl
     'composer.style: expected "box" or "band"; ignored',
     "composer.paste.collapse_chars: expected an integer ≥ 1; ignored",
     "composer.attachments is not supported in this version; ignored",
+    "keys.workspace: Unknown shortcut key: workspace; ignored",
   ])
   expect(resolved.structure.composer.paste).toEqual({ collapse_lines: 5, collapse_chars: 1000, wrap: true, image_resize: false })
   expect(resolved.structure.startup).toMatchObject({ quiet: true, sections: ["skills"] })
@@ -167,4 +168,44 @@ test("the template parses with no warnings and resolves to the default; init nev
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("v2 preferences and pane tables preserve valid fields alongside warnings", () => {
+  const config = resolveTuiConfig(parse(`
+version = 2
+preset = "focus"
+theme = "ember"
+vim = true
+notifications = false
+permission_mode = "manual"
+
+[keys]
+f6 = { command = "/layout focus left", scope = "workspace" }
+f7 = { command = "not a slash command", scope = "workspace" }
+
+[presets.focus]
+extends = "workspace"
+panes."hya/multi-agent#subagents" = { enabled = true, sort = "recent" }
+
+[subagents]
+enabled = true
+
+[panes."hya/multi-agent#subagents"]
+enabled = false
+columns = ["name"]
+
+[panes."example/bundle#other"]
+enabled = "false"
+`))
+  expect(config.preferences).toEqual({
+    theme: "ember", vim: true, notifications: false, permissionMode: "manual",
+    keybindings: { F6: { command: "/layout focus left", scope: "workspace" } },
+  })
+  expect(config.structure.subagents.enabled).toBe(true)
+  expect(config.panes["hya/multi-agent#subagents"]).toEqual({ enabled: false, sort: "recent", columns: ["name"] })
+  expect(config.panes["example/bundle#other"]).toEqual({})
+  expect(config.warnings).toEqual([
+    "panes.example/bundle#other.enabled: expected true or false; ignored",
+    "keys.f7: Binding for f7 must contain a single slash command; ignored",
+  ])
 })

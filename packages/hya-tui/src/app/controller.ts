@@ -687,6 +687,9 @@ export function createController({ client, store, directory, remote: startedRemo
   /** Execute a v2 dynamic pane lifecycle command (`pane.open`, `pane.pin`, `pane.close`, `pane.focus`). */
   function paneCommand(command: PaneHostCommand, origin: CommandOrigin): JsonValue | undefined {
     const paneKey = command.pane.includes("#") ? command.pane : `${origin.extension}#${command.pane}`
+    if ((command.command === "pane.open" || command.command === "pane.pin") && !extensionManager.paneEnabled(paneKey)) {
+      throw new Error(`Pane ${paneKey} is disabled in tui.toml`)
+    }
     const descriptor = extensionManager.panes().find((pane) => pane.key === paneKey)
     switch (command.command) {
       case "pane.open": {
@@ -818,7 +821,7 @@ export function createController({ client, store, directory, remote: startedRemo
   }
 
   /**
-   * Merge `patch` into `tui.json`. Only the `workspace` structure owns
+   * Merge `patch` into `tui-state.json`. Only the `workspace` structure owns
    * `paneLayout` (ADR-0036 D10): the chat column of the other presets is
    * never written over the saved tree.
    */

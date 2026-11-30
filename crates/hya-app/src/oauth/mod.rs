@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use hya_provider::{OAuthLoginRequest, ProviderKinds};
 
-use crate::auth::AuthCredential;
+use crate::auth::{AuthCredential, CredentialStore, JsonFileCredentialStore};
 use crate::config;
 
 pub use ensure::{
@@ -26,7 +26,7 @@ pub use hya_provider::OAuthError;
 /// Options for `oauth login`.
 #[derive(Debug, Clone)]
 pub struct OAuthLoginOptions {
-    /// Provider id written under `providers.<id>` and `auth/<id>.yaml`.
+    /// Provider id written under `providers.<id>` and as a key in `auth.json`.
     pub provider: String,
     /// OAuth type of the registered flow to run (`--type`).
     pub oauth_type: String,
@@ -39,7 +39,7 @@ pub struct OAuthLoginOptions {
     pub model: Option<String>,
     /// Optional inference base URL override for the provider route.
     pub base_url: Option<String>,
-    /// Override auth directory (tests).
+    /// Override the data directory containing `auth.json` (tests).
     pub auth_dir: Option<PathBuf>,
     /// Override config path (tests).
     pub config_path: Option<PathBuf>,
@@ -56,7 +56,7 @@ pub struct OAuthLoginResult {
     pub oauth_type: String,
     /// Config `kind` written for the provider.
     pub kind: String,
-    /// Path of the saved auth credential file.
+    /// Path of the shared `auth.json` credential file.
     pub auth_path: PathBuf,
     /// Path of the updated `config.yaml`.
     pub config_path: PathBuf,
@@ -119,16 +119,14 @@ pub async fn login(
         )
         .await?;
 
-    let auth_dir = options
+    let auth_path = options
         .auth_dir
-        .clone()
-        .or_else(crate::auth::auth_dir)
-        .ok_or_else(|| {
-            OAuthError::Config("no config directory (set HOME or XDG_CONFIG_HOME)".into())
-        })?;
+        .as_deref()
+        .map(crate::auth::auth_file_in)
+        .or_else(crate::auth::auth_file_path)
+        .ok_or_else(|| OAuthError::Config(crate::auth::MISSING_DATA_DIR.into()))?;
     let auth_cred = AuthCredential::OAuth(credential.clone());
-    crate::auth::save_credential_in(&auth_dir, provider, &auth_cred)?;
-    let auth_path = auth_dir.join(format!("{provider}.yaml"));
+    JsonFileCredentialStore::new(auth_path.clone()).save(provider, &auth_cred)?;
 
     let base_url = options
         .base_url

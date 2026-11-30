@@ -19,7 +19,8 @@ use crate::error::BundleError;
 /// Reserved long flag names owned by `hya` core that bundle CLI arguments
 /// may never shadow or mask.
 pub const RESERVED_LONG_FLAGS: &[&str] = &[
-    "help", "version", "model", "effort", "yolo", "bare", "bundles", "pure", "db",
+    "help", "version", "config", "profile", "model", "effort", "yolo", "bare", "bundles", "pure",
+    "db",
 ];
 
 /// Reserved short flag letters owned by `hya` core that bundle CLI arguments

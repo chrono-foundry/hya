@@ -1,16 +1,19 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use serde_norway::{Mapping, Value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
-use super::file::{DEFAULT_CONFIG_YAML, config_path, parse_config};
+use super::file::{DEFAULT_CONFIG_TOML, config_path, parse_config};
+use super::models_file::{
+    DEFAULT_MODELS_TOML, load_models_at, models_path_from_report, parse_models,
+};
 use super::provider::resolve_providers_filtered;
 
-/// Upsert a non-secret OAuth provider route into `config.yaml`.
+/// Upsert a non-secret OAuth provider route into `models.toml`.
 ///
 /// Creates the file (and parents) when missing. Preserves unrelated top-level
 /// keys and the provider's other keys. Does **not** write secrets — tokens
-/// live under `auth/<provider>.yaml`.
+/// live in `auth.json`.
 ///
 /// Existing user-authored model lists remain untouched. OAuth login creates an
 /// empty model field for a new provider so the next startup can discover it;
@@ -26,13 +29,13 @@ pub fn upsert_oauth_provider(
         .map_err(anyhow::Error::from)
 }
 
-/// Failure of a `config.yaml` edit.
+/// Failure of a configuration edit.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigEditError {
     /// The edit would produce an invalid config, or names something absent.
     #[error("{0}")]
     Invalid(String),
-    /// The provider or model entry is not in `config.yaml`.
+    /// The provider or model entry is not in `models.toml`.
     #[error("{0}")]
     NotFound(String),
     /// Reading, parsing, or writing the file failed.
@@ -40,11 +43,11 @@ pub enum ConfigEditError {
     Io(#[from] anyhow::Error),
 }
 
-/// Patch for one model's `models:` entry. Each field is optional: `None`
+/// Patch for one model's `models` entry. Each field is optional: `None`
 /// keeps the entry's current value (or keeps it absent). An empty (after
 /// trimming) `display_name` removes `name`; a zero limit removes that
-/// `limit.*` key (and an empty `limit:` map). `reasoning: Some(_)` writes a
-/// boolean `reasoning` (`Some(true)` keeps a detailed `reasoning:` mapping);
+/// `limit.*` key (and an empty `limit` map). `reasoning Some(_)` writes a
+/// boolean `reasoning` (`Some(true)` keeps a detailed `reasoning` mapping);
 /// there is no clear for `reasoning` here: remove the whole entry instead.
 /// Keys this writer does not manage are always preserved.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -55,11 +58,11 @@ pub struct ModelEntryOverride {
     pub context_limit: Option<u32>,
     /// Entry `limit.output`.
     pub output_limit: Option<u32>,
-    /// Entry `reasoning: true|false`.
+    /// Entry `reasoning true|false`.
     pub reasoning: Option<bool>,
 }
 
-/// Non-secret facts about one provider declaration in `config.yaml`.
+/// Non-secret facts about one provider declaration in `models.toml`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderDeclaration {
     /// Provider id.
@@ -72,425 +75,386 @@ pub struct ProviderDeclaration {
     pub inline_api_key: bool,
 }
 
-fn key(name: &str) -> Value {
-    Value::String(name.to_string())
-}
-
-/// `config.yaml` text (the default document when the file is missing or
-/// blank) and its parsed value.
-struct ConfigSource {
-    raw: String,
-    root: Value,
-}
-
-fn read_config_source(config_path: &Path) -> anyhow::Result<ConfigSource> {
-    let existing = if config_path.exists() {
-        std::fs::read_to_string(config_path)
-            .with_context(|| format!("read {}", config_path.display()))?
-    } else {
-        String::new()
-    };
-    let raw = if existing.trim().is_empty() {
-        DEFAULT_CONFIG_YAML.to_string()
-    } else {
-        existing
-    };
-    let root: Value =
-        serde_norway::from_str(&raw).with_context(|| format!("parse {}", config_path.display()))?;
-    if root.as_mapping().is_none() {
-        anyhow::bail!("config root must be a mapping");
-    }
-    Ok(ConfigSource { raw, root })
-}
-
-/// Read `config.yaml` as a YAML value (the default document when the file is
-/// missing or blank).
-fn read_config_value(config_path: &Path) -> anyhow::Result<Value> {
-    read_config_source(config_path).map(|source| source.root)
-}
-
-/// Borrow `providers:` as a mapping, creating it when absent.
-fn providers_mapping(root: &mut Value) -> anyhow::Result<&mut Mapping> {
-    let map = root
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root must be a mapping"))?;
-    let slot = map
-        .entry(key("providers"))
-        .or_insert_with(|| Value::Mapping(Mapping::new()));
-    if slot.is_null() {
-        *slot = Value::Mapping(Mapping::new());
-    }
-    slot.as_mapping_mut()
-        .ok_or_else(|| anyhow::anyhow!("providers must be a mapping"))
-}
-
-/// Validate and atomically write an edited config document.
-///
-/// `target` is the whole new document. The file text is edited minimally
-/// ([`crate::config_edit`]): only the entries whose values change are
-/// rewritten, so comments, blank lines, key order, quoting, and indentation
-/// elsewhere are kept. The edited text must parse back to exactly `target`,
-/// otherwise the edit is aborted and the file left untouched. When the file
-/// uses YAML the minimal editor does not handle (anchors, aliases, tags,
-/// several documents, multi-line flow or quoted values, …) the document is
-/// re-rendered whole instead, dropping comments, and a warning is logged.
-///
-/// The result must parse and its providers must validate (secrets are not
-/// expanded). The file is replaced through a temp file in the same directory
-/// that inherits the old file's permissions.
-fn write_config_value(
-    config_path: &Path,
-    source: &ConfigSource,
-    target: &Value,
-) -> Result<(), ConfigEditError> {
-    let rendered = match crate::config_edit::minimal_edit(&source.raw, &source.root, target) {
-        Ok(text) => {
-            let reparsed: Value = serde_norway::from_str(&text).with_context(|| {
-                format!(
-                    "comment-preserving edit of {} produced invalid YAML; file left untouched",
-                    config_path.display()
-                )
-            })?;
-            if &reparsed != target {
-                return Err(ConfigEditError::Io(anyhow::anyhow!(
-                    "comment-preserving edit of {} did not match the intended change; \
-                     file left untouched",
-                    config_path.display()
-                )));
-            }
-            text
+pub(crate) fn read_document(path: &Path) -> anyhow::Result<DocumentMut> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            super::file::read_config_at(path)?;
+            DEFAULT_CONFIG_TOML.to_owned()
         }
-        Err(crate::config_edit::Unsupported(reason)) => {
-            tracing::warn!(
-                path = %config_path.display(),
-                %reason,
-                "config.yaml uses YAML the minimal editor does not handle; \
-                 rewriting the whole file (comments and formatting are not kept)"
-            );
-            serde_norway::to_string(target).context("render updated hya config.yaml")?
-        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let file = parse_config(&rendered).map_err(|error| {
-        ConfigEditError::Invalid(format!("edit would make config.yaml invalid: {error:#}"))
-    })?;
-    resolve_providers_filtered(&file, None, false).map_err(|error| {
-        ConfigEditError::Invalid(format!("edit would make config.yaml invalid: {error:#}"))
-    })?;
-    let permissions = match std::fs::metadata(config_path) {
+    parse_config(&raw)?;
+    raw.parse()
+        .with_context(|| format!("parse {}", path.display()))
+}
+
+pub(crate) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), ConfigEditError> {
+    let rendered = doc.to_string();
+    parse_config(&rendered).map_err(|error| ConfigEditError::Invalid(format!("{error:#}")))?;
+
+    write_rendered(path, &rendered)
+}
+
+fn write_rendered(path: &Path, rendered: &str) -> Result<(), ConfigEditError> {
+    let permissions = match std::fs::metadata(path) {
         Ok(metadata) => Some(metadata.permissions()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(anyhow::Error::from(error).into()),
     };
-    crate::agent_model_config::atomic_replace(config_path, &rendered, permissions)?;
+    crate::agent_model_config::atomic_replace(path, rendered, permissions)?;
     Ok(())
 }
 
-/// Add or update `providers.<id>` with `kind` and `base_url` in
-/// `config.yaml`, creating the file when missing. Every other key of the
-/// provider (models, api_key, retry, …) and of the file is preserved; a new
-/// provider gets `models: []` (discovery). Returns whether the provider was
-/// created.
-///
-/// `kind` is written as given: callers check it against the registered
-/// kinds, and validation of the whole file does not resolve kinds.
+pub(super) fn provider_file_path(config_path: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let report = super::load_layers(config_path, &[])?;
+    Ok(models_path_from_report(config_path, &report))
+}
+
+/// Path of the active standalone provider and model file.
 ///
 /// # Errors
-/// [`ConfigEditError::Invalid`] for an edit that fails validation;
-/// [`ConfigEditError::Io`] for read/parse/write failures.
+/// The base configuration could not be read or parsed.
+pub fn active_models_path() -> anyhow::Result<std::path::PathBuf> {
+    provider_file_path(&super::file::active_config_path())
+}
+
+fn read_models_document(path: &Path) -> anyhow::Result<DocumentMut> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DEFAULT_MODELS_TOML.to_owned()
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    parse_models(&raw).with_context(|| format!("load {}", path.display()))?;
+    Ok(raw.parse()?)
+}
+
+fn write_models_document(path: &Path, doc: &DocumentMut) -> Result<(), ConfigEditError> {
+    let rendered = doc.to_string();
+    let validation = parse_models(&rendered)
+        .and_then(|file| resolve_providers_filtered(&file, None, None, false));
+    validation.map_err(|error| ConfigEditError::Invalid(format!("{error:#}")))?;
+    write_rendered(path, &rendered)
+}
+
+pub(crate) fn table_at<'a>(
+    parent: &'a mut dyn TableLike,
+    key: &str,
+) -> anyhow::Result<&'a mut dyn TableLike> {
+    if !parent.contains_key(key) {
+        parent.insert(key, Item::Table(Table::new()));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .with_context(|| format!("{key} must be a table"))
+}
+
+pub(crate) fn set_value(table: &mut dyn TableLike, key: &str, new: impl Into<Value>) {
+    let mut new = new.into();
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
+        *new.decor_mut() = old.decor().clone();
+        *old = new;
+    } else {
+        table.insert(key, Item::Value(new));
+    }
+}
+
+/// Add or update a provider's kind and base URL, preserving its model list.
+/// Returns whether the provider was created.
+///
+/// # Errors
+/// The configuration could not be read, validated, or written.
 pub fn upsert_provider_entry(
     config_path: &Path,
     provider_id: &str,
     kind: &str,
     base_url: &str,
 ) -> Result<bool, ConfigEditError> {
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let source = read_config_source(config_path)?;
-    let mut root = source.root.clone();
-    let providers = providers_mapping(&mut root)?;
-    let created = !providers.contains_key(key(provider_id));
-    let entry = providers
-        .entry(key(provider_id))
-        .or_insert_with(|| Value::Mapping(Mapping::new()));
-    if !entry.is_mapping() {
-        *entry = Value::Mapping(Mapping::new());
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
+    let providers = table_at(doc.as_table_mut(), "providers")?;
+    let created = !providers.contains_key(provider_id);
+    let provider = table_at(providers, provider_id)?;
+    set_value(provider, "kind", kind);
+    set_value(provider, "base_url", base_url);
+    if !provider.contains_key("models") {
+        provider.insert("models", value(Array::new()));
     }
-    let provider = entry
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow::anyhow!("provider entry must be a mapping"))?;
-    provider.insert(key("kind"), Value::String(kind.to_string()));
-    provider.insert(key("base_url"), Value::String(base_url.to_string()));
-    if !provider.contains_key(key("models")) {
-        provider.insert(key("models"), Value::Sequence(Vec::new()));
-    }
-    write_config_value(config_path, &source, &root)?;
+    write_models_document(&path, &doc)?;
     Ok(created)
 }
 
 fn model_entry_id(entry: &Value) -> Option<&str> {
-    match entry {
-        Value::String(id) => Some(id.trim()),
-        Value::Mapping(map) => map.get(key("id")).and_then(Value::as_str).map(str::trim),
-        _ => None,
-    }
+    entry
+        .as_str()
+        .or_else(|| entry.as_inline_table()?.get("id")?.as_str())
+        .map(str::trim)
 }
 
-/// Borrow `providers.<id>.models` as a sequence, creating it when absent.
-fn provider_models<'a>(
-    root: &'a mut Value,
-    provider_id: &str,
-) -> Result<&'a mut Vec<Value>, ConfigEditError> {
-    let providers = providers_mapping(root)?;
-    let provider = providers
-        .get_mut(key(provider_id))
-        .and_then(Value::as_mapping_mut)
-        .ok_or_else(|| {
-            ConfigEditError::NotFound(format!("provider not configured: {provider_id}"))
-        })?;
-    let models = provider
-        .entry(key("models"))
-        .or_insert_with(|| Value::Sequence(Vec::new()));
-    if models.is_null() {
-        *models = Value::Sequence(Vec::new());
-    }
-    models.as_sequence_mut().ok_or_else(|| {
-        ConfigEditError::Invalid(format!("providers.{provider_id}.models must be a list"))
-    })
+fn provider_at<'a>(
+    doc: &'a mut DocumentMut,
+    id: &str,
+) -> Result<&'a mut dyn TableLike, ConfigEditError> {
+    doc.get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut(id))
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| ConfigEditError::NotFound(format!("provider not configured: {id}")))
 }
 
-/// Patch one model's entry in `providers.<provider_id>.models` (see
-/// [`ModelEntryOverride`] for the field semantics), adding a bare `- <id>`
-/// entry when the model has none. A string entry becomes a mapping when a
-/// field is set; an entry left with only `id` is written back as a plain
-/// string.
+fn patch_model(entry: &mut dyn TableLike, metadata: &ModelEntryOverride) -> anyhow::Result<()> {
+    match metadata.display_name.as_deref().map(str::trim) {
+        Some("") => {
+            entry.remove("name");
+        }
+        Some(name) => set_value(entry, "name", name),
+        None => {}
+    }
+    if metadata.context_limit.is_some() || metadata.output_limit.is_some() {
+        let limit = table_at(entry, "limit")?;
+        for (field, tokens) in [
+            ("context", metadata.context_limit),
+            ("output", metadata.output_limit),
+        ] {
+            match tokens {
+                Some(0) => {
+                    limit.remove(field);
+                }
+                Some(tokens) => set_value(limit, field, i64::from(tokens)),
+                None => {}
+            }
+        }
+        if limit.is_empty() {
+            entry.remove("limit");
+        }
+    }
+    match metadata.reasoning {
+        Some(true)
+            if entry
+                .get("reasoning")
+                .and_then(Item::as_table_like)
+                .is_some() => {}
+        Some(reasoning) => set_value(entry, "reasoning", reasoning),
+        None => {}
+    }
+    Ok(())
+}
+
+/// Patch one configured model, adding it when absent.
 ///
 /// # Errors
-/// [`ConfigEditError::NotFound`] when the provider is not declared;
-/// [`ConfigEditError::Invalid`] when the patched file fails validation
-/// (e.g. the merged `limit.output` exceeds the merged `limit.context`).
+/// The provider is missing, or the configuration could not be read, validated, or written.
 pub fn set_model_entry(
     config_path: &Path,
     provider_id: &str,
     model_id: &str,
     metadata: &ModelEntryOverride,
 ) -> Result<(), ConfigEditError> {
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let source = read_config_source(config_path)?;
-    let mut root = source.root.clone();
-    let models = provider_models(&mut root, provider_id)?;
-    let position = models
-        .iter()
-        .position(|entry| model_entry_id(entry) == Some(model_id));
-    let mut entry = match position.map(|index| models[index].clone()) {
-        Some(Value::Mapping(map)) => map,
-        _ => {
-            let mut map = Mapping::new();
-            map.insert(key("id"), Value::String(model_id.to_string()));
-            map
-        }
-    };
-    match metadata.display_name.as_deref().map(str::trim) {
-        Some("") => {
-            entry.remove(key("name"));
-        }
-        Some(name) => {
-            entry.insert(key("name"), Value::String(name.to_string()));
-        }
-        None => {}
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
+    let provider = provider_at(&mut doc, provider_id)?;
+    if !provider.contains_key("models") {
+        provider.insert("models", value(Array::new()));
     }
-    if metadata.context_limit.is_some() || metadata.output_limit.is_some() {
-        let mut limit = match entry.remove(key("limit")) {
-            Some(Value::Mapping(limit)) => limit,
-            _ => Mapping::new(),
-        };
-        for (field, value) in [
-            ("context", metadata.context_limit),
-            ("output", metadata.output_limit),
-        ] {
-            match value {
-                Some(0) => {
-                    limit.remove(key(field));
-                }
-                Some(tokens) => {
-                    limit.insert(key(field), Value::Number(u64::from(tokens).into()));
-                }
-                None => {}
-            }
+    let models = provider.get_mut("models").context("missing models")?;
+    if let Some(table) = models.as_table_like_mut() {
+        patch_model(table_at(table, model_id)?, metadata)?;
+    } else if let Some(tables) = models.as_array_of_tables_mut() {
+        let position = tables.iter().position(|entry| {
+            entry.get("id").and_then(Item::as_str).map(str::trim) == Some(model_id)
+        });
+        if let Some(entry) = position.and_then(|index| tables.get_mut(index)) {
+            patch_model(entry, metadata)?;
+        } else {
+            let mut entry = Table::new();
+            entry.insert("id", value(model_id));
+            patch_model(&mut entry, metadata)?;
+            tables.push(entry);
         }
-        if !limit.is_empty() {
-            entry.insert(key("limit"), Value::Mapping(limit));
-        }
-    }
-    let detailed_reasoning = entry.get(key("reasoning")).is_some_and(Value::is_mapping);
-    match metadata.reasoning {
-        Some(false) => {
-            entry.insert(key("reasoning"), Value::Bool(false));
-        }
-        Some(true) if !detailed_reasoning => {
-            entry.insert(key("reasoning"), Value::Bool(true));
-        }
-        Some(true) | None => {}
-    }
-    let value = if entry.len() == 1 && entry.contains_key(key("id")) {
-        Value::String(model_id.to_string())
     } else {
-        Value::Mapping(entry)
-    };
-    match position {
-        Some(index) => models[index] = value,
-        None => models.push(value),
+        let array = models.as_array_mut().context("models must be an array")?;
+        let position = array
+            .iter()
+            .position(|entry| model_entry_id(entry) == Some(model_id));
+        let mut entry = position
+            .and_then(|index| array.get(index))
+            .and_then(Value::as_inline_table)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut table = InlineTable::new();
+                table.insert("id", Value::from(model_id));
+                table
+            });
+        patch_model(&mut entry, metadata)?;
+        let updated = if entry.len() == 1 {
+            Value::from(model_id)
+        } else {
+            Value::InlineTable(entry)
+        };
+        match position {
+            Some(index) => {
+                array.replace(index, updated);
+            }
+            None => array.push(updated),
+        }
     }
-    write_config_value(config_path, &source, &root)
+    write_models_document(&path, &doc)
 }
 
-/// Remove every `providers.<provider_id>.models` entry with `model_id`.
-/// Returns whether an entry existed.
+/// Remove a configured model. Returns whether a matching entry existed.
 ///
 /// # Errors
-/// [`ConfigEditError::NotFound`] when the provider is not declared.
+/// The provider is missing, or the configuration could not be read, validated, or written.
 pub fn remove_model_entry(
     config_path: &Path,
     provider_id: &str,
     model_id: &str,
 ) -> Result<bool, ConfigEditError> {
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let source = read_config_source(config_path)?;
-    let mut root = source.root.clone();
-    let models = provider_models(&mut root, provider_id)?;
-    let before = models.len();
-    models.retain(|entry| model_entry_id(entry) != Some(model_id));
-    if models.len() == before {
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
+    let Some(models) = provider_at(&mut doc, provider_id)?.get_mut("models") else {
         return Ok(false);
+    };
+    let removed = if let Some(table) = models.as_table_like_mut() {
+        table.remove(model_id).is_some()
+    } else if let Some(tables) = models.as_array_of_tables_mut() {
+        let indices: Vec<_> = tables
+            .iter()
+            .enumerate()
+            .filter_map(|(index, table)| {
+                (table.get("id").and_then(Item::as_str).map(str::trim) == Some(model_id))
+                    .then_some(index)
+            })
+            .collect();
+        for &index in indices.iter().rev() {
+            tables.remove(index);
+        }
+        !indices.is_empty()
+    } else {
+        let array = models.as_array_mut().context("models must be an array")?;
+        let before = array.len();
+        array.retain(|entry| model_entry_id(entry) != Some(model_id));
+        array.len() != before
+    };
+    if removed {
+        write_models_document(&path, &doc)?;
     }
-    write_config_value(config_path, &source, &root)?;
-    Ok(true)
+    Ok(removed)
 }
 
-/// Remove `providers.<provider_id>` from `config.yaml`, keeping every other
-/// key. Returns whether the provider was declared.
+/// Remove a provider. Returns whether it was declared.
 ///
 /// # Errors
-/// [`ConfigEditError::Io`] for read/parse/write failures.
+/// The configuration could not be read, validated, or written.
 pub fn remove_provider_entry(
     config_path: &Path,
     provider_id: &str,
 ) -> Result<bool, ConfigEditError> {
-    if !config_path.exists() {
-        return Ok(false);
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
+    let removed = doc
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.remove(provider_id))
+        .is_some();
+    if removed {
+        write_models_document(&path, &doc)?;
     }
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let source = read_config_source(config_path)?;
-    let mut root = source.root.clone();
-    if providers_mapping(&mut root)?
-        .remove(key(provider_id))
-        .is_none()
-    {
-        return Ok(false);
-    }
-    write_config_value(config_path, &source, &root)?;
-    Ok(true)
+    Ok(removed)
 }
 
-/// Set `default_model` in `config.yaml`, creating the file with schema_version 2
-/// if it does not exist and preserving every other key.
+/// Set `default_model` in `config.toml`, creating the file with `schema_version = 3`
+/// if it does not exist and preserving every other key and comment.
 ///
 /// # Errors
-/// [`ConfigEditError::Io`] for read/parse/write failures.
+/// [`ConfigEditError::Io`] or [`ConfigEditError::Invalid`] for read/parse/write failures.
 pub fn set_default_model(config_path: &Path, model: &str) -> Result<(), ConfigEditError> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(ConfigEditError::Invalid(
+            "default_model must not be empty".to_owned(),
+        ));
+    }
     let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let source = read_config_source(config_path)?;
-    let mut root = source.root.clone();
-    let Some(map) = root.as_mapping_mut() else {
-        return Err(ConfigEditError::Io(anyhow::anyhow!(
-            "config.yaml root must be a YAML mapping"
-        )));
-    };
-    map.insert(
-        key("default_model"),
-        Value::String(model.trim().to_string()),
-    );
-    write_config_value(config_path, &source, &root)?;
-    Ok(())
+    let mut doc = read_document(config_path)?;
+    doc["default_model"] = value(model);
+    write_document(config_path, &doc)
 }
 
-/// Dotted paths of config values outside `providers` that name a model of
-/// `provider_id` (`default_model: <id>/…`, `agents.<agent>.model`, …), so a
-/// removal can warn about references it leaves dangling.
+/// Dotted paths outside the provider table that reference its models.
 ///
 /// # Errors
-/// Returns read or YAML parse failures.
+/// The configuration could not be read or parsed.
 pub fn provider_model_references(provider_id: &str) -> anyhow::Result<Vec<String>> {
-    fn walk(value: &Value, path: &str, prefix: &str, out: &mut Vec<String>) {
-        match value {
-            Value::String(text) if text.trim().starts_with(prefix) => out.push(path.to_string()),
-            Value::Mapping(map) => {
-                for (name, child) in map {
-                    let Some(name) = name.as_str() else { continue };
-                    if path.is_empty() && name == "providers" {
-                        continue;
-                    }
-                    let child_path = if path.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{path}.{name}")
-                    };
-                    walk(child, &child_path, prefix, out);
-                }
+    fn walk(item: &Item, path: &str, prefix: &str, out: &mut Vec<String>) {
+        if item
+            .as_str()
+            .is_some_and(|text| text.trim().starts_with(prefix))
+        {
+            out.push(path.to_string());
+        } else if let Some(table) = item.as_table_like() {
+            for (name, child) in table.iter() {
+                walk(child, &format!("{path}.{name}"), prefix, out);
             }
-            Value::Sequence(items) => {
-                for (index, child) in items.iter().enumerate() {
-                    walk(child, &format!("{path}[{index}]"), prefix, out);
-                }
+        } else if let Some(array) = item.as_array() {
+            for (index, child) in array.iter().enumerate() {
+                walk(
+                    &Item::Value(child.clone()),
+                    &format!("{path}[{index}]"),
+                    prefix,
+                    out,
+                );
             }
-            _ => {}
         }
     }
     let Some(path) = config_path() else {
         return Ok(Vec::new());
     };
+    let doc = read_document(&path)?;
     let mut out = Vec::new();
-    walk(
-        &read_config_value(&path)?,
-        "",
-        &format!("{provider_id}/"),
-        &mut out,
-    );
+    let prefix = format!("{provider_id}/");
+    for (name, item) in doc.iter().filter(|(name, _)| *name != "providers") {
+        walk(item, name, &prefix, &mut out);
+    }
     Ok(out)
 }
 
-/// Non-secret provider declarations from the active `config.yaml` (empty
-/// when there is no config file).
+/// Non-secret provider declarations from the active TOML configuration.
 ///
 /// # Errors
-/// Returns read or YAML parse failures.
+/// The configuration could not be read or parsed.
 pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
-    let Some(path) = config_path() else {
-        return Ok(Vec::new());
-    };
-    let root = read_config_value(&path)?;
-    let Some(providers) = root.get("providers").and_then(Value::as_mapping) else {
-        return Ok(Vec::new());
-    };
-    let text = |provider: &Mapping, field: &str| {
-        provider
-            .get(key(field))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let mut out = providers
-        .iter()
-        .filter_map(|(id, provider)| {
-            let id = id.as_str()?.to_string();
-            let provider = provider.as_mapping()?;
-            Some(ProviderDeclaration {
-                kind: text(provider, "kind"),
-                base_url: text(provider, "base_url"),
-                inline_api_key: !text(provider, "api_key").is_empty(),
-                id,
-            })
-        })
-        .collect::<Vec<_>>();
-    out.sort_by(|left, right| left.id.cmp(&right.id));
+    let path = super::file::active_config_path();
+    let models_file = provider_file_path(&path)?;
+    let models = load_models_at(&models_file)?;
+    let mut out = Vec::new();
+    for (id, provider) in models.providers {
+        if !provider.enabled {
+            continue;
+        }
+        let (kind, base_url) = provider.endpoint(&id)?;
+        let preset_key = super::models_file::preset(&id).is_some_and(|preset| {
+            preset
+                .key_env
+                .iter()
+                .any(|name| std::env::var(name).is_ok_and(|key| !key.trim().is_empty()))
+        });
+        out.push(ProviderDeclaration {
+            kind: kind.to_owned(),
+            base_url: base_url.to_owned(),
+            inline_api_key: provider
+                .api_key
+                .as_deref()
+                .map_or(preset_key, |key| !key.trim().is_empty()),
+            id,
+        });
+    }
     Ok(out)
 }

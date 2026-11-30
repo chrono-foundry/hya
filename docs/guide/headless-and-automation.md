@@ -65,7 +65,7 @@ In regular chat tools, an AI sometimes stops early and says *"All done!"* when t
 
 **Goal mode (`hya goal`)** fixes that by separating the **worker** from the **judge**. Goal mode is provided by the built-in **`hya/goal`** native ABI v2 bundle (the `hya/goal:goal` driver + `goal-contract`, `guided-goal`, and `evaluator-prompt` skills + `hya-goal-guide` and `hya-goal-verifier` agents). After Hya finishes a round of work, an independent evaluator (a registered `hya/goal:evaluate` hook or the tool-free model verifier) checks the transcript before letting Hya stop. If anything is missing, Hya gets sent back to finish the job.
 
-> **Bundle availability:** Goal mode requires `hya/goal` to be enabled (default in `profile: full`). Without `hya/goal` (`--bare`, or `bundles.builtin.disable: [hya/goal]`), `hya goal` does not exist (`unrecognized subcommand 'goal'`). Root `hya -p "<prompt>"` always runs a single headless turn like `hya exec`. Configure the default judge model per bundle in `~/.config/hya/bundles/hya%2Fgoal/config.yml` (`goal.evaluator_model`), or override it per run with `--evaluator-model`.
+> **Bundle availability:** Goal mode requires `hya/goal` to be enabled (default in `profile = "full"`). Without `hya/goal` (`--bare`, or `bundles.builtin.disable = ["hya/goal"]`), `hya goal` does not exist (`unrecognized subcommand 'goal'`). Root `hya -p "<prompt>"` always runs a single headless turn like `hya exec`. Configure the default judge model per bundle under `[bundles."hya/goal"]` in `~/.config/hya/config.toml` (or `~/.config/hya/bundles/hya/goal.toml`, `goal.evaluator_model`), or override it per run with `--evaluator-model`.
 
 ```sh
 hya goal "Add unit tests for src/billing.rs and make sure cargo test passes" \
@@ -127,18 +127,18 @@ hya loop \
 Loop mode is supplied by the built-in native ABI v2 bundle **`hya/loop`** (`bundles/builtin/loop/`), which registers its `hya/loop:loop` driver, lifecycle `LoopService`, and verifier/planner prompt skills (`loop-verifier-prompt`, `loop-planner-prompt`) through `HostRuntime`.
 
 - **Full mode (default):** `hya/loop` is enabled automatically and `hya loop` runs the `hya/loop:loop` driver.
-- **`--bare` or disabled:** with `--bare`, or with `hya/loop` in `bundles.builtin.disable`, the bundle is not loaded and `hya loop` is not a command; enable `hya/loop` in `config.yaml`:
+- **`--bare` or disabled:** with `--bare`, or with `hya/loop` in `bundles.builtin.disable`, the bundle is not loaded and `hya loop` is not a command; enable `hya/loop` in `config.toml`:
 
-```yaml
-schema_version: 2
-bundles:
-  builtin:
-    profile: bare
-    enable: [hya/loop]
+```toml
+schema_version = 3
+
+[bundles.builtin]
+profile = "bare"
+enable = ["hya/loop"]
 ```
 
 ---
 
 ## Permissions in headless runs
 
-Remember that Hya checks permissions in headless commands (including `--bare` unless you pass `--yolo`). When running unattended inside a disposable CI container or VM where no human is sitting at the keyboard to press `1`, pass `--yolo` or configure explicit `allow` rules in `~/.config/hya/config.yaml` (see **[Projects & Permissions](projects-and-permissions.md)**) so Hya can run your build and test commands without waiting.
+Remember that Hya checks permissions in headless commands (including `--bare` unless you pass `--yolo`). When running unattended inside a disposable CI container or VM where no human is sitting at the keyboard to press `1`, pass `--yolo` or configure explicit `allow` rules in `~/.config/hya/config.toml` (see **[Projects & Permissions](projects-and-permissions.md)**) so Hya can run your build and test commands without waiting.

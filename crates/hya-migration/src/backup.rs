@@ -45,6 +45,18 @@ pub enum ArtifactKind {
     BundleRegistry,
     /// User/project bundle manifest (`bundle.yaml` or `bundle.hya.md`).
     BundleManifest,
+    /// Unified TOML configuration.
+    ConfigToml,
+    /// Standalone model catalog.
+    ModelsToml,
+    /// Legacy provider credential.
+    AuthYaml,
+    /// Unified credential store.
+    AuthJson,
+    /// Machine-written TUI state.
+    TuiStateJson,
+    /// Legacy cache database or one of its SQLite sidecars.
+    ModelCacheDb,
 }
 
 /// One file entry tracked in a [`BackupManifest`].
@@ -130,14 +142,14 @@ pub fn unique_temp_path(target: &Path, tag: &str) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn file_mode(path: &Path) -> Option<u32> {
+pub(crate) fn file_mode(path: &Path) -> Option<u32> {
     fs::metadata(path)
         .ok()
         .map(|meta| meta.permissions().mode() & 0o7777)
 }
 
 #[cfg(not(unix))]
-fn file_mode(_path: &Path) -> Option<u32> {
+pub(crate) fn file_mode(_path: &Path) -> Option<u32> {
     None
 }
 
@@ -219,7 +231,7 @@ pub fn atomic_swap_file(temp_path: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_parent_dir(path: &Path) {
+pub(crate) fn sync_parent_dir(path: &Path) {
     if let Some(parent) = path.parent()
         && let Ok(dir) = File::open(parent)
     {
@@ -393,7 +405,7 @@ fn snapshot_sqlite_safe(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// One planned target path to record in the backup snapshot prior to mutation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupTarget {
     /// Path that will be modified or created.
     pub path: PathBuf,

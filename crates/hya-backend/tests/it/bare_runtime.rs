@@ -104,25 +104,26 @@ fn write_fake_provider_config(
     base_url: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cfg_dir = scratch.0.join("config/hya");
-    let auth_dir = cfg_dir.join("auth");
-    fs::create_dir_all(&auth_dir)?;
-    let yaml = format!(
-        r#"schema_version: 2
-default_model: fake/model
-providers:
-  fake:
-    kind: openai-compatible
-    base_url: {base_url}
-    api_key: test-key
-    models:
-      - id: model
-permission:
-  model: allow
-  rules: []
+    fs::create_dir_all(&cfg_dir)?;
+    let config = r#"schema_version = 3
+default_model = "fake/model"
+
+[permission]
+model = "allow"
+rules = []
+"#;
+    let models = format!(
+        r#"schema_version = 1
+
+[providers.fake]
+kind = "openai-compatible"
+base_url = "{base_url}"
+api_key = "test-key"
+models = [{{ id = "model" }}]
 "#
     );
-    fs::write(cfg_dir.join("config.yaml"), yaml)?;
-    fs::write(auth_dir.join("fake.yaml"), "token: test-key\n")?;
+    fs::write(cfg_dir.join("config.toml"), config)?;
+    fs::write(cfg_dir.join("models.toml"), models)?;
     Ok(())
 }
 
@@ -504,22 +505,22 @@ fn bare_and_pure_propagate_to_oauth_and_models_and_login_validates_provider_id()
     let cfg_dir = scratch.0.join("config/hya");
     fs::create_dir_all(&cfg_dir)?;
     fs::write(
-        cfg_dir.join("config.yaml"),
-        r#"schema_version: 2
-default_model: gw/gpt-5
-providers:
-  gw:
-    kind: openai
-    base_url: https://gw.example.test/v1
-    models:
-      - gpt-5
-      - id: claude-sonnet
-        kind: anthropic
-  claude:
-    kind: anthropic
-    base_url: https://api.anthropic.com/v1
-    models:
-      - claude-opus
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_model = \"gw/gpt-5\"\n",
+    )?;
+    fs::write(
+        cfg_dir.join("models.toml"),
+        r#"schema_version = 1
+
+[providers.gw]
+kind = "openai"
+base_url = "https://gw.example.test/v1"
+models = ["gpt-5", { id = "claude-sonnet", kind = "anthropic" }]
+
+[providers.claude]
+kind = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+models = ["claude-opus"]
 "#,
     )?;
 
@@ -592,11 +593,11 @@ providers:
         combined_text(&bad_login)
     );
 
-    // 4. Malformed `config.yaml` surfaces parse errors instead of silently
+    // 4. Malformed `config.toml` surfaces parse errors instead of silently
     //    falling back to default bundle selection.
     fs::write(
-        cfg_dir.join("config.yaml"),
-        "schema_version: 2\nbundles: [\n",
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\nbundles = [\n",
     )?;
     let broken_oauth = scratch
         .hya()
@@ -605,8 +606,61 @@ providers:
     assert!(!broken_oauth.status.success());
     let broken_out = combined_text(&broken_oauth);
     assert!(
-        broken_out.contains("parse hya config.yaml"),
+        broken_out.contains("parse hya config.toml"),
         "expected config parse error to surface: {broken_out}"
     );
+    Ok(())
+}
+
+#[test]
+fn config_flag_overrides_environment_and_legacy_default() -> TestResult {
+    let scratch = Scratch::new("hya-config-selection")?;
+    let root = &scratch.0;
+    let default_dir = root.join("config/hya");
+    fs::create_dir_all(&default_dir)?;
+    fs::write(default_dir.join("config.yaml"), "schema_version: 2\n")?;
+    let env_config = root.join("env.toml");
+    fs::write(&env_config, "schema_version = 2\n")?;
+
+    let legacy = scratch
+        .hya()
+        .env_remove("HYA_CONFIG")
+        .args(["--bare", "model", "list"])
+        .output()?;
+    let err = combined_text(&legacy);
+    assert!(
+        !legacy.status.success()
+            && err.contains("config.yaml")
+            && err.contains("hya-migration run"),
+        "{err}"
+    );
+    assert!(!default_dir.join("config.toml").exists());
+
+    let from_env = scratch
+        .hya()
+        .env("HYA_CONFIG", &env_config)
+        .args(["--bare", "model", "list"])
+        .output()?;
+    let err = combined_text(&from_env);
+    assert!(
+        !from_env.status.success()
+            && err.contains("env.toml")
+            && err.contains("schema_version = 3"),
+        "{err}"
+    );
+
+    let selected = root.join("selected.toml");
+    let cli = scratch
+        .hya()
+        .env("HYA_CONFIG", &env_config)
+        .args(["--bare", "model", "list", "--config"])
+        .arg(&selected)
+        .output()?;
+    assert!(cli.status.success(), "{}", combined_text(&cli));
+    let starter = fs::read_to_string(&selected)?;
+    assert!(starter.starts_with(
+        "#:schema https://hya.ed-aisys.com/schema/v3/config.json\nschema_version = 3\n"
+    ));
+    assert!(!default_dir.join("config.toml").exists());
     Ok(())
 }

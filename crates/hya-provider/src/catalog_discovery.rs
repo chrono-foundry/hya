@@ -4,7 +4,7 @@
 //! failure classification. Each [`Protocol`] supplies its model-list URL,
 //! pagination, headers, and row parsing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ pub struct CatalogDiscoveryRequest {
     pub base_url: String,
     /// Hya credential, when the provider has one.
     pub credential: Option<RouteCredential>,
+    headers: BTreeMap<String, String>,
 }
 
 impl CatalogDiscoveryRequest {
@@ -57,12 +58,20 @@ impl CatalogDiscoveryRequest {
             protocol,
             base_url: base_url.into(),
             credential: credential.filter(|credential| !credential.token().is_empty()),
+            headers: BTreeMap::new(),
         }
+    }
+
+    /// Add provider-level headers to the catalog request.
+    #[must_use]
+    pub fn with_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.headers = headers;
+        self
     }
 }
 
 /// One normalized model returned by a provider catalog endpoint.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DiscoveredModel {
     /// Provider-owned model id with surrounding whitespace removed.
     pub id: String,
@@ -79,6 +88,12 @@ pub struct DiscoveredModel {
     /// Advertised max output tokens (`max_output_tokens`,
     /// `top_provider.max_completion_tokens`, or Google `outputTokenLimit`).
     pub output_limit: Option<u32>,
+    /// Whether tools are advertised.
+    pub tools: Option<bool>,
+    /// Whether image input is advertised.
+    pub image_input: Option<bool>,
+    /// Pricing in USD per million tokens.
+    pub cost: Option<crate::ModelCost>,
 }
 
 /// Read the first non-empty string among `keys`.
@@ -215,6 +230,46 @@ pub fn parse_rows(
             display_name: display_name.filter(|name| name.trim() != id.trim()),
             context_limit,
             output_limit,
+            tools: object
+                .get("tools")
+                .and_then(Value::as_bool)
+                .or_else(|| object.get("tool_call").and_then(Value::as_bool))
+                .or_else(|| {
+                    object
+                        .get("supported_parameters")?
+                        .as_array()
+                        .map(|keys| keys.iter().any(|key| key.as_str() == Some("tools")))
+                }),
+            image_input: object
+                .get("image_input")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    object
+                        .get("architecture")?
+                        .get("input_modalities")?
+                        .as_array()
+                        .map(|inputs| inputs.iter().any(|input| input.as_str() == Some("image")))
+                }),
+            cost: object
+                .get("cost")
+                .and_then(|cost| serde_json::from_value(cost.clone()).ok())
+                .or_else(|| {
+                    let price = object.get("pricing")?;
+                    let per_million = |key| {
+                        price
+                            .get(key)?
+                            .as_str()?
+                            .parse::<f64>()
+                            .ok()
+                            .map(|v| v * 1_000_000.0)
+                    };
+                    Some(crate::ModelCost {
+                        input: per_million("prompt")?,
+                        output: per_million("completion")?,
+                        cache_read: per_million("input_cache_read"),
+                        cache_write: per_million("input_cache_write"),
+                    })
+                }),
         });
     }
     Ok(models)
@@ -337,8 +392,14 @@ pub async fn discover_models(request: CatalogDiscoveryRequest) -> ProviderDiscov
         HeaderName::from_static("accept"),
         HeaderValue::from_static("application/json"),
     );
-    let auth_headers =
+    let mut auth_headers =
         protocol.auth_headers(request.credential.as_ref(), RequestPurpose::Catalog, None);
+    auth_headers.extend(
+        request
+            .headers
+            .into_iter()
+            .map(|(name, value)| crate::RequestHeader::new(name, value, true)),
+    );
     if crate::http::insert_headers(&mut headers, auth_headers).is_err() {
         return ProviderDiscoveryOutcome::Failed {
             error: CatalogFailure::UnsafeUrl,

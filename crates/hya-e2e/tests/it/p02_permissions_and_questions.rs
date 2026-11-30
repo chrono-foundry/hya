@@ -453,15 +453,15 @@ async fn direct_shell_turn_honours_deny_full_and_bare_plus_direct_shell() {
             .build()
             .await
             .expect("e2e env");
-        let config = env.backend.xdg_config_home.join("hya/config.yaml");
+        let config = env.backend.xdg_config_home.join("hya/config.toml");
         let text = std::fs::read_to_string(&config).unwrap();
         let denied = text.replace(
-            "  rules: []\n",
-            "  rules:\n    - target: command\n      selector: \"^printf denied\"\n      permission: deny\n",
+            "rules = []\n",
+            "[[permission.rules]]\ntarget = \"command\"\nselector = \"^printf denied\"\npermission = \"deny\"\n",
         );
         assert_ne!(text, denied, "config has an empty rule list");
         let denied = if bare {
-            denied + "bundles:\n  builtin:\n    profile: bare\n    enable: [hya/direct-shell]\n"
+            denied + "\n[bundles.builtin]\nprofile = \"bare\"\nenable = [\"hya/direct-shell\"]\n"
         } else {
             denied
         };

@@ -71,7 +71,13 @@ pub(super) async fn start_client(
     spec: &PluginSpec,
     host: &HostInfo,
 ) -> Result<(LiveClient, InitializeResult), PluginError> {
-    let env = (!spec.env.is_empty()).then_some(&spec.env);
+    let mut env = spec.env.clone();
+    if !spec.config.is_empty() {
+        let json = serde_json::to_string(&spec.config)
+            .map_err(|error| PluginError::Json(error.to_string()))?;
+        env.insert("HYA_PLUGIN_CONFIG_JSON".to_owned(), json);
+    }
+    let env = (!env.is_empty()).then_some(&env);
     let (client, mut guard) = match &spec.launch {
         ProcessLaunch::Config => PluginClient::spawn(&spec.command, env)?,
         ProcessLaunch::Project(root) => PluginClient::spawn_in(&spec.command, root, env)?,

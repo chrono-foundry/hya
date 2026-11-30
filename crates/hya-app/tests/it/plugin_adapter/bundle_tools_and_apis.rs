@@ -140,6 +140,7 @@ fn api_spec(kind: PluginKindWire, apis: &str) -> PluginSpec {
         ],
         timeout_ms: Some(5000),
         env,
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     }
@@ -352,6 +353,7 @@ for line in sys.stdin:
             ("OWNER_ROOT".into(), root.to_string_lossy().into_owned()),
             ("OWNER_VALUE".into(), "retained".into()),
         ]),
+        config: Default::default(),
         plugin_dir: None,
         launch,
     }

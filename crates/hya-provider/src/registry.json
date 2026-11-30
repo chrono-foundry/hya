@@ -1,0 +1,63 @@
+{
+  "anthropic": {"models": {
+    "claude-sonnet-4-6": {"name":"Claude Sonnet 4.6","limit":{"context":1000000,"output":128000},"cost":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-opus-4-6": {"name":"Claude Opus 4.6","limit":{"context":1000000,"output":128000},"cost":{"input":5,"output":25,"cache_read":0.5,"cache_write":6.25},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-haiku-4-5": {"name":"Claude Haiku 4.5 (latest)","limit":{"context":200000,"output":64000},"cost":{"input":1,"output":5,"cache_read":0.1,"cache_write":1.25},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-fable-5-2": {"name":"Claude Fable 5.2","limit":{"context":1000000,"output":128000},"cost":{"input":8,"output":40,"cache_read":0.2,"cache_write":10},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-haiku-5-5": {"name":"Claude Haiku 5.5","limit":{"context":1000000,"output":128000},"cost":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-sonnet-5-5": {"name":"Claude Sonnet 5.5","limit":{"context":1000000,"output":128000},"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-opus-5-5": {"name":"Claude Opus 5.5","limit":{"context":1000000,"output":128000},"cost":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-opus-5": {"name":"Claude Opus 5","limit":{"context":1000000,"output":128000},"cost":{"input":5,"output":25,"cache_read":0.5,"cache_write":6.25},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "claude-sonnet-5": {"name":"Claude Sonnet 5","limit":{"context":1000000,"output":128000},"cost":{"input":2,"output":10,"cache_read":0.2,"cache_write":2.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true}
+  }},
+  "openai": {"models": {
+    "gpt-5.4": {"name":"GPT-5.4","limit":{"context":1050000,"input":922000,"output":128000},"cost":{"input":2.5,"output":15,"cache_read":0.25},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gpt-5.4-mini": {"name":"GPT-5.4 mini","limit":{"context":400000,"input":272000,"output":128000},"cost":{"input":0.75,"output":4.5,"cache_read":0.075},"reasoning":true,"modalities":{"input":["text","image"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gpt-5": {"name":"GPT-5","limit":{"context":400000,"input":272000,"output":128000},"cost":{"input":1.25,"output":10,"cache_read":0.125},"reasoning":true,"modalities":{"input":["text","image"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gpt-6.2-sol": {"name":"GPT-6.2 Sol","limit":{"context":1050000,"input":922000,"output":128000},"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gpt-6.2-astra": {"name":"GPT-6.2 Astra","limit":{"context":1050000,"input":922000,"output":128000},"cost":{"input":8,"output":40,"cache_read":0.4,"cache_write":10},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gpt-6.1-sol": {"name":"GPT-6.1 Sol","limit":{"context":1050000,"input":922000,"output":128000},"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gpt-5.5": {"name":"GPT-5.5","limit":{"context":1050000,"input":922000,"output":128000},"cost":{"input":5,"output":30,"cache_read":0.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true}
+  }},
+  "google": {"models": {
+    "gemini-3.1-pro-preview": {"name":"Gemini 3.1 Pro Preview","limit":{"context":1048576,"output":65536},"cost":{"input":2,"output":12,"cache_read":0.2},"reasoning":true,"modalities":{"input":["text","image","video","audio","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gemini-2.5-pro": {"name":"Gemini 2.5 Pro","limit":{"context":1048576,"output":65536},"cost":{"input":1.25,"output":10,"cache_read":0.125},"reasoning":true,"modalities":{"input":["text","image","audio","video","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gemini-2.5-flash": {"name":"Gemini 2.5 Flash","limit":{"context":1048576,"output":65536},"cost":{"input":0.3,"output":2.5,"cache_read":0.03},"reasoning":true,"modalities":{"input":["text","image","audio","video","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gemini-4-neon": {"name":"Gemini 4 Neon","limit":{"context":1048576,"output":65536},"cost":{"input":3,"output":15,"cache_read":0.15},"reasoning":true,"modalities":{"input":["text","image","video","audio","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gemini-4-hydrogen": {"name":"Gemini 4 Hydrogen","limit":{"context":1048576,"output":65536},"cost":{"input":1.5,"output":7.5,"cache_read":0.075},"reasoning":true,"modalities":{"input":["text","image","video","audio","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gemini-4-carbon": {"name":"Gemini 4 Carbon","limit":{"context":1048576,"output":32768},"cost":{"input":2,"output":10,"cache_read":0.1},"reasoning":true,"modalities":{"input":["text","image","video","audio","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gemini-4-argon": {"name":"Gemini 4 Argon","limit":{"context":1048576,"output":32768},"cost":{"input":2,"output":10,"cache_read":0.1},"reasoning":true,"modalities":{"input":["text","image","video","audio","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "gemini-3.8-flash": {"name":"Gemini 3.8 Flash","limit":{"context":1048576,"output":65536},"cost":{"input":0.75,"output":3.75,"cache_read":0.075},"reasoning":true,"modalities":{"input":["text","image","video","audio","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true}
+  }},
+  "deepseek": {"models": {
+    "deepseek-v4-flash-vision-exp": {"name":"DeepSeek V4 Flash Vision Exp","limit":{"context":1048576,"output":393216},"cost":{"input":0.15,"output":0.6,"cache_read":0.003},"reasoning":true,"modalities":{"input":["text","image"],"output":["text"]},"tool_call":true,"prompt_caching":true,"compat":{"reasoning_field":"reasoning_content","require_reasoning_replay":true}},
+    "deepseek-flash": {"name":"DeepSeek V4.1 Flash 1017","limit":{"context":1048576,"output":393216},"cost":{"input":0.15,"output":0.6,"cache_read":0.003},"reasoning":true,"modalities":{"input":["text","image"],"output":["text"]},"tool_call":true,"prompt_caching":true,"compat":{"reasoning_field":"reasoning_content","require_reasoning_replay":true}},
+    "deepseek-v4-pro": {"name":"DeepSeek V4 Pro","limit":{"context":1048576,"output":393216},"cost":{"input":0.66,"output":1.98,"cache_read":0.022},"reasoning":true,"modalities":{"input":["text"],"output":["text"]},"tool_call":true,"prompt_caching":true,"compat":{"reasoning_field":"reasoning_content","require_reasoning_replay":true}},
+    "deepseek-v4-flash": {"name":"DeepSeek V4 Flash","limit":{"context":1048576,"output":393216},"cost":{"input":0.15,"output":0.6,"cache_read":0.003},"reasoning":true,"modalities":{"input":["text","image"],"output":["text"]},"tool_call":true,"prompt_caching":true,"compat":{"reasoning_field":"reasoning_content","require_reasoning_replay":true}},
+    "deepseek-chat": {"compat":{"reasoning_field":"reasoning_content","require_reasoning_replay":true}},
+    "deepseek-reasoner": {"compat":{"reasoning_field":"reasoning_content","require_reasoning_replay":true}}
+  }},
+  "xai": {"models": {
+    "grok-4.7": {"name":"Grok 4.7","limit":{"context":500000,"output":500000},"cost":{"input":2,"output":6,"cache_read":0.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "grok-4.20-0309-reasoning": {"name":"Grok 4.20 (Reasoning)","limit":{"context":1000000,"output":30000},"cost":{"input":1.25,"output":2.5,"cache_read":0.2},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "grok-4.6": {"name":"Grok 4.6","limit":{"context":500000,"output":500000},"cost":{"input":2,"output":6,"cache_read":0.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "grok-4.5": {"name":"Grok 4.5","limit":{"context":500000,"output":500000},"cost":{"input":2,"output":6,"cache_read":0.3},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true}
+  }},
+  "openrouter": {"models": {
+    "anthropic/claude-sonnet-4.6": {"name":"Claude Sonnet 4.6","limit":{"context":1000000,"output":128000},"cost":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "openai/gpt-5.4": {"name":"GPT-5.4","limit":{"context":1050000,"input":922000,"output":128000},"cost":{"input":2.5,"output":15,"cache_read":0.25},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "~deepseek/deepseek-flash-latest": {"name":"DeepSeek Flash Latest","limit":{"context":1048576,"output":943718},"cost":{"input":0.036,"output":0.5,"cache_read":0.01},"reasoning":true,"modalities":{"input":["text","image"],"output":["text"]},"tool_call":true,"prompt_caching":true,"compat":{"reasoning_field":"reasoning_content","require_reasoning_replay":true}},
+    "google/gemini-4-neon": {"name":"Gemini 4 Neon","limit":{"context":1048576,"output":65536},"cost":{"input":3,"output":15,"cache_read":0.15,"cache_write":0.083333},"reasoning":true,"modalities":{"input":["text","image","video","audio","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "openai/gpt-6.2-sol": {"name":"GPT-6.2 Sol","limit":{"context":1050000,"input":922000,"output":128000},"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true},
+    "anthropic/claude-sonnet-5.5": {"name":"Claude Sonnet 5.5","limit":{"context":1000000,"output":128000},"cost":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5},"reasoning":true,"modalities":{"input":["text","image","pdf"],"output":["text"]},"tool_call":true,"prompt_caching":true}
+  }},
+  "lmstudio": {"models": {
+    "qwen/qwen3-coder-30b": {"name":"Qwen3 Coder 30B","limit":{"context":262144,"output":65536},"reasoning":false,"modalities":{"input":["text"],"output":["text"]},"tool_call":true},
+    "qwen/qwen3-30b-a3b-2507": {"name":"Qwen3 30B A3B 2507","limit":{"context":262144,"output":16384},"reasoning":false,"modalities":{"input":["text"],"output":["text"]},"tool_call":true},
+    "openai/gpt-oss-20b": {"name":"GPT OSS 20B","limit":{"context":131072,"output":131072},"reasoning":true,"modalities":{"input":["text"],"output":["text"]},"tool_call":true}
+  }},
+  "ollama": {"models": {
+    "gpt-oss:20b": {"name":"gpt-oss:20b","limit":{"context":131072,"output":131072},"reasoning":true,"modalities":{"input":["text"],"output":["text"]},"tool_call":true},
+    "gpt-oss:120b": {"name":"gpt-oss:120b","limit":{"context":131072,"output":131072},"reasoning":true,"modalities":{"input":["text"],"output":["text"]},"tool_call":true}
+  }}
+}

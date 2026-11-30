@@ -41,7 +41,7 @@ impl WebSearchProvider {
     }
 }
 
-/// Settings for the built-in `webfetch` tool in `hya/network`'s `config.yml`.
+/// Settings for the built-in `webfetch` tool in `hya/network`'s `config.toml`.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct WebFetchConfig {
@@ -61,7 +61,7 @@ impl Default for WebFetchConfig {
     }
 }
 
-/// Settings for the built-in `websearch` tool in `hya/network`'s `config.yml`.
+/// Settings for the built-in `websearch` tool in `hya/network`'s `config.toml`.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct WebSearchConfig {
@@ -86,7 +86,7 @@ impl Default for WebSearchConfig {
     }
 }
 
-/// Top-level per-bundle configuration for `hya/network` (`config.yml`).
+/// Top-level per-bundle configuration for `hya/network` (`config.toml`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct NetworkConfig {
@@ -97,23 +97,27 @@ pub struct NetworkConfig {
 }
 
 impl NetworkConfig {
-    /// Parse `hya/network` configuration from a JSON value supplied by
-    /// `HostCatalogReader::bundle_config`.
+    /// Parse a JSON config object and expand API key references.
     ///
-    /// Missing or null values yield [`NetworkConfig::default`]. Supports both
-    /// standard nested blocks (`webfetch:`, `websearch:`) and flat websearch
-    /// configs for compatibility.
+    /// Missing or null values yield [`NetworkConfig::default`].
     ///
     /// # Errors
-    /// Returns [`HostError::InvalidInput`] if a present `webfetch` or
-    /// `websearch` section fails schema deserialization.
+    /// Returns [`HostError::InvalidInput`] for invalid config or unresolved key references.
     pub fn from_json(value: &Value) -> Result<Self, HostError> {
+        let mut config = Self::parse(value)?;
+        if let Some(key) = config.websearch.key.as_deref() {
+            config.websearch.key = resolve_key(key)?;
+        }
+        Ok(config)
+    }
+
+    fn parse(value: &Value) -> Result<Self, HostError> {
         if value.is_null() {
             return Ok(Self::default());
         }
         let Some(map) = value.as_object() else {
             return Err(HostError::InvalidInput(
-                "hya/network config must be a YAML/JSON mapping".to_string(),
+                "hya/network config must be a table".to_string(),
             ));
         };
         if map.is_empty() {
@@ -127,7 +131,7 @@ impl NetworkConfig {
             }
             _ => WebFetchConfig::default(),
         };
-        let mut websearch = match map.get("websearch") {
+        let websearch = match map.get("websearch") {
             Some(section) if !section.is_null() => {
                 serde_json::from_value::<WebSearchConfig>(section.clone()).map_err(|error| {
                     HostError::InvalidInput(format!("invalid websearch config: {error}"))
@@ -143,51 +147,34 @@ impl NetworkConfig {
             }
             _ => WebSearchConfig::default(),
         };
-        if let Some(key) = websearch.key.as_deref() {
-            websearch.key = resolve_env_placeholder(key);
-        }
         Ok(Self {
             webfetch,
             websearch,
         })
     }
-
-    /// Parse `hya/network` configuration directly from YAML (`config.yml`).
-    ///
-    /// # Errors
-    /// Returns [`HostError::InvalidInput`] on invalid YAML or schema mismatch.
-    pub fn from_yaml(yaml: &str) -> Result<Self, HostError> {
-        if yaml.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        let value: Value = serde_norway::from_str(yaml).map_err(|error| {
-            HostError::InvalidInput(format!("parse network config.yml: {error}"))
-        })?;
-        Self::from_json(&value)
-    }
 }
 
-/// Resolve `${env:VAR}` or `{env:VAR}` references in configured API keys.
-fn resolve_env_placeholder(raw: &str) -> Option<String> {
+/// Resolve configured API key placeholders in direct configuration values.
+fn resolve_key(raw: &str) -> Result<Option<String>, HostError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let var_name = trimmed
-        .strip_prefix("${env:")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix("{env:")
-                .and_then(|rest| rest.strip_suffix('}'))
-        });
-    match var_name {
-        Some(name) => std::env::var(name)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty()),
-        None => Some(trimmed.to_string()),
-    }
+    let key = if let Some(name) = trimmed
+        .strip_prefix("{env:")
+        .and_then(|part| part.strip_suffix('}'))
+    {
+        std::env::var(name).map_err(|error| {
+            HostError::InvalidInput(format!("read config env var {name}: {error}"))
+        })?
+    } else if let Some(path) = trimmed
+        .strip_prefix("{file:")
+        .and_then(|part| part.strip_suffix('}'))
+    {
+        std::fs::read_to_string(path).map_err(|error| {
+            HostError::InvalidInput(format!("read config value from {path}: {error}"))
+        })?
+    } else {
+        trimmed.to_owned()
+    };
+    Ok((!key.trim().is_empty()).then(|| key.trim().to_owned()))
 }
 
 /// Shared runtime configuration store managed by [`crate::NetworkService`] and
@@ -272,7 +259,8 @@ impl NetworkPlane {
             .catalog_reader()
             .bundle_config(&self.bundle_id)
             .await?;
-        let parsed = NetworkConfig::from_json(&raw)?;
+        // The host has already expanded placeholders in the effective bundle config.
+        let parsed = NetworkConfig::parse(&raw)?;
         self.set_config(parsed.clone());
         Ok(parsed)
     }

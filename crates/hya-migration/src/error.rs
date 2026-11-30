@@ -73,6 +73,16 @@ pub enum MigrationError {
     /// Backup manifest is missing, malformed, or fails SHA-256 verification.
     #[error("backup verification failed: {0}")]
     BackupVerification(String),
+    /// Applying a migration failed and its backup could not be restored.
+    #[error("migration failed: {apply}; rollback from `{backup}` failed: {rollback}")]
+    Recovery {
+        /// Backup directory to retry manually.
+        backup: PathBuf,
+        /// Initial migration failure.
+        apply: Box<Self>,
+        /// Recovery failure.
+        rollback: Box<Self>,
+    },
     /// Database integrity check or schema validation failed.
     #[error("database integrity check failed for `{path}`: {detail}")]
     DatabaseIntegrity {
@@ -81,8 +91,8 @@ pub enum MigrationError {
         /// Detailed integrity error.
         detail: String,
     },
-    /// Unsupported or malformed v1 data encountered during migration.
-    #[error("invalid v1 artifact `{path}`: {detail}")]
+    /// Unsupported or malformed data encountered during migration.
+    #[error("invalid artifact `{path}`: {detail}")]
     InvalidArtifact {
         /// Artifact path.
         path: PathBuf,

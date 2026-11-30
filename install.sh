@@ -363,22 +363,19 @@ cat <<'GUIDANCE'
 
 API setup:
   hya works offline by default. To use a live provider, create:
-    $XDG_CONFIG_HOME/hya/config.yaml
+    $XDG_CONFIG_HOME/hya/config.toml  (and models.toml beside it)
   or, if XDG_CONFIG_HOME is unset:
-    ~/.config/hya/config.yaml
+    ~/.config/hya/config.toml
 
-  Minimal Anthropic config:
-    schema_version: 2
-    default_model: claude-sonnet-4-6
-    providers:
-      anthropic:
-        kind: anthropic
-        base_url: https://api.anthropic.com/v1
-        api_key: "{env:ANTHROPIC_API_KEY}"
-        models: [claude-sonnet-4-6]
+  Minimal Anthropic setup in models.toml:
+    schema_version = 1
+
+    [providers.anthropic]
+    api_key = "{env:ANTHROPIC_API_KEY}"
+    models = ["claude-sonnet-4-6"]
 
   Then run:
-    hya login anthropic "$ANTHROPIC_API_KEY"
-    hya models
-    hya serve
+    printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin
+    hya model list
+    hya server start
 GUIDANCE

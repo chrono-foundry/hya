@@ -12,6 +12,7 @@ mod bridge;
 mod bundle_cli;
 mod cli_args;
 mod completions_cmd;
+mod config_cmd;
 mod daemon;
 mod db_lock;
 mod db_writer;
@@ -19,6 +20,7 @@ mod doctor_cmd;
 mod exec_stream;
 mod frontend;
 mod models_cmd;
+mod profile_cmd;
 mod prompt;
 mod provider_cmd;
 mod proxy_cmd;
@@ -80,19 +82,11 @@ fn absolute_db(db: String) -> String {
     std::path::absolute(&db).map_or(db, |path| path.to_string_lossy().into_owned())
 }
 
-/// `$XDG_STATE_HOME/hya`, else `$HOME/.local/state/hya` (else
-/// `./.local/state/hya`), created if missing.
+/// The Hya state root, created if missing. The default database and launcher
+/// log live here. Use a cwd-relative directory when no root can be resolved.
 fn state_dir() -> std::path::PathBuf {
-    let dir = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".local/state"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from(".local/state"))
-        .join("hya");
+    let dir =
+        hya_paths::state_dir().unwrap_or_else(|| std::path::PathBuf::from(".local/state/hya"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -795,7 +789,6 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if let Some(ref db) = cli.db {
         hya_store::validate_database_arg(db)?;
     }
-
     // `-p / --print <PROMPT>`: permanent single-turn headless shortcut to `exec`.
     if let Some(raw_prompt) = cli.print.clone() {
         if cli.command.is_some() {
@@ -828,6 +821,36 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     }
 
     match command {
+        Some(Command::Profile { command }) => {
+            validate_flag_caps(&cli, "hya profile", FlagCaps::NONE)?;
+            profile_cmd::run(command)
+        }
+        Some(Command::Config { command }) => {
+            let caps = match &command {
+                config_cmd::ConfigCommand::Schema { .. } => FlagCaps::NONE,
+                config_cmd::ConfigCommand::Validate { .. }
+                | config_cmd::ConfigCommand::Paths { .. } => FlagCaps::DB_ONLY,
+                config_cmd::ConfigCommand::Show { .. } => FlagCaps {
+                    model: true,
+                    yolo: true,
+                    bundles: true,
+                    pure: false,
+                    db: true,
+                },
+            };
+            validate_flag_caps(&cli, "hya config", caps)?;
+            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            config_cmd::run(
+                command,
+                &db,
+                model,
+                cli.bare,
+                cli.bundles.as_deref(),
+                cli.yolo,
+            )
+            .await
+        }
         // Bare `hya`: local TUI + WebUI against the local database's daemon.
         None => {
             validate_flag_caps(&cli, "hya", FlagCaps::FULL_RUNTIME)?;

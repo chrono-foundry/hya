@@ -103,7 +103,7 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 
 ## Customizing shortcuts (`/keybind`)
 
-You can bind any key (like `F6`, `Alt+G`, or `Ctrl+R`) to any full slash command—saved in `~/.config/hya/tui.json`:
+You can bind any key (like `F6`, `Alt+G`, or `Ctrl+R`) to any full slash command—saved in `~/.local/state/hya/tui-state.json`:
 
 ```text
 /keybind                           # Open the filterable shortcut browser

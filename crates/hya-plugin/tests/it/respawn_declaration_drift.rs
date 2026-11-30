@@ -112,6 +112,7 @@ async fn plugin_respawn_declaration_drift_closes_new_process_and_calls_fail_clos
             command: drift_fixture(),
             timeout_ms: Some(2_000),
             env,
+            config: Default::default(),
             plugin_dir: None,
             launch: Default::default(),
         }],

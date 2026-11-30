@@ -21,7 +21,7 @@ impl RuntimeExtensionsRefresh {
         reconciler: Arc<RuntimeReconciler>,
         pure: bool,
     ) -> Result<Self, hya_engine::CoreError> {
-        let config_file = crate::config::active_config_path();
+        let config_file = catalogs.installed().config_file().to_path_buf();
         let applied = read_plugin_config(&config_file)?;
         Ok(Self {
             catalogs,
@@ -43,14 +43,12 @@ impl RuntimeExtensionsRefresh {
 }
 
 fn read_plugin_config(path: &Path) -> Result<Option<String>, hya_engine::CoreError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(hya_engine::CoreError::Invalid(format!(
-            "read plugin config {}: {error}",
-            path.display()
-        ))),
-    }
+    let report = crate::config::load_existing_layers(path, &[]).map_err(|error| {
+        hya_engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
+    })?;
+    toml::to_string(&report.table).map(Some).map_err(|error| {
+        hya_engine::CoreError::Invalid(format!("serialize plugin config: {error}"))
+    })
 }
 
 impl RuntimeExtensionsRefresh {
@@ -66,9 +64,11 @@ impl RuntimeExtensionsRefresh {
                 }
                 // Remember failed inputs too; only edits or explicit refresh retry.
                 *applied = next.clone();
-                crate::config::parse_plugin_config(next.as_deref().unwrap_or("")).map_err(|error| {
-                    hya_engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
-                })
+                next.as_deref()
+                    .map_or_else(|| Ok(Vec::new()), crate::config::parse_plugin_config)
+                    .map_err(|error| {
+                        hya_engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
+                    })
             }
             Err(error) => Err(error),
         };

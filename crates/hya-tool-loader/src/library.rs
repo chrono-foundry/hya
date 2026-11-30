@@ -460,15 +460,7 @@ pub(crate) fn stage_library(_payload: &[u8], filename: &str) -> Result<std::path
 
 #[cfg(unix)]
 pub(crate) fn native_cache_root() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|path| !path.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|path| !path.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".cache"))
-        })
-        .map(|root| root.join("hya/native-tools"))
+    hya_paths::cache_dir().map(|root| root.join("native-tools"))
 }
 
 /// Cache only bytes already validated against the trusted package; a cache hit

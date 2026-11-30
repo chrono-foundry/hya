@@ -18,9 +18,13 @@ const BUNDLE_ID: &str = "hya/valid-public";
 
 fn bundle_cmd(root: &Path) -> Command {
     let mut cmd = Command::new(hya_bin());
-    cmd.env("XDG_DATA_HOME", root)
+    cmd.env_remove("HYA_HOME")
+        .env("XDG_DATA_HOME", root)
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("HOME", root)
         .current_dir(root);
     cmd

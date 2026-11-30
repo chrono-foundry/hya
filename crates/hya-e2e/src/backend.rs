@@ -51,11 +51,11 @@ pub struct BackendSpec {
     pub additional_models: Vec<String>,
     /// Provider id in config (default `fake`).
     pub provider_id: String,
-    /// `permission.model` in config.yaml (`allow` | `default` | `strict`).
+    /// `permission.model` in config.toml (`allow` | `default` | `strict`).
     pub permission_model: String,
     /// Optional MCP servers written into config.
     pub mcp: Vec<McpFixture>,
-    /// `tools.code.mode` in config.yaml; absent when `None`.
+    /// `tools.code.mode` in config.toml; absent when `None`.
     pub code_mode: Option<String>,
     /// Optional project-relative skill files written before boot (`path` under project, body).
     pub skill_files: Vec<(String, String)>,
@@ -67,9 +67,9 @@ pub struct BackendSpec {
     pub env: Vec<(String, String)>,
     /// Extra arguments appended to `hya serve --bind 127.0.0.1:0` (e.g. `--relay <url>`).
     pub serve_args: Vec<String>,
-    /// Built-in bundle ids disabled under `bundles.builtin.disable` in config.yaml.
+    /// Built-in bundle ids disabled under `bundles.builtin.disable` in config.toml.
     pub disabled_builtin_bundles: Vec<String>,
-    /// When set, config.yaml selects `bundles.builtin.profile: bare` with exactly
+    /// When set, config.toml selects `bundles.builtin.profile = "bare"` with exactly
     /// these ids under `enable` (replaces `disabled_builtin_bundles`).
     pub enabled_builtin_bundles: Option<Vec<String>>,
     /// When true, the backend appends its startup marks to
@@ -165,11 +165,11 @@ pub(crate) fn materialize_root(spec: &BackendSpec) -> Result<MaterializedRoot, E
     let xdg_state = root.join("state");
     let xdg_cache = root.join("cache");
     let hya_cfg = xdg_config_home.join("hya");
-    let auth_dir = hya_cfg.join("auth");
+    let hya_data = xdg_data_home.join("hya");
     std::fs::create_dir_all(&project)?;
     std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(&auth_dir)?;
-    std::fs::create_dir_all(&xdg_data_home)?;
+    std::fs::create_dir_all(&hya_cfg)?;
+    std::fs::create_dir_all(&hya_data)?;
     std::fs::create_dir_all(&xdg_state)?;
     std::fs::create_dir_all(&xdg_cache)?;
     std::fs::write(project.join("README.md"), "hya-e2e project\n")?;
@@ -193,59 +193,71 @@ pub(crate) fn materialize_root(spec: &BackendSpec) -> Result<MaterializedRoot, E
     // or absolute-spawned children still find fixture scripts.
     let mcp = resolve_mcp_commands(&spec.mcp, &project);
     let model_ref = format!("{}/{}", spec.provider_id, spec.model_id);
-    let mut models = format!("    - id: {}\n", spec.model_id);
+    let provider_key = toml_key(&spec.provider_id);
+    let mut models_entries = format!(
+        "\n[[providers.{provider_key}.models]]\nid = {}\n",
+        toml_string(&spec.model_id),
+    );
     for model in &spec.additional_models {
-        models.push_str(&format!("    - id: {model}\n"));
+        models_entries.push_str(&format!(
+            "\n[[providers.{provider_key}.models]]\nid = {}\n",
+            toml_string(model),
+        ));
     }
-    let mcp_yaml = render_mcp(&mcp);
-    let tools_yaml = spec
+    let mcp_toml = render_mcp(&mcp);
+    let tools_toml = spec
         .code_mode
         .as_ref()
-        .map(|mode| format!("tools:\n  code:\n    mode: {mode}\n"))
+        .map(|mode| format!("\n[tools.code]\nmode = {}\n", toml_string(mode)))
         .unwrap_or_default();
-    let bundles_yaml = if let Some(enabled) = &spec.enabled_builtin_bundles {
-        let items = enabled.join(", ");
-        format!("bundles:\n  builtin:\n    profile: bare\n    enable: [{items}]\n")
+    let bundles_toml = if let Some(enabled) = &spec.enabled_builtin_bundles {
+        let items = enabled
+            .iter()
+            .map(|id| toml_string(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("\n[bundles.builtin]\nprofile = \"bare\"\nenable = [{items}]\n")
     } else if spec.disabled_builtin_bundles.is_empty() {
         String::new()
     } else {
-        let items = spec.disabled_builtin_bundles.join(", ");
-        format!("bundles:\n  builtin:\n    profile: full\n    disable: [{items}]\n")
+        let items = spec
+            .disabled_builtin_bundles
+            .iter()
+            .map(|id| toml_string(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("\n[bundles.builtin]\nprofile = \"full\"\ndisable = [{items}]\n")
     };
     let config = format!(
-        r#"schema_version: 2
-default_model: {model_ref}
-providers:
-  {provider}:
-    kind: openai-compatible
-    base_url: {base}
-    api_key: e2e-test-key
-    models:
-{models}{mcp}
-plugins: {{}}
-permission:
-  model: {perm}
-  rules: []
-{tools}{bundles}"#,
-        model_ref = model_ref,
-        provider = spec.provider_id,
-        base = spec.fake_base_url,
-        models = models,
-        mcp = mcp_yaml,
-        perm = spec.permission_model,
-        tools = tools_yaml,
-        bundles = bundles_yaml,
+        "schema_version = 3\ndefault_model = {model_ref}\n\n{mcp}\n[plugins]\n\n[permission]\nmodel = {perm}\nrules = []\n{tools}{bundles}",
+        model_ref = toml_string(&model_ref),
+        mcp = mcp_toml,
+        perm = toml_string(&spec.permission_model),
+        tools = tools_toml,
+        bundles = bundles_toml,
     );
-    std::fs::write(hya_cfg.join("config.yaml"), config)?;
-    std::fs::write(
-        auth_dir.join(format!("{}.yaml", spec.provider_id)),
-        "token: e2e-test-key\n",
-    )?;
+    let models_config = format!(
+        "schema_version = 1\n\n[providers.{provider_key}]\nkind = \"openai-compatible\"\nbase_url = {base}\napi_key = \"e2e-test-key\"\n{models}",
+        base = toml_string(&spec.fake_base_url),
+        models = models_entries,
+    );
+    let auth_json = serde_json::json!({
+        spec.provider_id.as_str(): {
+            "type": "api",
+            "token": "e2e-test-key",
+        }
+    });
+    std::fs::write(hya_cfg.join("config.toml"), config)?;
+    std::fs::write(hya_cfg.join("models.toml"), models_config)?;
+    std::fs::write(hya_data.join("auth.json"), format!("{auth_json}\n"))?;
 
     for package in &spec.preinstall_bundles {
         let output = Command::new(&spec.binary)
             .args(["bundle", "install", "-y"])
             .arg(package)
+            .env_remove("HYA_HOME")
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
             .env("XDG_DATA_HOME", &xdg_data_home)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &xdg_config_home)
@@ -376,6 +388,9 @@ impl BackendProcess {
     pub fn cli(&self, args: &[&str]) -> Result<std::process::Output, E2eError> {
         Command::new(&self.binary)
             .args(args)
+            .env_remove("HYA_HOME")
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
             .env("XDG_DATA_HOME", &self.xdg_data_home)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -410,6 +425,9 @@ impl BackendProcess {
     pub fn bundle_cli(&self, args: &[&str]) -> Result<std::process::Output, E2eError> {
         let mut cmd = Command::new(&self.binary);
         cmd.args(args)
+            .env_remove("HYA_HOME")
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
             .env("XDG_DATA_HOME", &self.xdg_data_home)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -450,6 +468,9 @@ impl ServeOptions {
             .args(["server", "run", "--bind", "127.0.0.1:0"])
             .args(&self.args)
             .current_dir(project)
+            .env_remove("HYA_HOME")
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
             .env("HOME", root.join("home"))
             .env("XDG_CONFIG_HOME", xdg_config_home)
             .env("XDG_DATA_HOME", xdg_data_home)
@@ -585,21 +606,38 @@ fn forward_stderr(
     })
 }
 
+fn toml_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+fn toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        key.to_owned()
+    } else {
+        toml_string(key)
+    }
+}
+
 fn render_mcp(mcp: &[McpFixture]) -> String {
     if mcp.is_empty() {
-        return "mcp: {}".to_string();
+        return "[mcp]\n".to_string();
     }
-    let mut out = String::from("mcp:\n");
+    let mut out = String::new();
     for server in mcp {
-        out.push_str(&format!("  {}:\n", server.name));
+        out.push_str(&format!("[mcp.{}]\n", toml_key(&server.name)));
         let quoted = server
             .command
             .iter()
-            .map(|part| format!("\"{}\"", part.replace('\\', "\\\\").replace('"', "\\\"")))
+            .map(|part| toml_string(part))
             .collect::<Vec<_>>()
             .join(", ");
-        out.push_str(&format!("    command: [{quoted}]\n"));
-        out.push_str("    enabled: true\n");
+        out.push_str(&format!("command = [{quoted}]\n"));
+        out.push_str("enabled = true\n");
     }
     out
 }

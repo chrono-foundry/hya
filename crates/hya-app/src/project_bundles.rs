@@ -197,7 +197,7 @@ pub(crate) fn load_project_bundle_dirs_for_roots(
 }
 
 /// Explicit refresh change detector for the project bundles of `roots`: the root list,
-/// every bundle directory's content digest, and every bundle `config.yml`
+/// every bundle directory's content digest, and every bundle `config.toml`
 /// digest (configuration changes models and restarts spawning bundles).
 /// Nothing is prepared; equal digests mean [`load_project_bundle_dirs_for_roots`]
 /// and the bundles' configuration would load the same.
@@ -241,7 +241,7 @@ pub(crate) fn project_roots_digest(roots: &[PathBuf], hasher: &mut sha2::Sha256)
 
 /// Build a [`BundleSource`] from a directory: every regular file below it,
 /// keyed by its path relative to the directory (forward slashes), except the
-/// user-owned `config.yml` and its lock/temporary siblings. Returns `None`
+/// user-owned `config.toml` and its lock/temporary siblings. Returns `None`
 /// when the directory carries no manifest at its root.
 ///
 /// Rejects any symlink inside `dir` (and verifies canonical containment inside
@@ -341,7 +341,7 @@ fn source_digest(source: &BundleSource) -> u64 {
 }
 
 /// Stable digest of every bundle file below `dir` (sorted relative path +
-/// bytes); the bundle's `config.yml` is excluded like in [`directory_source`].
+/// bytes); the bundle's `config.toml` is excluded like in [`directory_source`].
 pub(crate) fn directory_digest(dir: &Path) -> Result<u64, ProjectBundleError> {
     let root_meta =
         std::fs::symlink_metadata(dir).map_err(|error| ProjectBundleError::io(dir, &error))?;

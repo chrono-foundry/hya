@@ -8,18 +8,35 @@ use hya_provider::{
 };
 use serde::Deserialize;
 
-use super::file::FileConfig;
+use super::models_file::{ModelsFile, matches_glob, preset};
+use hya_provider::http::ModelMetadata;
+use hya_provider::registry::{RegistryModel, embedded_registry};
+use hya_provider::{ModelCompat, ModelCost};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ProviderConfig {
     /// Kind label, resolved against the registered provider kinds.
-    pub(super) kind: String,
-    pub(super) base_url: String,
+    pub(super) kind: Option<String>,
+    pub(super) base_url: Option<String>,
     /// Literal, `{env:VAR}`, or `{file:path}`. Optional — a token saved via
     /// `hya login` (`~/.config/hya/auth/<id>.yaml`) takes precedence.
     #[serde(default)]
     pub(super) api_key: Option<String>,
+    #[serde(default = "provider_enabled")]
+    pub(super) enabled: bool,
     #[serde(default)]
+    pub(super) headers: BTreeMap<String, String>,
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<super::schema::Compat>")]
+    compat: ModelCompat,
+    #[serde(default, deserialize_with = "deserialize_models")]
+    #[schemars(schema_with = "super::schema::models")]
     pub(super) models: Vec<ModelConfig>,
     /// Per-provider overrides on top of the global `provider_retry:` block.
     /// Unset fields inherit the global value.
@@ -30,10 +47,95 @@ pub(super) struct ProviderConfig {
     prompt_cache: Option<bool>,
 }
 
+fn provider_enabled() -> bool {
+    true
+}
+
+impl ProviderConfig {
+    pub(super) fn local_preset() -> Self {
+        Self {
+            kind: None,
+            base_url: None,
+            api_key: None,
+            enabled: true,
+            headers: BTreeMap::new(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            compat: ModelCompat::default(),
+            models: Vec::new(),
+            retry: None,
+            prompt_cache: None,
+        }
+    }
+
+    pub(super) fn endpoint(&self, id: &str) -> anyhow::Result<(&str, &str)> {
+        let defaults = preset(id);
+        let kind = self
+            .kind
+            .as_deref()
+            .or_else(|| defaults.as_ref().map(|preset| preset.kind))
+            .with_context(|| format!("provider {id} requires kind"))?;
+        let base_url = self
+            .base_url
+            .as_deref()
+            .or_else(|| defaults.as_ref().map(|preset| preset.url))
+            .with_context(|| format!("provider {id} requires base_url"))?;
+        Ok((kind.trim(), base_url))
+    }
+}
+
+fn deserialize_models<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<ModelConfig>, D::Error> {
+    struct ModelsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ModelsVisitor {
+        type Value = Vec<ModelConfig>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of models or a table keyed by model ID")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut models = Vec::new();
+            while let Some(model) = seq.next_element::<ModelConfig>()? {
+                if matches!(&model, ModelConfig::Detailed(model) if model.id.is_empty()) {
+                    return Err(serde::de::Error::missing_field("id"));
+                }
+                models.push(model);
+            }
+            Ok(models)
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut models = Vec::new();
+            while let Some((id, mut model)) = map.next_entry::<String, DetailedModelConfig>()? {
+                if !model.id.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "model ID is already the table key",
+                    ));
+                }
+                model.id = id;
+                models.push(ModelConfig::Detailed(Box::new(model)));
+            }
+            Ok(models)
+        }
+    }
+
+    de.deserialize_any(ModelsVisitor)
+}
+
 /// File shape of a retry policy block (`provider_retry:` global default or a
 /// provider's `retry:` override). Every field is optional; unset fields fall
 /// back to the enclosing layer and finally the engine defaults.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ProviderRetryFile {
     #[serde(default)]
     max_attempts: Option<usize>,
@@ -123,8 +225,10 @@ impl<'de> Deserialize<'de> for ModelConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DetailedModelConfig {
+    #[serde(default)]
     id: String,
     /// Display name shown by pickers and the Provider View; overrides the
     /// remote list's name.
@@ -143,20 +247,32 @@ pub(super) struct DetailedModelConfig {
     limit: Option<ModelLimitFile>,
     #[serde(default)]
     modalities: Option<ModelModalitiesFile>,
+    tools: Option<bool>,
+    prompt_cache: Option<bool>,
+    #[schemars(with = "Option<super::schema::Cost>")]
+    cost: Option<ModelCost>,
+    #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<super::schema::Compat>")]
+    compat: ModelCompat,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "BTreeMap<String, u32>")]
+#[schemars(!try_from, deny_unknown_fields)]
 struct ModelLimitFile {
+    #[schemars(range(min = 1))]
     context: Option<u32>,
+    #[schemars(range(min = 1))]
     output: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "BTreeMap<String, Vec<String>>")]
+#[schemars(!try_from, deny_unknown_fields)]
 struct ModelModalitiesFile {
     input: Option<Vec<String>>,
-    _output: Option<Vec<String>>,
+    output: Option<Vec<String>>,
 }
 
 impl TryFrom<BTreeMap<String, u32>> for ModelLimitFile {
@@ -178,7 +294,7 @@ impl TryFrom<BTreeMap<String, Vec<String>>> for ModelModalitiesFile {
     fn try_from(mut fields: BTreeMap<String, Vec<String>>) -> Result<Self, Self::Error> {
         let result = Self {
             input: fields.remove("input"),
-            _output: fields.remove("output"),
+            output: fields.remove("output"),
         };
         if let Some(key) = fields.keys().next() {
             anyhow::bail!("unknown modalities key {key}");
@@ -188,7 +304,7 @@ impl TryFrom<BTreeMap<String, Vec<String>>> for ModelModalitiesFile {
 }
 
 /// A model entry's `reasoning:` value.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum ReasoningField {
     /// `reasoning: false` advertises no efforts; `true` keeps the remote or
@@ -198,7 +314,8 @@ enum ReasoningField {
     Detailed(ModelReasoningConfig),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ModelReasoningConfig {
     #[serde(default)]
     default: Option<String>,
@@ -229,6 +346,7 @@ pub(super) struct ParsedModel {
     /// Reasoning support the config declares (`reasoning: true|false` or a
     /// `reasoning:` mapping); `None` when the entry has no `reasoning`.
     pub(super) reasoning_declared: Option<bool>,
+    metadata: ModelMetadata,
 }
 
 /// Validate one object-form model `limit` block.
@@ -272,6 +390,12 @@ pub(crate) struct ParsedProvider {
     pub(super) models: Vec<ParsedModel>,
     pub(super) retry: hya_provider::RetryConfig,
     pub(super) prompt_cache: Option<bool>,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) compat: ModelCompat,
+    pub(super) include: Vec<String>,
+    pub(super) exclude: Vec<String>,
+    pub(super) registry: Option<Arc<hya_provider::registry::ModelRegistry>>,
+    pub(super) authoritative_discovery: bool,
 }
 /// Resolved optional authentication material for one configured provider.
 ///
@@ -332,12 +456,21 @@ pub(super) fn resolve_provider_credential(
                 .map(|oauth| oauth.oauth_type.clone()),
         });
     }
-    let token = provider
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string);
+    let token = match provider.api_key.as_deref() {
+        Some(raw) => {
+            let resolved = resolve_secret(raw)?;
+            let trimmed = resolved.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => None,
+    }
+    .or_else(|| {
+        preset(&provider.id)?.key_env.iter().find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+        })
+    });
     Ok(ProviderCredential {
         token,
         account_id: None,
@@ -361,55 +494,88 @@ pub(super) fn resolve_provider_credential_with(
     })
 }
 
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
 pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
     if let Some(var) = raw.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')) {
-        std::env::var(var).with_context(|| format!("apiKey env var {var} is not set"))
+        std::env::var(var).with_context(|| format!("config env var {var} is not set"))
     } else if let Some(path) = raw.strip_prefix("{file:").and_then(|s| s.strip_suffix('}')) {
-        Ok(std::fs::read_to_string(path)
-            .with_context(|| format!("read apiKey file {path}"))?
-            .trim()
-            .to_string())
+        use std::io::Read as _;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("read config value from {path}"))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("stat config value file {path}"))?;
+        anyhow::ensure!(
+            meta.is_file(),
+            "config value file {path} must be a regular file"
+        );
+        anyhow::ensure!(
+            meta.len() <= MAX_SECRET_FILE_BYTES,
+            "config value file {path} exceeds {MAX_SECRET_FILE_BYTES} bytes"
+        );
+        let mut buf = Vec::new();
+        file.take(MAX_SECRET_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("read config value from {path}"))?;
+        anyhow::ensure!(
+            (buf.len() as u64) <= MAX_SECRET_FILE_BYTES,
+            "config value file {path} exceeds {MAX_SECRET_FILE_BYTES} bytes"
+        );
+        let text = String::from_utf8(buf)
+            .with_context(|| format!("config value file {path} is not valid UTF-8"))?;
+        Ok(text.trim().to_string())
     } else {
         Ok(raw.to_string())
     }
 }
 
-/// Parse every provider declaration, preserving empty model lists for startup
-/// discovery and normalizing explicit ids before route construction.
-pub(super) fn resolve_providers(file: &FileConfig) -> anyhow::Result<Vec<ParsedProvider>> {
-    resolve_providers_filtered(file, None, true)
+fn resolve_header_map(
+    headers: &BTreeMap<String, String>,
+    resolve_secrets: bool,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    if !resolve_secrets {
+        return Ok(headers.clone());
+    }
+    let mut resolved = BTreeMap::new();
+    for (key, value) in headers {
+        resolved.insert(key.clone(), resolve_secret(value)?);
+    }
+    Ok(resolved)
 }
 
-/// Parse and validate provider declarations. `only` restricts the result to
-/// those ids; `resolve_secrets: false` validates without expanding
-/// `{env:…}`/`{file:…}` keys (used to validate config edits).
-///
-/// Kind labels are not resolved here, so the result does not depend on which
-/// provider kinds are registered; [`merge_provider_models`] resolves them.
+fn resolve_compat(compat: &ModelCompat, resolve_secrets: bool) -> anyhow::Result<ModelCompat> {
+    let mut resolved = compat.clone();
+    resolved.headers = resolve_header_map(&compat.headers, resolve_secrets)?;
+    Ok(resolved)
+}
+
+/// Resolve selected providers, optionally expanding secret references.
 pub(super) fn resolve_providers_filtered(
-    file: &FileConfig,
+    file: &ModelsFile,
+    global_retry: Option<&ProviderRetryFile>,
     only: Option<&BTreeSet<String>>,
     resolve_secrets: bool,
 ) -> anyhow::Result<Vec<ParsedProvider>> {
     let mut out = Vec::new();
     for (id, provider) in &file.providers {
-        if only.is_some_and(|only| !only.contains(id)) {
+        if !provider.enabled || only.is_some_and(|only| !only.contains(id)) {
             continue;
         }
+        anyhow::ensure!(
+            hya_provider::valid_provider_id(id),
+            "invalid provider id: {id}"
+        );
+        let (kind, base_url) = provider.endpoint(id)?;
+        validate_base_url(base_url).map_err(|error| anyhow::anyhow!("provider {id}: {error}"))?;
         let mut seen = BTreeSet::new();
         let mut models = Vec::new();
         for model in &provider.models {
-            let (raw_id, name, reasoning_field, limit, modalities, entry_kind) = match model {
-                ModelConfig::Id(id) => (id.as_str(), None, None, None, None, None),
-                ModelConfig::Detailed(model) => (
-                    model.id.as_str(),
-                    model.name.as_deref(),
-                    model.reasoning.as_ref(),
-                    model.limit.as_ref(),
-                    model.modalities.as_ref(),
-                    model.kind.as_deref(),
-                ),
+            let (raw_id, detailed) = match model {
+                ModelConfig::Id(id) => (id.as_str(), None),
+                ModelConfig::Detailed(model) => (model.id.as_str(), Some(model.as_ref())),
             };
+            let reasoning_field = detailed.and_then(|model| model.reasoning.as_ref());
             let reasoning_off = matches!(reasoning_field, Some(ReasoningField::Flag(false)));
             let reasoning_declared = match reasoning_field {
                 Some(ReasoningField::Flag(flag)) => Some(*flag),
@@ -430,8 +596,9 @@ pub(super) fn resolve_providers_filtered(
             if !seen.insert(model_id.to_string()) {
                 continue;
             }
-            let effective_kind = entry_kind
-                .unwrap_or(provider.kind.as_str())
+            let effective_kind = detailed
+                .and_then(|model| model.kind.as_deref())
+                .unwrap_or(kind)
                 .trim()
                 .to_string();
             let variants_configured =
@@ -475,9 +642,11 @@ pub(super) fn resolve_providers_filtered(
                     default.as_str()
                 );
             }
-            let limit = limit
+            let limit = detailed
+                .and_then(|model| model.limit.as_ref())
                 .map(|limit| resolve_model_limit(id, model_id, limit))
                 .transpose()?;
+            let modalities = detailed.and_then(|model| model.modalities.as_ref());
             let image_input = modalities
                 .and_then(|modalities| modalities.input.as_ref())
                 .map(|names| {
@@ -485,7 +654,8 @@ pub(super) fn resolve_providers_filtered(
                         .iter()
                         .any(|name| name.trim().eq_ignore_ascii_case("image"))
                 });
-            let display_name = name
+            let display_name = detailed
+                .and_then(|model| model.name.as_deref())
                 .map(str::trim)
                 .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
                 .map(str::to_string);
@@ -499,25 +669,39 @@ pub(super) fn resolve_providers_filtered(
                 limit,
                 image_input,
                 reasoning_declared,
+                metadata: ModelMetadata {
+                    modalities_input: modalities.and_then(|modalities| modalities.input.clone()),
+                    modalities_output: modalities.and_then(|modalities| modalities.output.clone()),
+                    cost: detailed.and_then(|model| model.cost),
+                    tools: detailed.and_then(|model| model.tools),
+                    prompt_cache: detailed.and_then(|model| model.prompt_cache),
+                    compat: match detailed {
+                        Some(model) => resolve_compat(&model.compat, resolve_secrets)?,
+                        None => ModelCompat::default(),
+                    },
+                },
             });
         }
-        let api_key = if resolve_secrets {
-            provider
-                .api_key
-                .as_deref()
-                .map(resolve_secret)
-                .transpose()?
-        } else {
-            provider.api_key.clone()
-        };
+        // Keep inline api_key unresolved here so saved credentials in `auth.json`
+        // take precedence in `resolve_provider_credential` without failing on an
+        // unused `{env:...}` or `{file:...}` reference.
+        let api_key = provider.api_key.clone();
+        let headers = resolve_header_map(&provider.headers, resolve_secrets)?;
+        let compat = resolve_compat(&provider.compat, resolve_secrets)?;
         out.push(ParsedProvider {
             id: id.clone(),
-            kind: provider.kind.trim().to_string(),
-            base_url: provider.base_url.clone(),
+            kind: kind.to_string(),
+            base_url: base_url.to_string(),
             api_key,
             models,
-            retry: resolve_provider_retry(file.provider_retry.as_ref(), provider.retry.as_ref()),
+            retry: resolve_provider_retry(global_retry, provider.retry.as_ref()),
             prompt_cache: provider.prompt_cache,
+            headers,
+            compat,
+            include: provider.include.clone(),
+            exclude: provider.exclude.clone(),
+            registry: None,
+            authoritative_discovery: false,
         });
     }
     Ok(out)
@@ -567,7 +751,7 @@ pub(super) fn status_auth(credential: &ProviderCredential) -> ProviderAuthState 
 
 /// One model of a provider's effective list: the model cache row merged
 /// with the provider's config `models:` entry of the same id.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct EffectiveModel {
     pub(super) id: String,
     /// Canonical label of the effective kind: the entry's `kind` override,
@@ -583,6 +767,7 @@ pub(super) struct EffectiveModel {
     /// effort metadata); `None` unknown.
     pub(super) reasoning_declared: Option<bool>,
     pub(super) source: ModelCatalogSource,
+    metadata: ModelMetadata,
 }
 
 /// Protocol registered for kind `label` of `provider_id` (`model_id` for an
@@ -623,7 +808,7 @@ pub(super) struct SkippedModel {
 
 /// Effective servable models of a provider plus any model overrides skipped
 /// due to unavailable provider bundles.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct MergedProviderModels {
     pub(super) models: Vec<EffectiveModel>,
     pub(super) skipped: Vec<SkippedModel>,
@@ -759,24 +944,52 @@ pub(super) fn merge_provider_models(
         {
             continue;
         }
-        out.push(match configured.iter().find(|model| model.id == id) {
-            Some(config) => override_model(config, row),
-            None => remote_model(provider_protocol.as_ref(), row),
-        });
+        let config = configured.iter().find(|model| model.id == id);
+        if config.is_none() && !provider.includes(id) {
+            continue;
+        }
+        out.push(effective_model(
+            provider,
+            provider_protocol.as_ref(),
+            id,
+            config,
+            Some(row),
+        ));
     }
     for model in &configured {
         if seen.insert(model.id.as_str()) {
-            out.push(EffectiveModel {
-                id: model.id.clone(),
-                kind: model.kind.clone(),
-                display_name: model.display_name.clone(),
-                reasoning_variants: model.reasoning_variants.clone(),
-                reasoning_default: model.reasoning_default,
-                limit: model.limit.clone().unwrap_or_default(),
-                image_input: model.image_input,
-                reasoning_declared: model.reasoning_declared,
-                source: ModelCatalogSource::Configured,
-            });
+            out.push(effective_model(
+                provider,
+                provider_protocol.as_ref(),
+                &model.id,
+                Some(model),
+                None,
+            ));
+        }
+    }
+    // Presets can publish a usable list before the first discovery. A cached
+    // response, including an authoritative empty response, takes precedence.
+    if !provider.authoritative_discovery
+        && provider.models.is_empty()
+        && cached.is_empty()
+        && preset(&provider.id).is_some()
+        && !is_local_preset(&provider.id)
+    {
+        let offline = embedded_registry().models(&provider.id);
+        let synced = provider
+            .registry
+            .iter()
+            .flat_map(|registry| registry.models(&provider.id));
+        for (id, _) in offline.chain(synced) {
+            if provider.includes(id) && seen.insert(id) {
+                out.push(effective_model(
+                    provider,
+                    provider_protocol.as_ref(),
+                    id,
+                    None,
+                    None,
+                ));
+            }
         }
     }
     Ok(MergedProviderModels {
@@ -810,71 +1023,166 @@ fn cached_reasoning_declared(row: &crate::model_cache::CachedModel) -> Option<bo
     declared.then_some(true)
 }
 
-fn remote_model(protocol: &dyn Protocol, row: &crate::model_cache::CachedModel) -> EffectiveModel {
-    EffectiveModel {
-        id: row.id.trim().to_string(),
-        kind: protocol.kind().to_string(),
-        display_name: row.display_name.clone(),
-        reasoning_variants: cached_variants(&variant_labels(protocol), row),
-        // Remote metadata describes capabilities, not a user selection.
-        reasoning_default: None,
-        limit: hya_provider::ModelLimitOverride {
-            context: row.context_limit,
-            output: row.output_limit,
-        },
-        image_input: None,
-        reasoning_declared: cached_reasoning_declared(row),
-        source: ModelCatalogSource::Discovered,
+pub(super) fn is_local_preset(id: &str) -> bool {
+    matches!(id, "ollama" | "lmstudio")
+}
+
+impl ParsedProvider {
+    fn includes(&self, id: &str) -> bool {
+        (self.include.is_empty() || self.include.iter().any(|glob| matches_glob(glob, id)))
+            && !self.exclude.iter().any(|glob| matches_glob(glob, id))
+    }
+
+    fn registry_models(&self, id: &str, kind: &str) -> [Option<&RegistryModel>; 2] {
+        fn lookup<'a>(
+            registry: &'a hya_provider::registry::ModelRegistry,
+            family: &str,
+            kind: &str,
+            id: &str,
+        ) -> Option<&'a RegistryModel> {
+            registry
+                .get(family, id)
+                .or_else(|| registry.get(kind, id))
+                .or_else(|| registry.get("deepseek", id))
+        }
+        [
+            self.registry
+                .as_deref()
+                .and_then(|registry| lookup(registry, &self.id, kind, id)),
+            lookup(embedded_registry(), &self.id, kind, id),
+        ]
     }
 }
 
-fn override_model(config: &ParsedModel, row: &crate::model_cache::CachedModel) -> EffectiveModel {
-    let (reasoning_variants, reasoning_default) = if config.variants_configured {
-        (config.reasoning_variants.clone(), config.reasoning_default)
+fn effective_model(
+    provider: &ParsedProvider,
+    protocol: &dyn Protocol,
+    id: &str,
+    config: Option<&ParsedModel>,
+    row: Option<&crate::model_cache::CachedModel>,
+) -> EffectiveModel {
+    let kind = config.map_or_else(|| protocol.kind(), |model| &model.kind);
+    let [synced, offline] = provider.registry_models(id, kind);
+    let registry = || synced.into_iter().chain(offline);
+    let registry_reasoning = registry().find_map(|model| model.reasoning);
+    let reasoning_declared = config
+        .and_then(|model| model.reasoning_declared)
+        .or_else(|| row.and_then(cached_reasoning_declared))
+        .or(registry_reasoning);
+    let reasoning_variants = if let Some(model) = config.filter(|model| model.variants_configured) {
+        model.reasoning_variants.clone()
+    } else if reasoning_declared == Some(false) {
+        Vec::new()
     } else {
-        // Cached variants refine the menu; the explicit configured default
-        // (if any) still decides the request effort.
-        (
-            cached_variants(&config.reasoning_variants, row),
-            config.reasoning_default,
-        )
+        let fallback = config.map_or_else(
+            || variant_labels(protocol),
+            |model| model.reasoning_variants.clone(),
+        );
+        row.map_or_else(|| fallback.clone(), |row| cached_variants(&fallback, row))
     };
-    let configured_limit = config.limit.clone().unwrap_or_default();
-    let mut limit = hya_provider::ModelLimitOverride {
-        context: if configured_limit.context > 0 {
-            configured_limit.context
-        } else {
-            row.context_limit
-        },
-        output: if configured_limit.output > 0 {
-            configured_limit.output
-        } else {
-            row.output_limit
-        },
-    };
-    // A cached value never contradicts a configured one: drop the cached side.
+    let configured = config
+        .and_then(|model| model.limit.clone())
+        .unwrap_or_default();
+    let limits = [
+        (configured.context, configured.output),
+        row.map_or((0, 0), |row| (row.context_limit, row.output_limit)),
+        synced.map_or((0, 0), |model| {
+            (
+                model.limit.context.unwrap_or(0),
+                model.limit.output.unwrap_or(0),
+            )
+        }),
+        offline.map_or((0, 0), |model| {
+            (
+                model.limit.context.unwrap_or(0),
+                model.limit.output.unwrap_or(0),
+            )
+        }),
+    ];
+    let mut limit = hya_provider::ModelLimitOverride::default();
+    let context = limits.iter().position(|(context, _)| *context > 0);
+    let output = limits.iter().position(|(_, output)| *output > 0);
+    limit.context = context.map_or(0, |index| limits[index].0);
+    limit.output = output.map_or(0, |index| limits[index].1);
     if limit.context > 0 && limit.output > limit.context {
-        if configured_limit.output == 0 {
-            limit.output = 0;
-        } else {
+        if output < context {
             limit.context = 0;
+        } else {
+            limit.output = 0;
         }
     }
+    let modalities_input = config
+        .and_then(|model| model.metadata.modalities_input.clone())
+        .or_else(|| registry().find_map(|model| model.modalities.input.clone()));
+    let modalities_output = config
+        .and_then(|model| model.metadata.modalities_output.clone())
+        .or_else(|| registry().find_map(|model| model.modalities.output.clone()));
+    let mut compat = ModelCompat::default();
+    for model in offline.into_iter().chain(synced) {
+        compat.overlay(&model.compat);
+    }
+    compat.headers.extend(provider.headers.clone());
+    compat.overlay(&provider.compat);
+    if let Some(model) = config {
+        compat.overlay(&model.metadata.compat);
+    }
+    let costs = [
+        config.and_then(|model| model.metadata.cost),
+        row.and_then(|row| row.cost),
+        synced.and_then(|model| model.cost),
+        offline.and_then(|model| model.cost),
+    ];
+    let cost = costs.into_iter().flatten().next().map(|cost| ModelCost {
+        cache_read: costs
+            .into_iter()
+            .flatten()
+            .find_map(|price| price.cache_read),
+        cache_write: costs
+            .into_iter()
+            .flatten()
+            .find_map(|price| price.cache_write),
+        ..cost
+    });
     EffectiveModel {
-        id: config.id.clone(),
-        kind: config.kind.clone(),
+        id: id.to_string(),
+        kind: kind.to_string(),
         display_name: config
-            .display_name
-            .clone()
-            .or_else(|| row.display_name.clone()),
+            .and_then(|model| model.display_name.clone())
+            .or_else(|| row.and_then(|row| row.display_name.clone()))
+            .or_else(|| registry().find_map(|model| model.name.clone())),
         reasoning_variants,
-        reasoning_default,
+        reasoning_default: config.and_then(|model| model.reasoning_default),
         limit,
-        image_input: config.image_input,
-        reasoning_declared: config
-            .reasoning_declared
-            .or_else(|| cached_reasoning_declared(row)),
-        source: ModelCatalogSource::Overridden,
+        image_input: config
+            .and_then(|model| model.image_input)
+            .or_else(|| row.and_then(|row| row.image_input))
+            .or_else(|| {
+                modalities_input.as_ref().map(|inputs| {
+                    inputs
+                        .iter()
+                        .any(|input| input.eq_ignore_ascii_case("image"))
+                })
+            }),
+        reasoning_declared,
+        source: match (config, row) {
+            (Some(_), Some(_)) => ModelCatalogSource::Overridden,
+            (None, Some(_)) => ModelCatalogSource::Discovered,
+            _ => ModelCatalogSource::Configured,
+        },
+        metadata: ModelMetadata {
+            cost,
+            tools: config
+                .and_then(|model| model.metadata.tools)
+                .or_else(|| row.and_then(|row| row.tools))
+                .or_else(|| registry().find_map(|model| model.tools)),
+            prompt_cache: config
+                .and_then(|model| model.metadata.prompt_cache)
+                .or(provider.prompt_cache)
+                .or_else(|| registry().find_map(|model| model.prompt_caching)),
+            modalities_input,
+            modalities_output,
+            compat,
+        },
     }
 }
 
@@ -897,6 +1205,11 @@ pub(super) fn route_for_models(
         credential.route_credential(),
         models.iter().map(|model| model.id.clone()),
     )?
+    .with_model_metadata(
+        models
+            .iter()
+            .map(|model| (model.id.clone(), model.metadata.clone())),
+    )
     .with_prompt_cache(prompt_cache)
     .with_session_headers(session_headers)
     .with_catalog_source(ModelCatalogSource::Configured)

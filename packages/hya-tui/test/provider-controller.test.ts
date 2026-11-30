@@ -145,7 +145,7 @@ test("editing a model sends only the fields changed; the reasoning switch maps t
   await h.press([key("return"), key("e"), ...type("Alpha"), key("return"), key("return"), ...type("4096"), key("return"), key("down"), key("down"), key("return")])
   // The context limit the form opened with (64000, shown by the server) was not touched: not sent.
   expect(bodies).toEqual([{ modelId: "alpha", displayName: "Alpha", outputLimit: 4096, reasoning: false }])
-  expect(h.store.state.providerView?.notice?.text).toBe("Saved alpha to config.yaml")
+  expect(h.store.state.providerView?.notice?.text).toBe("Saved alpha to models.toml")
   // An edit that changes nothing sends nothing.
   await h.press([key("e"), key("return"), key("return"), key("return"), key("return")])
   expect(bodies).toHaveLength(1)

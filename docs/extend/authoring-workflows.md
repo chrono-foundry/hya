@@ -124,7 +124,7 @@ Installing the bundle does not compile the source. The `hya/workflow` bundle com
 When running `hya -p "<goal>"` or `hya loop`, the engine—never the worker—owns stop decisions (including iteration ceilings, stall guards, and `--until`/`--while` shell predicates).
 
 You can customize the intelligence behind evaluations in two ways:
-1. **Configure a judge model:** Pass `--evaluator-model provider/model` on the CLI, or set `goal.evaluator_model` in `~/.config/hya/bundles/hya%2Fgoal/config.yml` (goal mode) or `loop.evaluator_model` in `~/.config/hya/bundles/hya%2Floop/config.yml` (loop mode).
+1. **Configure a judge model:** Pass `--evaluator-model provider/model` on the CLI, or set `goal.evaluator_model` in `~/.config/hya/bundles/hya/goal.toml` (goal mode) or `loop.evaluator_model` in `~/.config/hya/bundles/hya/loop.toml` (loop mode).
 2. **Write a hook:** Implement a declared hook point in a Bundle/Plugin process (see **[Plugins & Hooks](plugins-and-hooks.md)**):
 
    | Point | Input | Reply (`null` defers to the next provider) |

@@ -1,23 +1,21 @@
-//! Provider credential storage under `~/.config/hya/auth/<provider>.yaml`.
-//!
-//! Supports plain API tokens (`token: ...`) and OAuth bundles
-//! (`type: oauth` with access/refresh/expiry fields).
+//! Provider credentials in `auth.json` under the Hya data directory.
 
-use std::fmt;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::{fmt, fs, io};
 
 use serde::{Deserialize, Serialize};
 
 pub use hya_provider::OAuthCredential;
 
-/// On-disk auth document for one provider id.
+/// Saved credential for one provider ID.
 ///
 /// Implements a manual [`fmt::Debug`] that redacts secret tokens.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthCredential {
     /// Static API key / pasted bearer token.
     Api {
-        /// Raw token string written under `token:` in the auth YAML.
+        /// Raw token string stored in the JSON `token` field.
         token: String,
     },
     /// OAuth subscription credential with refresh support.
@@ -33,7 +31,7 @@ impl fmt::Debug for AuthCredential {
     }
 }
 
-/// Validate that `provider` is a safe single-segment auth filename stem
+/// Validate that `provider` is a safe single-segment provider ID
 /// (no path separators, traversal segments, leading dot, whitespace, or
 /// control characters).
 ///
@@ -85,230 +83,269 @@ impl AuthCredential {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct AuthFile {
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-    #[serde(default)]
-    token: Option<String>,
-    #[serde(default)]
-    oauth_type: Option<String>,
-    #[serde(default)]
-    access_token: Option<String>,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    expires_at: Option<String>,
-    #[serde(default)]
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum StoredCredential {
+    Api { token: String },
+    OAuth(#[serde(with = "StoredOAuth")] OAuthCredential),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "OAuthCredential")]
+struct StoredOAuth {
+    oauth_type: String,
+    access_token: String,
+    refresh_token: String,
+    expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     id_token: Option<String>,
 }
 
-impl AuthFile {
-    /// Build the credential this document describes.
-    ///
-    /// A document that is valid YAML but does not carry a complete credential
-    /// is an error, not an absent credential: it means the file is damaged.
-    fn into_credential(self) -> std::io::Result<AuthCredential> {
-        let kind = self
-            .kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("api");
-        if kind.eq_ignore_ascii_case("oauth") {
-            // Any OAuth type loads; a type no registered kind provides makes
-            // its provider unsupported when the config resolves.
-            return Ok(AuthCredential::OAuth(OAuthCredential {
-                oauth_type: required_field(self.oauth_type, "oauth_type")?,
-                access_token: required_field(self.access_token, "access_token")?,
-                refresh_token: required_field(self.refresh_token, "refresh_token")?,
-                expires_at: required_field(self.expires_at, "expires_at")?,
-                account_id: optional_field(self.account_id),
-                id_token: optional_field(self.id_token),
-            }));
-        }
-        let token = optional_field(self.token)
-            .or_else(|| optional_field(self.access_token))
-            .ok_or_else(|| invalid_credential("missing token"))?;
-        Ok(AuthCredential::Api { token })
-    }
-
-    fn from_credential(cred: &AuthCredential) -> Self {
-        match cred {
-            AuthCredential::Api { token } => Self {
-                kind: Some("api".to_string()),
-                token: Some(token.clone()),
-                oauth_type: None,
-                access_token: None,
-                refresh_token: None,
-                expires_at: None,
-                account_id: None,
-                id_token: None,
-            },
-            AuthCredential::OAuth(oauth) => Self {
-                kind: Some("oauth".to_string()),
-                token: None,
-                oauth_type: Some(oauth.oauth_type.clone()),
-                access_token: Some(oauth.access_token.clone()),
-                refresh_token: Some(oauth.refresh_token.clone()),
-                expires_at: Some(oauth.expires_at.clone()),
-                account_id: oauth.account_id.clone(),
-                id_token: oauth.id_token.clone(),
-            },
+impl StoredCredential {
+    fn into_credential(self) -> io::Result<AuthCredential> {
+        match self {
+            Self::Api { token } => Ok(AuthCredential::Api {
+                token: required_field(token, "token")?,
+            }),
+            Self::OAuth(mut oauth) => {
+                oauth.oauth_type = required_field(oauth.oauth_type, "oauth_type")?;
+                oauth.access_token = required_field(oauth.access_token, "access_token")?;
+                oauth.refresh_token = required_field(oauth.refresh_token, "refresh_token")?;
+                oauth.expires_at = required_field(oauth.expires_at, "expires_at")?;
+                oauth.account_id = oauth.account_id.and_then(nonempty);
+                oauth.id_token = oauth.id_token.and_then(nonempty);
+                Ok(AuthCredential::OAuth(oauth))
+            }
         }
     }
 }
 
-/// Resolve the hya auth directory (`$XDG_CONFIG_HOME/hya/auth` or `~/.config/hya/auth`).
+fn nonempty(value: String) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn required_field(value: String, name: &str) -> io::Result<String> {
+    nonempty(value)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("empty {name}")))
+}
+
+/// Storage for API and OAuth credentials keyed by provider ID.
+pub trait CredentialStore: Send + Sync {
+    /// Load a credential, returning `None` for an unknown provider.
+    fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>>;
+
+    /// Replace or add the provider's credential.
+    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<()>;
+
+    /// Remove a credential and return whether it was present.
+    fn remove(&self, provider: &str) -> io::Result<bool>;
+
+    /// List provider IDs with stored credentials in sorted order.
+    fn list(&self) -> io::Result<Vec<String>>;
+}
+
+/// One JSON file containing credentials for all providers.
+///
+/// Writes lock a sidecar across the entire read-modify-write and atomically
+/// replace the file. On Unix, new directories and files use private modes.
+pub struct JsonFileCredentialStore {
+    path: PathBuf,
+}
+
+impl JsonFileCredentialStore {
+    /// Use the given file as the credential store.
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn read(&self) -> io::Result<BTreeMap<String, StoredCredential>> {
+        let content = match fs::read(&self.path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("read {}: {error}", self.path.display()),
+                ));
+            }
+        };
+        // Serde errors can include the offending input, which may be a token.
+        let entries: BTreeMap<String, StoredCredential> = serde_json::from_slice(&content)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid credential JSON in {} at line {}, column {}",
+                        self.path.display(),
+                        error.line(),
+                        error.column()
+                    ),
+                )
+            })?;
+        for provider in entries.keys() {
+            validate_provider_id(provider)?;
+        }
+        Ok(entries)
+    }
+
+    fn lock(&self) -> io::Result<fs::File> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(parent)?;
+        }
+        crate::agent_model_config::lock_for(&self.path).map_err(io::Error::other)
+    }
+
+    fn write(&self, entries: &BTreeMap<String, StoredCredential>) -> io::Result<()> {
+        let body = serde_json::to_string_pretty(entries).map_err(io::Error::other)?;
+        crate::agent_model_config::atomic_replace(&self.path, &body, None).map_err(io::Error::other)
+    }
+}
+
+impl CredentialStore for JsonFileCredentialStore {
+    fn load(&self, provider: &str) -> io::Result<Option<AuthCredential>> {
+        validate_provider_id(provider)?;
+        self.read()?
+            .remove(provider)
+            .map(StoredCredential::into_credential)
+            .transpose()
+    }
+
+    fn save(&self, provider: &str, credential: &AuthCredential) -> io::Result<()> {
+        validate_provider_id(provider)?;
+        let entry = match credential {
+            AuthCredential::Api { token } => StoredCredential::Api {
+                token: token.clone(),
+            },
+            AuthCredential::OAuth(oauth) => StoredCredential::OAuth(oauth.clone()),
+        };
+        let _lock = self.lock()?;
+        let mut entries = self.read()?;
+        entries.insert(provider.to_string(), entry);
+        self.write(&entries)
+    }
+
+    fn remove(&self, provider: &str) -> io::Result<bool> {
+        validate_provider_id(provider)?;
+        let _lock = self.lock()?;
+        let mut entries = self.read()?;
+        if entries.remove(provider).is_none() {
+            return Ok(false);
+        }
+        self.write(&entries)?;
+        Ok(true)
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        Ok(self.read()?.into_keys().collect())
+    }
+}
+
+/// Resolve the Hya data directory that contains the credential store.
 pub fn auth_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("hya/auth"))
+    hya_paths::data_dir()
 }
 
-/// Save a plain API token for `provider` under `dir`.
-pub fn save_token_in(dir: &Path, provider: &str, token: &str) -> std::io::Result<()> {
-    save_credential_in(
-        dir,
-        provider,
-        &AuthCredential::Api {
-            token: token.trim().to_string(),
-        },
-    )
+/// Resolve the default credential file under the Hya data directory.
+pub fn auth_file_path() -> Option<PathBuf> {
+    auth_dir().as_deref().map(auth_file_in)
 }
 
-/// Save a full credential document for `provider` under `dir`.
+/// Resolve the credential file under an explicit data directory.
+pub fn auth_file_in(dir: &Path) -> PathBuf {
+    dir.join("auth.json")
+}
+
+pub(crate) const MISSING_DATA_DIR: &str =
+    "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
+
+/// Open the credential store at the default data path.
+pub fn default_store() -> io::Result<JsonFileCredentialStore> {
+    auth_file_path()
+        .map(JsonFileCredentialStore::new)
+        .ok_or_else(|| io::Error::other(MISSING_DATA_DIR))
+}
+
+/// Save a plain API token for `provider` in the given data directory.
+pub fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<()> {
+    save_credential_in(dir, provider, &api_credential(token))
+}
+
+/// Save a full credential for `provider` in the given data directory.
 pub fn save_credential_in(
     dir: &Path,
     provider: &str,
     credential: &AuthCredential,
-) -> std::io::Result<()> {
-    validate_provider_id(provider)?;
-    std::fs::create_dir_all(dir)?;
-    let file = AuthFile::from_credential(credential);
-    let body = serde_norway::to_string(&file).map_err(std::io::Error::other)?;
-    let path = dir.join(format!("{provider}.yaml"));
-    let _lock = crate::agent_model_config::lock_for(&path).map_err(std::io::Error::other)?;
-    // Credentials always use private permissions, including replacement of an
-    // existing file; the shared writer creates a unique private temporary file.
-    crate::agent_model_config::atomic_replace(&path, &body, None).map_err(std::io::Error::other)
+) -> io::Result<()> {
+    JsonFileCredentialStore::new(auth_file_in(dir)).save(provider, credential)
 }
 
-/// List provider ids that have a credential file under `dir`.
-pub fn list_tokens_in(dir: &Path) -> std::io::Result<Vec<String>> {
-    let mut providers = Vec::new();
-    match std::fs::read_dir(dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry?.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
-                    continue;
-                }
-                if let Some(provider) = path.file_stem().and_then(|stem| stem.to_str()) {
-                    if provider.starts_with('.') {
-                        continue;
-                    }
-                    providers.push(provider.to_string());
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    providers.sort();
-    Ok(providers)
+/// List provider IDs with saved credentials in the given data directory.
+pub fn list_tokens_in(dir: &Path) -> io::Result<Vec<String>> {
+    JsonFileCredentialStore::new(auth_file_in(dir)).list()
 }
 
-/// Remove the credential file for `provider` under `dir`.
-pub fn remove_token_in(dir: &Path, provider: &str) -> std::io::Result<bool> {
-    validate_provider_id(provider)?;
-    match std::fs::remove_file(dir.join(format!("{provider}.yaml"))) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
+/// Remove the credential for `provider` from the given data directory.
+pub fn remove_token_in(dir: &Path, provider: &str) -> io::Result<bool> {
+    JsonFileCredentialStore::new(auth_file_in(dir)).remove(provider)
 }
 
-/// Load the bearer access token for `provider` under `dir`, if present.
-///
-/// # Errors
-/// Same as [`load_credential_in`].
-pub fn load_token_in(dir: &Path, provider: &str) -> std::io::Result<Option<String>> {
+/// Load the bearer access token for `provider` from the given data directory.
+pub fn load_token_in(dir: &Path, provider: &str) -> io::Result<Option<String>> {
     Ok(load_credential_in(dir, provider)?.map(|credential| credential.access_token().to_string()))
 }
 
-/// Load the full credential document for `provider` under `dir`.
-///
-/// `Ok(None)` means no credential file exists. A file that cannot be read or
-/// parsed, and one that lacks a complete credential, are errors.
-///
-/// # Errors
-/// Returns I/O or YAML failures, or an incomplete credential document.
-pub fn load_credential_in(dir: &Path, provider: &str) -> std::io::Result<Option<AuthCredential>> {
-    validate_provider_id(provider)?;
-    let path = dir.join(format!("{provider}.yaml"));
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!("read {}: {error}", path.display()),
-            ));
-        }
-    };
-    let file: AuthFile = serde_norway::from_str(&content)
-        .map_err(|error| invalid_credential(&format!("parse {}: {error}", path.display())))?;
-    let credential = file.into_credential().map_err(|error| {
-        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-    })?;
-    Ok(Some(credential))
+/// Load the full credential for `provider` from the given data directory.
+pub fn load_credential_in(dir: &Path, provider: &str) -> io::Result<Option<AuthCredential>> {
+    JsonFileCredentialStore::new(auth_file_in(dir)).load(provider)
 }
 
-fn invalid_credential(reason: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, reason.to_string())
+fn api_credential(token: &str) -> AuthCredential {
+    AuthCredential::Api {
+        token: token.trim().to_string(),
+    }
 }
 
-fn required_field(value: Option<String>, name: &str) -> std::io::Result<String> {
-    optional_field(value).ok_or_else(|| invalid_credential(&format!("missing {name}")))
+/// Save a plain API token for `provider` in the default store.
+pub fn save_token(provider: &str, token: &str) -> io::Result<()> {
+    save_credential(provider, &api_credential(token))
 }
 
-fn optional_field(value: Option<String>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+/// Save a full credential for `provider` in the default store.
+pub fn save_credential(provider: &str, credential: &AuthCredential) -> io::Result<()> {
+    default_store()?.save(provider, credential)
 }
 
-/// Save a plain API token for `provider` in the user auth directory.
-pub fn save_token(provider: &str, token: &str) -> std::io::Result<()> {
-    let dir = auth_dir().ok_or_else(|| std::io::Error::other("no config directory"))?;
-    save_token_in(&dir, provider, token)
+/// List provider IDs with saved credentials in the default store.
+pub fn list_tokens() -> io::Result<Vec<String>> {
+    default_store()?.list()
 }
 
-/// List provider ids with saved credentials in the user auth directory.
-pub fn list_tokens() -> std::io::Result<Vec<String>> {
-    let dir = auth_dir().ok_or_else(|| std::io::Error::other("no config directory"))?;
-    list_tokens_in(&dir)
+/// Remove the credential for `provider` from the default store.
+pub fn remove_token(provider: &str) -> io::Result<bool> {
+    default_store()?.remove(provider)
 }
 
-/// Remove the credential for `provider` from the user auth directory.
-pub fn remove_token(provider: &str) -> std::io::Result<bool> {
-    let dir = auth_dir().ok_or_else(|| std::io::Error::other("no config directory"))?;
-    remove_token_in(&dir, provider)
-}
-
-/// Load the full credential for `provider` from the user auth directory.
-///
-/// # Errors
-/// Same as [`load_credential_in`].
-pub fn load_credential(provider: &str) -> std::io::Result<Option<AuthCredential>> {
-    match auth_dir() {
-        Some(dir) => load_credential_in(&dir, provider),
+/// Load the full credential for `provider` from the default store, if available.
+pub fn load_credential(provider: &str) -> io::Result<Option<AuthCredential>> {
+    match auth_file_path() {
+        Some(path) => JsonFileCredentialStore::new(path).load(provider),
         None => Ok(None),
     }
+}
+
+/// Load the bearer access token for `provider` from the default store.
+pub fn load_token(provider: &str) -> io::Result<Option<String>> {
+    Ok(load_credential(provider)?.map(|credential| credential.access_token().to_string()))
 }
 
 #[cfg(test)]
@@ -341,10 +378,11 @@ mod tests {
         save_token_in(&dir, "openai", special).unwrap();
         std::fs::write(dir.join("notes.txt"), "ignore").unwrap();
 
-        assert!(
-            std::fs::read_to_string(dir.join("anthropic.yaml"))
-                .unwrap()
-                .contains("token:")
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(auth_file_in(&dir)).unwrap()).unwrap();
+        assert_eq!(
+            stored["anthropic"],
+            serde_json::json!({"type": "api", "token": "tok-123"})
         );
         assert_eq!(
             load_token_in(&dir, "anthropic").unwrap().as_deref(),
@@ -379,29 +417,68 @@ mod tests {
     #[test]
     fn hand_written_malformed_and_unknown_oauth_type_documents() {
         let dir = tempdir();
-        std::fs::write(dir.join("hand.yaml"), "token: \"sk-hand\"\n").unwrap();
+        let path = auth_file_in(&dir);
+        fs::write(&path, r#"{"hand":{"type":"api","token":"sk-hand"}}"#).unwrap();
         assert!(matches!(
             load_credential_in(&dir, "hand").unwrap(),
             Some(AuthCredential::Api { ref token }) if token == "sk-hand"
         ));
-        std::fs::write(dir.join("broken.yaml"), "type: oauth\ntoken: x\n").unwrap();
-        assert!(
-            load_credential_in(&dir, "broken")
-                .unwrap_err()
-                .to_string()
-                .contains("missing oauth_type")
+        fs::write(&path, r#"{"broken":{"type":"oauth","token":"x"}}"#).unwrap();
+        assert_eq!(
+            load_credential_in(&dir, "broken").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
-        std::fs::write(
-            dir.join("unknown.yaml"),
-            "type: oauth\noauth_type: other\naccess_token: a\nrefresh_token: r\nexpires_at: x\n",
+        fs::write(
+            &path,
+            r#"{"unknown":{"type":"oauth","oauth_type":"other","access_token":"a","refresh_token":"r","expires_at":"x"}}"#,
         )
         .unwrap();
         assert!(matches!(
             load_credential_in(&dir, "unknown").unwrap(),
             Some(AuthCredential::OAuth(ref oauth)) if oauth.oauth_type == "other"
         ));
-        std::fs::write(dir.join("malformed.yaml"), "token: [\n").unwrap();
-        assert!(load_credential_in(&dir, "malformed").is_err());
+        fs::write(
+            &path,
+            r#"{"malformed":{"type":"sk-secret-from-invalid-json"}}"#,
+        )
+        .unwrap();
+        let error = load_credential_in(&dir, "malformed").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("sk-secret-from-invalid-json"));
+    }
+
+    #[test]
+    fn concurrent_saves_preserve_all_providers() {
+        let root = tempdir();
+        let dir = root.join("data");
+        let ready = std::sync::Barrier::new(12);
+        std::thread::scope(|scope| {
+            for index in 0..12 {
+                let (dir, ready) = (&dir, &ready);
+                scope.spawn(move || {
+                    ready.wait();
+                    save_token_in(dir, &format!("provider-{index}"), "sk-test").unwrap();
+                });
+            }
+        });
+        assert_eq!(list_tokens_in(&dir).unwrap().len(), 12);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(auth_file_in(&dir))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

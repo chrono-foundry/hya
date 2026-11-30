@@ -73,9 +73,16 @@ impl FakeModels {
     }
 }
 
+fn hya(s: &Scratch) -> std::process::Command {
+    let mut command = s.hya();
+    command
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1");
+    command
+}
+
 fn provider(s: &Scratch, args: &[&str], input: &str) -> Result<Output, Box<dyn std::error::Error>> {
-    let mut child = s
-        .hya()
+    let mut child = hya(s)
         .arg("provider")
         .args(args)
         .stdin(Stdio::piped())
@@ -91,7 +98,7 @@ fn provider(s: &Scratch, args: &[&str], input: &str) -> Result<Output, Box<dyn s
 }
 
 fn config(root: &Path) -> String {
-    fs::read_to_string(root.join("config/hya/config.yaml")).unwrap_or_default()
+    fs::read_to_string(root.join("config/hya/models.toml")).unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -124,7 +131,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         "{}",
         combined_text(&unknown)
     );
-    assert!(!config(root).contains("bad:") && !root.join("config/hya/auth/bad.yaml").exists());
+    assert!(!config(root).contains("bad:") && !root.join("data/hya/auth.json").exists());
 
     let add = provider(
         &s,
@@ -135,23 +142,25 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     let out = combined_text(&add);
     assert!(out.contains("alpha") && out.contains("Saved provider `fake`"));
     let yaml = config(root);
-    let key_file = root.join("config/hya/auth/fake.yaml");
+    let key_file = root.join("data/hya/auth.json");
+    assert!(out.contains(&key_file.display().to_string()));
+    assert!(!root.join("config/hya/auth").exists());
+    assert!(!root.join("config/hya/auth.json").exists());
     assert!(
-        yaml.contains("fake:")
-            && yaml.contains("kind: openai")
+        yaml.contains("[providers.fake]")
+            && yaml.contains("kind = \"openai\"")
             && !yaml.contains("sk-test")
             && fs::read_to_string(&key_file)?.contains("sk-test")
     );
 
     fs::write(
-        root.join("config/hya/config.yaml"),
+        root.join("config/hya/models.toml"),
         yaml.replace(
-            "    models: []",
-            "    models:\n      - id: alpha\n        name: Alpha Custom\n      - gamma",
+            "models = []",
+            "models = [{ id = \"alpha\", name = \"Alpha Custom\" }, \"gamma\"]",
         ),
     )?;
-    let mut login_child = s
-        .hya()
+    let mut login_child = hya(&s)
         .args(["auth", "login", "orphan", "--api-key-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -169,7 +178,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     for n in ["fake", "openai", "saved key", "orphan"] {
         assert!(listed.contains(n), "list lacks `{n}`:\n{listed}");
     }
-    let models_listed = String::from_utf8(s.hya().args(["model", "list"]).output()?.stdout)?;
+    let models_listed = String::from_utf8(hya(&s).args(["model", "list"]).output()?.stdout)?;
     for n in ["fake/alpha", "fake/beta", "fake/gamma"] {
         assert!(
             models_listed.contains(n),
@@ -179,18 +188,55 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
 
     assert_success(
         "auth logout",
-        &s.hya().args(["auth", "logout", "fake"]).output()?,
+        &hya(&s).args(["auth", "logout", "fake"]).output()?,
     );
+    let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert!(
-        !key_file.exists()
-            && config(root).contains("fake:")
+        auth.get("fake").is_none()
+            && auth["orphan"]["token"] == "sk-orphan"
+            && config(root).contains("[providers.fake]")
             && combined_text(&provider(&s, &["list"], "")?).contains("no key")
     );
     assert!(!provider(&s, &["remove", "fake"], "n\n")?.status.success());
     assert_success("remove", &provider(&s, &["remove", "fake"], "y\n")?);
-    assert!(!config(root).contains("fake:"));
+    assert!(!config(root).contains("[providers.fake]"));
     let missing = provider(&s, &["remove", "fake", "--yes"], "")?;
     assert!(!missing.status.success() && combined_text(&missing).contains("not configured"));
+    Ok(())
+}
+
+#[test]
+fn login_saves_credentials_under_hya_home_data() -> TestResult {
+    let s = Scratch::new("hya-login-home")?;
+    let hya_home = s.0.join("hya-home");
+    let mut login_child = hya(&s)
+        .env("HYA_HOME", &hya_home)
+        .args(["auth", "login", "example", "--api-key-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    login_child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(b"sk-test\n")?;
+    assert_success("auth login", &login_child.wait_with_output()?);
+    let path = hya_home.join("data/auth.json");
+    let auth: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(auth["example"], json!({"type": "api", "token": "sk-test"}));
+    assert!(!hya_home.join("config").exists());
+    assert!(!s.0.join("config/hya").exists());
+    assert!(!s.0.join("data/hya/auth.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(hya_home.join("data"))?.permissions().mode() & 0o777,
+            0o700
+        );
+    }
     Ok(())
 }
 
@@ -201,8 +247,8 @@ fn protocol_of_a_disabled_bundle_names_the_bundle() -> TestResult {
     let dir = s.0.join("config/hya");
     fs::create_dir_all(&dir)?;
     fs::write(
-        dir.join("config.yaml"),
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n",
+        dir.join("config.toml"),
+        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"bare\"\n",
     )?;
     let out = provider(&s, &["add", "--name", "x", "--protocol", "anthropic"], "")?;
     let text = combined_text(&out);
@@ -240,14 +286,13 @@ async fn refresh_updates_the_running_backend() -> TestResult {
     // An alias is saved as its canonical kind label.
     let yaml = config(&s.0);
     assert!(
-        yaml.contains("kind: openai") && !yaml.contains("openai-compatible"),
+        yaml.contains("kind = \"openai\"") && !yaml.contains("openai-compatible"),
         "{yaml}"
     );
     let db = s.0.join("s.db");
     create_db(&db)?;
     let db_s = db.to_str().ok_or("db")?;
-    let started = s
-        .hya()
+    let started = hya(&s)
         .args(["server", "start", "--json", "--db", db_s])
         .output()?;
     assert_success("server start", &started);
@@ -267,8 +312,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         if let Ok(mut m) = srv.models.lock() {
             *m = vec!["alpha", "beta", "gamma"];
         }
-        let listed = s
-            .hya()
+        let listed = hya(&s)
             .args(["provider", "list", "--refresh", "--db", db_s])
             .output()?;
         assert!(
@@ -281,8 +325,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         if let Ok(mut m) = srv.models.lock() {
             *m = vec!["alpha", "beta", "gamma", "delta"];
         }
-        let models = s
-            .hya()
+        let models = hya(&s)
             .args(["model", "list", "fake", "--refresh", "--db", db_s])
             .output()?;
         assert!(
@@ -294,6 +337,6 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
-    let _ = s.hya().args(["server", "stop", "--db", db_s]).output();
+    let _ = hya(&s).args(["server", "stop", "--db", db_s]).output();
     result
 }

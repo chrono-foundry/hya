@@ -12,9 +12,10 @@ fn entry(command: &str, enabled: bool) -> PluginEntry {
     PluginEntry {
         kind: PluginKindWire::Rust,
         command: vec![command.to_string()],
-        enabled,
+        enabled: Some(enabled),
         timeout_ms: None,
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
     }
 }

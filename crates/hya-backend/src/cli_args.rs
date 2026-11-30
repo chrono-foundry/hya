@@ -28,6 +28,14 @@ pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
         administration."
 )]
 pub(crate) struct Cli {
+    /// Base configuration file (overrides HYA_CONFIG).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub(crate) config: Option<std::path::PathBuf>,
+
+    /// Standalone user profile (overrides HYA_PROFILE).
+    #[arg(long, global = true, env = "HYA_PROFILE", value_name = "NAME")]
+    pub(crate) profile: Option<String>,
+
     /// Run a single headless prompt turn and print the output (shortcut for `hya exec`).
     /// Never claimed by bundles; use `hya goal` for iterative goal mode.
     #[arg(
@@ -65,7 +73,9 @@ pub(crate) struct Cli {
     #[arg(long, global = true, conflicts_with = "bundles")]
     pub(crate) bare: bool,
     /// Select built-in first-party bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
-    /// and `config.yaml` `bundles.builtin`).
+    /// and `config.toml` `bundles.builtin`). Accepts `bare`, `full`, or a
+    /// comma-separated list of bundle names/IDs, presets (`static`, `presets`,
+    /// `tui`, `providers`), and negations (`-network`, `-multi-agent`).
     #[arg(long, global = true, conflicts_with = "bare", value_name = "SPEC")]
     pub(crate) bundles: Option<String>,
     /// Skip external `AGENTS.md` context, MCP servers, disk skills, and user/project bundles/plugins.
@@ -392,6 +402,17 @@ pub(crate) enum CompletionShell {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Generate schemas or inspect and validate configuration.
+    Config {
+        #[command(subcommand)]
+        command: crate::config_cmd::ConfigCommand,
+    },
+    /// List or inspect standalone user profiles.
+    Profile {
+        /// Profile operation.
+        #[command(subcommand)]
+        command: crate::profile_cmd::ProfileCommand,
+    },
     /// Connect the TUI and WebUI to an existing HTTP backend or remote `hya://` relay link.
     Attach(AttachArgs),
     /// Run a single prompt headlessly and print the resulting transcript or JSONL stream.

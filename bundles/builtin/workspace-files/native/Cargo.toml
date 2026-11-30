@@ -15,6 +15,7 @@ crate-type = ["rlib", "cdylib"]
 workspace = true
 
 [dependencies]
+hya-paths.workspace = true
 async-trait = { workspace = true }
 base64 = { workspace = true }
 hya-runtime-abi = { workspace = true }

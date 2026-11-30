@@ -220,6 +220,14 @@ fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -
     command
         .args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
         .current_dir(dir);
+    if let Some(path) = hya_app::config::selected_config_path() {
+        command
+            .arg("--config")
+            .arg(std::path::absolute(&path).unwrap_or(path));
+    }
+    if let Some(profile) = hya_app::config::cli_profile() {
+        command.args(["--profile", &profile]);
+    }
     if let Some(model) = &spec.model {
         command.args(["--model", model]);
     }

@@ -47,7 +47,7 @@ pub use crate::bundle_runtime::sidecar;
 
 /// Agent catalog for a process before installed bundles are refreshed.
 ///
-/// Honors the active `config.yaml` [`hya_bundle::BuiltinBundleSelection`].
+/// Honors the active `config.toml` [`hya_bundle::BuiltinBundleSelection`].
 pub fn builtin_agent_catalog() -> anyhow::Result<Arc<AgentCatalog>> {
     builtin_agent_catalog_for(&crate::config::configured_builtin_bundles()?)
 }
@@ -257,7 +257,7 @@ pub struct RuntimeConfig {
     pub model: String,
     /// MCP server configs to connect at engine build.
     pub mcp: BTreeMap<String, McpServerConfig>,
-    /// Plugin specs from `config.yaml` (process-wide). Project plugins
+    /// Plugin specs from `config.toml` (process-wide). Project plugins
     /// (`<root>/.hya/plugins`) load per Project at its first bind.
     pub plugins: Vec<PluginSpec>,
     /// Preferred primary agent when workdir does not select one.
@@ -330,7 +330,7 @@ pub struct RuntimeFlags {
     pub bare: bool,
     /// `--bundles <SPEC>`: explicit built-in bundle selection specification
     /// parsed by [`hya_bundle::BuiltinBundleSelection::parse_spec`]. Takes
-    /// precedence over `HYA_BUILTIN_BUNDLES` and `config.yaml`
+    /// precedence over `HYA_BUILTIN_BUNDLES` and `config.toml`
     /// `bundles.builtin`; conflicts with `bare`.
     pub bundles: Option<String>,
     /// `--pure`: load no external MCP servers or plugins (config is
@@ -381,12 +381,12 @@ impl RuntimeConfig {
 /// The built-in bundle selection of a CLI invocation: `--bare` or
 /// `--bundles <SPEC>` take highest precedence, then
 /// [`hya_bundle::BUILTIN_BUNDLES_ENV`] (`HYA_BUILTIN_BUNDLES`), then
-/// `config.yaml` `bundles.builtin`.
+/// `config.toml` `bundles.builtin`.
 ///
 /// # Errors
 /// Returns an error when both `bare` and `bundles` are specified, when a
 /// `--bundles` or `HYA_BUILTIN_BUNDLES` specification is invalid, or when
-/// neither override is set and an existing `config.yaml` cannot be read or
+/// neither override is set and an existing `config.toml` cannot be read or
 /// parsed.
 pub fn builtin_selection_for(
     bare: bool,
@@ -411,7 +411,7 @@ pub fn builtin_selection_for(
 }
 
 /// The built-in bundle selection of a CLI invocation without an explicit
-/// `--bundles` flag: `--bare`, else `HYA_BUILTIN_BUNDLES`, else `config.yaml`
+/// `--bundles` flag: `--bare`, else `HYA_BUILTIN_BUNDLES`, else `config.toml`
 /// `bundles.builtin`.
 ///
 /// # Errors
@@ -420,7 +420,7 @@ pub fn builtin_selection(bare: bool) -> anyhow::Result<hya_bundle::BuiltinBundle
     builtin_selection_for(bare, None)
 }
 
-/// The offline-provider runtime, built without reading `config.yaml`: no
+/// The offline-provider runtime, built without reading `config.toml`: no
 /// providers, MCP servers, or plugins, with the provider `kinds` given.
 /// `strict` asks before every tool use (the fallback after a configuration
 /// error).
@@ -446,7 +446,7 @@ pub fn offline_runtime(
         plugins: Vec::new(),
         default_agent: None,
         offline_notice: Some(OfflineNotice {
-            config_path: config::expected_config_path(),
+            config_path: config::active_config_path(),
         }),
         permission: if strict {
             InvocationPolicy::default().with_model(PermissionModel::Strict)
@@ -480,7 +480,7 @@ pub async fn resolve_runtime(
             "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
         );
     }
-    let parsed = config::parse();
+    let parsed = config::parse()?;
     let (selection, overridden) = if flags.bare {
         (hya_bundle::BuiltinBundleSelection::bare(), true)
     } else if let Some(spec) = flags.bundles.as_deref() {
@@ -491,18 +491,17 @@ pub async fn resolve_runtime(
         (parsed_env, true)
     } else {
         let from_config = match &parsed {
-            Ok(Some(parsed)) => parsed.builtin_bundles().clone(),
-            Ok(None) | Err(_) => hya_bundle::BuiltinBundleSelection::default(),
+            Some(parsed) => parsed.builtin_bundles().clone(),
+            None => hya_bundle::BuiltinBundleSelection::default(),
         };
         (from_config, false)
     };
     let kinds = crate::provider_kinds::load(&selection, flags.pure).await?;
     let configured = match parsed {
-        Ok(None) => Ok(None),
-        Ok(Some(parsed)) => configured_runtime(model_override.clone(), parsed, Arc::clone(&kinds))
+        None => Ok(None),
+        Some(parsed) => configured_runtime(model_override.clone(), parsed, Arc::clone(&kinds))
             .await
             .map(Some),
-        Err(error) => Err(error),
     };
     let mut runtime = match configured {
         Ok(Some(runtime)) => runtime,
@@ -534,7 +533,7 @@ async fn configured_runtime(
         .or_else(|| std::env::var("HYA_MODEL").ok())
         .unwrap_or_else(|| cfg.default_model.clone());
     let offline_notice = cfg.catalog.notice().map(|_| OfflineNotice {
-        config_path: config::expected_config_path(),
+        config_path: config::active_config_path(),
     });
     Ok(RuntimeConfig {
         router: cfg.router,
@@ -1033,7 +1032,7 @@ fn load_engine_native_bundles(
     Ok(loaded)
 }
 
-/// Compose the built-in [`ToolRegistry`] for `selection` (`config.yaml` -> `bundles.builtin`).
+/// Compose the built-in [`ToolRegistry`] for `selection` (`config.toml` -> `bundles.builtin`).
 ///
 /// The non-kernel-exclusive `hya/bare` standard primitives (`read`, `write`,
 /// `edit`, `bash`, `grep`, `skill`) register first from `hya-core` with origin
@@ -1087,7 +1086,7 @@ async fn build_session_engine_with_mcp_defer(
     crate::startup_trace::mark("store_recovery", None);
     let (invocation_policy, settings) = tool_config;
     let builtins = settings.builtin_bundles().clone();
-    let categories = Arc::new(settings.categories());
+    let categories = Arc::new(settings.categories()?);
     let router = Arc::new(router);
     let app_host_runtime = Arc::new(crate::host_runtime::AppHostRuntime::new(
         store.clone(),
@@ -1233,6 +1232,7 @@ async fn build_session_engine_with_mcp_defer(
             crate::ProjectScopeRefresh::new(Arc::new(
                 InstalledBundleRefresh::new(bundle_registry_path())
                     .with_builtin_selection(builtins)
+                    .with_config_file(settings.resolved_config_file())
                     .with_io_tasks(lifecycle.io_tasks.clone())
                     .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
             ))
@@ -1256,6 +1256,8 @@ async fn build_session_engine_with_mcp_defer(
         lifecycle.io_tasks.clone(),
     ));
     let token_accounting = settings.token_accounting();
+    let (agent_configuration, agent_efforts) =
+        settings.agents(&categories, |model| router.resolve(model).is_some())?;
     let engine = SessionEngine::new(store.clone(), router, runtime, permission, bus)
         .with_rewriters(std::mem::take(&mut native.registrations.rewriters))
         .with_post_write_normalizers(std::mem::take(
@@ -1289,7 +1291,6 @@ async fn build_session_engine_with_mcp_defer(
     let engine = Arc::new(engine_builder);
     app_host_runtime.attach_engine(&engine);
     native.register_with(&engine)?;
-    let (agent_configuration, agent_efforts) = settings.agents()?;
     let agent_model_control = PersistentAgentModelControl::load(
         engine.store().clone(),
         owner_run_id,
@@ -1300,7 +1301,7 @@ async fn build_session_engine_with_mcp_defer(
     .context("load Agent model preferences before engine readiness")?
     .with_categories(categories.clone())
     .with_configuration_snapshot(
-        crate::agent_model_config::AgentModelConfigFiles::new(crate::config::active_config_path()),
+        crate::agent_model_config::AgentModelConfigFiles::new(settings.resolved_config_file()),
         agent_configuration,
     )
     .await;

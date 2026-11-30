@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `hya-migration` (v1 -> v2 + SHA-256 rollback).
+//! End-to-end integration tests for offline migration and SHA-256 rollback.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -860,6 +860,10 @@ resources:
             tui_json: tui_json_path,
             registry: registry_path,
             bundles_dirs: vec![bundles_dir],
+            auth_dir: config_dir.join("auth"),
+            auth_json: root.join("data/auth.json"),
+            tui_state: state_dir.join("tui-state.json"),
+            model_cache_db: root.join("cache/model_cache.db"),
         },
         root_session,
         child_session,
@@ -879,7 +883,7 @@ fn snapshot_hashes(paths: &[&Path]) -> BTreeMap<PathBuf, String> {
 }
 
 #[tokio::test]
-async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
+async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
     let ws = TempWorkspace::new("full");
     let seeded = seed_all_v1_fixtures(&ws.root).await;
 
@@ -995,7 +999,18 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
     assert_eq!(dry_report.db.events_rewritten, 26);
     assert_eq!(dry_report.db.claims_migrated, 2);
     assert!(!dry_report.config.migrated);
-    assert_eq!(dry_report.config.bundle_configs_written.len(), 5);
+    assert!(
+        dry_report
+            .v3_files
+            .iter()
+            .any(|file| file.path.ends_with("config.toml"))
+    );
+    assert!(
+        dry_report
+            .v3_files
+            .iter()
+            .all(|file| !file.path.ends_with("config.yml"))
+    );
     assert_eq!(snapshot_hashes(&tracked_originals), pre_hashes);
     assert!(!user_bundle_config_path(&seeded.targets.config, "hya/network").exists());
 
@@ -1037,9 +1052,9 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
         "expected already-v2: {check_after:#?}"
     );
     assert_eq!(check_after.db.status, DbCheckStatus::AlreadyV2);
-    assert_eq!(check_after.config.status, ConfigCheckStatus::AlreadyV2);
+    assert_eq!(check_after.config.status, ConfigCheckStatus::UpToDate);
     assert_eq!(check_after.tui.tui_toml_status, TuiCheckStatus::AlreadyV2);
-    assert_eq!(check_after.tui.tui_json_status, TuiCheckStatus::AlreadyV2);
+    assert_eq!(check_after.tui.tui_json_status, TuiCheckStatus::NotFound);
     assert_eq!(
         check_after.bundles.registry.status,
         RegistryCheckStatus::AlreadyV2
@@ -1157,153 +1172,30 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
     }
 
     // -----------------------------------------------------------------------
-    // 5. Verify v2 `config.yaml` + per-bundle `config.yml` files
-    // -----------------------------------------------------------------------
+    // 5. Verify v1 configuration is carried through to v3.
     {
-        let raw_v2_cfg = fs::read_to_string(&seeded.targets.config).unwrap();
-        let cfg_val: serde_norway::Value = serde_norway::from_str(&raw_v2_cfg).unwrap();
-        assert_eq!(cfg_val["schema_version"].as_u64(), Some(2));
-        assert!(cfg_val.get("compaction").is_none());
-        assert!(cfg_val.get("goal").is_none());
-        assert!(cfg_val.get("subagents").is_none());
-        assert!(cfg_val.get("formatter").is_none());
-        assert!(cfg_val.get("lsp").is_none());
-        assert!(cfg_val["tools"].get("websearch").is_none());
-        assert!(cfg_val["tools"].get("webfetch").is_none());
+        let path = seeded.targets.config.with_file_name("config.toml");
+        let report = hya_app::config::load_effective_config(&path, &[]).unwrap();
+        let cfg = &report.table;
+        assert_eq!(cfg["schema_version"].as_integer(), Some(3));
+        assert_eq!(cfg["tools"]["code"]["mode"].as_str(), Some("with_tools"));
         assert_eq!(
-            cfg_val["tools"]["code"]["mode"].as_str(),
-            Some("with_tools")
-        );
-
-        let enable: Vec<&str> = cfg_val["bundles"]["builtin"]["enable"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert_eq!(
-            enable,
-            vec!["hya/hashline", "hya/coding-extras", "hya/workflow"]
-        );
-        let disable: Vec<&str> = cfg_val["bundles"]["builtin"]["disable"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert_eq!(
-            disable,
-            vec!["hya/network", "hya/goal", "hya/loop", "hya/agent-channels"]
-        );
-
-        let net_cfg: serde_norway::Value = serde_norway::from_str(
-            &fs::read_to_string(user_bundle_config_path(
-                &seeded.targets.config,
-                "hya/network",
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(net_cfg["websearch"]["provider"].as_str(), Some("exa"));
-        assert_eq!(net_cfg["webfetch"]["enabled"].as_bool(), Some(false));
-
-        let coding_cfg: serde_norway::Value = serde_norway::from_str(
-            &fs::read_to_string(user_bundle_config_path(
-                &seeded.targets.config,
-                "hya/coding-extras",
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            coding_cfg["lsp"]["rust"]["command"][0].as_str(),
-            Some("rust-analyzer")
-        );
-        assert_eq!(
-            coding_cfg["formatter"]["rustfmt"]["command"][0].as_str(),
-            Some("rustfmt")
-        );
-
-        let goal_cfg: serde_norway::Value = serde_norway::from_str(
-            &fs::read_to_string(user_bundle_config_path(&seeded.targets.config, "hya/goal"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            goal_cfg["goal"]["evaluator_model"].as_str(),
-            Some("openai/gpt-5")
-        );
-
-        let comp_cfg: serde_norway::Value = serde_norway::from_str(
-            &fs::read_to_string(user_bundle_config_path(
-                &seeded.targets.config,
-                "hya/compaction",
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(comp_cfg["compaction"]["keep_recent"].as_u64(), Some(8));
-        assert!(comp_cfg["compaction"].get("token_accounting").is_none());
-        let migrated: serde_norway::Value =
-            serde_norway::from_str(&fs::read_to_string(&seeded.targets.config).unwrap()).unwrap();
-        assert_eq!(
-            migrated["context"]["token_accounting"].as_str(),
+            cfg["context"]["token_accounting"].as_str(),
             Some("estimate")
         );
-
-        let ma_cfg: serde_norway::Value = serde_norway::from_str(
-            &fs::read_to_string(user_bundle_config_path(
-                &seeded.targets.config,
-                "hya/multi-agent",
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(ma_cfg["subagents"]["max_concurrency"].as_u64(), Some(6));
-
-        // Verify v2 `hya-app::config::{parse, resolve}` parses migrated `config.yaml` and reads bundle configs!
-        let xdg_root = ws.root.join("xdg-check");
-        fs::create_dir_all(xdg_root.join("hya")).unwrap();
-        // Copy migrated config tree into xdg_root/hya
-        fs::copy(&seeded.targets.config, xdg_root.join("hya/config.yaml")).unwrap();
-        for bundle_id in [
-            "hya/network",
-            "hya/coding-extras",
-            "hya/goal",
-            "hya/compaction",
-            "hya/multi-agent",
-        ] {
-            let src = user_bundle_config_path(&seeded.targets.config, bundle_id);
-            let dst = user_bundle_config_path(&xdg_root.join("hya/config.yaml"), bundle_id);
-            fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            fs::copy(&src, &dst).unwrap();
-        }
-        // SAFETY: isolated test verification of `XDG_CONFIG_HOME`, restored immediately.
-        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", &xdg_root);
-        }
-        let kinds = std::sync::Arc::new(
-            hya_app::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::full())
-                .expect("provider kinds"),
-        );
-        let loaded = match hya_app::config::parse() {
-            Ok(Some(parsed)) => hya_app::config::resolve(parsed, &kinds).await.map(Some),
-            other => other.map(|_| None),
-        };
-        unsafe {
-            match prev_xdg {
-                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
-        let resolved = loaded
-            .expect("v2 hya-app::config must accept migrated config.yaml")
-            .expect("migrated config.yaml must be discovered under XDG_CONFIG_HOME");
-        assert_eq!(
-            resolved.settings.bundle_config_json("hya/goal")["goal"]["evaluator_model"],
-            "openai/gpt-5"
-        );
+        let net = report.settings.bundle_config_json("hya/network");
+        assert_eq!(net["websearch"]["provider"], "exa");
+        assert_eq!(net["webfetch"]["enabled"], false);
+        let coding = report.settings.bundle_config_json("hya/coding-extras");
+        assert_eq!(coding["lsp"]["rust"]["command"][0], "rust-analyzer");
+        assert_eq!(coding["formatter"]["rustfmt"]["command"][0], "rustfmt");
+        let goal = report.settings.bundle_config_json("hya/goal");
+        assert_eq!(goal["goal"]["evaluator_model"], "openai/gpt-5");
+        let compaction = report.settings.bundle_config_json("hya/compaction");
+        assert_eq!(compaction["compaction"]["keep_recent"], 8);
+        assert!(compaction["compaction"].get("token_accounting").is_none());
+        let agents = report.settings.bundle_config_json("hya/multi-agent");
+        assert_eq!(agents["subagents"]["max_concurrency"], 6);
     }
 
     // -----------------------------------------------------------------------
@@ -1330,7 +1222,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
         assert_eq!(dev_layout[2].as_str(), Some(PANEL_WORKFLOWS));
 
         let tui_json: JsonValue =
-            serde_json::from_str(&fs::read_to_string(&seeded.targets.tui_json).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(&seeded.targets.tui_state).unwrap()).unwrap();
         assert_eq!(tui_json["paneLayout"]["version"], json!(4));
         assert_eq!(tui_json["paneLayout"]["root"]["type"], json!("split"));
         assert_eq!(tui_json["paneLayout"]["root"]["direction"], json!("row"));
@@ -1449,7 +1341,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
     let post_live: Vec<&Path> = tracked_originals
         .iter()
         .copied()
-        .filter(|p| *p != js_exposure.as_path())
+        .filter(|p| p.exists())
         .collect();
     let post_migration_hashes = snapshot_hashes(&post_live);
     let err = rollback(&backup_dir).unwrap_err();
@@ -1468,7 +1360,7 @@ async fn full_v1_to_v2_migration_v2_runtime_verification_and_sha256_rollback() {
         rollback_report.restored_files.len(),
         tracked_originals.len()
     );
-    assert_eq!(rollback_report.removed_created_files.len(), 5);
+    assert_eq!(rollback_report.removed_created_files.len(), 3);
 
     // Every original file must be byte-exact identical to pre-migration SHA-256!
     assert_eq!(snapshot_hashes(&tracked_originals), pre_hashes);
@@ -1515,6 +1407,8 @@ async fn cli_binary_check_dry_run_run_and_rollback() {
 
     // 1. check --json
     let out = Command::new(&bin)
+        .env("HYA_HOME", &ws.root)
+        .env_remove("HYA_TUI_STATE")
         .arg("--json")
         .arg("check")
         .args(&common_args)
@@ -1530,6 +1424,8 @@ async fn cli_binary_check_dry_run_run_and_rollback() {
 
     // 2. run --dry-run --json
     let out = Command::new(&bin)
+        .env("HYA_HOME", &ws.root)
+        .env_remove("HYA_TUI_STATE")
         .arg("--json")
         .arg("run")
         .arg("--dry-run")
@@ -1546,6 +1442,8 @@ async fn cli_binary_check_dry_run_run_and_rollback() {
 
     // 3. run --backup-dir <dir> --json
     let out = Command::new(&bin)
+        .env("HYA_HOME", &ws.root)
+        .env_remove("HYA_TUI_STATE")
         .arg("--json")
         .arg("run")
         .arg("--backup-dir")
@@ -1564,6 +1462,8 @@ async fn cli_binary_check_dry_run_run_and_rollback() {
 
     // 4. rollback --backup <dir> --json
     let out = Command::new(&bin)
+        .env("HYA_HOME", &ws.root)
+        .env_remove("HYA_TUI_STATE")
         .arg("--json")
         .arg("rollback")
         .arg("--backup")
@@ -1893,4 +1793,436 @@ fn tui_v1_binary_layout_upgrades_to_v4_with_dynamic_extension_panes() {
     assert!(dumped.contains(PANEL_WORKFLOWS));
     assert!(dumped.contains("\"kind\":\"composer\""));
     assert!(dumped.contains("\"kind\":\"projects\""));
+}
+
+#[test]
+fn v2_to_v3_cli_roundtrip() {
+    let ws = TempWorkspace::new("v2-roundtrip");
+    let original = [
+        (
+            "config/config.yaml",
+            r#"schema_version: 2
+default_model: openai/gpt-test
+default_agent: build
+reasoning: medium
+providers:
+  openai:
+    kind: openai
+    base_url: https://api.openai.com/v1
+    api_key: '${TEST_PROVIDER_KEY}'
+    headers: {X-Test: sample}
+    prompt_cache: false
+    retry: {max_attempts: 2}
+    models:
+      - gpt-test
+      - {id: gpt-other, name: Other}
+mcp:
+  example: {command: [example-mcp], enabled: false}
+plugins:
+  sample: {command: [example-plugin], enabled: false, config: {limit: 42}}
+permission: {model: default, rules: []}
+categories: {coding: [openai/gpt-test]}
+roles: {fast: openai/gpt-other}
+agents:
+  build: {model: openai/gpt-test}
+bundles:
+  builtin: {profile: full}
+"#,
+        ),
+        (
+            "config/bundles/hya%2Fnetwork/config.yml",
+            "websearch: {enabled: false, api_key: {env:TEST_SEARCH_KEY}}\n",
+        ),
+        (
+            "config/bundles/hya%2Fcompaction/config.yml",
+            "compaction: {keep_recent: 12}\nagents:\n  build: {reasoning: high}\n",
+        ),
+        ("config/auth/openai.yaml", "token: sample-api-key\n"),
+        (
+            "config/auth/anthropic.yml",
+            "type: oauth\noauth_type: anthropic\naccess_token: sample-access\nrefresh_token: sample-refresh\nexpires_at: 2030-01-01T00:00:00Z\naccount_id: sample-account\nid_token: sample-id\n",
+        ),
+        ("config/tui.toml", "version = 1\ntheme = \"light\"\n"),
+        (
+            "config/tui.json",
+            r#"{"theme":"ember","vim":true,"notifications":false,"permissionMode":"strict","keybindings":{"ctrl+k":{"command":"/config","scope":"workspace"},"ctrl+j":null},"paneLayout":{"version":4,"root":{"type":"pane","kind":"conversation","id":1}},"seenNotices":["one"],"extensionEnabled":{"hya/network":false},"extensionTrusted":{"hya/network":true},"extensionSandbox":"required"}"#,
+        ),
+        ("cache/model_cache.db", "legacy cache page"),
+        ("cache/model_cache.db-wal", "legacy cache WAL"),
+        ("cache/model_cache.db-shm", "legacy cache SHM"),
+    ];
+    let created = [
+        "config/config.toml",
+        "config/models.toml",
+        "data/auth.json",
+        "state/tui-state.json",
+    ];
+    for (relative, data) in original {
+        let path = ws.root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, data).unwrap();
+        #[cfg(unix)]
+        if relative.starts_with("config/auth/") {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+    }
+
+    let command = |program: &Path| {
+        let mut command = Command::new(program);
+        command
+            .current_dir(&ws.root)
+            .env("HYA_HOME", &ws.root)
+            .env("TEST_SEARCH_KEY", "sample-search-key");
+        for variable in [
+            "HYA_CONFIG",
+            "HYA_MODELS_CONFIG",
+            "HYA_TUI_TOML",
+            "HYA_TUI_CONFIG",
+            "HYA_TUI_STATE",
+            "HYA_PROFILE",
+        ] {
+            command.env_remove(variable);
+        }
+        command
+    };
+    let backup = ws.root.join("backup");
+    let migration_bin = std::env::var("NEXTEST_BIN_EXE_hya-migration")
+        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya-migration"))
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya-migration").to_owned());
+    let run = |args: &[&str], success: bool| {
+        let output = command(Path::new(&migration_bin))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{stderr}");
+        assert!(!stderr.contains("sample-api-key"));
+        if success {
+            serde_json::from_slice(&output.stdout).unwrap()
+        } else {
+            JsonValue::Null
+        }
+    };
+    assert_eq!(run(&["check"], true)["needs_migration"], true);
+    assert_eq!(
+        run(&["run", "--dry-run", "--backup-dir", "backup"], true)["dry_run"],
+        true
+    );
+    assert!(!backup.exists());
+    for (path, data) in original {
+        assert_eq!(fs::read(ws.root.join(path)).unwrap(), data.as_bytes());
+    }
+    for path in created {
+        assert!(!ws.root.join(path).exists());
+    }
+
+    assert_eq!(
+        run(&["run", "--backup-dir", "backup"], true)["config"]["migrated"],
+        true
+    );
+    let check = run(&["check"], true);
+    assert_eq!(check["needs_migration"], false);
+    assert_eq!(check["config"]["status"], "up_to_date");
+    assert!(run(&["run"], true).get("backup_dir").is_none());
+    for (path, _) in original {
+        if path != "config/tui.toml" {
+            assert!(!ws.root.join(path).exists(), "{path}");
+        }
+    }
+    assert!(!ws.root.join("config/auth").exists());
+    assert!(!ws.root.join("config/bundles").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(ws.root.join("data"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(ws.root.join("data/auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // Start the runtime-loader assertions in a separate process with the fixture's HYA_HOME.
+    let output = command(&std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "verify_migrated_v2_loaders",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let manifest = verify_backup_manifest(&backup).unwrap();
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.original_path.ends_with("auth/openai.yaml"))
+        .unwrap();
+    let snapshot = backup.join(entry.backup_rel_path.as_ref().unwrap());
+    let bytes = fs::read(&snapshot).unwrap();
+    let mut tampered = bytes.clone();
+    tampered[0] ^= 1;
+    fs::write(&snapshot, tampered).unwrap();
+    let live: Vec<_> = created.iter().map(|path| ws.root.join(path)).collect();
+    let live_refs: Vec<_> = live.iter().map(PathBuf::as_path).collect();
+    let before = snapshot_hashes(&live_refs);
+    run(&["rollback", "--backup", "backup"], false);
+    assert_eq!(snapshot_hashes(&live_refs), before);
+    assert!(!ws.root.join("config/config.yaml").exists());
+
+    fs::write(snapshot, bytes).unwrap();
+    run(&["rollback", "--backup", "backup"], true);
+    for (path, data) in original {
+        let restored = ws.root.join(path);
+        assert_eq!(
+            file_sha256(&restored).unwrap().0,
+            sha256_hex(data.as_bytes())
+        );
+        assert_eq!(fs::read(&restored).unwrap(), data.as_bytes());
+        #[cfg(unix)]
+        if path.starts_with("config/auth/") {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&restored).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    }
+    for path in live {
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+#[ignore = "run by v2_to_v3_cli_roundtrip with an isolated HYA_HOME"]
+fn verify_migrated_v2_loaders() {
+    use hya_app::{auth, config};
+
+    let path = config::active_config_path();
+    let report = config::load_effective_config(&path, &[]).unwrap();
+    assert!(config::parse().unwrap().is_some());
+    let table = &report.table;
+    assert_eq!(table["default_model"].as_str(), Some("openai/gpt-test"));
+    assert_eq!(table["default_agent"].as_str(), Some("build"));
+    assert_eq!(table["reasoning"].as_str(), Some("medium"));
+    assert_eq!(
+        table["agents"]["build"]["model"].as_str(),
+        Some("openai/gpt-test")
+    );
+    assert_eq!(table["agents"]["build"]["reasoning"].as_str(), Some("high"));
+    assert_eq!(
+        table["mcp"]["example"]["command"].as_array().unwrap()[0].as_str(),
+        Some("example-mcp")
+    );
+    assert_eq!(
+        table["plugins"]["sample"]["config"]["limit"].as_integer(),
+        Some(42)
+    );
+    assert_eq!(table["permission"]["model"].as_str(), Some("default"));
+    assert_eq!(
+        table["categories"]["coding"].as_array().unwrap()[0].as_str(),
+        Some("openai/gpt-test")
+    );
+    assert_eq!(table["roles"]["fast"].as_str(), Some("openai/gpt-other"));
+    assert!(!table.contains_key("providers"));
+    assert_eq!(
+        table["bundles"]["hya/network"]["websearch"]["api_key"].as_str(),
+        Some("{env:TEST_SEARCH_KEY}")
+    );
+    assert_eq!(
+        report.settings.bundle_config_json("hya/network")["websearch"],
+        json!({"enabled":false,"api_key":"sample-search-key"})
+    );
+    assert_eq!(
+        report.settings.bundle_config_json("hya/compaction")["compaction"]["keep_recent"],
+        12
+    );
+
+    let providers = config::provider_declarations().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].id, "openai");
+    assert_eq!(providers[0].kind, "openai");
+    assert_eq!(providers[0].base_url, "https://api.openai.com/v1");
+    assert!(providers[0].inline_api_key);
+    let models_path = config::models_path_from_report(&path, &report);
+    config::validate_models_file(&models_path).unwrap();
+    let models: toml::Table = toml::from_str(&fs::read_to_string(models_path).unwrap()).unwrap();
+    let openai = &models["providers"]["openai"];
+    assert_eq!(openai["api_key"].as_str(), Some("{env:TEST_PROVIDER_KEY}"));
+    assert_eq!(openai["headers"]["X-Test"].as_str(), Some("sample"));
+    assert_eq!(openai["retry"]["max_attempts"].as_integer(), Some(2));
+    assert_eq!(openai["prompt_cache"].as_bool(), Some(false));
+    let entries = openai["models"].as_array().unwrap();
+    assert_eq!(entries[0].as_str(), Some("gpt-test"));
+    assert_eq!(entries[1]["id"].as_str(), Some("gpt-other"));
+
+    assert_eq!(
+        auth::load_token("openai").unwrap().as_deref(),
+        Some("sample-api-key")
+    );
+    let oauth = auth::load_credential("anthropic").unwrap().unwrap();
+    let oauth = oauth.oauth().unwrap();
+    assert_eq!(oauth.oauth_type, "anthropic");
+    assert_eq!(oauth.access_token, "sample-access");
+    assert_eq!(oauth.refresh_token, "sample-refresh");
+    assert_eq!(oauth.expires_at, "2030-01-01T00:00:00Z");
+    assert_eq!(oauth.account_id.as_deref(), Some("sample-account"));
+    assert_eq!(oauth.id_token.as_deref(), Some("sample-id"));
+
+    let tui: toml::Table =
+        toml::from_str(&fs::read_to_string(path.with_file_name("tui.toml")).unwrap()).unwrap();
+    assert_eq!(tui["version"].as_integer(), Some(2));
+    assert_eq!(tui["theme"].as_str(), Some("light"));
+    assert_eq!(tui["vim"].as_bool(), Some(true));
+    assert_eq!(tui["notifications"].as_bool(), Some(false));
+    assert_eq!(tui["permission_mode"].as_str(), Some("strict"));
+    assert_eq!(tui["keys"]["ctrl+k"]["command"].as_str(), Some("/config"));
+    let state: JsonValue = serde_json::from_slice(
+        &fs::read(hya_paths::state_dir().unwrap().join("tui-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["paneLayout"]["version"], 4);
+    assert_eq!(state["seenNotices"], json!(["one"]));
+    assert_eq!(state["extensionEnabled"]["hya/network"], false);
+    assert_eq!(state["extensionTrusted"]["hya/network"], true);
+    assert_eq!(state["extensionSandbox"], "required");
+    assert_eq!(state["keybindings"]["ctrl+k"]["scope"], "workspace");
+    assert!(
+        state["keybindings"]
+            .as_object()
+            .unwrap()
+            .contains_key("ctrl+j")
+    );
+    assert!(state["keybindings"]["ctrl+j"].is_null());
+    assert!(state.get("theme").is_none());
+}
+
+#[tokio::test]
+async fn migration_merges_existing_destinations_and_restores_them_exactly() {
+    use hya_app::auth::{CredentialStore as _, JsonFileCredentialStore};
+
+    let ws = TempWorkspace::new("v3-merge");
+    let targets = MigrationTargets {
+        db: ws.root.join("sessions.db"),
+        config: ws.root.join("config.yaml"),
+        tui_toml: ws.root.join("tui.toml"),
+        tui_json: ws.root.join("tui.json"),
+        registry: ws.root.join("registry.sqlite3"),
+        bundles_dirs: Vec::new(),
+        auth_dir: ws.root.join("auth"),
+        auth_json: ws.root.join("data/auth.json"),
+        tui_state: ws.root.join("state/tui-state.json"),
+        model_cache_db: ws.root.join("model_cache.db"),
+    };
+    let config_toml = targets.config.with_extension("toml");
+    let models = targets.config.with_file_name("models.toml");
+    let existing = [
+        (
+            &config_toml,
+            "schema_version = 3\ndefault_agent = \"preserved\"\n",
+        ),
+        (
+            &models,
+            "schema_version = 1\n# preserve this declaration\n[providers.openai]\nmodels = [\"existing\"]\n",
+        ),
+        (
+            &targets.auth_json,
+            "{\"openai\":{\"type\":\"api\",\"token\":\"existing\"}}\n",
+        ),
+        (&targets.tui_state, "{\"seenNotices\":[\"existing\"]}\n"),
+    ];
+    for (path, data) in existing {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    fs::write(
+        &targets.config,
+        "schema_version: 2\ndefault_agent: legacy\nproviders:\n  openai: {models: [legacy]}\n",
+    )
+    .unwrap();
+    fs::create_dir(&targets.auth_dir).unwrap();
+    fs::write(targets.auth_dir.join("openai.yaml"), "token: legacy\n").unwrap();
+    fs::write(targets.auth_dir.join("anthropic.yaml"), "token: added\n").unwrap();
+    fs::write(
+        &targets.tui_json,
+        r#"{"seenNotices":["legacy"],"extensionEnabled":{"hya/network":true}}"#,
+    )
+    .unwrap();
+
+    let backup = ws.root.join("first-backup");
+    let report = run_migration(
+        &targets,
+        &RunOptions {
+            dry_run: false,
+            backup_dir: Some(backup.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!report.v3_files.iter().any(|f| f.path == models));
+    assert_eq!(fs::read_to_string(&models).unwrap(), existing[1].1);
+    let config = hya_app::config::load_effective_config(&config_toml, &[]).unwrap();
+    assert_eq!(config.table["default_agent"].as_str(), Some("preserved"));
+    let auth = JsonFileCredentialStore::new(targets.auth_json.clone());
+    assert_eq!(
+        auth.load("openai").unwrap().unwrap().access_token(),
+        "existing"
+    );
+    assert_eq!(
+        auth.load("anthropic").unwrap().unwrap().access_token(),
+        "added"
+    );
+    let state: JsonValue = serde_json::from_slice(&fs::read(&targets.tui_state).unwrap()).unwrap();
+    assert_eq!(state["seenNotices"], json!(["existing"]));
+    assert_eq!(state["extensionEnabled"]["hya/network"], true);
+    rollback(&backup).unwrap();
+    for (path, data) in existing {
+        assert_eq!(fs::read_to_string(path).unwrap(), data);
+    }
+    assert!(!targets.tui_toml.exists());
+
+    // Config is written first. Model validation fails later, after both atomic replacements.
+    let legacy =
+        "schema_version: 2\nproviders:\n  broken: {kind: openai, base_url: invalid-secret-value}\n";
+    fs::write(&targets.config, legacy).unwrap();
+    let error = run_migration(
+        &targets,
+        &RunOptions {
+            dry_run: false,
+            backup_dir: Some(ws.root.join("failed-backup")),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, MigrationError::InvalidArtifact { ref path, .. } if path == &models));
+    assert!(!error.to_string().contains("invalid-secret-value"));
+    for (path, data) in existing {
+        assert_eq!(fs::read_to_string(path).unwrap(), data);
+    }
+    assert_eq!(fs::read_to_string(&targets.config).unwrap(), legacy);
+    assert_eq!(
+        fs::read_to_string(targets.auth_dir.join("openai.yaml")).unwrap(),
+        "token: legacy\n"
+    );
+    assert!(targets.tui_json.exists());
+    assert!(!targets.tui_toml.exists());
 }

@@ -11,6 +11,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+hya-paths.workspace = true
 libsqlite3-sys = { version = "=0.30.1", default-features = false }
 futures = { workspace = true }
 hya-proto = { workspace = true }

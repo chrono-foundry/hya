@@ -13,7 +13,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { titleFromState } from "../src/title"
-import { themes } from "../src/theme"
+import { customKeybindings } from "../src/keys/custom"
+import { themeSetting, themes } from "../src/theme"
 import { errorResponse, loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
@@ -371,9 +372,46 @@ describe("undo, redo, fork, startup resources, config, reload, theme, title, and
     app = await renderApp({ width: 120, height: 41, configDir: freshDir })
     await runCmd(app, "/config init")
     const template = readFileSync(app.tuiConfigPath, "utf8")
-    expect(template).toContain("version = 1")
+    expect(template).toContain("version = 2")
     await runCmd(app, "/config init")
     expect(readFileSync(app.tuiConfigPath, "utf8")).toBe(template)
+  })
+
+  test("TOML preferences apply on startup and reload beneath interactive state", async () => {
+    app = await renderApp({
+      tuiToml: 'version = 2\ntheme = "light"\nvim = true\nnotifications = false\npermission_mode = "manual"\n',
+      preferences: { theme: "ember" },
+    })
+    expect(themeSetting()).toBe("ember")
+    expect(app.store.state.vim).toBe(true)
+    expect(app.store.state.notifications).toBe(false)
+    expect(app.controller.modes.current()).toBe("manual")
+
+    writeFileSync(app.tuiConfigPath, `
+version = 2
+theme = "contrast"
+vim = false
+notifications = true
+permission_mode = "yolo"
+
+[keys]
+F6 = { command = "/layout focus left", scope = "workspace" }
+`)
+    await runCmd(app, "/reload theme")
+    expect(themeSetting()).toBe("ember")
+    await runCmd(app, "/reload keybindings")
+    expect(app.store.state.vim).toBe(true)
+    expect(customKeybindings()).toEqual({ F6: { command: "/layout focus left", scope: "workspace" } })
+    await runCmd(app, "/config reload")
+    expect(app.store.state.vim).toBe(false)
+    expect(app.store.state.notifications).toBe(true)
+    expect(app.controller.modes.current()).toBe("manual")
+    await app.controller.newSession()
+    expect(app.controller.modes.current()).toBe("yolo")
+
+    writeFileSync(app.preferencesPath, "{}")
+    await runCmd(app, "/reload theme")
+    expect(themeSetting()).toBe("contrast")
   })
 
   test("/theme live preview, Esc restore, Enter save & restart, title state markers, and unfocused notifications gating", async () => {

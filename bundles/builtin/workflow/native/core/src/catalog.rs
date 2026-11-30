@@ -26,29 +26,32 @@ pub fn workflow_project_dir(root: &Path) -> PathBuf {
     root.join(".hya/workflows")
 }
 
-/// The user-tier Workflow directory: `$HYA_CONFIG_HOME/workflows`, else
-/// `$XDG_CONFIG_HOME/hya/workflows`, else `~/.config/hya/workflows`.
+/// The user-tier Workflow directory under the Hya config root.
+/// Deprecated `HYA_CONFIG_HOME` sits between the XDG and HOME tiers.
 #[must_use]
 pub fn workflow_user_dir() -> Option<PathBuf> {
     workflow_user_dir_from(
-        std::env::var_os("HYA_CONFIG_HOME").as_deref(),
+        std::env::var_os("HYA_HOME").as_deref(),
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::home_dir(),
+        std::env::var_os("HYA_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
     )
 }
 
 pub(crate) fn workflow_user_dir_from(
-    hya_config_home: Option<&std::ffi::OsStr>,
+    hya_home: Option<&std::ffi::OsStr>,
     xdg_config_home: Option<&std::ffi::OsStr>,
-    home_dir: Option<PathBuf>,
+    hya_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = hya_config_home.filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(dir).join("workflows"));
-    }
-    if let Some(dir) = xdg_config_home.filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(dir).join("hya/workflows"));
-    }
-    home_dir.map(|home| home.join(".config/hya/workflows"))
+    hya_paths::config_dir_from(hya_home, xdg_config_home, None)
+        .or_else(|| {
+            hya_config_home
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| hya_paths::config_dir_from(None, None, home))
+        .map(|dir| dir.join("workflows"))
 }
 
 /// Return Workflow discovery roots in project-before-user precedence order.

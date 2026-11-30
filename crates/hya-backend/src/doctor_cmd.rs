@@ -58,7 +58,7 @@ pub(crate) async fn run(
             name: "config",
             ok: false,
             detail: format!("{}: {error}", config_path.display()),
-            hint: Some("fix YAML syntax or schema errors in config.yaml".into()),
+            hint: Some("fix TOML syntax or schema errors in config.toml (or run `hya-migration run` for legacy config.yaml)".into()),
         },
     };
     checks.push(config_check);
@@ -105,7 +105,7 @@ pub(crate) async fn run(
         None => DoctorCheck {
             name: "auth",
             ok: false,
-            detail: "no config directory (HOME / XDG_CONFIG_HOME unset)".into(),
+            detail: "no data directory (HYA_HOME / XDG_DATA_HOME / HOME unset)".into(),
             hint: None,
         },
     };

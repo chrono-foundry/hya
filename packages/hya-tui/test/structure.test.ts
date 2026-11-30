@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createStructureController, statuslineDefaultNotice } from "../src/app/structure"
+import { extensionManager } from "../src/extensions/manager"
 import { chatPaneLayout, defaultPaneLayout, paneLeaves } from "../src/state/panes"
 import { createAppStore } from "../src/state/store"
 
@@ -72,10 +73,28 @@ test("init writes the template once and reloads it", () => {
   try {
     const structure = createStructureController({ store, path })
     structure.init()
-    expect(readFileSync(path, "utf8")).toContain("version = 1")
+    expect(readFileSync(path, "utf8")).toContain("version = 2")
     expect(() => structure.init()).toThrow("already exists")
     expect(structure.resolved().warnings).toEqual([])
   } finally {
+    cleanup()
+  }
+})
+
+
+test("pane declarations hide existing extension panes until configuration re-enables them", () => {
+  const key = "example/bundle#viewer"
+  const { store, path, cleanup } = fixture({ toml: `[panes."${key}"]\nenabled = false\n` })
+  store.setExtensionOverlay(key)
+  try {
+    const structure = createStructureController({ store, path })
+    expect(extensionManager.visiblePaneOptions().hasExtensionPanel(key)).toBe(false)
+    expect(store.state.extensionOverlay).toBeUndefined()
+    writeFileSync(path, `[panes."${key}"]\nenabled = true\n`)
+    structure.reload()
+    expect(extensionManager.paneEnabled(key)).toBe(true)
+  } finally {
+    extensionManager.setPaneSettings({})
     cleanup()
   }
 })

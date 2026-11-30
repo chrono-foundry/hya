@@ -13,7 +13,7 @@ pub mod agent_model_control;
 /// Provider credential files under `~/.config/hya/auth/`.
 pub mod auth;
 mod bundle_cli;
-/// Per-bundle `config.yml` location, environment contract, and scope resolver.
+/// Per-bundle `config.toml` location, environment contract, and scope resolver.
 pub mod bundle_config;
 mod bundle_install;
 /// SQLite registry and install types for user bundles.
@@ -21,9 +21,8 @@ pub mod bundle_registry;
 mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 pub mod code_mode;
-/// `config.yaml` load, first-run bootstrap, and Compat import.
+/// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
-mod config_edit;
 mod headless;
 mod headless_run;
 mod host_runtime;

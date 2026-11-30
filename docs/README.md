@@ -20,7 +20,7 @@ New to Hya, or looking up how to run a workflow, switch models, or connect from 
 - **[Interactive Mode (TUI & WebUI)](guide/interactive-mode.md)** — Layouts (`tui.toml` presets), `@file` & `!shell`, clipboard/browser file paste, `/undo` & `/fork`, and management screens.
 - **[Editor Integration (ACP)](guide/editor-integration.md)** — Connecting Zed and other ACP v1 code editors directly to your local Hya daemon via `hya acp`.
 - **[Headless & Automation](guide/headless-and-automation.md)** — Running Hya in scripts and CI with `hya exec`, `--bare`, `-p` Goal mode, and `hya loop`.
-- **[Models, Providers & Auth](guide/models-and-providers.md)** — Connecting Anthropic, OpenAI, Gemini, Grok, or local models via `/key`, OAuth, or `config.yaml`.
+- **[Models, Providers & Auth](guide/models-and-providers.md)** — Connecting Anthropic, OpenAI, Gemini, Grok, or local models via `/key`, OAuth, or `models.toml`, with catalog discovery and model roles.
 - **[Projects, Permissions & Safety](guide/projects-and-permissions.md)** — Multi-folder Projects, outside-directory guards, `manual` vs `yolo` modes, and `/rules`.
 - **[Context, Memory & Compaction](guide/context-and-memory.md)** — Teaching Hya project rules with `AGENTS.md` and how Hya shrinks long chats automatically at 80%.
 - **[Subagents & Multi-Agent Teams](guide/subagents-and-teams.md)** — Built-in roles (`hya-main`, `hya-plan`, `hya-task`, `hya-scout`, `hya-reviewer`), `/subagents`, and vertical channels.
@@ -28,13 +28,14 @@ New to Hya, or looking up how to run a workflow, switch models, or connect from 
 - **[Skills, Custom Commands & MCP](guide/skills-commands-and-mcp.md)** — Loading `SKILL.md` guides, writing `/commands`, connecting MCP tool servers, and Code Mode.
 - **[Background Server & Remote Relay](guide/daemon-and-relay.md)** — Controlling `hya serve` and connecting across machines over end-to-end encrypted `hya://` links.
 - **[Migrating from Hya v1 to v2](guide/migration-v1-to-v2.md)** — Upgrading v1 SQLite databases, `config.yaml`, `tui.toml`/`tui.json`, and user bundles with `hya-migration` and SHA-256 verified rollback.
+- **[Migrating from Config v2 to v3](guide/migration-v2-to-v3.md)** — Atomic offline `hya-migration run` upgrade from `config.yaml`, `auth/*.yaml`, and `tui.json` to `config.toml` v3, `models.toml`, `auth.json` (`0600`), and `tui-state.json` with SHA-256 verified rollback.
 
 ### Reference Manuals
-- **[CLI Reference](reference/cli.md)** — Every `hya` and `hya-migration` command, global `--bare`/`--pure` flags, database lock rules, and exit codes.
-- **[Configuration Reference](reference/configuration.md)** — Complete field dictionary for `config.yaml` (`schema_version: 2`), per-bundle `config.yml`, and `tui.toml` (`version = 2`).
+- **[CLI Reference](reference/cli.md)** — Commands, global flags, configuration and profile inspection, migration, and exit codes.
+- **[Configuration Reference](reference/configuration.md)** — Config v3 TOML, profiles, Project layers, models and bundle settings, and TUI preferences.
 - **[Slash Commands & Keybindings](reference/commands-and-keybindings.md)** — Every `/command`, keyboard shortcut, and `/keybind` customization.
 - **[Built-in Tools, Agents & Bundles](reference/tools-and-presets.md)** — All 8 Core `hya-bare` tools + Code Mode, built-in agents, 21 `bundles/builtin/` packages, and `hya-extra/*` bundles.
-- **[Environment Variables & File Paths](reference/env-and-paths.md)** — Every `HYA_*` variable and XDG file location on disk.
+- **[Environment Variables & File Paths](reference/env-and-paths.md)** — XDG and `HYA_HOME` roots, file locations, and environment overrides.
 - **[Troubleshooting](reference/troubleshooting.md)** — Quick fixes for busy ports, daemon locks, `403` host errors, offline mode, and relay setup.
 
 ---
@@ -63,4 +64,4 @@ Working inside the `hya` repository or exploring how the runtime is built?
 - **[Repository & Crate Map](architecture/codebase-map.md)** — Workspace crates, native tool bundles, frontend packages, and where to make a change.
 - **[Kernel & Context Engine](architecture/kernel-and-context.md)** · **[Event Model & Storage](architecture/events-and-storage.md)** · **[Session Engine, Subagents & Channels](architecture/engine-and-subagents.md)** · **[Providers, Tool Plane & Scoping](architecture/providers-and-tools.md)** · **[Server, Relay & Frontend Internals](architecture/server-relay-and-tui.md)** · **[Domain Glossary](architecture/glossary.md)**
 - **[Development & Coding Standards](contributing/development.md)** · **[Plan Template](templates/plan.md)** · **[Testing & Verification](contributing/testing.md)** · **[Dev Tooling (`xtask`) & Docs Site](contributing/tooling-and-docs-site.md)** · **[Versioning & Release Guide](contributing/release.md)**
-- **[Architecture Decision Records (`docs/adr/`)](adr/0001-event-sourced-mailbox-and-channels.md)** — including **[ADR-0039: `hya-bare`, modular `bundles/builtin/`, and `hya.v2` architecture](adr/0039-hya-bare-and-v2-modular-architecture.md)** and **[ADR-0040: the context kernel is the only core](adr/0040-context-kernel-is-the-only-core.md)**
+- **[Architecture Decision Records (`docs/adr/`)](adr/0001-event-sourced-mailbox-and-channels.md)** — including **[ADR-0039: `hya-bare`, modular `bundles/builtin/`, and `hya.v2` architecture](adr/0039-hya-bare-and-v2-modular-architecture.md)** **[ADR-0040: the context kernel is the only core](adr/0040-context-kernel-is-the-only-core.md)**, and **[ADR-0041: Config v3 paths, profiles, and model catalog](adr/0041-config-v3-toml-paths-profiles-and-catalog.md)**

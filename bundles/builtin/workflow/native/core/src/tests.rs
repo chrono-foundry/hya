@@ -1030,37 +1030,50 @@ flowchart TD
 }
 
 #[test]
-fn workflow_user_dir_honors_hya_config_home_and_xdg_config_home() {
+fn workflow_user_dir_uses_deprecated_override_only_before_home() {
     use std::ffi::OsStr;
 
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(
-            Some(OsStr::new("/custom/hya")),
-            Some(OsStr::new("/xdg")),
-            Some(PathBuf::from("/home/u")),
+    for (hya, xdg, legacy, home, expected) in [
+        (
+            Some("/isolated"),
+            Some("/xdg"),
+            Some("/legacy"),
+            Some("/home/u"),
+            Some("/isolated/config/workflows"),
         ),
-        Some(PathBuf::from("/custom/hya/workflows"))
-    );
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(
-            Some(OsStr::new("")),
-            Some(OsStr::new("/xdg")),
-            Some(PathBuf::from("/home/u")),
+        (
+            Some(""),
+            Some("/xdg"),
+            Some("/legacy"),
+            Some("/home/u"),
+            Some("/xdg/hya/workflows"),
         ),
-        Some(PathBuf::from("/xdg/hya/workflows"))
-    );
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(
+        (
             None,
-            Some(OsStr::new("")),
-            Some(PathBuf::from("/home/u")),
+            Some(""),
+            Some("/legacy"),
+            Some("/home/u"),
+            Some("/legacy/workflows"),
         ),
-        Some(PathBuf::from("/home/u/.config/hya/workflows"))
-    );
-    assert_eq!(
-        crate::catalog::workflow_user_dir_from(None, None, None),
-        None
-    );
+        (
+            None,
+            None,
+            Some(""),
+            Some("/home/u"),
+            Some("/home/u/.config/hya/workflows"),
+        ),
+        (None, None, None, Some(""), None),
+    ] {
+        assert_eq!(
+            crate::catalog::workflow_user_dir_from(
+                hya.map(OsStr::new),
+                xdg.map(OsStr::new),
+                legacy.map(OsStr::new),
+                home.map(OsStr::new),
+            ),
+            expected.map(PathBuf::from),
+        );
+    }
 }
 
 #[test]

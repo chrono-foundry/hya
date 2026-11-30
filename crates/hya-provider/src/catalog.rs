@@ -128,7 +128,7 @@ impl CatalogNotice {
 }
 
 /// One immutable catalog and provider-status snapshot for a process startup.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProviderCatalogSnapshot {
     models: Arc<[ProviderModel]>,
     providers: Arc<[ProviderCatalogState]>,

@@ -639,6 +639,7 @@ for line in sys.stdin:
             command: vec!["python3".into(), "-c".into(), script],
             timeout_ms: None,
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: ProcessLaunch::Bundle {
                 root: std::env::temp_dir(),
@@ -839,6 +840,7 @@ async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_bind
             command: with_pid(plugin_fixture("owned"), &plugin_pid),
             timeout_ms: Some(1000),
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: Default::default(),
         }],
@@ -1223,7 +1225,7 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
 async fn resolve_runtime_config_permission_and_tool_exposure() {
     let dir = tempdir();
     let _env = EnvGuard::with_home(&dir, &dir);
-    let config_path = dir.join("hya/config.yaml");
+    let config_path = dir.join("hya/config.toml");
 
     // 1. Missing config -> offline fallback + offline notice data.
     let missing = resolve_runtime(None, RuntimeFlags::default())
@@ -1231,14 +1233,14 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
         .unwrap();
     assert_eq!(missing.model, "hya/offline");
     let notice = missing.offline_notice.expect("offline notice");
-    assert!(notice.config_path.ends_with("hya/config.yaml"));
+    assert!(notice.config_path.ends_with("hya/config.toml"));
     assert!(notice.render().contains("OFFLINE"));
 
     // 2. Startup snapshot frozen across later config edits; permission + yolo; invalid rule falls back to Strict.
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     std::fs::write(
         &config_path,
-        "schema_version: 2\nreasoning: high\npermission:\n  model: allow\n",
+        "schema_version = 3\nreasoning = \"high\"\n\n[permission]\nmodel = \"allow\"\n",
     )
     .unwrap();
     let rt = resolve_runtime(None, RuntimeFlags::default())
@@ -1254,7 +1256,7 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
             .model(),
         PermissionModel::Danger
     );
-    std::fs::write(&config_path, "schema_version: 2\nreasoning: low\n").unwrap();
+    std::fs::write(&config_path, "schema_version = 3\nreasoning = \"low\"\n").unwrap();
     let agent = agent_base_with_model(&rt.model, None);
     let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
@@ -1279,7 +1281,7 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
 
     std::fs::write(
         &config_path,
-        "schema_version: 2\npermission:\n  rules:\n    - target: tool\n      selector: '('\n      permission: allow\n",
+        "schema_version = 3\n\n[permission]\nrules = [{ target = \"tool\", selector = \"(\", permission = \"allow\" }]\n",
     )
     .unwrap();
     assert_eq!(
@@ -1291,8 +1293,8 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
         PermissionModel::Strict
     );
 
-    // 3. Websearch + webfetch independent exposure via per-bundle `hya/network` config.yml.
-    std::fs::write(&config_path, "schema_version: 2\n").unwrap();
+    // 3. Websearch + webfetch independent exposure via per-bundle `hya/network` config.toml.
+    std::fs::write(&config_path, "schema_version = 3\n").unwrap();
     let net_loc = crate::bundle_config::bundle_config_location(
         &config_path,
         "hya/network",
@@ -1302,7 +1304,7 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
     std::fs::create_dir_all(net_loc.dir()).unwrap();
     std::fs::write(
         net_loc.file(),
-        "webfetch:\n  enabled: false\nwebsearch:\n  provider: parallel\n  endpoint: https://search.example.test/mcp\n  key: secret\n  enabled: false\n",
+        "[webfetch]\nenabled = false\n\n[websearch]\nprovider = \"parallel\"\nendpoint = \"https://search.example.test/mcp\"\nkey = \"secret\"\nenabled = false\n",
     )
     .unwrap();
     let ws_rt = resolve_runtime(None, RuntimeFlags::default())
@@ -1343,12 +1345,12 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
     // 3b. Air-gapped mode: disabling `hya/network` removes all internet tools and aliases.
     std::fs::write(
         &config_path,
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: full\n    disable: [hya/network]\n",
+        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"full\"\ndisable = [\"hya/network\"]\n",
     )
     .unwrap();
     std::fs::write(
         net_loc.file(),
-        "webfetch:\n  enabled: true\nwebsearch:\n  enabled: true\n",
+        "[webfetch]\nenabled = true\n\n[websearch]\nenabled = true\n",
     )
     .unwrap();
     let airgap_rt = resolve_runtime(None, RuntimeFlags::default())
@@ -1381,7 +1383,12 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
     // 4. Selected model reasoning default stays in catalog, not baked into root Agent.
     std::fs::write(
         &config_path,
-        "schema_version: 2\ndefault_model: gateway/gpt-5.6-sol\nproviders:\n  gateway:\n    kind: openai\n    base_url: https://example.test/v1\n    api_key: test\n    models:\n      - id: gpt-5.6-sol\n        reasoning:\n          default: medium\n          variants: [low, medium]\n",
+        "schema_version = 3\ndefault_model = \"gateway/gpt-5.6-sol\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config_path.with_file_name("models.toml"),
+        "schema_version = 1\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"https://example.test/v1\"\napi_key = \"test\"\nmodels = [{ id = \"gpt-5.6-sol\", reasoning = { default = \"medium\", variants = [\"low\", \"medium\"] } }]\n",
     )
     .unwrap();
     let reasoning_rt = resolve_runtime(None, RuntimeFlags::default())
@@ -1400,7 +1407,8 @@ fn agent_spec_catalog_and_pure_runtime_invariants() {
     let workdir = tempdir();
     let _env = EnvGuard::with_home(&home, &workdir);
 
-    let catalog = builtin_agent_catalog().expect("builtin agent catalog");
+    let catalog = builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())
+        .expect("builtin agent catalog");
     assert!(
         catalog
             .semantic_identity_v1()
@@ -1444,8 +1452,13 @@ async fn pure_and_bare_flags_shape_the_resolved_runtime() {
     let _env = EnvGuard::with_home(&home, &home);
     std::fs::create_dir_all(home.join("hya")).unwrap();
     std::fs::write(
-        home.join("hya/config.yaml"),
-        "schema_version: 2\ndefault_agent: hya-main\nmcp:\n  external: { command: [echo] }\nproviders:\n  claude:\n    kind: anthropic\n    base_url: https://anthropic.example.test/v1\n    api_key: test\n    models: [sonnet]\n  local:\n    kind: openai\n    base_url: https://local.example.test/v1\n    api_key: test\n    models: [qwen]\n",
+        home.join("hya/config.toml"),
+        "schema_version = 3\ndefault_agent = \"hya-main\"\n\n[mcp.external]\ncommand = [\"echo\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("hya/models.toml"),
+        "schema_version = 1\n\n[providers.claude]\nkind = \"anthropic\"\nbase_url = \"https://anthropic.example.test/v1\"\napi_key = \"test\"\nmodels = [\"sonnet\"]\n\n[providers.local]\nkind = \"openai\"\nbase_url = \"https://local.example.test/v1\"\napi_key = \"test\"\nmodels = [\"qwen\"]\n",
     )
     .unwrap();
 
@@ -1593,7 +1606,7 @@ async fn engine_snapshot_rejects_builder_bypass_and_publishes_deferred_set_atomi
         Arc::new(router),
         Arc::new(RuntimeRegistry::from_snapshot(
             builder.snapshot(),
-            builtin_agent_catalog().unwrap(),
+            builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
         )),
         permission,
         EventBus::default(),
@@ -1697,6 +1710,7 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
                 command: hook_cmd,
                 timeout_ms: Some(1_000),
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             },
@@ -1713,6 +1727,7 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
                 ],
                 timeout_ms: Some(1_000),
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             },
@@ -1786,6 +1801,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
             command: plugin_fixture("mixed-plugin"),
             timeout_ms: Some(1_000),
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: Default::default(),
         }],
@@ -2518,6 +2534,7 @@ for line in sys.stdin:
             command: vec!["python3".into(), "-c".into(), script],
             timeout_ms: None,
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: ProcessLaunch::Bundle {
                 root: std::env::temp_dir(),
@@ -2645,7 +2662,7 @@ for line in sys.stdin:
     let bundle = &prepared.bundles()[0];
     let process_extension = prepared.bundle_process("test/disjoint-turns");
     let cfg = crate::bundle_config::bundle_config_location(
-        &root.join("config.yaml"),
+        &root.join("config.toml"),
         "test/disjoint-turns",
         crate::bundle_config::BundleConfigScope::User,
     )
@@ -3082,7 +3099,7 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
     let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
     let runtime = Arc::new(RuntimeRegistry::new(
         full_tools(),
-        builtin_agent_catalog().unwrap(),
+        builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
     ));
     let engine = Arc::new(
         SessionEngine::new(
@@ -3106,7 +3123,9 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
     runtime
         .publish_scope(
             scope.key(),
-            hya_engine::ScopeOverlay::new(builtin_agent_catalog().unwrap()),
+            hya_engine::ScopeOverlay::new(
+                builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
+            ),
         )
         .unwrap();
     drop(binding);
@@ -3557,16 +3576,16 @@ async fn builtin_selection_precedence_and_bundles_flag() {
     env.remove(hya_bundle::BUILTIN_BUNDLES_ENV);
     std::fs::create_dir_all(home.join("hya")).unwrap();
     std::fs::write(
-        home.join("hya/config.yaml"),
-        "schema_version: 2\ndefault_agent: hya-main\nbundles:\n  builtin:\n    profile: bare\n    enable: [hya/network]\n",
+        home.join("hya/config.toml"),
+        "schema_version = 3\ndefault_agent = \"hya-main\"\n\n[bundles.builtin]\nprofile = \"bare\"\nenable = [\"hya/network\"]\n",
     )
     .unwrap();
 
-    // 1. config.yaml applies when neither CLI flag nor env var is set.
+    // 1. config.toml applies when neither CLI flag nor env var is set.
     let from_cfg = builtin_selection_for(false, None).unwrap();
     assert_eq!(from_cfg.enabled_identities(), vec!["hya/network"]);
 
-    // 2. HYA_BUILTIN_BUNDLES overrides config.yaml.
+    // 2. HYA_BUILTIN_BUNDLES overrides config.toml.
     env.set(hya_bundle::BUILTIN_BUNDLES_ENV, "workflow,tui");
     let from_env = builtin_selection_for(false, None).unwrap();
     assert_eq!(

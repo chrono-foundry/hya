@@ -1,0 +1,530 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "agents": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/Agent"
+      }
+    },
+    "bundles": {
+      "type": "object",
+      "properties": {
+        "builtin": {
+          "type": "object",
+          "properties": {
+            "profile": {
+              "enum": [
+                "full",
+                "bare"
+              ]
+            },
+            "enable": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "disable": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "propertyNames": {
+        "anyOf": [
+          {
+            "const": "builtin"
+          },
+          {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "object"
+      }
+    },
+    "catalog_scopes": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CatalogScopesFile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Per-Project catalog scope cache limits (`catalog_scopes:` block).\nAbsent → [`hya_engine::CatalogScopeCacheConfig`] defaults."
+    },
+    "categories": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Role"
+      },
+      "description": "Logical model categories: each maps a name (e.g. `deep`) to an ordered\nlist of concrete `provider/model` refs (first = preferred, rest =\nfailover). Absent → no categories (agents fall back to their own model)."
+    },
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContextFile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Context-window settings (`context:` block)."
+    },
+    "default_agent": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Agent selected by default when a workdir does not specify one. Falls back to `build`.",
+      "default": null
+    },
+    "default_model": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Model used when neither `--model` nor `HYA_MODEL` is set.",
+      "default": null
+    },
+    "description": {
+      "type": "string"
+    },
+    "extends": {
+      "type": "string"
+    },
+    "mcp": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/Mcp"
+      }
+    },
+    "models_file": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Models catalog path override."
+    },
+    "permission": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PermissionConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "plugins": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/Plugin"
+      }
+    },
+    "provider_retry": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderRetryFile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Default replay budget for every provider route. Per-provider `retry:`\nblocks override individual fields; `HYA_PROVIDER_RETRY_*` env vars win\nover both. Absent → [`hya_provider::RetryConfig`] defaults."
+    },
+    "reasoning": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Global default reasoning effort label.",
+      "default": null
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Role"
+      }
+    },
+    "tools": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ToolsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "description": "Standalone configuration overrides applied through profile inheritance.",
+  "title": "ProfileConfig",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "Mcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transport": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "Plugin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "env": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "config": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "plugin_dir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "PluginKind": {
+      "type": "string",
+      "enum": [
+        "rust",
+        "bun",
+        "claude",
+        "other"
+      ]
+    },
+    "ToolsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/CodeToolConfig"
+        }
+      }
+    },
+    "CodeToolConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/CodeMode"
+        }
+      }
+    },
+    "CodeMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "normal",
+          "description": "The tool is not loaded."
+        },
+        {
+          "type": "string",
+          "const": "with_tools",
+          "description": "The tool is offered next to the agent's other tools."
+        },
+        {
+          "type": "string",
+          "const": "only",
+          "description": "The tool is the only one offered; the others are called from programs."
+        }
+      ],
+      "description": "`tools.code.mode`: whether built-in agents get the code-mode tool, a tool\nthat runs a JavaScript program calling the agent's other tools."
+    },
+    "Role": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ],
+      "description": "A role declaration accepts a model/alias or an ordered candidate list."
+    },
+    "PermissionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Permission"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Policy model (`allow` / `default` / `strict` / `danger`)."
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PermissionRuleConfig"
+          }
+        }
+      }
+    },
+    "Permission": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "default",
+        "strict",
+        "danger"
+      ]
+    },
+    "PermissionRuleConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "permission": {
+          "$ref": "#/$defs/PermissionModeConfig"
+        }
+      },
+      "required": [
+        "target",
+        "selector",
+        "permission"
+      ]
+    },
+    "Target": {
+      "type": "string",
+      "enum": [
+        "tool",
+        "mcp",
+        "command"
+      ]
+    },
+    "PermissionModeConfig": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "deny",
+        "ask"
+      ],
+      "description": "Rule effect, spelled in lowercase like `permission.model`."
+    },
+    "ProviderRetryFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_attempts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        },
+        "backoff_base_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "backoff_max_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "description": "File shape of a retry policy block (`provider_retry:` global default or a\nprovider's `retry:` override). Every field is optional; unset fields fall\nback to the enclosing layer and finally the engine defaults."
+    },
+    "CatalogScopesFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Most cached scopes; the least recently bound beyond it are dropped.",
+          "default": null
+        },
+        "idle_ttl_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Seconds a scope may stay unbound before it is dropped.",
+          "default": null
+        }
+      },
+      "description": "`catalog_scopes:` block: how many Project/Directory catalog scopes (and\ntheir project plugin and bundle processes) stay cached, and for how long\nan unbound scope is kept."
+    },
+    "ContextFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "token_accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Accounting"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How window occupancy is measured; `HYA_TOKEN_ACCOUNTING` wins over it."
+        }
+      },
+      "description": "`context:` block of `config.toml`."
+    },
+    "Accounting": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "provider",
+        "estimate"
+      ]
+    }
+  },
+  "$id": "https://hya.ed-aisys.com/schema/v3/profile.json"
+}

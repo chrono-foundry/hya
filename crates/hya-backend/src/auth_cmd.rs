@@ -14,7 +14,7 @@ pub(crate) enum AuthCommand {
     /// Authenticate a provider with an API key (hidden prompt or `--api-key-stdin`)
     /// or via subscription OAuth (`--oauth <TYPE>`).
     Login {
-        /// Provider id under `providers.<id>` and `auth/<id>.yaml`.
+        /// Provider id under `providers.<id>` and as a key in `auth.json`.
         provider: String,
         /// Use subscription OAuth login flow (e.g. `openai-codex` or `grok-build`).
         #[arg(long = "oauth", value_name = "TYPE", conflicts_with = "api_key_stdin")]
@@ -43,7 +43,7 @@ pub(crate) enum AuthCommand {
         #[arg(long = "api-key-stdin", conflicts_with = "oauth_type")]
         api_key_stdin: bool,
     },
-    /// Delete a provider's saved credential (`auth/<provider>.yaml`, API key or OAuth).
+    /// Delete a provider's saved credential (`auth.json`, API key or OAuth).
     Logout {
         /// Provider id whose saved credential to remove.
         provider: String,
@@ -178,7 +178,7 @@ pub(crate) async fn run(
         }
         AuthCommand::Status { provider, json } => {
             let dir = auth::auth_dir().ok_or_else(|| {
-                anyhow::anyhow!("no config directory (set HOME or XDG_CONFIG_HOME)")
+                anyhow::anyhow!("no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)")
             })?;
             let statuses = oauth::oauth_status_in(&dir, provider.as_deref())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;

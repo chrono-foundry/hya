@@ -6,6 +6,7 @@ mod first_party_release;
 mod gen_api;
 mod gen_plugin;
 mod gen_relay;
+mod gen_schemas;
 mod lifecycle_bench;
 mod matrix_check;
 mod package_bundle;
@@ -33,6 +34,7 @@ const TASKS: &[(&str, Task)] = &[
     ("release-rehearsal", release_rehearsal::run),
     ("gen-api", gen_api::run),
     ("gen-relay", gen_relay::run),
+    ("gen-schemas", gen_schemas::run),
     ("gen-plugin", gen_plugin::run),
 ];
 

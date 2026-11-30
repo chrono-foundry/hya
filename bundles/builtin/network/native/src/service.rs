@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::config::NetworkPlane;
 
-/// Lifecycle service owning `hya/network`'s per-bundle `config.yml` state.
+/// Lifecycle service owning `hya/network`'s per-bundle `config.toml` state.
 pub struct NetworkService {
     plane: Arc<NetworkPlane>,
 }
@@ -71,7 +71,7 @@ impl NativeService for NetworkService {
 }
 
 /// Visibility hook hiding `webfetch` and/or `websearch` when disabled in
-/// `hya/network`'s `config.yml`.
+/// `hya/network`'s `config.toml`.
 pub struct NetworkVisibilityHook {
     plane: Arc<NetworkPlane>,
     runtime: Option<Arc<dyn HostRuntime>>,

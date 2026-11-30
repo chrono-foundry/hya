@@ -306,6 +306,7 @@ for line in sys.stdin:
         ],
         timeout_ms: Some(4000),
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     };

@@ -21,7 +21,6 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::agent_model_config::AgentModelConfigFiles;
-use crate::bundle_config::BundleConfigResolver;
 
 /// Stable provider/model identity persisted for one catalog Agent.
 ///
@@ -190,12 +189,16 @@ impl PersistentAgentModelControl {
     ) -> Result<Self, AgentModelControlError> {
         let files = Arc::new(files);
         let reader = files.clone();
-        let configuration = tokio::task::spawn_blocking(move || reader.load())
-            .await
-            .map_err(|error| AgentModelControlError::Configuration(error.into()))?
-            .map_err(AgentModelControlError::Configuration)?;
+        let router = self.router();
+        let (configuration, efforts) = tokio::task::spawn_blocking(move || {
+            reader.load_with_efforts(|model| router.resolve(model).is_some())
+        })
+        .await
+        .map_err(|error| AgentModelControlError::Configuration(error.into()))?
+        .map_err(AgentModelControlError::Configuration)?;
         self.runtime
             .publish_agent_model_configuration(configuration.clone());
+        self.runtime.publish_agent_effort_configuration(efforts);
         *self.configuration.lock().await = configuration;
         self.configuration_files = Some(files);
         Ok(self)
@@ -211,35 +214,6 @@ impl PersistentAgentModelControl {
         *self.configuration.lock().await = configuration;
         self.configuration_files = Some(Arc::new(files));
         self
-    }
-
-    /// Bundle configuration scopes as `binding` sees them: the bundles of the
-    /// binding's Project resolve to their project source directory, every
-    /// other bundle to the user scope.
-    fn configuration_resolver(&self, binding: &TurnBinding) -> Option<BundleConfigResolver> {
-        self.configuration_files
-            .as_ref()
-            .map(|files| files.resolver_for(binding.project_bundle_dirs()))
-    }
-
-    fn configuration_path(
-        &self,
-        resolver: Option<&BundleConfigResolver>,
-        binding: &TurnBinding,
-        agent_id: &str,
-    ) -> Result<Option<String>, AgentModelControlError> {
-        let (Some(files), Some(resolver)) = (&self.configuration_files, resolver) else {
-            return Ok(None);
-        };
-        let origin = binding.agent_model_file_origin(agent_id).ok_or_else(|| {
-            AgentModelControlError::UnknownAgent {
-                agent_id: agent_id.to_string(),
-            }
-        })?;
-        files
-            .path_in(resolver, origin)
-            .map(|path| Some(path.to_string_lossy().into_owned()))
-            .map_err(AgentModelControlError::Configuration)
     }
 
     /// Resolve one Agent's effective model from a captured runtime binding.
@@ -460,11 +434,11 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
         Box::pin(async move {
             let mut rows =
                 project_agent_models(&binding, &self.categories, &self.router(), &base_model);
-            let resolver = self.configuration_resolver(&binding);
             for row in &mut rows {
                 row.configuration_path = self
-                    .configuration_path(resolver.as_ref(), &binding, &row.agent_id)
-                    .map_err(server_control_error)?;
+                    .configuration_files
+                    .as_ref()
+                    .map(|files| files.global_path().to_string_lossy().into_owned());
             }
             Ok(rows)
         })
@@ -505,10 +479,10 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
                 preference.as_ref(),
                 definition,
             );
-            let resolver = self.configuration_resolver(&binding);
             row.configuration_path = self
-                .configuration_path(resolver.as_ref(), &binding, &agent_id)
-                .map_err(server_control_error)?;
+                .configuration_files
+                .as_ref()
+                .map(|files| files.global_path().to_string_lossy().into_owned());
             Ok(row)
         })
     }
@@ -549,61 +523,28 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
             let model = preference.map(|identity| {
                 AgentModelIdentity::new(identity.provider_id, identity.model_id).model_ref()
             });
-            // The file that already holds this Agent's model leaf, so a write
-            // is never shadowed by the global file.
-            let bundle_id = binding
-                .agent_model_file_origin(&agent_id)
-                .and_then(|origin| origin.bundle_id().map(str::to_string));
-            let bundle_configuration = bundle_id.is_some();
-            // A bundle of the binding's Project owns its file in the project
-            // source directory; its leaves reach only that Project's bindings
-            // (explicitly refreshed after the write), never the
-            // process-wide configuration.
-            let project_dirs = binding.project_bundle_dirs().clone();
-            let project_bundle = bundle_id
-                .as_ref()
-                .is_some_and(|bundle_id| project_dirs.contains_key(bundle_id));
-            let writer_bundle = bundle_id.clone();
             let writer_agent = agent_id.clone();
             let writer_model = model.clone();
             let _mutation = self.preferences.lock().await;
             let mut configuration = self.configuration.lock().await;
-            let (path, project_models) = tokio::task::spawn_blocking(move || {
-                let origin = writer_bundle
-                    .as_deref()
-                    .map_or(AgentOrigin::Builtin, |bundle_id| AgentOrigin::Bundle {
-                        bundle_id,
-                    });
-                let resolver = files.resolver_for(&project_dirs);
-                let path =
-                    files.set_model_in(&resolver, origin, &writer_agent, writer_model.as_ref())?;
-                let project_models = AgentModelConfigFiles::load_project(&project_dirs)?;
-                Ok::<_, anyhow::Error>((path, (project_dirs, project_models)))
+            let path = tokio::task::spawn_blocking(move || {
+                files.set_model(AgentOrigin::Builtin, &writer_agent, writer_model.as_ref())
             })
             .await
             .map_err(|error| {
                 server_control_error(AgentModelControlError::Configuration(error.into()))
             })?
             .map_err(|error| server_control_error(AgentModelControlError::Configuration(error)))?;
-            if !project_bundle {
-                let configured_models = match bundle_id {
-                    Some(bundle_id) => configuration.bundles.entry(bundle_id).or_default(),
-                    None => &mut configuration.builtin,
-                };
-                if let Some(model) = model {
-                    configured_models.insert(agent_id.clone(), model);
-                } else {
-                    configured_models.remove(&agent_id);
-                }
-                self.runtime
-                    .publish_agent_model_configuration(configuration.clone());
+            if let Some(model) = model {
+                configuration.builtin.insert(agent_id.clone(), model);
+            } else {
+                configuration.builtin.remove(&agent_id);
             }
+            self.runtime
+                .publish_agent_model_configuration(configuration.clone());
             let fresh = binding
                 .clone()
-                .with_agent_model_configuration(scope_configuration(
-                    &configuration,
-                    project_models,
-                ));
+                .with_agent_model_configuration(configuration.clone());
             let mut row = project_agent_model(
                 &fresh,
                 &self.categories,
@@ -614,16 +555,6 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
                 definition,
             );
             row.configuration_path = Some(path.to_string_lossy().into_owned());
-            drop(configuration);
-            drop(_mutation);
-            if bundle_configuration {
-                self.engine
-                    .refresh_bundles(binding.scope(), binding.workdir())
-                    .await
-                    .map_err(|error| {
-                        server_control_error(AgentModelControlError::Configuration(error.into()))
-                    })?;
-            }
             Ok(row)
         })
     }
@@ -661,24 +592,6 @@ impl hya_server::AgentModelControl for PersistentAgentModelControl {
                 .map_err(server_control_error)
         })
     }
-}
-
-/// The process-wide model configuration as one Project scope sees it: the
-/// Project's bundle ids drop their user-scope leaves (the project bundle
-/// shadows that install) and take the leaves of their own `config.yml`.
-fn scope_configuration(
-    base: &AgentModelConfiguration,
-    (project_dirs, project_models): (
-        BTreeMap<String, std::path::PathBuf>,
-        BTreeMap<String, BTreeMap<String, ModelRef>>,
-    ),
-) -> AgentModelConfiguration {
-    let mut configuration = base.clone();
-    for bundle_id in project_dirs.keys() {
-        configuration.bundles.remove(bundle_id);
-    }
-    configuration.bundles.extend(project_models);
-    configuration
 }
 
 /// Convert app control failures to stable server codes and bounded messages.

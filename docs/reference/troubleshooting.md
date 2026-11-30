@@ -77,8 +77,8 @@ Someone ran `hya server stop` in another terminal. Type **`/reconnect`** inside 
 
 No live model was found! Check:
 1. Open **`/key`** in the TUI (or run `hya provider list` / `hya doctor`) to see whether any provider is configured and marked `ready`.
-2. If you edited `~/.config/hya/config.yaml` by hand, watch out for typos like `provider:` instead of **`providers:`** (plural!), then run `hya server restart`.
-3. If you used `api_key: "{env:ANTHROPIC_API_KEY}"`, verify `echo "$ANTHROPIC_API_KEY"` is non-empty in the shell *before* starting the daemon (or save the key permanently with `printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin`).
+2. If you edited `~/.config/hya/models.toml` by hand, check for a `[providers.<id>]` table and run `hya config validate`. Reopen `/model` to reload the catalog (or run `hya server restart`).
+3. If you used `api_key = "{env:ANTHROPIC_API_KEY}"`, verify `echo "$ANTHROPIC_API_KEY"` is non-empty in the shell *before* starting the daemon (or save the key permanently with `printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin`).
 
 ### `unknown provider for model`
 
@@ -89,7 +89,7 @@ The model ID you asked for isn't listed under any configured provider. Run `hya 
 In non-interactive headless runs, there is no human at the keyboard to answer `"Allow this command?"` prompts—so any `"ask"` prompt is **denied automatically** for safety.
 
 To let headless scripts edit files or run specific commands:
-- Add explicit `allow` rules under `permission.rules` in `~/.config/hya/config.yaml`, **or**
+- Add explicit `allow` rules under `permission.rules` in `~/.config/hya/config.toml`, **or**
 - Pass `--yolo` *only* when running inside an isolated container or disposable environment.
 
 ---

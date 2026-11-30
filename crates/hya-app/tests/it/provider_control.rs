@@ -114,19 +114,34 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     ));
     let config_home = root.join("config");
     let cache_home = root.join("cache");
+    let data_home = root.join("data");
     let home = root.join("home");
     std::fs::create_dir_all(config_home.join("hya")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    let config = config_home.join("hya/config.yaml");
-    if let Some(yaml) = config_yaml {
-        std::fs::write(&config, yaml).unwrap();
+    let config = config_home.join("hya/config.toml");
+    if let Some(toml) = config_yaml {
+        if let Some(i) = toml.find("[providers") {
+            std::fs::write(&config, &toml[..i]).unwrap();
+            std::fs::write(
+                config.with_file_name("models.toml"),
+                format!("schema_version = 1\n{}", &toml[i..]),
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&config, toml).unwrap();
+        }
     }
     let mut guard = EnvVarGuard::new();
     guard.set("XDG_CONFIG_HOME", &config_home);
     guard.set("XDG_CACHE_HOME", &cache_home);
+    guard.set("XDG_DATA_HOME", &data_home);
+    guard.set("HYA_HOME", "");
     guard.set("HOME", &home);
+    guard.set("HYA_MODELS_CONFIG", "");
+    guard.set("HYA_DISABLE_MODELS_FETCH", "1");
+    guard.set("HYA_DISABLE_LOCAL_DISCOVERY", "1");
     Env {
-        auth: config_home.join("hya/auth"),
+        auth: data_home.join("hya"),
         root,
         config,
         cache_home,
@@ -309,12 +324,14 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         vec![Some("Bearer sk-first".to_string())]
     );
 
-    let config = std::fs::read_to_string(&env.config).unwrap();
+    let config = std::fs::read_to_string(env.config.with_file_name("models.toml")).unwrap();
     assert!(
-        config.contains("gw:") && !config.contains("sk-first"),
+        config.contains("[providers.gw]") && !config.contains("sk-first"),
         "{config}"
     );
-    let key_file = env.auth.join("gw.yaml");
+    let key_file = env.auth.join("auth.json");
+    assert!(!env.root.join("config/hya/auth").exists());
+    assert!(!env.root.join("config/hya/auth.json").exists());
     assert!(
         std::fs::read_to_string(&key_file)
             .unwrap()
@@ -411,7 +428,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         body["provider"]["summary"]["auth"],
         "AUTH_STATUS_UNAUTHENTICATED"
     );
-    assert!(!key_file.exists());
+    assert_eq!(hya_app::auth::load_token_in(&env.auth, "gw").unwrap(), None);
     assert_eq!(
         send(
             &app,
@@ -531,7 +548,7 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
     let _lock = env_lock().await;
     let env = env(
         "failures",
-        Some("schema_version: 2\ndefault_model: hya/offline\nproviders: {}\n"),
+        Some("schema_version = 3\ndefault_model = \"hya/offline\"\n\n[providers]\n"),
     );
     let (base_url, _fake) = fake_provider().await;
     let (offline, _) = hya_app::offline_router(None);
@@ -576,7 +593,7 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
     }
     assert!(
-        !std::fs::read_to_string(&env.config)
+        !std::fs::read_to_string(env.config.with_file_name("models.toml"))
             .unwrap()
             .contains("other")
     );
@@ -611,7 +628,7 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
     let _env = env(
         "deferred-notice",
         Some(&format!(
-            "schema_version: 2\nproviders:\n  gw:\n    kind: openai\n    base_url: {base_url}\n    models: [configured]\n"
+            "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n"
         )),
     );
     let store = SessionStore::connect_memory().await.unwrap();
@@ -647,17 +664,13 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
 }
 
 async fn seed_cache(provider: &str, rows: Vec<hya_app::model_cache::CachedModel>) {
-    let cache = hya_app::model_cache::ModelCache::open_default()
-        .await
-        .expect("open cache");
-    cache.replace_provider(provider, &rows).await.expect("seed");
-    cache.close().await;
+    hya_app::model_cache::store_provider_or_warn(provider, &rows).await;
 }
 
 fn cached_row(id: &str) -> hya_app::model_cache::CachedModel {
     hya_app::model_cache::CachedModel {
         id: id.to_string(),
-        tools: true,
+        tools: Some(true),
         fetched_at_ms: 1,
         ..hya_app::model_cache::CachedModel::default()
     }
@@ -673,7 +686,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     let env_hit = env(
         "cache-rich",
         Some(
-            "schema_version: 2\ndefault_model: gateway/rich-model\nproviders:\n  gateway:\n    kind: openai\n    base_url: http://127.0.0.1:9/v1\n    models: []\n",
+            "schema_version = 3\ndefault_model = \"gateway/rich-model\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = []\n",
         ),
     );
     seed_cache(
@@ -718,14 +731,19 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     );
     assert_eq!(rich.reasoning_default, None);
     assert_eq!(loaded.pending_discovery.len(), 1);
-    assert!(env_hit.cache_home.join("hya/model_cache.db").is_file());
+    assert!(
+        env_hit
+            .cache_home
+            .join("hya/models-discovered/gateway.json")
+            .is_file()
+    );
     drop(env_hit);
 
     // Pinned provider merges cached rows with config entries (config fields win, no refresh).
     let _env_merge = env(
         "cache-merge",
         Some(
-            "schema_version: 2\ndefault_model: gateway/shared\nproviders:\n  gateway:\n    kind: openai\n    base_url: http://127.0.0.1:9/v1\n    models:\n      - id: shared\n        name: Shared (config)\n        limit:\n          output: 2048\n      - pinned\n",
+            "schema_version = 3\ndefault_model = \"gateway/shared\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [{ id = \"shared\", name = \"Shared (config)\", limit = { output = 2048 } }, \"pinned\"]\n",
         ),
     );
     seed_cache(
@@ -768,7 +786,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     let _env_miss = env(
         "cache-pinned-miss",
         Some(
-            "schema_version: 2\ndefault_model: gateway/pinned\nproviders:\n  gateway:\n    kind: openai\n    base_url: http://127.0.0.1:9/v1\n    models: [pinned]\n",
+            "schema_version = 3\ndefault_model = \"gateway/pinned\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"pinned\"]\n",
         ),
     );
     let started = Instant::now();
@@ -779,4 +797,51 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(loaded.pending_discovery.len(), 1);
     assert_eq!(loaded.catalog.default_model().as_str(), "gateway/pinned");
+}
+
+#[tokio::test]
+async fn listing_models_reloads_standalone_declarations_and_removals() {
+    let _lock = env_lock().await;
+    let env = env("live-reload", None);
+    let (offline, _) = hya_app::offline_router(None);
+    let (app, state) = app(offline).await;
+    let path = env.config.with_file_name("models.toml");
+    std::fs::write(
+        &path,
+        r#"
+schema_version = 1
+[providers.anthropic]
+api_key = "test"
+"#,
+    )
+    .unwrap();
+
+    let (status, body) = send(&app, Method::GET, "/v2/models", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "anthropic/claude-sonnet-4-6")
+        .unwrap();
+    assert_eq!(row["contextLimit"], "1000000");
+    assert_eq!(row["outputLimit"], "128000");
+    assert_eq!(row["imageInput"], true);
+    assert_eq!(row["reasoning"], true);
+    let snapshot = state.engine.provider_snapshot();
+    let model = hya_proto::ModelRef::new("anthropic/claude-sonnet-4-6");
+    assert!(snapshot.router().resolve(&model).is_some());
+
+    std::fs::remove_file(path).unwrap();
+    let (status, body) = send(&app, Method::GET, "/v2/models", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["models"][0]["id"], "hya/offline");
+    assert!(
+        state
+            .engine
+            .provider_snapshot()
+            .router()
+            .resolve(&model)
+            .is_none()
+    );
 }

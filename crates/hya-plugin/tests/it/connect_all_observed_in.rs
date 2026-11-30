@@ -82,6 +82,7 @@ async fn project_descriptor_spawns_relative_command_with_inherited_env() {
         command: vec!["python3".to_string(), "script.py".to_string()],
         timeout_ms: Some(3000),
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     };
@@ -144,6 +145,7 @@ async fn a_respawned_plugin_keeps_its_given_cwd() {
         command: vec!["python3".to_string(), "script.py".to_string()],
         timeout_ms: Some(3000),
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     };

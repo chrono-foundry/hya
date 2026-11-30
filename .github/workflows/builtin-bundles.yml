@@ -368,16 +368,13 @@ jobs:
           trim_home="${RUNNER_TEMP}/trim-home"
           rm -rf "$trim_home"
           mkdir -p "$trim_home/config/hya" "$trim_home/data" "$trim_home/state"
-          cat > "$trim_home/config/hya/config.yaml" <<'YAML'
-          schema_version: 2
-          bundles:
-            builtin:
-              profile: full
-              disable:
-                - hya/hashline
-                - hya/network
-                - hya/multi-agent
-          YAML
+          cat > "$trim_home/config/hya/config.toml" <<'TOML'
+          schema_version = 3
+
+          [bundles.builtin]
+          profile = "full"
+          disable = ["hya/hashline", "hya/network", "hya/multi-agent"]
+          TOML
           trim_out="$(
             HOME="$trim_home" \
             XDG_CONFIG_HOME="$trim_home/config" \

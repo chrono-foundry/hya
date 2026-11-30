@@ -114,6 +114,8 @@ pub(crate) enum Parsed {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FlagScan {
+    config: Option<std::path::PathBuf>,
+    profile: Option<String>,
     bare: bool,
     bundles: Option<String>,
     pure: bool,
@@ -122,7 +124,11 @@ struct FlagScan {
 
 fn is_global_flag_token(token: &OsString) -> bool {
     token.to_str().is_some_and(|text| {
-        text == "--bare"
+        text == "--config"
+            || text.starts_with("--config=")
+            || text == "--profile"
+            || text.starts_with("--profile=")
+            || text == "--bare"
             || text == "--pure"
             || text == "--bundles"
             || text.starts_with("--bundles=")
@@ -191,6 +197,29 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
         };
         if token == "--" {
             break;
+        }
+        if token == "--config" {
+            scan.config = argv.get(i + 1).map(std::path::PathBuf::from);
+            i += 2;
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("--config=") {
+            scan.config = Some(path.into());
+            i += 1;
+            continue;
+        }
+        if token == "--profile" {
+            scan.profile = argv
+                .get(i + 1)
+                .and_then(|value| value.to_str())
+                .map(str::to_owned);
+            i += 2;
+            continue;
+        }
+        if let Some(name) = token.strip_prefix("--profile=") {
+            scan.profile = Some(name.to_owned());
+            i += 1;
+            continue;
         }
         if token == "--bare" {
             scan.bare = true;
@@ -286,10 +315,29 @@ pub(crate) async fn build_full_command(
 /// are loaded only when it does not parse or when help is requested.
 pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
     match Cli::try_parse_from(&argv) {
-        Ok(cli) => Ok(Parsed::Core(cli)),
+        Ok(cli) => {
+            if let Some(path) = &cli.config {
+                hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+            }
+            if let Some(profile) = &cli.profile {
+                // Clap also populates the field from the environment. Leave that
+                // source to the config loader unless the flag was present.
+                let scan = scan_global_flags(&argv, &Cli::command());
+                if scan.profile.is_some() {
+                    hya_app::config::set_cli_profile(profile.clone());
+                }
+            }
+            Ok(Parsed::Core(cli))
+        }
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => error.exit(),
         _ => {
             let initial = scan_global_flags(&argv, &Cli::command());
+            if let Some(path) = &initial.config {
+                hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+            }
+            if let Some(profile) = &initial.profile {
+                hya_app::config::set_cli_profile(profile.clone());
+            }
             let contributions = if initial.ambiguous {
                 let candidate = hya_app::cli_contributions_for(false, None, initial.pure)
                     .await
@@ -298,7 +346,20 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
                     Ok((full, _)) => scan_global_flags(&argv, &full),
                     Err(_) => initial.clone(),
                 };
-                if refined.bare || refined.bundles.is_some() || (refined.pure && !initial.pure) {
+                match &refined.config {
+                    Some(path) => hya_app::config::set_cli_config_path(std::path::absolute(path)?),
+                    None => hya_app::config::clear_cli_config_path(),
+                }
+                match &refined.profile {
+                    Some(profile) => hya_app::config::set_cli_profile(profile.clone()),
+                    None => hya_app::config::clear_cli_profile(),
+                }
+                if refined.config != initial.config
+                    || refined.profile != initial.profile
+                    || refined.bare
+                    || refined.bundles.is_some()
+                    || (refined.pure && !initial.pure)
+                {
                     hya_app::cli_contributions_for(
                         refined.bare,
                         refined.bundles.as_deref(),
@@ -951,5 +1012,83 @@ mod tests {
                 "{rejected}"
             );
         }
+    }
+    #[test]
+    fn scan_global_flags_ignores_flag_values_and_post_double_dash_tokens() {
+        let contributions = first_party(&["hya/goal", "hya/loop", "hya/workflow"]);
+        let (full, _) = build_command(&contributions).unwrap();
+
+        // Flag value `--bare` for `-p` is NOT global `--bare`.
+        assert_eq!(
+            scan_global_flags(&argv("hya -p --bare"), &full),
+            FlagScan {
+                config: None,
+                profile: None,
+                bare: false,
+                bundles: None,
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        // Arguments after `--` are never read as `--bare` / `--bundles` / `--pure`.
+        assert_eq!(
+            scan_global_flags(
+                &argv("hya loop ok -- --bare --bundles workflow --pure"),
+                &full,
+            ),
+            FlagScan {
+                config: None,
+                profile: None,
+                bare: false,
+                bundles: None,
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        // Genuine global flags before or after boolean bundle flags ARE detected.
+        assert_eq!(
+            scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()),
+            FlagScan {
+                config: None,
+                profile: None,
+                bare: true,
+                bundles: None,
+                pure: true,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya --bundles workflow,tui workflow list"), &full),
+            FlagScan {
+                config: None,
+                profile: None,
+                bare: false,
+                bundles: Some("workflow,tui".to_string()),
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya workflow list --json --bundles=workflow"), &full),
+            FlagScan {
+                config: None,
+                profile: None,
+                bare: false,
+                bundles: Some("workflow".to_string()),
+                pure: false,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            scan_global_flags(&argv("hya workflow list --json --bare"), &full),
+            FlagScan {
+                config: None,
+                profile: None,
+                bare: true,
+                bundles: None,
+                pure: false,
+                ambiguous: false,
+            }
+        );
     }
 }

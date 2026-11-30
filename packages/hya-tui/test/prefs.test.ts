@@ -13,10 +13,14 @@ function temp(): string {
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
-test("the file lives at HYA_TUI_CONFIG, else $XDG_CONFIG_HOME/hya/tui.json, else ~/.config/hya/tui.json", () => {
-  expect(preferencesPath({ HYA_TUI_CONFIG: "/tmp/x/prefs.json", XDG_CONFIG_HOME: "/xdg", HOME: "/home/u" })).toBe("/tmp/x/prefs.json")
-  expect(preferencesPath({ XDG_CONFIG_HOME: "/xdg", HOME: "/home/u" })).toBe("/xdg/hya/tui.json")
-  expect(preferencesPath({ XDG_CONFIG_HOME: "", HOME: "/home/u" })).toBe("/home/u/.config/hya/tui.json")
+test("state path prefers the new override, then legacy override, then the state root", () => {
+  const env = { HYA_TUI_CONFIG: "/tmp/x/prefs.json", XDG_STATE_HOME: "/xdg", HOME: "/home/u" }
+  expect(preferencesPath({ ...env, HYA_TUI_STATE: "/tmp/new/state.json" })).toBe("/tmp/new/state.json")
+  expect(preferencesPath(env)).toBe("/tmp/x/prefs.json")
+  expect(preferencesPath({ ...env, HYA_TUI_CONFIG: "", HYA_HOME: "/hya" })).toBe("/hya/state/tui-state.json")
+  expect(preferencesPath({ XDG_STATE_HOME: "/xdg", XDG_CONFIG_HOME: "/config", HOME: "/home/u" })).toBe("/xdg/hya/tui-state.json")
+  expect(preferencesPath({ XDG_STATE_HOME: "", HOME: "/home/u" })).toBe("/home/u/.local/state/hya/tui-state.json")
+  expect(preferencesPath({})).toBe(".local/state/hya/tui-state.json")
 })
 
 test("a missing file loads as no preferences, without a warning", () => {

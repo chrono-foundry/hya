@@ -39,9 +39,9 @@ export default async () => ({
 
 The `context` passed to `execute(input, context)` contains `{ sessionID: string, metadata({ title?, metadata? }): void }`.
 
-### Path B: Full Protocol Process (`extensions.process` or `config.yaml` `plugins:`)
+### Path B: Full Protocol Process (`extensions.process` or `config.toml` `[plugins.<id>]`)
 
-When you need **all 19 lifecycle hooks**, **custom `apis:` HTTP endpoints**, **custom `permission_modes:`**, **host capabilities** (`tool.call`, `session.usage`), or want to write your plugin in **Rust, Go, Python, or standalone TypeScript**, declare an explicit `extensions.process` in `bundle.yaml` (or under `plugins:` in `config.yaml` / `.hya/plugins/<name>/plugin.toml`).
+When you need **all 19 lifecycle hooks**, **custom `apis:` HTTP endpoints**, **custom `permission_modes:`**, **host capabilities** (`tool.call`, `session.usage`), or want to write your plugin in **Rust, Go, Python, or standalone TypeScript**, declare an explicit `extensions.process` in `bundle.yaml` (or as `[plugins.<id>]` in `config.toml` or in a Project plugin manifest at `.hya/plugins/<name>/plugin.toml`).
 
 Here is a complete, dependency-free 30-line Bun/Node JSON-RPC 2.0 plugin:
 

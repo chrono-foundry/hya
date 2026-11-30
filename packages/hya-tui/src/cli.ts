@@ -100,11 +100,15 @@ Options:
   -h, --help        Show this help
 
 Environment:
-  HYA_TUI_CONFIG    TUI preferences file (theme, permission mode); default
-                    $XDG_CONFIG_HOME/hya/tui.json, else ~/.config/hya/tui.json
-  HYA_TUI_TOML      TUI structure file (preset, status line, sidebars);
-                    default tui.toml next to HYA_TUI_CONFIG, else
-                    $XDG_CONFIG_HOME/hya/tui.toml, else ~/.config/hya/tui.toml
+  HYA_HOME          Isolate configuration and state under config/ and state/
+  HYA_TUI_STATE     Runtime overrides and machine state (tui-state.json);
+                    defaults to $HYA_HOME/state, $XDG_STATE_HOME/hya,
+                    or ~/.local/state/hya
+  HYA_TUI_CONFIG    Legacy state file override if HYA_TUI_STATE is unset
+  HYA_TUI_TOML      Declarative preferences and layout (tui.toml version 2);
+                    defaults to tui.toml next to HYA_TUI_CONFIG when set,
+                    else under $HYA_HOME/config, $XDG_CONFIG_HOME/hya,
+                    or ~/.config/hya
 `
 
 /** Parse the flags above; returns null for `--help`. */
