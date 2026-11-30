@@ -570,3 +570,75 @@ async fn grep_external_permission_resource_is_file_directory_blind() {
         "external resource must not reveal file vs directory"
     );
 }
+
+#[tokio::test]
+async fn grep_honors_read_deny_rules_and_does_not_count_denied_files() {
+    let dir = tempdir("grep-read-deny");
+    let _guard = TempDirGuard::new(&dir);
+    tokio::fs::write(dir.join(".env"), "TOP_SECRET=env-value\n")
+        .await
+        .unwrap();
+    tokio::fs::write(dir.join("secret.txt"), "TOP_SECRET=secret-value\n")
+        .await
+        .unwrap();
+    tokio::fs::write(dir.join("public.txt"), "TOP_SECRET=public-value\n")
+        .await
+        .unwrap();
+    tokio::fs::write(dir.join(".gitignore"), "public.txt\n")
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".env", dir.join("env-alias.txt")).unwrap();
+
+    let policy = hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+        default_mode: hya_tool::PermissionModel::Default,
+        deny: vec![
+            "Read(.env)".into(),
+            "Read(secret.txt)".into(),
+            "Read(.gitignore)".into(),
+        ],
+        ..hya_tool::PermissionRuleSpec::default()
+    })
+    .unwrap();
+    let (base, _asks) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
+    let mut ctx = search_ctx(dir.clone());
+    ctx.permission = base.with_policy(policy);
+
+    let grep = crate::hashline_registry().get("grep").unwrap();
+
+    // Explicit target `.env` is denied by `Read(.env)`.
+    let env_err = grep
+        .execute(&ctx, json!({ "pattern": "TOP_SECRET", "path": ".env" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(env_err, ToolError::Permission(_)));
+
+    // Explicit symlink alias pointing at `.env` is also denied by `Read(.env)`.
+    #[cfg(unix)]
+    {
+        let alias_err = grep
+            .execute(
+                &ctx,
+                json!({ "pattern": "TOP_SECRET", "path": "env-alias.txt" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(alias_err, ToolError::Permission(_)));
+    }
+
+    // Recursive search excludes denied files from both output and counts, and
+    // skips `.gitignore` when `.gitignore` itself is denied.
+    let res = grep
+        .execute(&ctx, json!({ "pattern": "TOP_SECRET" }))
+        .await
+        .unwrap();
+    assert_eq!(res["total"], 1);
+    assert_eq!(res["metadata"]["matches"], 1);
+    assert_eq!(res["metadata"]["files"], 1);
+    let output = res["output"].as_str().unwrap();
+    assert!(output.contains("public-value"));
+    assert!(!output.contains("env-value"));
+    assert!(!output.contains("secret-value"));
+    let paths = display_paths(&res);
+    assert_eq!(paths, vec!["public.txt"]);
+}

@@ -2043,7 +2043,7 @@ fn provider_bundle_config(
         .collect::<Vec<_>>()
         .join(", ");
     let config = format!(
-        "schema_version = 3\ndefault_model = \"local/model\"\n\n[permission]\nmodel = \"allow\"\nrules = []\n\n[bundles.builtin]\nprofile = \"bare\"\nenable = [{enable_items}]\n"
+        "schema_version = 3\ndefault_model = \"local/model\"\n\n[bundles.builtin]\nprofile = \"bare\"\nenable = [{enable_items}]\n"
     );
     let models = format!(
         "schema_version = 1\n\n[providers.p]\nkind = \"{kind}\"\nbase_url = \"{base}\"\n{key}models = [\"model\"]\n\n[providers.local]\nkind = \"openai\"\nbase_url = \"{base}\"\napi_key = \"e2e-test-key\"\nmodels = [\"model\"]\n"

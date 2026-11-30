@@ -323,7 +323,6 @@ impl ProjectScopeRefresh {
         let inputs = if roots.is_empty() {
             let mut hasher = sha2::Sha256::new();
             hasher.update(base.revision.to_le_bytes());
-            hasher.update(runtime.publication_generation().get().to_le_bytes());
             ScopeInputs {
                 fingerprint: hasher.finalize().into(),
                 bundle_inputs: [0; 32],
@@ -541,7 +540,7 @@ impl ProjectScopeRefresh {
             state.unsatisfied.clear();
             (
                 runtime.base_catalog(),
-                runtime.published_bundle_sources(),
+                Vec::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
             )
@@ -602,22 +601,23 @@ impl ProjectScopeRefresh {
             );
             (catalog, bundle_sources, project_bundle_dirs, sources)
         };
-        runtime
-            .publish_scope(
-                key.clone(),
-                ScopeOverlay {
-                    catalog,
-                    bundle_sources,
-                    plugin_sources,
-                    bundle_models: BTreeMap::new(),
-                    bundle_efforts: BTreeMap::new(),
-                    project_bundle_dirs,
-                    fingerprint: inputs.fingerprint,
-                    trusted_skill_roots: Some(skill_roots.clone()),
-                    permission: state.policy.as_ref().map(|policy| policy.plane.clone()),
-                },
-            )
-            .map_err(CoreError::runtime_refresh)?;
+        let overlay = ScopeOverlay {
+            catalog,
+            bundle_sources,
+            plugin_sources,
+            bundle_models: BTreeMap::new(),
+            bundle_efforts: BTreeMap::new(),
+            project_bundle_dirs,
+            fingerprint: inputs.fingerprint,
+            trusted_skill_roots: Some(skill_roots.clone()),
+            permission: state.policy.as_ref().map(|policy| policy.plane.clone()),
+        };
+        if roots.is_empty() {
+            runtime.publish_scope_inheriting_base(key.clone(), overlay)
+        } else {
+            runtime.publish_scope(key.clone(), overlay)
+        }
+        .map_err(CoreError::runtime_refresh)?;
         self.installed
             .source_cache()
             .commit_scope(key, sources, &runtime.scope_keys());

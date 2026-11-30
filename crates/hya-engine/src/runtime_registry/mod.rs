@@ -125,6 +125,10 @@ struct SessionSources {
 /// One published scope overlay and its composed snapshot.
 struct ScopeEntry {
     overlay: Arc<ScopeOverlay>,
+    /// When true, this scope carries only non-catalog overlays (such as trust
+    /// and permission slots) and inherits the base snapshot's catalog and
+    /// bundle sources on every recomposition.
+    inherits_base_catalog: bool,
     project_bundle_dirs: Arc<BTreeMap<String, PathBuf>>,
     /// Base generation `snapshot` was composed from; a different active base
     /// generation makes the next scoped bind recompose.
@@ -543,8 +547,13 @@ impl RuntimeRegistry {
                         Arc::clone(snapshot)
                     }
                     _ => {
-                        let composed =
-                            compose_scope(&mut last_generation, &base, &entry.overlay, &key)?;
+                        let composed = compose_scope(
+                            &mut last_generation,
+                            &base,
+                            &entry.overlay,
+                            entry.inherits_base_catalog,
+                            &key,
+                        )?;
                         entry.last_binding = Arc::downgrade(&composed);
                         replaced = entry.snapshot.replace(Arc::clone(&composed));
                         entry.base_generation = base.generation;
@@ -620,17 +629,52 @@ impl RuntimeRegistry {
         key: ScopeKey,
         overlay: ScopeOverlay,
     ) -> Result<ConfigGeneration, RuntimeRefreshError> {
+        self.publish_scope_with_inheritance(key, overlay, false)
+    }
+
+    /// Publish (or replace) a scope overlay that inherits the base snapshot's
+    /// catalog and bundle sources on every composition instead of pinning the
+    /// catalog carried by `overlay`.
+    ///
+    /// Used for scopes without Project-local bundles (for example untrusted or
+    /// non-Project workdirs) so subsequent base catalog updates remain visible
+    /// without re-publishing the overlay.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::publish_scope`].
+    pub fn publish_scope_inheriting_base(
+        &self,
+        key: ScopeKey,
+        overlay: ScopeOverlay,
+    ) -> Result<ConfigGeneration, RuntimeRefreshError> {
+        self.publish_scope_with_inheritance(key, overlay, true)
+    }
+
+    fn publish_scope_with_inheritance(
+        &self,
+        key: ScopeKey,
+        overlay: ScopeOverlay,
+        inherits_base_catalog: bool,
+    ) -> Result<ConfigGeneration, RuntimeRefreshError> {
         let mut last_generation = self
             .publication
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let base = self.active();
-        let snapshot = compose_scope(&mut last_generation, &base, &overlay, &key)?;
+        let snapshot = compose_scope(
+            &mut last_generation,
+            &base,
+            &overlay,
+            inherits_base_catalog,
+            &key,
+        )?;
         self.remember_source_owners(snapshot.sources.values());
         let generation = snapshot.generation;
         let entry = ScopeEntry {
             project_bundle_dirs: Arc::new(overlay.project_bundle_dirs.clone()),
             overlay: Arc::new(overlay),
+            inherits_base_catalog,
             base_generation: base.generation,
             last_binding: Arc::downgrade(&snapshot),
             snapshot: Some(snapshot),
@@ -807,6 +851,15 @@ impl RuntimeRegistry {
             .active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = published;
+        let retired: Vec<_> = self
+            .scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+            .filter_map(|entry| entry.snapshot.take())
+            .collect();
+        drop(last_generation);
+        drop(retired);
         Ok(generation)
     }
 
@@ -1041,6 +1094,7 @@ fn compose_scope(
     last_generation: &mut ConfigGeneration,
     base: &RuntimeSnapshot,
     overlay: &ScopeOverlay,
+    inherits_base_catalog: bool,
     key: &ScopeKey,
 ) -> Result<Arc<RuntimeSnapshot>, RuntimeRefreshError> {
     let failed = |source: RuntimeRefreshError| RuntimeRefreshError::ScopeCompose {
@@ -1058,10 +1112,12 @@ fn compose_scope(
         ))));
     }
     let mut candidate = RuntimeCandidate::from_snapshot(base);
-    candidate.replace_catalog(Arc::clone(&overlay.catalog));
-    candidate
-        .replace_sources_of_kind(RuntimeSourceKind::Bundle, overlay.bundle_sources.clone())
-        .map_err(failed)?;
+    if !inherits_base_catalog {
+        candidate.replace_catalog(Arc::clone(&overlay.catalog));
+        candidate
+            .replace_sources_of_kind(RuntimeSourceKind::Bundle, overlay.bundle_sources.clone())
+            .map_err(failed)?;
+    }
     let plugins = overlay
         .plugin_sources
         .iter()

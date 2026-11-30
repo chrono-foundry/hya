@@ -238,7 +238,7 @@ impl ParsedRule {
                 })
             }
             (Pattern::Directory(path), Target::Text(target)) => {
-                Path::new(path) == Path::new(grant_directory(target))
+                directory_matches(Path::new(path), Path::new(grant_directory(target)))
             }
             _ => false,
         }
@@ -300,6 +300,23 @@ fn clean_absolute(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
 
+fn directory_matches(rule_dir: &Path, target_dir: &Path) -> bool {
+    if !target_dir.is_absolute() {
+        return false;
+    }
+    let lexical_rule = normalize(rule_dir);
+    let lexical_target = normalize(target_dir);
+    if lexical_target.starts_with(&lexical_rule) {
+        return true;
+    }
+    if let (Ok(canonical_rule), Ok(canonical_target)) =
+        (resolve_path(rule_dir), resolve_path(target_dir))
+    {
+        return canonical_target.starts_with(&canonical_rule);
+    }
+    false
+}
+
 fn path_candidates(path: &Path, workdir: Option<&Path>) -> Vec<PathBuf> {
     let base = workdir.map(absolutize);
     let absolute = match &base {
@@ -345,98 +362,45 @@ fn bash_glob_matches(glob: &str, command: &str) -> bool {
     }
 }
 
+const MAX_SHELL_PARSE_DEPTH: usize = 32;
+
 struct ShellCommand {
     full: String,
     units: Vec<String>,
+    inner_units: Vec<String>,
     requires_explicit_allow: bool,
 }
 
 impl ShellCommand {
     fn new(command: &str) -> Self {
         let full = command.trim();
-        let bytes = full.as_bytes();
         let mut units = Vec::new();
-        let mut start = 0;
-        let mut index = 0;
-        let mut quote = None;
+        let mut inner_units = Vec::new();
         let mut requires_explicit_allow = false;
-        let mut word_start = true;
-        while let Some(&byte) = bytes.get(index) {
-            let next = bytes.get(index + 1).copied();
-            if byte == b'\\'
-                && quote != Some(b'\'')
-                && (quote != Some(b'"')
-                    || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
-            {
-                requires_explicit_allow |= next.is_none() || next == Some(b'\n');
-                index += if next.is_some() { 2 } else { 1 };
-                word_start = false;
-                continue;
-            }
-            if let Some(active) = quote {
-                if byte == if active == b'$' { b'\'' } else { active } {
-                    quote = None;
-                } else if active == b'"' {
-                    requires_explicit_allow |=
-                        byte == b'\x60' || (byte == b'$' && next == Some(b'('));
-                }
-                index += 1;
-                continue;
-            }
-
-            match (byte, next) {
-                (b'$', Some(b'\'')) => {
-                    // ANSI-C quoting can change the spelling of a command.
-                    quote = Some(b'$');
-                    requires_explicit_allow = true;
-                    index += 1;
-                }
-                (b'\'' | b'"', _) => quote = Some(byte),
-                (b'#', _) if word_start => {
-                    push_shell_unit(&mut units, &full[start..index]);
-                    index += bytes[index..]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .unwrap_or(bytes.len() - index);
-                    start = index;
-                    continue;
-                }
-                (b'&', Some(b'>'))
-                | (b'>', _)
-                | (b'<', Some(b'<' | b'('))
-                | (b'(' | b')' | b'\x60', _)
-                | (b'$', Some(b'(')) => {
-                    requires_explicit_allow = true;
-                    if byte == b'&' {
-                        index += 1;
-                    }
-                }
-                (b'{', _) if full[start..index].trim().is_empty() => {
-                    requires_explicit_allow = true;
-                }
-                (b'&' | b'|' | b';' | b'\n', _) => {
-                    push_shell_unit(&mut units, &full[start..index]);
-                    start = index + 1;
-                }
-                _ => {}
-            }
-            word_start = start == index + 1 || matches!(byte, b' ' | b'\t');
-            index += 1;
-        }
-        push_shell_unit(&mut units, &full[start..]);
+        parse_shell_fragment(
+            full,
+            0,
+            &mut units,
+            &mut inner_units,
+            &mut requires_explicit_allow,
+            true,
+        );
         Self {
             full: full.to_owned(),
             units,
-            requires_explicit_allow: requires_explicit_allow || quote.is_some(),
+            inner_units,
+            requires_explicit_allow,
         }
     }
 
     fn targets(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.full.as_str()).chain(self.units.iter().map(String::as_str))
+        std::iter::once(self.full.as_str())
+            .chain(self.units.iter().map(String::as_str))
+            .chain(self.inner_units.iter().map(String::as_str))
     }
 
     fn is_compound(&self) -> bool {
-        self.requires_explicit_allow || self.units.len() > 1
+        self.requires_explicit_allow || self.units.len() > 1 || !self.inner_units.is_empty()
     }
 
     fn allowed_by(&self, rules: &[ParsedRule]) -> bool {
@@ -452,11 +416,469 @@ impl ShellCommand {
     }
 }
 
-fn push_shell_unit(units: &mut Vec<String>, unit: &str) {
-    let unit = unit.trim();
-    if !unit.is_empty() {
-        units.push(unit.to_owned());
+fn parse_shell_fragment(
+    input: &str,
+    depth: usize,
+    units: &mut Vec<String>,
+    inner_units: &mut Vec<String>,
+    requires_explicit_allow: &mut bool,
+    collect_top_units: bool,
+) {
+    let full = input.trim();
+    if full.is_empty() {
+        return;
     }
+    if depth >= MAX_SHELL_PARSE_DEPTH {
+        *requires_explicit_allow = true;
+        record_shell_unit(full, units, inner_units, collect_top_units);
+        return;
+    }
+    let bytes = full.as_bytes();
+    let mut start = 0;
+    let mut index = 0;
+    let mut quote = None;
+    let mut word_start = true;
+    while let Some(&byte) = bytes.get(index) {
+        let next = bytes.get(index + 1).copied();
+        if byte == b'\\'
+            && quote != Some(b'\'')
+            && (quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
+        {
+            *requires_explicit_allow |= next.is_none() || next == Some(b'\n');
+            index += if next.is_some() { 2 } else { 1 };
+            word_start = false;
+            continue;
+        }
+        if let Some(active) = quote {
+            if byte == if active == b'$' { b'\'' } else { active } {
+                quote = None;
+                index += 1;
+            } else if active == b'"' && byte == b'$' && next == Some(b'(') {
+                *requires_explicit_allow = true;
+                let (inner, after) = find_matching_paren(full, index + 2, depth + 1);
+                parse_shell_fragment(
+                    inner,
+                    depth + 1,
+                    units,
+                    inner_units,
+                    requires_explicit_allow,
+                    false,
+                );
+                index = after;
+            } else if active == b'"' && byte == b'\x60' {
+                *requires_explicit_allow = true;
+                let (inner, after) = find_matching_backtick(full, index + 1);
+                parse_shell_fragment(
+                    inner,
+                    depth + 1,
+                    units,
+                    inner_units,
+                    requires_explicit_allow,
+                    false,
+                );
+                index = after;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+
+        match (byte, next) {
+            (b'$', Some(b'\'')) => {
+                // ANSI-C quoting can change the spelling of a command.
+                quote = Some(b'$');
+                *requires_explicit_allow = true;
+                index += 2;
+                word_start = false;
+                continue;
+            }
+            (b'\'' | b'"', _) => {
+                quote = Some(byte);
+                index += 1;
+                word_start = false;
+                continue;
+            }
+            (b'#', _) if word_start => {
+                record_shell_unit(&full[start..index], units, inner_units, collect_top_units);
+                index += bytes[index..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .unwrap_or(bytes.len() - index);
+                start = index;
+                word_start = true;
+                continue;
+            }
+            (b'$' | b'<' | b'>', Some(b'(')) => {
+                *requires_explicit_allow = true;
+                let (inner, after) = find_matching_paren(full, index + 2, depth + 1);
+                parse_shell_fragment(
+                    inner,
+                    depth + 1,
+                    units,
+                    inner_units,
+                    requires_explicit_allow,
+                    false,
+                );
+                index = after;
+                word_start = false;
+                continue;
+            }
+            (b'(', _) => {
+                *requires_explicit_allow = true;
+                let (inner, after) = find_matching_paren(full, index + 1, depth + 1);
+                parse_shell_fragment(
+                    inner,
+                    depth + 1,
+                    units,
+                    inner_units,
+                    requires_explicit_allow,
+                    false,
+                );
+                index = after;
+                word_start = false;
+                continue;
+            }
+            (b'\x60', _) => {
+                *requires_explicit_allow = true;
+                let (inner, after) = find_matching_backtick(full, index + 1);
+                parse_shell_fragment(
+                    inner,
+                    depth + 1,
+                    units,
+                    inner_units,
+                    requires_explicit_allow,
+                    false,
+                );
+                index = after;
+                word_start = false;
+                continue;
+            }
+            (b'{', _) if full[start..index].trim().is_empty() => {
+                *requires_explicit_allow = true;
+                let (inner, after) = find_matching_brace(full, index + 1, depth + 1);
+                parse_shell_fragment(
+                    inner,
+                    depth + 1,
+                    units,
+                    inner_units,
+                    requires_explicit_allow,
+                    false,
+                );
+                index = after;
+                word_start = false;
+                continue;
+            }
+            (b'&', Some(b'>')) => {
+                *requires_explicit_allow = true;
+                index += 2;
+                word_start = false;
+                continue;
+            }
+            (b'>' | b'<' | b')', _) => {
+                *requires_explicit_allow = true;
+                index += 1;
+                word_start = false;
+                continue;
+            }
+            (b'&' | b'|' | b';' | b'\n', _) => {
+                record_shell_unit(&full[start..index], units, inner_units, collect_top_units);
+                start = index + 1;
+                word_start = true;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        word_start = matches!(byte, b' ' | b'\t');
+        index += 1;
+    }
+    record_shell_unit(&full[start..], units, inner_units, collect_top_units);
+    if quote.is_some() {
+        *requires_explicit_allow = true;
+    }
+}
+
+fn find_matching_paren(full: &str, open_after: usize, depth: usize) -> (&str, usize) {
+    if depth > MAX_SHELL_PARSE_DEPTH {
+        return (&full[open_after..], full.len());
+    }
+    let bytes = full.as_bytes();
+    let mut index = open_after;
+    let mut nesting = 1usize;
+    let mut quote = None;
+    let mut word_start = true;
+    while let Some(&byte) = bytes.get(index) {
+        let next = bytes.get(index + 1).copied();
+        if byte == b'\\'
+            && quote != Some(b'\'')
+            && (quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
+        {
+            index += if next.is_some() { 2 } else { 1 };
+            word_start = false;
+            continue;
+        }
+        if let Some(active) = quote {
+            if byte == if active == b'$' { b'\'' } else { active } {
+                quote = None;
+                index += 1;
+            } else if active == b'"' && byte == b'$' && next == Some(b'(') {
+                let (_, after) = find_matching_paren(full, index + 2, depth + 1);
+                index = after;
+            } else if active == b'"' && byte == b'\x60' {
+                let (_, after) = find_matching_backtick(full, index + 1);
+                index = after;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        match (byte, next) {
+            (b'$', Some(b'\'')) => {
+                quote = Some(b'$');
+                index += 2;
+                word_start = false;
+            }
+            (b'\'' | b'"', _) => {
+                quote = Some(byte);
+                index += 1;
+                word_start = false;
+            }
+            (b'\x60', _) => {
+                let (_, after) = find_matching_backtick(full, index + 1);
+                index = after;
+                word_start = false;
+            }
+            (b'#', _) if word_start => {
+                index += bytes[index..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .unwrap_or(bytes.len() - index);
+                word_start = true;
+            }
+            (b'(', _) => {
+                nesting += 1;
+                index += 1;
+                word_start = true;
+            }
+            (b')', _) => {
+                nesting -= 1;
+                if nesting == 0 {
+                    return (&full[open_after..index], index + 1);
+                }
+                index += 1;
+                word_start = false;
+            }
+            _ => {
+                word_start = matches!(byte, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
+                index += 1;
+            }
+        }
+    }
+    (&full[open_after..], full.len())
+}
+
+fn find_matching_brace(full: &str, open_after: usize, depth: usize) -> (&str, usize) {
+    if depth > MAX_SHELL_PARSE_DEPTH {
+        return (&full[open_after..], full.len());
+    }
+    let bytes = full.as_bytes();
+    let mut index = open_after;
+    let mut nesting = 1usize;
+    let mut quote = None;
+    let mut word_start = true;
+    while let Some(&byte) = bytes.get(index) {
+        let next = bytes.get(index + 1).copied();
+        if byte == b'\\'
+            && quote != Some(b'\'')
+            && (quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
+        {
+            index += if next.is_some() { 2 } else { 1 };
+            word_start = false;
+            continue;
+        }
+        if let Some(active) = quote {
+            if byte == if active == b'$' { b'\'' } else { active } {
+                quote = None;
+                index += 1;
+            } else if active == b'"' && byte == b'$' && next == Some(b'(') {
+                let (_, after) = find_matching_paren(full, index + 2, depth + 1);
+                index = after;
+            } else if active == b'"' && byte == b'\x60' {
+                let (_, after) = find_matching_backtick(full, index + 1);
+                index = after;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        match (byte, next) {
+            (b'$', Some(b'\'')) => {
+                quote = Some(b'$');
+                index += 2;
+                word_start = false;
+            }
+            (b'\'' | b'"', _) => {
+                quote = Some(byte);
+                index += 1;
+                word_start = false;
+            }
+            (b'\x60', _) => {
+                let (_, after) = find_matching_backtick(full, index + 1);
+                index = after;
+                word_start = false;
+            }
+            (b'#', _) if word_start => {
+                index += bytes[index..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .unwrap_or(bytes.len() - index);
+                word_start = true;
+            }
+            (b'{', _) => {
+                nesting += 1;
+                index += 1;
+                word_start = true;
+            }
+            (b'}', _) => {
+                nesting -= 1;
+                if nesting == 0 {
+                    return (&full[open_after..index], index + 1);
+                }
+                index += 1;
+                word_start = false;
+            }
+            _ => {
+                word_start = matches!(byte, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
+                index += 1;
+            }
+        }
+    }
+    (&full[open_after..], full.len())
+}
+
+fn find_matching_backtick(full: &str, open_after: usize) -> (&str, usize) {
+    let bytes = full.as_bytes();
+    let mut index = open_after;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'\\' {
+            index += if bytes.get(index + 1).is_some() { 2 } else { 1 };
+            continue;
+        }
+        if byte == b'\x60' {
+            return (&full[open_after..index], index + 1);
+        }
+        index += 1;
+    }
+    (&full[open_after..], full.len())
+}
+
+fn record_shell_unit(
+    unit: &str,
+    units: &mut Vec<String>,
+    inner_units: &mut Vec<String>,
+    collect_top_units: bool,
+) {
+    let unit = unit.trim();
+    if unit.is_empty() {
+        return;
+    }
+    if collect_top_units {
+        units.push(unit.to_owned());
+    } else {
+        inner_units.push(unit.to_owned());
+    }
+    if let Some(stripped) = strip_leading_env_assignments(unit) {
+        inner_units.push(stripped.to_owned());
+    }
+}
+
+fn strip_leading_env_assignments(unit: &str) -> Option<&str> {
+    let bytes = unit.as_bytes();
+    let mut index = 0;
+    let mut stripped_any = false;
+    loop {
+        while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+            index += 1;
+        }
+        let word_start = index;
+        let Some(&first) = bytes.get(index) else {
+            break;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            break;
+        }
+        let mut name_end = index + 1;
+        while let Some(&b) = bytes.get(name_end) {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                name_end += 1;
+            } else {
+                break;
+            }
+        }
+        let eq_end = match (bytes.get(name_end), bytes.get(name_end + 1)) {
+            (Some(b'='), _) => name_end + 1,
+            (Some(b'+'), Some(b'=')) => name_end + 2,
+            _ => break,
+        };
+        let mut i = eq_end;
+        let mut quote = None;
+        while let Some(&b) = bytes.get(i) {
+            let next = bytes.get(i + 1).copied();
+            if b == b'\\'
+                && quote != Some(b'\'')
+                && (quote != Some(b'"')
+                    || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
+            {
+                i += if next.is_some() { 2 } else { 1 };
+                continue;
+            }
+            if let Some(active) = quote {
+                if b == if active == b'$' { b'\'' } else { active } {
+                    quote = None;
+                    i += 1;
+                } else if active == b'"' && b == b'$' && next == Some(b'(') {
+                    let (_, after) = find_matching_paren(unit, i + 2, 0);
+                    i = after;
+                } else if active == b'"' && b == b'\x60' {
+                    let (_, after) = find_matching_backtick(unit, i + 1);
+                    i = after;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            match (b, next) {
+                (b' ' | b'\t', _) => break,
+                (b'$', Some(b'\'')) => {
+                    quote = Some(b'$');
+                    i += 2;
+                }
+                (b'\'' | b'"', _) => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                (b'$', Some(b'(')) => {
+                    let (_, after) = find_matching_paren(unit, i + 2, 0);
+                    i = after;
+                }
+                (b'\x60', _) => {
+                    let (_, after) = find_matching_backtick(unit, i + 1);
+                    i = after;
+                }
+                _ => i += 1,
+            }
+        }
+        if i == word_start {
+            break;
+        }
+        stripped_any = true;
+        index = i;
+    }
+    if !stripped_any {
+        return None;
+    }
+    let rest = unit[index..].trim();
+    (!rest.is_empty()).then_some(rest)
 }
 
 fn dns_name(host: &str) -> bool {
@@ -622,10 +1044,11 @@ impl PermissionPolicy {
             && let Resource::Path(target) = resource
             && let path = Path::new(grant_directory(target))
             && clean_absolute(path)
-            && self
-                .additional_directories
-                .iter()
-                .any(|dir| path.starts_with(dir))
+            && resolve_path(path).is_ok_and(|resolved| {
+                self.additional_directories
+                    .iter()
+                    .any(|dir| resolved.starts_with(dir))
+            })
         {
             return Mode::Allow;
         }
@@ -876,6 +1299,12 @@ mod tests {
                 "ExternalDir(/tmp/out)",
                 Action::ExternalDirectory,
                 Resource::Path("/tmp/out/nested/*".into()),
+                true,
+            ),
+            (
+                "ExternalDir(/tmp/out)",
+                Action::ExternalDirectory,
+                Resource::Path("/tmp/out-sibling/*".into()),
                 false,
             ),
         ] {
@@ -1035,16 +1464,29 @@ mod tests {
             ("git diff && git status --review; rm -rf /", Mode::Deny),
             ("git diff; git status --review", Mode::Ask),
             ("git diff; unapproved", Mode::Ask),
-            ("git diff $(rm -rf /)", Mode::Ask),
-            ("git diff \"$(rm -rf /)\"", Mode::Ask),
-            ("git diff \x60rm -rf /\x60", Mode::Ask),
+            ("git diff $(rm -rf /)", Mode::Deny),
+            ("git diff \"$(rm -rf /)\"", Mode::Deny),
+            ("git diff \x60rm -rf /\x60", Mode::Deny),
+            ("git diff \"`rm -rf /`\"", Mode::Deny),
+            ("git diff <(rm -rf /)", Mode::Deny),
+            ("git diff >(rm -rf /)", Mode::Deny),
+            ("(rm -rf /)", Mode::Deny),
+            ("git diff && (rm -rf /)", Mode::Deny),
+            ("{ rm -rf /; }", Mode::Deny),
+            ("FOO=1 rm -rf /", Mode::Deny),
+            ("FOO=1 BAR=\"a b\" rm -rf /", Mode::Deny),
+            ("git diff $(echo text)", Mode::Ask),
+            ("git diff \"$(echo text)\"", Mode::Ask),
+            ("git diff \x60echo text\x60", Mode::Ask),
             ("git diff <(echo text)", Mode::Ask),
             ("git diff >(echo text)", Mode::Ask),
+            ("git diff < /tmp/in", Mode::Ask),
             ("git diff > /tmp/out", Mode::Ask),
             ("git diff &> /tmp/out", Mode::Ask),
             ("git diff 'unclosed", Mode::Ask),
             ("git diff; ( git status )", Mode::Ask),
             ("git diff; { git status; }", Mode::Ask),
+            ("FOO=1 git diff", Mode::Ask),
             ("git diff '$(rm -rf /); >' && git status", Mode::Allow),
             ("git diff \"\\\"\\\\\\$\\\x60;>\" | git status", Mode::Allow),
             (r"git diff \; \> \|", Mode::Allow),
@@ -1064,6 +1506,65 @@ mod tests {
                 "resource: {command:?}",
             );
         }
+    }
+
+    #[test]
+    fn bash_nested_substitutions_env_prefixes_and_input_redirection_cannot_bypass_rules() {
+        for mode in [PermissionModel::Default, PermissionModel::Bypass] {
+            let deny_policy = PermissionPolicy::compile(PermissionRuleSpec {
+                default_mode: mode,
+                bypass_ignores_deny: false,
+                deny: vec!["Bash(rm -rf *)".into()],
+                allow: vec!["Bash(echo *)".into(), "Bash(git diff *)".into()],
+                ..PermissionRuleSpec::default()
+            })
+            .expect("compile deny policy");
+            for command in [
+                "(rm -rf /)",
+                "echo $(rm -rf /)",
+                "echo \"$(rm -rf /)\"",
+                "echo \x60rm -rf /\x60",
+                "echo \"\x60rm -rf /\x60\"",
+                "{ rm -rf /; }",
+                "git diff && (rm -rf /)",
+                "git diff <(rm -rf /)",
+                "git diff >(rm -rf /)",
+                "FOO=1 rm -rf /",
+                "FOO=1 BAR='x y' rm -rf /",
+                "echo $(echo $(rm -rf /))",
+            ] {
+                let invocation = Invocation::command("bash", command);
+                assert_eq!(
+                    deny_policy.evaluate_invocation(&invocation, None).mode,
+                    Mode::Deny,
+                    "mode={mode:?}, invocation={command:?}"
+                );
+                assert_eq!(
+                    deny_policy.evaluate_resource(
+                        &Action::Bash,
+                        &Resource::Command(command.into()),
+                        None
+                    ),
+                    Mode::Deny,
+                    "mode={mode:?}, resource={command:?}"
+                );
+            }
+        }
+
+        let grep_policy = policy(PermissionModel::Default, &[], &[], &["Bash(grep *)"]);
+        let redirect = Invocation::command("bash", r#"grep "" < .env"#);
+        assert_eq!(
+            grep_policy.evaluate_invocation(&redirect, None).mode,
+            Mode::Ask
+        );
+        assert_eq!(
+            grep_policy.evaluate_resource(
+                &Action::Bash,
+                &Resource::Command(r#"grep "" < .env"#.into()),
+                None
+            ),
+            Mode::Ask
+        );
     }
 
     #[cfg(unix)]
@@ -1232,7 +1733,56 @@ mod tests {
         };
         assert_eq!(check(&root.join("one/two")), Mode::Allow);
         assert_eq!(check(&root.join("blocked")), Mode::Ask);
+        assert_eq!(check(&root.join("blocked/nested")), Mode::Ask);
         assert_eq!(check(&root.join("../outside")), Mode::Ask);
         assert_eq!(check(&root.with_extension("sibling")), Mode::Ask);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_dir_rules_match_subdirectories_and_canonical_symlinks() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("hya-extdir-policy-{}", hya_proto::SessionId::new()));
+        let allowed = root.join("allowed");
+        let secret = allowed.join("secret");
+        let secret_sub = secret.join("sub");
+        let outside = root.join("outside");
+        fs::create_dir_all(&secret_sub).expect("create secret sub");
+        fs::create_dir_all(&outside).expect("create outside");
+        symlink(&secret, allowed.join("link-to-secret")).expect("link to secret");
+        symlink(&outside, allowed.join("escape")).expect("link outside");
+        symlink(&allowed, root.join("allowed-alias")).expect("link to allowed");
+
+        let policy = PermissionPolicy::compile(PermissionRuleSpec {
+            additional_directories: vec![allowed.clone()],
+            deny: vec![format!("ExternalDir({})", secret.display())],
+            ..PermissionRuleSpec::default()
+        })
+        .expect("compile policy");
+        let check = |path: &Path| {
+            policy.evaluate_resource(
+                &Action::ExternalDirectory,
+                &Resource::Path(path.join("*").display().to_string()),
+                None,
+            )
+        };
+
+        assert_eq!(check(&allowed), Mode::Allow);
+        assert_eq!(check(&allowed.join("public/sub")), Mode::Allow);
+        assert_eq!(check(&root.join("allowed-alias/public")), Mode::Allow);
+        assert_eq!(check(&secret), Mode::Deny);
+        assert_eq!(check(&secret_sub), Mode::Deny);
+        assert_eq!(check(&secret_sub.join("file")), Mode::Deny);
+        assert_eq!(check(&allowed.join("link-to-secret")), Mode::Deny);
+        assert_eq!(check(&allowed.join("link-to-secret/sub/file")), Mode::Deny);
+        assert_eq!(check(&root.join("allowed-alias/secret/sub")), Mode::Deny);
+        // Symlink inside additional_directories escaping outside must not be allowed.
+        assert_eq!(check(&allowed.join("escape")), Mode::Ask);
+        assert_eq!(check(&allowed.join("escape/nested")), Mode::Ask);
+
+        fs::remove_dir_all(root).expect("cleanup");
     }
 }

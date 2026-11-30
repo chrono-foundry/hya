@@ -154,47 +154,414 @@ fn merge_legacy(path: &Path, policy: &mut Table, legacy: Toml) -> Result<()> {
     Ok(())
 }
 
-// Prove trimming safety for a concatenation with required non-whitespace
-// literals at both edges, allowing nullable wildcards around that core.
-// Selectors outside this subset need an explicit rewrite.
+// Prove trimming safety by analyzing whether the selector's leading or
+// trailing matched characters can be whitespace. Supports literals, escapes,
+// character classes `[...]`, balanced groups `(...)`, alternations `|`, and
+// quantifiers `*`, `+`, `?`, `{m,n}`. Selectors outside this subset fail closed.
 fn trim_safe_command_selector(selector: &str) -> bool {
-    let body = selector.strip_prefix('^').unwrap_or(selector);
-    let body = body
-        .strip_suffix('$')
-        .filter(|prefix| !prefix.ends_with('\\'))
-        .unwrap_or(body);
-    let mut body = body.trim_start_matches(".*");
-    while let Some(prefix) = body
-        .strip_suffix(".*")
-        .filter(|prefix| !prefix.ends_with('\\'))
-    {
-        body = prefix;
+    let mut parser = TrimSafetyParser::new(selector);
+    let Some(props) = parser.parse_alt(0) else {
+        return false;
+    };
+    if parser.peek().is_some() {
+        return false;
     }
-    if body.is_empty() {
+    !props.may_start_ws && !props.may_end_ws
+}
+
+const MAX_REGEX_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, Debug)]
+struct EdgeProps {
+    nullable: bool,
+    may_start_ws: bool,
+    may_end_ws: bool,
+}
+
+impl EdgeProps {
+    const EMPTY: Self = Self {
+        nullable: true,
+        may_start_ws: false,
+        may_end_ws: false,
+    };
+
+    const NON_WS: Self = Self {
+        nullable: false,
+        may_start_ws: false,
+        may_end_ws: false,
+    };
+
+    const MAY_WS: Self = Self {
+        nullable: false,
+        may_start_ws: true,
+        may_end_ws: true,
+    };
+
+    fn concat(self, other: Self) -> Self {
+        Self {
+            nullable: self.nullable && other.nullable,
+            may_start_ws: self.may_start_ws || (self.nullable && other.may_start_ws),
+            may_end_ws: other.may_end_ws || (other.nullable && self.may_end_ws),
+        }
+    }
+
+    fn alt(self, other: Self) -> Self {
+        Self {
+            nullable: self.nullable || other.nullable,
+            may_start_ws: self.may_start_ws || other.may_start_ws,
+            may_end_ws: self.may_end_ws || other.may_end_ws,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BranchAtom {
+    Anchor,
+    DotStar,
+    Props(EdgeProps),
+}
+
+struct TrimSafetyParser<'a> {
+    rest: &'a str,
+}
+
+impl<'a> TrimSafetyParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { rest: input }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest.chars().next()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.rest = &self.rest[ch.len_utf8()..];
+        Some(ch)
+    }
+
+    fn parse_alt(&mut self, depth: usize) -> Option<EdgeProps> {
+        if depth > MAX_REGEX_DEPTH {
+            return None;
+        }
+        let mut combined = self.parse_branch(depth)?;
+        while self.peek() == Some('|') {
+            self.next();
+            let rhs = self.parse_branch(depth)?;
+            combined = combined.alt(rhs);
+        }
+        Some(combined)
+    }
+
+    fn parse_branch(&mut self, depth: usize) -> Option<EdgeProps> {
+        let mut atoms = Vec::new();
+        while let Some(ch) = self.peek() {
+            if matches!(ch, '|' | ')') {
+                break;
+            }
+            let (atom, quantifiable, is_dot) = match ch {
+                '^' | '$' => {
+                    self.next();
+                    (BranchAtom::Anchor, false, false)
+                }
+                '.' => {
+                    self.next();
+                    (BranchAtom::Props(EdgeProps::MAY_WS), true, true)
+                }
+                '\\' => {
+                    self.next();
+                    let escaped = self.next()?;
+                    match escaped {
+                        'b' | 'B' => (BranchAtom::Props(EdgeProps::EMPTY), false, false),
+                        'S' | 'w' | 'd' => (BranchAtom::Props(EdgeProps::NON_WS), true, false),
+                        's' | 'W' | 'D' | 't' | 'r' | 'n' | 'v' | 'f' => {
+                            (BranchAtom::Props(EdgeProps::MAY_WS), true, false)
+                        }
+                        ch if r"\\.^$|?*+()[]{}-#&~/".contains(ch) => {
+                            (BranchAtom::Props(EdgeProps::NON_WS), true, false)
+                        }
+                        _ => return None,
+                    }
+                }
+                '(' => {
+                    self.next();
+                    if self.peek() == Some('?') {
+                        self.next();
+                        if self.rest.starts_with(':') {
+                            self.next();
+                        } else if let Some(after) = self
+                            .rest
+                            .strip_prefix("i:")
+                            .or_else(|| self.rest.strip_prefix("-i:"))
+                        {
+                            self.rest = after;
+                        } else if self.rest.starts_with("P<") || self.rest.starts_with('<') {
+                            let end = self.rest.find('>')?;
+                            self.rest = &self.rest[end + 1..];
+                        } else {
+                            return None;
+                        }
+                    }
+                    let inner = self.parse_alt(depth + 1)?;
+                    if self.next() != Some(')') {
+                        return None;
+                    }
+                    (BranchAtom::Props(inner), true, false)
+                }
+                '[' => {
+                    let props = self.parse_char_class()?;
+                    (BranchAtom::Props(props), true, false)
+                }
+                '*' | '+' | '?' | '{' | '}' | ']' => return None,
+                literal => {
+                    self.next();
+                    let props = if literal.is_whitespace() {
+                        EdgeProps::MAY_WS
+                    } else {
+                        EdgeProps::NON_WS
+                    };
+                    (BranchAtom::Props(props), true, false)
+                }
+            };
+
+            let atom = if quantifiable {
+                self.apply_quantifier(atom, is_dot)?
+            } else {
+                atom
+            };
+            atoms.push(atom);
+        }
+
+        // Strip outer anchors and nullable `.*` wildcards at branch edges.
+        let mut slice = atoms.as_slice();
+        while matches!(
+            slice.first(),
+            Some(BranchAtom::Anchor | BranchAtom::DotStar)
+        ) {
+            slice = &slice[1..];
+        }
+        while matches!(slice.last(), Some(BranchAtom::Anchor | BranchAtom::DotStar)) {
+            slice = &slice[..slice.len() - 1];
+        }
+        if slice.is_empty() {
+            return Some(EdgeProps::EMPTY);
+        }
+
+        let mut acc = EdgeProps::EMPTY;
+        for atom in slice {
+            let props = match *atom {
+                BranchAtom::Anchor => return None,
+                BranchAtom::DotStar => EdgeProps {
+                    nullable: true,
+                    may_start_ws: true,
+                    may_end_ws: true,
+                },
+                BranchAtom::Props(props) => props,
+            };
+            acc = acc.concat(props);
+        }
+        Some(acc)
+    }
+
+    fn apply_quantifier(&mut self, atom: BranchAtom, is_dot: bool) -> Option<BranchAtom> {
+        let BranchAtom::Props(mut props) = atom else {
+            return Some(atom);
+        };
+        let quantifier = match self.peek() {
+            Some('*') => {
+                self.next();
+                if self.peek() == Some('?') {
+                    self.next();
+                }
+                if is_dot {
+                    return Some(BranchAtom::DotStar);
+                }
+                props.nullable = true;
+                true
+            }
+            Some('?') => {
+                self.next();
+                if self.peek() == Some('?') {
+                    self.next();
+                }
+                props.nullable = true;
+                true
+            }
+            Some('+') => {
+                self.next();
+                if self.peek() == Some('?') {
+                    self.next();
+                }
+                true
+            }
+            Some('{') => {
+                let (min, max) = self.parse_brace_quantifier()?;
+                if self.peek() == Some('?') {
+                    self.next();
+                }
+                if max == Some(0) {
+                    props = EdgeProps::EMPTY;
+                } else if min == 0 {
+                    props.nullable = true;
+                }
+                true
+            }
+            _ => false,
+        };
+        if quantifier && matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+            return None;
+        }
+        Some(BranchAtom::Props(props))
+    }
+
+    fn parse_brace_quantifier(&mut self) -> Option<(usize, Option<usize>)> {
+        if self.next() != Some('{') {
+            return None;
+        }
+        let min = self.parse_digits()?;
+        match self.next()? {
+            '}' => Some((min, Some(min))),
+            ',' => {
+                if self.peek() == Some('}') {
+                    self.next();
+                    Some((min, None))
+                } else {
+                    let max = self.parse_digits()?;
+                    if self.next() != Some('}') || max < min {
+                        return None;
+                    }
+                    Some((min, Some(max)))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_digits(&mut self) -> Option<usize> {
+        let start = self.rest;
+        let mut len = 0;
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_digit() {
+                self.next();
+                len += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        start[..len].parse::<usize>().ok()
+    }
+
+    fn parse_char_class(&mut self) -> Option<EdgeProps> {
+        if self.next() != Some('[') {
+            return None;
+        }
+        let negated = if self.peek() == Some('^') {
+            self.next();
+            true
+        } else {
+            false
+        };
+        let mut may_ws = negated;
+        let mut first = true;
+        let mut prev_literal: Option<char> = None;
+        loop {
+            let ch = self.next()?;
+            if ch == ']' && !first {
+                break;
+            }
+            first = false;
+            match ch {
+                '[' if self.peek() == Some(':') => {
+                    self.next();
+                    let end = self.rest.find(":]")?;
+                    let name = &self.rest[..end];
+                    self.rest = &self.rest[end + 2..];
+                    let non_ws_class = matches!(
+                        name,
+                        "alnum"
+                            | "alpha"
+                            | "digit"
+                            | "graph"
+                            | "lower"
+                            | "punct"
+                            | "upper"
+                            | "word"
+                            | "xdigit"
+                    );
+                    if !non_ws_class {
+                        may_ws = true;
+                    }
+                    prev_literal = None;
+                }
+                '[' => {
+                    // Nested character class or set intersection: fail conservatively.
+                    may_ws = true;
+                    prev_literal = None;
+                }
+                '\\' => {
+                    let escaped = self.next()?;
+                    match escaped {
+                        'S' | 'w' | 'd' => {
+                            prev_literal = None;
+                        }
+                        's' | 'W' | 'D' | 't' | 'r' | 'n' | 'v' | 'f' => {
+                            may_ws = true;
+                            prev_literal = None;
+                        }
+                        ch if r"\\.^$|?*+()[]{}-#&~/".contains(ch) => {
+                            prev_literal = Some(ch);
+                        }
+                        _ => {
+                            may_ws = true;
+                            prev_literal = None;
+                        }
+                    }
+                }
+                '-' if prev_literal.is_some() && self.peek() != Some(']') => {
+                    let start = prev_literal?;
+                    let end = match self.next()? {
+                        '\\' => {
+                            let escaped = self.next()?;
+                            if r"\\.^$|?*+()[]{}-#&~/".contains(escaped) {
+                                escaped
+                            } else {
+                                may_ws = true;
+                                prev_literal = None;
+                                continue;
+                            }
+                        }
+                        end => end,
+                    };
+                    if range_may_match_whitespace(start, end) {
+                        may_ws = true;
+                    }
+                    prev_literal = None;
+                }
+                literal => {
+                    if literal.is_whitespace() {
+                        may_ws = true;
+                    }
+                    prev_literal = Some(literal);
+                }
+            }
+        }
+        Some(EdgeProps {
+            nullable: false,
+            may_start_ws: may_ws,
+            may_end_ws: may_ws,
+        })
+    }
+}
+
+fn range_may_match_whitespace(start: char, end: char) -> bool {
+    if start > end || start.is_whitespace() || end.is_whitespace() {
         return true;
     }
-    let mut chars = body.chars();
-    let mut first = None;
-    let mut last = false;
-    let mut atoms = 0;
-    while let Some(ch) = chars.next() {
-        let literal = match ch {
-            '\\' => match chars.next() {
-                Some(ch) if r"\\.^$|?*+()[]{}-#&~".contains(ch) => true,
-                Some('s' | 'S' | 't' | 'r' | 'n' | 'w' | 'W' | 'd' | 'D' | 'b' | 'B') => false,
-                _ => return false,
-            },
-            '|' | '(' | ')' | '[' | ']' | '{' | '}' => return false,
-            '.' | '^' | '$' | '+' => false,
-            '?' | '*' if atoms == 1 => return false,
-            '?' | '*' => false,
-            literal => !literal.is_whitespace(),
-        };
-        first.get_or_insert(literal);
-        atoms += 1;
-        last = literal;
-    }
-    first == Some(true) && last
+    let ascii_ws = ['\t', '\n', '\x0b', '\x0c', '\r', ' '];
+    ascii_ws.iter().any(|&ws| start <= ws && ws <= end) || end > '\x7f'
 }
 
 // Translate a regex consisting of literal segments, anchors and .*, over single-line names.
@@ -443,5 +810,53 @@ mod tests {
             );
         }
         assert!(trim_safe_command_selector(r"^git\s+push.*$"));
+    }
+
+    #[test]
+    fn balanced_groups_alternations_classes_and_quantifiers_migrate_when_edges_are_non_whitespace()
+    -> Result<()> {
+        for safe in [
+            "^git (push|force-push)",
+            "^git (push|force-push)$",
+            "^(?:git|hg) (push|force-push)$",
+            "^rm -[rf]+",
+            "^rm -[rf]{1,2}$",
+            "^rm -[rf]{0,2}$",
+            r"^git\s+(push|force-push)\b",
+            "^git push|^rm -[rf]+",
+            "^[a-z]+ --flag$",
+        ] {
+            assert!(trim_safe_command_selector(safe), "expected safe: {safe}");
+            let mut legacy = Table::new();
+            let rule = Table::from_iter([
+                ("target".into(), Toml::from("command")),
+                ("selector".into(), Toml::from(safe)),
+                ("permission".into(), Toml::from("deny")),
+            ]);
+            legacy.insert("rules".into(), Toml::Array(vec![Toml::Table(rule)]));
+            let mut policy = Table::new();
+            merge_legacy(Path::new("config.yaml"), &mut policy, Toml::Table(legacy))?;
+            assert_eq!(
+                policy["deny"],
+                Toml::Array(vec![Toml::from(format!("Bash(re:{safe})"))])
+            );
+        }
+
+        for unsafe_sel in [
+            "^git (push|pull )$",
+            "^( git|hg) push$",
+            "^git (push|force-push)?$",
+            "^rm [rf]{0,2}$",
+            "^rm -[r f]+$",
+            "^[^a]git$",
+            "^git .+$",
+            "^git .*$",
+        ] {
+            assert!(
+                !trim_safe_command_selector(unsafe_sel),
+                "expected unsafe: {unsafe_sel}"
+            );
+        }
+        Ok(())
     }
 }

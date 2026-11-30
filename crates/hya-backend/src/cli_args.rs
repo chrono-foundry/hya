@@ -192,7 +192,9 @@ pub(crate) fn validate_flag_caps(cli: &Cli, label: &str, caps: FlagCaps) -> anyh
         anyhow::bail!("--db does not apply to `{label}`");
     }
     if !caps.trust && cli.trust.is_some() {
-        anyhow::bail!("--trust does not apply to `{label}` (use `hya trust` to set the Project decision)");
+        anyhow::bail!(
+            "--trust does not apply to `{label}` (use `hya trust` to set the Project decision)"
+        );
     }
     Ok(())
 }

@@ -90,7 +90,7 @@ impl SessionEngine {
         let (_, recorded) = self.recorded_permission_mode(session).await?;
         if !matches!(
             recorded.as_deref(),
-            Some("yolo" | "bypass" | "accept_edits")
+            Some("yolo" | "bypass" | "accept_edits" | "dont_ask")
         ) {
             return Ok(None);
         }
@@ -99,7 +99,12 @@ impl SessionEngine {
         let model = plane.invocation_model();
         if !matches!(
             model,
-            Some(PermissionModel::Bypass | PermissionModel::Danger | PermissionModel::AcceptEdits)
+            Some(
+                PermissionModel::Bypass
+                    | PermissionModel::Danger
+                    | PermissionModel::AcceptEdits
+                    | PermissionModel::DontAsk
+            )
         ) {
             return Ok(None);
         }
@@ -122,7 +127,13 @@ impl SessionEngine {
             {
                 Mode::Allow
             }
-            None if model == Some(PermissionModel::Bypass) => Mode::Deny,
+            None if matches!(
+                model,
+                Some(PermissionModel::Bypass | PermissionModel::DontAsk)
+            ) =>
+            {
+                Mode::Deny
+            }
             None => Mode::Ask,
         };
         Ok(match outcome {

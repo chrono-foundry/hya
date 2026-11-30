@@ -104,6 +104,7 @@ flowchart TD
     let provider = ProviderRouter::new().with(Arc::new(PausedStage(entered.clone())));
     let mut agent = agent_with_model("fake/model", None);
     agent.workdir = directory.clone();
+    let config_dir = directory.join(".test-config");
     let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         ProviderRouter::new(),
@@ -112,7 +113,7 @@ flowchart TD
         Vec::new(),
         (
             InvocationPolicy::default(),
-            crate::support::settings(&["hya/workflow"]),
+            crate::support::settings_with_trusted_dir(&["hya/workflow"], &config_dir, &directory),
         ),
     )
     .await

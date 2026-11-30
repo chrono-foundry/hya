@@ -240,17 +240,6 @@ async fn exec_entry(
     }
 }
 
-/// Ensure a Project for `workdir`.
-pub(crate) async fn ensure_project_for_workdir(
-    store: &SessionStore,
-    workdir: &std::path::Path,
-) -> anyhow::Result<hya_proto::ProjectId> {
-    let (project, _created) = store
-        .ensure_project_for_path(&workdir.to_string_lossy())
-        .await
-        .context("ensure project for the working directory")?;
-    Ok(project.id)
-}
 #[allow(clippy::too_many_arguments)]
 async fn cmd_exec(
     prompt: String,

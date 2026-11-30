@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 
 fn run(home: &Path, args: &[&str]) -> anyhow::Result<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_hya"))
+    Ok(Command::new(crate::common::hya_bin())
         .current_dir(home)
         .env_clear()
         .env("HYA_HOME", home)

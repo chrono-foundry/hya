@@ -412,7 +412,12 @@ pub fn effective_permission_spec(
     let mut project_mode = None;
     let mut bypass_ignores_deny = None;
     for root in project_roots {
-        if let Some(project) = file.projects.get(&project_key(root)?) {
+        let project = file.projects.get(&project_key(root)?);
+        let root_bypass_ignores_deny = project
+            .and_then(|project| project.bypass_ignores_deny)
+            .unwrap_or(spec.bypass_ignores_deny);
+        bypass_ignores_deny = Some(bypass_ignores_deny.unwrap_or(true) && root_bypass_ignores_deny);
+        if let Some(project) = project {
             if let Some(mode) = project.default_mode {
                 project_mode = Some(project_mode.map_or(mode, |previous| {
                     if mode_rank(mode) < mode_rank(previous) {
@@ -421,9 +426,6 @@ pub fn effective_permission_spec(
                         previous
                     }
                 }));
-            }
-            if let Some(value) = project.bypass_ignores_deny {
-                bypass_ignores_deny = Some(bypass_ignores_deny.unwrap_or(true) && value);
             }
             spec.deny.extend_from_slice(&project.deny);
             spec.ask.extend_from_slice(&project.ask);
@@ -981,6 +983,50 @@ mod tests {
         assert_eq!(
             permissions_path_from_report(&config, &report),
             profiles.join("security/policy.toml")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_root_bypass_ignores_deny_uses_strictest_root() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let permissive = dir.path().join("permissive");
+        let inherited = dir.path().join("inherited");
+        let unlisted = dir.path().join("unlisted");
+        let explicit_false = dir.path().join("explicit-false");
+        let path = dir.path().join("permissions.toml");
+        let permissive_key = project_key(&permissive)?;
+        let inherited_key = project_key(&inherited)?;
+        let explicit_false_key = project_key(&explicit_false)?;
+        fs::write(
+            &path,
+            format!(
+                "schema_version = 1\nbypass_ignores_deny = false\n\
+                 [projects.{permissive_key:?}]\nbypass_ignores_deny = true\n\
+                 [projects.{inherited_key:?}]\ntrust = 'all'\n\
+                 [projects.{explicit_false_key:?}]\nbypass_ignores_deny = false\n"
+            ),
+        )?;
+        let file = parse(&fs::read_to_string(&path)?)?;
+
+        assert!(
+            effective_permission_spec(&file, None, std::slice::from_ref(&permissive), None)?
+                .bypass_ignores_deny
+        );
+        // A root inheriting global `false` wins over a sibling setting `true`.
+        assert!(
+            !effective_permission_spec(&file, None, &[permissive.clone(), inherited], None)?
+                .bypass_ignores_deny
+        );
+        // A root absent from `projects` also inherits global `false`.
+        assert!(
+            !effective_permission_spec(&file, None, &[permissive.clone(), unlisted], None)?
+                .bypass_ignores_deny
+        );
+        // Explicit `false` also wins over `true`.
+        assert!(
+            !effective_permission_spec(&file, None, &[permissive, explicit_false], None)?
+                .bypass_ignores_deny
         );
         Ok(())
     }

@@ -539,9 +539,13 @@ impl EffectiveConfigReport {
             ensure!(
                 !matches!(
                     preset.default_mode,
-                    Some(hya_tool::PermissionModel::Bypass | hya_tool::PermissionModel::Danger)
-                ),
-                "shared project configuration cannot select profile {:?} with a bypass permission preset",
+                    Some(
+                        hya_tool::PermissionModel::Allow
+                            | hya_tool::PermissionModel::Bypass
+                            | hya_tool::PermissionModel::Danger
+                    )
+                ) && preset.bypass_ignores_deny != Some(true),
+                "shared project configuration cannot select profile {:?} with an allow or bypass permission preset",
                 self.settings.active_profile()
             );
         }
@@ -550,13 +554,17 @@ impl EffectiveConfigReport {
 
     /// Check effective permission rules and MCP declarations without starting services.
     pub fn validate(&self, config_file: &Path) -> anyhow::Result<()> {
-        super::PermissionsStore::with_preset(
-            super::permissions_path_from_report(config_file, self),
-            self.settings.file.permission_preset.clone(),
-        )
-        .and_then(|_| super::file::resolve_mcp(&self.settings.file))
-        .with_context(|| format!("validate effective config for {}", config_file.display()))?;
-        Ok(())
+        let run = || -> anyhow::Result<()> {
+            let path = super::permissions_file::path_for_config(config_file)?;
+            let store = super::PermissionsStore::with_preset(
+                path,
+                self.settings.file.permission_preset.clone(),
+            )?;
+            self.validate_project_permission_preset(&store.snapshot())?;
+            super::file::resolve_mcp(&self.settings.file)?;
+            Ok(())
+        };
+        run().with_context(|| format!("validate effective config for {}", config_file.display()))
     }
 
     /// Apply CLI settings and record their origin in the display report.
@@ -638,4 +646,84 @@ pub(super) fn user_file_path(
     anchor
         .parent()
         .map_or_else(|| PathBuf::from(configured), |dir| dir.join(configured))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_project_profile_blocks_allow_and_bypass_ignores_deny_presets() -> anyhow::Result<()> {
+        let _env = crate::test_env::StableEnvGuard::new();
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let profiles = dir.path().join("profiles");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&profiles)?;
+        std::fs::create_dir_all(project.join(".hya"))?;
+        std::fs::write(&config, "schema_version = 3\n")?;
+        std::fs::write(
+            dir.path().join("permissions.toml"),
+            "schema_version = 1\n\
+             [presets.auto]\ndefault_mode = 'allow'\n\
+             [presets.override_deny]\ndefault_mode = 'default'\nbypass_ignores_deny = true\n\
+             [presets.safe]\ndefault_mode = 'plan'\n",
+        )?;
+        std::fs::write(profiles.join("auto.toml"), "permission_preset = 'auto'\n")?;
+        std::fs::write(
+            profiles.join("override.toml"),
+            "permission_preset = 'override_deny'\n",
+        )?;
+        std::fs::write(profiles.join("safe.toml"), "permission_preset = 'safe'\n")?;
+
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'auto'\n")?;
+        let Err(err) = load_effective_config(&config, std::slice::from_ref(&project)) else {
+            panic!("auto permission preset must be rejected");
+        };
+        assert!(
+            format!("{err:#}").contains("allow or bypass permission preset"),
+            "{err:#}"
+        );
+
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'override'\n")?;
+        let Err(err) = load_effective_config(&config, std::slice::from_ref(&project)) else {
+            panic!("override permission preset must be rejected");
+        };
+        assert!(
+            format!("{err:#}").contains("allow or bypass permission preset"),
+            "{err:#}"
+        );
+
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'safe'\n")?;
+        let report = load_effective_config(&config, std::slice::from_ref(&project))?;
+        report.validate(&config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn validate_ignores_permissions_file_from_project_selected_profile() -> anyhow::Result<()> {
+        let _env = crate::test_env::StableEnvGuard::new();
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let profiles = dir.path().join("profiles");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&profiles)?;
+        std::fs::create_dir_all(project.join(".hya"))?;
+        std::fs::write(&config, "schema_version = 3\n")?;
+        std::fs::write(
+            dir.path().join("permissions.toml"),
+            "schema_version = 1\n[presets.review]\ndefault_mode = 'plan'\n",
+        )?;
+        // A corrupt alternate permissions file referenced only by a project-selected profile.
+        std::fs::write(profiles.join("bad-permissions.toml"), "not valid toml [[!")?;
+        std::fs::write(
+            profiles.join("review.toml"),
+            "permissions_file = 'bad-permissions.toml'\npermission_preset = 'review'\n",
+        )?;
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'review'\n")?;
+
+        let report = load_effective_config(&config, std::slice::from_ref(&project))?;
+        report.validate(&config)?;
+        Ok(())
+    }
 }

@@ -174,7 +174,7 @@ impl PermissionRequests {
         message: Option<String>,
         control: Option<&dyn crate::PermissionsControl>,
     ) -> Result<bool, V2Error> {
-        let (entry, grant) = {
+        let pending_grant = {
             let mut pending = self.inner.lock().await;
             let Some(entry) = pending.get(id) else {
                 return Ok(false);
@@ -182,11 +182,15 @@ impl PermissionRequests {
             if entry.session != Some(session) {
                 return Ok(false);
             }
-            let grant = if matches!(reply, PermissionReply::Always)
+            if entry.reply.is_closed() {
+                pending.remove(id);
+                return Ok(false);
+            }
+            if matches!(reply, PermissionReply::Always)
                 && control.is_some()
-                && !entry.reply.is_closed()
                 && let Some((project, pattern)) = saved_row(&entry.remember)
             {
+                validate_savable_grant(&entry.action, &pattern)?;
                 let root = if project == super::saved_permission::GLOBAL_PROJECT {
                     None
                 } else {
@@ -221,11 +225,30 @@ impl PermissionRequests {
                         .ok_or_else(|| V2Error::internal("project has no roots"))?;
                     Some(std::path::PathBuf::from(root))
                 };
-                Some((root, pattern))
+                Some((root, entry.action.clone(), pattern))
             } else {
                 None
-            };
-            (pending.remove(id), grant)
+            }
+        };
+        if let Some((root, action, pattern)) = pending_grant
+            && let Some(control) = control
+        {
+            control
+                .add_grant(root.as_deref(), action, &pattern)
+                .await
+                .map_err(|error| {
+                    V2Error::invalid_argument(format!("could not save grant: {error}"))
+                })?;
+        }
+        let entry = {
+            let mut pending = self.inner.lock().await;
+            if pending
+                .get(id)
+                .is_none_or(|entry| entry.session != Some(session))
+            {
+                return Ok(false);
+            }
+            pending.remove(id)
         };
         let Some(entry) = entry else {
             return Ok(false);
@@ -239,18 +262,7 @@ impl PermissionRequests {
             return Ok(false);
         }
         self.publish_resolved(Some(session), id);
-        if let Some((root, pattern)) = grant
-            && let Some(control) = control
-        {
-            control
-                .add_grant(root.as_deref(), entry.action.clone(), &pattern)
-                .await
-                .map_err(|error| {
-                    V2Error::invalid_argument(format!(
-                        "allowed once; could not save grant: {error}"
-                    ))
-                })?;
-        } else if control.is_none() && matches!(reply, PermissionReply::Always) {
+        if control.is_none() && matches!(reply, PermissionReply::Always) {
             self.saved
                 .remember(id, entry.action.clone(), &entry.remember)
                 .await?;
@@ -540,6 +552,31 @@ fn input_mentions_resource(input: &Value, resource: &str) -> bool {
     }
 }
 
+fn validate_savable_grant(action: &Action, pattern: &str) -> Result<(), V2Error> {
+    let subject = if *action == Action::ExternalDirectory {
+        pattern.strip_suffix("/*").unwrap_or(pattern)
+    } else {
+        pattern
+    };
+    if (subject.is_empty() && *action != Action::ExternalDirectory)
+        || subject.contains('*')
+        || subject.trim() != subject
+        || (*action == Action::Bash && subject.starts_with("re:"))
+        || (*action == Action::WebFetch && subject.starts_with("domain:"))
+    {
+        return Err(V2Error::invalid_argument(
+            "this subject cannot be saved as an exact permission rule; choose Allow Once",
+        ));
+    }
+    let rule = hya_tool::format_rule_for_grant(action.clone(), pattern);
+    hya_tool::ParsedRule::parse(&rule).map_err(|error| {
+        V2Error::invalid_argument(format!(
+            "this subject cannot be saved as a permission rule; choose Allow Once ({error})"
+        ))
+    })?;
+    Ok(())
+}
+
 fn decision(reply: PermissionReply, message: Option<String>) -> Decision {
     match reply {
         PermissionReply::Once => Decision::AllowOnce,
@@ -675,6 +712,164 @@ mod tests {
         let pending = requests.inner.lock().await;
         assert!(pending.contains_key("other"));
         assert!(pending.contains_key("legacy"));
+        Ok(())
+    }
+
+    struct StubPermissionsControl {
+        fail_save: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::PermissionsControl for StubPermissionsControl {
+        fn get_project_trust(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<crate::ProjectTrustView, String> {
+            Err("unused".into())
+        }
+
+        async fn set_project_trust(
+            &self,
+            _path: &std::path::Path,
+            _trust: hya_tool::ProjectTrust,
+        ) -> Result<std::path::PathBuf, String> {
+            Err("unused".into())
+        }
+
+        fn list_rules(&self) -> Result<Vec<crate::StoredRuleView>, String> {
+            Ok(Vec::new())
+        }
+
+        async fn add_grant(
+            &self,
+            _project_root: Option<&std::path::Path>,
+            _action: Action,
+            _pattern: &str,
+        ) -> Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_save {
+                Err("disk full".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn delete_rule(&self, _id: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn always_allow_validates_and_saves_grant_before_resolving_ask()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SessionStore::connect_memory().await?;
+        let requests = PermissionRequests::new(store);
+        let session = SessionId::new();
+
+        // 1. Literal `*` (unsavable) must reject with 400 WITHOUT resolving or removing the ask.
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        requests.inner.lock().await.insert(
+            "wild".to_string(),
+            PendingPermission {
+                session: Some(session),
+                message_id: None,
+                call_id: None,
+                tool: None,
+                action: Action::Bash,
+                resource: Resource::Command("*".to_string()),
+                remember: RememberScope::LegacyAction,
+                reply: reply_tx,
+            },
+        );
+        let ok_control = StubPermissionsControl {
+            fail_save: false,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let Err(err) = requests
+            .reply(
+                session,
+                "wild",
+                PermissionReply::Always,
+                None,
+                Some(&ok_control),
+            )
+            .await
+        else {
+            panic!("unsavable wildcard grant must fail");
+        };
+        assert!(err.text().contains("cannot be saved"));
+        assert_eq!(
+            ok_control.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(requests.count().await, 1);
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // 2. Failing `add_grant` must also leave the ask pending so the caller can retry with Once.
+        let (reply_tx2, mut reply_rx2) = oneshot::channel();
+        requests.inner.lock().await.insert(
+            "exact".to_string(),
+            PendingPermission {
+                session: Some(session),
+                message_id: None,
+                call_id: None,
+                tool: None,
+                action: Action::Bash,
+                resource: Resource::Command("git status".to_string()),
+                remember: RememberScope::Exact(ExactSubject::new(
+                    PermissionTarget::Command,
+                    "git status",
+                )),
+                reply: reply_tx2,
+            },
+        );
+        let failing_control = StubPermissionsControl {
+            fail_save: true,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let Err(err) = requests
+            .reply(
+                session,
+                "exact",
+                PermissionReply::Always,
+                None,
+                Some(&failing_control),
+            )
+            .await
+        else {
+            panic!("failing add_grant must fail");
+        };
+        assert!(err.text().contains("disk full"));
+        assert_eq!(
+            failing_control
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(requests.inner.lock().await.contains_key("exact"));
+        assert!(matches!(
+            reply_rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Following up with AllowOnce resolves the still-pending ask cleanly.
+        assert!(
+            requests
+                .reply(
+                    session,
+                    "exact",
+                    PermissionReply::Once,
+                    None,
+                    Some(&failing_control),
+                )
+                .await
+                .map_err(|error| error.text().to_owned())?
+        );
+        assert!(matches!(reply_rx2.await?, Decision::AllowOnce));
         Ok(())
     }
 }

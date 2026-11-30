@@ -195,7 +195,14 @@ pub(crate) fn derive_plane(
     approver: Option<Arc<dyn PermissionInterceptor>>,
 ) -> PermissionPlane {
     match mode {
-        SessionPermissionMode::Yolo => process.with_invocation_model(PermissionModel::Danger),
+        SessionPermissionMode::Yolo => {
+            let model = if process.has_policy() {
+                PermissionModel::Bypass
+            } else {
+                PermissionModel::Danger
+            };
+            process.with_invocation_model(model)
+        }
         SessionPermissionMode::Policy(model) => process.with_invocation_model(*model),
         SessionPermissionMode::Manual | SessionPermissionMode::Bundle { .. } => {
             let plane = if matches!(
@@ -356,5 +363,48 @@ mod tests {
         assert_eq!(strict.invocation_model(), Some(PermissionModel::Strict));
         let manual = derive_plane(&strict, &SessionPermissionMode::Manual, None);
         assert_eq!(manual.invocation_model(), Some(PermissionModel::Strict));
+    }
+
+    #[test]
+    fn yolo_with_policy_maps_to_bypass_and_honors_deny_rules() {
+        let deny_policy = hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+            default_mode: PermissionModel::Default,
+            bypass_ignores_deny: false,
+            deny: vec!["Bash(rm -rf *)".into()],
+            ..hya_tool::PermissionRuleSpec::default()
+        })
+        .unwrap_or_else(|error| panic!("compile policy: {error}"));
+        let (base, _asks) = PermissionPlane::new(hya_tool::PermissionRules::default());
+        let plane = base.with_policy(deny_policy);
+
+        let yolo = derive_plane(&plane, &SessionPermissionMode::Yolo, None);
+        assert_eq!(yolo.invocation_model(), Some(PermissionModel::Bypass));
+        assert_eq!(
+            yolo.evaluate_invocation(&hya_tool::Invocation::command("bash", "rm -rf /"))
+                .mode,
+            hya_tool::Mode::Deny
+        );
+        assert_eq!(
+            yolo.evaluate_invocation(&hya_tool::Invocation::command("bash", "git status"))
+                .mode,
+            hya_tool::Mode::Allow
+        );
+
+        let ignore_deny_policy =
+            hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+                default_mode: PermissionModel::Default,
+                bypass_ignores_deny: true,
+                deny: vec!["Bash(rm -rf *)".into()],
+                ..hya_tool::PermissionRuleSpec::default()
+            })
+            .unwrap_or_else(|error| panic!("compile policy: {error}"));
+        let plane = base.with_policy(ignore_deny_policy);
+        let yolo = derive_plane(&plane, &SessionPermissionMode::Yolo, None);
+        assert_eq!(yolo.invocation_model(), Some(PermissionModel::Bypass));
+        assert_eq!(
+            yolo.evaluate_invocation(&hya_tool::Invocation::command("bash", "rm -rf /"))
+                .mode,
+            hya_tool::Mode::Allow
+        );
     }
 }

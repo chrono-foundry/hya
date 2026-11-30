@@ -782,6 +782,12 @@ impl PermissionPlane {
         plane
     }
 
+    /// Whether this plane is backed by a unified [`PermissionPolicy`].
+    #[must_use]
+    pub fn has_policy(&self) -> bool {
+        self.policy.is_some()
+    }
+
     fn current_policy(&self) -> Option<Arc<PermissionPolicy>> {
         self.policy.as_ref().map(|slot| {
             slot.read()
@@ -1023,7 +1029,7 @@ impl PermissionPlane {
             let decision =
                 policy.invocation_decision(model, invocation, self.permission_workdir.as_deref());
             let (action, resource) = invocation.permission();
-            self.enforce_policy_decision(decision.mode, action.clone(), resource.clone())
+            self.enforce_policy_decision(model, decision.mode, action.clone(), resource.clone())
                 .await?;
             let mut plane = self.authorized();
             plane.invoked_operation = invocation.operation();
@@ -1107,6 +1113,7 @@ impl PermissionPlane {
 
     async fn enforce_policy_decision(
         &self,
+        model: PermissionModel,
         mode: Mode,
         action: Action,
         resource: Resource,
@@ -1119,6 +1126,9 @@ impl PermissionPlane {
                 feedback: None,
             }),
             Mode::Ask => {
+                if self.approves_own(&action) && model != PermissionModel::DontAsk {
+                    return Ok(());
+                }
                 let remember = RememberScope::Scoped {
                     pattern: resource.pattern(),
                     scope: self.grant_scope(),
@@ -1171,7 +1181,12 @@ impl PermissionPlane {
                 },
             );
             return match explicit {
-                Some(Mode::Ask) if approved => Mode::Allow,
+                Some(Mode::Ask)
+                    if approved
+                        || (self.approves_own(action) && model != PermissionModel::DontAsk) =>
+                {
+                    Mode::Allow
+                }
                 Some(mode) => mode,
                 None if approved
                     || self.snapshot.grants(action.clone(), resource)
@@ -1231,11 +1246,14 @@ impl PermissionPlane {
     /// # Errors
     /// Returns [`PermissionError::Denied`] or [`PermissionError::Unavailable`].
     pub async fn assert(&self, action: Action, resource: Resource) -> Result<(), PermissionError> {
-        let managed = self.policy.is_some();
+        let policy = self.current_policy();
         let action = self.resource_action(action);
         let mode = self.resource_mode(&action, &resource).await;
-        if managed {
-            return self.enforce_policy_decision(mode, action, resource).await;
+        if let Some(policy) = policy {
+            let model = self.active_model(&policy);
+            return self
+                .enforce_policy_decision(model, mode, action, resource)
+                .await;
         }
         match mode {
             Mode::Allow => return Ok(()),
@@ -2090,5 +2108,88 @@ mod tests {
             plane.approving_own_call().semantic_identity_v1(),
             plane.semantic_identity_v1()
         );
+    }
+
+    #[tokio::test]
+    async fn own_call_with_policy_allows_asks_once_honors_deny_and_respects_dont_ask() {
+        let compiled = PermissionPolicy::compile(PermissionRuleSpec {
+            default_mode: PermissionModel::Default,
+            deny: vec!["Bash(rm -rf *)".into()],
+            ask: vec!["Bash(git push *)".into()],
+            ..PermissionRuleSpec::default()
+        })
+        .expect("compile policy");
+        let (base, mut rx) = PermissionPlane::new(PermissionRules::default());
+        let plane = base
+            .with_policy(compiled)
+            .with_interceptor(Arc::new(AlwaysInterceptor(Some(Decision::Reject {
+                feedback: None,
+            }))))
+            .approving_own_call();
+
+        // Fallback Ask and explicit Ask are allowed once ahead of interceptors for !cmd.
+        plane
+            .authorize(&Invocation::command("bash", "git status"))
+            .await
+            .expect("own bash fallback ask authorized");
+        plane
+            .authorize(&Invocation::command("bash", "git push origin main"))
+            .await
+            .expect("own bash explicit ask authorized");
+        plane
+            .assert(
+                Action::Bash,
+                Resource::Command("git push origin main".to_string()),
+            )
+            .await
+            .expect("own bash explicit ask asserted");
+        plane
+            .authorize(&Invocation::tool("write", Mode::Ask))
+            .await
+            .expect("own tool ask authorized");
+        assert!(rx.try_recv().is_err(), "own call must not prompt");
+
+        // Explicit Deny is still honored.
+        assert!(matches!(
+            plane
+                .authorize(&Invocation::command("bash", "rm -rf /"))
+                .await,
+            Err(PermissionError::Denied { .. })
+        ));
+        assert!(matches!(
+            plane
+                .assert(Action::Bash, Resource::Command("rm -rf /".to_string()))
+                .await,
+            Err(PermissionError::Denied { .. })
+        ));
+
+        // DontAsk still denies own calls.
+        let dont_ask = plane.with_invocation_model(PermissionModel::DontAsk);
+        assert!(matches!(
+            dont_ask
+                .authorize(&Invocation::command("bash", "git status"))
+                .await,
+            Err(PermissionError::Denied { .. })
+        ));
+
+        // ExternalDirectory is not auto-approved by approving_own_call.
+        let (ext_base, mut ext_rx) = PermissionPlane::new(PermissionRules::default());
+        let ext_plane = ext_base
+            .with_policy(
+                PermissionPolicy::compile(PermissionRuleSpec::default()).expect("compile policy"),
+            )
+            .approving_own_call();
+        let task = tokio::spawn(async move {
+            ext_plane
+                .assert(
+                    Action::ExternalDirectory,
+                    Resource::Path("/outside/*".into()),
+                )
+                .await
+        });
+        let req = ext_rx.recv().await.expect("external directory still asks");
+        assert_eq!(req.action, Action::ExternalDirectory);
+        req.reply.send(Decision::AllowOnce).expect("reply");
+        task.await.expect("join").expect("allowed once");
     }
 }

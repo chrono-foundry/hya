@@ -457,11 +457,9 @@ async fn update_session(
                 hya_engine::CoreError::Invalid(message) => V2Error::invalid_argument(message),
                 other => V2Error::from(other),
             })?;
-        if matches!(mode.as_str(), "yolo" | "bypass" | "accept_edits") {
-            st.permission_requests
-                .reevaluate_tree(&st.engine, root)
-                .await;
-        }
+        st.permission_requests
+            .reevaluate_tree(&st.engine, root)
+            .await;
     }
     match request.archived {
         Some(true) => {
