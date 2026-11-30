@@ -127,7 +127,6 @@ CONTRACT_EXACT_FILES = {
 RUST_ONLY_PREFIXES = (
     ".config/",
     "crates/",
-    "plugins/",
     "proto/",
     "scripts/",
     "tests/",

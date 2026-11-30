@@ -1500,7 +1500,6 @@ mod tests {
             "packages/hya-tui/package.json",
             "packages/hya-tui-web/package.json",
             "crates/hya-plugin-bun/adapter/package.json",
-            "plugins/disk-inspector/package.json",
         ] {
             let package: serde_json::Value = serde_json::from_str(&read_text(&root, path)?)?;
             ensure!(

@@ -17,7 +17,6 @@ hya/
 ├── proto/
 │   ├── hya/v2/              # Canonical hya.v2 Protobuf contract (15 services, 95 RPCs)
 │   └── hya/relay/v1/        # Blind relay rendezvous Protobuf contract
-├── plugins/                 # Standalone full-stack example plugins (e.g. disk-inspector)
 ├── public/                  # Static GitHub Pages root landing page (plain HTML/CSS/JS)
 ├── scripts/                 # Unified release installer (hya-install.sh), bundle-ci, & developer utilities
 ├── docs/                    # Documentation & Astro Starlight site (docs/site/)
