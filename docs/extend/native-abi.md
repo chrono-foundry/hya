@@ -284,14 +284,23 @@ The block may return `()` or `Result<(), E>` (where `E: Display`, via `IntoRegis
 | `SYMBOL_REGISTER_V2` (`hya_native_register_v2`) | `unsafe extern "C" fn(ctx: *const NativePluginContext, out: *mut NativeRegistrations, error_out: *mut Option<String>) -> i32` (`RegisterV2Fn`) | Populates `NativeRegistrations`. Returns `0` on success, `-1` on null pointer, or `1` with `error_out` populated on registration failure. |
 
 **Lockstep digest coverage (`abi_digest_v2()`):** The digest includes the ABI
-domain separator and major version, `rustc -V`, the full Cargo target triple,
-and the resolved versions and features of `tokio`, `tokio-util`,
-`serde_json`, `indexmap`, and `uuid`. It includes sizes and alignments for
-the ABI-crossing types and curated source bytes from the four boundary crates.
+domain separator, major version (`ABI_VERSION_V2`), independent contract
+version (`ABI_SEMVER`), `rustc -V`, the full Cargo target triple, and the
+resolved versions and features of `tokio`, `tokio-util`, `serde_json`,
+`indexmap`, and `uuid`. It includes sizes and alignments for the ABI-crossing
+types plus the normalized contract digest (`abi_contract_digest_v2()`), which
+strips comments, formatting whitespace, and `#[cfg(test)]` items from the
+curated ABI-crossing source files across the four boundary crates. Host-only
+modules (`hya-runtime-abi/src/scoped.rs`, `hya-tool/src/registry.rs`,
+`hya-tool/src/permission/policy.rs`, and `hya-provider/src/registry.rs`) are
+outside the ABI boundary so edits to host implementations, comments,
+formatting, or unit tests never invalidate `abi_digest_v2()`.
 `tokio/parking_lot` is forbidden because its process-local parking table
-cannot coordinate between two copies of Tokio. The build uses Cargo's
-resolved graph in the source workspace and the SDK. Cargo's isolated package
-verification uses the packaged lockfile and the SDK feature contract.
+cannot coordinate between two copies of Tokio, and the build script enforces
+exact adherence to the declared `SDK_FEATURES` set so unrelated workspace
+crates cannot silently drift cross-boundary dependency features. The build uses
+Cargo's resolved graph in the source workspace and the SDK. Cargo's isolated
+package verification uses the packaged lockfile and the SDK feature contract.
 
 **One Tokio feature set, without `parking_lot`:** the host and every bundle library link their own copy of `tokio`, and tokio objects cross the boundary (`HostEventBus::subscribe` receivers, `subscribe_transient_state` watch channels, `CancellationToken`s). With tokio's `parking_lot` feature a thread parks in a table global to its `parking_lot` copy, so one copy cannot wake a thread the other parked, and a contended channel hangs. The workspace therefore enables tokio's `full` set minus `parking_lot` (root `Cargo.toml`); a bundle built in the same Cargo invocation inherits that set and must not add `parking_lot`.
 
@@ -510,23 +519,41 @@ pub struct ExtensionPlanes {
 | **`HostError`** (`#[serde(tag = "type", content = "detail", rename_all = "snake_case")]`) | `NotFound(String)`, `Conflict(String)`, `StaleClaim(String)`, `InvalidInput(String)`, `PermissionDenied(String)`, `Unavailable(String)`, `Cancelled`, `Storage(String)`, `Internal(String)`. Converts bidirectionally with `hya_tool_error::ToolError`. |
 | **`AbiError`** | `InvalidBundleIdentity(String)`, `DisabledOrMissing { bundle, detail }`, `LoadFailed { bundle, detail }`, `MissingSymbol { bundle, symbol }`, `DigestMismatch { bundle }`, `RegistrationFailed { bundle, detail }`, `RuntimeBridge(String)`. |
 
-## ABI identity and source SDK
+## ABI identity, independent versioning, and source SDK
 
-The ABI digest covers the pinned compiler, full Cargo target triple, resolved
-versions and features of the cross-boundary dependencies, and the Rust source
-and layouts of the boundary. The Hya release version can advance independently.
-Native bundle registration can read the running release through
-`NativePluginContext::host_version() -> Option<&str>`. The loader supplies it
-at registration time.
+The Native Runtime ABI evolves on its own SemVer track (`abi_version` in
+`versions.toml` and `hya_runtime_abi::ABI_SEMVER`, currently `2.0.0`),
+decoupled from the `hya` host release version. The four ABI boundary crates
+(`hya-proto`, `hya-provider`, `hya-runtime-abi`, `hya-tool`) declare
+`version-reference = "abi"`.
+
+- **Contract lockfile (`abi-contract.lock`):** Records `abi_version`,
+  `abi_semver`, the pinned `rust-toolchain.toml` channel,
+  `abi_contract_digest` (the target-independent normalized digest of the ABI
+  boundary), and the 5 cross-boundary `abi_dependencies`.
+- **CI drift gate (`xtask check-abi`):** Fails CI if any change alters the ABI
+  contract surface, dependency versions/features, or Rust toolchain without an
+  intentional bump to `abi_version` (`versions.toml` + `ABI_SEMVER`) and a
+  matching `cargo run -p xtask -- update-abi-lock`. Ordinary `hya` host updates
+  that leave the ABI untouched keep the exact same `abi_digest` and reuse all
+  already-published native bundles without rebuilding.
+- **Host version access:** Native bundle registration can read the running host
+  release through `NativePluginContext::host_version() -> Option<&str>`.
 
 Run `hya abi info` for key-value lines or `hya abi info --json` for an object
-with string fields `hya_version`, `target`, `rustc`, `abi_digest` and
-`abi_id`, plus the integer `abi_version`. The digest is 64 lowercase hex
-characters. The ID is `v2-` followed by the first 16 characters of the digest.
-Use the full digest for compatibility checks.
+with string fields `hya_version`, `target`, `rustc`, `abi_semver`,
+`abi_contract_digest`, `abi_digest`, and `abi_id`, plus the integer
+`abi_version`. The packaged `abi-manifest-<target>.json` and the manifest
+inside `hya-abi-sdk-<abi_id>-<target>.tar.gz` omit `hya_version` so the SDK
+archive is byte-identical across host releases sharing the same ABI. Both
+digests are 64 lowercase hex characters; `abi_id` is `v2-` followed by the
+first 16 characters of `abi_digest`. Use the full `abi_digest` for binary
+compatibility checks.
 
 ```sh
 hya abi info --json
+cargo run --locked -p xtask -- check-abi
+cargo run --locked -p xtask -- update-abi-lock
 cargo run --locked -p xtask -- package-abi-sdk --out dist
 ```
 

@@ -1,6 +1,7 @@
 //! Repository automation for a workspace checkout. Run
 //! `cargo run -p xtask -- --help` to list the available tasks.
 
+mod abi_lock;
 mod boundary;
 mod gen_api;
 mod gen_plugin;
@@ -24,6 +25,8 @@ const TASKS: &[(&str, Task)] = &[
     ("startup-bench", startup_bench::run),
     ("lifecycle-bench", lifecycle_bench::run),
     ("matrix-check", matrix_check::run),
+    ("check-abi", abi_lock::run_check),
+    ("update-abi-lock", abi_lock::run_update),
     ("package-abi-sdk", package_abi_sdk::run),
     ("package-bundle", package_bundle::run),
     ("generate-profiles", profiles::run),

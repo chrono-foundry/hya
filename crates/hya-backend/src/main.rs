@@ -709,7 +709,8 @@ fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow:
 
 fn print_abi_info(json: bool) -> anyhow::Result<()> {
     use hya_runtime_abi::{
-        ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_digest_v2_hex, abi_id_v2,
+        ABI_SEMVER, ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_contract_digest_v2_hex,
+        abi_digest_v2_hex, abi_id_v2,
     };
 
     let info = serde_json::json!({
@@ -717,6 +718,8 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
         "target": TARGET_TRIPLE,
         "rustc": RUSTC_VERSION,
         "abi_version": ABI_VERSION_V2,
+        "abi_semver": ABI_SEMVER,
+        "abi_contract_digest": abi_contract_digest_v2_hex(),
         "abi_digest": abi_digest_v2_hex(),
         "abi_id": abi_id_v2(),
     });

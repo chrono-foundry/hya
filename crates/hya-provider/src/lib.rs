@@ -18,9 +18,11 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+/// Wire-level model cost and compatibility metadata crossing Native ABI v2.
+pub mod compat;
 /// Embedded and synced model catalog metadata.
 pub mod registry;
-pub use registry::{MaxTokensField, ModelCompat, ModelCost, ReasoningField};
+pub use compat::{MaxTokensField, ModelCompat, ModelCost, ReasoningField};
 
 /// Immutable startup model catalog and provider resolution metadata.
 pub mod catalog;
@@ -82,8 +84,8 @@ pub use router::ProviderRouter;
 pub use secrecy::{ExposeSecret, SecretString};
 pub use wire::invalid_tool_arguments;
 
-/// SHA-256 of the source files that define the provider types crossing the
-/// Native ABI (`lib.rs`, `kinds.rs`, `oauth.rs`, `catalog_discovery.rs`, `registry.rs`),
+/// SHA-256 of the normalized source files that define the provider types crossing the
+/// Native ABI (`lib.rs`, `kinds.rs`, `oauth.rs`, `catalog_discovery.rs`, `compat.rs`),
 /// computed at build time; a contract change changes the ABI digest.
 pub const NATIVE_ABI_DIGEST: [u8; 32] = include!(concat!(env!("OUT_DIR"), "/native_abi_digest.rs"));
 

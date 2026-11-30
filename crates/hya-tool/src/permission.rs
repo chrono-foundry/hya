@@ -645,6 +645,44 @@ pub trait PermissionInterceptor: Send + Sync {
     ) -> Option<Decision>;
 }
 
+/// Opaque policy engine boundary backing [`PermissionPlane`].
+///
+/// Keeping concrete rule-compilation and matching logic behind this trait
+/// object isolates `permission/policy.rs` from the Native ABI v2 type layout
+/// and digest.
+pub(crate) trait PolicyEvaluator: Send + Sync {
+    fn default_mode(&self) -> PermissionModel;
+    fn invocation_decision(
+        &self,
+        model: PermissionModel,
+        invocation: &Invocation,
+        workdir: Option<&std::path::Path>,
+    ) -> InvocationDecision;
+    fn resource_rule(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+        workdir: Option<&std::path::Path>,
+    ) -> Option<Mode>;
+    fn resource_fallback(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+    ) -> Mode;
+    fn combined_resource(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+        invocation: Option<&Invocation>,
+        workdir: Option<&std::path::Path>,
+    ) -> Mode;
+    fn semantic_spec_json(&self) -> Option<Vec<u8>>;
+    fn additional_directories(&self) -> &[PathBuf];
+}
+
 /// Session-scoped permission state: rules, grants, policy, interceptor, and ask channel.
 #[derive(Clone)]
 pub struct PermissionPlane {
@@ -652,10 +690,10 @@ pub struct PermissionPlane {
     /// Remembered plane-wide "allow always" grants (never configured rules).
     persistent: Arc<Mutex<PermissionRules>>,
     invocation_policy: Option<Arc<InvocationPolicy>>,
-    policy: Option<Arc<RwLock<Arc<PermissionPolicy>>>>,
+    policy: Option<Arc<RwLock<Arc<dyn PolicyEvaluator>>>>,
     policy_model: Option<PermissionModel>,
     permission_workdir: Option<PathBuf>,
-    approved_resource: Option<(Arc<PermissionPolicy>, Action, Resource)>,
+    approved_resource: Option<(Arc<dyn PolicyEvaluator>, Action, Resource)>,
     invoked_operation: Option<Action>,
     native_grants: Arc<Mutex<HashSet<ExactSubject>>>,
     /// Allow-always rules remembered for one Project or one session, shared
@@ -749,11 +787,9 @@ impl PermissionPlane {
         (plane, rx)
     }
 
-    /// Derive an isolated policy slot for one Project while retaining the ask channel.
-    #[must_use]
-    pub fn with_policy(&self, policy: PermissionPolicy) -> Self {
+    pub(crate) fn with_policy_evaluator(&self, policy: Arc<dyn PolicyEvaluator>) -> Self {
         let mut plane = self.clone();
-        plane.policy = Some(Arc::new(RwLock::new(Arc::new(policy))));
+        plane.policy = Some(Arc::new(RwLock::new(policy)));
         plane.policy_model = None;
         plane.approved_resource = None;
         plane.invoked_operation = None;
@@ -761,17 +797,13 @@ impl PermissionPlane {
         plane
     }
 
-    /// Publish a compiled policy to this Project's slot and its derived planes.
-    ///
-    /// # Panics
-    /// Panics if this plane has no policy slot. Install one with [`Self::with_policy`].
-    pub fn replace_policy(&self, policy: PermissionPolicy) {
+    pub(crate) fn replace_policy_evaluator(&self, policy: Arc<dyn PolicyEvaluator>) {
         let Some(slot) = &self.policy else {
             panic!("install a permission policy before replacing it");
         };
         *slot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
     /// Set the workdir used to interpret relative path rules for a derived plane.
@@ -788,7 +820,7 @@ impl PermissionPlane {
         self.policy.is_some()
     }
 
-    fn current_policy(&self) -> Option<Arc<PermissionPolicy>> {
+    fn current_policy(&self) -> Option<Arc<dyn PolicyEvaluator>> {
         self.policy.as_ref().map(|slot| {
             slot.read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -796,7 +828,7 @@ impl PermissionPlane {
         })
     }
 
-    fn active_model(&self, policy: &PermissionPolicy) -> PermissionModel {
+    fn active_model(&self, policy: &dyn PolicyEvaluator) -> PermissionModel {
         self.policy_model.unwrap_or_else(|| policy.default_mode())
     }
 
@@ -805,7 +837,7 @@ impl PermissionPlane {
     pub fn evaluate_invocation(&self, invocation: &Invocation) -> InvocationDecision {
         if let Some(policy) = self.current_policy() {
             policy.invocation_decision(
-                self.active_model(&policy),
+                self.active_model(policy.as_ref()),
                 invocation,
                 self.permission_workdir.as_deref(),
             )
@@ -840,10 +872,11 @@ impl PermissionPlane {
         }
         if let Some(policy) = self.current_policy() {
             append_bytes(&mut bytes, b"hya.permission.project-policy/v1")?;
-            append_bytes(&mut bytes, &serde_json::to_vec(&policy.spec).ok()?)?;
-            append_permission_model(&mut bytes, self.active_model(&policy));
-            append_count(&mut bytes, policy.additional_directories.len())?;
-            for dir in &policy.additional_directories {
+            append_bytes(&mut bytes, &policy.semantic_spec_json()?)?;
+            append_permission_model(&mut bytes, self.active_model(policy.as_ref()));
+            let additional = policy.additional_directories();
+            append_count(&mut bytes, additional.len())?;
+            for dir in additional {
                 append_bytes(&mut bytes, dir.as_os_str().as_encoded_bytes())?;
             }
             append_bytes(
@@ -901,7 +934,7 @@ impl PermissionPlane {
     #[must_use]
     pub fn invocation_model(&self) -> Option<PermissionModel> {
         if let Some(policy) = self.current_policy() {
-            return Some(self.active_model(&policy));
+            return Some(self.active_model(policy.as_ref()));
         }
         self.invocation_policy.as_ref().map(|policy| policy.model)
     }
@@ -1025,7 +1058,7 @@ impl PermissionPlane {
     /// Returns [`PermissionError::Denied`] or [`PermissionError::Unavailable`].
     pub async fn authorize(&self, invocation: &Invocation) -> Result<Self, PermissionError> {
         if let Some(policy) = self.current_policy() {
-            let model = self.active_model(&policy);
+            let model = self.active_model(policy.as_ref());
             let decision =
                 policy.invocation_decision(model, invocation, self.permission_workdir.as_deref());
             let (action, resource) = invocation.permission();
@@ -1163,13 +1196,15 @@ impl PermissionPlane {
 
     async fn resource_mode(&self, action: &Action, resource: &Resource) -> Mode {
         if let Some(policy) = self.current_policy() {
-            let model = self.active_model(&policy);
+            let model = self.active_model(policy.as_ref());
             let explicit =
                 policy.resource_rule(model, action, resource, self.permission_workdir.as_deref());
             let approved = self.approved_resource.as_ref().is_some_and(
                 |(approved, approved_action, approved_resource)| {
-                    Arc::ptr_eq(approved, &policy)
-                        && approved_action == action
+                    std::ptr::addr_eq(
+                        Arc::as_ptr(approved).cast::<()>(),
+                        Arc::as_ptr(&policy).cast::<()>(),
+                    ) && approved_action == action
                         && (approved_resource == resource
                             || match (approved_resource, resource, &self.permission_workdir) {
                                 (Resource::Path(a), Resource::Path(b), Some(workdir)) => {
@@ -1250,7 +1285,7 @@ impl PermissionPlane {
         let action = self.resource_action(action);
         let mode = self.resource_mode(&action, &resource).await;
         if let Some(policy) = policy {
-            let model = self.active_model(&policy);
+            let model = self.active_model(policy.as_ref());
             return self
                 .enforce_policy_decision(model, mode, action, resource)
                 .await;
@@ -1305,7 +1340,7 @@ impl PermissionPlane {
     ) -> Result<(), PermissionError> {
         if let Some(policy) = self.current_policy() {
             let mode = policy.combined_resource(
-                self.active_model(&policy),
+                self.active_model(policy.as_ref()),
                 &action,
                 resource,
                 invocation,
