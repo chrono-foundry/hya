@@ -80,8 +80,11 @@ fn package(root: &Path, out: &Path) -> Result<PathBuf> {
     // Seed Cargo with the release's exact resolution and let it prune unrelated packages.
     fs::copy(root.join("Cargo.lock"), sdk.join("Cargo.lock"))?;
     let output = Command::new(env!("CARGO"))
+        .env("CARGO_TERM_COLOR", "never")
         .args([
             "tree",
+            "--color",
+            "never",
             "--offline",
             "--target",
             TARGET_TRIPLE,

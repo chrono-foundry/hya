@@ -298,9 +298,10 @@ pub async fn build(
     let tree = |command: &mut Command, manifest: &Path| {
         checked(
             command
+                .env("CARGO_TERM_COLOR", "never")
                 .args([
-                    "tree", "--locked", "--edges", "normal", "--prefix", "none", "--format",
-                    "{p}|{f}", "--target",
+                    "tree", "--color", "never", "--locked", "--edges", "normal", "--prefix",
+                    "none", "--format", "{p}|{f}", "--target",
                 ])
                 .arg(&target.target)
                 .arg("--manifest-path")

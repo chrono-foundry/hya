@@ -105,8 +105,11 @@ fn lock_field<'a>(entry: &'a str, prefix: &str) -> Option<&'a str> {
 fn resolve_dependencies(target: &str) -> io::Result<Vec<String>> {
     let cargo = env::var_os("CARGO").ok_or_else(|| io::Error::other("CARGO is not set"))?;
     let output = Command::new(cargo)
+        .env("CARGO_TERM_COLOR", "never")
         .args([
             "tree",
+            "--color",
+            "never",
             "--offline",
             "--target",
             target,
