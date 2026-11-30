@@ -46,8 +46,8 @@ hya [OPTIONS] [COMMAND]
 | `--transport <MODE>` | `auto` | Relay transport binding: `auto`, `grpc`, or `ws`. |
 | `--allow-host <HOST>` | Loopback only | Extra `Host` header name accepted by the server (repeatable, e.g. `--allow-host hya.lan`). |
 | `--resume [<ID>]` | — | Reopen a specific session ID in bare `hya`, or open the session picker when `<ID>` is omitted. |
-| `--trust <all\|limited>` | Saved Project decision, otherwise limited | Apply an in-process trust override for this invocation. |
-| `--yolo` | `false` | Auto-approve every tool and command without asking. |
+| `--trust <all\|limited>` | Saved Project decision, otherwise limited for headless use | Apply an in-process trust override for this invocation. |
+| `--yolo` | `false` | Select `bypass`. Skip prompts and honor explicit denials unless `bypass_ignores_deny` is enabled. |
 | `--bare` | `false` | Run with the empty built-in bundle set (`bundles.builtin` and `HYA_BUILTIN_BUNDLES` are ignored; conflicts with `--bundles`) across `hya`, `hya serve` (including `start`/`restart` and daemon auto-start), `hya exec`, `-p`, `hya loop`, `hya acp`, `hya agent list`, `hya bundle list`, `hya oauth`, `hya provider`, and `hya models`: loads zero built-in bundles (so their contributed commands, such as `hya workflow` and `hya loop`, and their provider kinds/OAuth flows do not exist), exposes the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`), uses the core's minimal `hya-bare` default agent (no enabled bundle declares `default_agent`), and retains `AGENTS.md`, disk skills, MCP, and user/project bundle/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to also skip external `AGENTS.md`, disk skills, MCP, and user/project plugins. |
 | `--bundles <SPEC>` | `HYA_BUILTIN_BUNDLES` or `config.toml` | Select which built-in first-party bundles (`bundles/builtin/`) are enabled for this run (conflicts with `--bare`). Propagates to auto-started daemons (`hya`, `hya acp`, `hya serve start\|restart`) and works across `serve`, `exec`, `-p`, `agent list`, `bundle list`, `oauth`, `provider`, `models`, and bundle-contributed CLI commands (`hya workflow`, `hya loop`). See **[Built-in bundle selection (`--bundles`)](#built-in-bundle-selection---bundles)** below for grammar, presets, and precedence. |
 | `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and their CLI/provider contributions, user/project plugins, disk skills, and `code-mode` sidecar) across runtime commands, `hya oauth`, and `hya models`. Can be combined with `--bare` or `--bundles`. |
@@ -203,15 +203,15 @@ Uses `~/.local/state/hya/sessions.db` unless `--db <PATH>` is given:
 | Command | Output and behavior |
 | --- | --- |
 | `hya config schema [config\|models\|profile\|tui] [-o\|--output PATH]` | Emit the named Draft 2020-12 JSON Schema with a trailing newline. Defaults to `config` and writes to stdout unless given an output path. |
-| `hya config validate [--profile NAME] [--dir PATH] [--json]` | Check the base, profile ancestors, applicable registered Project files, active models declarations, and optional TUI TOML. Model checks run offline. The TUI check parses TOML and requires version 2 when declared. `--dir` selects the directory for Project lookup. JSON is `{"ok":true}` or `{"ok":false,"error":"…"}`. Failure exits nonzero. |
-| `hya config show [--effective] [--profile NAME] [--json]` | Print merged configuration as pretty JSON before credential resolution. `--effective` adds per-key source annotations in text. JSON contains `effective` and a `provenance` array of `{key: string[], sources: string[]}`. Concatenated permission rules report their sources in ascending precedence. Secret-bearing values are masked as `<redacted>`. Literal `{env:VAR}` references may be shown. |
+| `hya config validate [--profile NAME] [--dir PATH] [--json]` | Check the base, profile ancestors, applicable registered Project files, active models declarations, the resolved permissions file and selected preset, and optional TUI TOML. Model checks run offline. The TUI check parses TOML and requires version 2 when declared. `--dir` selects the directory for Project lookup. JSON is `{"ok":true}` or `{"ok":false,"error":"…"}`. Failure exits nonzero. |
+| `hya config show [--effective] [--profile NAME] [--json]` | Print merged configuration as pretty JSON before credential resolution. `--effective` adds per-key source annotations in text. JSON contains `effective` and a `provenance` array of `{key: string[], sources: string[]}`. Secret-bearing values are masked as `<redacted>`. Literal `{env:VAR}` references may be shown. |
 | `hya config paths [--profile NAME] [--json]` | Print resolved paths and active profile. Unavailable values are `null` in JSON and omitted in text. |
 | `hya profile list` | List standalone profiles in name order, one per line with an optional tab-separated description. |
 | `hya profile show <name>` | Print the profile path, inheritance chain, optional description, and merged profile overrides as JSON. Use `hya config show` for redacted output. |
 
 `config paths --json` returns `hya_home`, `config_dir`, `data_dir`,
-`state_dir`, `cache_dir`, `config_file`, `models_file`, `profiles_dir`,
-`active_profile`, `active_profile_file`, `auth_file`, `tui_config_file`,
+`state_dir`, `cache_dir`, `config_file`, `models_file`, `permissions_file`,
+`profiles_dir`, `active_profile`, `active_profile_file`, `auth_file`, `tui_config_file`,
 `tui_state_file`, `models_registry_cache`, `models_discovered_dir`, `db_file`,
 `project_root`, `project_config_file`, and `project_local_config_file`.
 
@@ -351,15 +351,21 @@ user-local resources, or `all` to also load repository resources. Headless
 commands open undecided directories with limited trust. For an in-process run,
 `hya --trust all exec "summarize this project"` applies that level for the
 invocation. An explicit block takes precedence. ACP and commands routed to an
-existing server use that server's trust policy.
+existing server use that server's trust policy and reject a client-side
+`--trust` override. `hya trust show` prints the canonical path and saved
+level (or `undecided`), followed by the detected repository artifacts.
 
 For example, `hya permissions add allow 'Bash(git status)' --project .` saves a
 Project rule. Rules added without `--project` are global. To revoke by text,
 supply the original Project scope. A rule ID from `permissions list` identifies
 its scope and bucket.
 
-`trust list --json` returns entries with `path` and `trust` strings.
-`permissions list --json` returns entries with `id`, `scope`, `bucket`, and
-`rule` strings. The scope is `global` or a canonical path.
-`permissions show --json` returns `trust`, `default_mode`,
-`bypass_ignores_deny`, the three rule arrays, and `additional_directories`.
+| Command | JSON output |
+| --- | --- |
+| `hya trust list --json` | Array of `{path: string, trust: "none" \| "limited" \| "all"}` entries for saved decisions. |
+| `hya permissions list --json` | Array of `{id: string, scope: string, bucket: "allow" \| "ask" \| "deny", rule: string}` entries for global and Project rules. `scope` is `global` or a canonical root path. |
+| `hya permissions show --json` | Object with `default_mode` (string), `bypass_ignores_deny` (boolean), `allow`, `ask`, `deny`, and `additional_directories` (string arrays), and effective `trust` (`none`, `limited`, or `all`). |
+
+See the [v2 API reference](../protocol/api-reference.md) for the
+`Project.GetProjectTrust`, `Project.SetProjectTrust`, and
+`Interactions.ListSavedRules` and `Interactions.DeleteSavedRule` contracts.

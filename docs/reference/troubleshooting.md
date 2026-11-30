@@ -89,7 +89,7 @@ The model ID you asked for isn't listed under any configured provider. Run `hya 
 In non-interactive headless runs, there is no human at the keyboard to answer `"Allow this command?"` prompts—so any `"ask"` prompt is **denied automatically** for safety.
 
 To let headless scripts edit files or run specific commands:
-- Add explicit `allow` rules under `permission.rules` in `~/.config/hya/config.toml`, **or**
+- Add explicit `allow` rules in your user-local `permissions.toml`, **or**
 - Pass `--yolo` *only* when running inside an isolated container or disposable environment.
 
 ---
