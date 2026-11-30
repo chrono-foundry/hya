@@ -375,7 +375,7 @@ pub(crate) enum Command {
         command: AbiCommand,
     },
     /// Update hya: bare `hya update` reinstalls the latest GitHub release into
-    /// this hya's prefix (docs/getting-started/installation.md); `hya update
+    /// this hya's prefix and synchronizes installed native bundles. `hya update
     /// version` prints the updater's package version.
     #[command(args_conflicts_with_subcommands = true)]
     Update {

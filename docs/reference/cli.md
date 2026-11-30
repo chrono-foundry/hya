@@ -378,6 +378,27 @@ their existing full-plane eligibility during the distribution transition.
 
 ---
 
+## Update Hya and synchronize native bundles
+
+`hya update [--version <VERSION>] [--prefix <DIR>] [--force] [--registry <NAME_OR_URL>] [--from-source [-y]]`
+installs the release and checks its native ABI before replacing any user
+bundle. If the ABI digest is unchanged, the user bundle registry is left
+untouched. When it changes, Hya stages and verifies the native replacements
+for the new target and ABI, including the published archive checksum and
+Sigstore proof where provided. It commits the replacements in one registry
+transaction, preserving which bundles are disabled. If a replacement is
+unavailable or fails verification, Hya reports the affected IDs and restores
+the prior executable, runtime assets, and packaged bundles. A running daemon
+is restarted after a successful binary update.
+
+`--registry` selects a configured registry name or a `file://` mirror.
+`--from-source` permits source builds for missing archives. Source builds
+require consent or `-y` and an exact compiler match with the new release.
+
+```sh
+hya update --version v0.47.0 --registry "file://$PWD/offline"
+```
+
 ## Offline Migration (`hya-migration`)
 
 The standalone `hya-migration` binary (shipped alongside `bin/hya`) upgrades v1 SQLite databases (`sessions.db`), `config.yaml`, `tui.toml`/`tui.json`, `.hya/bundles/`, and `registry.sqlite3` to Hya v2 with automatic SHA-256 backup snapshots and verified rollback. See **[Migrating from Hya v1 to v2](../guide/migration-v1-to-v2.md)** for full target flags, backup manifest format, and mapping tables.

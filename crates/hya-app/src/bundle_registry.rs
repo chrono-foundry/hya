@@ -526,24 +526,9 @@ impl BundleRegistry {
         provenance: Option<BundleInstallProvenance>,
     ) -> Result<BundleInstallOutcome, BundleRegistryError> {
         let incoming = decode_candidate(reserved_agent_ids, &candidate)?;
-        let BundleInstallCandidate {
-            source_digest,
-            prepared_digest,
-            prepared_bytes,
-            installed_at,
-        } = candidate;
-        if let Some(proof) = &provenance
-            && (proof.archive_sha256 != source_digest
-                || inspect_public_package(&proof.archive)?.bytes() != prepared_bytes)
-        {
-            return Err(BundleRegistryError::BundleRegistryData(
-                "signed archive does not match the install candidate".to_string(),
-            ));
-        }
-        let identity = incoming.identity();
-        let bundle_id = identity.id.clone();
-        let version = identity.version.clone();
-        let publisher = identity.publisher.clone();
+        validate_provenance(&candidate, provenance.as_ref())?;
+        let bundle_id = &incoming.identity().id;
+        let source_digest = &candidate.source_digest;
 
         let mut transaction = self
             .pool
@@ -557,7 +542,7 @@ impl BundleRegistry {
                 }
             })?;
         let snapshot = Self::snapshot_from_transaction(&mut transaction).await?;
-        let plan = match plan_registry_install(&snapshot, policy, &incoming, &source_digest) {
+        let plan = match plan_registry_install(&snapshot, policy, &incoming, source_digest) {
             Ok(plan) => plan,
             Err(refused) => return refuse(transaction, refused).await,
         };
@@ -577,12 +562,12 @@ impl BundleRegistry {
             let unchanged = provenance.as_ref().is_none_or(|proof| {
                 snapshot.bundles.iter().any(|loaded| {
                     let record = &loaded.record;
-                    record.bundle_id == bundle_id
+                    record.bundle_id == *bundle_id
                         && record.trust_tier == proof.trust_tier
                         && record.archive_sha256 == Some(proof.archive_sha256)
                         && record.sigstore_bundle_json.as_ref() == Some(&proof.sigstore_bundle_json)
                         && record.signed_archive.as_ref() == Some(&proof.archive)
-                        && record.prepared_bytes == prepared_bytes
+                        && record.prepared_bytes == candidate.prepared_bytes
                 })
             });
             if unchanged {
@@ -592,40 +577,7 @@ impl BundleRegistry {
                 });
             }
         }
-        let (tier, archive_sha256, signature, archive) = match provenance {
-            Some(proof) => (
-                trust_tier_label(proof.trust_tier),
-                Some(proof.archive_sha256.to_vec()),
-                Some(proof.sigstore_bundle_json),
-                Some(proof.archive),
-            ),
-            None => ("local", None, None, None),
-        };
-        sqlx::query(
-            "INSERT INTO installed_bundle
-             (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes,
-              installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(bundle_id) DO UPDATE SET
-                version = excluded.version, publisher = excluded.publisher,
-                source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest,
-                prepared_bytes = excluded.prepared_bytes, installed_at = excluded.installed_at,
-                trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256,
-                sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive",
-        )
-        .bind(bundle_id)
-        .bind(version)
-        .bind(publisher)
-        .bind(source_digest.to_vec())
-        .bind(prepared_digest)
-        .bind(prepared_bytes)
-        .bind(installed_at)
-        .bind(tier)
-        .bind(archive_sha256)
-        .bind(signature)
-        .bind(archive)
-        .execute(&mut *transaction)
-        .await?;
+        write_candidate(&mut transaction, incoming.identity(), candidate, provenance).await?;
         let generation = advance_generation(&mut transaction, snapshot.generation).await?;
         transaction.commit().await?;
         Ok(if plan.action == BundleInstallAction::Install {
@@ -633,6 +585,73 @@ impl BundleRegistry {
         } else {
             BundleInstallOutcome::Replaced { generation }
         })
+    }
+
+    /// Replace installed native archives together for a host ABI transition.
+    ///
+    /// The caller verifies the future ABI and stages every replacement before calling.
+    /// Only existing native IDs can be replaced. Enablement and unrelated rows are preserved.
+    ///
+    /// # Errors
+    /// The registry changed during staging, an archive or resulting catalog is invalid,
+    /// or the transaction fails.
+    pub async fn replace_native_for_abi(
+        &self,
+        expected_generation: u64,
+        reserved_agent_ids: &[&str],
+        replacements: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
+    ) -> Result<(), BundleRegistryError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let snapshot = Self::snapshot_from_transaction(&mut transaction).await?;
+        if snapshot.generation != expected_generation {
+            return refuse(
+                transaction,
+                BundleRegistryError::BundleRegistryData(
+                    "installed bundles changed during update; retry hya update".into(),
+                ),
+            )
+            .await;
+        }
+        let mut catalog: std::collections::BTreeMap<_, _> = snapshot
+            .bundles
+            .into_iter()
+            .map(|loaded| {
+                let bundle = loaded.prepared.bundles()[0].clone();
+                (loaded.record.bundle_id, bundle)
+            })
+            .collect();
+        let mut staged = Vec::new();
+        for (candidate, provenance) in replacements {
+            validate_provenance(&candidate, provenance.as_ref())?;
+            let incoming = decode_candidate(reserved_agent_ids, &candidate)?;
+            let identity = incoming.identity();
+            let previous = catalog.get(&identity.id);
+            if !is_native(&incoming)
+                || !previous.is_some_and(|old| {
+                    is_native(old)
+                        && old.identity().publisher == identity.publisher
+                        && !is_downgrade(&identity.version, &old.identity().version)
+                })
+            {
+                return refuse(
+                    transaction,
+                    BundleRegistryError::BundleRegistryData(format!(
+                        "invalid native ABI replacement for {}",
+                        identity.id
+                    )),
+                )
+                .await;
+            }
+            catalog.insert(identity.id.clone(), incoming.clone());
+            staged.push((incoming, candidate, provenance));
+        }
+        validate_install_catalog(catalog.values(), None, &[], None)?;
+        for (incoming, candidate, provenance) in staged {
+            write_candidate(&mut transaction, incoming.identity(), candidate, provenance).await?;
+        }
+        advance_generation(&mut transaction, snapshot.generation).await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Report what [`Self::install`] would do with `candidate` under `policy`,
@@ -829,6 +848,76 @@ pub const fn trust_tier_label(tier: TrustTier) -> &'static str {
         TrustTier::Verified => "verified",
         TrustTier::Local => "local",
     }
+}
+
+fn is_native(bundle: &Bundle) -> bool {
+    bundle
+        .runtime()
+        .is_some_and(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native)
+}
+
+fn validate_provenance(
+    candidate: &BundleInstallCandidate,
+    provenance: Option<&BundleInstallProvenance>,
+) -> Result<(), BundleRegistryError> {
+    if let Some(proof) = provenance
+        && (proof.archive_sha256 != candidate.source_digest
+            || inspect_public_package(&proof.archive)?.bytes() != candidate.prepared_bytes)
+    {
+        return Err(BundleRegistryError::BundleRegistryData(
+            "signed archive does not match the install candidate".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn write_candidate(
+    transaction: &mut Transaction<'_, Sqlite>,
+    identity: &hya_proto::bundle::BundleIdentity,
+    candidate: BundleInstallCandidate,
+    provenance: Option<BundleInstallProvenance>,
+) -> Result<(), BundleRegistryError> {
+    let BundleInstallCandidate {
+        source_digest,
+        prepared_digest,
+        prepared_bytes,
+        installed_at,
+    } = candidate;
+    let (tier, archive_sha256, signature, archive) = match provenance {
+        Some(proof) => (
+            trust_tier_label(proof.trust_tier),
+            Some(proof.archive_sha256.to_vec()),
+            Some(proof.sigstore_bundle_json),
+            Some(proof.archive),
+        ),
+        None => ("local", None, None, None),
+    };
+    sqlx::query(
+            "INSERT INTO installed_bundle
+             (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes,
+              installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(bundle_id) DO UPDATE SET
+                version = excluded.version, publisher = excluded.publisher,
+                source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest,
+                prepared_bytes = excluded.prepared_bytes, installed_at = excluded.installed_at,
+                trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256,
+                sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive",
+        )
+        .bind(&identity.id)
+        .bind(&identity.version)
+        .bind(&identity.publisher)
+        .bind(source_digest.to_vec())
+        .bind(prepared_digest)
+        .bind(prepared_bytes)
+        .bind(installed_at)
+        .bind(tier)
+        .bind(archive_sha256)
+        .bind(signature)
+        .bind(archive)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
 }
 
 /// Decode an install candidate into its single bundle and reject any Agent id

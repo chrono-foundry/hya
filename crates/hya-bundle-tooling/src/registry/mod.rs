@@ -54,3 +54,54 @@ fn atomic_json(path: &std::path::Path, data: &impl serde::Serialize) -> anyhow::
 }
 
 pub(crate) use resolve::{SelectedBundle, resolve_selected};
+
+/// Stage a verified replacement for an installed native bundle against the next host ABI.
+///
+/// # Errors
+/// No compatible native release exists, or download, source compilation or verification fails.
+pub async fn stage_native_replacement(
+    clients: &[RegistryClient],
+    installed: &hya_app::bundle_registry::BundleRegistryRecord,
+    options: &source_build::BuildOptions<'_>,
+    from_source: bool,
+    path: &std::path::Path,
+) -> anyhow::Result<(
+    hya_app::bundle_registry::BundleInstallCandidate,
+    Option<hya_app::bundle_registry::BundleInstallProvenance>,
+)> {
+    let (registry, manifest) = find_bundle(clients, &installed.bundle_id).await?;
+    let (version, artifact) =
+        resolve::select_for_install(&manifest, None, options.target, from_source)?;
+    anyhow::ensure!(
+        version.runtime_kind == "native"
+            && manifest.publisher == installed.publisher
+            && version.version.parse::<semver::Version>()? >= installed.version.parse()?,
+        "no native ABI replacement at or above installed version {} from publisher {}",
+        installed.version,
+        installed.publisher
+    );
+    let bundle = SelectedBundle {
+        registry,
+        manifest,
+        version,
+        artifact,
+    };
+    let (bytes, provenance) = if bundle.artifact.is_some() {
+        let resolved = bundle.into_prebuilt()?;
+        let archive = resolved
+            .registry
+            .download(
+                &resolved.manifest.id,
+                &resolved.manifest.trust_tier,
+                &resolved.artifact,
+            )
+            .await?;
+        resolved.check_identity(&archive.bytes)?;
+        (archive.bytes, archive.provenance)
+    } else {
+        (bundle.build_source(options).await?, None)
+    };
+    std::fs::write(path, bytes)?;
+    let public = crate::admin::inspect_installable(path)?;
+    Ok((crate::admin::install_candidate(&public), provenance))
+}

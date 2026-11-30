@@ -1,0 +1,278 @@
+//! Exercise the update CLI against local release and bundle mirrors.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    fs,
+    io::Cursor,
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::{Command, Output},
+};
+
+use hya_app::bundle_registry::BundleRegistry;
+use hya_bundle::{BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile, validation::digest_bytes};
+use serde_json::json;
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
+
+fn write(path: &Path, text: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn executable(path: &Path, text: &str) {
+    write(path, text);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn succeeded(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn release(root: &Path, version: &str, digest: &str) {
+    let target = hya_runtime_abi::TARGET_TRIPLE;
+    let name = format!("hya-{version}-{target}");
+    let package = root.join(&name);
+    let info = json!({
+        "target": target,
+        "abi_version": 2,
+        "abi_digest": digest,
+        "hya_version": version,
+        "rustc": hya_runtime_abi::RUSTC_VERSION,
+    });
+    executable(
+        &package.join("bin/hya"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'hya {version}';;\n'abi info --json') printf '%s\\n' '{info}';;\n*) exit 1;;\nesac\n"
+        ),
+    );
+    executable(&package.join("lib/hya/bin/bun"), "#!/bin/sh\nexit 0\n");
+    write(&package.join("lib/hya/bun-adapter/build"), version);
+    write(
+        &package.join("lib/hya/tui/frontend-version.ts"),
+        format!("export const frontendVersion = \"{version}\"\n"),
+    );
+    write(&package.join("lib/hya/tui-web/build"), version);
+    write(&package.join("bundles/hya-shipped.hyabundle"), version);
+
+    let dir = root.join(format!("download/v{version}"));
+    fs::create_dir_all(&dir).unwrap();
+    let filename = format!("{name}.tar.gz");
+    let archive = dir.join(&filename);
+    succeeded(
+        Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .arg(&name)
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    write(
+        &dir.join("SHA256SUMS"),
+        format!(
+            "{}  {filename}\n",
+            digest_bytes(&fs::read(&archive).unwrap())
+        ),
+    );
+}
+
+fn native_package(id: &str, digest: &str) -> Vec<u8> {
+    let source = BundleSource::new(
+        id,
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                format!(
+                    "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, publisher: test, version: 1.0.0 }}\nruntime: {{ kind: native, abi_version: 2, library: libfixture.so }}\n"
+                )
+                .into_bytes(),
+            ),
+            SourceFile::new("libfixture.so", format!("library for {digest}").into_bytes()),
+        ],
+    );
+    let (catalog, files) = hya_bundle_tooling::package_closure_with_prepared(&source).unwrap();
+    let catalog = catalog
+        .with_native_artifact(hya_proto::bundle::PreparedNativeArtifact {
+            target: hya_runtime_abi::TARGET_TRIPLE.into(),
+            abi_version: 2,
+            abi_digest: digest.into(),
+            rustc: hya_runtime_abi::RUSTC_VERSION.into(),
+            library_sha256: digest_bytes(
+                files
+                    .iter()
+                    .find(|file| file.path() == "libfixture.so")
+                    .unwrap()
+                    .bytes(),
+            ),
+        })
+        .unwrap();
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    writer.set_encrypt_header(false);
+    writer.set_content_methods(vec![EncoderConfiguration::new(EncoderMethod::COPY)]);
+    for (name, bytes) in std::iter::once((PREPARED_ARCHIVE_ENTRY, catalog.bytes()))
+        .chain(files.iter().map(|file| (file.path(), file.bytes())))
+    {
+        writer
+            .push_archive_entry(ArchiveEntry::new_file(name), Some(Cursor::new(bytes)))
+            .unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn publish(registry: &Path, name: &str, digest: &str, bytes: &[u8]) {
+    let path = format!("v1/artifacts/{name}.hyabundle");
+    write(&registry.join(&path), bytes);
+    let manifest = json!({
+        "schema_version": 1, "id": format!("test/{name}"), "publisher": "test", "trust_tier": "local",
+        "versions": [{
+            "version": "1.0.0", "published_at": "2026-01-01T00:00:00Z", "requires": [],
+            "runtime_kind": "native",
+            "artifacts": [{
+                "target": hya_runtime_abi::TARGET_TRIPLE, "abi_version": 2, "abi_digest": digest,
+                "filename": format!("{name}.hyabundle"), "download_url": path,
+                "sha256": digest_bytes(bytes), "size_bytes": bytes.len(),
+            }],
+        }],
+    });
+    write(
+        &registry.join(format!("v1/bundles/test/{name}.json")),
+        manifest.to_string(),
+    );
+}
+
+#[tokio::test]
+async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prefix = root.join("prefix");
+    let mirror = root.join("registry");
+    let releases = root.join("releases");
+    let registry_url = reqwest::Url::from_directory_path(&mirror).unwrap();
+    let release_url = reqwest::Url::from_directory_path(&releases).unwrap();
+    let hya = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hya"));
+        cmd.current_dir(root)
+            .env("HYA_BUILTIN_BUNDLES", "bare")
+            .env("HYA_TARGET", hya_runtime_abi::TARGET_TRIPLE)
+            .env("HYA_RELEASES_URL", release_url.as_str())
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"));
+        cmd
+    };
+    let old = hya_runtime_abi::abi_digest_v2_hex();
+    let future = "1".repeat(64);
+    for name in ["first", "second"] {
+        let path = root.join(format!("{name}.hyabundle"));
+        write(&path, native_package(&format!("test/{name}"), &old));
+        succeeded(
+            hya()
+                .args(["bundle", "install", "-y"])
+                .arg(path)
+                .output()
+                .unwrap(),
+        );
+    }
+    let registry = BundleRegistry::connect(
+        root.join("data/hya/bundles/registry.sqlite3")
+            .to_str()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    registry
+        .set_bundle_enabled("test/second", false)
+        .await
+        .unwrap();
+    let before = registry.snapshot().await.unwrap();
+
+    let update = |version: &str| {
+        hya()
+            .args([
+                "update",
+                "--version",
+                version,
+                "--registry",
+                registry_url.as_str(),
+                "--prefix",
+            ])
+            .arg(&prefix)
+            .output()
+            .unwrap()
+    };
+    release(&releases, "9.9.1", &old);
+    succeeded(update("9.9.1"));
+    assert_eq!(
+        registry.snapshot().await.unwrap().generation,
+        before.generation
+    );
+    let executable = prefix.join("bin/hya");
+    let original = fs::read(&executable).unwrap();
+
+    release(&releases, "9.9.2", &future);
+    publish(
+        &mirror,
+        "first",
+        &future,
+        &native_package("test/first", &future),
+    );
+    let rejected = update("9.9.2");
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("restored previous hya release") && error.contains("test/second"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&executable).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(prefix.join("lib/hya/tui-web/build")).unwrap(),
+        "9.9.1"
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("bundles/hya-shipped.hyabundle")).unwrap(),
+        "9.9.1"
+    );
+    assert_eq!(
+        registry.snapshot().await.unwrap().generation,
+        before.generation
+    );
+
+    publish(
+        &mirror,
+        "second",
+        &future,
+        &native_package("test/second", &future),
+    );
+    succeeded(update("9.9.2"));
+    assert_ne!(fs::read(executable).unwrap(), original);
+    let after = registry.snapshot_with_catalogs().await.unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.bundles.len(), 2);
+    for loaded in after.bundles {
+        assert_eq!(loaded.record.version, "1.0.0");
+        assert_eq!(
+            loaded.prepared.bundles()[0]
+                .runtime()
+                .unwrap()
+                .native_artifact
+                .as_ref()
+                .unwrap()
+                .abi_digest,
+            future
+        );
+    }
+    assert!(
+        registry
+            .disabled_bundle_ids()
+            .await
+            .unwrap()
+            .contains("test/second")
+    );
+    assert!(!prefix.join(".hya-update-backup").exists());
+}
