@@ -226,7 +226,7 @@ async fn remote_registry_cli_lifecycle() {
     cli(&["registry", "add", "test", &url]).await.unwrap();
     cli(&["registry", "list", "--json"]).await.unwrap();
     cli(&["registry", "refresh", "test"]).await.unwrap();
-    cli(&["search", "top", "--remote"]).await.unwrap();
+    cli(&["search", "", "--remote"]).await.unwrap();
     assert_eq!(conditional.load(Ordering::Relaxed), 1);
     cli(&["info", "acme/top", "--registry", "test"])
         .await

@@ -278,7 +278,7 @@ self-check flow as a local package. Registry installs resolve transitive
 | `hya bundle registry add <NAME> <URL>` | Add or replace a named registry root. |
 | `hya bundle registry remove <NAME>` | Remove a named registry. Removing `official` disables the implicit default. |
 | `hya bundle registry refresh [NAME]` | Fetch or revalidate the selected index, or all configured indexes when omitted. |
-| `hya bundle search <QUERY> [--remote] [--installed] [--registry <NAME>]` | Search local metadata by default. A remote selector searches index IDs, summaries, tags, and capabilities and prints `NAME VERSION RUNTIME TRUST INSTALLED REGISTRY`. `--installed` filters to installed user or project bundles. |
+| `hya bundle search <QUERY> [--remote] [--installed] [--registry <NAME>]` | Search local metadata by default. A remote selector searches index IDs, summaries, tags, and capabilities and prints `NAME VERSION RUNTIME TRUST INSTALLED REGISTRY`. Pass an empty query to list the remote catalog. `--installed` filters to installed user or project bundles. |
 | `hya bundle info <TARGET> [--registry <NAME>]` | Inspect a local package or catalog entry, then look up a missing qualified ID remotely. An explicit registry selects the remote manifest and prints its v1 JSON. |
 | `hya bundle install <publisher/name[@version]> [--registry <NAME>] [--user\|--project] [--overwrite] [--from-source] [--auto-toolchain] [-y]` | Resolve a bundle ID, optionally pinned to an exact SemVer, then verify and install its closure. |
 | `hya bundle install --profile <NAME> [--registry <NAME>] [--user\|--project] [--overwrite] [-y]` | Resolve and install a named profile. Choose one install source from a positional target, `--profile`, or `--claude`. |
@@ -313,6 +313,7 @@ lists block yanked bundle IDs and archive digests. Unsigned advisory files
 are accepted only for non-official local file and loopback registries.
 
 ```sh
+hya bundle search --remote ""
 hya bundle search plan --remote
 hya bundle install --profile default -y
 hya bundle mirror --profile default --target x86_64-unknown-linux-gnu --out ./offline

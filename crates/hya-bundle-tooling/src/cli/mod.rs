@@ -183,8 +183,8 @@ pub enum BundleCommand {
     /// bundle ids, agent ids, and skill ids.
     Search {
         /// Substring matched against bundle ids, agent ids, and skill ids
-        /// (case-insensitive).
-        #[arg(value_name = "QUERY", value_parser = parse_search_query)]
+        /// (case-insensitive). Pass an empty string to list a remote catalog.
+        #[arg(value_name = "QUERY")]
         query: String,
         /// Search the configured remote registries.
         #[arg(long)]
@@ -269,16 +269,6 @@ pub enum BundleCommand {
         #[command(flatten)]
         scope: ScopeArgs,
     },
-}
-
-/// clap value parser for `bundle search <QUERY>`: a query of only whitespace
-/// cannot meaningfully substring-match, so reject it at parse time.
-fn parse_search_query(value: &str) -> Result<String, String> {
-    if value.trim().is_empty() {
-        Err("QUERY must contain at least one non-whitespace character".to_string())
-    } else {
-        Ok(value.to_string())
-    }
 }
 
 /// The backend serving a database, as the `hya` entry discovers it.
