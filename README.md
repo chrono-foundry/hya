@@ -195,10 +195,6 @@ See **[Projects, Permissions & Safety](docs/guide/projects-and-permissions.md)**
 
 ## Architecture & Workspace
 
-<p align="center">
-  <img src="docs/assets/hya-architecture.svg" alt="Hya Architecture Overview" width="100%">
-</p>
-
 This monorepo contains the Rust core runtime, protocol contracts, and Bun/TypeScript interactive frontend:
 
 | Component | Description |
