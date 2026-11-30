@@ -12,7 +12,6 @@
   <a href="https://chrono-foundry.github.io/hya/docs/"><img src="https://img.shields.io/badge/Docs-chrono--foundry.github.io-1f6feb?style=flat-square" alt="Documentation"></a>
   <a href="https://github.com/chrono-foundry/hya/releases"><img src="https://img.shields.io/github/v/release/chrono-foundry/hya?style=flat-square&label=release" alt="GitHub Release"></a>
   <a href="https://github.com/chrono-foundry/hya-bundles"><img src="https://img.shields.io/badge/Bundles-hya--bundles-6e40c9?style=flat-square" alt="Official Bundles"></a>
-  <a href="#license"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-2da44e?style=flat-square" alt="License: MIT or Apache-2.0"></a>
 </p>
 
 <p align="center">
@@ -269,7 +268,3 @@ See **[Development & Coding Standards](docs/contributing/development.md)**, **[T
 ## Status
 
 `hya` is under active development (unified version `0.53.0`, minimum compatible backend `0.53.0` for remote/daemon connections).
-
-## License
-
-Dual-licensed under either `MIT` or `Apache-2.0` at your option. See the repository license files and [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES).
