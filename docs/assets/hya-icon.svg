@@ -1,17 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="hya-fav-g" x1="8" y1="2" x2="24" y2="30" gradientUnits="userSpaceOnUse">
+      <stop class="gt" offset="0%" stop-color="#0B6F94"/>
+      <stop class="gb" offset="100%" stop-color="#102030"/>
+    </linearGradient>
+  </defs>
   <style>
-    .p { fill: #121C29; }
-    .s { fill: #0B6F94; }
+    .gt { stop-color: #0B6F94; }
+    .gb { stop-color: #102030; }
+    .m1 { fill: #FFFFFF; }
+    .m2 { fill: #73C8E8; }
     @media (prefers-color-scheme: dark) {
-      .p { fill: #E8EDF3; }
-      .s { fill: #73C8E8; }
+      .gt { stop-color: #8CD6F2; }
+      .gb { stop-color: #2589B5; }
+      .m1 { fill: #0B111B; }
+      .m2 { fill: #FFFFFF; }
     }
   </style>
-  <g class="p">
-    <rect x="5"  y="6"  width="5" height="8" rx="1"/>
-    <rect x="5"  y="18" width="5" height="8" rx="1"/>
-    <rect x="22" y="6"  width="5" height="8" rx="1"/>
-    <rect x="22" y="18" width="5" height="8" rx="1"/>
-  </g>
-  <path class="s" d="M 16 3 L 18 14 L 25 15.2 L 25 16.8 L 18 18 L 16 27 L 14 18 L 7 16.8 L 7 15.2 L 14 14 Z"/>
+  <path d="M 6.86 2.00 L 13.07 9.29 L 18.93 9.29 L 25.14 2.00 L 28.21 14.43 L 29.57 16.86 L 16.00 30.00 L 2.43 16.86 L 3.79 14.43 Z" fill="url(#hya-fav-g)"/>
+  <path class="m1" d="M 7.30 13.40 L 9.30 11.40 L 14.20 16.30 L 9.30 21.20 L 7.30 19.20 L 10.20 16.30 Z"/>
+  <path class="m1" d="M 11.90 21.20 L 14.70 18.40 L 19.30 18.40 L 16.50 21.20 Z"/>
+  <path class="m2" d="M 18.30 21.20 L 21.10 18.40 L 24.30 18.40 L 21.50 21.20 Z"/>
 </svg>

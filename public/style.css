@@ -17,12 +17,16 @@
     --hya-teal: #79c9c0;
     --hya-teal-deep: #216e68;
 
-    --logo-pillars-light: #121c29;
-    --logo-star-light-lt: #2994c2;
-    --logo-star-shade-lt: #0b6f94;
-    --logo-pillars-dark: #e8edf3;
-    --logo-star-light-dk: #aee4fa;
-    --logo-star-shade-dk: #52b6df;
+    --logo-wordmark-light: #121c29;
+    --logo-crest-top-light: #0b6f94;
+    --logo-crest-bot-light: #102030;
+    --logo-sym-main-light: #ffffff;
+    --logo-sym-mod-light: #73c8e8;
+    --logo-wordmark-dark: #e8edf3;
+    --logo-crest-top-dark: #8cd6f2;
+    --logo-crest-bot-dark: #2589b5;
+    --logo-sym-main-dark: #0b111b;
+    --logo-sym-mod-dark: #ffffff;
 
     --bg-light: #f4f6f9;
     --bg-dark: #0b1019;
@@ -109,9 +113,11 @@
     --shadow-lg: var(--shadow-lg-light);
     --stage-sm: var(--stage-sm-light);
     --stage-lg: var(--stage-lg-light);
-    --logo-pillars: var(--logo-pillars-light);
-    --logo-star-light: var(--logo-star-light-lt);
-    --logo-star-shade: var(--logo-star-shade-lt);
+    --logo-wordmark: var(--logo-wordmark-light);
+    --logo-crest-top: var(--logo-crest-top-light);
+    --logo-crest-bot: var(--logo-crest-bot-light);
+    --logo-sym-main: var(--logo-sym-main-light);
+    --logo-sym-mod: var(--logo-sym-mod-light);
     --scrollbar-thumb: var(--scrollbar-thumb-light);
     --scrollbar-track: var(--scrollbar-track-light);
     --tui-chrome: var(--tui-chrome-light);
@@ -139,9 +145,11 @@
         --shadow-lg: var(--shadow-lg-dark);
         --stage-sm: var(--stage-sm-dark);
         --stage-lg: var(--stage-lg-dark);
-        --logo-pillars: var(--logo-pillars-dark);
-        --logo-star-light: var(--logo-star-light-dk);
-        --logo-star-shade: var(--logo-star-shade-dk);
+        --logo-wordmark: var(--logo-wordmark-dark);
+        --logo-crest-top: var(--logo-crest-top-dark);
+        --logo-crest-bot: var(--logo-crest-bot-dark);
+        --logo-sym-main: var(--logo-sym-main-dark);
+        --logo-sym-mod: var(--logo-sym-mod-dark);
         --scrollbar-thumb: var(--scrollbar-thumb-dark);
         --scrollbar-track: var(--scrollbar-track-dark);
         --tui-chrome: var(--tui-chrome-dark);
@@ -170,9 +178,11 @@
       --shadow-lg: var(--shadow-lg-dark);
       --stage-sm: var(--stage-sm-dark);
       --stage-lg: var(--stage-lg-dark);
-      --logo-pillars: var(--logo-pillars-dark);
-      --logo-star-light: var(--logo-star-light-dk);
-      --logo-star-shade: var(--logo-star-shade-dk);
+      --logo-wordmark: var(--logo-wordmark-dark);
+      --logo-crest-top: var(--logo-crest-top-dark);
+      --logo-crest-bot: var(--logo-crest-bot-dark);
+      --logo-sym-main: var(--logo-sym-main-dark);
+      --logo-sym-mod: var(--logo-sym-mod-dark);
       --scrollbar-thumb: var(--scrollbar-thumb-dark);
       --scrollbar-track: var(--scrollbar-track-dark);
       --tui-chrome: var(--tui-chrome-dark);
@@ -200,9 +210,11 @@
       --shadow-lg: light-dark(var(--shadow-lg-light), var(--shadow-lg-dark));
       --stage-sm: light-dark(var(--stage-sm-light), var(--stage-sm-dark));
       --stage-lg: light-dark(var(--stage-lg-light), var(--stage-lg-dark));
-      --logo-pillars: light-dark(var(--logo-pillars-light), var(--logo-pillars-dark));
-      --logo-star-light: light-dark(var(--logo-star-light-lt), var(--logo-star-light-dk));
-      --logo-star-shade: light-dark(var(--logo-star-shade-lt), var(--logo-star-shade-dk));
+      --logo-wordmark: light-dark(var(--logo-wordmark-light), var(--logo-wordmark-dark));
+      --logo-crest-top: light-dark(var(--logo-crest-top-light), var(--logo-crest-top-dark));
+      --logo-crest-bot: light-dark(var(--logo-crest-bot-light), var(--logo-crest-bot-dark));
+      --logo-sym-main: light-dark(var(--logo-sym-main-light), var(--logo-sym-main-dark));
+      --logo-sym-mod: light-dark(var(--logo-sym-mod-light), var(--logo-sym-mod-dark));
       --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
       --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
       --tui-chrome: light-dark(var(--tui-chrome-light), var(--tui-chrome-dark));
@@ -244,9 +256,11 @@
       --accent: LinkText;
       --accent-border: Highlight;
       --status: Highlight;
-      --logo-pillars: CanvasText;
-      --logo-star-light: Highlight;
-      --logo-star-shade: LinkText;
+      --logo-wordmark: CanvasText;
+      --logo-crest-top: CanvasText;
+      --logo-crest-bot: CanvasText;
+      --logo-sym-main: Canvas;
+      --logo-sym-mod: Highlight;
     }
   }
 }
@@ -486,7 +500,7 @@
     & svg {
       inline-size: auto;
       block-size: 1.9rem;
-      aspect-ratio: 454 / 198;
+      aspect-ratio: 448 / 202;
     }
   }
   .nav-divider {
@@ -720,7 +734,7 @@
   .hero-logo {
     inline-size: min(62dvw, 15.5rem);
     block-size: auto;
-    aspect-ratio: 454 / 198;
+    aspect-ratio: 448 / 202;
     cursor: pointer;
 
     @media (prefers-reduced-motion: no-preference) {
