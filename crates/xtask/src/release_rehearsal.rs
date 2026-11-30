@@ -14,9 +14,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::first_party_release::StageOptions;
 use crate::release_staging::{
-    self, ARGUS_PACKAGE, BUN_ADAPTER_RUNTIME, BUN_VERSION, BunRuntime, CLAUDE_ADAPTER_RUNTIME,
-    CODE_MODE_RUNTIME, PACKAGED_BUN, PACKAGED_RUNTIMES, TUI_RUNTIME, TUI_SDK_RUNTIME,
-    TUI_WEB_RUNTIME, copy_file, repo_root,
+    self, BUN_ADAPTER_RUNTIME, BUN_VERSION, BunRuntime, CLAUDE_ADAPTER_RUNTIME, CODE_MODE_RUNTIME,
+    PACKAGED_BUN, PACKAGED_RUNTIMES, TUI_RUNTIME, TUI_SDK_RUNTIME, TUI_WEB_RUNTIME, copy_file,
+    repo_root,
 };
 
 /// Highest text-lockfile version [`BUN_VERSION`] can read.
@@ -524,29 +524,6 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
         bun,
     )
     .context("stage the release package")?;
-    let example = package_root.join(ARGUS_PACKAGE);
-    run_checked(
-        OsStr::new("7z"),
-        &["t".to_owned(), example.display().to_string()],
-        root,
-        &[],
-        &[],
-    )
-    .context("test packaged example archive")?;
-    let seven_zip_listing = run_checked(
-        OsStr::new("7z"),
-        &[
-            "l".to_owned(),
-            "-slt".to_owned(),
-            example.display().to_string(),
-        ],
-        root,
-        &[],
-        &[],
-    )
-    .context("list packaged example archive")?;
-    verify_example_listing(&String::from_utf8_lossy(&seven_zip_listing.stdout))?;
-
     let assets = staged
         .iter()
         .map(|bundle| {
@@ -651,21 +628,6 @@ fn write_and_verify_checksums(
         &[],
     )
     .context("verify release checksums")?;
-    Ok(())
-}
-
-/// Verify the example bundle paths and the absence of its source-tree prefix.
-fn verify_example_listing(listing: &str) -> Result<()> {
-    require_listing_line(listing, "Path = bundle.yaml", "7z example listing")?;
-    require_listing_line(
-        listing,
-        "Path = workflows/argus.hya.md",
-        "7z example listing",
-    )?;
-    ensure!(
-        !listing.contains("bundles/examples/argus-example"),
-        "packaged example contains its source-tree prefix"
-    );
     Ok(())
 }
 
@@ -807,7 +769,6 @@ fn verify_archive_listing(
         "lib/hya/tui/dist/app.js",
         "lib/hya/tui-web/web/index.html",
         "lib/hya/tui-sdk/src/main.ts",
-        ARGUS_PACKAGE,
     ] {
         require_listing_line(
             &listing,
@@ -824,10 +785,6 @@ fn verify_archive_listing(
             "release tar listing",
         )?;
     }
-    ensure!(
-        !listing.contains(&format!("{package_name}/bundles/examples/argus-example")),
-        "release tar contains the example source-tree prefix"
-    );
     Ok(())
 }
 

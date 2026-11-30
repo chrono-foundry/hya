@@ -10,7 +10,6 @@ use crate::first_party_release::{self, StageOptions, StagedBundle};
 
 pub(crate) const BUN_VERSION: &str = "1.4.2";
 pub(crate) const PACKAGED_BUN: &str = "lib/hya/bin/bun";
-pub(crate) const ARGUS_PACKAGE: &str = "examples/hya-argus-example.hyabundle";
 
 /// One Bun program the archive ships under `lib/hya` with production dependencies.
 pub(crate) struct BunRuntime {
@@ -124,10 +123,6 @@ pub(crate) fn stage(root: &Path, options: &StageOptions, bun: &Path) -> Result<V
     )?;
     run_bun(&packaged_bun, &tui, &["run", "build"])?;
 
-    crate::package_bundle::package_directory(
-        &root.join("bundles/examples/argus-example"),
-        &package.join(ARGUS_PACKAGE),
-    )?;
     first_party_release::stage(options)
 }
 

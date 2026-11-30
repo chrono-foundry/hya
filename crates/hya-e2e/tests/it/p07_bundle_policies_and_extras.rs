@@ -43,7 +43,7 @@ impl Drop for TempDir {
 
 fn extra_bundle_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../bundles/extra")
+        .join("tests/fixtures/extra")
         .join(name)
         .canonicalize()
         .expect("extra bundle source dir")

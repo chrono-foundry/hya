@@ -146,7 +146,6 @@ jobs:
           grep -Fx "$package_dir/lib/hya/tui/dist/app.js" "$listing"
           grep -Fx "$package_dir/lib/hya/tui-web/web/index.html" "$listing"
           grep -Fx "$package_dir/lib/hya/tui-sdk/src/main.ts" "$listing"
-          grep -Fx "$package_dir/examples/hya-argus-example.hyabundle" "$listing"
           test "$("$scratch/$package_dir/bin/hya" --version)" = "hya $VERSION"
           "$scratch/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
           diff -u "dist/abi-manifest-$TARGET.json" "$scratch/abi-info.json"

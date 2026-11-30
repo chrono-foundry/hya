@@ -25,7 +25,7 @@ stateDiagram-v2
     Archived --> ActiveEpisode: Parent sends mail on #DM<br/>agent_restarted(epoch+1) with system prompt + prior Handoff + DM
 ```
 
-The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents), built only against `hya-runtime-abi` and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
+The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents), built only against `hya-runtime-abi` and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
 
 ### Key invariants
 

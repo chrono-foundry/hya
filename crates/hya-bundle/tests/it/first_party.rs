@@ -1,13 +1,12 @@
-//! First-party bundles, `hya-extra/*` distribution bundles, and repository documentation examples.
+//! First-party bundles and repository documentation examples.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 
 use hya_bundle::{
-    AgentRole, BundleError, BundleSource, FIRST_PARTY_BUNDLES, FirstPartySource,
-    PreparedBundleKind, PreparedCatalog, SourceFile, first_party_bundle, first_party_source,
-    first_party_source_root, inspect_public_package, load_first_party,
+    AgentRole, BundleError, BundleSource, FIRST_PARTY_BUNDLES, FirstPartySource, PreparedCatalog,
+    SourceFile, first_party_bundle, first_party_source, first_party_source_root, load_first_party,
 };
 use hya_bundle_prepare::prepare_package;
 
@@ -54,17 +53,6 @@ fn stage_package(directory: &Path, identity: &str, source_identity: &str) -> Pat
     ));
     std::fs::write(&package, closure_archive(&source)).expect("write package");
     package
-}
-
-fn extra_bundle_dirs() -> Vec<PathBuf> {
-    let root = first_party_source_root().join("extra");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .map(|entry| entry.expect("read dir entry").path())
-        .filter(|path| path.is_dir())
-        .collect();
-    dirs.sort();
-    dirs
 }
 
 fn workflow_doc_paths() -> Vec<PathBuf> {
@@ -291,167 +279,6 @@ fn code_mode_runtime_is_decoupled_from_orchestrator_bundle() {
             "R1 packages/hya-code-mode/runtime.ts must not contain `{forbidden}`"
         );
     }
-    let orchestrator = std::fs::read_to_string(root.join("bundles/extra/orchestrator/runtime.ts"))
-        .expect("orchestrator runtime source");
-    assert!(
-        orchestrator.contains("orchestrator-scout"),
-        "bundles/extra/orchestrator/runtime.ts keeps its bundle-owned workflow personality"
-    );
-}
-
-#[test]
-fn every_extra_bundle_prepares_and_its_closure_reads_back() {
-    let dirs = extra_bundle_dirs();
-    assert!(
-        !dirs.is_empty(),
-        "expected at least one bundles/extra/* source directory"
-    );
-    for dir in &dirs {
-        let source = BundleSource::read_directory(dir)
-            .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()));
-        let prepared = prepare_package(source.clone())
-            .unwrap_or_else(|error| panic!("prepare {}: {error}", dir.display()));
-        assert_eq!(prepared.bundles().len(), 1, "{}", dir.display());
-        let identity = prepared.bundles()[0].identity();
-        assert!(identity.id.starts_with("hya-extra/"), "{}", identity.id);
-        assert_eq!(identity.publisher, "hya-extra", "{}", dir.display());
-        assert_eq!(
-            identity.version,
-            hya_version::BACKEND_VERSION,
-            "{}",
-            dir.display()
-        );
-
-        let reprepared =
-            inspect_public_package(&closure_archive(&source)).expect("inspect packaged extra");
-        assert_eq!(reprepared.digest(), prepared.digest(), "{}", dir.display());
-    }
-}
-
-#[test]
-fn extra_bundles_expose_expected_plugins_agents_hooks_and_apis() {
-    let load = |name: &str| {
-        prepare_package(
-            BundleSource::read_directory(first_party_source_root().join("extra").join(name))
-                .expect("read extra bundle"),
-        )
-        .expect("prepare extra bundle")
-    };
-
-    // zvec-grep: agentless plugin with 1 MCP server and 1 skill.
-    let zvec = load("zvec-grep");
-    let zb = &zvec.bundles()[0];
-    assert_eq!(zb.kind(), PreparedBundleKind::Bundle);
-    assert!(zb.agents().is_empty());
-    assert_eq!(zb.mcp().len(), 1);
-    assert_eq!(zb.mcp()[0].local_id, "zvec-grep");
-    assert_eq!(zb.skills().len(), 1);
-    assert_eq!(zb.skills()[0].local_id, "zvec-grep");
-
-    // scout: subagent with its own MCP server and domain-only resource_view.
-    let scout = load("scout");
-    let sb = &scout.bundles()[0];
-    assert_eq!(sb.agents().len(), 1);
-    assert_eq!(sb.agents()[0].id.as_str(), "scout");
-    assert_eq!(sb.agents()[0].role, AgentRole::Child);
-    assert_eq!(sb.mcp().len(), 1);
-    let allow: Vec<&str> = sb.agents()[0]
-        .resource_view
-        .allow
-        .iter()
-        .map(String::as_str)
-        .collect();
-    assert_eq!(allow.len(), 4);
-    for expected in [
-        "harness:tool/read",
-        "harness:tool/grep",
-        "harness:tool/glob",
-        "bundle:hya-extra/scout/mcp/zvec-grep",
-    ] {
-        assert!(
-            allow.contains(&expected),
-            "scout missing {expected}: {allow:?}"
-        );
-    }
-    assert!(!allow.contains(&"harness:tool/report"));
-
-    // jev-model-router & model-fallback: bun process plugins with one hook each.
-    for (dir, id, hook, script) in [
-        (
-            "jev-model-router",
-            "hya-extra/jev-model-router",
-            "chat.params",
-            "router.ts",
-        ),
-        (
-            "model-fallback",
-            "hya-extra/model-fallback",
-            "model.fallback",
-            "fallback.ts",
-        ),
-    ] {
-        let prepared = load(dir);
-        let bundle = &prepared.bundles()[0];
-        assert_eq!(bundle.namespace(), dir);
-        assert!(bundle.agents().is_empty() && bundle.tools().is_empty());
-        assert_eq!(
-            bundle
-                .hooks()
-                .iter()
-                .map(|h| h.local_id.as_str())
-                .collect::<Vec<_>>(),
-            [hook]
-        );
-        let process = prepared
-            .bundle_process(id)
-            .expect("explicit extensions.process");
-        assert_eq!(process.kind, hya_bundle::PreparedProcessKind::Bun);
-        assert_eq!(
-            process.command,
-            ["bun", "run", &format!("${{BUNDLE_ROOT}}/{script}")]
-        );
-        assert_eq!(
-            bundle
-                .extensions()
-                .iter()
-                .map(|f| f.source_path.as_str())
-                .collect::<Vec<_>>(),
-            [script]
-        );
-    }
-
-    // token-summary: bun process plugin with one tool and one GET session /usage API.
-    let ts = load("token-summary");
-    let tb = &ts.bundles()[0];
-    assert_eq!(tb.namespace(), "token-summary");
-    assert!(tb.agents().is_empty() && tb.hooks().is_empty());
-    assert_eq!(tb.tools().len(), 1);
-    assert_eq!(tb.tools()[0].local_id, "token_summary");
-    assert_eq!(tb.tools()[0].source_path, "summary.ts");
-    let proc_ts = ts
-        .bundle_process("hya-extra/token-summary")
-        .expect("token-summary process");
-    assert_eq!(proc_ts.kind, hya_bundle::PreparedProcessKind::Bun);
-    assert_eq!(proc_ts.command, ["bun", "run", "${BUNDLE_ROOT}/summary.ts"]);
-    let apis = ts.bundle_apis("hya-extra/token-summary");
-    assert_eq!(apis.len(), 1);
-    assert_eq!(apis[0].id, "usage");
-    assert_eq!(apis[0].method, hya_bundle::ApiMethod::Get);
-    assert_eq!(apis[0].scope, hya_bundle::ApiScope::Session);
-    assert_eq!(apis[0].path, "/usage");
-    assert_eq!(apis[0].request_schema, None);
-    assert_eq!(
-        apis[0].response_schema.as_deref(),
-        Some("schemas/usage.json")
-    );
-    assert!(!apis[0].description.is_empty());
-    assert_eq!(
-        tb.extensions()
-            .iter()
-            .map(|f| f.source_path.as_str())
-            .collect::<Vec<_>>(),
-        ["summary.ts", "schemas/usage.json"]
-    );
 }
 
 #[test]

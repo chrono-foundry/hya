@@ -11,8 +11,7 @@ hya/
 ├── crates/                  # Rust workspace crates (backend, kernel, runtime-abi, engine, store, server, SDK, migration, relay, xtask, e2e)
 ├── bundles/
 │   ├── builtin/             # 21 trusted first-party bundles (17 native ABI v2, 4 of them provider bundles; 3 static presets, 1 JS/TUI v2)
-│   ├── extra/               # 6 optional installable hya-extra/* bundles (zvec-grep, scout, jev-model-router, model-fallback, token-summary, orchestrator)
-│   └── examples/            # argus-example (Workflow), cli-driver-example (CLI commands), mini-agents (replaceability: task + child session)
+│   └── shared/              # Helpers shared by first-party native bundles
 ├── packages/
 │   ├── hya-code-mode/       # Core Code Mode JS runtime (promoted into hya-bare)
 │   ├── hya-tui/             # Interactive Bun/OpenTUI terminal frontend (hya.v2)
@@ -107,7 +106,7 @@ flowchart BT
 | One of the 8 bare-mode core tools (`read`/`write`/`edit`/`bash`/`grep`/`todo`/`rewrite`/`skill`) or `Rewrite` rules | `crates/hya-core/src/kernel` |
 | Core Code Mode runtime | `packages/hya-code-mode` + `crates/hya-app/src/code_mode.rs` |
 | Hashline file tools, LSP/formatters, project activity, web tools, plan mode, goal/loop drivers, subagents, channels (and channel templates), workflows, or compaction | `bundles/builtin/{hashline,coding-extras,network,plan,goal,loop,multi-agent,agent-channels,workflow,compaction}/native` |
-| An example of an external bundle built only against `hya-runtime-abi` and `@hya/tui-sdk` | `bundles/examples/mini-agents` |
+| An example of an external bundle built only against `hya-runtime-abi` and `@hya/tui-sdk` | [`example/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) |
 | Permission rules, `ProjectScope`, `HandleRouter`, `ExtensionPlanes`, or the `Tool` trait | `crates/hya-tool` |
 | SQLite v2 tables, migrations, locks, `bundle_state`/`bundle_claim`, or event batching | `crates/hya-store` |
 | Offline v1-to-v2 migration or SHA-256 rollback | `crates/hya-migration` |

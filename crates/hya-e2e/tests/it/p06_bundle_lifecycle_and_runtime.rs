@@ -1094,9 +1094,9 @@ fn mini_agents_libraries() -> Vec<PathBuf> {
     libraries
 }
 
-/// Package `bundles/examples/mini-agents` with `library` as `runtime.library`.
+/// Package the test fixture with `library` as `runtime.library`.
 fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundles/examples/mini-agents");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini-agents");
     let src = dir.join("src");
     for sub in ["native", "tools", "tui"] {
         std::fs::create_dir_all(src.join(sub)).unwrap();

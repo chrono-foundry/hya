@@ -74,7 +74,6 @@ IGNORED_EXACT_FILES = {
     ".gitignore",
     ".github/PULL_REQUEST_TEMPLATE.md",
     ".github/workflows/builtin-bundles.yml",
-    ".github/workflows/bundles.yml",
     ".github/workflows/install-smoke.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/release.yml",
@@ -87,13 +86,11 @@ IGNORED_EXACT_FILES = {
 }
 
 # Directories that never affect the main `ci.yml` gate (meta-docs or covered by
-# independent bundle workflows such as `.github/workflows/bundles.yml`).
+# independent bundle verification).
 IGNORED_PREFIXES = (
     ".agent-docs/",
     ".agents/",
     ".planning/",
-    "bundles/examples/",
-    "bundles/extra/",
     "scripts/bundle-ci/",
 )
 

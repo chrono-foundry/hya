@@ -311,7 +311,7 @@ jobs:
       # Bundle TUI extensions run in the `@hya/tui-sdk` host installed above.
       - name: bundle TUI extension tests
         if: ${{ !cancelled() }}
-        run: bun test bundles/builtin/ bundles/examples/mini-agents/tui/
+        run: bun test bundles/builtin/
 
   tui:
     needs: [changes, build-bin]

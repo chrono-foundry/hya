@@ -30,8 +30,8 @@ members = [
     "bundles/builtin/provider-openai/native",
     "bundles/builtin/provider-grok/native",
     "bundles/builtin/direct-shell/native",
-    "bundles/examples/cli-driver-example/native",
-    "bundles/examples/mini-agents/native",
+    "crates/hya-backend/tests/fixtures/cli-driver-example/native",
+    "crates/hya-e2e/tests/fixtures/mini-agents/native",
 ]
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 

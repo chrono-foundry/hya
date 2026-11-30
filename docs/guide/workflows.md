@@ -89,10 +89,10 @@ Add `--json` to `hya workflow run` if you want structured JSON results for a scr
 
 ## Try the full Argus example
 
-Prebuilt releases include a rich multi-stage example bundle called **Argus** (`examples/hya-argus-example.hyabundle` inside your install folder, e.g. `~/.local/examples/hya-argus-example.hyabundle`) that demonstrates parallel investigation, implementation, dual architecture/quality review, and verification:
+The official registry publishes **Argus**, a multi-stage example that demonstrates parallel investigation, implementation, dual architecture/quality review, and verification:
 
 ```sh
-hya bundle install ~/.local/examples/hya-argus-example.hyabundle
+hya bundle install hya/argus-example -y
 hya bundle info hya/argus-example
 hya workflow run argus --input request="Add retry backoff to the webhook client"
 ```

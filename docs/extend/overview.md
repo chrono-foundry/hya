@@ -29,7 +29,7 @@ Use this page to pick the lightest tool that solves your problem.
 2. **Step up to Workflows (`*.hya.md`)** when you want Hya to follow an explicit multi-stage graph where a reviewer verifies an implementer's work instead of letting one agent grade its own homework.
 3. **Package a `.hyabundle`** when you want to distribute custom agents, Bun/Rust tools, lifecycle hooks, custom HTTP endpoints, or TUI panels to teammates in a single verified file (`hya bundle install team-pack.hyabundle`).
 
-A bundle you write gets the same entry points as Hya's own first-party bundles: they load through the same Native ABI v2 and `@hya/tui-sdk` v2 path, with no private hook into the core. [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents), built against `hya-runtime-abi` and `@hya/tui-sdk` alone, replaces `hya/multi-agent`'s `task` tool and child session under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
+A bundle you write gets the same entry points as Hya's own first-party bundles: they load through the same Native ABI v2 and `@hya/tui-sdk` v2 path, with no private hook into the core. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents), built against `hya-runtime-abi` and `@hya/tui-sdk` alone, replaces `hya/multi-agent`'s `task` tool and child session under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
 
 Already built plugins for **Claude Code**? You don't have to rewrite them—install them straight into Hya with:
 

@@ -1,9 +1,8 @@
 kind: Bundle
 schema_version: 2
-version_ref: hya
 identity:
   id: hya-extra/zvec-grep
-  version: 0.0.0
+  version: 1.0.0
   publisher: hya-extra
 resources:
   mcp:

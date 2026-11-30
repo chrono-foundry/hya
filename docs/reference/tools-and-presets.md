@@ -284,9 +284,12 @@ bundles:
 
 ---
 
-## 5. Optional Extra & Example Bundles (`bundles/extra/`, `bundles/examples/`)
+## 5. Optional Extra & Example Bundles
 
-Source checkouts also include six optional official bundles under `bundles/extra/` (plus runnable examples such as `bundles/examples/argus-example`) that you can package with `hya bundle pack <dir> <out.hyabundle>`, verify with `hya bundle verify --strict --protocol-smoke`, and install when needed:
+The official registry publishes six optional bundles and runnable examples such as
+`hya/argus-example`. Browse with `hya bundle search --remote ""` and install by
+ID, for example `hya bundle install hya-extra/jev-model-router -y`.
+
 
 | Bundle ID | What it adds |
 | --- | --- |

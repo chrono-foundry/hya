@@ -121,13 +121,9 @@ class ClassifyPathsTests(unittest.TestCase):
         self.assertFalse(res.frontend)
         self.assertFalse(res.build_bin)
 
-    def test_extra_and_example_bundles_skip_main_ci(self) -> None:
+    def test_independent_builtin_bundle_ci_skips_main_ci(self) -> None:
         res = classify_paths([
-            "bundles/extra/jev-model-router/router.ts",
-            "bundles/extra/token-summary/bundle.yaml",
-            "bundles/examples/argus-example/bundle.yaml",
             "scripts/bundle-ci/verify.mjs",
-            ".github/workflows/bundles.yml",
             ".github/workflows/builtin-bundles.yml",
         ])
         self.assertEqual(res, ScopeResult())

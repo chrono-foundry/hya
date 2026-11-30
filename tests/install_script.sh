@@ -27,11 +27,6 @@ help=$(bash ./install.sh --help)
 script=$(<./install.sh)
 ci_workflow=$(<.github/workflows/ci.yml)
 release_workflow=$(<.github/workflows/release.yml)
-package_helper=$(<scripts/package-argus-example.sh)
-contains "$release_workflow" "examples/hya-argus-example.hyabundle"
-[[ -x ./scripts/package-argus-example.sh ]] || fail "Argus package helper must be executable"
-contains "$package_helper" "package-bundle"
-not_contains "$package_helper" "7z a"
 contains "$script" "set -Eeuo pipefail"
 contains "$script" "stage-first-party-bundles"
 contains "$script" "stage-bun-programs"

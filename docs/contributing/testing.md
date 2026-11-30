@@ -60,7 +60,7 @@ cargo test -p hya-e2e --test it p38_relay:: -- --test-threads=4
 
 ### Replaceability example (`T2.61`)
 
-`example_mini_agents_replaces_builtin_task` in `p06_bundle_lifecycle_and_runtime.rs` packs [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) with its library, installs it, and runs `hya --bare` with FakeLlm. It asserts that the model is offered exactly the bare tools plus `task`, that the child turn's answer comes back in the parent's `task` result, and that `GET /v2/sessions/{child}` names the calling session as `parent`. The example's library must come from the same Cargo invocation as `hya`:
+`example_mini_agents_replaces_builtin_task` in `p06_bundle_lifecycle_and_runtime.rs` packs the [mini-agents fixture](../../crates/hya-e2e/tests/fixtures/mini-agents) with its library, installs it, and runs `hya --bare` with FakeLlm. It asserts that the model is offered exactly the bare tools plus `task`, that the child turn's answer comes back in the parent's `task` result, and that `GET /v2/sessions/{child}` names the calling session as `parent`. The example's library must come from the same Cargo invocation as `hya`:
 
 ```sh
 cargo build-hya -p hya-mini-agents-example
@@ -138,11 +138,10 @@ HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- \
 | **Cross-boundary contracts & adapters** (`proto/hya/v2/**`, `hya-api`, `hya-proto`, `hya-runtime-abi`, `hya-server`, `hya-backend`, `hya-plugin*`, `versions.toml`, `packages/*/package.json`, `frontend-version.ts`, `operations.json`) | Full Rust + Frontend + `tui` (plus `docs` when `proto/hya/v2/**` or `docs/protocol/*` changes) |
 | **Repo meta-docs** (`README.md`, `AGENTS.md`, `.agents/**`) | `changes` → `ci-gate` only |
 
-Bundle verification runs in two additional independent workflows (see **[`hyabundle` Specification](../extend/hyabundle-spec.md#8-independent-bundle-ci-architecture)** and **[ADR-0038](../adr/0038-hyabundle-standard-and-independent-ci.md)**):
+Built-in bundle verification runs in an independent workflow (see **[`hyabundle` Specification](../extend/hyabundle-spec.md#8-independent-bundle-ci-architecture)** and **[ADR-0038](../adr/0038-hyabundle-standard-and-independent-ci.md)**):
 
 - **`.github/workflows/builtin-bundles.yml` (`builtin-bundles`):** Dedicated to `bundles/builtin/**` (static validation, per-crate native tests + `cdylib` ABI checks, JS/static matrix + JSON-RPC smoke, and bare-vs-full smoke).
-- **`.github/workflows/bundles.yml` (`bundles`):** Dedicated to `bundles/extra/**` and `bundles/examples/**` (backed by `scripts/bundle-ci/` with zero dependency on Hya's core Rust/E2E/TUI suites).
 
 Manual runs via `workflow_dispatch` accept a `scope` input (`all`, `auto`, `rust`, `frontend`, `docs`, defaulting to `all`).
 
-When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the seventeen lockstep native ABI v2 bundle `cdylib`s, the two native example `cdylib`s (`hya-cli-driver-example`, `hya-mini-agents-example`), and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.
+When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the seventeen lockstep native ABI v2 bundle `cdylib`s, the two native fixture `cdylib`s (`hya-cli-driver-example`, `hya-mini-agents-example`), and every workspace test binary in a single `cargo nextest archive --profile ci --workspace` invocation, uploading `ci-bins` and `ci-nextest-archive`. Downstream `test`, `e2e`, and `tui` jobs fan out in parallel from those artifacts without compiling Rust again. Pure frontend runs (`rust=false`, `build_bin=true`) only build `hya` and `xtask` for `tui`.

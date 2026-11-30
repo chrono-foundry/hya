@@ -1,14 +1,14 @@
 //! Real-binary integration tests for `hya workflow` (contributed by
 //! `hya/workflow`): offline fan-in run, cross-process durable Session handoff,
-//! and the shipped Argus WorkflowBundle. Input/revision parsing, output
+//! and an installed workflow bundle. Input/revision parsing, output
 //! formatting, and catalog scope resolution are unit tests of the bundle's
 //! `cli.rs`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Output;
 
-use hya_bundle::BundleSource;
+use hya_bundle::{BundleSource, SourceFile};
 use hya_bundle_tooling::write_public_package;
 use serde_json::Value;
 
@@ -188,38 +188,47 @@ fn cli_use_run_and_state_share_durable_session_and_reject_bad_inputs() -> TestRe
 }
 
 #[test]
-fn cli_installs_and_runs_shipped_argus_workflowbundle() -> TestResult {
-    let s = Scratch::new("hya-wf-argus")?;
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("repo")?
-        .to_path_buf();
-    let pkg = s.0.join("hya-argus-example.hyabundle");
-    fs::write(
-        &pkg,
-        write_public_package(&BundleSource::read_directory(
-            repo.join("bundles/examples/argus-example"),
-        )?)?,
-    )?;
+fn cli_installs_and_runs_workflow_bundle() -> TestResult {
+    let s = Scratch::new("hya-wf-installed")?;
+    let pkg = s.0.join("workflow-fixture.hyabundle");
+    let source = BundleSource::new(
+        "workflow-fixture",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                b"kind: Bundle\nschema_version: 2\nidentity: { id: test/workflow-fixture, version: 1.0.0, publisher: test }\nagents: [{ id: fixture-workflow-worker, role: subagent, prompt: worker.md }]\nassets: [{ id: echo-input, path: workflows/echo-input.hya.md }]\n".as_slice(),
+            ),
+            SourceFile::new("worker.md", b"Run the stage.".as_slice()),
+            SourceFile::new(
+                "workflows/echo-input.hya.md",
+                ECHO_WF.replace("hya-task", "fixture-workflow-worker").into_bytes(),
+            ),
+        ],
+    );
+    fs::write(&pkg, write_public_package(&source)?)?;
     assert_success(
-        "install argus",
+        "install workflow fixture",
         &s.hya()
             .args(["bundle", "install", "-y"])
             .arg(&pkg)
             .output()?,
     );
 
-    let info = wf_json("info argus", &s, None, &["info", "argus", "--json"])?;
+    let info = wf_json(
+        "info installed workflow",
+        &s,
+        None,
+        &["info", "echo-input", "--json"],
+    )?;
     let res = wf_json(
-        "run argus",
+        "run installed workflow",
         &s,
         None,
         &[
             "run",
-            "argus",
+            "echo-input",
             "--input",
-            "request=verify-shipped",
+            "v=verify-installed",
             "--json",
         ],
     )?;
@@ -230,7 +239,7 @@ fn cli_installs_and_runs_shipped_argus_workflowbundle() -> TestResult {
     assert_eq!(res["result"]["run"]["status"], "completed");
     assert_eq!(
         res["result"]["run"]["stages"].as_array().map(Vec::len),
-        Some(10)
+        Some(1)
     );
     Ok(())
 }

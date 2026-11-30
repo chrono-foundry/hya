@@ -46,6 +46,7 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 sevenz-rust2 = { workspace = true, features = ["compress"] }
 serde_norway = { workspace = true }
 hya-relay = { workspace = true }

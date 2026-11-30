@@ -1,13 +1,9 @@
 kind: Bundle
 schema_version: 2
-version_ref: hya
 identity:
   id: hya-extra/model-fallback
-  version: 0.0.0
+  version: 1.0.0
   publisher: hya-extra
-check:
-  command: [bun, test, --pass-with-no-tests]
-  timeout_secs: 120
 runtime:
   kind: js
   mode: process

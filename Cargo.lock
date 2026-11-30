@@ -1553,6 +1553,7 @@ dependencies = [
  "hya-app",
  "hya-bundle",
  "hya-bundle-tooling",
+ "hya-cli-driver-example",
  "hya-engine",
  "hya-proto",
  "hya-provider",

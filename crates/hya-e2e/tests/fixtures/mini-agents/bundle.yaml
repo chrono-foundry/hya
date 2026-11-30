@@ -1,9 +1,8 @@
 kind: Bundle
 schema_version: 2
-version_ref: hya
 identity:
   id: example/mini-agents
-  version: 0.0.0
+  version: 1.0.0
   publisher: example
 runtime:
   kind: native

@@ -259,7 +259,7 @@ Keep these exact runtime invariants in mind when authoring bundles with `agents`
 
 ## 6. Replaceability example: `example/mini-agents`
 
-[`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) is a
+[`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) is a
 minimal multi-agent bundle. It replaces `hya/multi-agent`'s `task` tool and
 child session, and it shows that a first-party bundle has no private path into
 the core: the example is built only against `hya-runtime-abi` (plus
@@ -271,18 +271,12 @@ to end.
 
 ### Usage
 
-Build the library in the same Cargo invocation as `hya` (the Native ABI digest
-is lockstep), point the manifest at the built library, then pack and install:
+Install the package for your host ABI from the official registry, then start Hya
+with the built-in bundles disabled.
 
 ```sh
-cargo build-hya -p hya-mini-agents-example
-mkdir -p /tmp/mini/native && cp -r bundles/examples/mini-agents/{tools,tui} /tmp/mini/
-cp target/debug/libhya_mini_agents_example.so /tmp/mini/native/
-sed 's#crate_dir: native#library: native/libhya_mini_agents_example.so#' \
-  bundles/examples/mini-agents/bundle.yaml > /tmp/mini/bundle.yaml
-target/debug/hya bundle pack /tmp/mini /tmp/mini-agents.hyabundle
-target/debug/hya bundle install -y /tmp/mini-agents.hyabundle
-target/debug/hya --bare
+hya bundle install example/mini-agents -y
+hya --bare
 ```
 
 In the bare session the model is offered the standard tools plus `task`. A

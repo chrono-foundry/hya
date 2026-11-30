@@ -30,7 +30,7 @@ For a quick authoring walkthrough, see **[Creating Bundles (`.hyabundle`)](bundl
 1. **Declaration separated from implementation:** Regardless of runtime (`js`, `native`, or `static`), every exported tool, hook, MCP server, agent, skill, and slash command is declared via standardized descriptor files. Hya can statically validate schemas, index catalogs, display permission postures, register MCP endpoints, and clamp agent tool views without spawning a process or loading a dynamic library.
 2. **Minimal `hya --bare` bootability:** `hya --bare`, `hya serve --bare`, and `hya exec --bare` run the empty built-in bundle set and must always boot and run with the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) and zero dependency on `bundles/builtin/`. Each built-in bundle adds its capabilities on top of that set, and any subset works (`bundles.builtin` in `config.yaml`; prerequisites in `requires:`).
 3. **Packaged artifact separated from source tree:** Source directories may hold tests (`*.test.ts`), Rust source trees (`native/src/`), and READMEs. Packaging into `.hyabundle` includes only the declared closure and target runtime artifacts (JS entrypoints or compiled platform dynamic libraries), ensuring compact, deterministic, and optionally closed-source distribution.
-4. **Portable, independent CI:** Bundle verification does not depend on Hya's main workspace test suite, `hya-e2e`, or TUI suites. External and community bundles (`bundles/extra/`, `bundles/examples/`, or future standalone Marketplace repositories) validate with zero Hya source-tree coupling.
+4. **Portable, independent CI:** Bundle verification does not depend on Hya's main workspace test suite, `hya-e2e`, or TUI suites. The official extras and examples are packaged from the [Hya bundles repository](https://github.com/chrono-foundry/hya-bundles).
 
 ---
 
@@ -76,6 +76,8 @@ All 21 bundles in `bundles/builtin/` (17 native ABI v2 bundles—4 of which are 
 
 ### 2.2 `bundles/extra/` (6 Official Extra Bundles)
 
+Source lives in the [Hya bundles repository](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/extra).
+
 Optional bundles installed on demand (`hya bundle pack` + `hya bundle install`). Verified by the standalone `bundles` CI workflow and structured for future extraction into a dedicated Marketplace repository.
 
 | Path | Bundle ID | Runtime | Capabilities | Self-check |
@@ -89,9 +91,11 @@ Optional bundles installed on demand (`hya bundle pack` + `hya bundle install`).
 
 ### 2.3 `bundles/examples/` (Developer Examples)
 
+Source lives in the [Hya bundles repository](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples).
+
 | Path | Bundle ID | Runtime | Purpose |
 | --- | --- | --- | --- |
-| `bundles/examples/argus-example` | `hya/argus-example` | **Static** | Multi-stage Workflow example with 10 subagents (also included in release archives as a runnable example). |
+| `bundles/examples/argus-example` | `hya/argus-example` | **Static** | Multi-stage Workflow example with 10 subagents. |
 | `bundles/examples/cli-driver-example` | `hya/cli-driver-example` | **Native ABI v2** (`cdylib`) | `hya` commands routed to a native driver and to native BundleApi endpoints (see [CLI commands](#cli-commands-cli)). |
 | `bundles/examples/mini-agents` | `example/mini-agents` | **Native ABI v2** (`cdylib`) + **TUI v2** | Replaceability example: a `task` tool and child session built only against `hya-runtime-abi` and `@hya/tui-sdk`; installed, it replaces `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)). |
 
@@ -313,7 +317,7 @@ cli:
 
 Preparation rejects an invalid name, a leaf without exactly one route, a `driver` route on a non-native bundle, an `api` route to an undeclared endpoint of a JS bundle, duplicate names or flags, `conflicts_with` naming an unknown argument, `database` on a driver route or on `kind: prompt`, `value: session` or `routed_refuse` without `database: true`, more than one `value: session` argument, and a `routed_refuse` entry without exactly one known `arg` or `flag` and a `reason`. At startup `hya` rejects a command that shadows a core command or that two enabled bundles both contribute.
 
-A user-installed native bundle (`runtime.library`) contributes commands the same way, and keeps them under `--bare`; [`bundles/examples/cli-driver-example`](../../bundles/examples/cli-driver-example) routes one command to a driver, one to a native Global BundleApi endpoint, and two `database: true` commands to a Global and a Session-scope endpoint.
+A user-installed native bundle (`runtime.library`) contributes commands the same way, and keeps them under `--bare`; [`bundles/examples/cli-driver-example`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/cli-driver-example) routes one command to a driver, one to a native Global BundleApi endpoint, and two `database: true` commands to a Global and a Session-scope endpoint.
 
 #### Prerequisites and default agent (`requires:`, `default_agent:`, `can_spawn: ["*"]`)
 
@@ -643,14 +647,12 @@ Hya selects the physical load source for the 21 built-in bundles automatically b
 
 ## 8. Independent Bundle CI Architecture
 
-Bundle CI is split out of Hya's core workspace workflow (`.github/workflows/ci.yml`) into **two dedicated workflows** backed by a zero-dependency portable runner under `scripts/bundle-ci/`:
+Bundle CI is split out of Hya's core workspace workflow (`.github/workflows/ci.yml`) into a dedicated built-in bundle workflow backed by a zero-dependency portable runner under `scripts/bundle-ci/`:
 
 ```text
 .github/workflows/
 ├── ci.yml                  # Core Hya CI (Rust crates, E2E, Frontend, TUI, Docs)
-│                           #   -> bundles/extra/** and bundles/examples/** do NOT trigger core Rust/E2E/TUI
-├── builtin-bundles.yml     # Workflow: builtin-bundles (bundles/builtin/**, required branch gate)
-└── bundles.yml             # Workflow: bundles (bundles/extra/** & bundles/examples/**, Marketplace-portable)
+└── builtin-bundles.yml     # Workflow: builtin-bundles (bundles/builtin/**, required branch gate)
 
 scripts/bundle-ci/
 ├── discover.mjs            # Scans bundle roots, classifies native/js/tui/static, emits Actions matrix JSON
@@ -668,16 +670,9 @@ Scoped strictly to `bundles/builtin/**` (plus the bundle core, loader, and tooli
 5. **`bare-vs-full-smoke`** — confirms `hya exec --bare` runs without `bundles/builtin/` and that all 21 staged `.hyabundle` packages load cleanly.
 6. **`builtin-bundles-gate`** — single summary status check for branch protection.
 
-### 8.2 `bundles` Workflow (`.github/workflows/bundles.yml` — Marketplace-Portable)
+### 8.2 Official extra and example bundle releases
 
-Scoped to `bundles/extra/**` and `bundles/examples/**` (plus `scripts/bundle-ci/**`) with **zero dependency on Hya's Rust workspace tests**:
-
-1. **`discover`** — finds changed (or all) bundles via `scripts/bundle-ci/discover.mjs` and outputs a per-bundle matrix.
-2. **`verify-bundle`** *(per-bundle matrix)* — runs `scripts/bundle-ci/verify.mjs` (or `hya bundle verify --strict --protocol-smoke` + `hya bundle pack`):
-   - **Static spec validation:** `bundle.yaml`, descriptor files, path safety, symlink rejection, and secret-leak checks;
-   - **Self-check execution:** runs declared `check.command` within `timeout_secs`;
-   - **Black-box JSON-RPC protocol smoke:** spawns JS process bundles in a temp directory with `HYA_BUNDLE_ROOT` and `HYA_BUNDLE_CONFIG_FILE`, sends `initialize`, asserts declared `tools`/`hooks`/`apis` parity, and sends `shutdown`;
-   - **Deterministic pack round-trip:** when a `hya` binary is available, packs twice and asserts identical SHA-256 digests plus `hya bundle verify`.
-3. **`bundles-gate`** — aggregates per-bundle results.
-
-Because `bundles.yml` and `scripts/bundle-ci/` depend only on Bun and an optional release `hya` binary, moving `bundles/extra/` into an independent Marketplace repository requires copying the workflow and scripts with no Rust workspace glue.
+The [Hya bundles release workflow](https://github.com/chrono-foundry/hya-bundles/actions/workflows/release-official-bundle.yml)
+packs and signs these bundles on tagged releases. The official registry lists
+portable and target-specific artifacts. Native artifacts carry the target triple,
+ABI version, and ABI digest used by the host to select a compatible package.

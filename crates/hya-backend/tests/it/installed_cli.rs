@@ -46,8 +46,7 @@ fn pack_example(scratch: &Scratch, library: &Path) -> Result<PathBuf, Box<dyn st
     let src = scratch.0.join("src");
     std::fs::create_dir_all(src.join("native"))?;
     let manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/examples/cli-driver-example/bundle.yaml"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
     )?
     .replace("crate_dir: native", &format!("library: native/{LIB}"));
     std::fs::write(src.join("bundle.yaml"), manifest)?;
@@ -400,8 +399,7 @@ async fn matching_example_library(
         .into_iter()
         .chain(example_libraries()?);
     let manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/examples/cli-driver-example/bundle.yaml"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
     )?
     .replace("crate_dir: native", &format!("library: native/{LIB}"));
     for (idx, library) in candidates.enumerate() {
@@ -542,8 +540,7 @@ async fn same_id_replacements_shadow_goal_workflow_and_provider_without_disablin
 
     // `--pure` also hides standalone installed commands (exit 2).
     let example_manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/examples/cli-driver-example/bundle.yaml"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
     )?
     .replace("crate_dir: native", &format!("library: native/{LIB}"));
     install_prepared_native(

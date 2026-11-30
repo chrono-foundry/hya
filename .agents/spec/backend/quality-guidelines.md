@@ -415,7 +415,7 @@ engine.refresh_runtime(|candidate| {
   (`ubuntu-22.04`), `aarch64-unknown-linux-gnu` (`ubuntu-22.04-arm`),
   `aarch64-apple-darwin` (`macos-15`).
 - Unified archive per target: `hya-<version>-<target>.tar.gz` with `bin/hya`,
-  the twenty-one first-party bundles, the Argus example bundle, Bun,
+  the twenty-one first-party bundles, Bun,
   `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and
   `lib/hya/tui-sdk`.
 - Installer: releases publish no installer script. `scripts/hya-install.sh`
@@ -451,7 +451,7 @@ cargo run -p xtask -- release-rehearsal \
 - The publishing job uses the `release` environment so repository settings can
   require manual approval.
 - Unified release payload includes `bin/hya`, the twenty-one first-party bundles
-  under `bundles/`, the Argus example bundle, Bun, and production
+  under `bundles/`, Bun, and production
   `lib/hya/{bun-adapter,claude-adapter,tui,tui-web,tui-sdk}`.
 - The rehearsal requires the explicit `--no-publish` guard, builds and packages
   in a temporary directory, and never creates a tag or GitHub Release.
@@ -474,7 +474,7 @@ cargo run -p xtask -- release-rehearsal \
   rehearsal fails before build and names the lockfile version.
 - Rehearsal target outside the build matrix or a target other than the host ->
   rehearsal fails before build.
-- Missing Bun or Claude adapter, TUI/WebUI/TUI-SDK runtime, Argus package, locked
+- Missing Bun or Claude adapter, TUI/WebUI/TUI-SDK runtime, locked
   production dependency, first-party bundle, or archive member ->
   package/rehearsal smoke fails before publication.
 - Installer staging lacks `node_modules` or a required runtime dependency ->
@@ -495,7 +495,7 @@ cargo run -p xtask -- release-rehearsal \
 - Base: a rehearsal uses temporary package/extract roots and leaves the source
   checkout and release provider untouched.
 - Bad: validating only the binary while omitting the
-  adapter, TUI/WebUI, or Argus archive from assertions.
+  adapter or TUI/WebUI from assertions.
 - Bad: repairing an incomplete checked-in workflow inside a test fixture
   or accepting an empty `node_modules` directory.
 
@@ -513,8 +513,6 @@ cargo run -p xtask -- release-rehearsal \
   first-party bundles; verify `SHA256SUMS`, extract the archive, and run smoke
   checks.
 - Assert locked production dependencies and required archive members.
-- Generate `examples/hya-argus-example.hyabundle` inside the temporary package
-  from `bundles/examples/argus-example`, then assert its canonical root closure.
 - Confirm third-party actions are pinned to commit SHAs and release publication
   uses the `release` environment.
 
