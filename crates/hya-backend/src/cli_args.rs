@@ -27,6 +27,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "HYA_PROFILE", value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
+    /// Override Project trust for this process without saving a decision.
+    #[arg(long, global = true, value_parser = ["all", "limited"])]
+    pub(crate) trust: Option<String>,
+
     /// Headless prompt. An enabled bundle may claim `-p` with its own driver
     /// and flags (`hya/goal`: goal mode); otherwise it runs one headless turn.
     #[arg(short = 'p', long = "prompt", value_name = "GOAL")]
@@ -271,6 +275,16 @@ pub(crate) enum Command {
     Config {
         #[command(subcommand)]
         command: crate::config_cmd::ConfigCommand,
+    },
+    /// Inspect or record Project trust.
+    Trust {
+        #[command(subcommand)]
+        command: crate::permissions_cmd::TrustCommand,
+    },
+    /// Inspect or edit user-local permission rules.
+    Permissions {
+        #[command(subcommand)]
+        command: crate::permissions_cmd::PermissionsCommand,
     },
     /// List or inspect standalone user profiles.
     Profile {

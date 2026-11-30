@@ -873,6 +873,13 @@ async fn list_permission_modes(
     };
     let modes = modes
         .into_iter()
+        .filter(|mode| {
+            st.permissions_control.is_none()
+                || !matches!(
+                    mode.id.as_str(),
+                    hya_engine::permission_mode::MANUAL | hya_engine::permission_mode::YOLO
+                )
+        })
         .map(|mode| pb::PermissionModeSummary {
             id: mode.id,
             title: mode.title,
@@ -937,7 +944,7 @@ async fn list_saved_rules(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListSavedRulesResponse>, V2Error> {
     let request: pb::ListSavedRulesRequest = super::query_request(&[], &query)?;
-    let rules = saved_rule_rows(&st).await;
+    let rules = saved_rule_rows(&st).await?;
     let (rules, page) = paginate(rules, &request.page)?;
     Ok(Json(pb::ListSavedRulesResponse {
         rules,
@@ -946,19 +953,50 @@ async fn list_saved_rules(
 }
 
 /// Saved permission rules shared with the bootstrap snapshot.
-///
-/// Every row is an "allow always" grant, so the effect is always
-/// `RULE_PERMISSION_ALLOW`. Exact tool/MCP grants report the granted tool as
-/// `tool` with an empty `pattern`; exact command grants report `bash` plus the
-/// command; action-wide grants report the action name plus `*`. `project_id`
-/// is the store row's own scope: `"global"` for every rule except an
-/// `ExternalDirectory` grant (ADR-0026), which carries the Project it is
-/// scoped to.
-pub(crate) async fn saved_rule_rows(st: &ServerState) -> Vec<pb::SavedRule> {
-    let Ok(rows) = st.permission_requests.list_saved(None).await else {
-        return Vec::new();
+pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRule>, V2Error> {
+    if let Some(control) = &st.permissions_control {
+        let mut rows = control.list_rules().map_err(V2Error::internal)?;
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        return Ok(rows.into_iter().map(toml_rule).collect());
+    }
+    Ok(st
+        .permission_requests
+        .list_saved(None)
+        .await?
+        .into_iter()
+        .map(saved_rule)
+        .collect())
+}
+
+fn toml_rule(row: crate::StoredRuleView) -> pb::SavedRule {
+    let (tool, pattern) = row
+        .rule
+        .trim()
+        .strip_suffix(')')
+        .and_then(|rule| rule.split_once('('))
+        .unwrap_or((row.rule.trim(), ""));
+    let bucket = match row.permission {
+        pb::RulePermission::Allow => "allow",
+        pb::RulePermission::Ask => "ask",
+        pb::RulePermission::Deny => "deny",
+        pb::RulePermission::Unspecified => "",
     };
-    rows.into_iter().map(saved_rule).collect()
+    pb::SavedRule {
+        id: row.id,
+        permission: row.permission as i32,
+        tool: tool.trim().to_owned(),
+        pattern: pattern.trim().to_owned(),
+        project_id: row
+            .project_path
+            .as_ref()
+            .map_or_else(|| "global".into(), |_| String::new()),
+        rule: Some(row.rule),
+        bucket: Some(bucket.into()),
+        project_path: row
+            .project_path
+            .map(|path| path.to_string_lossy().into_owned()),
+        time_created: None,
+    }
 }
 
 fn saved_rule(row: hya_store::SavedPermission) -> pb::SavedRule {
@@ -975,6 +1013,7 @@ fn saved_rule(row: hya_store::SavedPermission) -> pb::SavedRule {
         pattern,
         time_created: row.time_created_ms.and_then(super::convert::timestamp),
         project_id,
+        ..Default::default()
     }
 }
 
@@ -982,10 +1021,19 @@ async fn delete_saved_rule(
     State(st): State<ServerState>,
     AxumPath(rule): AxumPath<String>,
 ) -> Result<Json<pb::DeleteSavedRuleResponse>, V2Error> {
-    st.permission_requests
-        .remove_saved(&rule, st.engine.permission_plane())
-        .await
-        .map_err(V2Error::from)?;
+    if let Some(control) = &st.permissions_control {
+        if control
+            .delete_rule(&rule)
+            .await
+            .map_err(V2Error::internal)?
+        {
+            st.notify_catalog_updated();
+        }
+    } else {
+        st.permission_requests
+            .remove_saved(&rule, st.engine.permission_plane())
+            .await?;
+    }
     Ok(Json(pb::DeleteSavedRuleResponse {}))
 }
 

@@ -453,7 +453,9 @@ impl RuntimeRegistry {
                 {
                     Some(roots) => (
                         directory
-                            .filter(|dir| crate::catalog_scope::trusted_workdir(dir, scope, roots))
+                            .filter(|dir| {
+                                crate::catalog_scope::trusted_workdir(dir, scope.roots(), roots)
+                            })
                             .or_else(|| roots.first().map(PathBuf::as_path)),
                         roots,
                     ),

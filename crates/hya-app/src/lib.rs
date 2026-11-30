@@ -34,6 +34,8 @@ mod native_bundles;
 pub mod oauth;
 /// Headless permission auto-reject responder for non-interactive runs.
 pub mod permission;
+/// Live provider management behind the v1 provider routes.
+mod permissions_control;
 /// Adapt plugin process handles to the engine runtime.
 pub mod plugin_adapter;
 /// Resolve plugin specs from config and per-root `.hya/plugins` manifests.
@@ -42,7 +44,6 @@ mod preset_inventory;
 pub mod project_bundles;
 pub mod project_plugins;
 mod project_scope;
-/// Live provider management behind the v1 provider routes.
 pub mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;

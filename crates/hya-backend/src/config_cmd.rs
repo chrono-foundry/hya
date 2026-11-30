@@ -144,6 +144,7 @@ pub(crate) async fn run(
                 "cache_dir": paths.cache_dir,
                 "config_file": config,
                 "models_file": models_path_from_report(&config, &report),
+                "permissions_file": hya_app::config::permissions_path_from_report(&config, &report),
                 "profiles_dir": config.with_file_name("profiles"),
                 "active_profile": active_profile,
                 "active_profile_file": profile_path(&config, active_profile)?,
@@ -177,7 +178,10 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-async fn registered_roots(db: &str, dir: Option<PathBuf>) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) async fn registered_roots(
+    db: &str,
+    dir: Option<PathBuf>,
+) -> anyhow::Result<Vec<PathBuf>> {
     let dir = match dir {
         Some(dir) => dir
             .canonicalize()

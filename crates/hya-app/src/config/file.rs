@@ -123,6 +123,12 @@ impl EngineSettings {
         self.file.models_file.as_deref()
     }
 
+    /// Permission preset selected by the effective profile.
+    #[must_use]
+    pub fn permission_preset(&self) -> Option<&str> {
+        self.file.permission_preset.as_deref()
+    }
+
     pub(crate) fn resolved_config_file(&self) -> PathBuf {
         self.config_file.clone().unwrap_or_else(active_config_path)
     }

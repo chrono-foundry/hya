@@ -2,7 +2,7 @@
 //! store's `project` tables, and git status/diff/apply.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -20,6 +20,10 @@ use super::{V2Error, scope_directory};
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/projects", get(list_projects).post(create_project))
+        .route(
+            "/v2/projects/trust",
+            get(get_project_trust).put(set_project_trust),
+        )
         .route("/v2/projects/current", get(current_project))
         .route("/v2/projects/resolve", get(resolve_project))
         .route("/v2/projects/ensure", post(ensure_project))
@@ -104,7 +108,18 @@ pub(crate) async fn ensure_project_for_path(
     st: &ServerState,
     path: &str,
 ) -> Result<(Project, bool), V2Error> {
-    let (project, created) = st.engine.store().ensure_project_for_path(path).await?;
+    let path = hya_store::normalize_project_path(path)?;
+    check_trust(st, &path)?;
+    if st.permissions_control.is_some()
+        && let Some(project) = st.engine.store().resolve_project_by_path(&path).await?
+    {
+        for root in &project.roots {
+            if root != &path {
+                check_trust(st, root)?;
+            }
+        }
+    }
+    let (project, created) = st.engine.store().ensure_project_for_path(&path).await?;
     if created {
         st.notify_projects_updated();
     }
@@ -405,4 +420,63 @@ async fn apply_patch(
             "patch cannot be applied to the current working tree",
         )),
     }
+}
+
+pub(super) fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
+    if let Some(control) = &st.permissions_control
+        && control
+            .get_project_trust(Path::new(path))
+            .map_err(V2Error::internal)?
+            .trust
+            == Some(hya_tool::ProjectTrust::None)
+    {
+        return Err(V2Error::new(
+            hya_api::error::Code::ProjectUntrusted,
+            "project trust is set to none; run `hya trust <path> limited|all` to allow opening",
+        ));
+    }
+    Ok(())
+}
+
+async fn get_project_trust(
+    State(st): State<ServerState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<Json<pb::GetProjectTrustResponse>, V2Error> {
+    let request: pb::GetProjectTrustRequest = super::query_request(&[], &query)?;
+    let path = hya_store::normalize_project_path(&request.path)?;
+    let view = trust_control(&st)?
+        .get_project_trust(Path::new(&path))
+        .map_err(V2Error::internal)?;
+    Ok(Json(pb::GetProjectTrustResponse {
+        canonical_path: view.canonical_path.to_string_lossy().into_owned(),
+        trust: view.trust.map_or("", |trust| trust.as_str()).to_owned(),
+        detected_artifacts: view.detected_artifacts,
+    }))
+}
+
+async fn set_project_trust(
+    State(st): State<ServerState>,
+    Json(request): Json<pb::SetProjectTrustRequest>,
+) -> Result<Json<pb::SetProjectTrustResponse>, V2Error> {
+    let path = hya_store::normalize_project_path(&request.path)?;
+    let trust = hya_tool::ProjectTrust::parse(&request.trust)
+        .ok_or_else(|| V2Error::invalid_argument("trust must be none, limited, or all"))?;
+    let canonical_path = trust_control(&st)?
+        .set_project_trust(Path::new(&path), trust)
+        .await
+        .map_err(V2Error::internal)?;
+    st.notify_catalog_updated();
+    Ok(Json(pb::SetProjectTrustResponse {
+        canonical_path: canonical_path.to_string_lossy().into_owned(),
+        trust: trust.as_str().to_owned(),
+    }))
+}
+
+fn trust_control(st: &ServerState) -> Result<&dyn crate::PermissionsControl, V2Error> {
+    st.permissions_control.as_deref().ok_or_else(|| {
+        V2Error::new(
+            hya_api::error::Code::Unavailable,
+            "permissions control is unavailable",
+        )
+    })
 }

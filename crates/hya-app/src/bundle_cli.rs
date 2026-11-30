@@ -273,11 +273,25 @@ fn build_read_only_scope_snapshot(
         .map(|(id, error)| format!("installed bundle {id}: {error}"))
         .collect();
 
+    let permissions =
+        crate::config::PermissionsStore::open(crate::config::active_permissions_path()?)?
+            .snapshot();
+    let trust = crate::config::permissions_file::runtime_roots_trust(&permissions, project_roots);
+    anyhow::ensure!(
+        !trust.has_blocked,
+        "project trust is set to none in permissions.toml; run `hya trust <path> limited|all` to allow opening"
+    );
+    let workdir =
+        hya_engine::catalog_scope::trusted_workdir(cwd, project_roots, &trust.trusted_all_roots)
+            .then_some(cwd);
+    let trusted_dirs =
+        hya_engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
+
     let mut project_catalogs: Vec<PreparedCatalog> = Vec::new();
     if !pure {
         let mut seen_ids = BTreeSet::new();
         let mut seen_namespaces = BTreeSet::new();
-        for root in project_roots {
+        for root in &trust.trusted_all_roots {
             let bundles_dir = crate::project_bundles::root_bundles_dir(root);
             let entries = match std::fs::read_dir(&bundles_dir) {
                 Ok(entries) => entries,
@@ -396,7 +410,7 @@ fn build_read_only_scope_snapshot(
         .context("build read-only scope bundle catalog")?;
     let mut hasher = Sha256::new();
     hasher.update(b"hya.read-only-cli-scope/v1\0");
-    for root in project_roots {
+    for root in &trusted_dirs {
         hasher.update(root.as_os_str().as_encoded_bytes());
         hasher.update(b"\0");
     }
@@ -420,7 +434,7 @@ fn build_read_only_scope_snapshot(
 
     Ok(ScopeCatalogSnapshot {
         workdir: cwd.to_path_buf(),
-        project_roots: project_roots.to_vec(),
+        project_roots: trusted_dirs.into_iter().map(Path::to_path_buf).collect(),
         bundles,
         runtime_fingerprint,
         diagnostics,

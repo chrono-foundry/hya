@@ -89,15 +89,14 @@ pub fn inert_catalog_dirs<'a>(workdir: Option<&'a Path>, roots: &'a [PathBuf]) -
 
 /// Whether the workdir belongs to a trusted root, preferring the most specific root.
 #[must_use]
-pub fn trusted_workdir(workdir: &Path, scope: &CatalogScope, trusted_roots: &[PathBuf]) -> bool {
+pub fn trusted_workdir(workdir: &Path, roots: &[PathBuf], trusted_roots: &[PathBuf]) -> bool {
     if trusted_roots.is_empty() {
         return false;
     }
     let Some(workdir) = workdir.canonicalize().ok() else {
         return false;
     };
-    scope
-        .roots()
+    roots
         .iter()
         .filter_map(|root| Some((root, root.canonicalize().ok()?)))
         .filter(|(_, root)| workdir.starts_with(root))

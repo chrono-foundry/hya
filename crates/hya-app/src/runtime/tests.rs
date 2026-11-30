@@ -674,16 +674,16 @@ async fn workflow_control_cold_run_and_shutdown_invariants() {
         "---\nkind: Workflow\nname: cold\ndescription: Two stages on a cold root.\nnodes:\n  first:\n    agent: hya-scout\n    directive: First.\n  second:\n    agent: hya-scout\n    directive: Second.\n---\nflowchart TD\n  first --> second\n",
     )
     .unwrap();
+    let config_path = tempdir().join("config.toml");
+    config::set_project_trust(&config_path, &agent.workdir, config::ProjectTrust::All).unwrap();
+    let settings = config::EngineSettings::load_at(&config_path).unwrap();
     let mut built = build_session_engine_pure(
         SessionStore::connect_memory().await.unwrap(),
         router,
         &agent,
         BTreeMap::new(),
         Vec::new(),
-        (
-            InvocationPolicy::default(),
-            config::EngineSettings::default(),
-        ),
+        (InvocationPolicy::default(), settings),
     )
     .await
     .unwrap();
@@ -987,6 +987,9 @@ async fn built_shutdown_cancels_started_workflow_while_reads_stay_unblocked() {
     }));
     let mut agent = agent_with_model("hya/offline", None);
     agent.workdir = workdir.clone();
+    let config_path = tempdir().join("config.toml");
+    config::set_project_trust(&config_path, &workdir, config::ProjectTrust::All).unwrap();
+    let settings = config::EngineSettings::load_at(&config_path).unwrap();
     let mut built = build_session_engine_with_mcp_defer(
         SessionStore::connect_memory().await.unwrap(),
         router,
@@ -995,7 +998,7 @@ async fn built_shutdown_cancels_started_workflow_while_reads_stay_unblocked() {
         Vec::new(),
         (
             InvocationPolicy::compile(PermissionModel::Danger, Vec::new()).unwrap(),
-            config::EngineSettings::default(),
+            settings,
         ),
         EngineBuildOptions {
             defer_mcp: false,
@@ -3652,7 +3655,8 @@ async fn builtin_selection_precedence_and_bundles_flag() {
 async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> anyhow::Result<()> {
     use config::{ProjectTrust, RuleBucket, add_permission_rule, set_project_trust};
     use hya_engine::{CatalogScope, CoreError};
-    use hya_tool::Invocation;
+    use hya_server::PermissionsControl as _;
+    use hya_tool::{Action, Invocation};
 
     let home = tempdir();
     let first = tempdir();
@@ -3696,10 +3700,24 @@ async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> 
     )
     .await?;
     let engine = built.engine();
+    let project = engine
+        .store()
+        .create_project(
+            "trust fixture",
+            &[
+                first.to_string_lossy().into_owned(),
+                second.to_string_lossy().into_owned(),
+            ],
+        )
+        .await?;
     let scope = CatalogScope::Project {
-        id: hya_proto::ProjectId::new(),
+        id: project.id,
         roots: vec![first.clone(), second.clone()],
     };
+    let manager = crate::permissions_control::PermissionsManager::new(
+        engine.clone(),
+        built.catalog_refresh.clone(),
+    );
     let binding = engine.bind_scope_runtime(&scope, &second).await?;
     let names: Vec<_> = binding
         .skills()
@@ -3717,6 +3735,26 @@ async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> 
         .clone()
         .unwrap();
     let command = Invocation::command("bash", "git status");
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Ask);
+    assert!(
+        manager
+            .add_grant(Some(&second), Action::Bash, "git *")
+            .await
+            .is_err()
+    );
+    manager
+        .add_grant(Some(&second), Action::Bash, "git status")
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Allow);
+    let rules = manager.list_rules().map_err(anyhow::Error::msg)?;
+    assert_eq!(rules[0].rule, "Bash(git status)");
+    assert!(
+        manager
+            .delete_rule(&rules[0].id)
+            .await
+            .map_err(anyhow::Error::msg)?
+    );
     assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Ask);
     add_permission_rule(
         &config_path,
@@ -3737,7 +3775,11 @@ async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> 
     engine.bind_scope_runtime(&scope, &second).await?;
     assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Deny);
     std::fs::write(&permissions_path, valid)?;
-    set_project_trust(&config_path, &first, ProjectTrust::Limited)?;
+    manager
+        .set_project_trust(&first, ProjectTrust::Limited)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(registry.scope_overlay(&scope.key()).is_none());
     let limited = engine.bind_scope_runtime(&scope, &second).await?;
     assert!(
         limited

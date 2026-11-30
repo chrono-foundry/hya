@@ -163,7 +163,7 @@ async fn bootstrap(
         skills,
         tools,
         interactions: Vec::new(),
-        saved_rules: super::catalog::saved_rule_rows(&st).await,
+        saved_rules: super::catalog::saved_rule_rows(&st).await?,
         sessions_cursor: String::new(),
         context_files,
     }))

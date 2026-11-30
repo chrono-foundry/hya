@@ -224,12 +224,7 @@ impl WorkflowService {
             .catalog_reader()
             .resolve_scope_catalog(None, directory)
             .await?;
-        let dir = if scope.workdir.as_os_str().is_empty() {
-            directory
-        } else {
-            Some(scope.workdir.as_path())
-        };
-        let roots = WorkflowCatalogRoots::for_scope(dir, &scope.project_roots);
+        let roots = WorkflowCatalogRoots::for_scope(None, &scope.project_roots);
         let catalog = self.cached_catalog(roots, &scope.bundles);
         Ok(catalog.summaries())
     }
@@ -352,8 +347,7 @@ impl WorkflowService {
     ) -> Result<Arc<WorkflowCatalog>, WorkflowControlError> {
         let runtime = self.runtime()?;
         let (scope, _) = self.resolve_session_scope(&runtime, session).await?;
-        let roots =
-            WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
+        let roots = WorkflowCatalogRoots::for_scope(None, &scope.project_roots);
         Ok(self.cached_catalog(roots, &scope.bundles))
     }
 
@@ -408,8 +402,7 @@ impl WorkflowService {
             .catalog_reader()
             .resolve_scope_catalog(Some(session), Some(workdir))
             .await?;
-        let roots =
-            WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
+        let roots = WorkflowCatalogRoots::for_scope(None, &scope.project_roots);
         let catalog = self.cached_catalog(roots, &scope.bundles);
         decorate_projection(&catalog, &mut state);
         Ok(state)
@@ -520,8 +513,7 @@ impl WorkflowService {
             .as_deref()
             .or_else(|| selected.as_ref().map(|selection| selection.name.as_str()))
             .ok_or(WorkflowControlError::MissingSelection { session })?;
-        let roots =
-            WorkflowCatalogRoots::for_scope(Some(scope.workdir.as_path()), &scope.project_roots);
+        let roots = WorkflowCatalogRoots::for_scope(None, &scope.project_roots);
         let catalog = self.cached_catalog(roots, &scope.bundles);
         let entry = catalog.resolve(workflow_name)?;
 

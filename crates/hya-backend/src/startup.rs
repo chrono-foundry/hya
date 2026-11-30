@@ -344,6 +344,19 @@ async fn shutdown(built: &mut BuiltSessionEngine) -> anyhow::Result<()> {
     built.shutdown().await.context("shutdown headless runtime")
 }
 
+pub(crate) fn apply_trust_override(cli: &crate::Cli) -> hya_app::config::ProjectTrustStatus {
+    let trust = cli
+        .trust
+        .as_deref()
+        .and_then(hya_app::config::ProjectTrust::parse);
+    hya_app::config::set_cli_trust_override(trust);
+    trust
+}
+
+pub(crate) fn preflight_project_trust(cli: &crate::Cli) -> anyhow::Result<()> {
+    crate::permissions_cmd::preflight(&std::env::current_dir()?, apply_trust_override(cli))
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]

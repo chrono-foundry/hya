@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_engine::{
-    AgentSpec, BundleApiCall, BundleApiError, CatalogScope, CategoryRegistry, CoreError,
-    CreateSession, DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
+    AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CoreError, CreateSession,
+    DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
     ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine,
     SidecarEnvironment as _, StoreHostAdapter, TurnBinding, apply_agent_model_preference,
     resolve_configured_agent_model,
@@ -1652,11 +1652,21 @@ impl HostCatalogReader for AppHostRuntime {
                     (PathBuf::new(), binding)
                 }
             };
-            let project_roots = match binding.scope() {
-                CatalogScope::Project { roots, .. } => roots.clone(),
-                CatalogScope::Directory(dir) => vec![dir.clone()],
-                CatalogScope::Global => Vec::new(),
-            };
+            // Only these directories can contribute repository catalog assets.
+            let roots = binding
+                .trusted_skill_roots()
+                .unwrap_or_else(|| binding.scope().roots());
+            let trusted_workdir = hya_engine::catalog_scope::trusted_workdir(
+                &workdir,
+                binding.scope().roots(),
+                roots,
+            )
+            .then_some(workdir.as_path());
+            let project_roots =
+                hya_engine::catalog_scope::inert_catalog_dirs(trusted_workdir, roots)
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .collect();
             let bundles = binding
                 .bundle_catalog()
                 .bundles()

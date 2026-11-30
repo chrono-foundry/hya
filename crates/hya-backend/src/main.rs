@@ -23,6 +23,7 @@ mod db_writer;
 mod exec_stream;
 mod frontend;
 mod models_cmd;
+mod permissions_cmd;
 mod profile_cmd;
 mod prompt;
 mod provider_cmd;
@@ -116,9 +117,18 @@ async fn exec_entry(
     bundles: Option<String>,
     pure: bool,
     time_budget: Option<u64>,
+    trust_override: bool,
 ) -> anyhow::Result<()> {
     match db_writer::claim_or_memory(db, "exec").await? {
         db_writer::Writer::Server(server) => {
+            if trust_override {
+                db_writer::exit_unroutable(
+                    "exec",
+                    db,
+                    &server,
+                    "--trust is local to the process that runs the session",
+                );
+            }
             if output == ExecOutput::TreeJson {
                 db_writer::exit_unroutable(
                     "exec",
@@ -453,6 +463,14 @@ async fn cmd_database_api(
     };
     match claimed {
         db_writer::Writer::Server(server) => {
+            if cli.trust.is_some() {
+                db_writer::exit_unroutable(
+                    command,
+                    &cli.db,
+                    &server,
+                    "--trust is local to the process that runs the session",
+                );
+            }
             if let Some(reason) = database.refusal(&args, cli) {
                 db_writer::exit_unroutable(command, &cli.db, &server, reason);
             }
@@ -741,6 +759,7 @@ async fn run_prompt(
     args: serde_json::Value,
 ) -> anyhow::Result<()> {
     cli_args::reject_bare_only_flags(&cli)?;
+    startup::preflight_project_trust(&cli)?;
     let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
     match route {
         Some(route) => {
@@ -768,6 +787,7 @@ async fn run_prompt(
                 cli.bundles,
                 cli.pure,
                 None,
+                cli.trust.is_some(),
             )
             .await
         }
@@ -781,6 +801,11 @@ async fn run_bundle_command(
     args: serde_json::Value,
 ) -> anyhow::Result<()> {
     cli_args::reject_bare_only_flags(&cli)?;
+    if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
+        startup::preflight_project_trust(&cli)?;
+    } else {
+        startup::apply_trust_override(&cli);
+    }
     let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
     if let bundle_cli::Route::Api {
         bundle,
@@ -836,6 +861,11 @@ async fn run_route(
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    if matches!(cli.command, Some(Command::Exec { .. } | Command::Acp)) {
+        startup::preflight_project_trust(&cli)?;
+    } else {
+        startup::apply_trust_override(&cli);
+    }
     // Validate before path absolutization or best-effort daemon discovery can
     // obscure an invalid database argument, including command-local overrides.
     let database = match &cli.command {
@@ -862,6 +892,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let pure = cli.pure;
     let db = cli.db.clone();
     match cli.command {
+        Some(Command::Trust { command }) => permissions_cmd::trust(command),
+        Some(Command::Permissions { command }) => permissions_cmd::permissions(command, &db).await,
         Some(Command::Profile { command }) => profile_cmd::run(command),
         Some(Command::Config { command }) => {
             config_cmd::run(command, &db, model, bare, bundles.as_deref(), yolo).await
@@ -919,6 +951,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Some(Command::Acp) => {
+            anyhow::ensure!(
+                cli.trust.is_none(),
+                "hya acp uses the daemon's trust policy; use hya trust to set the Project decision"
+            );
             anyhow::ensure!(!yolo, "hya acp uses the daemon's permission policy");
             acp::run(
                 absolute_db(resolve_interactive_db(&db)),
@@ -962,6 +998,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 bundles,
                 pure,
                 time_budget,
+                cli.trust.is_some(),
             )
             .await
         }

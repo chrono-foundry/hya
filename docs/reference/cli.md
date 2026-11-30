@@ -14,6 +14,7 @@
 | **Background server** | `hya serve`, `hya serve start\|status\|stop\|restart` |
 | **Remote relay** | `hya proxy`, `hya bridge`, `hya relay doctor`, `hya serve relay connect\|disconnect\|status\|link\|rotate` |
 | **Configuration** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show` |
+| **Project trust and rules** | `hya trust set\|show\|list`, `hya permissions show\|list\|add\|revoke` |
 | **Providers & auth** | `hya provider add\|list\|remove\|logout`, `hya login`, `hya oauth login\|status`, `hya models` |
 | **Sessions** | `hya sessions`, `hya sessions archive\|unarchive`, `hya tail-session` |
 | **Agents, Bundles & Workflows** | `hya agent list`, `hya bundle ...`, `hya workflow ...` |
@@ -45,6 +46,7 @@ hya [OPTIONS] [COMMAND]
 | `--transport <MODE>` | `auto` | Relay transport binding: `auto`, `grpc`, or `ws`. |
 | `--allow-host <HOST>` | Loopback only | Extra `Host` header name accepted by the server (repeatable, e.g. `--allow-host hya.lan`). |
 | `--resume [<ID>]` | — | Reopen a specific session ID in bare `hya`, or open the session picker when `<ID>` is omitted. |
+| `--trust <all\|limited>` | Saved Project decision, otherwise limited | Apply an in-process trust override for this invocation. |
 | `--yolo` | `false` | Auto-approve every tool and command without asking. |
 | `--bare` | `false` | Run with the empty built-in bundle set (`bundles.builtin` and `HYA_BUILTIN_BUNDLES` are ignored; conflicts with `--bundles`) across `hya`, `hya serve` (including `start`/`restart` and daemon auto-start), `hya exec`, `-p`, `hya loop`, `hya acp`, `hya agent list`, `hya bundle list`, `hya oauth`, `hya provider`, and `hya models`: loads zero built-in bundles (so their contributed commands, such as `hya workflow` and `hya loop`, and their provider kinds/OAuth flows do not exist), exposes the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`), uses the core's minimal `hya-bare` default agent (no enabled bundle declares `default_agent`), and retains `AGENTS.md`, disk skills, MCP, and user/project bundle/plugin adapters. Combine with `--pure` (`hya exec --bare --pure`) to also skip external `AGENTS.md`, disk skills, MCP, and user/project plugins. |
 | `--bundles <SPEC>` | `HYA_BUILTIN_BUNDLES` or `config.toml` | Select which built-in first-party bundles (`bundles/builtin/`) are enabled for this run (conflicts with `--bare`). Propagates to auto-started daemons (`hya`, `hya acp`, `hya serve start\|restart`) and works across `serve`, `exec`, `-p`, `agent list`, `bundle list`, `oauth`, `provider`, `models`, and bundle-contributed CLI commands (`hya workflow`, `hya loop`). See **[Built-in bundle selection (`--bundles`)](#built-in-bundle-selection---bundles)** below for grammar, presets, and precedence. |
@@ -323,3 +325,41 @@ Only **one writer** may hold a file-backed SQLite database (`<db>.runtime-owner.
 | `75` | Database is owned by another process (`EX_TEMPFAIL`), or flag cannot route through the running server. |
 | `130` | Interrupted by `Ctrl+C` (`SIGINT`). |
 | `143` | Terminated by `SIGTERM`. |
+
+## Project trust and saved permission rules
+
+Use `hya trust` to decide whether a checkout may contribute its local configuration,
+extensions, and skills. The decision is stored by canonical directory in the active
+profile's `permissions.toml`. Use `hya config paths` to find that file and
+`hya config validate` to check its rules and presets.
+
+```text
+hya trust set <none|limited|all> [PATH]
+hya trust <none|limited|all> [PATH]
+hya trust <PATH> <none|limited|all>
+hya trust show [PATH]
+hya trust list [--json]
+hya permissions show [--dir PATH] [--profile NAME] [--json]
+hya permissions list [--json]
+hya permissions add <allow|ask|deny> RULE [--project PATH]
+hya permissions revoke ID_OR_RULE [--project PATH]
+```
+
+Paths default to the working directory for `trust set`, `trust show`, and
+`permissions show`. Use `none` to block the Project, `limited` to open with
+user-local resources, or `all` to also load repository resources. Headless
+commands open undecided directories with limited trust. For an in-process run,
+`hya --trust all exec "summarize this project"` applies that level for the
+invocation. An explicit block takes precedence. ACP and commands routed to an
+existing server use that server's trust policy.
+
+For example, `hya permissions add allow 'Bash(git status)' --project .` saves a
+Project rule. Rules added without `--project` are global. To revoke by text,
+supply the original Project scope. A rule ID from `permissions list` identifies
+its scope and bucket.
+
+`trust list --json` returns entries with `path` and `trust` strings.
+`permissions list --json` returns entries with `id`, `scope`, `bucket`, and
+`rule` strings. The scope is `global` or a canonical path.
+`permissions show --json` returns `trust`, `default_mode`,
+`bypass_ignores_deny`, the three rule arrays, and `additional_directories`.

@@ -11,13 +11,11 @@ use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use hya_engine::{
     CatalogScope, CoreError, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay,
 };
-use hya_tool::{PermissionModel, PermissionPlane, ProjectTrust};
+use hya_tool::{PermissionModel, PermissionPlane};
 use sha2::Digest as _;
 
-use crate::config::permissions_file::{cli_trust_override, path_for_config};
-use crate::config::{
-    PermissionsFile, PermissionsStore, compile_effective_policy, effective_roots_trust,
-};
+use crate::config::permissions_file::{path_for_config, runtime_roots_trust};
+use crate::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
 
 use crate::bundle_config::BundleConfigResolver;
 use crate::installed_bundle_refresh::{
@@ -185,6 +183,35 @@ impl ProjectScopeRefresh {
         self
     }
 
+    pub(crate) async fn refresh_permission_slots(&self) -> anyhow::Result<()> {
+        let Some(permissions) = &self.permissions else {
+            return Ok(());
+        };
+        permissions.refresh();
+        let scopes: Vec<_> = self
+            .scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for scope in scopes {
+            let mut sources = scope.lock().await;
+            let Some(slot) = &sources.policy else {
+                continue;
+            };
+            let roots = slot.roots.clone();
+            let preset = slot.preset.clone();
+            let snapshot = permissions
+                .published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            permissions.update_scope(&mut sources.policy, snapshot, &roots, preset)?;
+        }
+        Ok(())
+    }
+
     /// The process-wide installed-bundle refresh.
     #[must_use]
     pub fn installed(&self) -> &Arc<InstalledBundleRefresh> {
@@ -230,20 +257,14 @@ impl ProjectScopeRefresh {
                     .snapshot()
             }
         };
-        let mut trust = effective_roots_trust(&snapshot, all_roots);
-        let trust_override = cli_trust_override();
-        if trust.has_blocked || trust_override == Some(ProjectTrust::None) {
+        let trust = runtime_roots_trust(&snapshot, all_roots);
+        if trust.has_blocked {
             runtime.drop_scope(&key);
             *state = ProjectSources::default();
             return Err(CoreError::Invalid(
-                "project trust is set to none; run `hya trust <dir> limited|all` to allow opening"
+                "project trust is set to none in permissions.toml; run `hya trust <path> limited|all` to allow opening"
                     .into(),
             ));
-        }
-        match trust_override {
-            Some(ProjectTrust::All) => trust.trusted_all_roots = all_roots.to_vec(),
-            Some(ProjectTrust::Limited) => trust.trusted_all_roots.clear(),
-            _ => {}
         }
         let skill_roots = trust.trusted_all_roots;
         let previous_overlay = runtime.scope_overlay(&key);

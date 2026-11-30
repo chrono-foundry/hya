@@ -657,6 +657,7 @@ pub use hya_server::RuntimeTaskOwner;
 pub struct BuiltSessionEngine {
     engine: Arc<SessionEngine>,
     agent_model_control: PersistentAgentModelControl,
+    catalog_refresh: Arc<RuntimeExtensionsRefresh>,
     asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
     mcp_control: Arc<dyn hya_server::McpControl>,
@@ -1319,7 +1320,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_runtime_owner(owner_run_id)
         .with_global_reasoning(settings.reasoning())
         .with_catalog_scope_cache(settings.scopes())
-        .with_catalog_refresh(catalog_refresh)
+        .with_catalog_refresh(catalog_refresh.clone())
         .with_sidecar_environment(sidecar_environment.clone())
         .with_model_categories(categories.clone())
         // Route `categories:` failover chains into the engine's cross-model
@@ -1433,6 +1434,7 @@ async fn build_session_engine_with_mcp_defer(
         bundle_commands,
         lifecycle,
         agent_model_control,
+        catalog_refresh,
         runtime_owner: owner_guard.disarm(),
     })
 }
@@ -1533,7 +1535,12 @@ impl ServerEngine {
         let engine = self.built.engine();
         let provider_manager = crate::ProviderManager::new(Arc::clone(&engine), self.kinds);
         let bundle_commands = self.built.bundle_commands.clone();
+        let permissions = crate::permissions_control::PermissionsManager::new(
+            engine.clone(),
+            self.built.catalog_refresh.clone(),
+        );
         let state = hya_server::AppState::new(engine, self.agent)
+            .with_permissions_control(Arc::new(permissions))
             .with_provider_control(Arc::new(provider_manager.clone()))
             .with_question_requests(questions)
             .with_mcp_control(self.built.mcp_control())

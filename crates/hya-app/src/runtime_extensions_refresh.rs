@@ -7,7 +7,7 @@ use crate::runtime_reconcile::RuntimeReconciler;
 
 /// Refresh config plugins at the same bind/explicit-refresh boundary as bundles.
 pub(crate) struct RuntimeExtensionsRefresh {
-    catalogs: crate::ProjectScopeRefresh,
+    pub(crate) catalogs: crate::ProjectScopeRefresh,
     reconciler: Arc<RuntimeReconciler>,
     config_file: PathBuf,
     applied: tokio::sync::Mutex<Option<String>>,

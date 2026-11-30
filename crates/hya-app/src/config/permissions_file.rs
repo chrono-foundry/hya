@@ -153,7 +153,7 @@ pub(crate) fn cli_trust_override() -> ProjectTrustStatus {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     match path.canonicalize() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::path::absolute(path),
         result => result,
@@ -277,6 +277,17 @@ pub fn effective_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> Roots
     result
 }
 
+pub(crate) fn runtime_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
+    let mut trust = effective_roots_trust(file, roots);
+    match cli_trust_override() {
+        Some(ProjectTrust::None) => trust.has_blocked = true,
+        Some(ProjectTrust::All) => trust.trusted_all_roots = roots.to_vec(),
+        Some(ProjectTrust::Limited) => trust.trusted_all_roots.clear(),
+        None => {}
+    }
+    trust
+}
+
 fn mode_rank(mode: PermissionModel) -> u8 {
     match mode {
         PermissionModel::DontAsk => 0,
@@ -327,6 +338,21 @@ pub fn compile_effective_policy(
     project_roots: &[PathBuf],
     cli_mode_override: Option<PermissionModel>,
 ) -> anyhow::Result<PermissionPolicy> {
+    compile(effective_permission_spec(
+        file,
+        preset,
+        project_roots,
+        cli_mode_override,
+    )?)
+}
+
+/// Merge the user, selected preset, and matching Project permission settings.
+pub fn effective_permission_spec(
+    file: &PermissionsFile,
+    preset: Option<&str>,
+    project_roots: &[PathBuf],
+    cli_mode_override: Option<PermissionModel>,
+) -> anyhow::Result<PermissionRuleSpec> {
     let mut spec = PermissionRuleSpec {
         default_mode: file.default_mode,
         bypass_ignores_deny: file.bypass_ignores_deny,
@@ -377,7 +403,7 @@ pub fn compile_effective_policy(
         .or(project_mode)
         .unwrap_or(spec.default_mode);
     spec.bypass_ignores_deny = bypass_ignores_deny.unwrap_or(spec.bypass_ignores_deny);
-    compile(spec)
+    Ok(spec)
 }
 
 fn validate(file: &PermissionsFile) -> anyhow::Result<()> {
@@ -442,8 +468,9 @@ impl PermissionsStore {
     pub(super) fn with_preset(path: PathBuf, preset: Option<String>) -> anyhow::Result<Self> {
         let (metadata, raw) = read(&path)?;
         let snapshot = parse(&raw).with_context(|| format!("load {}", path.display()))?;
-        validate(&snapshot)?;
-        compile_effective_policy(&snapshot, preset.as_deref(), &[], None)?;
+        validate(&snapshot)
+            .and_then(|()| compile_effective_policy(&snapshot, preset.as_deref(), &[], None))
+            .with_context(|| format!("validate {}", path.display()))?;
         Ok(Self {
             path,
             preset,

@@ -21,6 +21,15 @@ const ECHO_WF: &str = "---\nkind: Workflow\nname: echo-input\ndescription: Echo.
 const ROUTED_WF: &str = "---\nkind: Workflow\nname: routed\ndescription: Routed.\nnodes:\n  execute: { agent: hya-task, directive: Execute, model: { id: hya/offline } }\n---\nflowchart TD\n  execute\n";
 
 fn write_wf(s: &Scratch, file: &str, body: &str) -> Result<(), std::io::Error> {
+    let config = s.0.join("config/hya");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join("permissions.toml"),
+        format!(
+            "schema_version = 1\n[projects.{}]\ntrust = \"all\"\n",
+            serde_json::Value::String(s.0.to_string_lossy().into_owned())
+        ),
+    )?;
     let dir = s.0.join(".hya/workflows");
     fs::create_dir_all(&dir)?;
     fs::write(dir.join(file), body)
@@ -28,6 +37,10 @@ fn write_wf(s: &Scratch, file: &str, body: &str) -> Result<(), std::io::Error> {
 
 fn wf(s: &Scratch, db: Option<&Path>, args: &[&str]) -> Result<Output, std::io::Error> {
     let mut cmd = s.hya();
+    cmd.env(
+        "HYA_PERMISSIONS_CONFIG",
+        s.0.join("config/hya/permissions.toml"),
+    );
     if let Some(db) = db {
         cmd.arg("--db").arg(db);
     }
@@ -302,6 +315,31 @@ fn list_reads_the_db_project_from_a_subdirectory_and_warns_about_broken_bundles(
     Ok(())
 }
 
+#[test]
+fn project_workflow_discovery_respects_limited_trust() -> TestResult {
+    let s = Scratch::new("hya-wf-trust")?;
+    write_wf(&s, "echo-input.hya.md", ECHO_WF)?;
+    let list = |trust| {
+        let mut cmd = s.hya();
+        cmd.args([
+            "--bundles",
+            "workflow",
+            "--trust",
+            trust,
+            "workflow",
+            "list",
+        ]);
+        cmd.output()
+    };
+    let limited = list("limited")?;
+    assert_success("workflow list with limited trust", &limited);
+    assert!(!String::from_utf8(limited.stdout)?.contains("echo-input"));
+    let trusted = list("all")?;
+    assert_success("workflow list with all trust", &trusted);
+    assert!(String::from_utf8(trusted.stdout)?.contains("echo-input"));
+    Ok(())
+}
+
 /// `hya workflow` is `hya/workflow`'s contributed command: under `--bare` or
 /// with the bundle disabled it does not exist.
 #[test]
@@ -361,6 +399,14 @@ fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -
         cfg_dir.join("config.toml"),
         "schema_version = 3\n\n[bundles.builtin]\nprofile = \"bare\"\nenable = [\"hya/workflow\"]\n",
     )?;
+
+    assert_success(
+        "trust project for workflow fixtures",
+        &s.hya()
+            .env("HYA_HOME", &hya_home)
+            .args(["trust", "all"])
+            .output()?,
+    );
 
     // User workflow under the same HYA_HOME config root.
     fs::create_dir_all(cfg_dir.join("workflows"))?;

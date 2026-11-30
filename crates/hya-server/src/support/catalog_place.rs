@@ -100,7 +100,7 @@ impl CatalogPlace {
         match &self.trusted_roots {
             Some(roots) => (
                 self.workdir().filter(|dir| {
-                    hya_engine::catalog_scope::trusted_workdir(dir, &self.scope, roots)
+                    hya_engine::catalog_scope::trusted_workdir(dir, self.scope.roots(), roots)
                 }),
                 roots,
             ),

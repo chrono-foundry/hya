@@ -11,7 +11,8 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use crate::state::ServerHandlers;
 
 use super::PendingEvent;
-use super::saved_permission::{SavedPermissions, action_name, install, uninstall};
+use super::saved_permission::{SavedPermissions, action_name, install, saved_row, uninstall};
+use crate::v2::V2Error;
 
 #[derive(Clone)]
 pub(crate) struct PermissionRequests {
@@ -171,7 +172,8 @@ impl PermissionRequests {
         id: &str,
         reply: PermissionReply,
         message: Option<String>,
-    ) -> Result<bool, StoreError> {
+        control: Option<&dyn crate::PermissionsControl>,
+    ) -> Result<bool, V2Error> {
         let (entry, related) = {
             let mut pending = self.inner.lock().await;
             let Some(entry) = pending.get(id) else {
@@ -179,6 +181,39 @@ impl PermissionRequests {
             };
             if entry.session != Some(session) {
                 return Ok(false);
+            }
+            if let Some(control) = control
+                && matches!(reply, PermissionReply::Always)
+                && !entry.reply.is_closed()
+                && let Some((project, pattern)) = saved_row(&entry.remember)
+            {
+                let root = if project == super::saved_permission::GLOBAL_PROJECT {
+                    None
+                } else {
+                    let id = project
+                        .parse::<hya_proto::ProjectId>()
+                        .map_err(|_| V2Error::internal("invalid permission grant project ID"))?;
+                    let project = self.store.get_project(id).await?.ok_or_else(|| {
+                        V2Error::not_found("permission grant project no longer exists")
+                    })?;
+                    let projection = self
+                        .store
+                        .with_projection(session, |p| p.session.workdir.clone())
+                        .await?;
+                    let workdir = projection.as_deref().map(std::path::Path::new);
+                    let root = project
+                        .roots
+                        .iter()
+                        .filter(|root| workdir.is_some_and(|dir| dir.starts_with(root)))
+                        .max_by_key(|root| root.len())
+                        .or_else(|| project.roots.first())
+                        .ok_or_else(|| V2Error::internal("project has no roots"))?;
+                    Some(std::path::PathBuf::from(root))
+                };
+                control
+                    .add_grant(root.as_deref(), entry.action.clone(), &pattern)
+                    .await
+                    .map_err(V2Error::invalid_argument)?;
             }
             let action = entry.action.clone();
             let remember = entry.remember.clone();
@@ -189,14 +224,19 @@ impl PermissionRequests {
         let Some(entry) = entry else {
             return Ok(false);
         };
+        let applied = if control.is_some() && matches!(reply, PermissionReply::Always) {
+            PermissionReply::Once
+        } else {
+            reply
+        };
         let save_action = entry.action;
         let save_remember = entry.remember.clone();
-        let ok = entry.reply.send(decision(reply, message)).is_ok();
-        if ok && matches!(reply, PermissionReply::Always) {
+        let ok = entry.reply.send(decision(applied, message)).is_ok();
+        if ok && control.is_none() && matches!(reply, PermissionReply::Always) {
             self.saved.remember(id, save_action, &save_remember).await?;
         }
         for item in related {
-            let _sent = item.reply.send(related_decision(reply));
+            let _sent = item.reply.send(related_decision(applied));
         }
         if ok {
             self.publish_resolved(Some(session), id);
@@ -600,8 +640,9 @@ mod tests {
 
         assert!(
             requests
-                .reply(session, "selected", PermissionReply::Reject, None)
-                .await?
+                .reply(session, "selected", PermissionReply::Reject, None, None)
+                .await
+                .map_err(|error| error.text().to_owned())?
         );
         assert!(matches!(selected_rx.await?, Decision::Reject { .. }));
         assert!(matches!(same_rx.await?, Decision::Reject { .. }));

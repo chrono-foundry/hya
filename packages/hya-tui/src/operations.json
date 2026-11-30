@@ -288,6 +288,18 @@
     "streaming": false
   },
   {
+    "method": "GET",
+    "path": "/v2/projects/trust",
+    "operationId": "Project.GetProjectTrust",
+    "streaming": false
+  },
+  {
+    "method": "PUT",
+    "path": "/v2/projects/trust",
+    "operationId": "Project.SetProjectTrust",
+    "streaming": false
+  },
+  {
     "method": "DELETE",
     "path": "/v2/projects/{project}",
     "operationId": "Project.DeleteProject",

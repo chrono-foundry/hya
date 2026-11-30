@@ -36,6 +36,8 @@ pub enum SessionPermissionMode {
     /// Every check is allowed immediately, including explicit deny rules
     /// (the `danger` invocation model, same as `--yolo`).
     Yolo,
+    /// An explicit mode from the unified permission policy.
+    Policy(PermissionModel),
     /// Manual policy plus the declaring bundle's `permission.approve` hook,
     /// consulted after every `permission.ask` interceptor deferred.
     Bundle {
@@ -47,7 +49,7 @@ pub enum SessionPermissionMode {
 }
 
 impl SessionPermissionMode {
-    /// Parse `manual`, `yolo`, or `<bundle-id>/<mode-id>`.
+    /// Parse a built-in policy mode, compatibility name, or `<bundle-id>/<mode-id>`.
     ///
     /// A bundle mode splits at the last `/`; both parts must be non-empty
     /// and the bundle id must itself contain a `/` (bundle ids are
@@ -57,6 +59,11 @@ impl SessionPermissionMode {
         match text {
             MANUAL => Some(Self::Manual),
             YOLO => Some(Self::Yolo),
+            "default" => Some(Self::Policy(PermissionModel::Default)),
+            "accept_edits" => Some(Self::Policy(PermissionModel::AcceptEdits)),
+            "plan" => Some(Self::Policy(PermissionModel::Plan)),
+            "dont_ask" => Some(Self::Policy(PermissionModel::DontAsk)),
+            "bypass" => Some(Self::Policy(PermissionModel::Bypass)),
             _ => {
                 let (bundle, mode) = text.rsplit_once('/')?;
                 (!mode.is_empty() && bundle.contains('/') && !bundle.starts_with('/')).then(|| {
@@ -69,12 +76,13 @@ impl SessionPermissionMode {
         }
     }
 
-    /// Wire form (`manual`, `yolo`, `<bundle-id>/<mode-id>`).
+    /// Stable wire ID of this mode.
     #[must_use]
     pub fn as_wire(&self) -> String {
         match self {
             Self::Manual => MANUAL.to_string(),
             Self::Yolo => YOLO.to_string(),
+            Self::Policy(model) => model.as_str().to_owned(),
             Self::Bundle { bundle, mode } => format!("{bundle}/{mode}"),
         }
     }
@@ -121,10 +129,10 @@ pub struct PublishedPermissionMode {
     pub source: String,
 }
 
-/// The two built-in modes, in listing order.
+/// The built-in modes, with the compatibility names first.
 #[must_use]
 pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
-    vec![
+    let mut modes = vec![
         PublishedPermissionMode {
             id: MANUAL.to_string(),
             title: "Manual".to_string(),
@@ -138,7 +146,43 @@ pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
                 .to_string(),
             source: BUILTIN_SOURCE.to_string(),
         },
-    ]
+    ];
+    modes.extend(
+        [
+            (
+                "default",
+                "Default",
+                "Ask before actions that need permission.",
+            ),
+            (
+                "accept_edits",
+                "Accept edits",
+                "Also allow workspace edits and writes.",
+            ),
+            (
+                "plan",
+                "Plan",
+                "Allow read-only analysis and ask before mutations.",
+            ),
+            (
+                "dont_ask",
+                "Don't ask",
+                "Reject actions that would require approval.",
+            ),
+            (
+                "bypass",
+                "Bypass",
+                "Skip prompts while honoring explicit denies by default.",
+            ),
+        ]
+        .map(|(id, title, description)| PublishedPermissionMode {
+            id: id.into(),
+            title: title.into(),
+            description: description.into(),
+            source: BUILTIN_SOURCE.into(),
+        }),
+    );
+    modes
 }
 
 /// Derive one tool call's plane from the process plane and the mode.
@@ -157,6 +201,7 @@ pub(crate) fn derive_plane(
 ) -> PermissionPlane {
     match mode {
         SessionPermissionMode::Yolo => process.with_invocation_model(PermissionModel::Danger),
+        SessionPermissionMode::Policy(model) => process.with_invocation_model(*model),
         SessionPermissionMode::Manual | SessionPermissionMode::Bundle { .. } => {
             let plane = if matches!(
                 process.invocation_model(),

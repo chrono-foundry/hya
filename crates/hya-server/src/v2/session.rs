@@ -54,6 +54,7 @@ pub(super) async fn create_session(
     Json(request): Json<pb::CreateSessionRequest>,
 ) -> Result<Json<pb::CreateSessionResponse>, V2Error> {
     let placement = session_placement(&st, &request).await?;
+    super::project::check_trust(&st, &placement.workdir)?;
     let workdir = std::path::Path::new(&placement.workdir);
     let (agent, model) = if request.agent.trim().is_empty() || request.model.trim().is_empty() {
         // An empty agent or model takes the server's default, resolved as
@@ -154,6 +155,19 @@ async fn session_placement(
                 .clone()
                 .ok_or_else(|| V2Error::session_not_found(&parent.to_string()))?,
         };
+        if st.permissions_control.is_some()
+            && let Some(project) = st
+                .engine
+                .read_projection_shared(parent)
+                .await?
+                .session
+                .project
+            && let Some(project) = st.engine.store().get_project(project).await?
+        {
+            for root in &project.roots {
+                super::project::check_trust(st, root)?;
+            }
+        }
         // The engine records the parent's Project and kind on the child.
         return Ok(Placement {
             session,
@@ -181,6 +195,9 @@ async fn session_placement(
     if !project_id.is_empty() {
         let project =
             super::project::load_project(st, super::project::parse_project(project_id)?).await?;
+        for root in &project.roots {
+            super::project::check_trust(st, root)?;
+        }
         let workdir = match workdir {
             Some(workdir) => {
                 let workdir = hya_store::normalize_project_path(workdir)?;

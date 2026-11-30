@@ -157,7 +157,9 @@ impl SessionEngine {
                     )) as Arc<dyn hya_tool::PermissionInterceptor>
                 })
             }
-            SessionPermissionMode::Manual | SessionPermissionMode::Yolo => None,
+            SessionPermissionMode::Manual
+            | SessionPermissionMode::Yolo
+            | SessionPermissionMode::Policy(_) => None,
         };
         let plane = if (scoped.is_some()
             || plane.invocation_model() == Some(hya_tool::PermissionModel::Bypass))

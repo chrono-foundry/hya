@@ -1390,3 +1390,159 @@ async fn scoped_tui_extensions_permission_modes_and_bundle_apis() {
         );
     }
 }
+
+struct TestPermissions {
+    trust: std::sync::Mutex<Option<hya_tool::ProjectTrust>>,
+    rules: std::sync::Mutex<Vec<hya_server::StoredRuleView>>,
+}
+
+#[async_trait]
+impl hya_server::PermissionsControl for TestPermissions {
+    fn get_project_trust(&self, path: &Path) -> Result<hya_server::ProjectTrustView, String> {
+        Ok(hya_server::ProjectTrustView {
+            canonical_path: path.to_path_buf(),
+            trust: *self.trust.lock().unwrap(),
+            detected_artifacts: vec![".hya/config.toml".into()],
+        })
+    }
+
+    async fn set_project_trust(
+        &self,
+        path: &Path,
+        trust: hya_tool::ProjectTrust,
+    ) -> Result<PathBuf, String> {
+        *self.trust.lock().unwrap() = Some(trust);
+        Ok(path.to_path_buf())
+    }
+
+    fn list_rules(&self) -> Result<Vec<hya_server::StoredRuleView>, String> {
+        Ok(self
+            .rules
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rule| hya_server::StoredRuleView {
+                id: rule.id.clone(),
+                project_path: rule.project_path.clone(),
+                permission: rule.permission,
+                rule: rule.rule.clone(),
+            })
+            .collect())
+    }
+
+    async fn add_grant(
+        &self,
+        _project_root: Option<&Path>,
+        _action: hya_tool::Action,
+        _pattern: &str,
+    ) -> Result<(), String> {
+        unreachable!("this test does not answer permission requests");
+    }
+
+    async fn delete_rule(&self, id: &str) -> Result<bool, String> {
+        let mut rules = self.rules.lock().unwrap();
+        let before = rules.len();
+        rules.retain(|row| row.id != id);
+        Ok(before != rules.len())
+    }
+}
+
+#[tokio::test]
+async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
+    let state = project_state(Arc::new(Semaphore::new(0)))
+        .await
+        .with_permissions_control(Arc::new(TestPermissions {
+            trust: std::sync::Mutex::new(None),
+            rules: std::sync::Mutex::new(vec![hya_server::StoredRuleView {
+                id: "rule-1".into(),
+                project_path: Some("/repo".into()),
+                permission: pb::RulePermission::Deny,
+                rule: "Read(.env)".into(),
+            }]),
+        }));
+    let app = router(state.clone());
+    let path = "/v2/projects/trust";
+    let channel = grpc_channel(state).await;
+    let mut grpc = pb::project_client::ProjectClient::new(channel);
+    assert_eq!(
+        ok_get(&app, &format!("{path}?path=%2Frepo")).await,
+        json!({
+            "canonicalPath": "/repo", "detectedArtifacts": [".hya/config.toml"]
+        })
+    );
+    let get = grpc
+        .get_project_trust(pb::GetProjectTrustRequest {
+            path: "/repo".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(get.trust.is_empty());
+    assert_eq!(get.detected_artifacts, [".hya/config.toml"]);
+    assert_err(
+        send(
+            &app,
+            Method::PUT,
+            path,
+            json!({"path": "/repo", "trust": "other"}),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert_eq!(
+        send(
+            &app,
+            Method::PUT,
+            path,
+            json!({"path": "/repo", "trust": "none"})
+        )
+        .await,
+        (
+            StatusCode::OK,
+            json!({"canonicalPath": "/repo", "trust": "none"})
+        )
+    );
+    assert_err(
+        post(&app, "/v2/projects/ensure", json!({"path": "/repo"})).await,
+        StatusCode::FORBIDDEN,
+        "project_untrusted",
+    );
+    assert_err(
+        post(&app, "/v2/sessions", json!({"workdir": "/repo"})).await,
+        StatusCode::FORBIDDEN,
+        "project_untrusted",
+    );
+    let error = grpc
+        .ensure_project_for_path(pb::EnsureProjectForPathRequest {
+            path: "/repo".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        error.metadata().get("x-hya-error-code").unwrap(),
+        "project_untrusted"
+    );
+    let set = grpc
+        .set_project_trust(pb::SetProjectTrustRequest {
+            path: "/repo".into(),
+            trust: "limited".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(set.trust, "limited");
+    ok_post(&app, "/v2/projects/ensure", json!({"path": "/repo"})).await;
+    let rule = &ok_get(&app, "/v2/permissions/rules").await["rules"][0];
+    assert_eq!(rule["rule"], "Read(.env)");
+    assert_eq!(rule["bucket"], "deny");
+    assert_eq!(rule["projectPath"], "/repo");
+    ok_del(&app, "/v2/permissions/rules/rule-1").await;
+    assert!(
+        ok_get(&app, "/v2/permissions/rules")
+            .await
+            .get("rules")
+            .is_none()
+    );
+}
