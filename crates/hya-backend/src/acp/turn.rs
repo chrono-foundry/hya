@@ -66,6 +66,7 @@ pub(super) async fn run(
         &kind,
         cancel,
         &admit::BUSY_BACKOFF_MS,
+        Duration::from_secs(1),
     )
     .await?
     else {
