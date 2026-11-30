@@ -1,3 +1,4 @@
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -8,7 +9,7 @@ use crate::{OfficialPolicy, TrustError, TrustedRoot, verify_artifact_bundle};
 pub struct AdvisoryList {
     /// Wire schema version. The verifier accepts version 1.
     pub schema_version: u32,
-    /// Publisher-provided timestamp string.
+    /// Publisher-provided RFC 3339 timestamp.
     pub generated_at: String,
     /// Yanked artifacts.
     pub advisories: Vec<AdvisoryEntry>,
@@ -48,6 +49,7 @@ pub fn verify_advisories(
     if list.schema_version != 1 {
         return Err(TrustError::AdvisorySchema(list.schema_version));
     }
+    list.generated_at()?;
     for entry in &list.advisories {
         validate_digest(&entry.sha256)?;
     }
@@ -55,6 +57,11 @@ pub fn verify_advisories(
 }
 
 impl AdvisoryList {
+    /// Parse the signed generation timestamp for freshness and ordering checks.
+    pub fn generated_at(&self) -> Result<DateTime<FixedOffset>, TrustError> {
+        Ok(DateTime::parse_from_rfc3339(&self.generated_at)?)
+    }
+
     /// Reject an artifact whose bundle ID and SHA-256 appear in the list.
     pub fn check_artifact(&self, bundle_id: &str, sha256_hex: &str) -> Result<(), TrustError> {
         validate_digest(sha256_hex)?;

@@ -66,6 +66,9 @@ pub enum TrustError {
     /// The advisory declared an unsupported schema version.
     #[error("unsupported advisory schema version {0}")]
     AdvisorySchema(u32),
+    /// An advisory timestamp was not RFC 3339.
+    #[error("invalid advisory generated_at timestamp: {0}")]
+    InvalidAdvisoryTimestamp(#[from] chrono::ParseError),
     /// An advisory digest or lookup digest was malformed.
     #[error("invalid advisory SHA-256 digest {0:?}")]
     InvalidAdvisoryDigest(String),

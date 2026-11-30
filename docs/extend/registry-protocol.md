@@ -148,8 +148,20 @@ AbiSnapshot = { schema_version: 1, abi_version: u32, abi_digest: SHA256,
 the exact JSON bytes and serves the proof at `/v1/advisories.json.sigstore.json`.
 A matching bundle ID and archive digest identifies a yanked artifact.
 
+A registry selected as `official`, an install using `--require-official`,
+and any official Sigstore artifact require discovery to declare
+`advisories_url`. The feed and its detached signature must both be available.
+Hya verifies the signature against the official advisory workflow policy
+and saves the highest verified `generated_at` in
+`$XDG_CACHE_HOME/hya/registry/<registry-name>/advisories-state.json`
+(or under `~/.cache`). A feed older than that timestamp is rejected.
+For HTTPS registries, the feed can be at most 30 days old and at most
+10 minutes ahead of the local clock. Set `HYA_ADVISORY_MAX_AGE_DAYS` to a
+non-negative integer to adjust the age limit. Offline `file://` mirrors
+enforce RFC 3339 and the saved timestamp without a wall-clock expiry.
+
 ```text
-Advisories = { schema_version: 1, generated_at: string, advisories: Advisory[] }
+Advisories = { schema_version: 1, generated_at: RFC3339 string, advisories: Advisory[] }
 Advisory = { bundle_id: string, version: string, sha256: SHA256,
              severity: string, reason: string }
 ```

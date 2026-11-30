@@ -31,6 +31,6 @@ The official bundle policy accepts the exact `chrono-foundry/hya-bundles` and `c
 
 ## Verify registry advisories
 
-Pass the original bytes of `/v1/advisories.json`, the detached bundle JSON, the root and `OfficialPolicy::hya_official_advisories()` to `verify_advisories`. The v1 document contains `schema_version` (integer, exactly 1), `generated_at` (string) and `advisories` (array). Each entry contains `bundle_id`, `version`, `sha256`, `severity` and `reason`, all strings. Digests contain exactly 64 hexadecimal characters.
+Pass the original bytes of `/v1/advisories.json`, the detached bundle JSON, the root and `OfficialPolicy::hya_official_advisories()` to `verify_advisories`. The v1 document contains `schema_version` (integer, exactly 1), `generated_at` (RFC 3339 string) and `advisories` (array). Each entry contains `bundle_id`, `version`, `sha256`, `severity` and `reason`, all strings. Digests contain exactly 64 hexadecimal characters.
 
 Call `list.check_artifact("hya/example", digest_hex)` before accepting a download. Matching the bundle ID and digest returns `TrustError::Yanked`, regardless of hexadecimal letter case.

@@ -11,6 +11,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 hya-bundle-trust = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

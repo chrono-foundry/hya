@@ -1,6 +1,7 @@
 use std::{io::Read as _, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use hya_app::bundle_registry::{BundleInstallProvenance, load_bundle_trusted_root};
 use hya_bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
 use reqwest::{StatusCode, Url, header};
@@ -93,6 +94,18 @@ impl RegistryClient {
     /// Name used to select the registry.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn is_official(&self) -> bool {
+        self.name == "official"
+    }
+
+    pub(super) fn is_https(&self) -> bool {
+        self.root.scheme() == "https"
+    }
+
+    fn cache_dir(&self) -> anyhow::Result<PathBuf> {
+        Ok(hya_cache_dir()?.join("registry").join(&self.name))
     }
 
     pub(super) fn url(&self, path: &str) -> anyhow::Result<Url> {
@@ -202,12 +215,9 @@ impl RegistryClient {
     /// The index cannot be read, decoded or cached.
     pub async fn index(&self) -> anyhow::Result<RegistryIndex> {
         let url = self.url(&self.discovery().await?.index_url)?;
-        let cache = std::env::var_os("XDG_CACHE_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-            .filter(|_| url.scheme() != "file")
-            .map(|dir| dir.join("hya/registry").join(&self.name).join("index.json"));
+        let cache = (url.scheme() != "file")
+            .then(|| self.cache_dir().map(|dir| dir.join("index.json")))
+            .transpose()?;
         let mut cached = None;
         if let Some(path) = &cache {
             match std::fs::read(path) {
@@ -324,10 +334,20 @@ impl RegistryClient {
         Ok(snapshot)
     }
 
-    pub(super) async fn advisories(&self) -> anyhow::Result<Option<&Advisories>> {
-        self.advisories
+    pub(super) async fn advisories(
+        &self,
+        require_signed: bool,
+    ) -> anyhow::Result<Option<&Advisories>> {
+        let require_signed = require_signed || self.is_official();
+        let discovery = self.discovery().await?;
+        anyhow::ensure!(
+            !require_signed || discovery.advisories_url.is_some(),
+            "registry {} must declare advisories_url for signed advisories",
+            self.name
+        );
+        let advisories = self
+            .advisories
             .get_or_try_init(|| async {
-                let discovery = self.discovery().await?;
                 let path = discovery
                     .advisories_url
                     .as_deref()
@@ -348,21 +368,26 @@ impl RegistryClient {
                     .map(String::from_utf8)
                     .transpose()?;
                 let list = if let Some(signature) = &signature {
-                    verify_advisories(
+                    let list = verify_advisories(
                         &bytes,
                         signature,
                         &load_bundle_trusted_root()?,
                         &OfficialPolicy::hya_official_advisories(),
-                    )?
+                    )?;
+                    let generated_at = list.generated_at()?;
+                    if self.is_https() {
+                        check_freshness(generated_at, Utc::now(), max_age()?)?;
+                    }
+                    self.record_advisory_timestamp(generated_at)?;
+                    list
                 } else {
                     anyhow::ensure!(
-                        self.name != "official"
-                            && discovery.name != "official"
-                            && (url.scheme() == "file" || url.scheme() == "http"),
+                        !require_signed && (url.scheme() == "file" || url.scheme() == "http"),
                         "advisories at {url} require a Sigstore bundle"
                     );
                     let list: AdvisoryList = decode(&url, &bytes)?;
                     version(list.schema_version)?;
+                    list.generated_at()?;
                     for entry in &list.advisories {
                         digest(&entry.sha256)?;
                     }
@@ -374,8 +399,47 @@ impl RegistryClient {
                     list,
                 }))
             })
-            .await
-            .map(Option::as_ref)
+            .await?;
+        anyhow::ensure!(
+            !require_signed
+                || advisories
+                    .as_ref()
+                    .is_some_and(|feed| feed.signature.is_some()),
+            "registry {} requires signed advisories",
+            self.name
+        );
+        Ok(advisories.as_ref())
+    }
+
+    fn record_advisory_timestamp(&self, generated_at: DateTime<FixedOffset>) -> anyhow::Result<()> {
+        let dir = self.cache_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        // Keep the lock on a separate file so replacing the JSON cannot release it.
+        let lock = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("advisories.lock"))?;
+        lock.lock()?;
+        let path = dir.join("advisories-state.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let state: AdvisoryState = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("decode {}", path.display()))?;
+                anyhow::ensure!(
+                    generated_at >= state.generated_at,
+                    "advisory rollback for {}: {generated_at} is older than {}",
+                    self.name,
+                    state.generated_at
+                );
+                if generated_at == state.generated_at {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        }
+        atomic_json(&path, &AdvisoryState { generated_at })
     }
 
     /// Check the archive digest against the registry's current advisories.
@@ -386,9 +450,13 @@ impl RegistryClient {
         &self,
         id: &str,
         artifact: &RegistryArtifact,
+        require_official: bool,
     ) -> anyhow::Result<()> {
         digest(&artifact.sha256)?;
-        if let Some(advisories) = self.advisories().await? {
+        if let Some(advisories) = self
+            .advisories(require_official || artifact.sigstore_bundle_url.is_some())
+            .await?
+        {
             advisories.list.check_artifact(id, &artifact.sha256)?;
         }
         Ok(())
@@ -404,7 +472,8 @@ impl RegistryClient {
         trust_tier: &str,
         artifact: &RegistryArtifact,
     ) -> anyhow::Result<VerifiedArchive> {
-        self.check_artifact(id, artifact).await?;
+        self.check_artifact(id, artifact, trust_tier == "official")
+            .await?;
         anyhow::ensure!(
             trust_tier != "official" || artifact.sigstore_bundle_url.is_some(),
             "official artifact {id} requires a Sigstore bundle"
@@ -444,6 +513,48 @@ impl RegistryClient {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct AdvisoryState {
+    generated_at: DateTime<FixedOffset>,
+}
+
+pub(super) fn hya_cache_dir() -> anyhow::Result<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .map(|dir| dir.join("hya"))
+        .context("set XDG_CACHE_HOME or HOME to locate the hya cache")
+}
+
+fn max_age() -> anyhow::Result<TimeDelta> {
+    let max_age_days = match std::env::var("HYA_ADVISORY_MAX_AGE_DAYS") {
+        Ok(value) => value.parse().context("parse HYA_ADVISORY_MAX_AGE_DAYS")?,
+        Err(std::env::VarError::NotPresent) => 30,
+        Err(error) => return Err(error).context("read HYA_ADVISORY_MAX_AGE_DAYS"),
+    };
+    TimeDelta::try_days(max_age_days)
+        .filter(|age| *age >= TimeDelta::zero())
+        .context("HYA_ADVISORY_MAX_AGE_DAYS must be a non-negative duration in days")
+}
+
+fn check_freshness(
+    generated_at: DateTime<FixedOffset>,
+    now: DateTime<Utc>,
+    max_age: TimeDelta,
+) -> anyhow::Result<()> {
+    let age = now.signed_duration_since(generated_at);
+    anyhow::ensure!(
+        age <= max_age,
+        "signed advisories are stale: {generated_at}"
+    );
+    anyhow::ensure!(
+        age >= -TimeDelta::minutes(10),
+        "signed advisories are in the future: {generated_at}"
+    );
+    Ok(())
+}
+
 pub(super) fn default_discovery(name: String) -> RegistryDiscovery {
     RegistryDiscovery {
         protocol_version: 1,
@@ -468,4 +579,29 @@ fn version(version: u32) -> anyhow::Result<()> {
 
 fn decode<T: DeserializeOwned>(url: &Url, bytes: &[u8]) -> anyhow::Result<T> {
     serde_json::from_slice(bytes).with_context(|| format!("decode registry document {url}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_advisory_timestamp_must_be_current() {
+        let now = DateTime::parse_from_rfc3339("2026-11-30T01:00:00Z")
+            .unwrap()
+            .to_utc();
+        let max_age = TimeDelta::days(30);
+        for (timestamp, expected) in [
+            ("2026-10-31T00:59:59Z", Some("stale")),
+            ("2026-11-30T01:10:01Z", Some("future")),
+            ("2026-11-30T02:10:00+01:00", None),
+        ] {
+            let generated_at = DateTime::parse_from_rfc3339(timestamp).unwrap();
+            let result = check_freshness(generated_at, now, max_age);
+            match expected {
+                Some(message) => assert!(result.unwrap_err().to_string().contains(message)),
+                None => result.unwrap(),
+            }
+        }
+    }
 }

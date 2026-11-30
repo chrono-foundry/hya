@@ -327,15 +327,62 @@ async fn remote_registry_cli_lifecycle() {
             .contains("SHA-256 mismatch")
     );
 
+    cli(&["registry", "add", "official", &url]).await.unwrap();
+    let strict_install = ["install", "acme/leaf", "--registry", "official", "-y"];
+    assert!(
+        cli(&strict_install)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("advisories_url")
+    );
+    write_json(
+        &root.join(".well-known/hya-registry.json"),
+        &json!({
+            "protocol_version": 1, "name": "official", "index_url": "v1/index.json",
+            "bundle_url_template": "v1/bundles/{publisher}/{name}.json",
+            "profile_url_template": "v1/profiles/{name}.json",
+            "advisories_url": "v1/advisories.json",
+        }),
+    );
+    assert!(
+        cli(&strict_install)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("advisories are missing")
+    );
+    cli(&["registry", "remove", "official"]).await.unwrap();
+
     let mut signed = release(&root, "signed", "1.0.0", &[], false);
     let artifact = &mut signed["artifacts"][0];
     let archive = fs::read(root.join(artifact["download_url"].as_str().unwrap())).unwrap();
-    let (trust_root, proof) = signed_fixture(&archive);
-    write(&cwd.join("root.json"), trust_root);
+    let (artifact_root, proof) = signed_fixture(&archive);
     artifact["sigstore_bundle_url"] = json!("v1/artifacts/signed.sigstore.json");
     let signature = root.join("v1/artifacts/signed.sigstore.json");
     write(&signature, "{}");
     bundle(&root, "signed", &[signed], "official");
+    let advisories = serde_json::to_vec(&json!({
+        "schema_version": 1, "generated_at": "2025-01-01T00:00:02Z",
+        "advisories": [{
+            "bundle_id": "acme/standalone", "version": "1.0.0",
+            "sha256": standalone["artifacts"][0]["sha256"],
+            "severity": "high", "reason": "fixture yank",
+        }]
+    }))
+    .unwrap();
+    let (trust_root, proof) = signed_advisories(&advisories);
+    let mut roots: Value = serde_json::from_str(&artifact_root).unwrap();
+    let advisory_root: Value = serde_json::from_str(&trust_root).unwrap();
+    for key in ["tlogs", "ctlogs", "certificateAuthorities"] {
+        roots[key]
+            .as_array_mut()
+            .unwrap()
+            .extend(advisory_root[key].as_array().unwrap().iter().cloned());
+    }
+    write_json(&cwd.join("root.json"), &roots);
+    write(&root.join("v1/advisories.json"), advisories);
+    write(&root.join("v1/advisories.json.sigstore.json"), proof);
     assert!(cli(&["install", "acme/signed", "-y"]).await.is_err());
     write(&signature, proof);
     cli(&["install", "acme/signed", "-y"]).await.unwrap();
@@ -346,19 +393,6 @@ async fn remote_registry_cli_lifecycle() {
             .any(|r| r.bundle_id == "acme/signed" && r.trust_tier == TrustTier::Official)
     );
 
-    let advisories = serde_json::to_vec(&json!({
-        "schema_version": 1, "generated_at": "",
-        "advisories": [{
-            "bundle_id": "acme/standalone", "version": "1.0.0",
-            "sha256": standalone["artifacts"][0]["sha256"],
-            "severity": "high", "reason": "fixture yank",
-        }]
-    }))
-    .unwrap();
-    let (trust_root, proof) = signed_advisories(&advisories);
-    write(&cwd.join("root.json"), trust_root);
-    write(&root.join("v1/advisories.json"), advisories);
-    write(&root.join("v1/advisories.json.sigstore.json"), proof);
     assert!(
         cli(&["install", "acme/standalone@1.0.0", "-y"])
             .await
@@ -399,6 +433,26 @@ async fn remote_registry_cli_lifecycle() {
     .await
     .unwrap();
     assert!(records().await.iter().any(|r| r.bundle_id == "acme/top"));
+
+    let mirror_feed = cwd.join("mirror/v1/advisories.json");
+    let mut older: Value = serde_json::from_slice(&fs::read(&mirror_feed).unwrap()).unwrap();
+    older["generated_at"] = json!("2025-01-01T00:00:01Z");
+    let older = serde_json::to_vec(&older).unwrap();
+    let (trust_root, proof) = signed_advisories(&older);
+    write(&cwd.join("root.json"), trust_root);
+    write(&mirror_feed, older);
+    write(&cwd.join("mirror/v1/advisories.json.sigstore.json"), proof);
+    let error = cli(&[
+        "install",
+        "--profile",
+        "default",
+        "--registry",
+        url.as_str(),
+        "-y",
+    ])
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("advisory rollback"), "{error:#}");
 }
 
 #[tokio::test]

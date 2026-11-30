@@ -330,7 +330,10 @@ async fn install_resolved(
             && (artifact.sigstore_bundle_url.is_none()
                 || existing.trust_tier == hya_bundle_trust::TrustTier::Official)
         {
-            bundle.registry.check_artifact(id, artifact).await?;
+            bundle
+                .registry
+                .check_artifact(id, artifact, bundle.manifest.trust_tier == "official")
+                .await?;
             anyhow::ensure!(
                 bundle.manifest.trust_tier != "official" || artifact.sigstore_bundle_url.is_some(),
                 "official artifact {id} requires a Sigstore bundle"

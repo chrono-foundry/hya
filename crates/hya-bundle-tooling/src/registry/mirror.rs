@@ -1,7 +1,6 @@
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::Context as _;
-use hya_bundle_trust::AdvisoryList;
 
 use super::{
     ArtifactTarget, RegistryClient, atomic_json,
@@ -98,8 +97,8 @@ pub async fn mirror_profile(
     let mut discovery = default_discovery("mirror".into());
     discovery.abi_url_template = None;
     let advisories_path = "v1/advisories.json";
-    discovery.advisories_url = Some(advisories_path.into());
-    if let Some(advisories) = client.advisories().await? {
+    if let Some(advisories) = client.advisories(false).await? {
+        discovery.advisories_url = Some(advisories_path.into());
         std::fs::write(root.join(advisories_path), &advisories.bytes)?;
         if let Some(signature) = &advisories.signature {
             std::fs::write(
@@ -107,15 +106,6 @@ pub async fn mirror_profile(
                 signature,
             )?;
         }
-    } else {
-        atomic_json(
-            &root.join(advisories_path),
-            &AdvisoryList {
-                schema_version: 1,
-                generated_at: index.generated_at,
-                advisories: Vec::new(),
-            },
-        )?;
     }
     atomic_json(&root.join(".well-known/hya-registry.json"), &discovery)?;
     std::fs::rename(root, out).with_context(|| format!("publish mirror to {}", out.display()))?;
