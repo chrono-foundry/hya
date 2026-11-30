@@ -56,7 +56,10 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
     let mut files = Vec::new();
     let runtime = if native {
         manifest.push_str("runtime: { kind: native, abi_version: 2, library: libfixture.so }\n");
-        files.push(SourceFile::new("libfixture.so", b"fixture".to_vec()));
+        files.push(SourceFile::new(
+            "libfixture.so",
+            crate::package::native_library_fixture(hya_runtime_abi::TARGET_TRIPLE),
+        ));
         "native"
     } else {
         "static"
@@ -148,6 +151,7 @@ async fn remote_registry_cli_lifecycle() {
             ])
             .current_dir(temp.path())
             .env(CHILD, "1")
+            .env("RUST_MIN_STACK", "8388608")
             .env("HYA_BUILTIN_BUNDLES", "bare")
             .env("XDG_CONFIG_HOME", temp.path().join("config"))
             .env("XDG_DATA_HOME", temp.path().join("data"))
@@ -532,6 +536,7 @@ async fn native_registry_and_git_source_builds_use_the_released_sdk() {
             .args(["--exact", "cli::install::tests::remote::native_registry_and_git_source_builds_use_the_released_sdk", "--nocapture"])
             .current_dir(scratch.path())
             .env(CHILD, "1")
+            .env("RUST_MIN_STACK", "8388608")
             .env("CARGO_NET_OFFLINE", "true")
             .env("RUSTUP_TOOLCHAIN", hya_runtime_abi::RUSTC_VERSION.split_whitespace().nth(1).unwrap())
             .env("HYA_ABI_SDK_ARCHIVE", archive)

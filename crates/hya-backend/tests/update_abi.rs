@@ -82,6 +82,31 @@ fn release(root: &Path, version: &str, digest: &str) {
     );
 }
 
+fn library_fixture() -> Vec<u8> {
+    if cfg!(target_os = "macos") {
+        let cpu = if cfg!(target_arch = "aarch64") {
+            0x0100_000cu32
+        } else {
+            0x0100_0007
+        };
+        let mut bytes = vec![0; 32];
+        bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+        bytes[12..16].copy_from_slice(&6u32.to_le_bytes());
+        bytes
+    } else {
+        let mut bytes = vec![0; 64];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[16] = 3;
+        bytes[18] = if cfg!(target_arch = "aarch64") {
+            0xb7
+        } else {
+            0x3e
+        };
+        bytes
+    }
+}
+
 fn native_package(id: &str, digest: &str) -> Vec<u8> {
     let source = BundleSource::new(
         id,
@@ -93,7 +118,7 @@ fn native_package(id: &str, digest: &str) -> Vec<u8> {
                 )
                 .into_bytes(),
             ),
-            SourceFile::new("libfixture.so", format!("library for {digest}").into_bytes()),
+            SourceFile::new("libfixture.so", library_fixture()),
         ],
     );
     let (catalog, files) = hya_bundle_tooling::package_closure_with_prepared(&source).unwrap();

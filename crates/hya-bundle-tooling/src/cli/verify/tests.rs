@@ -49,7 +49,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
         "native-package",
         vec![
             SourceFile::new("bundle.yaml", b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native, version: 1.2.3, publisher: acme }\nruntime: { kind: native, abi_version: 2, library: libexample.so }\n".to_vec()),
-            SourceFile::new("libexample.so", b"fixture bytes".to_vec()),
+            SourceFile::new("libexample.so", crate::package::native_library_fixture(TARGET_TRIPLE)),
         ],
     );
     let dir = tempfile::tempdir().unwrap();
@@ -67,9 +67,59 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
     assert_eq!(artifact.abi_version, ABI_VERSION_V2);
     assert_eq!(artifact.abi_digest, abi_digest_v2_hex());
 
+    let mutated = [SourceFile::new("libexample.so", {
+        let mut bytes = crate::package::native_library_fixture(TARGET_TRIPLE);
+        bytes.push(1);
+        bytes
+    })];
+    let error = crate::package::validate_packaged_native(bundle, &mutated).unwrap_err();
+    assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+
+    for invalid in [
+        b"fixture bytes".to_vec(),
+        crate::package::native_library_fixture(if TARGET_TRIPLE.starts_with("aarch64-") {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-unknown-linux-gnu"
+        }),
+    ] {
+        let invalid = source.clone().with_file("libexample.so", invalid);
+        let error = crate::write_public_package(&invalid).unwrap_err();
+        assert!(
+            error.to_string().contains("native dynamic library"),
+            "{error}"
+        );
+        let (catalog, files) = crate::package_closure_with_prepared(&invalid).unwrap();
+        let mut metadata = artifact.clone();
+        use sha2::{Digest as _, Sha256};
+        metadata.library_sha256 = hex::encode(Sha256::digest(
+            files
+                .iter()
+                .find(|file| file.path() == "libexample.so")
+                .unwrap()
+                .bytes(),
+        ));
+        let catalog = catalog.with_native_artifact(metadata).unwrap();
+        std::fs::write(
+            &path,
+            crate::package::encode_public_package(&catalog, &files).unwrap(),
+        )
+        .unwrap();
+        let error = crate::admin::inspect_installable(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("native dynamic library"),
+            "{error}"
+        );
+    }
+
     let prepared = hya_bundle_prepare::prepare_package(source).unwrap();
     let mut wrong_target = artifact.clone();
-    wrong_target.target = "aarch64-unknown-linux-musl".into();
+    wrong_target.target = if TARGET_TRIPLE == "aarch64-unknown-linux-musl" {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-unknown-linux-musl"
+    }
+    .into();
     let mut wrong_version = artifact.clone();
     wrong_version.abi_version = ABI_VERSION_V2 + 1;
     let mut wrong_digest = artifact;
@@ -80,13 +130,34 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
         (wrong_digest, "ABI digest mismatch"),
     ] {
         let prepared = prepared.with_native_artifact(artifact).unwrap();
-        let bytes = crate::package::encode_public_package(&prepared, &inspection.files).unwrap();
-        std::fs::write(&path, bytes).unwrap();
-        let packaged = crate::stage_package(&path, dir.path())
-            .unwrap()
-            .inspect()
-            .unwrap();
-        let error = super::verify_native_artifact(&packaged.prepared.bundles()[0]).unwrap_err();
+        let error = super::verify_native_artifact(&prepared.bundles()[0]).unwrap_err();
         assert!(error.to_string().contains(diagnostic), "{error}");
     }
+}
+
+#[test]
+fn mach_o_headers_require_a_matching_dylib_slice() {
+    use crate::package::{native_library_fixture, validate_native_library_bytes};
+    let arm = "aarch64-apple-darwin";
+    let intel = "x86_64-apple-darwin";
+    let library = native_library_fixture(arm);
+    assert!(validate_native_library_bytes(&library, arm).is_ok());
+    assert!(validate_native_library_bytes(&library, intel).is_err());
+
+    let mut fat = Vec::new();
+    for word in [
+        0xcafe_babeu32,
+        1,
+        0x0100_000c,
+        0,
+        28,
+        library.len() as u32,
+        0,
+    ] {
+        fat.extend(word.to_be_bytes());
+    }
+    fat.extend(&library);
+    assert!(validate_native_library_bytes(&fat, arm).is_ok());
+    assert!(validate_native_library_bytes(&fat, intel).is_err());
+    assert!(validate_native_library_bytes(&fat[..28], arm).is_err());
 }

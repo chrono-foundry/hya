@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hya_bundle::{
-    BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES, PreparedCatalog,
-    SourceFile, read_public_package,
+    Bundle, BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES,
+    PreparedCatalog, SourceFile, read_public_package,
 };
 use hya_bundle_prepare::package_closure_with_prepared;
 use hya_proto::bundle::PreparedNativeArtifact;
@@ -164,6 +164,7 @@ impl StagedPackage {
         let [bundle] = prepared.bundles() else {
             return Err(BundleError::NonCanonicalPreparedCatalog);
         };
+        validate_packaged_native(bundle, &files)?;
         let reprepared = match bundle
             .runtime()
             .and_then(|runtime| runtime.native_artifact.clone())
@@ -317,22 +318,149 @@ pub(crate) fn write_public_package_for_abi(
         .runtime()
         .and_then(|runtime| runtime.library.as_deref())
     {
-        let resource = bundle
-            .extensions()
-            .iter()
-            .find(|resource| resource.source_path == library)
-            .ok_or(BundleError::NonCanonicalPreparedCatalog)?;
+        let bytes = library_bytes(library, &closure)?;
+        validate_native_library_bytes(bytes, target)
+            .map_err(|error| io_error(Path::new(library), error))?;
         prepared.with_native_artifact(PreparedNativeArtifact {
             target: target.to_owned(),
             abi_version,
             abi_digest: abi_digest.to_owned(),
             rustc: rustc.to_owned(),
-            library_sha256: resource.digest.clone(),
+            library_sha256: hex::encode(Sha256::digest(bytes)),
         })?
     } else {
         prepared
     };
     encode_public_package(&prepared, &closure)
+}
+
+fn library_bytes<'a>(library: &str, files: &'a [SourceFile]) -> Result<&'a [u8], BundleError> {
+    files
+        .iter()
+        .find(|file| file.path() == library)
+        .map(SourceFile::bytes)
+        .ok_or(BundleError::NonCanonicalPreparedCatalog)
+}
+
+pub(crate) fn validate_packaged_native(
+    bundle: &Bundle,
+    files: &[SourceFile],
+) -> Result<(), BundleError> {
+    let Some(runtime) = bundle.runtime() else {
+        return Ok(());
+    };
+    let Some(library) = runtime.library.as_deref() else {
+        return Ok(());
+    };
+    let invalid = |message| io_error(Path::new(library), std::io::Error::other(message));
+    let artifact = runtime
+        .native_artifact
+        .as_ref()
+        .ok_or_else(|| invalid("native library is missing artifact metadata"))?;
+    let bytes = library_bytes(library, files)?;
+    validate_native_library_bytes(bytes, &artifact.target)
+        .map_err(|error| io_error(Path::new(library), error))?;
+    if !hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(&artifact.library_sha256) {
+        return Err(invalid("native library SHA-256 mismatch"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_native_library_bytes(bytes: &[u8], target: &str) -> std::io::Result<()> {
+    let valid = match target.split_once('-') {
+        Some((arch, os)) if os.contains("-linux-") => {
+            let machine = match arch {
+                "x86_64" => Some([0x3e, 0]),
+                "aarch64" => Some([0xb7, 0]),
+                _ => None,
+            };
+            bytes.len() >= 64
+                && bytes.starts_with(b"\x7fELF\x02\x01")
+                && bytes[16..18] == [3, 0]
+                && machine.is_some_and(|machine| bytes[18..20] == machine)
+        }
+        Some(("x86_64", "apple-darwin")) => mach_dylib(bytes, 0x0100_0007),
+        Some(("aarch64", "apple-darwin")) => mach_dylib(bytes, 0x0100_000c),
+        _ => false,
+    };
+    if !valid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("expected a native dynamic library matching {target}"),
+        ));
+    }
+    Ok(())
+}
+
+fn mach_dylib(bytes: &[u8], cpu: u32) -> bool {
+    let (thin, read): (bool, fn([u8; 4]) -> u32) = match bytes.get(..4) {
+        Some([0xfe, 0xed, 0xfa, 0xcf]) => (true, u32::from_be_bytes),
+        Some([0xcf, 0xfa, 0xed, 0xfe]) => (true, u32::from_le_bytes),
+        Some([0xca, 0xfe, 0xba, 0xbe]) => (false, u32::from_be_bytes),
+        Some([0xbe, 0xba, 0xfe, 0xca]) => (false, u32::from_le_bytes),
+        _ => return false,
+    };
+    let word = |offset| {
+        bytes
+            .get(offset..offset + 4)
+            .and_then(|word| word.try_into().ok())
+            .map(read)
+    };
+    if thin {
+        return bytes.len() >= 32 && word(4) == Some(cpu) && word(12) == Some(6);
+    }
+    let Some(count) = word(4) else {
+        return false;
+    };
+    if count as usize > (bytes.len() - 8) / 20 {
+        return false;
+    }
+    (0..count as usize).any(|index| {
+        let entry = 8 + index * 20;
+        if word(entry) != Some(cpu) {
+            return false;
+        }
+        let (Some(offset), Some(size)) = (word(entry + 8), word(entry + 12)) else {
+            return false;
+        };
+        let Some(slice) = bytes
+            .get(offset as usize..)
+            .and_then(|rest| rest.get(..size as usize))
+        else {
+            return false;
+        };
+        // A fat entry can point only to a thin Mach-O dylib.
+        matches!(
+            slice.get(..4),
+            Some([0xfe, 0xed, 0xfa, 0xcf] | [0xcf, 0xfa, 0xed, 0xfe])
+        ) && mach_dylib(slice, cpu)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn native_library_fixture(target: &str) -> Vec<u8> {
+    if target.ends_with("apple-darwin") {
+        let cpu = if target.starts_with("aarch64-") {
+            0x0100_000cu32
+        } else {
+            0x0100_0007
+        };
+        let mut bytes = vec![0; 32];
+        bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+        bytes[12..16].copy_from_slice(&6u32.to_le_bytes());
+        bytes
+    } else {
+        let mut bytes = vec![0; 64];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[16] = 3;
+        bytes[18] = if target.starts_with("aarch64-") {
+            0xb7
+        } else {
+            0x3e
+        };
+        bytes
+    }
 }
 
 pub(crate) fn encode_public_package(

@@ -127,10 +127,9 @@ async fn verify_directory(
     let [bundle] = prepared.bundles() else {
         anyhow::bail!("bundle source must contain exactly one bundle");
     };
-    report_self_check(bundle_admin::run_check(dir, bundle).await?);
-
     let archive_a = write_public_package(&source)
         .with_context(|| format!("pack bundle source directory {}", dir.display()))?;
+    report_self_check(bundle_admin::run_check(dir, bundle).await?);
     if strict {
         let archive_b = write_public_package(&source)
             .with_context(|| format!("re-pack bundle source directory {}", dir.display()))?;

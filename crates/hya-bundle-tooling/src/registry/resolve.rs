@@ -128,10 +128,11 @@ impl ResolvedBundle {
     /// # Errors
     /// The package is invalid or its identity disagrees with the manifest.
     pub fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        let catalog = hya_bundle::inspect_public_package(bytes)?;
+        let (catalog, files) = hya_bundle::read_public_package(bytes)?;
         let [bundle] = catalog.bundles() else {
             anyhow::bail!("public package must contain exactly one bundle");
         };
+        crate::package::validate_packaged_native(bundle, &files)?;
         self.check_bundle_identity(bundle)
     }
 

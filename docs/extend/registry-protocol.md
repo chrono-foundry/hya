@@ -157,6 +157,12 @@ from the official Hya release workflow. The archive cache lives under
 `$XDG_CACHE_HOME/hya/abi-sdk/<abi_digest>/<origin_sha256_prefix>/`.
 The origin key includes the registry name, registry root and SDK URL.
 
+Packing, verification and registry installation validate native library
+headers for the declared Rust target without loading the library. Linux
+packages must contain a little-endian ELF64 shared object. Darwin packages
+must contain a 64-bit Mach-O dylib or a universal dylib with a matching
+slice. The packaged library must match its `library_sha256` metadata.
+
 ### Advisories
 
 `GET /v1/advisories.json` returns `Advisories`. The official registry signs
