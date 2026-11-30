@@ -265,6 +265,59 @@ Manage `.hyabundle` packages in `--user` scope (default, `~/.local/share/hya/bun
 | `hya bundle search [--user\|--project] <QUERY>` | Case-insensitive search across bundle, agent, and skill IDs. |
 | `hya bundle schema [--user\|--project] <BUNDLE_ID \| PACKAGE>` | Show custom URI schemes (`schemas:`) declared by a bundle. |
 
+#### Static registries
+
+A static registry publishes searchable bundle manifests, pinned profiles, and
+artifact download links. It lets you install through the same confirmation and
+self-check flow as a local package. Registry installs resolve transitive
+`requires` entries before installing dependents.
+
+| Command | Contract |
+| --- | --- |
+| `hya bundle registry list [--json]` | List effective names and URLs. JSON output is an array of objects with string fields `name` and `url`. |
+| `hya bundle registry add <NAME> <URL>` | Add or replace a named registry root. |
+| `hya bundle registry remove <NAME>` | Remove a named registry. Removing `official` disables the implicit default. |
+| `hya bundle registry refresh [NAME]` | Fetch or revalidate the selected index, or all configured indexes when omitted. |
+| `hya bundle search <QUERY> [--remote] [--installed] [--registry <NAME>]` | Search local metadata by default. A remote selector searches index IDs, summaries, tags, and capabilities and prints `NAME VERSION RUNTIME TRUST INSTALLED REGISTRY`. `--installed` filters to installed user or project bundles. |
+| `hya bundle info <TARGET> [--registry <NAME>]` | Inspect a local package or catalog entry, then look up a missing qualified ID remotely. An explicit registry selects the remote manifest and prints its v1 JSON. |
+| `hya bundle install <publisher/name[@version]> [--registry <NAME>] [--user\|--project] [--overwrite] [-y]` | Resolve a bundle ID, optionally pinned to an exact SemVer, then verify and install its closure. |
+| `hya bundle install --profile <NAME> [--registry <NAME>] [--user\|--project] [--overwrite] [-y]` | Resolve and install a named profile. Choose one install source from a positional target, `--profile`, or `--claude`. |
+| `hya bundle upgrade [BUNDLE_ID \| --all] [--registry <NAME>] [-y]` | Check installed user bundles for newer compatible releases and install their closures. |
+| `hya bundle mirror --profile <NAME> --target <TRIPLE> [--abi-digest <HEX>] --out <DIR> [--registry <NAME>]` | Export a profile and its dependency closure from its source registry. The ABI digest defaults to the running host's digest. Use an absent or empty output directory. |
+
+The default `official` root is
+`https://raw.githubusercontent.com/chrono-foundry/hya-registry/main`.
+`HYA_REGISTRY_URL` overrides this default. A saved `official` entry takes
+precedence. Registry configuration lives at
+`$XDG_CONFIG_HOME/hya/bundle-registries.json` (default
+`$HOME/.config/hya/bundle-registries.json`). It accepts the optional Boolean
+`official_disabled` and an optional `registries` array of
+`{"name":"…","url":"…"}` entries. Bundle and profile lookup uses the first
+matching registry, starting with `official` then configuration order. Profile
+installation gives the selected profile's registry first priority for its
+bundle lookups. Registry roots use HTTPS, loopback HTTP, or a local `file://`
+URL. `--registry` also accepts a direct `file://` mirror URL.
+
+Discovery uses `/.well-known/hya-registry.json` (`protocol_version: 1`). A
+missing discovery document selects `/v1/index.json`,
+`/v1/bundles/<publisher>/<name>.json`, `/v1/profiles/<name>.json`,
+`/v1/abi/<abi_digest>.json`, and `/v1/advisories.json`. The index is cached
+with its ETag under `$XDG_CACHE_HOME/hya/registry/<name>/` (default
+`$HOME/.cache/hya`). Portable archives use `target: "any"`. Native archives
+must match the Rust target triple, ABI version, and ABI digest. Downloads
+must match the manifest's byte size and SHA-256. Official releases require
+detached Sigstore proof. Published proofs are verified before installation,
+and verified user-scope installs persist their provenance. Signed advisory
+lists block yanked bundle IDs and archive digests. Unsigned advisory files
+are accepted only for non-official local file and loopback registries.
+
+```sh
+hya bundle search plan --remote
+hya bundle install --profile default -y
+hya bundle mirror --profile default --target x86_64-unknown-linux-gnu --out ./offline
+hya bundle install --profile default --registry "file://$PWD/offline" -y
+```
+
 Use a detached Sigstore bundle to install an official release that requests
 `tool_plane: full`.
 

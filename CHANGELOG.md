@@ -1,5 +1,5 @@
-# 0.52.1
+# 0.52.2
 
 ## Features
 
-- Install official `.hyabundle` releases with `hya bundle install --sigstore <PATH>`. The user registry re-verifies signed archives offline before granting the full tool plane and reports effective trust in `hya bundle info`.
+- Search and inspect remote bundle registries, install profiles and dependencies, upgrade installed bundles, and export offline mirrors with target-specific artifacts and Sigstore verification.

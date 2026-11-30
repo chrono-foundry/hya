@@ -136,6 +136,7 @@ async fn declining_install_confirmation_never_executes_package_self_check() {
     );
 }
 
+mod remote;
 mod sigstore_fixture;
 
 #[tokio::test]

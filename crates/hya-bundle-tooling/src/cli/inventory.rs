@@ -207,8 +207,12 @@ pub(super) async fn search(
     query: &str,
     filter: Option<Scope>,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    installed: bool,
 ) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter, selection).await?;
+    let mut entries = scoped_entries(filter, selection).await?;
+    if installed {
+        entries.retain(|entry| entry.row.scope != BUILTIN_SCOPE);
+    }
     let (rows, fallback) = filter_search_entries(&entries, query)?;
     if fallback {
         eprintln!("hya: no bundle metadata matched `{query}`; listing every bundle instead");

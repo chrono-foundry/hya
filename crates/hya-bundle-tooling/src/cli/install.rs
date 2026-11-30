@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::project_install::plan_project_install;
 use anyhow::Context as _;
 use hya_app::bundle_registry::{
-    BundleInstallAction, BundleInstallPlan, BundleRegistry, BundleRegistryError,
-    NamespaceInstallPolicy, trust_tier_label,
+    BundleInstallAction, BundleInstallPlan, BundleInstallProvenance, BundleRegistry,
+    BundleRegistryError, NamespaceInstallPolicy, trust_tier_label,
 };
 
 use super::claude::stage_claude_source;
@@ -301,6 +301,18 @@ async fn install(
     let provenance = sigstore
         .map(|sidecar| bundle_admin::verify_install_provenance(package, sidecar, &public))
         .transpose()?;
+    install_inspected(public, provenance, policy, scope, yes, db, find_backend).await
+}
+
+pub(super) async fn install_inspected(
+    public: PublicPackageInspection,
+    provenance: Option<BundleInstallProvenance>,
+    policy: NamespaceInstallPolicy,
+    scope: Scope,
+    yes: bool,
+    db: &str,
+    find_backend: &FindBackend,
+) -> anyhow::Result<()> {
     let tier = provenance
         .as_ref()
         .map_or(hya_bundle_trust::TrustTier::Local, |proof| {

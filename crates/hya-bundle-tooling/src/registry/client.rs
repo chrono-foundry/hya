@@ -1,0 +1,471 @@
+use std::{io::Read as _, path::PathBuf, sync::Arc, time::Duration};
+
+use anyhow::Context as _;
+use hya_app::bundle_registry::{BundleInstallProvenance, load_bundle_trusted_root};
+use hya_bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
+use reqwest::{StatusCode, Url, header};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+
+use super::{
+    RegistryAbiSnapshot, RegistryArtifact, RegistryBundleManifest, RegistryDiscovery,
+    RegistryEntry, RegistryIndex, RegistryProfile, atomic_json, config::validate_url, digest,
+    qualified_id, segment,
+};
+
+const METADATA_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Static registry connection with per-command discovery and advisory reuse.
+#[derive(Clone, Debug)]
+pub struct RegistryClient {
+    root: Url,
+    name: String,
+    http: reqwest::Client,
+    discovery: Arc<OnceCell<RegistryDiscovery>>,
+    advisories: Arc<OnceCell<Option<Advisories>>>,
+}
+
+#[derive(Debug)]
+pub(super) struct Advisories {
+    pub(super) bytes: Vec<u8>,
+    pub(super) signature: Option<String>,
+    list: AdvisoryList,
+}
+
+/// Fetched archive whose digest and available provenance have been verified.
+pub struct VerifiedArchive {
+    /// Exact archive contents.
+    pub bytes: Vec<u8>,
+    /// Detached Sigstore JSON when published.
+    pub sigstore: Option<String>,
+    /// Verified proof for the user registry.
+    pub provenance: Option<BundleInstallProvenance>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedIndex {
+    url: String,
+    etag: String,
+    index: RegistryIndex,
+}
+
+enum Fetch {
+    Missing,
+    Unchanged,
+    Data(Vec<u8>, Option<String>),
+}
+
+impl RegistryClient {
+    /// Construct a client without accessing the registry.
+    ///
+    /// # Errors
+    /// The entry is invalid or the HTTP client cannot be built.
+    pub fn new(entry: RegistryEntry) -> anyhow::Result<Self> {
+        let root = entry.validate()?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let from_https = attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|url| url.scheme() == "https");
+                if attempt.previous().len() >= 10
+                    || validate_url(attempt.url()).is_err()
+                    || attempt.url().scheme() == "file"
+                    || (from_https && attempt.url().scheme() != "https")
+                {
+                    attempt.error("unsafe registry redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()?;
+        Ok(Self {
+            root,
+            name: entry.name,
+            http,
+            discovery: Arc::default(),
+            advisories: Arc::default(),
+        })
+    }
+
+    /// Name used to select the registry.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn url(&self, path: &str) -> anyhow::Result<Url> {
+        let url = self.root.join(path.trim_start_matches('/'))?;
+        validate_url(&url)?;
+        anyhow::ensure!(
+            url.scheme() != "file" || self.root.scheme() == "file",
+            "network registries cannot reference local files"
+        );
+        Ok(url)
+    }
+
+    async fn fetch(&self, url: &Url, etag: Option<&str>, limit: usize) -> anyhow::Result<Fetch> {
+        if url.scheme() == "file" {
+            let path = url
+                .to_file_path()
+                .map_err(|()| anyhow::anyhow!("invalid file URL {url}"))?;
+            let canonical = match path.canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Fetch::Missing);
+                }
+                Err(error) => return Err(error).with_context(|| format!("resolve {url}")),
+            };
+            let root = self
+                .root
+                .to_file_path()
+                .map_err(|()| anyhow::anyhow!("invalid registry file root"))?
+                .canonicalize()?;
+            anyhow::ensure!(
+                canonical.starts_with(root),
+                "registry file escapes its root: {url}"
+            );
+            let mut bytes = Vec::new();
+            std::fs::File::open(canonical)?
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() <= limit,
+                "registry response exceeds {limit} bytes: {url}"
+            );
+            return Ok(Fetch::Data(bytes, None));
+        }
+
+        let mut request = self.http.get(url.clone());
+        if let Some(etag) = etag {
+            request = request.header(header::IF_NONE_MATCH, etag);
+        }
+        let mut response = request.send().await.with_context(|| format!("GET {url}"))?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Ok(Fetch::Missing),
+            StatusCode::NOT_MODIFIED if etag.is_some() => return Ok(Fetch::Unchanged),
+            status => anyhow::ensure!(status.is_success(), "GET {url}: HTTP {status}"),
+        }
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .map(|value| value.to_str().map(str::to_owned))
+            .transpose()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(
+                chunk.len() <= limit - bytes.len(),
+                "registry response exceeds {limit} bytes: {url}"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Fetch::Data(bytes, etag))
+    }
+
+    async fn bytes(&self, url: &Url, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        match self.fetch(url, None, limit).await? {
+            Fetch::Data(bytes, _) => Ok(Some(bytes)),
+            Fetch::Missing => Ok(None),
+            Fetch::Unchanged => anyhow::bail!("unexpected 304 for {url}"),
+        }
+    }
+
+    async fn json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<Option<T>> {
+        let url = self.url(path)?;
+        self.bytes(&url, METADATA_LIMIT)
+            .await?
+            .map(|bytes| decode(&url, &bytes))
+            .transpose()
+    }
+
+    /// Fetch discovery, using v1 defaults when the well-known route is absent.
+    ///
+    /// # Errors
+    /// The document cannot be read or uses an unsupported protocol.
+    pub async fn discovery(&self) -> anyhow::Result<&RegistryDiscovery> {
+        self.discovery
+            .get_or_try_init(|| async {
+                let discovery = self
+                    .json(".well-known/hya-registry.json")
+                    .await?
+                    .unwrap_or_else(|| default_discovery(self.name.clone()));
+                version(discovery.protocol_version)?;
+                Ok(discovery)
+            })
+            .await
+    }
+
+    /// Fetch the index, conditionally reusing the cached representation.
+    ///
+    /// # Errors
+    /// The index cannot be read, decoded or cached.
+    pub async fn index(&self) -> anyhow::Result<RegistryIndex> {
+        let url = self.url(&self.discovery().await?.index_url)?;
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .filter(|_| url.scheme() != "file")
+            .map(|dir| dir.join("hya/registry").join(&self.name).join("index.json"));
+        let mut cached = None;
+        if let Some(path) = &cache {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let entry: CachedIndex = serde_json::from_slice(&bytes)
+                        .with_context(|| format!("decode {}", path.display()))?;
+                    if entry.url == url.as_str() {
+                        cached = Some(entry);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", path.display()));
+                }
+            }
+        }
+        match self
+            .fetch(
+                &url,
+                cached.as_ref().map(|entry| entry.etag.as_str()),
+                METADATA_LIMIT,
+            )
+            .await?
+        {
+            Fetch::Unchanged => {
+                let index = cached.context("304 without a cached index")?.index;
+                version(index.schema_version)?;
+                Ok(index)
+            }
+            Fetch::Missing => anyhow::bail!("registry index not found: {url}"),
+            Fetch::Data(bytes, etag) => {
+                let index: RegistryIndex = decode(&url, &bytes)?;
+                version(index.schema_version)?;
+                if let (Some(path), Some(etag)) = (cache, etag) {
+                    let entry = CachedIndex {
+                        url: url.into(),
+                        etag,
+                        index,
+                    };
+                    atomic_json(&path, &entry)?;
+                    return Ok(entry.index);
+                }
+                Ok(index)
+            }
+        }
+    }
+
+    /// Fetch a bundle's version manifest, returning `None` on a missing route.
+    ///
+    /// # Errors
+    /// The ID, document, or schema is invalid, or the request fails.
+    pub async fn bundle(&self, id: &str) -> anyhow::Result<Option<RegistryBundleManifest>> {
+        let (publisher, name) = qualified_id(id)?;
+        let path = self
+            .discovery()
+            .await?
+            .bundle_url_template
+            .replace("{id}", id)
+            .replace("{publisher}", publisher)
+            .replace("{name}", name);
+        let manifest: Option<RegistryBundleManifest> = self.json(&path).await?;
+        if let Some(manifest) = &manifest {
+            version(manifest.schema_version)?;
+            anyhow::ensure!(
+                manifest.id == id && manifest.publisher == publisher,
+                "manifest identity does not match {id}"
+            );
+        }
+        Ok(manifest)
+    }
+
+    /// Fetch a named profile from this registry.
+    ///
+    /// # Errors
+    /// The name or document is invalid, or the request fails.
+    pub async fn profile(&self, name: &str) -> anyhow::Result<Option<RegistryProfile>> {
+        segment(name)?;
+        let Some(template) = &self.discovery().await?.profile_url_template else {
+            return Ok(None);
+        };
+        let profile: Option<RegistryProfile> = self.json(&template.replace("{name}", name)).await?;
+        if let Some(profile) = &profile {
+            version(profile.schema_version)?;
+            anyhow::ensure!(
+                profile.name == name,
+                "profile identity does not match {name}"
+            );
+        }
+        Ok(profile)
+    }
+
+    /// Fetch metadata for one native ABI digest.
+    ///
+    /// # Errors
+    /// The digest or document is invalid, or the request fails.
+    pub async fn abi_snapshot(
+        &self,
+        abi_digest: &str,
+    ) -> anyhow::Result<Option<RegistryAbiSnapshot>> {
+        let expected = digest(abi_digest)?;
+        let Some(template) = &self.discovery().await?.abi_url_template else {
+            return Ok(None);
+        };
+        let snapshot: Option<RegistryAbiSnapshot> = self
+            .json(&template.replace("{abi_digest}", abi_digest))
+            .await?;
+        if let Some(snapshot) = &snapshot {
+            version(snapshot.schema_version)?;
+            anyhow::ensure!(
+                digest(&snapshot.abi_digest)? == expected,
+                "ABI snapshot digest does not match {abi_digest}"
+            );
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) async fn advisories(&self) -> anyhow::Result<Option<&Advisories>> {
+        self.advisories
+            .get_or_try_init(|| async {
+                let discovery = self.discovery().await?;
+                let path = discovery
+                    .advisories_url
+                    .as_deref()
+                    .unwrap_or("v1/advisories.json");
+                let url = self.url(path)?;
+                let mut signature_url = url.clone();
+                signature_url.set_path(&format!("{}.sigstore.json", url.path()));
+                let Some(bytes) = self.bytes(&url, METADATA_LIMIT).await? else {
+                    anyhow::ensure!(
+                        discovery.advisories_url.is_none(),
+                        "declared advisories are missing: {url}"
+                    );
+                    return Ok(None);
+                };
+                let signature = self
+                    .bytes(&signature_url, METADATA_LIMIT)
+                    .await?
+                    .map(String::from_utf8)
+                    .transpose()?;
+                let list = if let Some(signature) = &signature {
+                    verify_advisories(
+                        &bytes,
+                        signature,
+                        &load_bundle_trusted_root()?,
+                        &OfficialPolicy::hya_official_advisories(),
+                    )?
+                } else {
+                    anyhow::ensure!(
+                        self.name != "official"
+                            && discovery.name != "official"
+                            && (url.scheme() == "file" || url.scheme() == "http"),
+                        "advisories at {url} require a Sigstore bundle"
+                    );
+                    let list: AdvisoryList = decode(&url, &bytes)?;
+                    version(list.schema_version)?;
+                    for entry in &list.advisories {
+                        digest(&entry.sha256)?;
+                    }
+                    list
+                };
+                Ok(Some(Advisories {
+                    bytes,
+                    signature,
+                    list,
+                }))
+            })
+            .await
+            .map(Option::as_ref)
+    }
+
+    /// Check the archive digest against the registry's current advisories.
+    ///
+    /// # Errors
+    /// The advisory data is invalid or the artifact is yanked.
+    pub async fn check_artifact(
+        &self,
+        id: &str,
+        artifact: &RegistryArtifact,
+    ) -> anyhow::Result<()> {
+        digest(&artifact.sha256)?;
+        if let Some(advisories) = self.advisories().await? {
+            advisories.list.check_artifact(id, &artifact.sha256)?;
+        }
+        Ok(())
+    }
+
+    /// Download, check the advisory list, and verify size, SHA-256 and Sigstore provenance.
+    ///
+    /// # Errors
+    /// The download fails, is yanked, or fails integrity or provenance checks.
+    pub async fn download(
+        &self,
+        id: &str,
+        trust_tier: &str,
+        artifact: &RegistryArtifact,
+    ) -> anyhow::Result<VerifiedArchive> {
+        self.check_artifact(id, artifact).await?;
+        anyhow::ensure!(
+            trust_tier != "official" || artifact.sigstore_bundle_url.is_some(),
+            "official artifact {id} requires a Sigstore bundle"
+        );
+        let url = self.url(&artifact.download_url)?;
+        let size = usize::try_from(artifact.size_bytes)?;
+        anyhow::ensure!(
+            size <= hya_bundle::PUBLIC_PACKAGE_MAX_BYTES,
+            "archive exceeds package size limit: {url}"
+        );
+        let bytes = self
+            .bytes(&url, size)
+            .await?
+            .with_context(|| format!("archive not found: {url}"))?;
+        anyhow::ensure!(bytes.len() == size, "archive size mismatch for {id}");
+        anyhow::ensure!(
+            Sha256::digest(&bytes)[..] == digest(&artifact.sha256)?,
+            "archive SHA-256 mismatch for {id}"
+        );
+        let (sigstore, provenance) = if let Some(path) = &artifact.sigstore_bundle_url {
+            let url = self.url(path)?;
+            let signature = String::from_utf8(
+                self.bytes(&url, METADATA_LIMIT)
+                    .await?
+                    .with_context(|| format!("Sigstore bundle not found: {url}"))?,
+            )?;
+            let proof = BundleInstallProvenance::verify(bytes.clone(), signature.clone())?;
+            (Some(signature), Some(proof))
+        } else {
+            (None, None)
+        };
+        Ok(VerifiedArchive {
+            bytes,
+            sigstore,
+            provenance,
+        })
+    }
+}
+
+pub(super) fn default_discovery(name: String) -> RegistryDiscovery {
+    RegistryDiscovery {
+        protocol_version: 1,
+        name,
+        display_name: None,
+        index_url: "v1/index.json".into(),
+        bundle_url_template: "v1/bundles/{publisher}/{name}.json".into(),
+        profile_url_template: Some("v1/profiles/{name}.json".into()),
+        abi_url_template: Some("v1/abi/{abi_digest}.json".into()),
+        advisories_url: None,
+        search_api_url: None,
+    }
+}
+
+fn version(version: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        version == 1,
+        "unsupported registry schema version {version}"
+    );
+    Ok(())
+}
+
+fn decode<T: DeserializeOwned>(url: &Url, bytes: &[u8]) -> anyhow::Result<T> {
+    serde_json::from_slice(bytes).with_context(|| format!("decode registry document {url}"))
+}

@@ -13,6 +13,8 @@ use crate::admin as bundle_admin;
 mod claude;
 mod install;
 mod inventory;
+mod registry;
+pub use registry::RegistryCommand;
 mod schema;
 mod smoke;
 mod strict;
@@ -81,13 +83,19 @@ pub enum BundleCommand {
     /// Install a bundle package or a Claude Code plugin source. Asks for
     /// confirmation unless `-y` is given.
     Install {
-        /// Bundle package (`.hyabundle`); conflicts with `--claude`.
-        #[arg(value_name = "PACKAGE")]
+        /// Local package path or registry bundle ID, optionally pinned with @version.
+        #[arg(value_name = "TARGET", conflicts_with_all = ["claude", "profile"])]
         package: Option<PathBuf>,
         /// Claude Code plugin source: a local directory or
         /// `<marketplace-root>#<entry>` translated into a standard bundle.
-        #[arg(long, value_name = "SOURCE")]
+        #[arg(long, value_name = "SOURCE", conflicts_with_all = ["profile", "registry"])]
         claude: Option<PathBuf>,
+        /// Install all bundles from a named registry profile.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Registry name or direct file:// mirror URL.
+        #[arg(long)]
+        registry: Option<String>,
         /// Detached Sigstore bundle JSON for a user-scope package install.
         #[arg(
             long,
@@ -106,6 +114,46 @@ pub enum BundleCommand {
         /// Install without asking for confirmation.
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Manage the configured static registries.
+    #[command(subcommand)]
+    Registry(registry::RegistryCommand),
+    /// Upgrade installed user bundles from the configured registries.
+    Upgrade {
+        /// Qualified bundle ID.
+        #[arg(
+            value_name = "BUNDLE_ID",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        name: Option<String>,
+        /// Check every installed user bundle.
+        #[arg(long)]
+        all: bool,
+        /// Registry name or direct file:// mirror URL.
+        #[arg(long)]
+        registry: Option<String>,
+        /// Install without asking for confirmation.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Export a registry profile for offline installation.
+    Mirror {
+        /// Profile to export.
+        #[arg(long)]
+        profile: String,
+        /// Rust target triple.
+        #[arg(long)]
+        target: String,
+        /// Native ABI digest (defaults to the running host's digest).
+        #[arg(long)]
+        abi_digest: Option<String>,
+        /// Output directory.
+        #[arg(long)]
+        out: PathBuf,
+        /// Registry name or direct file:// mirror URL.
+        #[arg(long)]
+        registry: Option<String>,
     },
     /// Enable a bundle globally.
     Enable {
@@ -132,6 +180,15 @@ pub enum BundleCommand {
         /// (case-insensitive).
         #[arg(value_name = "QUERY", value_parser = parse_search_query)]
         query: String,
+        /// Search the configured remote registries.
+        #[arg(long)]
+        remote: bool,
+        /// Only include installed user or project bundles.
+        #[arg(long)]
+        installed: bool,
+        /// Search a single registry or direct file:// mirror URL.
+        #[arg(long)]
+        registry: Option<String>,
         /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
@@ -191,6 +248,9 @@ pub enum BundleCommand {
             conflicts_with = "name"
         )]
         file: Option<PathBuf>,
+        /// Read the manifest from a named registry or direct file:// mirror URL.
+        #[arg(long, conflicts_with = "file")]
+        registry: Option<String>,
         /// Scope selection.
         #[command(flatten)]
         scope: ScopeArgs,
@@ -268,11 +328,42 @@ async fn run_inner(
         BundleCommand::Install {
             package,
             claude,
+            profile,
+            registry,
             sigstore,
             overwrite,
             scope,
             yes,
         } => {
+            let remote = package
+                .as_deref()
+                .and_then(Path::to_str)
+                .filter(|target| {
+                    registry.is_some()
+                        || (!target.ends_with(".hyabundle") && !Path::new(target).exists())
+                })
+                .and_then(|target| target.parse::<crate::registry::BundleSpec>().ok());
+            if profile.is_some() || remote.is_some() || registry.is_some() {
+                anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
+                anyhow::ensure!(
+                    profile.is_some() || remote.is_some(),
+                    "expected a bundle ID or --profile"
+                );
+                let install = registry::InstallOptions {
+                    policy: policy(overwrite),
+                    scope: scope.target(),
+                    yes,
+                    db: &db,
+                    find_backend,
+                };
+                return registry::install(
+                    remote,
+                    profile.as_deref(),
+                    registry.as_deref(),
+                    &install,
+                )
+                .await;
+            }
             install_dispatch(
                 InstallInput {
                     package,
@@ -287,11 +378,54 @@ async fn run_inner(
             )
             .await
         }
+        BundleCommand::Registry(command) => registry::manage(command).await,
+        BundleCommand::Upgrade {
+            name,
+            all: _,
+            registry,
+            yes,
+        } => {
+            let options = registry::InstallOptions {
+                policy: policy(false),
+                scope: Scope::User,
+                yes,
+                db: &db,
+                find_backend,
+            };
+            registry::upgrade(name.as_deref(), registry.as_deref(), &options).await
+        }
+        BundleCommand::Mirror {
+            profile,
+            target,
+            abi_digest,
+            out,
+            registry,
+        } => {
+            let mut selection = crate::registry::ArtifactTarget::current()?;
+            selection.target = target;
+            if let Some(abi_digest) = abi_digest {
+                selection.abi_digest = abi_digest;
+            }
+            let clients = crate::registry::RegistryConfig::load()?.clients(registry.as_deref())?;
+            crate::registry::mirror_profile(&clients, &profile, &selection, &out).await
+        }
         BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
         BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
         BundleCommand::Refresh => refresh_daemon(&db, None, find_backend).await,
         BundleCommand::List { scope } => list(scope.filter(), selection).await,
-        BundleCommand::Search { query, scope } => search(&query, scope.filter(), selection).await,
+        BundleCommand::Search {
+            query,
+            scope,
+            remote,
+            installed,
+            registry: selected,
+        } => {
+            if remote || selected.is_some() {
+                registry::search(&query, selected.as_deref(), installed, scope.filter()).await
+            } else {
+                search(&query, scope.filter(), selection, installed).await
+            }
+        }
         BundleCommand::Remove { name, scope, yes } => {
             remove(&name, scope.target(), yes, &db, find_backend).await
         }
@@ -315,13 +449,30 @@ async fn run_inner(
         BundleCommand::Info {
             name: Some(name),
             file: None,
+            registry: selected,
             scope,
         } => {
             let as_file = Path::new(&name);
-            if name.ends_with(".hyabundle") && as_file.is_file() {
+            if selected.is_some() {
+                registry::info(&name, selected.as_deref()).await
+            } else if name.ends_with(".hyabundle") && as_file.is_file() {
                 info_file(as_file)
             } else {
-                info(&name, scope.filter()).await
+                match info(&name, scope.filter()).await {
+                    Err(err)
+                        if scope.filter().is_none()
+                            && crate::registry::qualified_id(&name).is_ok()
+                            && matches!(
+                                err.downcast_ref(),
+                                Some(
+                                    hya_app::bundle_registry::BundleRegistryError::BundleNotFound { .. }
+                                )
+                            ) =>
+                    {
+                        registry::info(&name, None).await
+                    }
+                    other => other,
+                }
             }
         }
         BundleCommand::Info {

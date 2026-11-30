@@ -1,0 +1,296 @@
+//! Remote registry command handlers.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Context as _;
+use clap::Subcommand;
+use hya_app::bundle_registry::{BundleRegistryRecord, NamespaceInstallPolicy};
+use semver::Version;
+
+use super::{FindBackend, Scope, bundle_admin, install::install_inspected, project_dir};
+use crate::registry::{
+    ArtifactTarget, BundleSpec, RegistryConfig, RegistryEntry, RegistryError, ResolvedBundle,
+    find_bundle, find_profile, resolve, select,
+};
+
+/// Manage named static registries.
+#[derive(Subcommand)]
+pub enum RegistryCommand {
+    /// List effective registry names and URLs.
+    List {
+        /// Emit a JSON array with name and url fields.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or replace a registry.
+    Add {
+        /// Local registry name.
+        name: String,
+        /// Registry root URL.
+        url: String,
+    },
+    /// Remove a registry or disable the built-in official registry.
+    Remove {
+        /// Local registry name.
+        name: String,
+    },
+    /// Fetch the latest index or revalidate the cached index.
+    Refresh {
+        /// Registry name, or all registries when omitted.
+        name: Option<String>,
+    },
+}
+
+pub(super) async fn manage(command: RegistryCommand) -> anyhow::Result<()> {
+    let config = RegistryConfig::load()?;
+    match command {
+        RegistryCommand::List { json } => {
+            let entries = config.entries();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                for entry in entries {
+                    println!("{} {}", entry.name, entry.url);
+                }
+            }
+        }
+        RegistryCommand::Add { name, url } => config.upsert(RegistryEntry { name, url })?,
+        RegistryCommand::Remove { name } => config.remove(&name)?,
+        RegistryCommand::Refresh { name } => {
+            for client in config.clients(name.as_deref())? {
+                let index = client.index().await?;
+                println!("{}: {} bundles", client.name(), index.bundles.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn user_records() -> anyhow::Result<BTreeMap<String, BundleRegistryRecord>> {
+    let Some(registry) = bundle_admin::existing_registry().await? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(registry
+        .snapshot_with_catalogs()
+        .await?
+        .bundles
+        .into_iter()
+        .map(|loaded| {
+            let mut record = loaded.record;
+            record.trust_tier = loaded.trust_tier;
+            (record.bundle_id.clone(), record)
+        })
+        .collect())
+}
+
+pub(super) async fn search(
+    query: &str,
+    registry: Option<&str>,
+    installed: bool,
+    scope: Option<Scope>,
+) -> anyhow::Result<()> {
+    let mut installed_ids = BTreeSet::new();
+    if scope != Some(Scope::Project) {
+        installed_ids.extend(user_records().await?.into_keys());
+    }
+    if scope != Some(Scope::User) {
+        let project = project_dir()?;
+        for entry in crate::project_install::try_project_bundles(&project)?
+            .into_iter()
+            .flatten()
+        {
+            installed_ids.insert(entry.bundle_id().to_owned());
+        }
+    }
+    let clients = RegistryConfig::load()?.clients(registry)?;
+    let query = query.trim().to_lowercase();
+    println!("NAME VERSION RUNTIME TRUST INSTALLED REGISTRY");
+    for client in clients {
+        for entry in client.index().await?.bundles {
+            let present = installed_ids.contains(&entry.id);
+            let searchable = [&entry.id, &entry.summary]
+                .into_iter()
+                .chain(&entry.tags)
+                .chain(&entry.capabilities);
+            if (!installed || present)
+                && searchable
+                    .into_iter()
+                    .any(|value| value.to_lowercase().contains(&query))
+            {
+                println!(
+                    "{} {} {} {} {} {}",
+                    entry.id,
+                    entry.latest_version,
+                    entry.runtime_kind,
+                    entry.trust_tier,
+                    if present { "yes" } else { "no" },
+                    client.name()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn info(id: &str, registry: Option<&str>) -> anyhow::Result<()> {
+    let clients = RegistryConfig::load()?.clients(registry)?;
+    let (_, manifest) = find_bundle(&clients, id).await?;
+    println!("{}", serde_json::to_string_pretty(&manifest)?);
+    Ok(())
+}
+
+pub(super) struct InstallOptions<'a> {
+    pub(super) policy: NamespaceInstallPolicy,
+    pub(super) scope: Scope,
+    pub(super) yes: bool,
+    pub(super) db: &'a str,
+    pub(super) find_backend: &'a FindBackend,
+}
+
+pub(super) async fn install(
+    spec: Option<BundleSpec>,
+    profile: Option<&str>,
+    registry: Option<&str>,
+    options: &InstallOptions<'_>,
+) -> anyhow::Result<()> {
+    let mut clients = RegistryConfig::load()?.clients(registry)?;
+    let roots = if let Some(profile) = profile {
+        let (pos, profile) = find_profile(&clients, profile).await?;
+        let origin = clients.remove(pos);
+        clients.insert(0, origin);
+        profile
+            .bundles
+            .iter()
+            .map(|spec| spec.parse())
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        vec![spec.context("expected a bundle ID")?]
+    };
+    let installed = if options.scope == Scope::User {
+        user_records().await?
+    } else {
+        BTreeMap::new()
+    };
+    install_resolved(
+        resolve(&clients, &roots, &ArtifactTarget::current()?).await?,
+        &installed,
+        options,
+    )
+    .await
+}
+
+pub(super) async fn upgrade(
+    id: Option<&str>,
+    registry: Option<&str>,
+    options: &InstallOptions<'_>,
+) -> anyhow::Result<()> {
+    let installed = user_records().await?;
+    if let Some(id) = id {
+        anyhow::ensure!(
+            installed.contains_key(id),
+            "bundle {id} is not installed in the user registry"
+        );
+    }
+    let target = ArtifactTarget::current()?;
+    let clients = RegistryConfig::load()?.clients(registry)?;
+    let mut roots = Vec::new();
+    for record in installed
+        .values()
+        .filter(|record| id.is_none_or(|id| id == record.bundle_id))
+    {
+        let (_, manifest) = match find_bundle(&clients, &record.bundle_id).await {
+            Err(error)
+                if id.is_none()
+                    && matches!(error.downcast_ref(), Some(RegistryError::BundleNotFound(_))) =>
+            {
+                continue;
+            }
+            result => result?,
+        };
+        let (version, artifact) = match select(&manifest, None, &target) {
+            Err(error)
+                if matches!(
+                    error.downcast_ref(),
+                    Some(RegistryError::NoMatchingNativeArtifact { .. })
+                ) =>
+            {
+                eprintln!("{error}");
+                continue;
+            }
+            result => result?,
+        };
+        let version: Version = version.version.parse()?;
+        if version > record.version.parse()?
+            && !hex::encode(record.source_digest).eq_ignore_ascii_case(&artifact.sha256)
+        {
+            roots.push(BundleSpec {
+                id: record.bundle_id.clone(),
+                version: Some(version),
+            });
+        }
+    }
+    if roots.is_empty() {
+        println!("no bundle upgrades available");
+        return Ok(());
+    }
+    install_resolved(
+        resolve(&clients, &roots, &target).await?,
+        &installed,
+        options,
+    )
+    .await
+}
+
+async fn install_resolved(
+    bundles: Vec<ResolvedBundle>,
+    installed: &BTreeMap<String, BundleRegistryRecord>,
+    options: &InstallOptions<'_>,
+) -> anyhow::Result<()> {
+    let staged = tempfile::tempdir()?;
+    for bundle in bundles {
+        let id = &bundle.manifest.id;
+        let artifact = &bundle.artifact;
+        let version = &bundle.version.version;
+        if let Some(existing) = installed.get(id)
+            && existing.version == *version
+            && hex::encode(existing.source_digest).eq_ignore_ascii_case(&artifact.sha256)
+            && (artifact.sigstore_bundle_url.is_none()
+                || existing.trust_tier == hya_bundle_trust::TrustTier::Official)
+        {
+            bundle.registry.check_artifact(id, artifact).await?;
+            anyhow::ensure!(
+                bundle.manifest.trust_tier != "official" || artifact.sigstore_bundle_url.is_some(),
+                "official artifact {id} requires a Sigstore bundle"
+            );
+            println!("unchanged {id} {version}");
+            continue;
+        }
+        let archive = bundle
+            .registry
+            .download(id, &bundle.manifest.trust_tier, artifact)
+            .await?;
+        let path = staged.path().join("package.hyabundle");
+        std::fs::write(&path, archive.bytes)?;
+        let public = bundle_admin::inspect_installable(&path)?;
+        let [prepared] = public.prepared.bundles() else {
+            anyhow::bail!("public package must contain exactly one bundle");
+        };
+        bundle.check_bundle_identity(prepared)?;
+        let provenance = if options.scope == Scope::User {
+            archive.provenance
+        } else {
+            None
+        };
+        install_inspected(
+            public,
+            provenance,
+            options.policy,
+            options.scope,
+            options.yes,
+            options.db,
+            options.find_backend,
+        )
+        .await?;
+    }
+    Ok(())
+}

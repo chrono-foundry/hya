@@ -97,6 +97,17 @@ fn sct_extension(spki: &[u8], log_key: &KeyPair, precert: &[u8], time: u64) -> C
 }
 
 pub(super) fn signed_fixture(artifact: &[u8]) -> (String, String) {
+    sign_fixture(artifact, BUNDLE_CLAIMS)
+}
+
+pub(super) fn signed_advisories(artifact: &[u8]) -> (String, String) {
+    let mut claims = BUNDLE_CLAIMS;
+    claims[2].1 = "https://github.com/chrono-foundry/hya-registry";
+    claims[3].1 = "https://github.com/chrono-foundry/hya-registry/.github/workflows/release-advisories.yml@refs/tags/v1";
+    sign_fixture(artifact, claims)
+}
+
+fn sign_fixture(artifact: &[u8], claims: [(u64, &'static str); 6]) -> (String, String) {
     const INTEGRATED_TIME: u64 = 1_735_689_601;
     let ca_key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
@@ -105,7 +116,7 @@ pub(super) fn signed_fixture(artifact: &[u8]) -> (String, String) {
     let ca = params.self_signed(&ca_key).unwrap();
     let log_key = KeyPair::generate().unwrap();
     let leaf_key = KeyPair::generate().unwrap();
-    let mut params = leaf_params(BUNDLE_CLAIMS);
+    let mut params = leaf_params(claims);
     // The serial stays identical when the precertificate is reissued with the SCT.
     params.serial_number = Some(42u64.into());
     let precert = params.clone().signed_by(&leaf_key, &ca, &ca_key).unwrap();
