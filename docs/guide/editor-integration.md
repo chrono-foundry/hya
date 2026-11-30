@@ -51,7 +51,7 @@ Orchestrators run `hya acp` like an editor (Paseo: a provider with `"extends": "
 ## 3. How `hya acp` works
 
 - **Stdio JSON-RPC 2.0:** Your editor talks to `hya acp` over newline-delimited JSON-RPC on `stdin`/`stdout` (logs go to `stderr`).
-- **One prompt at a time per session:** A prompt that meets another turn on the session (another client's, or a multi-agent lead's own wake) waits for it: `hya acp` retries `CreateTurn` on `session_busy` with a short backoff (100 ms rising to 1 s, about 6 s in all), then again after each turn end on the session stream, until the prompt is admitted or `session/cancel` ends the wait with `stopReason: "cancelled"`. Closing the editor tab or `stdin` cancels any active turn, stops editor-launched MCP servers for that session, and leaves your Hya background daemon and saved chat history intact.
+- **One prompt at a time per session:** A prompt that meets another turn on the session (another client's, or a multi-agent lead's own wake) waits for it: `hya acp` retries `CreateTurn` on `session_busy` with a short backoff (100 ms rising to 1 s, about 6 s in all), then again after each turn end, revert, or 1 s idle check, until the prompt is admitted or `session/cancel` ends the wait with `stopReason: "cancelled"`. Closing the editor tab or `stdin` cancels any active turn, stops editor-launched MCP servers for that session, and leaves your Hya background daemon and saved chat history intact.
 - **Temp chats (`hya acp --temp`):** every new session is a temp chat: the daemon deletes it, used or not, a few seconds after the editor closes it or exits (even when killed), and it never registers a Project—it joins the Project that already contains `cwd`, else it has none. Temp chats are never listed, and the adapter offers no `session/fork` (a fork is an ordinary session). See [temp chats](../protocol/README.md).
 - **Unused sessions leave nothing behind:** a session opened with `session/new` is created ephemeral. `hya acp` keeps it alive while the editor holds it open; one that is closed (or whose editor exits) before its first prompt is deleted by the daemon a few seconds later. Orchestrators that open a session only to read the models and modes therefore do not fill your session list.
 - **Protocol version:** `hya acp` speaks ACP v1; a client that asks for a newer version in `initialize` gets `protocolVersion: 1` back and falls back.
@@ -80,7 +80,7 @@ Orchestrators run `hya acp` like an editor (Paseo: a provider with `"extends": "
 }
 ```
 
-Hya reads the editor's `clientCapabilities.elicitation.form` to decide whether to ask questions through `elicitation/create`, `clientCapabilities.session.compaction` to decide whether to send `compaction_update`, and `clientCapabilities.session.notices` to decide whether to send a `notice` when the daemon stops during a turn (other Hya errors end the prompt with an error response). It does not call the editor's `fs/*` or `terminal/*` methods. `fork` is ACP's unstable `session/fork` and is not offered with `--temp`.
+Hya reads the editor's `clientCapabilities.elicitation.form` to decide whether to ask questions through `elicitation/create`, `clientCapabilities.session.compaction` to decide whether to send `compaction_update`, and `clientCapabilities.session.notices` to decide whether to send a `notice` when the daemon stops (other Hya errors end an active prompt with an error response). It does not call the editor's `fs/*` or `terminal/*` methods. `fork` is ACP's unstable `session/fork` and is not offered with `--temp`.
 
 ### Methods
 
@@ -125,6 +125,7 @@ Embedded text reaches the model as `<resource uri="…">…</resource>` blocks a
 
 | JSON-RPC code | When returned |
 | --- | --- |
+| `-32601` | Method not found (including `session/fork` when running with `--temp`). |
 | `-32602` | Invalid parameters (relative `cwd`, malformed MCP server name, unknown config value, unsupported content such as audio). |
 | `-32002` | Unknown, deleted, or closed `sessionId`. |
 | `-32010` | The editor sent a prompt while its previous prompt on that session is still running. |
@@ -133,4 +134,4 @@ Embedded text reaches the model as `<resource uri="…">…</resource>` blocks a
 
 ### Editor-supplied MCP servers (`OpenMcpSession`)
 
-MCP server names use ASCII letters, digits, `_`, or `-` without `__`; their tools appear to the model as `mcp__<name>__<tool>`. When an editor passes stdio servers (`{ name, command, args, env }`, `command` absolute), `hya acp` spawns them in the session's `cwd`—keeping editor command lines and secrets inside the local adapter process—and bridges their streams to the daemon over owner-only Unix sockets. HTTP and SSE servers (`{ type: "http" | "sse", name, url, headers }`) are passed to the daemon, which connects to them directly. Both go through `hya.v2.Mcp/OpenMcpSession` (`POST /v2/mcp/session` SSE), which creates the (ephemeral) session for `session/new` and attaches to the existing one for `session/load` and `session/resume`; opening a session again replaces the servers attached before. Two editor sessions can bind the same MCP server name to different tool sets without colliding.
+MCP server names use ASCII letters, digits, `_`, or `-` without `__`; their tools appear to the model as `mcp__<name>__<tool>`. When an editor passes stdio servers (`{ name, command, args, env }`, `command` absolute), `hya acp` spawns them in the session's `cwd`—keeping editor command lines and secrets inside the local adapter process—and bridges their streams to the daemon over owner-only Unix sockets. HTTP and SSE servers (`{ type: "http" | "sse", name, url, headers }`) are passed to the daemon, which connects to them directly and sends `headers` only to the configured URL's origin (rejecting cross-origin redirects and cross-origin SSE endpoints). `hya acp` creates new sessions via `CreateSession` so the session watch opens immediately, then attaches or replaces session MCP servers through `hya.v2.Mcp/OpenMcpSession` (`POST /v2/mcp/session` SSE)—sending an empty peer list when reopening an existing session with no MCP servers so earlier exports are cleared. Two editor sessions can bind the same MCP server name to different tool sets without colliding.
