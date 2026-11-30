@@ -152,7 +152,15 @@ Whenever a new release comes out, run:
 hya update
 ```
 
-`hya update` checks the download's SHA-256 checksum before swapping any files. If anything goes wrong during the update, it rolls back automatically so you are never left with a broken install. If Hya's background server is already running, `hya update` restarts it cleanly and reconnects your open chats.
+`hya update` stages the checksummed release inside the prefix, checks the
+backend and frontend versions, then probes the staged backend's native ABI.
+On an ABI change, it verifies and stages replacements for installed native
+bundles before swapping the live files. Use `hya update --registry NAME_OR_URL`
+to select a registry and `--from-source` to permit pinned source builds
+where a local-trust replacement is allowed. If bundle commit or daemon
+restart fails, Hya restores the previous release and any replaced registry
+rows. Restoring rows advances the registry generation so running clients
+can detect the change.
 
 If you are updating from a release with bundles under its installation
 prefix, add the official profile to the user registry once:

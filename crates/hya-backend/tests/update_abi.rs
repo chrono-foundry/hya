@@ -5,7 +5,7 @@
 use std::{
     fs,
     io::Cursor,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::Path,
     process::{Command, Output},
 };
@@ -34,7 +34,7 @@ fn succeeded(output: Output) {
     );
 }
 
-fn release(root: &Path, version: &str, digest: &str) {
+fn release(root: &Path, version: &str, digest: &str, restart_fails: bool) {
     let target = hya_runtime_abi::TARGET_TRIPLE;
     let name = format!("hya-{version}-{target}");
     let package = root.join(&name);
@@ -45,10 +45,15 @@ fn release(root: &Path, version: &str, digest: &str) {
         "hya_version": version,
         "rustc": hya_runtime_abi::RUSTC_VERSION,
     });
+    let restart = if restart_fails {
+        "printf '%s' attempted > \"$HYA_TEST_RESTART_MARKER\"; exit 42"
+    } else {
+        "exit 1"
+    };
     executable(
         &package.join("bin/hya"),
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'hya {version}';;\n'abi info --json') printf '%s\\n' '{info}';;\n*) exit 1;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'hya {version}';;\n'abi info --json')\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  printf '%s\\n' '{info}';;\n*' serve restart') {restart} ;;\n*) exit 1;;\nesac\n"
         ),
     );
     executable(&package.join("lib/hya/bin/bun"), "#!/bin/sh\nexit 0\n");
@@ -172,7 +177,7 @@ fn publish(registry: &Path, name: &str, digest: &str, bytes: &[u8]) {
 }
 
 #[tokio::test]
-async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync() {
+async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let prefix = root.join("prefix");
@@ -180,9 +185,14 @@ async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync()
     let releases = root.join("releases");
     let registry_url = reqwest::Url::from_directory_path(&mirror).unwrap();
     let release_url = reqwest::Url::from_directory_path(&releases).unwrap();
+    let db = root.join("daemon.db");
+    let restart_marker = root.join("restart.marker");
     let hya = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hya"));
-        cmd.current_dir(root)
+        cmd.arg("--db")
+            .arg(&db)
+            .current_dir(root)
+            .env("HYA_TEST_RESTART_MARKER", &restart_marker)
             .env("HYA_BUILTIN_BUNDLES", "bare")
             .env("HYA_TARGET", hya_runtime_abi::TARGET_TRIPLE)
             .env("HYA_RELEASES_URL", release_url.as_str())
@@ -204,13 +214,10 @@ async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync()
                 .unwrap(),
         );
     }
-    let registry = BundleRegistry::connect(
-        root.join("data/hya/bundles/registry.sqlite3")
-            .to_str()
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    let registry_path = root.join("data/hya/bundles/registry.sqlite3");
+    let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
+        .await
+        .unwrap();
     registry
         .set_bundle_enabled("test/second", false)
         .await
@@ -231,7 +238,7 @@ async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync()
             .output()
             .unwrap()
     };
-    release(&releases, "9.9.1", &old);
+    release(&releases, "9.9.1", &old, false);
     succeeded(update("9.9.1"));
     assert_eq!(
         registry.snapshot().await.unwrap().generation,
@@ -239,8 +246,14 @@ async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync()
     );
     let executable = prefix.join("bin/hya");
     let original = fs::read(&executable).unwrap();
+    let original_inode = fs::metadata(&executable).unwrap().ino();
+    write(&prefix.join("bin/user-script"), "foreign file");
+    let same_release = update("9.9.1");
+    assert!(String::from_utf8_lossy(&same_release.stdout).contains("already installed"));
+    succeeded(same_release);
+    assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
 
-    release(&releases, "9.9.2", &future);
+    release(&releases, "9.9.2", &future, false);
     publish(
         &mirror,
         "first",
@@ -251,10 +264,11 @@ async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync()
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
     assert!(
-        error.contains("restored previous hya release") && error.contains("test/second"),
+        error.contains("native bundles incompatible") && error.contains("test/second"),
         "{error}"
     );
     assert_eq!(fs::read(&executable).unwrap(), original);
+    assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
     assert_eq!(
         fs::read_to_string(prefix.join("lib/hya/tui-web/build")).unwrap(),
         "9.9.1"
@@ -274,10 +288,69 @@ async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync()
         &future,
         &native_package("test/second", &future),
     );
+    // Preserve the stored official tier even if the original proof cannot be reverified.
+    let sql = sqlx::SqlitePool::connect(registry_path.to_str().unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE installed_bundle SET trust_tier = 'official' WHERE bundle_id = 'test/first'",
+    )
+    .execute(&sql)
+    .await
+    .unwrap();
+    let rejected = update("9.9.2");
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("test/first") && error.contains("must declare advisories_url"),
+        "{error}"
+    );
+    assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
+    assert_eq!(
+        registry.snapshot().await.unwrap().generation,
+        before.generation
+    );
+    sqlx::query("UPDATE installed_bundle SET trust_tier = 'local' WHERE bundle_id = 'test/first'")
+        .execute(&sql)
+        .await
+        .unwrap();
+    sql.close().await;
+
+    let daemon = || {
+        let mut cmd = hya();
+        cmd.arg("serve");
+        cmd
+    };
+    succeeded(daemon().arg("start").output().unwrap());
+    let daemon = DaemonGuard(daemon());
+    release(&releases, "9.9.3", &future, true);
+    let rejected = update("9.9.3");
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("restored previous hya release and bundle registry"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&restart_marker).unwrap(), "attempted");
+    assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
+    assert_eq!(fs::read(&executable).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(prefix.join("lib/hya/tui-web/build")).unwrap(),
+        "9.9.1"
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("bundles/hya-shipped.hyabundle")).unwrap(),
+        "9.9.1"
+    );
+    let restored = registry.snapshot().await.unwrap();
+    assert_eq!(restored.bundles, before.bundles);
+    assert_eq!(restored.generation, before.generation + 2);
+    drop(daemon);
+
     succeeded(update("9.9.2"));
     assert_ne!(fs::read(executable).unwrap(), original);
     let after = registry.snapshot_with_catalogs().await.unwrap();
-    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.generation, restored.generation + 1);
     assert_eq!(after.bundles.len(), 2);
     for loaded in after.bundles {
         assert_eq!(loaded.record.version, "1.0.0");
@@ -299,5 +372,30 @@ async fn update_preserves_same_abi_and_rolls_back_incompatible_abi_before_sync()
             .unwrap()
             .contains("test/second")
     );
-    assert!(!prefix.join(".hya-update-backup").exists());
+    assert_eq!(
+        fs::read_to_string(prefix.join("bin/user-script")).unwrap(),
+        "foreign file"
+    );
+    assert!(!fs::read_dir(&prefix).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".hya-update-stage.")
+    }));
+}
+
+struct DaemonGuard(Command);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Ok(output) = self.0.args(["stop", "--force"]).output()
+            && !output.status.success()
+        {
+            eprintln!(
+                "stop update fixture daemon: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 }

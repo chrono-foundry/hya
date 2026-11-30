@@ -323,6 +323,60 @@ pub enum BundleUninstallOutcome {
     },
 }
 
+/// Native replacements validated and written in a transaction before prefix activation.
+pub struct StagedNativeAbi {
+    transaction: Transaction<'static, Sqlite>,
+    rollback: NativeAbiRollback,
+}
+
+impl StagedNativeAbi {
+    /// Make the replacements visible to the new daemon.
+    ///
+    /// # Errors
+    /// The SQLite commit fails.
+    pub async fn commit(self) -> Result<NativeAbiRollback, BundleRegistryError> {
+        self.transaction.commit().await?;
+        Ok(self.rollback)
+    }
+}
+
+/// Previous values of the native rows changed by an ABI update.
+#[must_use]
+pub struct NativeAbiRollback {
+    generation: u64,
+    previous: Vec<BundleRegistryRecord>,
+}
+
+impl NativeAbiRollback {
+    /// Restore the prior native rows and publish a new registry generation.
+    ///
+    /// # Errors
+    /// The registry changed since activation or the database cannot be written.
+    pub async fn restore(self, registry: &BundleRegistry) -> Result<(), BundleRegistryError> {
+        let mut transaction = registry.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM bundle_registry_generation WHERE singleton = 1",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        if decode_generation(generation)? != self.generation {
+            return refuse(
+                transaction,
+                BundleRegistryError::BundleRegistryData(
+                    "installed bundles changed after ABI activation; refusing to overwrite concurrent changes".into(),
+                ),
+            )
+            .await;
+        }
+        for record in self.previous {
+            write_registry_record(&mut transaction, record).await?;
+        }
+        advance_generation(&mut transaction, self.generation).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
 impl BundleRegistry {
     /// Open or create the registry database at `path` and run migrations (synchronous=Full).
     /// Connection setup retries transient SQLite locks for up to five seconds;
@@ -587,20 +641,20 @@ impl BundleRegistry {
         })
     }
 
-    /// Replace installed native archives together for a host ABI transition.
+    /// Validate and stage native replacements without publishing them.
     ///
-    /// The caller verifies the future ABI and stages every replacement before calling.
-    /// Only existing native IDs can be replaced. Enablement and unrelated rows are preserved.
+    /// The caller verifies and downloads all replacements first. Only existing
+    /// native IDs can be replaced. Enablement and unrelated rows are preserved.
     ///
     /// # Errors
     /// The registry changed during staging, an archive or resulting catalog is invalid,
     /// or the transaction fails.
-    pub async fn replace_native_for_abi(
+    pub async fn stage_native_for_abi(
         &self,
         expected_generation: u64,
         reserved_agent_ids: &[&str],
         replacements: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
-    ) -> Result<(), BundleRegistryError> {
+    ) -> Result<StagedNativeAbi, BundleRegistryError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let snapshot = Self::snapshot_from_transaction(&mut transaction).await?;
         if snapshot.generation != expected_generation {
@@ -614,25 +668,39 @@ impl BundleRegistry {
         }
         let mut catalog: std::collections::BTreeMap<_, _> = snapshot
             .bundles
-            .into_iter()
+            .iter()
             .map(|loaded| {
-                let bundle = loaded.prepared.bundles()[0].clone();
-                (loaded.record.bundle_id, bundle)
+                (
+                    loaded.record.bundle_id.clone(),
+                    loaded.prepared.bundles()[0].clone(),
+                )
             })
             .collect();
+        let mut records: std::collections::BTreeMap<_, _> = snapshot
+            .bundles
+            .into_iter()
+            .map(|loaded| (loaded.record.bundle_id.clone(), loaded.record))
+            .collect();
         let mut staged = Vec::new();
+        let mut previous = Vec::new();
         for (candidate, provenance) in replacements {
             validate_provenance(&candidate, provenance.as_ref())?;
             let incoming = decode_candidate(reserved_agent_ids, &candidate)?;
             let identity = incoming.identity();
-            let previous = catalog.get(&identity.id);
-            if !is_native(&incoming)
-                || !previous.is_some_and(|old| {
+            let old = catalog.get(&identity.id);
+            let valid = is_native(&incoming)
+                && old.is_some_and(|old| {
                     is_native(old)
                         && old.identity().publisher == identity.publisher
                         && !is_downgrade(&identity.version, &old.identity().version)
-                })
-            {
+                });
+            let Some(record) = records.remove(&identity.id).filter(|record| {
+                valid
+                    && (record.trust_tier != TrustTier::Official
+                        || provenance
+                            .as_ref()
+                            .is_some_and(|proof| proof.trust_tier() == TrustTier::Official))
+            }) else {
                 return refuse(
                     transaction,
                     BundleRegistryError::BundleRegistryData(format!(
@@ -641,7 +709,8 @@ impl BundleRegistry {
                     )),
                 )
                 .await;
-            }
+            };
+            previous.push(record);
             catalog.insert(identity.id.clone(), incoming.clone());
             staged.push((incoming, candidate, provenance));
         }
@@ -649,9 +718,14 @@ impl BundleRegistry {
         for (incoming, candidate, provenance) in staged {
             write_candidate(&mut transaction, incoming.identity(), candidate, provenance).await?;
         }
-        advance_generation(&mut transaction, snapshot.generation).await?;
-        transaction.commit().await?;
-        Ok(())
+        let generation = advance_generation(&mut transaction, snapshot.generation).await?;
+        Ok(StagedNativeAbi {
+            transaction,
+            rollback: NativeAbiRollback {
+                generation,
+                previous,
+            },
+        })
     }
 
     /// Report what [`Self::install`] would do with `candidate` under `policy`,
@@ -883,15 +957,38 @@ async fn write_candidate(
         prepared_bytes,
         installed_at,
     } = candidate;
-    let (tier, archive_sha256, signature, archive) = match provenance {
+    let (archive_sha256, sigstore_bundle_json, signed_archive, trust_tier) = match provenance {
         Some(proof) => (
-            trust_tier_label(proof.trust_tier),
-            Some(proof.archive_sha256.to_vec()),
+            Some(proof.archive_sha256),
             Some(proof.sigstore_bundle_json),
             Some(proof.archive),
+            proof.trust_tier,
         ),
-        None => ("local", None, None, None),
+        None => (None, None, None, TrustTier::Local),
     };
+    write_registry_record(
+        transaction,
+        BundleRegistryRecord {
+            bundle_id: identity.id.clone(),
+            version: identity.version.clone(),
+            publisher: identity.publisher.clone(),
+            source_digest,
+            prepared_digest,
+            prepared_bytes,
+            installed_at,
+            trust_tier,
+            archive_sha256,
+            sigstore_bundle_json,
+            signed_archive,
+        },
+    )
+    .await
+}
+
+async fn write_registry_record(
+    transaction: &mut Transaction<'_, Sqlite>,
+    record: BundleRegistryRecord,
+) -> Result<(), BundleRegistryError> {
     sqlx::query(
             "INSERT INTO installed_bundle
              (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes,
@@ -904,17 +1001,17 @@ async fn write_candidate(
                 trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256,
                 sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive",
         )
-        .bind(&identity.id)
-        .bind(&identity.version)
-        .bind(&identity.publisher)
-        .bind(source_digest.to_vec())
-        .bind(prepared_digest)
-        .bind(prepared_bytes)
-        .bind(installed_at)
-        .bind(tier)
-        .bind(archive_sha256)
-        .bind(signature)
-        .bind(archive)
+        .bind(record.bundle_id)
+        .bind(record.version)
+        .bind(record.publisher)
+        .bind(record.source_digest.to_vec())
+        .bind(record.prepared_digest)
+        .bind(record.prepared_bytes)
+        .bind(record.installed_at)
+        .bind(trust_tier_label(record.trust_tier))
+        .bind(record.archive_sha256.map(|sha| sha.to_vec()))
+        .bind(record.sigstore_bundle_json)
+        .bind(record.signed_archive)
         .execute(&mut **transaction)
         .await?;
     Ok(())

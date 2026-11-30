@@ -286,11 +286,13 @@ done <"$tmp/SHA256SUMS"
 release=${archive#hya-}
 release=${release%-"$target".tar.gz}
 
-version_file=$prefix/lib/hya/tui/frontend-version.ts
-if [ "$force" -eq 0 ] && [ -x "$prefix/bin/hya" ] &&
-  [ "$(installed_version "$prefix/bin/hya" || true)" = "$release" ] &&
-  { [ ! -f "$version_file" ] || [ "$(installed_frontend_version "$version_file" || true)" = "$release" ]; }; then
-  say "hya $release is already installed in $prefix (pass --force to reinstall)"
+# The embedded updater uses a private staging prefix and probes the live version here.
+installed_prefix=${HYA_INSTALL_CURRENT_PREFIX:-$prefix}
+installed_version_file=$installed_prefix/lib/hya/tui/frontend-version.ts
+if [ "$force" -eq 0 ] && [ -x "$installed_prefix/bin/hya" ] &&
+  [ "$(installed_version "$installed_prefix/bin/hya" || true)" = "$release" ] &&
+  { [ ! -f "$installed_version_file" ] || [ "$(installed_frontend_version "$installed_version_file" || true)" = "$release" ]; }; then
+  say "hya $release is already installed in $installed_prefix (pass --force to reinstall)"
   exit 0
 fi
 
@@ -351,13 +353,18 @@ if grep -Fx hya-migration "$stage/bin.list" >/dev/null 2>&1; then
   [ "$placed_migration" = "$release" ] ||
     die "the installed hya-migration reports version '${placed_migration:-none}', expected $release"
 fi
-if [ -f "$version_file" ]; then
+version_file=$prefix/lib/hya/tui/frontend-version.ts
+if [ -n "${HYA_INSTALL_CURRENT_PREFIX:-}" ] || [ -f "$version_file" ]; then
   placed_frontend=$(installed_frontend_version "$version_file" || true)
   [ "$placed_frontend" = "$release" ] ||
     die "the installed frontend reports version '${placed_frontend:-none}', expected $release"
 fi
 swapping=0
 
+if [ -n "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
+  say "Staged hya $release for $installed_prefix"
+  exit 0
+fi
 say "Installed hya $release to $prefix/bin/hya"
 if [ "$bare" -eq 0 ] && [ "${HYA_INSTALL_SKIP_PROFILE:-0}" != 1 ]; then
   say "Installing hya bundle profile '$profile'..."
