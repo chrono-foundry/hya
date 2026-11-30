@@ -55,7 +55,7 @@ fn cli_run_fan_join_routed_models_and_read_only_catalog() -> TestResult {
     // Malformed runtime config must not affect read-only catalog inspection or create a DB.
     let cfg = s.0.join("config/hya");
     fs::create_dir_all(&cfg)?;
-    fs::write(cfg.join("config.yaml"), "providers: [\n")?;
+    fs::write(cfg.join("config.toml"), "providers = [\n")?;
     let info = wf(&s, Some(&db), &["info", "routed"])?;
     assert_success("info routed", &info);
     assert!(
@@ -63,7 +63,7 @@ fn cli_run_fan_join_routed_models_and_read_only_catalog() -> TestResult {
             && info.stderr.is_empty()
             && !db.exists()
     );
-    fs::remove_file(cfg.join("config.yaml"))?;
+    fs::remove_file(cfg.join("config.toml"))?;
 
     let fan = wf(&s, None, &["run", "fan-join", "--input", "topic=engines"])?;
     assert_success("run fan-join", &fan);
@@ -317,8 +317,8 @@ fn workflow_is_an_unknown_command_in_bare_or_when_bundle_disabled() -> TestResul
     let cfg = s.0.join("config/hya");
     fs::create_dir_all(&cfg)?;
     fs::write(
-        cfg.join("config.yaml"),
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: full\n    disable:\n      - hya/workflow\n",
+        cfg.join("config.toml"),
+        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"full\"\ndisable = [\"hya/workflow\"]\n",
     )?;
     let disabled_out = wf(&s, None, &["list"])?;
     assert!(unknown(&disabled_out), "{}", combined_text(&disabled_out));
@@ -326,7 +326,7 @@ fn workflow_is_an_unknown_command_in_bare_or_when_bundle_disabled() -> TestResul
 }
 
 /// `hya workflow list` / `info` run directly without spawning `bun` or
-/// starting any `NativeService`, honor `config.yaml` `bundles.builtin`,
+/// starting any `NativeService`, honor `config.toml` `bundles.builtin`,
 /// discover user workflows from `HYA_HOME`, accept
 /// bundle workflows whose stage agents declare `can_spawn: ["*"]`, and report
 /// an explicit ambiguity error when two bundles ship the same bare name.
@@ -358,8 +358,8 @@ fn list_and_info_are_lightweight_honor_builtin_config_wildcard_and_ambiguity() -
     let cfg_dir = hya_home.join("config");
     fs::create_dir_all(&cfg_dir)?;
     fs::write(
-        cfg_dir.join("config.yaml"),
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n    enable:\n      - hya/workflow\n",
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"bare\"\nenable = [\"hya/workflow\"]\n",
     )?;
 
     // User workflow under the same HYA_HOME config root.

@@ -118,9 +118,9 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     let home = root.join("home");
     std::fs::create_dir_all(config_home.join("hya")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    let config = config_home.join("hya/config.yaml");
-    if let Some(yaml) = config_yaml {
-        std::fs::write(&config, yaml).unwrap();
+    let config = config_home.join("hya/config.toml");
+    if let Some(toml) = config_yaml {
+        std::fs::write(&config, toml).unwrap();
     }
     let mut guard = EnvVarGuard::new();
     guard.set("XDG_CONFIG_HOME", &config_home);
@@ -314,7 +314,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
 
     let config = std::fs::read_to_string(&env.config).unwrap();
     assert!(
-        config.contains("gw:") && !config.contains("sk-first"),
+        config.contains("[providers.gw]") && !config.contains("sk-first"),
         "{config}"
     );
     let key_file = env.auth.join("auth.json");
@@ -536,7 +536,7 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
     let _lock = env_lock().await;
     let env = env(
         "failures",
-        Some("schema_version: 2\ndefault_model: hya/offline\nproviders: {}\n"),
+        Some("schema_version = 3\ndefault_model = \"hya/offline\"\n\n[providers]\n"),
     );
     let (base_url, _fake) = fake_provider().await;
     let (offline, _) = hya_app::offline_router(None);
@@ -616,7 +616,7 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
     let _env = env(
         "deferred-notice",
         Some(&format!(
-            "schema_version: 2\nproviders:\n  gw:\n    kind: openai\n    base_url: {base_url}\n    models: [configured]\n"
+            "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"configured\"]\n"
         )),
     );
     let store = SessionStore::connect_memory().await.unwrap();
@@ -678,7 +678,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     let env_hit = env(
         "cache-rich",
         Some(
-            "schema_version: 2\ndefault_model: gateway/rich-model\nproviders:\n  gateway:\n    kind: openai\n    base_url: http://127.0.0.1:9/v1\n    models: []\n",
+            "schema_version = 3\ndefault_model = \"gateway/rich-model\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = []\n",
         ),
     );
     seed_cache(
@@ -730,7 +730,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     let _env_merge = env(
         "cache-merge",
         Some(
-            "schema_version: 2\ndefault_model: gateway/shared\nproviders:\n  gateway:\n    kind: openai\n    base_url: http://127.0.0.1:9/v1\n    models:\n      - id: shared\n        name: Shared (config)\n        limit:\n          output: 2048\n      - pinned\n",
+            "schema_version = 3\ndefault_model = \"gateway/shared\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [{ id = \"shared\", name = \"Shared (config)\", limit = { output = 2048 } }, \"pinned\"]\n",
         ),
     );
     seed_cache(
@@ -773,7 +773,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     let _env_miss = env(
         "cache-pinned-miss",
         Some(
-            "schema_version: 2\ndefault_model: gateway/pinned\nproviders:\n  gateway:\n    kind: openai\n    base_url: http://127.0.0.1:9/v1\n    models: [pinned]\n",
+            "schema_version = 3\ndefault_model = \"gateway/pinned\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"pinned\"]\n",
         ),
     );
     let started = Instant::now();

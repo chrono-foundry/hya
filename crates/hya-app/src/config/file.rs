@@ -12,22 +12,25 @@ use serde::Deserialize;
 
 use super::provider::{ProviderConfig, ProviderRetryFile};
 
-/// Supported `config.yaml` schema version.
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+/// Supported `config.toml` schema version.
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
-/// Bundle loading configuration (`bundles:` block in `config.yaml` v2).
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+/// Bundle loading configuration (`bundles:` block in `config.toml` v3).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct BundlesConfig {
     /// Built-in first-party bundle profile and selective enable/disable lists.
     pub builtin: BuiltinBundleSelection,
+    /// Inline config tables, keyed by canonical bundle identity.
+    #[serde(flatten)]
+    pub inline: BTreeMap<String, toml::Table>,
 }
 
-/// Top-level shape of `~/.config/hya/config.yaml` (v2).
+/// Top-level shape of `~/.config/hya/config.toml` (v3).
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct FileConfig {
-    /// Required schema version (`2` only).
-    #[allow(dead_code)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileConfig {
+    /// Required schema version (`3` only).
     #[serde(default)]
     pub(super) schema_version: Option<u32>,
     /// Model used when neither `--model` nor `HYA_MODEL` is set.
@@ -42,20 +45,22 @@ pub(super) struct FileConfig {
     #[serde(default)]
     pub(super) providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
-    agents: BTreeMap<String, crate::agent_model_config::AgentFileSettings>,
+    pub(crate) agents: BTreeMap<String, crate::agent_model_config::AgentFileSettings>,
     #[serde(default)]
     pub(super) mcp: BTreeMap<String, McpServerConfig>,
     #[serde(default)]
     pub(super) plugins: BTreeMap<String, PluginEntry>,
     #[serde(default)]
-    pub(super) bundles: BundlesConfig,
+    pub(crate) bundles: BundlesConfig,
     #[serde(default)]
     pub(super) tools: Option<ToolsConfig>,
     /// Logical model categories: each maps a name (e.g. `deep`) to an ordered
     /// list of concrete `provider/model` refs (first = preferred, rest =
     /// failover). Absent → no categories (agents fall back to their own model).
     #[serde(default)]
-    categories: BTreeMap<String, Vec<String>>,
+    categories: Roles,
+    #[serde(default)]
+    roles: Roles,
     #[serde(default)]
     permission: Option<PermissionConfig>,
     /// Default replay budget for every provider route. Per-provider `retry:`
@@ -80,11 +85,18 @@ pub struct EngineSettings {
 }
 
 impl EngineSettings {
+    pub(crate) fn load_at(path: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            file: read_config_at(path)?.unwrap_or_default(),
+            config_file: Some(path.to_path_buf()),
+        })
+    }
+
     pub(crate) fn resolved_config_file(&self) -> PathBuf {
         self.config_file.clone().unwrap_or_else(active_config_path)
     }
 
-    /// Read a bundle's `config.yml` as a JSON value (`Value::Null` when absent
+    /// Read a bundle's `config.toml` as a JSON value (`Value::Null` when absent
     /// or unreadable).
     #[must_use]
     pub fn bundle_config_json(&self, bundle_id: &str) -> serde_json::Value {
@@ -104,19 +116,30 @@ impl EngineSettings {
 
     pub(crate) fn agents(
         &self,
+        categories: &CategoryRegistry,
+        is_servable: impl Fn(&hya_proto::ModelRef) -> bool,
     ) -> anyhow::Result<(
         hya_engine::AgentModelConfiguration,
         BTreeMap<String, ReasoningEffort>,
     )> {
-        crate::agent_model_config::AgentModelConfigFiles::new(self.resolved_config_file())
-            .load_with_builtin(&self.file.agents)
+        let (mut models, efforts) =
+            crate::agent_model_config::agent_configuration(&self.file.agents)?;
+        for model in models.builtin.values_mut() {
+            if let Some(role) = model.as_str().strip_prefix('@') {
+                *model = categories
+                    .resolve_servable(role, &is_servable)
+                    .with_context(|| format!("unknown agent model role @{role}"))?
+                    .model;
+            }
+        }
+        Ok((models, efforts))
     }
 
-    pub(crate) fn categories(&self) -> CategoryRegistry {
+    pub(crate) fn categories(&self) -> anyhow::Result<CategoryRegistry> {
         resolve_categories(&self.file)
     }
 
-    /// The token-accounting mode: `config.yaml` `context.token_accounting`,
+    /// The token-accounting mode: `config.toml` `context.token_accounting`,
     /// then `HYA_TOKEN_ACCOUNTING` (env wins; an unrecognized value keeps
     /// the file's).
     pub(crate) fn token_accounting(&self) -> TokenAccountingMode {
@@ -150,6 +173,7 @@ impl EngineSettings {
 /// their project plugin and bundle processes) stay cached, and for how long
 /// an unbound scope is kept.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CatalogScopesFile {
     /// Most cached scopes; the least recently bound beyond it are dropped.
     #[serde(default)]
@@ -205,57 +229,32 @@ pub fn configured_code_mode() -> CodeMode {
         .map_or_else(CodeMode::default, |tools| tools.code.mode)
 }
 
-/// Built-in first-party bundle selection from the active `config.yaml`,
-/// defaulting to [`BuiltinBundleSelection::full`] when no `config.yaml` exists
+/// Built-in first-party bundle selection from the active `config.toml`,
+/// defaulting to [`BuiltinBundleSelection::full`] when no `config.toml` exists
 /// or it is blank.
 ///
 /// # Errors
-/// Returns an error when an existing `config.yaml` cannot be read or fails
+/// Returns an error when an existing `config.toml` cannot be read or fails
 /// schema/YAML validation (never silently falling back to defaults).
 pub fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
-    let Some(path) = config_path() else {
-        return Ok(BuiltinBundleSelection::default());
-    };
-    configured_builtin_bundles_at(&path)
+    configured_builtin_bundles_at(&active_config_path())
 }
 
 pub(crate) fn configured_builtin_bundles_at(path: &Path) -> anyhow::Result<BuiltinBundleSelection> {
-    let yaml = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    if yaml.trim().is_empty() {
-        return Ok(BuiltinBundleSelection::default());
-    }
-    Ok(parse_config(&yaml)?.bundles.builtin)
-}
-
-fn read_bundle_config_for(config_file: &Path, bundle_ids: &[&str]) -> Option<serde_norway::Value> {
-    for &id in bundle_ids {
-        let Ok(location) = crate::bundle_config::bundle_config_location(
-            config_file,
-            id,
-            crate::bundle_config::BundleConfigScope::User,
-        ) else {
-            continue;
-        };
-        let Ok(yaml) = std::fs::read_to_string(location.file()) else {
-            continue;
-        };
-        if yaml.trim().is_empty() {
-            continue;
-        }
-        if let Ok(value) = serde_norway::from_str::<serde_norway::Value>(&yaml) {
-            return Some(value);
-        }
-    }
-    None
+    Ok(read_config_at(path)?.unwrap_or_default().bundles.builtin)
 }
 
 pub(crate) fn read_bundle_config_json(config_file: &Path, bundle_id: &str) -> serde_json::Value {
-    read_bundle_config_for(config_file, &[bundle_id])
-        .and_then(|value| serde_json::to_value(value).ok())
-        .unwrap_or(serde_json::Value::Null)
+    crate::bundle_config::BundleConfigResolver::new(config_file.to_owned(), BTreeMap::new())
+        .read(bundle_id)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, bundle_id, "read bundle configuration");
+            serde_json::Value::Null
+        })
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PermissionConfig {
     /// Policy model (`allow` / `default` / `strict` / `danger`).
     #[serde(default)]
@@ -265,6 +264,7 @@ struct PermissionConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PermissionRuleConfig {
     target: PermissionTarget,
     selector: String,
@@ -290,7 +290,7 @@ impl From<PermissionModeConfig> for Mode {
     }
 }
 
-/// `context:` block of `config.yaml`.
+/// `context:` block of `config.toml`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextFile {
@@ -299,9 +299,62 @@ struct ContextFile {
     token_accounting: Option<TokenAccountingMode>,
 }
 
-pub(super) const DEFAULT_CONFIG_YAML: &str = "schema_version: 2\ndefault_model: hya/offline\nproviders: {}\nmcp: {}\nplugins: {}\nbundles:\n  builtin:\n    profile: full\n    enable: []\n    disable: []\npermission:\n  model: default\n  rules: []\n";
+pub(crate) const DEFAULT_CONFIG_TOML: &str = "\
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+default_model = \"hya/offline\"
 
-/// Result of creating a brand-new default `config.yaml` on first run.
+[bundles.builtin]
+profile = \"full\"
+";
+
+static CLI_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Set the process-wide base config path selected by the CLI.
+pub fn set_cli_config_path(path: PathBuf) {
+    let _ = CLI_CONFIG.set(path);
+}
+
+/// Explicit config selection, from CLI first and then `HYA_CONFIG`.
+#[must_use]
+pub fn selected_config_path() -> Option<PathBuf> {
+    CLI_CONFIG.get().cloned().or_else(|| {
+        std::env::var_os("HYA_CONFIG")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn check_legacy_config(path: &Path) -> anyhow::Result<()> {
+    if selected_config_path().is_none() && path == default_config_path() && !path.try_exists()? {
+        let legacy = path.with_file_name("config.yaml");
+        if legacy.try_exists()? {
+            anyhow::bail!(
+                "legacy config {} found; run `hya-migration run` to create {}",
+                legacy.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_config_at(path: &Path) -> anyhow::Result<Option<FileConfig>> {
+    check_legacy_config(path)?;
+    read_existing_config_at(path)
+}
+
+pub(crate) fn read_existing_config_at(path: &Path) -> anyhow::Result<Option<FileConfig>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_config(&raw)
+            .with_context(|| format!("load {}", path.display()))
+            .map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Result of creating a brand-new default `config.toml` on first run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedConfig {
     /// Absolute (or resolved) path of the file that was written.
@@ -309,23 +362,26 @@ pub struct CreatedConfig {
 }
 
 pub(super) fn config_path() -> Option<PathBuf> {
-    let path = hya_paths::config_dir()?.join("config.yaml");
+    let path = active_config_path();
     path.exists().then_some(path)
 }
 
 /// Configuration file currently used by Hya, or its creation path when absent.
 #[must_use]
 pub fn active_config_path() -> PathBuf {
-    expected_config_path()
+    selected_config_path().unwrap_or_else(default_config_path)
 }
 
-/// The config file under the resolved Hya config root, with the conventional
-/// `~/.config/hya/config.yaml` spelling when no root can be resolved.
+/// Path to use when creating a base configuration, honoring an explicit selection.
 #[must_use]
 pub fn expected_config_path() -> PathBuf {
+    active_config_path()
+}
+
+fn default_config_path() -> PathBuf {
     hya_paths::config_dir()
         .unwrap_or_else(|| PathBuf::from("~/.config/hya"))
-        .join("config.yaml")
+        .join("config.toml")
 }
 
 /// Create the default Hya config file at the resolved location if missing.
@@ -336,7 +392,7 @@ pub fn ensure_config_file() -> anyhow::Result<Option<CreatedConfig>> {
     if config_path().is_some() {
         return Ok(None);
     }
-    let path = expected_config_path();
+    let path = active_config_path();
     ensure_config_file_at(&path).map(|created| created.then_some(CreatedConfig { path }))
 }
 
@@ -344,17 +400,12 @@ pub fn ensure_config_file() -> anyhow::Result<Option<CreatedConfig>> {
 ///
 /// Returns `Ok(true)` if the file was created, `Ok(false)` if it already existed.
 pub fn ensure_config_file_at(path: &Path) -> anyhow::Result<bool> {
-    if path.exists() {
+    check_legacy_config(path)?;
+    let _lock = crate::agent_model_config::lock_for(path)?;
+    if path.try_exists()? {
         return Ok(false);
     }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .context("hya config path should have a parent directory")?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("create hya config directory {}", parent.display()))?;
-    std::fs::write(path, DEFAULT_CONFIG_YAML)
-        .with_context(|| format!("write hya config {}", path.display()))?;
+    crate::agent_model_config::atomic_replace(path, DEFAULT_CONFIG_TOML, None)?;
     Ok(true)
 }
 
@@ -371,48 +422,17 @@ pub fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn parse_config(yaml: &str) -> anyhow::Result<FileConfig> {
-    let value: serde_norway::Value =
-        serde_norway::from_str(yaml).context("parse hya config.yaml")?;
-    let Some(map) = value.as_mapping() else {
-        anyhow::bail!(
-            "config.yaml must be a YAML mapping with `schema_version: 2`; run `hya-migration run` to migrate legacy v1 configs"
-        );
-    };
-    match map.get("schema_version") {
-        Some(version) if version.as_u64() == Some(u64::from(CONFIG_SCHEMA_VERSION)) => {}
-        Some(version) => {
-            let found = version
-                .as_u64()
-                .map_or_else(|| format!("{version:?}"), |n| n.to_string());
-            anyhow::bail!(
-                "unsupported config.yaml `schema_version: {found}`; only `schema_version: 2` is supported — run `hya-migration run` to migrate v1 configuration"
-            );
-        }
-        None => {
-            anyhow::bail!(
-                "missing required `schema_version: 2` in config.yaml (v1 configs are no longer supported); run `hya-migration run` to migrate"
-            );
-        }
+pub(crate) fn parse_config(raw: &str) -> anyhow::Result<FileConfig> {
+    let file: FileConfig = toml::from_str(raw).context("parse hya config.toml")?;
+    anyhow::ensure!(
+        file.schema_version == Some(CONFIG_SCHEMA_VERSION),
+        "config.toml requires schema_version = 3; run `hya-migration run` to migrate"
+    );
+    for id in file.bundles.inline.keys() {
+        crate::bundle_config::split_bundle_id(id)?;
     }
-    const REMOVED_V1_SECTIONS: &[&str] = &["compaction", "formatter", "goal", "lsp", "subagents"];
-    for key in REMOVED_V1_SECTIONS {
-        if map.contains_key(*key) {
-            anyhow::bail!(
-                "config.yaml v1 top-level section `{key}` moved to per-bundle config.yml; run `hya-migration run` to migrate"
-            );
-        }
-    }
-    if let Some(tools) = map.get("tools").and_then(serde_norway::Value::as_mapping) {
-        for key in ["websearch", "webfetch"] {
-            if tools.contains_key(key) {
-                anyhow::bail!(
-                    "config.yaml v1 section `tools.{key}` moved to per-bundle config.yml; run `hya-migration run` to migrate"
-                );
-            }
-        }
-    }
-    serde_norway::from_str(yaml).context("parse hya config.yaml")
+    resolve_categories(&file)?;
+    Ok(file)
 }
 
 pub(super) fn resolve_permission(file: &FileConfig) -> anyhow::Result<InvocationPolicy> {
@@ -467,17 +487,60 @@ pub fn resolve_event_bus_capacity() -> usize {
     hya_engine::bus::DEFAULT_BUS_CAPACITY
 }
 
-/// Build a [`CategoryRegistry`] from the file's `categories:` block. Each entry
-/// is an ordered candidate list; empty lists are dropped since a category with
-/// no concrete refs cannot resolve to anything servable.
-fn resolve_categories(file: &FileConfig) -> CategoryRegistry {
+/// A role declaration accepts a model/alias or an ordered candidate list.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Role {
+    Single(String),
+    Candidates(Vec<String>),
+}
+
+type Roles = BTreeMap<String, Role>;
+
+fn resolve_categories(file: &FileConfig) -> anyhow::Result<CategoryRegistry> {
+    let roles: BTreeMap<_, _> = file
+        .categories
+        .iter()
+        .chain(&file.roles)
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
     let mut entries = std::collections::HashMap::new();
-    for (name, candidates) in &file.categories {
-        if let Some(entry) = CategoryEntry::from_candidates(candidates) {
-            entries.insert(name.clone(), entry);
+    for name in roles.keys() {
+        let mut candidates = Vec::new();
+        expand_role(name, &roles, &mut Vec::new(), &mut candidates)?;
+        if let Some(entry) = CategoryEntry::from_candidates(&candidates) {
+            entries.insert((*name).to_owned(), entry);
         }
     }
-    CategoryRegistry::from_entries(entries)
+    Ok(CategoryRegistry::from_entries(entries))
+}
+
+fn expand_role<'a>(
+    name: &'a str,
+    roles: &BTreeMap<&str, &'a Role>,
+    visiting: &mut Vec<&'a str>,
+    out: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!visiting.contains(&name), "role alias cycle at @{name}");
+    anyhow::ensure!(visiting.len() < 8, "role alias depth exceeds 8 at @{name}");
+    let role = roles
+        .get(name)
+        .copied()
+        .with_context(|| format!("unknown role @{name}"))?;
+    visiting.push(name);
+    let candidates = match role {
+        Role::Single(value) => std::slice::from_ref(value),
+        Role::Candidates(values) => values,
+    };
+    for value in candidates {
+        if let Some(alias) = value.strip_prefix('@') {
+            expand_role(alias, roles, visiting, out)?;
+        } else {
+            out.push(value.clone());
+        }
+    }
+    visiting.pop();
+    Ok(())
 }
 
 /// Resolve the catalog scope cache limits from an optional file block;
@@ -495,9 +558,9 @@ fn resolve_catalog_scope_cache(
 }
 
 pub(crate) fn parse_plugin_config(
-    yaml: &str,
+    raw: &str,
 ) -> anyhow::Result<Vec<hya_plugin::config::PluginSpec>> {
-    let file = parse_config(yaml)?;
+    let file = parse_config(raw)?;
     let declarations = hya_plugin::config::merge(file.plugins.clone(), Vec::new());
     let mut specs = crate::plugins::resolve(file.plugins);
     let resolved = specs
@@ -513,19 +576,21 @@ pub(crate) fn parse_plugin_config(
     Ok(specs)
 }
 
-/// Every plugin id declared under `plugins:` (enabled or not). A project
-/// plugin manifest with one of these ids never loads: config wins.
-#[must_use]
-pub fn load_configured_plugin_ids() -> Vec<String> {
-    config_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .filter(|yaml| !yaml.trim().is_empty())
-        .and_then(|yaml| parse_config(&yaml).ok())
-        .map(|file| file.plugins.into_keys().collect())
-        .unwrap_or_default()
+pub(crate) fn configured_plugins(path: &Path) -> anyhow::Result<BTreeMap<String, PluginEntry>> {
+    Ok(read_existing_config_at(path)?.unwrap_or_default().plugins)
 }
 
-/// `config.yaml`'s `context.token_accounting`, then `HYA_TOKEN_ACCOUNTING`
+/// IDs of plugins with a launch declaration in base config.
+#[must_use]
+pub fn load_configured_plugin_ids() -> Vec<String> {
+    configured_plugins(&active_config_path())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, entry)| entry.declares_process().then_some(id))
+        .collect()
+}
+
+/// `config.toml`'s `context.token_accounting`, then `HYA_TOKEN_ACCOUNTING`
 /// (env wins); an unrecognized env value keeps the file's mode.
 fn resolve_token_accounting(context: Option<&ContextFile>) -> TokenAccountingMode {
     let file = context.and_then(|f| f.token_accounting).unwrap_or_default();

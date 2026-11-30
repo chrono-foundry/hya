@@ -414,7 +414,7 @@ async fn list(
             && bundles.is_none()
             && !pure
             && refresh_through_backend(db, None).await?.is_some();
-        let parsed = config::parse()?.context("config.yaml is missing")?;
+        let parsed = config::parse()?.context("config.toml is missing")?;
         let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
         let resolved = config::resolve(parsed, &kinds).await?;
         let catalog = if refresh && !refreshed {

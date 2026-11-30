@@ -80,6 +80,7 @@ for line in sys.stdin:
         command: vec!["python3".into(), "-c".into(), script],
         timeout_ms: Some(4000),
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     }

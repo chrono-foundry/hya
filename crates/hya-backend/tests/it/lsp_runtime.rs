@@ -26,17 +26,15 @@ async fn symbols_response(
         "export function qaSymbol() { return 42; }\n",
     )?;
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsp_server.py");
-    std::fs::write(config.join("hya/config.yaml"), config_yaml)?;
-    let coding_extras_dir = config.join("hya/bundles/hya%2Fcoding-extras");
+    std::fs::write(config.join("hya/config.toml"), config_yaml)?;
+    let coding_extras_dir = config.join("hya/bundles/hya");
     std::fs::create_dir_all(&coding_extras_dir)?;
     std::fs::write(
-        coding_extras_dir.join("config.yml"),
-        serde_norway::to_string(&json!({
-            "lsp": {
-                "typescript": {"disabled": true},
-                "fixture": {"command": ["python3", fixture], "extensions": [".ts"]}
-            }
-        }))?,
+        coding_extras_dir.join("coding-extras.toml"),
+        format!(
+            "[lsp.typescript]\ndisabled = true\n[lsp.fixture]\ncommand = [\"python3\", {}]\nextensions = [\".ts\"]\n",
+            serde_json::to_string(&fixture)?
+        ),
     )?;
     let mut backend = tokio::process::Command::new(hya_bin())
         .args(["serve", "--bind", "127.0.0.1:0"])
@@ -91,7 +89,7 @@ async fn stop(mut backend: tokio::process::Child) -> TestResult {
 #[tokio::test]
 async fn configured_language_server_exposes_workspace_symbols() -> TestResult {
     let scratch = Scratch::new("hya-lsp-runtime")?;
-    let (backend, response) = symbols_response(&scratch, "schema_version: 2\n").await?;
+    let (backend, response) = symbols_response(&scratch, "schema_version = 3\n").await?;
     let symbols: Value = response.error_for_status()?.json().await?;
     assert_eq!(
         symbols,
@@ -111,7 +109,7 @@ async fn disabled_coding_extras_has_no_symbols_route() -> TestResult {
     let scratch = Scratch::new("hya-lsp-runtime-disabled")?;
     let (backend, response) = symbols_response(
         &scratch,
-        "schema_version: 2\nbundles:\n  builtin:\n    disable: [hya/coding-extras]\n",
+        "schema_version = 3\n\n[bundles.builtin]\ndisable = [\"hya/coding-extras\"]\n",
     )
     .await?;
     assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);

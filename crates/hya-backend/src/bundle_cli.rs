@@ -97,6 +97,7 @@ pub(crate) enum Parsed {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FlagScan {
+    config: Option<std::path::PathBuf>,
     bare: bool,
     bundles: Option<String>,
     pure: bool,
@@ -105,7 +106,9 @@ struct FlagScan {
 
 fn is_global_flag_token(token: &OsString) -> bool {
     token.to_str().is_some_and(|text| {
-        text == "--bare"
+        text == "--config"
+            || text.starts_with("--config=")
+            || text == "--bare"
             || text == "--pure"
             || text == "--bundles"
             || text.starts_with("--bundles=")
@@ -175,6 +178,16 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
         };
         if token == "--" {
             break;
+        }
+        if token == "--config" {
+            scan.config = argv.get(i + 1).map(std::path::PathBuf::from);
+            i += 2;
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("--config=") {
+            scan.config = Some(path.into());
+            i += 1;
+            continue;
         }
         if token == "--bare" {
             scan.bare = true;
@@ -256,10 +269,18 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
 /// are loaded only when it does not parse, when help is asked, or for `-p`.
 pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
     match Cli::try_parse_from(&argv) {
-        Ok(cli) if cli.prompt.is_none() => Ok(Parsed::Core(cli)),
+        Ok(cli) if cli.prompt.is_none() => {
+            if let Some(path) = &cli.config {
+                hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+            }
+            Ok(Parsed::Core(cli))
+        }
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => error.exit(),
         _ => {
             let initial = scan_global_flags(&argv, &Cli::command());
+            if let Some(path) = &initial.config {
+                hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+            }
             let contributions = if initial.ambiguous {
                 // Unknown flags preceded `--bare`, `--bundles`, or `--pure`;
                 // resolve against the full CLI schema (still respecting
@@ -272,7 +293,14 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
                     Ok((full, _, _)) => scan_global_flags(&argv, &full),
                     Err(_) => initial.clone(),
                 };
-                if refined.bare || refined.bundles.is_some() || (refined.pure && !initial.pure) {
+                if let Some(path) = &refined.config {
+                    hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+                }
+                if refined.config != initial.config
+                    || refined.bare
+                    || refined.bundles.is_some()
+                    || (refined.pure && !initial.pure)
+                {
                     hya_app::cli_contributions_for(
                         refined.bare,
                         refined.bundles.as_deref(),
@@ -796,6 +824,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya loop --target --bare"), &full),
             FlagScan {
+                config: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -805,6 +834,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya -p --bare"), &full),
             FlagScan {
+                config: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -814,6 +844,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya loop --target --bundles"), &full),
             FlagScan {
+                config: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -827,6 +858,7 @@ mod tests {
                 &full,
             ),
             FlagScan {
+                config: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -837,6 +869,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()),
             FlagScan {
+                config: None,
                 bare: true,
                 bundles: None,
                 pure: true,
@@ -846,6 +879,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya --bundles workflow,tui workflow list"), &full),
             FlagScan {
+                config: None,
                 bare: false,
                 bundles: Some("workflow,tui".to_string()),
                 pure: false,
@@ -855,6 +889,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya workflow list --json --bundles=workflow"), &full),
             FlagScan {
+                config: None,
                 bare: false,
                 bundles: Some("workflow".to_string()),
                 pure: false,
@@ -864,6 +899,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya workflow list --json --bare"), &full),
             FlagScan {
+                config: None,
                 bare: true,
                 bundles: None,
                 pure: false,
@@ -873,6 +909,7 @@ mod tests {
         assert_eq!(
             scan_global_flags(&argv("hya --connect --bare"), &Cli::command()),
             FlagScan {
+                config: None,
                 bare: true,
                 bundles: None,
                 pure: false,

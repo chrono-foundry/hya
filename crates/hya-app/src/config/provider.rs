@@ -11,6 +11,7 @@ use serde::Deserialize;
 use super::file::FileConfig;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ProviderConfig {
     /// Kind label, resolved against the registered provider kinds.
     pub(super) kind: String,
@@ -34,6 +35,7 @@ pub(super) struct ProviderConfig {
 /// provider's `retry:` override). Every field is optional; unset fields fall
 /// back to the enclosing layer and finally the engine defaults.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ProviderRetryFile {
     #[serde(default)]
     max_attempts: Option<usize>,
@@ -124,6 +126,7 @@ impl<'de> Deserialize<'de> for ModelConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DetailedModelConfig {
     id: String,
     /// Display name shown by pickers and the Provider View; overrides the
@@ -199,6 +202,7 @@ enum ReasoningField {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModelReasoningConfig {
     #[serde(default)]
     default: Option<String>,
@@ -363,10 +367,10 @@ pub(super) fn resolve_provider_credential_with(
 
 pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
     if let Some(var) = raw.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')) {
-        std::env::var(var).with_context(|| format!("apiKey env var {var} is not set"))
+        std::env::var(var).with_context(|| format!("config env var {var} is not set"))
     } else if let Some(path) = raw.strip_prefix("{file:").and_then(|s| s.strip_suffix('}')) {
         Ok(std::fs::read_to_string(path)
-            .with_context(|| format!("read apiKey file {path}"))?
+            .with_context(|| format!("read config value from {path}"))?
             .trim()
             .to_string())
     } else {

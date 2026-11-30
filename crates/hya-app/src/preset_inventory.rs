@@ -27,7 +27,7 @@ pub struct TrustedPresetDescriptor {
 }
 
 /// Return trusted presets in first-party load order using
-/// the active `config.yaml` [`BuiltinBundleSelection`].
+/// the active `config.toml` [`BuiltinBundleSelection`].
 ///
 /// Disabled or missing built-in bundles are omitted cleanly without panicking.
 ///
@@ -37,7 +37,7 @@ pub struct TrustedPresetDescriptor {
 pub fn trusted_preset_inventory() -> Result<Vec<TrustedPresetDescriptor>, BundleError> {
     let selection = crate::config::configured_builtin_bundles().map_err(|error| {
         BundleError::InvalidManifest {
-            source_name: "config.yaml".to_string(),
+            source_name: "config.toml".to_string(),
             detail: error.to_string(),
         }
     })?;

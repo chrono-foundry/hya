@@ -8,11 +8,11 @@ Hya follows standard XDG directories on Linux and macOS, so your config, chat da
 
 | What | Path (when `XDG_*` is unset) | XDG override | Notes |
 | --- | --- | --- | --- |
-| **Main config** | `~/.config/hya/config.yaml` | `$XDG_CONFIG_HOME/hya/config.yaml` | Providers, models, permissions, MCP, compaction. |
+| **Main config** | `~/.config/hya/config.toml` | `$XDG_CONFIG_HOME/hya/config.toml` | Base backend settings. Use `--config <path>` or `HYA_CONFIG` to override. |
 | **TUI layout** | `~/.config/hya/tui.toml` | `$XDG_CONFIG_HOME/hya/tui.toml` | Declarative UI preset & statusline (`$HYA_TUI_TOML` overrides). |
 | **TUI saved state** | `~/.config/hya/tui.json` | `$XDG_CONFIG_HOME/hya/tui.json` | Saved theme, Vim toggle, custom `/keybind` keys, pane layout (`$HYA_TUI_CONFIG` overrides). |
 | **Saved API keys & OAuth** | `~/.config/hya/auth/<provider>.yaml` | `$XDG_CONFIG_HOME/hya/auth/` | Written with `0600` (owner-only) permissions. |
-| **User bundle configs** | `~/.config/hya/bundles/<id>/config.yml` | `$XDG_CONFIG_HOME/hya/bundles/` | `<id>` is percent-encoded, e.g. `hya%2Fcode-mode`. |
+| **User bundle configs** | `~/.config/hya/bundles/<namespace>/<name>.toml` | `$XDG_CONFIG_HOME/hya/bundles/` | Paths use bundle identities, e.g. `bundles/hya/network.toml`. |
 | **User skills / commands / workflows** | `~/.config/hya/{skills,commands,workflows}/` | `$XDG_CONFIG_HOME/hya/...` | Shared across all projects on your machine. |
 | **Default session DB** | `~/.local/state/hya/sessions.db` | `$XDG_STATE_HOME/hya/sessions.db` | SQLite WAL event log, Projects, and saved permission rules. |
 | **Daemon discovery & lock** | `~/.local/state/hya/sessions.db.{server.json,runtime-owner.lock,server.log}` | Beside `--db` | Tracks the live daemon URL/PID and single-writer lock. |
@@ -29,7 +29,7 @@ Inside any repository registered as a Project root, Hya discovers:
 - `<root>/.hya/skills/<name>/SKILL.md` (and `<root>/.agents/skills/<name>/SKILL.md`) — Project skills
 - `<root>/.hya/commands/**/*.md` — Project slash commands
 - `<root>/.hya/workflows/*.hya.md` — Project Workflows
-- `<root>/.hya/bundles/<dir>/` — Project bundles (and their `config.yml`)
+- `<root>/.hya/bundles/<dir>/` — Project bundles (and their `config.toml`)
 - `<root>/.hya/plugins/<name>/plugin.toml` — Project plugins
 
 ---
@@ -40,7 +40,7 @@ Inside any repository registered as a Project root, Hya discovers:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HYA_MODEL` | `config.yaml` `default_model` | Default model when `--model` is not passed on the CLI. |
+| `HYA_MODEL` | `config.toml` `default_model` | Default model when `--model` is not passed on the CLI. |
 | `HYA_RELAY_LINK` | — | Secret `hya://...` link read by `hya --connect` and `hya bridge` when `-` is not used (scrubbed from child environments after reading). |
 | `HYA_TUI_TOML` | `~/.config/hya/tui.toml` | Explicit path to `tui.toml`. |
 | `HYA_TUI_CONFIG` | `~/.config/hya/tui.json` | Explicit path to `tui.json`. |
@@ -51,9 +51,9 @@ Inside any repository registered as a Project root, Hya discovers:
 
 | Variable | Default | Overrides |
 | --- | --- | --- |
-| `HYA_COMPACTION_KEEP_RECENT` | `6` | `compaction.keep_recent` in `hya/compaction`'s `config.yml` (read by the bundle) |
-| `HYA_COMPACTION_SUMMARY_MAX_TOKENS` | `4096` | `compaction.summary_max_tokens` in `hya/compaction`'s `config.yml` (the terminal handoff cap, read by `hya/multi-agent` at start) |
-| `HYA_TOKEN_ACCOUNTING` | `auto` | `config.yaml` `context.token_accounting` (`auto \| provider \| estimate`); an unknown value is ignored |
+| `HYA_COMPACTION_KEEP_RECENT` | `6` | `compaction.keep_recent` in `hya/compaction`'s TOML settings (read by the bundle) |
+| `HYA_COMPACTION_SUMMARY_MAX_TOKENS` | `4096` | `compaction.summary_max_tokens` in `hya/compaction`'s TOML settings (the terminal handoff cap, read by `hya/multi-agent` at start) |
+| `HYA_TOKEN_ACCOUNTING` | `auto` | `config.toml` `context.token_accounting` (`auto \| provider \| estimate`); an unknown value is ignored |
 | `HYA_SUBAGENT_MAX_CONCURRENCY` | `100` | `subagents.max_concurrency` |
 | `HYA_SUBAGENT_BUDGET` | `1024` | `subagents.per_run_budget` |
 | `HYA_SUBAGENT_TURN_BUDGET` | `1024` | `subagents.per_team_turn_budget` |
@@ -82,5 +82,5 @@ Inside any repository registered as a Project root, Hya discovers:
 | `HYA_EVENT_BUS_CAPACITY` | `8192` | In-memory live broadcast ring buffer size. |
 | `HYA_STARTUP_TRACE` | off | Set to `1` or `true` to print JSON startup timing phases on `stderr`. |
 | `HYA_STARTUP_TRACE_FILE` | — | Append Backend + TUI startup timing marks as JSONL to this file. |
-| `HYA_BUNDLE_CONFIG_DIR` / `HYA_BUNDLE_CONFIG_FILE` | Set by Hya | Passed into bundle/plugin child processes so they can read their `config.yml`. |
+| `HYA_BUNDLE_CONFIG_DIR` / `HYA_BUNDLE_CONFIG_FILE` | Set by Hya | Passed into bundle/plugin child processes so they can read their `config.toml`. |
 | `HYA_TERMINAL` | `1` *(output only)* | Set inside Hya PTY shells so child programs know they are inside Hya. |

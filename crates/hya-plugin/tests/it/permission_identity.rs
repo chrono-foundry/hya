@@ -41,6 +41,7 @@ fn spec(id: &str, version: &str) -> PluginSpec {
         command: fixture(id, version),
         timeout_ms: Some(3_000),
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     }

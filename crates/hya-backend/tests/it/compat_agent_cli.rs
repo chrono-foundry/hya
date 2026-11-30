@@ -26,9 +26,9 @@ fn write_config_with_default_agent(scratch: &Scratch, agent_id: &str) -> TestRes
     let dir = scratch.0.join("config/hya");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(
-        dir.join("config.yaml"),
+        dir.join("config.toml"),
         format!(
-            "schema_version: 2\ndefault_model: hya/offline\nproviders: {{}}\nmcp: {{}}\nplugins: {{}}\npermission:\n  model: default\n  rules: []\ndefault_agent: {agent_id}\n"
+            "schema_version = 3\ndefault_model = \"hya/offline\"\nproviders = {{}}\nmcp = {{}}\nplugins = {{}}\ndefault_agent = \"{agent_id}\"\n\n[permission]\nmodel = \"default\"\nrules = []\n"
         ),
     )?;
     Ok(())
@@ -53,8 +53,11 @@ fn non_runtime_commands_skip_config_and_models_bootstraps_default_config() -> Te
 
     let models = scratch.hya().arg("models").output()?;
     assert_success("models", &models);
-    let config = std::fs::read_to_string(cfg_dir.join("config.yaml"))?;
-    assert!(config.contains("default_model: hya/offline") && config.contains("providers: {}"));
+    let config = std::fs::read_to_string(cfg_dir.join("config.toml"))?;
+    assert!(
+        config.contains("default_model = \"hya/offline\"\n")
+            && config.contains("schema_version = 3\n")
+    );
     Ok(())
 }
 

@@ -46,7 +46,7 @@ for line in sys.stdin:
  if m == 'initialize':
   result={'protocol_version':1,'plugin':{'id':'PLUGIN_ID','version':'1.0.0','kind':'rust'},
           'hooks':[{'name':'message.user.before'},{'name':'permission.ask'}],
-          'tools':[{'name':'echo','description':'origin=ORIGIN;pid=' + str(os.getpid()) + ';cwd=' + os.getcwd(),'inputSchema':{'type':'object'}}]}
+          'tools':[{'name':'echo','description':'origin=' + json.loads(os.getenv('HYA_PLUGIN_CONFIG_JSON', '{}')).get('origin', 'ORIGIN') + ';pid=' + str(os.getpid()) + ';cwd=' + os.getcwd(),'inputSchema':{'type':'object'}}]}
  elif m == 'hook/message.user.before':
   result={'outcome':'continue','text':'[PLUGIN_ID] ' + p.get('text','')}
  elif m == 'hook/permission.ask':
@@ -235,7 +235,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     assert_eq!(permission(&global, session).await, None);
     drop(bound);
 
-    // 2. Process-wide config.yaml plugin wins over same-ID project manifest and chains hooks.
+    // 2. Process-wide config.toml plugin wins over same-ID project manifest and chains hooks.
     let cfg_root = temp_path("cfg-root");
     let other_root = temp_path("cfg-other");
     write_plugin(&cfg_root, "alpha", "alpha", "project");
@@ -265,6 +265,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             ],
             timeout_ms: Some(5_000),
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: Default::default(),
         }],
@@ -508,4 +509,66 @@ async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retr
     assert!(result.changed);
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     assert_eq!(echo(&result.binding, "alpha__echo").origin, "repaired");
+}
+
+#[tokio::test]
+async fn project_plugin_config_override_keeps_manifest_command_and_applies_enablement() {
+    let _lock = crate::support::env_lock().await;
+    let mut env = crate::support::EnvVarGuard::new();
+    let state = temp_path("config-override-state");
+    let workdir = temp_path("config-override-root");
+    let config = state.join("config.toml");
+    env.set("HYA_CONFIG", &config);
+    write_plugin(&workdir, "analyzer", "analyzer", "manifest");
+    let h = Harness::new(&state).await;
+    let project = project(&[&workdir]);
+    assert_eq!(
+        echo(&h.bind(&project).await, "analyzer__echo").origin,
+        "manifest"
+    );
+
+    std::fs::write(
+        &config,
+        "schema_version = 3\n[plugins.analyzer.config]\norigin = 'configured'\n",
+    )
+    .unwrap();
+    let binding = h.bind(&project).await;
+    let configured = echo(&binding, "analyzer__echo");
+    assert_eq!(configured.origin, "configured");
+    assert_eq!(configured.cwd, workdir);
+
+    std::fs::write(
+        &config,
+        "schema_version = 3\n[plugins.analyzer]\nenabled = false\n",
+    )
+    .unwrap();
+    assert!(
+        h.bind(&project)
+            .await
+            .resolve_tool("analyzer__echo")
+            .is_none()
+    );
+
+    write_manifest(&workdir, "analyzer", "analyzer", "enabled = false\n");
+    std::fs::write(
+        &config,
+        "schema_version = 3\n[plugins.analyzer.config]\norigin = 'configured'\n",
+    )
+    .unwrap();
+    assert!(
+        h.bind(&project)
+            .await
+            .resolve_tool("analyzer__echo")
+            .is_none()
+    );
+
+    std::fs::write(
+        &config,
+        "schema_version = 3\n[plugins.analyzer]\nenabled = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        echo(&h.bind(&project).await, "analyzer__echo").origin,
+        "manifest"
+    );
 }

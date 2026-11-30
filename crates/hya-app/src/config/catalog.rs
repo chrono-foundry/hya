@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use hya_provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure, HttpProvider, ModelCatalogSource,
     Protocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
@@ -12,7 +11,7 @@ use hya_provider::{
 use super::ResolvedConfig;
 use super::edit::ConfigEditError;
 use super::file::{
-    EngineSettings, FileConfig, config_path, parse_config, resolve_mcp, resolve_permission,
+    EngineSettings, FileConfig, active_config_path, read_config_at, resolve_mcp, resolve_permission,
 };
 use super::provider::{
     EffectiveModel, ParsedProvider, ProviderCredential, ProviderSupport, kind_protocol,
@@ -33,7 +32,7 @@ pub struct PendingCatalogDiscovery {
     pub(crate) kinds: Arc<ProviderKinds>,
 }
 
-/// A read and schema-checked `config.yaml`, before its provider kinds resolve.
+/// A read and schema-checked `config.toml`, before its provider kinds resolve.
 pub struct ParsedConfig {
     path: std::path::PathBuf,
     file: FileConfig,
@@ -441,24 +440,14 @@ fn plan_supported(
     })
 }
 
-/// Read and schema-check `config.yaml`; `None` when there is none or it is
+/// Read and schema-check `config.toml`; `None` when there is none or it is
 /// blank.
 ///
 /// # Errors
 /// The file cannot be read or does not parse.
 pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
-    let Some(path) = config_path() else {
-        return Ok(None);
-    };
-    let yaml =
-        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    if yaml.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(ParsedConfig {
-        file: parse_config(&yaml)?,
-        path,
-    }))
+    let path = active_config_path();
+    Ok(read_config_at(&path)?.map(|file| ParsedConfig { file, path }))
 }
 
 /// Resolve a parsed config against the registered provider `kinds`: resolve
@@ -728,19 +717,19 @@ pub enum DiscoverMode {
     Never,
 }
 
-/// Result of rebuilding providers from the current `config.yaml`.
+/// Result of rebuilding providers from the current `config.toml`.
 pub struct ProviderRebuild {
     /// Router with the rebuilt routes spliced in.
     pub router: ProviderRouter,
     /// Catalog with the rebuilt rows and statuses spliced in.
     pub catalog: Arc<ProviderCatalogSnapshot>,
-    /// Rebuilt provider ids that are declared in `config.yaml`.
+    /// Rebuilt provider ids that are declared in `config.toml`.
     pub configured: BTreeSet<String>,
     /// Fetch outcome per provider that fetched.
     pub discovery: BTreeMap<String, DiscoveryResult>,
 }
 
-/// Re-read `config.yaml`, credentials, and the model cache, then rebuild
+/// Re-read `config.toml`, credentials, and the model cache, then rebuild
 /// `ids` (every declared provider when `None`) over `kinds` and splice them
 /// into the current router/catalog. A requested id no longer declared in
 /// config loses its route and rows.
@@ -754,16 +743,8 @@ pub async fn rebuild_providers(
     current_router: &ProviderRouter,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderRebuild> {
-    let selected = match config_path() {
-        Some(path) => {
-            let yaml = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            if yaml.trim().is_empty() {
-                Vec::new()
-            } else {
-                resolve_providers_filtered(&parse_config(&yaml)?, ids, true)?
-            }
-        }
+    let selected = match parse()? {
+        Some(parsed) => resolve_providers_filtered(&parsed.file, ids, true)?,
         None => Vec::new(),
     };
     let configured = selected

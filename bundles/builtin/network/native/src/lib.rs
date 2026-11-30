@@ -1,5 +1,5 @@
 //! `hya/network`: built-in ABI v2 native bundle providing `webfetch`,
-//! `websearch`, per-bundle `config.yml` management (`NetworkService`), and
+//! `websearch`, per-bundle `config.toml` management (`NetworkService`), and
 //! tool-visibility gating (`NetworkVisibilityHook`).
 //!
 //! Disabling `hya/network` in `config.yaml` (`bundles.builtin.disable: [hya/network]`)
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn config_parsing_defaults_yaml_and_validation() {
+    fn config_parsing_defaults_and_validation() {
         let defaults = NetworkConfig::default();
         assert!(defaults.webfetch.enabled);
         assert!(defaults.websearch.enabled);
@@ -479,9 +479,10 @@ mod tests {
         assert_eq!(NetworkConfig::from_json(&Value::Null).unwrap(), defaults);
         assert_eq!(NetworkConfig::from_json(&json!({})).unwrap(), defaults);
 
-        let parsed = NetworkConfig::from_yaml(
-            "webfetch:\n  enabled: false\nwebsearch:\n  provider: parallel\n  endpoint: https://search.example.test/mcp\n  key: secret-token\n  enabled: true\n",
-        )
+        let parsed = NetworkConfig::from_json(&json!({
+            "webfetch": {"enabled": false},
+            "websearch": {"provider": "parallel", "endpoint": "https://search.example.test/mcp", "key": "secret-token", "enabled": true}
+        }))
         .unwrap();
         assert!(!parsed.webfetch.enabled);
         assert!(parsed.websearch.enabled);
@@ -496,6 +497,19 @@ mod tests {
         assert!(
             NetworkConfig::from_json(&json!({ "websearch": { "provider": "unknown" } })).is_err()
         );
+    }
+
+    #[test]
+    fn config_file_placeholder_reads_and_trims_api_key() -> Result<(), Box<dyn std::error::Error>> {
+        let path =
+            std::env::temp_dir().join(format!("hya-network-key-{}", hya_proto::SessionId::new()));
+        std::fs::write(&path, "secret\n")?;
+        let config = NetworkConfig::from_json(&json!({
+            "websearch": { "key": format!("{{file:{}}}", path.display()) }
+        }))?;
+        std::fs::remove_file(path)?;
+        assert_eq!(config.websearch.key.as_deref(), Some("secret"));
+        Ok(())
     }
 
     #[tokio::test]

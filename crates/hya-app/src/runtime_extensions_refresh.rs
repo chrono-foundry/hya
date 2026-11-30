@@ -66,9 +66,11 @@ impl RuntimeExtensionsRefresh {
                 }
                 // Remember failed inputs too; only edits or explicit refresh retry.
                 *applied = next.clone();
-                crate::config::parse_plugin_config(next.as_deref().unwrap_or("")).map_err(|error| {
-                    hya_engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
-                })
+                next.as_deref()
+                    .map_or_else(|| Ok(Vec::new()), crate::config::parse_plugin_config)
+                    .map_err(|error| {
+                        hya_engine::CoreError::Invalid(format!("load plugin config: {error:#}"))
+                    })
             }
             Err(error) => Err(error),
         };

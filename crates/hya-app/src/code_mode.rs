@@ -150,6 +150,7 @@ pub fn plugin_spec(config_file: &Path, agent_run: bool) -> Result<PluginSpec, Co
         command,
         timeout_ms: Some(DEFAULT_TIMEOUT_MS),
         env,
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     }

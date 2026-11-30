@@ -19,6 +19,10 @@ use hya_bundle_tooling::cli::BundleCommand;
         control it. Needs Bun. Subcommands select headless, server, and admin areas."
 )]
 pub(crate) struct Cli {
+    /// Base configuration file (overrides HYA_CONFIG).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub(crate) config: Option<std::path::PathBuf>,
+
     /// Headless prompt. An enabled bundle may claim `-p` with its own driver
     /// and flags (`hya/goal`: goal mode); otherwise it runs one headless turn.
     #[arg(short = 'p', long = "prompt", value_name = "GOAL")]
@@ -91,7 +95,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) bare: bool,
     /// Select built-in first-party bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
-    /// and `config.yaml` `bundles.builtin`). Accepts `bare`, `full`, or a
+    /// and `config.toml` `bundles.builtin`). Accepts `bare`, `full`, or a
     /// comma-separated list of bundle names/IDs, presets (`static`, `presets`,
     /// `tui`, `providers`), and negations (`-network`, `-multi-agent`).
     #[arg(long, global = true, conflicts_with = "bare", value_name = "SPEC")]

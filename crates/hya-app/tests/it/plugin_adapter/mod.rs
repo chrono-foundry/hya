@@ -36,6 +36,7 @@ pub(super) fn py_spec(id: &str, script: &str) -> PluginSpec {
         command: vec!["python3".to_string(), "-c".to_string(), script.to_string()],
         timeout_ms: Some(4000),
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     }

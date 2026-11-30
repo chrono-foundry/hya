@@ -44,6 +44,8 @@ impl EnvGuard {
         guard.current_dir = Some(std::env::current_dir().unwrap());
         std::fs::create_dir_all(home).unwrap();
         std::fs::create_dir_all(cwd).unwrap();
+        guard.remove("HYA_HOME");
+        guard.remove("HYA_CONFIG");
         guard.set("HOME", home);
         guard.set("XDG_CONFIG_HOME", home);
         guard.set("XDG_DATA_HOME", home);

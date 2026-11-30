@@ -91,7 +91,7 @@ fn provider(s: &Scratch, args: &[&str], input: &str) -> Result<Output, Box<dyn s
 }
 
 fn config(root: &Path) -> String {
-    fs::read_to_string(root.join("config/hya/config.yaml")).unwrap_or_default()
+    fs::read_to_string(root.join("config/hya/config.toml")).unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -140,17 +140,17 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     assert!(!root.join("config/hya/auth").exists());
     assert!(!root.join("config/hya/auth.json").exists());
     assert!(
-        yaml.contains("fake:")
-            && yaml.contains("kind: openai")
+        yaml.contains("[providers.fake]")
+            && yaml.contains("kind = \"openai\"")
             && !yaml.contains("sk-test")
             && fs::read_to_string(&key_file)?.contains("sk-test")
     );
 
     fs::write(
-        root.join("config/hya/config.yaml"),
+        root.join("config/hya/config.toml"),
         yaml.replace(
-            "    models: []",
-            "    models:\n      - id: alpha\n        name: Alpha Custom\n      - gamma",
+            "models = []",
+            "models = [{ id = \"alpha\", name = \"Alpha Custom\" }, \"gamma\"]",
         ),
     )?;
     assert_success(
@@ -179,12 +179,12 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     assert!(
         auth.get("fake").is_none()
             && auth["orphan"]["token"] == "sk-orphan"
-            && config(root).contains("fake:")
+            && config(root).contains("[providers.fake]")
             && combined_text(&provider(&s, &["list"], "")?).contains("no key")
     );
     assert!(!provider(&s, &["remove", "fake"], "n\n")?.status.success());
     assert_success("remove", &provider(&s, &["remove", "fake"], "y\n")?);
-    assert!(!config(root).contains("fake:"));
+    assert!(!config(root).contains("[providers.fake]"));
     let missing = provider(&s, &["remove", "fake", "--yes"], "")?;
     assert!(!missing.status.success() && combined_text(&missing).contains("not configured"));
     Ok(())
@@ -226,8 +226,8 @@ fn protocol_of_a_disabled_bundle_names_the_bundle() -> TestResult {
     let dir = s.0.join("config/hya");
     fs::create_dir_all(&dir)?;
     fs::write(
-        dir.join("config.yaml"),
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: bare\n",
+        dir.join("config.toml"),
+        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"bare\"\n",
     )?;
     let out = provider(&s, &["add", "--name", "x", "--protocol", "anthropic"], "")?;
     let text = combined_text(&out);
@@ -265,7 +265,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
     // An alias is saved as its canonical kind label.
     let yaml = config(&s.0);
     assert!(
-        yaml.contains("kind: openai") && !yaml.contains("openai-compatible"),
+        yaml.contains("kind = \"openai\"") && !yaml.contains("openai-compatible"),
         "{yaml}"
     );
     let db = s.0.join("s.db");

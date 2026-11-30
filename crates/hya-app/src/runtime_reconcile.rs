@@ -857,6 +857,7 @@ mod tests {
                 command: vec![revision_marker.to_string()],
                 timeout_ms: None,
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             },
@@ -903,7 +904,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog()?,
+            crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
 
@@ -1020,7 +1021,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog()?,
+            crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
         let workdir = std::env::temp_dir().join("hya-reconcile-test");
@@ -1153,7 +1154,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog()?,
+            crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
         let mcp = SourceId::mcp("mixed-mcp");

@@ -448,7 +448,7 @@ fn anthropic_provider_library() -> Option<PathBuf> {
 
 /// Installing same-ID replacements for `hya/goal` (claiming `-p`), `hya/workflow`
 /// (contributing `hya workflow`), and `hya/provider-anthropic` without
-/// disabling builtins in `config.yaml` produces zero duplicate-claim or
+/// disabling builtins in `config.toml` produces zero duplicate-claim or
 /// provider collisions: each replacement runs, its builtin counterpart does
 /// not, and `--pure` isolates CLI discovery & execution from installed bundles.
 #[tokio::test]
@@ -479,7 +479,7 @@ async fn same_id_replacements_shadow_goal_workflow_and_provider_without_disablin
     install_prepared_native(&scratch, "wf-repl", &wf_manifest, LIB, &example_lib, 2).await?;
 
     // 3. Install same-ID replacement for `hya/provider-anthropic` without disabling
-    //    `hya/provider-anthropic` in `config.yaml`.
+    //    `hya/provider-anthropic` in `config.toml`.
     let provider_lib = anthropic_provider_library()
         .ok_or("libhya_provider_anthropic.so not found beside hya; run `cargo build-hya` first")?;
     let provider_lib_name = "libhya_provider_anthropic.so";

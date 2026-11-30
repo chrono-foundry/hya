@@ -58,12 +58,12 @@ fn loop_succeeds_with_until_predicate_and_errors_cleanly_when_bare_or_disabled()
         "bare `hya loop` must be an unknown command: {bare_stderr}"
     );
 
-    // 3. With `hya/loop` disabled in `config.yaml`, `loop` is unknown too.
+    // 3. With `hya/loop` disabled in `config.toml`, `loop` is unknown too.
     let cfg_dir = scratch.0.join("config/hya");
     std::fs::create_dir_all(&cfg_dir)?;
     std::fs::write(
-        cfg_dir.join("config.yaml"),
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: full\n    disable: [hya/loop]\n",
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"full\"\ndisable = [\"hya/loop\"]\n",
     )?;
     let disabled = scratch
         .hya()

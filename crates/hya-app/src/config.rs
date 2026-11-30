@@ -1,6 +1,6 @@
-//! Build a provider router from hya's own config (`~/.config/hya/config.yaml`).
+//! Build a provider router from hya's own config (`~/.config/hya/config.toml`).
 //!
-//! Reads YAML: each entry under `providers.<id>` maps to one `HttpProvider`
+//! Reads TOML: each entry under `providers.<id>` maps to one `HttpProvider`
 //! whose protocol is the registered provider kind named by `kind`, and the
 //! union of `models` becomes the set hya can address. [`parse`] reads the file;
 //! [`resolve`] resolves it against the registered kinds. API keys come from
@@ -18,7 +18,7 @@ use hya_provider::{ProviderCatalogSnapshot, ProviderRouter};
 use hya_tool::InvocationPolicy;
 
 mod catalog;
-mod edit;
+pub(crate) mod edit;
 mod file;
 mod provider;
 
@@ -36,9 +36,10 @@ pub use file::{
     BundlesConfig, CONFIG_SCHEMA_VERSION, CodeMode, CreatedConfig, EngineSettings,
     active_config_path, configured_builtin_bundles, configured_code_mode, ensure_config_file,
     ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
-    load_configured_plugin_ids, resolve_event_bus_capacity,
+    load_configured_plugin_ids, resolve_event_bus_capacity, selected_config_path,
+    set_cli_config_path,
 };
-pub(crate) use file::{parse_plugin_config, read_bundle_config_json};
+pub(crate) use file::{configured_plugins, parse_plugin_config, read_existing_config_at};
 pub use provider::validate_base_url;
 pub(crate) use provider::{resolve_secret, unavailable_bundles as unavailable_provider_bundles};
 
