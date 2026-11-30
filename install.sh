@@ -13,10 +13,9 @@ Usage: ./install.sh [OPTIONS]
 Build and install hya from this source checkout.
 
 Options:
-  --prefix DIR                 Install into DIR/bin, DIR/bundles, and DIR/lib/hya (default: /usr/local)
+  --prefix DIR                 Install into DIR/bin and DIR/lib/hya (default: /usr/local)
   --bin-dir DIR                Install the backend into DIR, which must be named bin;
-                               bundles go to DIR/../bundles and Bun programs to
-                               DIR/../lib/hya. Overrides --prefix
+                               Bun programs go to DIR/../lib/hya. Overrides --prefix
   --profile release|dev|debug  Cargo build profile (default: release)
   --dry-run                    Print actions without building or installing
   -h, --help                   Show this help
@@ -24,7 +23,6 @@ Options:
 Installs the release layout:
   bin/hya                   unified CLI: exec, serve, login, bundles, models, update, ...
   bin/hya-migration         standalone v1-to-v2 migration and SHA-256 rollback CLI
-  bundles/hya-*.hyabundle   the twenty-one trusted first-party bundles it loads at startup
   lib/hya/bun-adapter       Bun adapter for JavaScript bundle extensions
   lib/hya/claude-adapter    Claude Code plugin import and runtime adapter
   lib/hya/code-mode         core Code Mode VM runtime
@@ -81,7 +79,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-tool_libraries=(-p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell)
 case "$profile" in
   release)
     profile_args=(--profile release)
@@ -102,7 +99,7 @@ if [[ -z "$bin_dir" ]]; then
 fi
 bin_dir=${bin_dir%/}
 if [[ "$(basename "$bin_dir")" != bin ]]; then
-  echo "--bin-dir must be a directory named bin: hya loads its first-party bundles from ../bundles" >&2
+  echo "--bin-dir must be a directory named bin: hya resolves its Bun programs under ../lib/hya" >&2
   exit 2
 fi
 
@@ -115,7 +112,6 @@ if [[ "$target_dir" != /* ]]; then
 fi
 root_dir="$(dirname "$bin_dir")"
 lib_dir="$root_dir/lib/hya"
-bundles_dir="$root_dir/bundles"
 lib_names=()
 had_lib=()
 placed_lib=()
@@ -127,25 +123,21 @@ lib_bak() {
 tmp_programs="$lib_dir/.hya-programs.tmp.$$"
 tmp_backend="$bin_dir/.hya.tmp.$$"
 tmp_migration="$bin_dir/.hya-migration.tmp.$$"
-tmp_bundles="$bundles_dir/.hya-bundles.tmp.$$"
 bak_backend="$bin_dir/.hya.bak.$$"
 bak_migration="$bin_dir/.hya-migration.bak.$$"
-bak_bundles="$bundles_dir/.hya-bundles.bak.$$"
 rollback_enabled=0
 install_complete=0
 had_backend=0
 placed_backend=0
 had_migration=0
 placed_migration=0
-placed_bundles=()
 
 cleanup_leftovers() {
   local name
   rm -f "$tmp_backend" "$tmp_migration"
-  rm -rf "${tmp_bundles:?}" "${tmp_programs:?}"
+  rm -rf "${tmp_programs:?}"
   if [[ "$install_complete" -eq 1 ]]; then
     rm -f "$bak_backend" "$bak_migration"
-    rm -rf "$bak_bundles"
     for name in "${lib_names[@]}"; do
       rm -rf "$(lib_bak "$name")"
     done
@@ -169,10 +161,6 @@ restore_install() {
       rm -rf "$lib_dir/${lib_names[$index]}"
     fi
   done
-  local bundle
-  for bundle in ${placed_bundles[@]+"${placed_bundles[@]}"}; do
-    rm -f "$bundles_dir/$bundle"
-  done
   if [[ "$had_backend" -eq 1 && -e "$bak_backend" ]]; then
     mv -f "$bak_backend" "$bin_dir/hya"
   fi
@@ -186,14 +174,6 @@ restore_install() {
       mv "$bak" "$lib_dir/${lib_names[$index]}"
     fi
   done
-  if [[ -d "$bak_bundles" ]]; then
-    for bundle in "$bak_bundles"/hya-*.hyabundle; do
-      if [[ -e "$bundle" ]]; then
-        mv -f "$bundle" "$bundles_dir/"
-      fi
-    done
-    rmdir "$bak_bundles"
-  fi
 }
 
 on_error() {
@@ -227,21 +207,17 @@ preflight_path() {
 
 trap on_error ERR INT TERM
 say "Installing hya to $bin_dir"
-say "Installing first-party bundles to $bundles_dir"
 say "Installing Bun programs to $lib_dir"
-say "Rollback backup paths: $bak_backend $bak_migration $bak_bundles $(lib_bak '<program>')"
-say "Permission preflight: $bin_dir $bundles_dir $lib_dir"
+say "Rollback backup paths: $bak_backend $bak_migration $(lib_bak '<program>')"
+say "Permission preflight: $bin_dir $lib_dir"
 preflight_path "$bin_dir"
-preflight_path "$bundles_dir"
 preflight_path "$lib_dir"
 say "Bun preflight: bun"
 run bun --version
 run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} -p hya-backend -p hya-migration --bins
-run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} "${tool_libraries[@]}" --lib
-run mkdir -p "$bin_dir" "$lib_dir" "$bundles_dir"
+run mkdir -p "$bin_dir" "$lib_dir"
 run install -m 0755 "$target_dir/hya" "$tmp_backend"
 run install -m 0755 "$target_dir/hya-migration" "$tmp_migration"
-run cargo run --locked -p xtask -- stage-first-party-bundles --library-dir "$target_dir" --package-root "$tmp_bundles"
 run cargo run --locked -p xtask -- stage-bun-programs --package-root "$tmp_programs"
 if [[ "$dry_run" -eq 0 ]]; then
   for program in "$tmp_programs"/lib/hya/*; do
@@ -268,22 +244,6 @@ for index in "${!lib_names[@]}"; do
     run mv "$lib_dir/$name" "$(lib_bak "$name")"
   fi
 done
-run mkdir -p "$bak_bundles"
-if [[ "$dry_run" -eq 0 ]]; then
-  for bundle in "$bundles_dir"/hya-*.hyabundle; do
-    if [[ -e "$bundle" ]]; then
-      mv -f "$bundle" "$bak_bundles/"
-    fi
-  done
-  for bundle in "$tmp_bundles/bundles"/hya-*.hyabundle; do
-    name=$(basename "$bundle")
-    placed_bundles+=("$name")
-    mv -f "$bundle" "$bundles_dir/$name"
-  done
-else
-  say "+ move existing $bundles_dir/hya-*.hyabundle to $bak_bundles"
-  say "+ move $tmp_bundles/bundles/hya-*.hyabundle to $bundles_dir"
-fi
 placed_backend=1
 run mv -f "$tmp_backend" "$bin_dir/hya"
 placed_migration=1
@@ -295,19 +255,10 @@ for index in "${!lib_names[@]}"; do
 done
 
 verify_home="${TMPDIR:-/tmp}/hya-install-verify.$$"
-first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components workspace-files session-title provider-anthropic provider-google provider-openai provider-grok direct-shell)
 if [[ "$dry_run" -eq 0 ]]; then
   "$bin_dir/hya" --version >/dev/null
   "$bin_dir/hya" --help >/dev/null
   "$bin_dir/hya-migration" --version >/dev/null
-  mkdir -p "$verify_home"
-  listing=$(HOME="$verify_home" XDG_CONFIG_HOME="$verify_home/config" XDG_DATA_HOME="$verify_home/data" \
-    XDG_STATE_HOME="$verify_home/state" XDG_CACHE_HOME="$verify_home/cache" \
-    "$bin_dir/hya" bundle list)
-  rm -rf "$verify_home"
-  for bundle in "${first_party[@]}"; do
-    grep -q "^hya/$bundle " <<<"$listing"
-  done
   test -f "$lib_dir/bun-adapter/package.json"
   test -f "$lib_dir/bun-adapter/bun.lock"
   test -f "$lib_dir/bun-adapter/src/main.ts"
@@ -345,7 +296,6 @@ else
   say "+ $bin_dir/hya --version"
   say "+ $bin_dir/hya --help"
   say "+ $bin_dir/hya-migration --version"
-  say "+ $bin_dir/hya bundle list (isolated HOME) must list: ${first_party[*]}"
   say "+ test -f $lib_dir/bun-adapter/package.json"
   say "+ test -f $lib_dir/bun-adapter/bun.lock"
   say "+ test -f $lib_dir/bun-adapter/src/main.ts"
@@ -362,7 +312,8 @@ fi
 cat <<'GUIDANCE'
 
 API setup:
-  hya works offline by default. To use a live provider, create:
+  Install the official bundle profile with: hya bundle install --profile default -y
+  Hya can run the offline model with the core alone. To use a live provider, create:
     $XDG_CONFIG_HOME/hya/config.yaml
   or, if XDG_CONFIG_HOME is unset:
     ~/.config/hya/config.yaml

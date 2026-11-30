@@ -2,9 +2,9 @@
 
 ## 1. Introduction
 
-**Lockstep Native ABI v2** (`crates/hya-runtime-abi`) is the unified Rust dynamic-library (`cdylib`) contract between the `hya` host binary and first-party or compiled native bundles (`runtime: { kind: native, abi_version: 2 }`).
+**Lockstep Native ABI v2** (`crates/hya-runtime-abi`) is the unified Rust dynamic-library (`cdylib`) contract between the `hya` host binary and compiled native bundles (`runtime: { kind: native, abi_version: 2 }`).
 
-Under Hya v2 ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), core crates (`hya-core`, `hya-engine`, `hya-server`, `hya-store`, `hya-proto`) stay slim and single-agent focused while domain capabilities—hashline editing, LSP/formatters, context compaction, network fetch/search, plan mode, goal/loop drivers, multi-agent supervision, vertical channels, and workflows—live in modular native bundles under `bundles/builtin/`.
+Under Hya v2 ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), core crates (`hya-core`, `hya-engine`, `hya-server`, `hya-store`, `hya-proto`) stay slim and single-agent focused while domain capabilities—hashline editing, LSP/formatters, context compaction, network fetch/search, plan mode, goal/loop drivers, multi-agent supervision, vertical channels, and workflows—live in modular native bundles under the official bundle repository.
 
 Native ABI v2 solves two problems that limited ABI v1:
 
@@ -49,7 +49,7 @@ A native tool registers under its own `Tool::name()`, whatever the publisher. Wh
 Every native bundle crate MUST respect the **zero-linkage red line** (enforced in CI and crate boundaries):
 
 - **ABI boundary crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, and `hya-provider`.
-- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and the bundle types from `hya_proto::bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) does exactly that: its `task` tool and child session replace `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
+- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and the bundle types from `hya_proto::bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) does exactly that: its `task` tool and child session run with `hya --bundles example/mini-agents` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
 - **Forbidden host-internal crates:** `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, `tonic`.
 
 > **Tip (rlib core + thin `cdylib` wrapper):** If a workspace test or another crate needs to import your bundle's Rust types directly alongside other native bundles, put the domain logic in a pure library crate (`crate-type = ["rlib"]`) and keep `export_native_bundle_v2!` inside a thin `cdylib`-only wrapper crate so two linked crates never export colliding `#[no_mangle]` ABI v2 C symbols.
@@ -250,7 +250,10 @@ hya bundle pack . acme-metrics-pack.hyabundle
 
 ### Host loading (`crates/hya-tool-loader`)
 
-Every native bundle, first-party or installed, loads through one path in `hya-tool-loader` (`load_native_bundle`): the library comes from beside the executable for a first-party bundle (`load_v2`) or from the installed package (`load_v2_from_path`), and the tools it exports are registered from the bundle's own `resources.tools` descriptors (permission, aliases, prompt hint, view, `overrides`, protected, `file_operations_rule`). No bundle id selects a different branch. Loading runs in four strict steps:
+Installed native bundles load their packaged libraries through
+`hya-tool-loader`. The loader registers tools from the bundle's own
+`resources.tools` descriptors and binds registration to its bundle ID.
+Loading runs in four steps:
 
 1. `dlopen(RTLD_NOW | RTLD_LOCAL)` the verified dynamic library (cached by `(canonical_path, content_digest)`, staging fresh bytes if a path is replaced in place so stale code is never served).
 2. Call `hya_native_abi_v2` and compare its 32-byte digest against `hya_runtime_abi::abi_digest_v2()` (mismatches abort immediately with `AbiError::DigestMismatch` before any Rust object crosses FFI).
@@ -541,11 +544,13 @@ cargo run --locked -p xtask -- package-abi-sdk --out dist
 
 The SDK command writes `hya-abi-sdk-<abi_id>.tar.gz` and
 `abi-manifest.json`. The manifest uses the same fields as the CLI. It is also
-included in the archive. Release assets publish the stand-alone manifest as
+included in the archive. The release publishes the SDK as
+`hya-abi-sdk-<abi_id>-<target>.tar.gz` and its stand-alone manifest as
 `abi-manifest-<target>.json`. The archive contains a Cargo workspace with
 `hya-proto`, `hya-tool`, `hya-provider`, and `hya-runtime-abi`. Extract the
 SDK, copy `Cargo.lock.abi` to `Cargo.lock`, and add your bundle crate as a
 workspace member with `hya-runtime-abi = { workspace = true }`
 in the bundle manifest. Preserve the SDK's
-cross-boundary dependency features and use its pinned toolchain and target.
+cross-boundary dependency features and use the compiler pinned in
+`rust-toolchain.toml` and the target in the ABI manifest.
 Build the library and package it with a `hya` reporting the same full ABI digest.

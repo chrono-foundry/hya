@@ -9,7 +9,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Tui } from "./harness"
-import { api, expect, expectStatus, hyaBin, launchTest, selfLaunch, statusSessionId } from "./hya"
+import { basicTuiComponents, installBundleFixture, workspaceFilesFixture } from "./backend"
+import { api, expect, expectStatus, hyaBin, launchTest, selfLaunch, statusSessionId, type Workspace } from "./hya"
 
 type Remote = { url: string; link: string; relay: string; root: string; stopServe: () => Promise<void> }
 
@@ -39,6 +40,8 @@ const test = launchTest.extend<{ remote: Remote }>({
     const isolated = { HOME: env.home!, XDG_CONFIG_HOME: env.config!, XDG_DATA_HOME: env.data!, XDG_STATE_HOME: env.state!, XDG_CACHE_HOME: env.cache! }
     const children: ChildProcess[] = []
     try {
+      await installBundleFixture(root, "basic-tui-components", basicTuiComponents(), isolated)
+      await installBundleFixture(root, "workspace-files", workspaceFilesFixture, isolated)
       const proxy = await spawnUntil(["proxy", "--host", "127.0.0.1", "--port", "0"], /hya proxy listening on (http:\/\/\S+)/, isolated, children)
       const relay = proxy[1]!
       const served = await spawnUntil(
@@ -79,8 +82,15 @@ async function prompt(term: Tui, text: string): Promise<void> {
 
 const secretOf = (link: string): string => link.slice(link.indexOf("#") + 1)
 
+async function enableRemoteProjectView(workspace: Workspace): Promise<void> {
+  const config = join(workspace.env.XDG_CONFIG_HOME!, "hya")
+  await mkdir(config, { recursive: true })
+  await writeFile(join(config, "tui.json"), JSON.stringify({ extensionEnabled: { "hya/basic-tui-components": true } }))
+}
+
 test.describe("/connect-remote", () => {
   test("connects through real proxy + bridge, works over the relay without leaking secrets, and /disconnect-remote returns to local", async ({ tui, workspace, remote }) => {
+    await enableRemoteProjectView(workspace)
     const term = await tui(...selfLaunch(workspace))
     await term.waitForText("Message, !shell, or @file · / commands", 30_000)
     await statusSessionId(term)
@@ -124,6 +134,7 @@ test.describe("/connect-remote", () => {
   })
 
   test("resolves remote @path image attachments on the remote root and reports remote offline 503 cleanly", async ({ tui, workspace, remote }) => {
+    await enableRemoteProjectView(workspace)
     const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     await mkdir(join(remote.root, "shots"), { recursive: true })
     await writeFile(join(remote.root, "shots", "remote-ui.png"), Buffer.concat([signature, Buffer.alloc(3 * 1024, 1)]))

@@ -1,5 +1,8 @@
 #![allow(dead_code, clippy::expect_used)]
 
+#[path = "../../../../../tests/fixtures/catalogs.rs"]
+pub(crate) mod fixture_catalogs;
+
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 
@@ -116,8 +119,7 @@ pub fn test_runtime(
     agents: &[(&str, AgentRole, &[&str])],
 ) -> Arc<RuntimeRegistry> {
     hya_bundle_prepare::install_source_preparer();
-    let core_agents =
-        hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
+    let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let mut prepared = Vec::new();
     for (stable_id, role, can_spawn) in agents {
         assert_yaml_safe_id(stable_id);
@@ -161,14 +163,13 @@ pub fn test_runtime(
     let mut refs = prepared.iter().collect::<Vec<_>>();
     let fixture_ids: std::collections::BTreeSet<&str> =
         agents.iter().map(|(id, _, _)| *id).collect();
-    if let Ok(multi_agent) = hya_bundle::first_party_bundle("hya/multi-agent")
-        && multi_agent.bundles().iter().all(|bundle| {
-            bundle
-                .agents()
-                .iter()
-                .all(|agent| !fixture_ids.contains(agent.id.as_str()))
-        })
-    {
+    let multi_agent = fixture_catalogs::catalog("hya/multi-agent");
+    if multi_agent.bundles().iter().all(|bundle| {
+        bundle
+            .agents()
+            .iter()
+            .all(|agent| !fixture_ids.contains(agent.id.as_str()))
+    }) {
         refs.push(multi_agent);
     }
     refs.push(core_agents);

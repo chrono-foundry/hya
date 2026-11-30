@@ -18,7 +18,7 @@ pub const BUNDLE_CONTROL_UNAVAILABLE: &str = "BUNDLE_CONTROL_UNAVAILABLE";
 pub const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
 /// Stable code: no bundle with that id in the named scope.
 pub const BUNDLE_NOT_FOUND: &str = "BUNDLE_NOT_FOUND";
-/// Stable code: first-party bundles and trusted presets cannot be removed or overridden.
+/// Legacy code for immutable bundles.
 pub const BUNDLE_IMMUTABLE: &str = "BUNDLE_IMMUTABLE";
 /// Stable code: the install conflicts with an installed bundle (namespace, downgrade, content); `overwrite` replaces it.
 pub const BUNDLE_CONFLICT: &str = "BUNDLE_CONFLICT";
@@ -57,7 +57,7 @@ pub struct BundleListing {
     pub version: String,
     /// Publisher.
     pub publisher: String,
-    /// `user`, `project`, or `first_party`.
+    /// `user` or `project`.
     pub scope: String,
     /// Manifest kind.
     pub kind: String,
@@ -111,7 +111,7 @@ pub type BundleControlFuture<'a, T> = BoxFuture<'a, Result<T, BundleControlError
 /// Server-owned control port for bundle management. `project_dir` is the
 /// `.hya/bundles` directory of the request's directory, `None` without one.
 pub trait BundleControl: Send + Sync {
-    /// List the first-party, installed, and single-directory bundle inventory,
+    /// List the installed and single-directory project bundle inventory,
     /// sorted by id then scope.
     fn list(&self, project_dir: Option<PathBuf>) -> BundleControlFuture<'_, Vec<BundleListing>>;
 

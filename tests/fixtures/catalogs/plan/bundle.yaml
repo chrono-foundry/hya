@@ -1,0 +1,17 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/plan
+  version: 1.0.0
+  publisher: fixture
+tool_plane: full
+namespace: plan
+resources:
+  tools:
+  - id: plan_exit
+    path: tools/plan_exit.json
+    aliases:
+    - plan
+agents:
+- path: agents/hya-plan.md
+runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }

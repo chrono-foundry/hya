@@ -68,6 +68,7 @@ export default defineConfig({
           { label: 'Authoring Workflows & Evaluators', slug: 'extend/authoring-workflows' },
           { label: 'Creating Bundles (.hyabundle)', slug: 'extend/bundles' },
           { label: 'hyabundle Specification', slug: 'extend/hyabundle-spec' },
+          { label: 'Open Static Registry Protocol v1', slug: 'extend/registry-protocol' },
           { label: 'Native Runtime ABI v2', slug: 'extend/native-abi' },
           { label: 'Plugins, Tools & Hooks', slug: 'extend/plugins-and-hooks' },
           { label: 'TUI Extensions (@hya/tui-sdk v2)', slug: 'extend/tui-extensions' },

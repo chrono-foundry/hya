@@ -33,7 +33,7 @@ fn install_script() -> PathBuf {
 }
 
 #[test]
-fn install_sh_stages_every_first_party_bundle_beside_bin() {
+fn install_sh_stages_the_core_binaries_and_bun_programs() {
     let prefix = std::env::temp_dir().join(format!("hya-install-dry-run-{}", std::process::id()));
     let output = Command::new("bash")
         .arg(install_script())
@@ -47,33 +47,12 @@ fn install_sh_stages_every_first_party_bundle_beside_bin() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    for family in [
-        "hya-hashline",
-        "hya-coding-extras",
-        "hya-multi-agent",
-        "hya-network",
-        "hya-agent-channels",
-        "hya-compaction",
-        "hya-plan",
-        "hya-goal",
-        "hya-loop",
-        "hya-workflow",
-        "hya-workspace-files",
-        "hya-session-title",
-        "hya-provider-anthropic",
-        "hya-provider-google",
-        "hya-provider-openai",
-        "hya-provider-grok",
-        "hya-direct-shell",
-    ] {
-        assert!(stdout.contains(&format!("-p {family}")), "{stdout}");
-    }
-    assert!(stdout.contains("stage-first-party-bundles"), "{stdout}");
     assert!(
-        stdout.contains(&format!("{}/bundles", prefix.display())),
+        stdout.contains("-p hya-backend -p hya-migration --bins"),
         "{stdout}"
     );
-    assert!(stdout.contains("bundle list"), "{stdout}");
+    assert!(stdout.contains("stage-bun-programs"), "{stdout}");
+    assert!(!stdout.contains(".hyabundle"), "{stdout}");
     assert!(
         !prefix.exists(),
         "dry run must not create {}",
@@ -82,7 +61,7 @@ fn install_sh_stages_every_first_party_bundle_beside_bin() {
 }
 
 #[test]
-fn install_sh_rejects_a_bin_dir_the_backend_cannot_find_bundles_from() {
+fn install_sh_requires_the_bin_directory_name() {
     let output = Command::new("bash")
         .arg(install_script())
         .args(["--dry-run", "--bin-dir", "/tmp/hya-tools"])

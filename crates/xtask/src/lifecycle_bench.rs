@@ -1,6 +1,6 @@
 //! Task lifecycle measurements through the real app composition, and their baseline gate.
 //!
-//! `hya/multi-agent` and `hya/agent-channels` load from the libraries `cargo build-hya` builds,
+//! `hya/multi-agent` and `hya/agent-channels` load from compatible packages in the user registry,
 //! as in a product build, and are reached only through public surfaces: the lead's `task` tool
 //! call, the members' `read` and `report` tool calls (an offline scripted provider makes them),
 //! and `POST /send` of `hya/agent-channels` through the host's BundleApi invoke path, as a client
@@ -48,7 +48,9 @@
 //! `baseline + baseline/2 + 4096` bytes, reflecting the larger size of late root clones) so
 //! improvements pass and regressions fail.
 use anyhow::{Context, bail};
-use hya_app::{InvocationPolicy, build_session_engine_pure, config::EngineSettings};
+use hya_app::{
+    InvocationPolicy, build_session_engine_without_project_plugins, config::EngineSettings,
+};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
 use hya_engine::{AgentSpec, ApiMethod, BundleApiCall, CreateSession, SessionEngine};
 use hya_proto::{AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId};
@@ -242,8 +244,8 @@ fn sample(n: usize) -> anyhow::Result<Vec<Row>> {
     result
 }
 
-/// Publish the enabled first-party catalog plus a lead that may spawn `bench-worker`.
-fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
+/// Publish the installed bundle catalog plus a lead that may spawn `bench-worker`.
+async fn publish_agents(engine: &SessionEngine) -> anyhow::Result<()> {
     use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
     let packages = [
         ("bench-root", "main", "    can_spawn: [bench-worker]\n"),
@@ -263,13 +265,27 @@ fn publish_agents(engine: &SessionEngine, dir: &Path) -> anyhow::Result<()> {
         ))
     })
     .collect::<Result<Vec<_>, _>>()?;
-    let binding = engine.bind_runtime(dir)?;
-    let mut verified = binding
-        .bundle_catalog()
-        .bundles()
+    let registry_path = hya_app::bundle_registry_path();
+    let registry = hya_app::bundle_registry::BundleRegistry::connect(
+        registry_path.to_str().context("bundle registry path")?,
+    )
+    .await?;
+    let snapshot = registry.snapshot_with_catalogs().await?;
+    let mut verified = snapshot
+        .bundles
         .iter()
-        .map(|bundle| hya_bundle::first_party_bundle(&bundle.identity().id))
-        .collect::<Result<Vec<_>, _>>()?;
+        .filter(|row| {
+            matches!(
+                row.record.bundle_id.as_str(),
+                "hya/multi-agent" | "hya/agent-channels"
+            )
+        })
+        .map(|row| &row.prepared)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        verified.len() == 2,
+        "install hya/multi-agent and hya/agent-channels before running lifecycle-bench"
+    );
     verified.extend(packages.iter());
     let catalog = BundleCatalog::from_verified_catalogs(&verified)?;
     engine
@@ -350,8 +366,8 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
         enable: vec!["hya/multi-agent".into(), "hya/agent-channels".into()],
         disable: Vec::new(),
     });
-    // `--pure`: no installed bundles, plugins, or skill directories of this machine.
-    let mut built = build_session_engine_pure(
+    // Select only the two installed bundles measured by the benchmark.
+    let mut built = build_session_engine_without_project_plugins(
         store,
         ProviderRouter::new().with(provider.clone()),
         &agent,
@@ -364,7 +380,6 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
     )
     .await?;
     let engine = built.engine();
-    publish_agents(&engine, dir)?;
     let root = engine
         .create(CreateSession {
             parent: None,
@@ -375,6 +390,7 @@ async fn sample_in(n: usize, dir: &Path) -> anyhow::Result<Vec<Row>> {
             kind: hya_proto::SessionKind::Project,
         })
         .await?;
+    publish_agents(&engine).await?;
     provider
         .root
         .set(root)
@@ -643,11 +659,13 @@ mod tests {
     /// binary, which gets the fixed handle seed and empty config directory
     /// `run` sets for itself.
     #[test]
+    #[ignore = "requires installed multi-agent and agent-channels bundles"]
     fn one_member_lifecycle_matches_the_baseline() -> anyhow::Result<()> {
         if std::env::var_os("HYA_HANDLE_SEED").is_none() {
             let config = tempfile::tempdir()?;
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
+                    "--ignored",
                     "--exact",
                     "lifecycle_bench::tests::one_member_lifecycle_matches_the_baseline",
                     "--nocapture",

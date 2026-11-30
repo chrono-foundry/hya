@@ -14,7 +14,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
-use hya_bundle::{FirstPartySource, first_party_bundle, first_party_source, load_first_party};
 use hya_proto::{Envelope, ModelRef, SessionId};
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow,
@@ -43,8 +42,8 @@ use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::library::{
-    LibrarySource, NativeRewriter, NativeTool, RuntimeEntry, library_source,
-    poll_future_with_runtime, remove_staged_temp, stage_library, symbol,
+    NativeRewriter, NativeTool, RuntimeEntry, library_source, poll_future_with_runtime,
+    remove_staged_temp, stage_library, symbol,
 };
 
 async fn poll_host_result<T>(
@@ -836,7 +835,7 @@ fn open_discovered_v2(
         detail: "backend executable has no parent directory".to_string(),
     })?;
     match library_source(parent, filename, stem) {
-        Some(LibrarySource::Local(libraries)) => {
+        Some(libraries) => {
             let mut failures = Vec::new();
             for library in &libraries {
                 match open_or_cached_v2(identity, library) {
@@ -858,12 +857,6 @@ fn open_discovered_v2(
                     .join("; "),
             })
         }
-        Some(LibrarySource::Package(package)) => {
-            let extracted = extract_packaged_library_v2(parent, &package, identity, filename)?;
-            let checked = open_or_cached_v2(identity, &extracted);
-            remove_staged_temp(&extracted);
-            checked
-        }
         None => Err(AbiError::DisabledOrMissing {
             bundle: identity.to_string(),
             detail: format!("native bundle `{stem}` is missing near {executable:?}"),
@@ -881,52 +874,6 @@ fn open_discovered_v2(
         bundle: identity.to_string(),
         detail: "native bundle dynamic loading requires a Unix dynamic loader".to_string(),
     })
-}
-
-#[cfg(unix)]
-fn extract_packaged_library_v2(
-    executable_dir: &Path,
-    package: &Path,
-    identity: &str,
-    filename: &str,
-) -> Result<PathBuf, AbiError> {
-    let map_bundle_err = |detail: String| AbiError::LoadFailed {
-        bundle: identity.to_string(),
-        detail,
-    };
-
-    let staged;
-    let catalog = match first_party_source(executable_dir, identity) {
-        Some(FirstPartySource::Package(resolved)) if resolved == package => {
-            first_party_bundle(identity).map_err(|error| map_bundle_err(error.to_string()))?
-        }
-        _ => {
-            staged = load_first_party(&FirstPartySource::Package(package.to_path_buf()), identity)
-                .map_err(|error| map_bundle_err(error.to_string()))?;
-            &staged
-        }
-    };
-    let [bundle] = catalog.bundles() else {
-        return Err(map_bundle_err(format!(
-            "{} must contain exactly one bundle",
-            package.display()
-        )));
-    };
-    let libraries = bundle
-        .extensions()
-        .iter()
-        .filter(|resource| resource.binary_base64.is_some())
-        .collect::<Vec<_>>();
-    let [library] = libraries.as_slice() else {
-        return Err(map_bundle_err(format!(
-            "{} must contain exactly one native library",
-            package.display()
-        )));
-    };
-    let payload = library
-        .source_bytes()
-        .map_err(|error| map_bundle_err(error.to_string()))?;
-    stage_library(&payload, filename).map_err(map_bundle_err)
 }
 
 #[cfg(unix)]

@@ -11,7 +11,7 @@ use hya_api::v2 as pb;
 use hya_e2e::{
     E2eEnv, E2eEnvBuilder, E2eError, fake_requests_from, text_step, tool_step, unique_temp_dir,
 };
-use hya_proto::{Event, SessionId};
+use hya_proto::SessionId;
 use serde_json::{Value, json};
 
 struct TempDir(PathBuf);
@@ -89,18 +89,6 @@ fn assert_no_pending(env: &E2eEnv, pending: &Value, context: &str) {
         "{context}; pending={pending}; {}",
         env.diagnostics()
     );
-}
-
-fn collect_text(events: &[hya_proto::Envelope]) -> String {
-    let mut out = String::new();
-    for env_evt in events {
-        match &env_evt.event {
-            Event::TextDelta { delta, .. } => out.push_str(delta),
-            Event::TextReplace { text, .. } => out.push_str(text),
-            _ => {}
-        }
-    }
-    out
 }
 
 /// T1.7, T2.32, T2.34 on one manual-mode (`yolo(false)`) backend.
@@ -348,7 +336,7 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
 /// T1.8 (`ask_user` + legacy `question` alias) and T2.33 (`--yolo` bypasses
 /// `ExternalDirectory` on reads outside every Project root).
 #[tokio::test]
-async fn yolo_external_directory_and_questions() {
+async fn yolo_allows_external_directory() {
     let root = TempDir::new("yolo-root");
     let outside = TempDir::new("yolo-outside");
     let target = outside.write_file("yolo-target.txt", "READ_YOLO_MARKER");
@@ -374,132 +362,4 @@ async fn yolo_external_directory_and_questions() {
         "yolo mode must not raise ExternalDirectory",
     );
     assert!(fake_requests_from(&env.fake_requests().unwrap(), before).contains("READ_YOLO_MARKER"));
-
-    // 2. T1.8: `ask_user` canonical tool + `plan_exit` offered + legacy `question` alias.
-    let q_session = env.create_session().await.expect("q session");
-    let before_q = env.fake_requests().unwrap().len();
-    env.fake
-        .push_scripts([
-            tool_step(
-                "ask_user",
-                json!({
-                    "questions": [{
-                        "question": "Ship it?",
-                        "header": "confirm",
-                        "options": [
-                            { "label": "yes", "description": "proceed" },
-                            { "label": "no", "description": "abort" }
-                        ]
-                    }]
-                }),
-            ),
-            text_step("QUESTION_ANSWERED"),
-            tool_step(
-                "question",
-                json!({
-                    "questions": [{
-                        "question": "Proceed?",
-                        "header": "confirm",
-                        "options": [{ "label": "yes", "description": "proceed" }]
-                    }]
-                }),
-            ),
-            text_step("ALIAS_ANSWERED"),
-        ])
-        .unwrap();
-    env.prompt_with_question_reply(
-        q_session,
-        "ask the user",
-        json!([["yes"]]),
-        Duration::from_secs(30),
-    )
-    .await
-    .expect("ask_user turn");
-    let tools = env.fake.requests().unwrap()[before_q]["tools"]
-        .as_array()
-        .cloned()
-        .expect("tools");
-    for name in ["ask_user", "plan_exit"] {
-        assert!(
-            tools.iter().any(|t| t["function"]["name"] == name),
-            "server must offer {name}"
-        );
-    }
-    env.prompt_with_question_reply(
-        q_session,
-        "ask via legacy alias",
-        json!([["yes"]]),
-        Duration::from_secs(30),
-    )
-    .await
-    .expect("question alias turn");
-    let q_text = collect_text(&env.events(q_session, None).await.unwrap());
-    assert!(
-        q_text.contains("QUESTION_ANSWERED") && q_text.contains("ALIAS_ANSWERED"),
-        "both ask_user and legacy question must complete: {q_text:?}"
-    );
-}
-
-/// A `ShellTurn` is approved as the user's own command, but a configured Deny
-/// rule still blocks it; both hold with every builtin bundle and with a bare
-/// profile enabling only `hya/direct-shell`, the bundle that runs `!`.
-#[tokio::test]
-async fn direct_shell_turn_honours_deny_full_and_bare_plus_direct_shell() {
-    for bare in [false, true] {
-        let mut env = E2eEnvBuilder::new()
-            .agent(if bare { "hya-bare" } else { "hya-main" })
-            .yolo(false)
-            .permission_model("default")
-            .build()
-            .await
-            .expect("e2e env");
-        let config = env.backend.xdg_config_home.join("hya/config.yaml");
-        let text = std::fs::read_to_string(&config).unwrap();
-        let denied = text.replace(
-            "  rules: []\n",
-            "  rules:\n    - target: command\n      selector: \"^printf denied\"\n      permission: deny\n",
-        );
-        assert_ne!(text, denied, "config has an empty rule list");
-        let denied = if bare {
-            denied + "bundles:\n  builtin:\n    profile: bare\n    enable: [hya/direct-shell]\n"
-        } else {
-            denied
-        };
-        std::fs::write(&config, denied).unwrap();
-        env.reopen().expect("reopen with the deny rule");
-        let session = env.create_session().await.expect("session");
-        let shell = |command: &str| {
-            let body = json!({ "shell": { "command": command } });
-            let path = format!("/v2/sessions/{session}/turns");
-            let env = &env;
-            async move {
-                tokio::time::timeout(Duration::from_secs(30), env.post_json(&path, &body))
-                    .await
-                    .expect("the user's own command never waits on an ask")
-                    .expect("shell turn")
-            }
-        };
-
-        shell("printf denied > denied.txt").await;
-        assert!(
-            !env.project_path("denied.txt").exists(),
-            "bare={bare}: Deny blocks the user's command"
-        );
-        let events = env.events(session, None).await.expect("events");
-        assert!(
-            events
-                .iter()
-                .any(|env_evt| matches!(env_evt.event, Event::ToolError { .. })),
-            "bare={bare}: {}",
-            env.diagnostics()
-        );
-
-        shell("printf ok > ok.txt").await;
-        assert_eq!(
-            env.read_project_file("ok.txt").unwrap(),
-            "ok",
-            "bare={bare}: {}",
-            env.diagnostics()
-        );
-    }
 }

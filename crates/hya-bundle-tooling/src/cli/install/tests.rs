@@ -267,11 +267,6 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     assert_eq!(row.trust_tier, TrustTier::Local);
     assert_eq!(row.archive_sha256, None);
     assert_eq!(row.sigstore_bundle_json, None);
-    assert!(hya_bundle::grants_full_tool_plane(
-        &hya_bundle::inspect_public_package(&archive)
-            .unwrap()
-            .bundles()[0],
-    ));
     assert_plane(&registry, TrustTier::Local, false).await;
     let mut sql = sqlx::SqliteConnection::connect(registry_path)
         .await

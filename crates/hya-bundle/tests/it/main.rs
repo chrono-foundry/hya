@@ -3,7 +3,6 @@
 
 mod catalog_apis;
 mod composition;
-mod first_party;
 mod packaging;
 mod prepare;
 mod support;

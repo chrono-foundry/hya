@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use crate::project_install::{ProjectBundle, find_project_bundle};
-use anyhow::Context as _;
 use hya_app::bundle_registry::BundleRegistryError;
 use hya_bundle::Bundle;
 use hya_server::BundleListing;
@@ -53,8 +52,7 @@ fn format_info_file(package: &Path) -> anyhow::Result<String> {
 
 /// Every bundle across scopes as a `bundle list` row plus its search
 /// metadata ([`bundle_admin::listings`]: project bundles shadow
-/// user-installed ones by id or namespace, and first-party bundles hide
-/// behind any active user or project bundle). Shared by `list` and `search`
+/// user-installed ones by id or namespace). Shared by `list` and `search`
 /// so both always cover the same bundles.
 async fn catalog_entries(
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
@@ -92,8 +90,7 @@ pub(super) async fn list(
     Ok(())
 }
 
-/// Scope label for the bundles shipped with hya (trusted presets and
-/// first-party bundles).
+/// Scope label retained for legacy inventory rows.
 const BUILTIN_SCOPE: &str = "builtin";
 
 /// One listed bundle as a CLI row plus its lowercased search metadata: the
@@ -243,46 +240,12 @@ pub(super) async fn info(bundle_id: &str, filter: Option<Scope>) -> anyhow::Resu
         }
         None => {}
     }
-    if let Some(preset) = hya_app::trusted_preset_inventory()
-        .context("decode trusted presets")?
-        .into_iter()
-        .find(|preset| preset.id == bundle_id)
-    {
-        println!("name={}", preset.id);
-        println!("version={}", preset.version);
-        println!("origin=preset");
-        println!("scope={BUILTIN_SCOPE}");
-        println!("state=active");
-        println!("immutable={}", preset.immutable);
-        println!("installable={}", preset.installable);
-        println!("prepared_digest={}", preset.digest);
-        println!("kind={}", preset.kind);
-        for agent in preset.agent_ids {
-            println!("agent={agent}");
-        }
-        for resource in preset.resource_ids {
-            println!("resource={resource}");
-        }
-        return Ok(());
-    }
     if let Ok(bundle) = find_project_bundle(&project_dir()?, bundle_id) {
         info_project(&bundle);
         return Ok(());
     }
     if info_installed(bundle_id).await? {
         return Ok(());
-    }
-    if hya_app::first_party_catalogs()
-        .context("load first-party bundles")?
-        .iter()
-        .any(|catalog| {
-            catalog
-                .bundles()
-                .iter()
-                .any(|bundle| bundle.identity().id == bundle_id)
-        })
-    {
-        return info_first_party(bundle_id);
     }
     Err(not_found())
 }
@@ -346,42 +309,6 @@ fn info_project(bundle: &ProjectBundle) {
         prepared.bundle_apis(&identity.id),
         prepared.bundle_permission_modes(&identity.id),
     );
-}
-
-/// Print metadata for the immutable first-party bundles.
-fn info_first_party(bundle_id: &str) -> anyhow::Result<()> {
-    let catalogs = hya_app::first_party_catalogs().context("load first-party bundles")?;
-    for prepared in &catalogs {
-        let [bundle] = prepared.bundles() else {
-            anyhow::bail!("first-party catalog must contain exactly one bundle")
-        };
-        if bundle.identity().id != bundle_id {
-            continue;
-        }
-        let identity = bundle.identity();
-        println!("name={}", identity.id);
-        println!("version={}", identity.version);
-        println!("publisher={}", identity.publisher);
-        println!("origin=first-party");
-        println!("scope={BUILTIN_SCOPE}");
-        println!("format=prepared-v{}", bundle.format_version);
-        println!("state=active");
-        println!("immutable=true");
-        println!("prepared_digest={}", prepared.digest());
-        print_static_info(
-            bundle,
-            "=",
-            prepared.bundle_schemas(&identity.id),
-            prepared.bundle_process(&identity.id),
-            prepared.bundle_apis(&identity.id),
-            prepared.bundle_permission_modes(&identity.id),
-        );
-        return Ok(());
-    }
-    Err(BundleRegistryError::BundleNotFound {
-        bundle_id: bundle_id.to_string(),
-    }
-    .into())
 }
 
 /// Print the static metadata of one prepared bundle, including its declared

@@ -107,7 +107,7 @@ Hya v2 accepts **`schema_version: 2` only** (upgrade v1 manifests with `hya-migr
 | `kind` | Required. Always `Bundle`. |
 | `schema_version` | Required. Must be `2`. |
 | `identity` | Required `{ id: "<publisher>/<name>", version: "<semver>", publisher: "<name>" }`. |
-| `version_ref` | Optional (`hya`). Used by built-in bundles under `bundles/builtin/` to resolve `0.0.0` to `versions.toml`. |
+| `version_ref` | Optional legacy field. `hya` resolves `0.0.0` to the host release version during preparation. Publish registry bundles with an independent `identity.version`. |
 | `namespace` | Optional tool/schema prefix (defaults to `<name>`; cannot be `mcp`, `harness`, `builtin`, or `plugin`). |
 | `overrides` | Optional bundle ID whose primitives this bundle overrides (e.g. `overrides: hya/bare` on `hya/hashline`). Reserved kernel tools `todo` and `rewrite` can never be overridden. |
 | `tool_plane` | Optional (`internal_public` default, or `full`). `full` requests the full Harness tool plane. The host grants it to verified official user installs and to bundles it loads from trusted built-in sources. |
@@ -160,7 +160,7 @@ apis:
 
 ### Provider kinds (`capabilities: [providers]`)
 
-A native ABI v2 bundle can add model provider kinds. It declares `providers` in `runtime.capabilities` and pushes one `hya_provider::ProviderKindEntry` per kind in its `export_native_bundle_v2!` registration: the kind's `Protocol` (its `kind` label, request encoder and stream decoder, auth headers, optional native compaction wire, and model-list adapter) and, optionally, a `ProviderAuthFlow` for `hya oauth login --type <oauth_type>` and token refresh. The host keeps the HTTP transport, retries, the bounded model-list loop, and credential storage. A bundle that registers providers without declaring the capability fails to load. The four first-party provider bundles (`bundles/builtin/provider-*`) are the reference. Hya reads provider kinds from the enabled first-party bundles and, except under `--pure`, from the enabled installed bundles when it starts (and when `hya models`, `hya provider add`, or `hya oauth login` runs), so a newly installed or enabled provider bundle takes effect after a restart.
+A native ABI v2 bundle can add model provider kinds. It declares `providers` in `runtime.capabilities` and pushes one `hya_provider::ProviderKindEntry` per kind in its `export_native_bundle_v2!` registration: the kind's `Protocol` (its `kind` label, request encoder and stream decoder, auth headers, optional native compaction wire, and model-list adapter) and, optionally, a `ProviderAuthFlow` for `hya oauth login --type <oauth_type>` and token refresh. The host keeps the HTTP transport, retries, the bounded model-list loop, and credential storage. A bundle that registers providers without declaring the capability fails to load. The four [official provider bundles](https://github.com/chrono-foundry/hya-bundles) are the reference. Hya reads provider kinds from enabled installed bundles when it starts (and when `hya models`, `hya provider add`, or `hya oauth login` runs), so a newly installed or enabled provider bundle takes effect after a restart.
 
 ### Permission modes (`permission_modes:`)
 
@@ -249,7 +249,7 @@ Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and c
 
 Keep these exact runtime invariants in mind when authoring bundles with `agents`, `resource_view`, or Bun sidecars:
 
-- **Origin-derived tool plane:** A bundle agent sees the full Harness plane when its bundle declares `tool_plane: full` and the host grants it from trusted built-in origin or verified official provenance. See [signed installs](../reference/cli.md#hya-bundle) for the user install command. Agents in the `internal_public` plane, including all project bundle agents, see Hya's built-in public tools plus their own bundle's `resources.{tools,skills,mcp}` (and automatically receive every tool whose descriptor sets `view.inject`: today `report`, `wait`, `send`, `list_channel`, plus `task`/`archive` when `can_spawn` is non-empty; see the tool descriptor `view` field in [the bundle spec](hyabundle-spec.md), section 4.1). The clamp is not a sandbox. If `can_spawn` names a built-in agent, that child runs on its own plane.
+- **Origin-derived tool plane:** A bundle agent sees the full Harness plane when its bundle declares `tool_plane: full` and the host grants it only from verified official provenance. See [signed installs](../reference/cli.md#hya-bundle) for the user install command. Agents in the `internal_public` plane, including all project bundle agents, see Hya's built-in public tools plus their own bundle's `resources.{tools,skills,mcp}` (and automatically receive every tool whose descriptor sets `view.inject`: today `report`, `wait`, `send`, `list_channel`, plus `task`/`archive` when `can_spawn` is non-empty; see the tool descriptor `view` field in [the bundle spec](hyabundle-spec.md), section 4.1). The clamp is not a sandbox. If `can_spawn` names a built-in agent, that child runs on its own plane.
 - **Pre-prepared `.hyabundle` archives & closure:** `hya bundle pack` pre-emits `.hya-prepared.json` alongside the declared closure so runtime loading verifies raw digests and decodes prepared metadata without YAML authoring parsers. On packaging, undeclared directory files are ignored; unreferenced archive files are rejected. A compact single-file + JS layout uses `bundle.hya.md extensions/runtime.js` (see [`bun-disjoint`](../examples/bun-disjoint/) where a module exports two tools while two agents each select a different one).
 - **Exact-path JS entrypoints & views:** Each selected Tool or Hook source path must exact-path match a JavaScript Extension resource in the owning bundle; only selected Tool/Hook resources determine a deduplicated deterministic entrypoint list—staged does not mean activated. Initialize checks the declarations of the loaded modules, regardless of order, while tools outside `resource_view` and hooks outside `hook_refs` are neither advertised nor dispatched (and any process Skill list is checked against the complete packaged Skill set, independently of the agent's Skill selection).
 - **Self-contained activation JS:** The activation-scoped JS profile admits only self-contained selected Extension entrypoints; it does not load inert support files or discover transitive JS imports. Use external single-file bundling before packaging—activation never executes the authoring tree, and a missing relative helper import fails before ACK.
@@ -264,22 +264,21 @@ minimal multi-agent bundle. It replaces `hya/multi-agent`'s `task` tool and
 child session, and it shows that a first-party bundle has no private path into
 the core: the example is built only against `hya-runtime-abi` (plus
 `async-trait`, `serde`, and `serde_json`) and `@hya/tui-sdk`, it is installed
-as an ordinary package, and it runs under `hya --bare`, which disables every
-built-in bundle, `hya/multi-agent` included. The `T2.61` Track P scenario
+as an ordinary package, and it runs when selected in place of `hya/multi-agent`. The `T2.61` Track P scenario
 (`crates/hya-e2e/tests/it/p06_bundle_lifecycle_and_runtime.rs`) runs this end
 to end.
 
 ### Usage
 
 Install the package for your host ABI from the official registry, then start Hya
-with the built-in bundles disabled.
+with only the example selected.
 
 ```sh
 hya bundle install example/mini-agents -y
-hya --bare
+hya --bundles example/mini-agents
 ```
 
-In the bare session the model is offered the standard tools plus `task`. A
+In the session the model is offered the standard tools plus `task`. A
 call such as `task({"description": "summarize README", "prompt": "Summarize README.md"})`
 creates a child session of the calling session, runs the prompt there as one
 turn of `hya-bare`, and returns when that turn ends. The TUI shows the call as
@@ -305,57 +304,29 @@ they do with `hya/multi-agent`.
 
 ---
 
-## 7. Composable `hya-bare + bundles` Development Workflow
+## 7. Publishing an independently versioned bundle
 
-When authoring or iterating on a bundle (first-party native ABI v2 or third-party `.hyabundle`), you do **not** need to compile all 17 first-party native bundle libraries every time you rebuild `hya`.
-
-### Introduction
-
-`hya-bare` (`cargo build-core`) compiles only `hya-backend --bin hya` with zero native bundle `.so` dependencies. Combined with `./scripts/hya-build` and `--bundles <SPEC>` / `HYA_BUILTIN_BUNDLES`, you can compose any minimal runtime shape — from pure `hya-bare`, to `hya-bare` + your custom installed bundle, to `hya-bare` + one or two first-party bundles (such as `workflow`, `tui`, and `provider-openai`).
-
-### Usage & worked examples
-
-**1. Developing a third-party or project bundle against `hya-bare`:**
+Develop the bundle in its own repository. Set `identity.version` to the
+bundle's SemVer release and omit `version_ref`. Native authors build against
+the source SDK that matches the host ABI. The official bundles and examples
+are maintained in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles).
 
 ```sh
-# Compile only the core binary (0 native .so bundles)
-cargo build-core
-
-# Pack and install your bundle, then run on bare + your bundle
-./target/debug/hya bundle pack ./my-bundle /tmp/my-bundle.hyabundle
-./target/debug/hya bundle install -y /tmp/my-bundle.hyabundle
-./target/debug/hya --bare --model hya/offline exec "test my bundle"
-
-# Or add zero-compile static/TUI presets (`tui` = core-agents/skills/commands + basic-tui-components)
-./target/debug/hya --bundles tui
+hya bundle verify --strict ./weather
+hya bundle pack ./weather acme-weather.hyabundle
+hya bundle install ./acme-weather.hyabundle
+hya --bundles acme/weather
 ```
 
-**2. Iterating on a first-party native bundle (e.g. `hya/workflow`):**
+Publish the archive and register its SHA-256, byte count, and download URL.
+For a native archive, declare the target triple, ABI version, and full ABI
+digest. A community registry can serve the documents and assets from a
+static HTTPS origin.
 
 ```sh
-# Compiles ONLY hya + libhya_workflow.so (skips the other 16 native bundles)
-./scripts/hya-build workflow,tui
-
-# Run against that exact composed set (or pass --run directly to hya-build)
-./target/debug/hya --bundles workflow,tui workflow list
-./scripts/hya-build workflow,tui --run -- --model hya/offline exec "run workflow"
+hya bundle registry add acme https://packages.example.org/hya
+hya bundle install --registry acme acme/weather@1.0.0
 ```
 
-**3. Reusing same-ABI prebuilt libraries across worktrees:**
-
-If another checkout built all 17 native libraries on the same ABI v2 digest, point `HYA_PREBUILT_BUNDLES_DIR` at its `target/debug` directory while compiling only the single bundle you edited locally. Fresh local Cargo outputs always win over `HYA_PREBUILT_BUNDLES_DIR`, and `dlopen` enforces `abi_digest_v2()` parity on every loaded library:
-
-```sh
-./scripts/hya-build workflow
-HYA_PREBUILT_BUNDLES_DIR=/path/to/main/target/debug ./target/debug/hya --bundles full
-```
-
-### Interface summary
-
-| Mechanism | Purpose |
-| --- | --- |
-| `cargo build-core` | Compiles `hya-backend --bin hya` alone (`0` native `.so`s). |
-| `./scripts/hya-build <SPEC>` | Compiles `hya-backend --bin hya` plus only the native crates selected by `<SPEC>`, and prints/runs the matching `--bundles <SPEC>` invocation (`--bare`, `--all`, `--bundles`, `--profile`, `--release`, `--dry-run`, `--print-env`, `--run -- ...`). |
-| `hya --bundles <SPEC>` / `HYA_BUILTIN_BUNDLES` | Composes the runtime from `bare`, `full`, bundle names/IDs, presets (`static`/`presets`, `tui`, `providers`), and negations (`-<name>`), with automatic prerequisite closure. See **[CLI Reference](../reference/cli.md#built-in-bundle-selection---bundles)**. |
-| `HYA_PREBUILT_BUNDLES_DIR` | `:`-separated fallback directories for same-ABI prebuilt native libraries (checked after local Cargo outputs, before staged `.hyabundle` packages). |
-| `HYA_DEV_SKIP_MISSING_BUNDLES=1` | Dev-only opt-in (ignored in installed `<prefix>/bin/` layouts) to warn and skip unbuilt native engine bundles instead of failing closed. |
+See the [registry protocol](registry-protocol.md) for the document schemas,
+signatures, and profile installation commands.

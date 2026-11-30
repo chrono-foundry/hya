@@ -1,0 +1,6 @@
+kind: Bundle
+schema_version: 2
+identity: { id: hya/goal, version: 1.0.0, publisher: fixture }
+agents:
+  - { id: hya-goal-guide, private: true, role: subagent, can_spawn: [hya-goal-verifier] }
+  - { id: hya-goal-verifier, private: true, role: subagent }

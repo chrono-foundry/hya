@@ -42,7 +42,7 @@ permission:
 | `provider_retry` | `ProviderRetry` | Defaults | Default retry/replay budget for every provider route (overridden per provider or via `HYA_PROVIDER_RETRY_*`). |
 | `agents` | `map<id, AgentPref>` | `{}` | Per-agent pinned `model` and `reasoning` effort, by Agent id whatever bundle provides the Agent. |
 | `categories` | `map<name, string[]>` | `{}` | Named ordered failover lists of `provider/model` candidates. |
-| `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Controls which of the 21 built-in bundles under `bundles/builtin/` load at startup, provider bundles included. |
+| `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Selects installed user bundles at startup, including provider bundles. |
 | `permission` | `PermissionConfig` | `{model: default, rules: []}` | Default permission posture and ordered regex rules. |
 | `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins. |
@@ -52,28 +52,30 @@ permission:
 
 ---
 
-### `bundles.builtin` (Composing `hya-bare` + 21 Built-in Bundles)
+### `bundles.builtin` (Selecting installed bundles)
+
+Install bundles with `hya bundle install`. The [official `default` profile](../extend/registry-protocol.md) installs 21 bundles. The `bundles.builtin` configuration controls which installed bundles the runtime loads.
 
 ```yaml
 schema_version: 2
 bundles:
   builtin:
-    profile: full          # "full" (all 20 enabled by default) | "bare" (zero enabled by default)
-    enable: []             # Extra built-in IDs to enable on top of `profile: bare`
-    disable:               # Built-in IDs to disable when `profile: full`
+    profile: full          # "full" selects all installed user bundles
+    enable: []             # Bundle IDs to select on top of `profile: bare`
+    disable:               # Bundle IDs to exclude
       - hya/network        # Air-gapped operation (removes webfetch/websearch)
       - hya/hashline       # Fall back to standard hya-bare read/write/edit/grep
 ```
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `bundles.builtin.profile` | `"full" \| "bare"` | `"full"` | Base built-in bundle profile. Passing `--bare` on the CLI overrides this to `bare` with empty `enable`. |
-| `bundles.builtin.enable` | `string[]` | `[]` | Built-in bundle IDs to enable selectively (for example `profile: bare` with `enable: [hya/loop]`). |
-| `bundles.builtin.disable` | `string[]` | `[]` | Built-in bundle IDs to disable selectively (for example `[hya/network]` for air-gapped environments or `[hya/hashline]` to use standard core file tools). |
+| `bundles.builtin.profile` | `"full" \| "bare"` | `"full"` | `full` selects all installed user bundles. `bare` starts with an empty selection. `--bare` replaces the selection and skips project bundles. |
+| `bundles.builtin.enable` | `string[]` | `[]` | Installed bundle IDs to select when `profile` is `bare`. Use `publisher/name`. |
+| `bundles.builtin.disable` | `string[]` | `[]` | Installed bundle IDs to exclude. |
 
-**Valid built-in bundle IDs (21):** `hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/compaction`, `hya/plan`, `hya/goal`, `hya/loop`, `hya/workflow`, `hya/workspace-files`, `hya/session-title`, `hya/direct-shell` (the TUI's `!` shell commands), `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, and the provider bundles `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`.
+See [Tools and presets](tools-and-presets.md) for the official bundle IDs. When a selected bundle requires another bundle, select that prerequisite as well.
 
-**Session titles.** `hya/session-title` titles every root session once, from its first prompt, when the session's first model turn starts: one call to the `hya-title` agent (billed as `purpose: title`), in `hya serve`, `hya exec`, and ACP sessions alike. A title the user set before the call returns wins. It requires `hya/core-agents`, which defines `hya-title`; a selection that enables it without `hya/core-agents` fails at startup. Disable it to turn automatic titles off; sessions then keep their default title:
+**Session titles.** `hya/session-title` titles every root session once, from its first prompt, when the session's first model turn starts. It calls the `hya-title` agent from `hya/core-agents` and bills the call as `purpose: title`. A title the user set before the call returns wins. Hya skips the bundle when its prerequisite is unavailable. To keep the default session title, disable the bundle as follows.
 
 ```yaml
 bundles:
@@ -172,7 +174,7 @@ tools:
 
 In Hya v2, every built-in and installed bundle reads its own domain configuration and per-bundle agent pins from a dedicated `config.yml` (loaded via `HostCatalogReader::bundle_config(bundle_id)` for native ABI v2 bundles or `HYA_BUNDLE_CONFIG_FILE` for JS bundles):
 
-- **User & built-in bundles:** `~/.config/hya/bundles/<percent-encoded-bundle-id>/config.yml` (`/` encodes as `%2F`)
+- **User-installed bundles:** `~/.config/hya/bundles/<percent-encoded-bundle-id>/config.yml` (`/` encodes as `%2F`)
 - **Project bundles:** `<project>/.hya/bundles/<dir>/config.yml`
 
 | Built-in Bundle | Config Path | Keys & Defaults |

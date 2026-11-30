@@ -182,7 +182,7 @@ fn project(roots: &[&Path]) -> CatalogScope {
 }
 
 async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> String {
-    HookChain::new(binding.bundle_hooks_for_agent("hya-main"))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
         .message_user_before(NativeMessageUserBeforeInput {
             session,
             text: text.to_string(),
@@ -191,7 +191,7 @@ async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> Str
 }
 
 async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decision> {
-    HookChain::new(binding.bundle_hooks_for_agent("hya-main"))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
         .permission_ask(Some(session), Action::Bash, &Resource::Command("ls".into()))
         .await
 }
@@ -400,7 +400,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
         .engine
         .create(CreateSession {
             parent: None,
-            agent: hya_proto::AgentName::new("hya-main"),
+            agent: hya_proto::AgentName::new(hya_engine::BARE_AGENT_ID),
             model: hya_proto::ModelRef::new("fake"),
             workdir: root.display().to_string(),
             project: Some(project_id),

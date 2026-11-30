@@ -28,7 +28,7 @@ In full mode, Hya loads all of its native tool bundles (`hya/hashline`, `hya/cod
 
 ### `hya/hashline` (Content-Hashed File Tools — `overrides: hya/bare`)
 
-`hya/hashline` is a Lockstep Native ABI v2 bundle (`bundles/builtin/hashline/`, `schema_version: 2`, exported via `export_native_bundle_v2!` / `hya_native_register_v2`) that overrides `hya-bare`'s standard `read`, `write`, `edit`, and `grep` with `HashlineRuntime`-backed `LINE#HASH` line-addressed primitives. Custom URI schemes delegate generically through `HandleRouter` (`DynamicUriHandler` / `UriSchemaHandler`), and post-edit formatting/LSP run through host/bundle hooks rather than hardcoded library calls.
+`hya/hashline` is a Lockstep Native ABI v2 bundle ([`hya/hashline`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/hashline), `schema_version: 2`, exported via `export_native_bundle_v2!` / `hya_native_register_v2`) that overrides `hya-bare`'s standard `read`, `write`, `edit`, and `grep` with `HashlineRuntime`-backed `LINE#HASH` line-addressed primitives. Custom URI schemes delegate generically through `HandleRouter` (`DynamicUriHandler` / `UriSchemaHandler`), and post-edit formatting/LSP run through host/bundle hooks rather than hardcoded library calls.
 
 **Opting out (falling back to standard `hya-bare` file tools):**
 
@@ -53,11 +53,11 @@ When `hya/hashline` is disabled (or under `--bare` / `profile: bare`), `hya/hash
 
 ### `hya/coding-extras` (Workspace Search, Patching, User Questions, LSP & Formatters)
 
-`hya/coding-extras` is a Lockstep Native ABI v2 bundle (`bundles/builtin/coding-extras/`, `schema_version: 2`, `capabilities: [tools, hooks, services]`, exported via `export_native_bundle_v2!` / `hya_native_register_v2`) that packages workspace ergonomics, code intelligence, and automatic post-edit formatting/diagnostics on top of `hya-bare`.
+`hya/coding-extras` is a Lockstep Native ABI v2 bundle ([`hya/coding-extras`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/coding-extras), `schema_version: 2`, `capabilities: [tools, hooks, services]`, exported via `export_native_bundle_v2!` / `hya_native_register_v2`) that packages workspace ergonomics, code intelligence, and automatic post-edit formatting/diagnostics on top of `hya-bare`.
 
 **Configuration & Usage:**
 
-Configure formatters and LSP language servers in `~/.config/hya/bundles/hya%2Fcoding-extras/config.yml` (see `bundles/builtin/coding-extras/config.example.yml`):
+Configure formatters and LSP language servers in `~/.config/hya/bundles/hya%2Fcoding-extras/config.yml` (see the official repository example):
 
 ```yaml
 # ~/.config/hya/bundles/hya%2Fcoding-extras/config.yml
@@ -93,10 +93,10 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 ### `hya/multi-agent` (Subagents, Resident Supervision & Team Control — Native ABI v2)
 
-`hya/multi-agent` (`bundles/builtin/multi-agent/`, Lockstep Native ABI v2, `schema_version: 2`, `capabilities: [tools, hooks, services, apis]`) packages Hya's multi-agent orchestration subsystem—the team supervisor, subagent tools, built-in worker agents (`hya-task`, `hya-scout`, `hya-reviewer`), session fences, handle naming, the subagent concurrency governor, terminal handoffs, projection folding, and the member and user control APIs—running solely over `Arc<dyn HostRuntime>`. With the bundle disabled no supervisor, governor or spawn queue runs and `task`, `wait`, `report` and `archive` are not registered.
+`hya/multi-agent` ([`hya/multi-agent`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/multi-agent), Lockstep Native ABI v2, `schema_version: 2`, `capabilities: [tools, hooks, services, apis]`) packages Hya's multi-agent orchestration subsystem—the team supervisor, subagent tools, built-in worker agents (`hya-task`, `hya-scout`, `hya-reviewer`), session fences, handle naming, the subagent concurrency governor, terminal handoffs, projection folding, and the member and user control APIs—running solely over `Arc<dyn HostRuntime>`. With the bundle disabled no supervisor, governor or spawn queue runs and `task`, `wait`, `report` and `archive` are not registered.
 
 **Usage & Configuration:**
-- Enabled by default in `profile: full`; disable via `bundles.builtin.disable: [hya/multi-agent]` in `~/.config/hya/config.yaml` (or `--bare`) to remove subagent tools, worker agents, and Code Mode's `agent()` / `agents.run` bridge cleanly.
+- Enabled after installing the `default` profile; disable via `bundles.builtin.disable: [hya/multi-agent]` in `~/.config/hya/config.yaml` (or `--bare`) to remove subagent tools, worker agents, and Code Mode's `agent()` / `agents.run` bridge cleanly.
 - Configure subagent limits in `~/.config/hya/bundles/hya%2Fmulti-agent/config.yml`:
   ```yaml
   subagents:
@@ -141,7 +141,7 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 ### `hya/plan` (Interactive Plan Mode — Native ABI v2)
 
-`hya/plan` packages Hya's read-only planning workflow as a self-contained native ABI v2 bundle (`bundles/builtin/plan`, `id: hya/plan`), combining the `hya-plan` agent, the `plan_exit` approval tool, and its `tool.visibility` native hook so plan mode can be enabled or disabled independently without hardcoding plan logic in `hya-engine`.
+`hya/plan` packages Hya's read-only planning workflow as a self-contained native ABI v2 bundle ([`hya/plan`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/plan), `id: hya/plan`), combining the `hya-plan` agent, the `plan_exit` approval tool, and its `tool.visibility` native hook so plan mode can be enabled or disabled independently without hardcoding plan logic in `hya-engine`.
 
 **Usage:**
 - In interactive TUI/WebUI sessions, switch to the planner with `/agent hya-plan` (or configure `default_agent: hya-plan`). When planning finishes, `hya-plan` calls `plan_exit` to request user approval before implementation begins.
@@ -161,14 +161,14 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 ### `hya/network` (Web Access & Air-Gapped Control)
 
-`hya/network` (`bundles/builtin/network`, native ABI v2) owns all internet-access tools (`webfetch`, `websearch`) and their search backend configuration outside `hya-tool` and `hya-app`.
+`hya/network` ([`hya/network`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/network), native ABI v2) owns all internet-access tools (`webfetch`, `websearch`) and their search backend configuration outside `hya-tool` and `hya-app`.
 
 | Tool | Hidden Alias | Default permission | What it does |
 | --- | --- | --- | --- |
 | `webfetch` | `fetch` | Ask | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (up to 5 MiB, default 30s timeout capped at 120s). Blocks loopback, link-local/IMDS, and RFC 1918 / ULA private IPs by default (including DNS resolution and every HTTP redirect hop), re-checks `Action::WebFetch` permission on cross-origin redirects, scrubs URLs from transport errors, and honors cancellation during I/O. |
 | `websearch` | `search` | Ask | Search the web via Exa (`x-api-key` header, default, no key required) or Parallel (`Authorization: Bearer` header). Caps response bodies at 5 MiB, disables redirects, scrubs secrets/URLs from transport errors, and honors cancellation during I/O. |
 
-- **Per-bundle configuration (`~/.config/hya/bundles/hya%2Fnetwork/config.yml`, see `bundles/builtin/network/config.example.yml`):**
+- **Per-bundle configuration (`~/.config/hya/bundles/hya%2Fnetwork/config.yml`, see the official repository example):**
   ```yaml
   webfetch:
     enabled: true
@@ -194,7 +194,7 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 
 ### `hya/agent-channels` (Parent ⇄ Child Team Messaging, Mailbox & `channel://` URI Schema)
 
-`hya/agent-channels` (`bundles/builtin/agent-channels/`, Lockstep Native ABI v2) unifies team mailbox delivery, declarative vertical channel policies (`unit-default` and `parent-dm-default`), the `channel://` `UriSchemaHandler`, in-turn unread-mail steering (`HookPoint::ToolExecuteAfter`), and read-only session `BundleApi` inspection endpoints into a single native+static bundle running solely over `Arc<dyn HostRuntime>`.
+`hya/agent-channels` ([`hya/agent-channels`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/agent-channels), Lockstep Native ABI v2) unifies team mailbox delivery, declarative vertical channel policies (`unit-default` and `parent-dm-default`), the `channel://` `UriSchemaHandler`, in-turn unread-mail steering (`HookPoint::ToolExecuteAfter`), and read-only session `BundleApi` inspection endpoints into a single native+static bundle running solely over `Arc<dyn HostRuntime>`.
 
 | Tool | Default permission | Descriptor / Overrides | What it does |
 | --- | --- | --- | --- |
@@ -204,7 +204,7 @@ Set `formatter: false` or `lsp: false` to disable either subsystem, or disable t
 `wait` and `report` belong to `hya/multi-agent`: with this bundle loaded, `wait` also wakes on mail and `report` is delivered as mail on the parent DM.
 
 - **Usage & configuration:**
-  - Loaded by default in `profile: full`; disable with `bundles.builtin.disable: [hya/agent-channels]` or `--bare` to omit team channels, `channel://` resolution, and unread-mail steering.
+  - Loaded after installing the `default` profile; disable with `bundles.builtin.disable: [hya/agent-channels]` or `--bare` to omit team channels, `channel://` resolution, and unread-mail steering.
   - Agents read channel history through the standard `read` tool (`read channel://<id>` or `read channel://<id>?last=N`, or `read channel://<member-handle>` for a DM alias). Because `ChannelUriSchemaHandler` registers directly on `HandleRouter`, `channel://` reads work identically whether `hya/hashline` `read` or standard `hya-bare` `read` is active. An agent whose view has no `read` still gets one that serves only the registered URI schemes (no file access); its description lists each scheme with the handler's own description.
   - Example:
     ```json
@@ -242,31 +242,36 @@ Every agent comes from an enabled bundle, through the same catalog as an install
 
 ---
 
-## 4. Built-in Bundles (`bundles/builtin/`)
+## 4. Official default profile
 
-Every Hya installation ships with 21 trusted first-party bundles sourced from `bundles/builtin/` and packaged under `<prefix>/bundles/hya-<name>.hyabundle` (skipped in `--bare`, which runs only `hya-bare` core tools including `skill` and optional `code-mode`). See the **[`hyabundle` Specification](../extend/hyabundle-spec.md)** and **[ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)** for full paths, runtimes, and loading precedence.
+The official `default` profile adds 21 independently released bundles to
+the core. Install it with `hya bundle install --profile default -y` or the
+release installer. See the [registry protocol](../extend/registry-protocol.md).
 
 | Bundle ID | Source path | Runtime | Role |
 | --- | --- | --- | --- |
-| `hya/hashline` | `bundles/builtin/hashline` | Native ABI v2 (`cdylib`) | Hashline-addressed `read`, `write`, `edit`, and `grep` + `HashlineRuntime` (`overrides: hya/bare`, 4 tools). |
-| `hya/coding-extras` | `bundles/builtin/coding-extras` | Native ABI v2 (`cdylib`) | Workspace search (`ls`, `glob`, `find`), `apply_patch`, `ask_user`, `lsp`, `project_activity`, `lsp-formatter` `NativeService`, and post-edit + visibility `NativeHook`s (7 tools). |
-| `hya/multi-agent` | `bundles/builtin/multi-agent` | Native ABI v2 (`cdylib`) + TUI v2 | Subagent orchestration: the team supervisor service, 6 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`, `report`), 3 subagents (`hya-task`, `hya-scout`, `hya-reviewer`), session fences (`bundle_claim` under `hya/session-fence`), `ProjectionReducer`, one lifecycle hook, the declared point `hya/multi-agent:spawn`, `BundleApi` (`/members`, `/archive`, `/steer`, the member endpoints), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command. |
-| `hya/network` | `bundles/builtin/network` | Native ABI v2 (`cdylib`) | Web fetch and web search (`webfetch`, `websearch`) + per-bundle `config.yml` and air-gapped disable. |
-| `hya/agent-channels` | `bundles/builtin/agent-channels` | Native ABI v2 (`cdylib`) + static + TUI v2 | Unified team mailbox & channels (`send`, `list_channel`), `POST /send`, `channel://` `UriSchemaHandler`, `unread-mail-steer` `NativeHook`, read-only `BundleApi`, `ProjectionReducer`, default vertical channel policies (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 renderers + unread mail status badge. |
-| `hya/compaction` | `bundles/builtin/compaction` | Native ABI v2 (`cdylib`) | Context `Rewriter` (`shake` + `remote`) and `ProjectionReducer` (`Event::Extension`) before Kernel `Rewrite`. |
-| `hya/workspace-files` | `bundles/builtin/workspace-files` | Native ABI v2 (`cdylib`) | [Filesystem and Git worktree endpoints](../protocol/README.md#workspace-files-and-worktrees) for frontend clients. |
-| `hya/session-title` | `bundles/builtin/session-title` | Native ABI v2 (`cdylib`) | Titles a root session from its first prompt with one `hya-title` call when its first model turn starts (`event` hook + `TitleService`; requires `hya/core-agents`). Disabled, sessions keep their default title. |
-| `hya/direct-shell` | `bundles/builtin/direct-shell` | Native ABI v2 (`cdylib`) | The `!` shell command: a `command.execute.before` hook runs a `/v2` shell turn as the user's own `bash` call; without it shell turns are refused. |
-| `hya/plan` | `bundles/builtin/plan` | Native ABI v2 (`cdylib`) + TUI v2 | Read-only `hya-plan` agent, `plan_exit` tool (alias `plan`), `tool.visibility` native hook, and `@hya/tui-sdk` v2 `plan_exit` card renderer + `Plan` status badge. |
-| `hya/goal` | `bundles/builtin/goal` | Native ABI v2 (`cdylib`) | Autonomous goal-mode driver `hya/goal:goal` (`hya -p`), `GoalDriverService`, 3 goal skills (`goal-contract`, `guided-goal`, `evaluator-prompt`), and 2 private helper agents (`hya-goal-guide`, `hya-goal-verifier`). |
-| `hya/loop` | `bundles/builtin/loop` | Native ABI v2 (`cdylib`) | Verifier/planner driver `hya/loop:loop` (`hya loop`), `LoopService`, and `loop-verifier-prompt` / `loop-planner-prompt` skills (`capabilities: [services, drivers]`). |
-| `hya/core-agents` | `bundles/builtin/core-agents` | Static | Default agent `hya-main` and the private `hya-title`; an ordinary catalog bundle. |
-| `hya/core-skills` | `bundles/builtin/core-skills` | Static | Built-in fallback skills (`agent-bundle-authoring`, `secure-self-update`). |
-| `hya/core-commands` | `bundles/builtin/core-commands` | Static | Built-in slash command templates (`/init`, `/review`). |
-| `hya/workflow` | `bundles/builtin/workflow` | Native ABI v2 (`cdylib`) + TUI v2 | Workflow DAG execution, durable replay, `workflow` tool, `ProjectionReducer` (`extensions["hya/workflow"]`), `BundleApi` (`/workflows`, `/state`, `/command`), built-in `plan-impl-review` workflow + stage agents (`capabilities: [tools, services, apis]`), and `@hya/tui-sdk` v2 `workflows` pane + `/workflow` slash commands. |
-| `hya/basic-tui-components` | `bundles/builtin/basic-tui-components` | Static + TUI v2 | Standard `@hya/tui-sdk` v2 panels (Projects sidebar/view, Sessions, Todos, Context, Jobs). |
+| `hya/hashline` | [`hya/hashline`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/hashline) | Native ABI v2 (`cdylib`) | Hashline-addressed `read`, `write`, `edit`, and `grep` + `HashlineRuntime` (`overrides: hya/bare`, 4 tools). |
+| `hya/coding-extras` | [`hya/coding-extras`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/coding-extras) | Native ABI v2 (`cdylib`) | Workspace search (`ls`, `glob`, `find`), `apply_patch`, `ask_user`, `lsp`, `project_activity`, `lsp-formatter` `NativeService`, and post-edit + visibility `NativeHook`s (7 tools). |
+| `hya/multi-agent` | [`hya/multi-agent`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/multi-agent) | Native ABI v2 (`cdylib`) + TUI v2 | Subagent orchestration: the team supervisor service, 6 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`, `report`), 3 subagents (`hya-task`, `hya-scout`, `hya-reviewer`), session fences (`bundle_claim` under `hya/session-fence`), `ProjectionReducer`, one lifecycle hook, the declared point `hya/multi-agent:spawn`, `BundleApi` (`/members`, `/archive`, `/steer`, the member endpoints), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command. |
+| `hya/network` | [`hya/network`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/network) | Native ABI v2 (`cdylib`) | Web fetch and web search (`webfetch`, `websearch`) + per-bundle `config.yml` and air-gapped disable. |
+| `hya/agent-channels` | [`hya/agent-channels`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/agent-channels) | Native ABI v2 (`cdylib`) + static + TUI v2 | Unified team mailbox & channels (`send`, `list_channel`), `POST /send`, `channel://` `UriSchemaHandler`, `unread-mail-steer` `NativeHook`, read-only `BundleApi`, `ProjectionReducer`, default vertical channel policies (`unit-default`, `parent-dm-default`), and `@hya/tui-sdk` v2 renderers + unread mail status badge. |
+| `hya/compaction` | [`hya/compaction`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/compaction) | Native ABI v2 (`cdylib`) | Context `Rewriter` (`shake` + `remote`) and `ProjectionReducer` (`Event::Extension`) before Kernel `Rewrite`. |
+| `hya/workspace-files` | [`hya/workspace-files`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/workspace-files) | Native ABI v2 (`cdylib`) | [Filesystem and Git worktree endpoints](../protocol/README.md#workspace-files-and-worktrees) for frontend clients. |
+| `hya/session-title` | [`hya/session-title`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/session-title) | Native ABI v2 (`cdylib`) | Titles a root session from its first prompt with one `hya-title` call when its first model turn starts (`event` hook + `TitleService`; requires `hya/core-agents`). Disabled, sessions keep their default title. |
+| `hya/direct-shell` | [`hya/direct-shell`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/direct-shell) | Native ABI v2 (`cdylib`) | The `!` shell command: a `command.execute.before` hook runs a `/v2` shell turn as the user's own `bash` call; without it shell turns are refused. |
+| `hya/plan` | [`hya/plan`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/plan) | Native ABI v2 (`cdylib`) + TUI v2 | Read-only `hya-plan` agent, `plan_exit` tool (alias `plan`), `tool.visibility` native hook, and `@hya/tui-sdk` v2 `plan_exit` card renderer + `Plan` status badge. |
+| `hya/goal` | [`hya/goal`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/goal) | Native ABI v2 (`cdylib`) | Autonomous goal-mode driver `hya/goal:goal` (`hya -p`), `GoalDriverService`, 3 goal skills (`goal-contract`, `guided-goal`, `evaluator-prompt`), and 2 private helper agents (`hya-goal-guide`, `hya-goal-verifier`). |
+| `hya/loop` | [`hya/loop`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/loop) | Native ABI v2 (`cdylib`) | Verifier/planner driver `hya/loop:loop` (`hya loop`), `LoopService`, and `loop-verifier-prompt` / `loop-planner-prompt` skills (`capabilities: [services, drivers]`). |
+| `hya/core-agents` | [`hya/core-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/core-agents) | Static | Default agent `hya-main` and the private `hya-title`; an ordinary catalog bundle. |
+| `hya/core-skills` | [`hya/core-skills`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/core-skills) | Static | Built-in fallback skills (`agent-bundle-authoring`, `secure-self-update`). |
+| `hya/core-commands` | [`hya/core-commands`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/core-commands) | Static | Built-in slash command templates (`/init`, `/review`). |
+| `hya/workflow` | [`hya/workflow`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/workflow) | Native ABI v2 (`cdylib`) + TUI v2 | Workflow DAG execution, durable replay, `workflow` tool, `ProjectionReducer` (`extensions["hya/workflow"]`), `BundleApi` (`/workflows`, `/state`, `/command`), built-in `plan-impl-review` workflow + stage agents (`capabilities: [tools, services, apis]`), and `@hya/tui-sdk` v2 `workflows` pane + `/workflow` slash commands. |
+| `hya/basic-tui-components` | [`hya/basic-tui-components`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/basic-tui-components) | Static + TUI v2 | Standard `@hya/tui-sdk` v2 panels (Projects sidebar/view, Sessions, Todos, Context, Jobs). |
 
-**Any subset works.** `bundles.builtin` in `config.yaml` selects the set: `profile: full` (the default) enables every bundle above, `profile: bare` enables none, `enable` adds bundles to `bare`, and `disable` removes bundles from either. `--bare` always runs the empty set and ignores `bundles.builtin`, including its `enable` list. A bundle that cannot work without another declares it in `requires:` (see "Prerequisites and default agent" in the [`hyabundle` Specification](../extend/hyabundle-spec.md)), and startup fails with a message naming the missing bundle when a configured set misses one.
+**Select installed bundles.** `bundles.builtin` in `config.yaml` selects a
+runtime subset. `profile: full` enables installed bundles by default.
+`profile: bare` selects IDs in `enable`. `disable` excludes entries from
+either profile. `--bare` always runs the empty set and ignores `bundles.builtin`, including its `enable` list. A bundle that cannot work without another declares it in `requires:` (see "Prerequisites and default agent" in the [`hyabundle` Specification](../extend/hyabundle-spec.md)), and the runtime reports and skips bundles with missing prerequisites.
 
 | Bundle ID | `requires:` |
 | --- | --- |

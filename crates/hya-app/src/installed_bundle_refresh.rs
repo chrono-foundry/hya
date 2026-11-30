@@ -5,96 +5,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bundle_registry::BundleRegistry;
 use async_trait::async_trait;
-use hya_bundle::{
-    Bundle, BundleCatalog, BundleError, PreparedBundleSchemas, PreparedCatalog,
-    missing_prerequisites,
-};
+use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
 use hya_engine::{
     CoreError, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
 };
-use hya_plugin::{PluginContributionSet, SkillContribution};
 use sha2::Digest as _;
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::bundle_config::BundleConfigResolver;
-use crate::bundle_runtime::source::{bundle_schema_claims, prepared_static_bundle_source};
 
-/// Load every enabled, present first-party runtime bundle using the active
-/// `config.yaml` [`hya_bundle::BuiltinBundleSelection`].
-pub fn first_party_catalogs() -> Result<Vec<PreparedCatalog>, CoreError> {
-    let selection = crate::config::configured_builtin_bundles()
-        .map_err(|error| CoreError::Invalid(error.to_string()))?;
-    first_party_catalogs_for(&selection)
-}
-
-/// Load every enabled, present first-party bundle the runtime catalog composes
-/// for `selection`, in [`hya_bundle::FIRST_PARTY_BUNDLES`] order, skipping
-/// disabled or missing built-ins without panicking.
-pub fn first_party_catalogs_for(
-    selection: &hya_bundle::BuiltinBundleSelection,
-) -> Result<Vec<PreparedCatalog>, CoreError> {
-    #[cfg(test)]
-    hya_bundle_prepare::install_source_preparer();
-    let mut catalogs = Vec::new();
-    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
-        if !selection.is_enabled(identity) {
-            continue;
-        }
-        let Some(loaded) = hya_bundle::first_party_bundle_optional(identity)
-            .map_err(|error| CoreError::Invalid(error.to_string()))?
-        else {
-            continue;
-        };
-        if loaded.bundles().iter().any(composes_into_catalog) {
-            catalogs.push(loaded.clone());
-        }
-    }
-    Ok(catalogs)
-}
-
-/// Whether the runtime catalog composes anything of `bundle`: an agent, a
-/// tool, MCP, a hook, a runtime or process extension, a TUI extension, or a
-/// CLI contribution. A bundle of only skills and assets is content the host
-/// reads from its prepared document (`hya/core-skills`, `hya/core-commands`),
-/// so composing it too would register that content twice.
-pub(crate) fn composes_into_catalog(bundle: &Bundle) -> bool {
-    !bundle.agents().is_empty()
-        || !bundle.tools().is_empty()
-        || !bundle.mcp().is_empty()
-        || !bundle.hooks().is_empty()
-        || bundle.runtime().is_some()
-        || bundle.process.is_some()
-        || bundle.tui().is_some()
-        || !bundle.cli().is_empty()
-}
-
-/// Whether `lower` is shadowed by any higher-precedence bundle in `higher`:
-/// same identity id, same namespace, or a higher bundle declaring
-/// `overrides: <lower.id>`.
-pub(crate) fn is_shadowed_by<'a>(
-    lower: &Bundle,
-    higher: impl IntoIterator<Item = &'a Bundle>,
-) -> bool {
-    let id = lower.identity().id.as_str();
-    let namespace = lower.namespace();
-    higher.into_iter().any(|candidate| {
-        candidate.identity().id.as_str() == id
-            || candidate.namespace() == namespace
-            || candidate.overrides() == Some(id)
-    })
-}
-
-/// Active first-party and installed bundles after applying `selection`,
-/// registry `disabled` ids, `requires` satisfaction, and installed-over-
-/// first-party shadowing (same id, same namespace, or `overrides:`).
 pub(crate) struct ActiveBundles {
-    /// Enabled, present, non-disabled, unshadowed first-party catalogs in
-    /// [`hya_bundle::FIRST_PARTY_BUNDLES`] order.
-    pub(crate) first_party: Vec<(&'static str, &'static PreparedCatalog)>,
-    /// First-party bundle ids that are enabled in `selection`, present, and
-    /// not registry-disabled, but shadowed by an enabled, satisfied installed
-    /// bundle.
-    pub(crate) shadowed_first_party: BTreeSet<&'static str>,
     /// Enabled, satisfied installed catalogs in registry order.
     pub(crate) installed: Vec<PreparedCatalog>,
     /// Every readable installed catalog (enabled or disabled), for
@@ -108,8 +28,8 @@ pub(crate) struct ActiveBundles {
     pub(crate) unsatisfied: Unsatisfied,
 }
 
-/// Resolve the active first-party and installed bundle sets from the default
-/// bundle registry (skipped under `pure`).
+/// Resolve the active user-installed bundles from the default
+/// bundle registry (skipped with an empty selection or `pure`).
 pub(crate) async fn resolve_active_bundles(
     selection: &hya_bundle::BuiltinBundleSelection,
     pure: bool,
@@ -117,192 +37,102 @@ pub(crate) async fn resolve_active_bundles(
     resolve_active_bundles_at(selection, pure, &bundle_registry_path()).await
 }
 
-/// Resolve the active first-party and installed bundle sets from `registry_path`
-/// (skipped under `pure`).
+/// Resolve the active user-installed bundles from `registry_path`
+/// (skipped with an empty selection or `pure`).
 pub(crate) async fn resolve_active_bundles_at(
     selection: &hya_bundle::BuiltinBundleSelection,
     pure: bool,
     registry_path: &std::path::Path,
 ) -> anyhow::Result<ActiveBundles> {
-    let (all_installed, disabled, unreadable) = if pure || !registry_path.is_file() {
-        (Vec::new(), BTreeSet::new(), Vec::new())
-    } else {
-        let registry = BundleRegistry::connect(&registry_path.to_string_lossy())
-            .await
-            .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
-        let disabled = registry
-            .disabled_bundle_ids()
-            .await
-            .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
-        let snapshot = registry
-            .snapshot_with_catalogs()
-            .await
-            .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
-        let unreadable = snapshot
-            .unreadable
-            .into_iter()
-            .filter(|row| !disabled.contains(&row.bundle_id))
-            .map(|row| (row.bundle_id, row.error))
-            .collect();
-        let all_installed = snapshot
-            .bundles
-            .into_iter()
-            .map(|loaded| loaded.prepared)
-            .collect();
-        (all_installed, disabled, unreadable)
-    };
-    let mut resolved = resolve_active_bundles_from(selection, all_installed, disabled)?;
+    let (all_installed, disabled, unreadable) =
+        if pure || selection.is_bare() || !registry_path.is_file() {
+            (Vec::new(), BTreeSet::new(), Vec::new())
+        } else {
+            let registry = BundleRegistry::connect(&registry_path.to_string_lossy())
+                .await
+                .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
+            let disabled = registry
+                .disabled_bundle_ids()
+                .await
+                .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
+            let snapshot = registry
+                .snapshot_with_catalogs()
+                .await
+                .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
+            let unreadable = snapshot
+                .unreadable
+                .into_iter()
+                .filter(|row| !disabled.contains(&row.bundle_id))
+                .map(|row| (row.bundle_id, row.error))
+                .collect();
+            let all_installed = snapshot
+                .bundles
+                .into_iter()
+                .map(|loaded| loaded.prepared)
+                .collect();
+            (all_installed, disabled, unreadable)
+        };
+    let mut resolved = resolve_active_bundles_from(selection, all_installed, disabled);
     resolved.unreadable = unreadable;
     Ok(resolved)
 }
 
-/// Pure precedence/shadowing resolution over `selection`, `all_installed`, and
-/// `disabled`.
+/// Filter readable registry bundles by selection, disabled IDs, and prerequisites.
 pub(crate) fn resolve_active_bundles_from(
     selection: &hya_bundle::BuiltinBundleSelection,
     all_installed: Vec<PreparedCatalog>,
     disabled: BTreeSet<String>,
-) -> Result<ActiveBundles, BundleError> {
-    #[cfg(test)]
-    hya_bundle_prepare::install_source_preparer();
-    let mut candidate_first_party = Vec::new();
-    for &identity in hya_bundle::FIRST_PARTY_BUNDLES {
-        if !selection.is_enabled(identity) || disabled.contains(identity) {
-            continue;
-        }
-        if let Some(catalog) = hya_bundle::first_party_bundle_optional(identity)? {
-            candidate_first_party.push((identity, catalog));
-        }
-    }
-    let fp_bundles = candidate_first_party
+) -> ActiveBundles {
+    let enabled = all_installed
         .iter()
-        .map(|(_, catalog)| &catalog.bundles()[0])
-        .collect::<Vec<_>>();
-    let enabled_installed_refs = all_installed
-        .iter()
-        .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id))
-        .collect::<Vec<_>>();
-    let (kept_refs, unsatisfied) = retain_satisfied_with(&fp_bundles, enabled_installed_refs)?;
-    let kept_ids = kept_refs
-        .iter()
-        .map(|catalog| catalog.bundles()[0].identity().id.clone())
-        .collect::<BTreeSet<_>>();
-    let mut first_party = Vec::with_capacity(candidate_first_party.len());
-    let mut shadowed_first_party = BTreeSet::new();
-    let kept_bundles = kept_refs
-        .iter()
-        .map(|catalog| &catalog.bundles()[0])
-        .collect::<Vec<_>>();
-    for (identity, catalog) in candidate_first_party {
-        if is_shadowed_by(&catalog.bundles()[0], kept_bundles.iter().copied()) {
-            shadowed_first_party.insert(identity);
-        } else {
-            first_party.push((identity, catalog));
-        }
-    }
-    let installed = all_installed
-        .iter()
-        .filter(|catalog| kept_ids.contains(&catalog.bundles()[0].identity().id))
-        .cloned()
-        .collect::<Vec<_>>();
-    Ok(ActiveBundles {
-        first_party,
-        shadowed_first_party,
+        .filter(|catalog| {
+            let id = &catalog.bundles()[0].identity().id;
+            selection.is_enabled(id) && !disabled.contains(id)
+        })
+        .collect();
+    let (kept, unsatisfied) = retain_satisfied(enabled);
+    let installed = kept.into_iter().cloned().collect();
+    ActiveBundles {
         installed,
         all_installed,
         disabled,
         unreadable: Vec::new(),
         unsatisfied,
-    })
+    }
 }
 
-/// Tool ids every known bundle declares under `resources.tools`: each
-/// first-party manifest, enabled or not, and each of `installed` (every
-/// readable registry row, enabled or not). The engine reads them to judge a
-/// `resource_view.deny` of a tool this composition does not register.
+/// Tools declared by readable registry bundles, including disabled bundles.
 pub(crate) fn known_bundle_tools<'a>(
     installed: impl IntoIterator<Item = &'a PreparedCatalog>,
-) -> Result<BTreeSet<String>, CoreError> {
-    #[cfg(test)]
-    hya_bundle_prepare::install_source_preparer();
-    let mut first_party = Vec::new();
-    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
-        if let Some(catalog) = hya_bundle::first_party_bundle_optional(identity)
-            .map_err(|error| CoreError::Invalid(error.to_string()))?
-        {
-            first_party.push(catalog);
-        }
-    }
-    Ok(first_party
+) -> BTreeSet<String> {
+    installed
         .into_iter()
-        .chain(installed)
         .flat_map(PreparedCatalog::bundles)
         .flat_map(Bundle::tools)
         .map(|tool| tool.local_id.clone())
-        .collect())
+        .collect()
 }
 
 /// One `(bundle_id, warning)` per bundle left out for a missing prerequisite.
 pub(crate) type Unsatisfied = Vec<(String, String)>;
 
-/// Check the `requires` of a composed bundle set: every first-party bundle
-/// `selection` enables (catalog or not) plus the `third_party` (installed or
-/// project) catalogs, before shadowing. Returns the third-party catalogs whose
-/// prerequisites are met, in input order, and one `(bundle_id, warning)` per
-/// catalog left out.
-///
-/// # Errors
-/// [`BundleError::MissingPrerequisite`] when an enabled first-party bundle
-/// misses one (a configuration error), or a first-party load failure.
-pub(crate) fn retain_satisfied<'a>(
-    selection: &hya_bundle::BuiltinBundleSelection,
-    third_party: Vec<&'a PreparedCatalog>,
-) -> Result<(Vec<&'a PreparedCatalog>, Unsatisfied), BundleError> {
-    #[cfg(test)]
-    hya_bundle_prepare::install_source_preparer();
-    let mut first_party = Vec::new();
-    for identity in selection.enabled_identities() {
-        if let Some(catalog) = hya_bundle::first_party_bundle_optional(identity)? {
-            first_party.push(&catalog.bundles()[0]);
-        }
-    }
-    retain_satisfied_with(&first_party, third_party)
-}
-
-fn retain_satisfied_with<'a>(
-    first_party: &[&Bundle],
-    mut third_party: Vec<&'a PreparedCatalog>,
-) -> Result<(Vec<&'a PreparedCatalog>, Unsatisfied), BundleError> {
+/// Drop bundles with missing prerequisites until the remaining set is stable.
+pub(crate) fn retain_satisfied(
+    mut catalogs: Vec<&PreparedCatalog>,
+) -> (Vec<&PreparedCatalog>, Unsatisfied) {
     let mut warnings = Vec::new();
-    // Dropping a bundle can unsatisfy another, so repeat until none is dropped.
     loop {
-        let third_party_bundles = third_party
-            .iter()
-            .map(|catalog| &catalog.bundles()[0])
-            .collect::<Vec<_>>();
-        let first_party = first_party
+        let present = catalogs
             .iter()
             .copied()
-            .filter(|bundle| !is_shadowed_by(bundle, third_party_bundles.iter().copied()))
-            .collect::<Vec<_>>();
-        let present = first_party
-            .iter()
-            .map(|bundle| bundle.identity().id.as_str())
-            .chain(
-                third_party_bundles
-                    .iter()
-                    .flat_map(|bundle| [Some(bundle.identity().id.as_str()), bundle.overrides()])
-                    .flatten(),
-            )
+            .flat_map(|catalog| {
+                let bundle = &catalog.bundles()[0];
+                [Some(bundle.identity().id.as_str()), bundle.overrides()]
+            })
+            .flatten()
             .collect::<BTreeSet<_>>();
-        if let Some((bundle_id, requires)) = missing_prerequisites(&first_party, &present).first() {
-            return Err(BundleError::MissingPrerequisite {
-                bundle_id: (*bundle_id).to_string(),
-                requires: (*requires).to_string(),
-            });
-        }
-        let before = third_party.len();
-        third_party.retain(|catalog| {
+        let before = catalogs.len();
+        catalogs.retain(|catalog| {
             let missing = missing_prerequisites(&[&catalog.bundles()[0]], &present);
             let Some((bundle_id, requires)) = missing.first() else {
                 return true;
@@ -315,8 +145,8 @@ fn retain_satisfied_with<'a>(
             ));
             false
         });
-        if third_party.len() == before {
-            return Ok((third_party, warnings));
+        if catalogs.len() == before {
+            return (catalogs, warnings);
         }
     }
 }
@@ -441,7 +271,7 @@ impl SourceCacheState {
     }
 }
 
-/// Installed and first-party catalogs of the last base publication; scope
+/// Installed catalogs of the last base publication; scope
 /// overlays compose their project bundles on top of these.
 pub(crate) struct BaseCatalogs {
     /// Advances with every base publication (0 = never published).
@@ -450,8 +280,6 @@ pub(crate) struct BaseCatalogs {
     pub(crate) installed: Vec<Arc<PreparedCatalog>>,
     /// Bundle ids disabled in every scope.
     pub(crate) disabled: BTreeSet<String>,
-    /// Every first-party catalog, before any shadowing.
-    pub(crate) first_party: Vec<Arc<PreparedCatalog>>,
     /// Rows skipped at the last publication, also reported by explicit refresh.
     unreadable_errors: Vec<(String, String)>,
 }
@@ -472,18 +300,15 @@ impl Composition {
     }
 }
 
-/// Compose project, installed, and first-party catalogs with the shadowing
-/// rules and prepare (or reuse from `cache`) each bundle's runtime source.
+/// Compose project and installed catalogs and prepare (or reuse from `cache`) each bundle's runtime source.
 ///
 /// Project bundles win: an installed row is skipped when a project bundle
-/// claims the same identity id OR the same namespace. A first-party bundle is
-/// skipped when any installed or project bundle claims its id or namespace.
+/// claims the same identity or namespace.
 /// Newly prepared sources are returned, not cached: the caller commits them
 /// only after a successful publication.
 pub(crate) async fn compose(
     project: &[&PreparedCatalog],
     installed: &[&PreparedCatalog],
-    first_party: &[&PreparedCatalog],
     disabled: &BTreeSet<String>,
     resolver: &BundleConfigResolver,
     cache: &SourceCache,
@@ -527,21 +352,6 @@ pub(crate) async fn compose(
             .first()
             .is_some_and(|bundle| !disabled.contains(&bundle.identity().id))
     }));
-    let higher_bundles = prepared_catalog_refs
-        .iter()
-        .filter_map(|catalog| catalog.bundles().first())
-        .collect::<Vec<_>>();
-    let first_party = first_party
-        .iter()
-        .copied()
-        .filter(|catalog| {
-            catalog.bundles().first().is_some_and(|bundle| {
-                !disabled.contains(&bundle.identity().id)
-                    && !is_shadowed_by(bundle, higher_bundles.iter().copied())
-            })
-        })
-        .collect::<Vec<_>>();
-    prepared_catalog_refs.extend(first_party);
     let bundles = Arc::new(
         BundleCatalog::from_verified_catalogs(&prepared_catalog_refs).map_err(CoreError::bundle)?,
     );
@@ -614,8 +424,7 @@ pub(crate) async fn compose(
 
 /// Lazily publishes installed Bundle catalog changes at root binding boundaries.
 ///
-/// This is the base tier every scope shares: installed registry bundles plus
-/// the first-party bundles. Project bundles are per registered Project and
+/// This is the base tier every scope shares. Project bundles are per registered Project and
 /// compose on top of it in [`crate::ProjectScopeRefresh`].
 pub struct InstalledBundleRefresh {
     io_tasks: Option<tokio_util::task::TaskTracker>,
@@ -653,7 +462,6 @@ impl InstalledBundleRefresh {
                 revision: 0,
                 installed: Vec::new(),
                 disabled: BTreeSet::new(),
-                first_party: Vec::new(),
                 unreadable_errors: Vec::new(),
             })),
             host_reads: None,
@@ -677,14 +485,14 @@ impl InstalledBundleRefresh {
         self
     }
 
-    /// Filter first-party built-in bundles according to `config.yaml` `bundles.builtin`.
+    /// Filter installed bundles according to `config.yaml` `bundles.builtin`.
     #[must_use]
     pub fn with_builtin_selection(mut self, selection: hya_bundle::BuiltinBundleSelection) -> Self {
         self.builtin_selection = selection;
         self
     }
 
-    /// Active built-in bundle selection governing first-party bundle loading.
+    /// Runtime selection governing installed bundle loading.
     pub(crate) fn builtin_selection(&self) -> &hya_bundle::BuiltinBundleSelection {
         &self.builtin_selection
     }
@@ -722,7 +530,7 @@ impl InstalledBundleRefresh {
             .collect()
     }
 
-    /// Installed and first-party catalogs of the last base publication.
+    /// Installed catalogs of the last base publication.
     pub(crate) fn base_catalogs(&self) -> Arc<BaseCatalogs> {
         Arc::clone(
             &self
@@ -760,10 +568,11 @@ impl InstalledBundleRefresh {
     ) -> Result<bool, CoreError> {
         let config_resolver = BundleConfigResolver::new(self.config_file.clone(), BTreeMap::new());
         let mut watched_configs = self.watched_configs.lock().await;
-        let registry_generation = if self.registry.get().is_none()
-            && !self.registry_path.try_exists().map_err(|error| {
-                CoreError::Invalid(format!("inspect installed Bundle registry path: {error}"))
-            })? {
+        let registry_generation = if self.builtin_selection.is_bare()
+            || self.registry.get().is_none()
+                && !self.registry_path.try_exists().map_err(|error| {
+                    CoreError::Invalid(format!("inspect installed Bundle registry path: {error}"))
+                })? {
             None
         } else {
             let path = self.registry_path.to_str().ok_or_else(|| {
@@ -819,11 +628,7 @@ impl InstalledBundleRefresh {
             .flat_map(|snapshot| snapshot.bundles)
             .map(|loaded| Arc::new(loaded.prepared))
             .collect::<Vec<_>>();
-        let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref))?;
-        let first_party = first_party_catalogs_for(&self.builtin_selection)?
-            .into_iter()
-            .map(Arc::new)
-            .collect::<Vec<_>>();
+        let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
         let previous = self.base_catalogs();
         let mut errors = unreadable_errors;
         let mut published = Vec::new();
@@ -832,7 +637,7 @@ impl InstalledBundleRefresh {
         for catalog in installed {
             let bundle = &catalog.bundles()[0];
             let id = &bundle.identity().id;
-            if disabled.contains(id) {
+            if disabled.contains(id) || !self.builtin_selection.is_enabled(id) {
                 published.push(catalog);
                 continue;
             }
@@ -851,7 +656,6 @@ impl InstalledBundleRefresh {
             match compose(
                 &[],
                 &[catalog.as_ref()],
-                &[],
                 &disabled,
                 &config_resolver,
                 &self.sources,
@@ -885,48 +689,21 @@ impl InstalledBundleRefresh {
         let enabled = installed
             .iter()
             .map(Arc::as_ref)
-            .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id))
+            .filter(|catalog| {
+                let id = &catalog.bundles()[0].identity().id;
+                self.builtin_selection.is_enabled(id) && !disabled.contains(id)
+            })
             .collect::<Vec<_>>();
-        let (enabled, unsatisfied) =
-            retain_satisfied(&self.builtin_selection, enabled).map_err(CoreError::bundle)?;
+        let (enabled, unsatisfied) = retain_satisfied(enabled);
         sources.retain(|(id, _), _| {
             enabled
                 .iter()
                 .any(|catalog| catalog.bundles()[0].identity().id == *id)
         });
         errors.extend(unsatisfied);
-        let enabled_bundles = enabled
-            .iter()
-            .map(|catalog| &catalog.bundles()[0])
-            .collect::<Vec<_>>();
-        let first_party_refs = first_party
-            .iter()
-            .filter(|catalog| {
-                !is_shadowed_by(&catalog.bundles()[0], enabled_bundles.iter().copied())
-            })
-            .map(Arc::as_ref)
-            .collect::<Vec<_>>();
-        let first = compose(
-            &[],
-            &[],
-            &first_party_refs,
-            &disabled,
-            &config_resolver,
-            &self.sources,
-            self.host_reads.as_ref(),
-        )
-        .await?;
-        sources.extend(first.sources);
-        watched.extend(first.watched);
-        let mut catalogs = enabled;
-        catalogs.extend(
-            first_party_refs
-                .into_iter()
-                .filter(|catalog| !disabled.contains(&catalog.bundles()[0].identity().id)),
-        );
         let composition = Composition {
             bundles: Arc::new(
-                BundleCatalog::from_verified_catalogs(&catalogs).map_err(CoreError::bundle)?,
+                BundleCatalog::from_verified_catalogs(&enabled).map_err(CoreError::bundle)?,
             ),
             sources,
             watched,
@@ -955,7 +732,6 @@ impl InstalledBundleRefresh {
                 revision: base.revision + 1,
                 installed,
                 disabled,
-                first_party,
                 unreadable_errors: errors.clone(),
             });
         }
@@ -971,53 +747,6 @@ impl InstalledBundleRefresh {
             Err(CoreError::BundleRefresh(errors))
         }
     }
-}
-
-/// Adapt every prepared bundle Skill through the shared contribution seam and
-/// attach the bundle's declared schema extensions as scheme claims.
-pub(crate) fn static_bundle_skill_sources(
-    catalog: &BundleCatalog,
-    schema_rows: &[PreparedBundleSchemas],
-) -> Result<Vec<RuntimeSource>, CoreError> {
-    let mut sources = Vec::new();
-    for bundle in catalog.bundles() {
-        let resources = bundle.skills();
-        let bundle_id = bundle.identity().id.as_str();
-        let schemas = schema_rows
-            .iter()
-            .find(|row| row.bundle_id == bundle_id)
-            .map(|row| row.schemas.as_slice())
-            .unwrap_or_default();
-        if resources.is_empty() && schemas.is_empty() {
-            continue;
-        }
-        let contributions = PluginContributionSet {
-            skills: resources
-                .iter()
-                .map(|resource| SkillContribution {
-                    id: resource.local_id.clone(),
-                    content: resource.content.clone(),
-                    digest: resource.digest.clone(),
-                })
-                .collect(),
-            ..PluginContributionSet::default()
-        };
-        let claims = bundle_schema_claims(bundle_id, schemas, bundle.tools()).map_err(|error| {
-            CoreError::Invalid(format!(
-                "resolve scheme claims for bundle `{bundle_id}`: {error}"
-            ))
-        })?;
-        let source = prepared_static_bundle_source(bundle_id, resources, &contributions).map_err(
-            |error| {
-                CoreError::Invalid(format!(
-                    "prepare static Skills for bundle `{}`: {error}",
-                    bundle.identity().id
-                ))
-            },
-        )?;
-        sources.push(source.with_schemas(claims).into_runtime_source());
-    }
-    Ok(sources)
 }
 
 #[async_trait]
@@ -1069,37 +798,13 @@ mod tests {
     }
 
     #[test]
-    fn a_first_party_bundle_missing_a_prerequisite_is_a_configuration_error() {
-        let channels = catalog("acme/channels", "");
-        let agents = catalog("acme/agents", "requires: [acme/channels]\n");
-        let first_party = [&agents.bundles()[0]];
-        assert_eq!(
-            retain_satisfied_with(&first_party, Vec::new()).unwrap_err(),
-            BundleError::MissingPrerequisite {
-                bundle_id: "acme/agents".into(),
-                requires: "acme/channels".into(),
-            }
-        );
-        let message = retain_satisfied_with(&first_party, Vec::new())
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("`acme/channels`"), "{message}");
-        // An installed or project bundle may supply it.
-        let (kept, warnings) = retain_satisfied_with(&first_party, vec![&channels]).unwrap();
-        assert_eq!(ids(&kept), ["acme/channels"]);
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
     fn third_party_bundles_missing_a_prerequisite_are_dropped_to_a_fixpoint() {
         let base = catalog("acme/base", "");
         let top = catalog("acme/top", "requires: [acme/middle]\n");
         let middle = catalog("acme/middle", "requires: [acme/absent]\n");
         let ok = catalog("acme/ok", "requires: [acme/base]\n");
-        let first_party = [&base.bundles()[0]];
-        let (kept, warnings) =
-            retain_satisfied_with(&first_party, vec![&top, &ok, &middle]).unwrap();
-        assert_eq!(ids(&kept), ["acme/ok"]);
+        let (kept, warnings) = retain_satisfied(vec![&top, &ok, &middle, &base]);
+        assert_eq!(ids(&kept), ["acme/ok", "acme/base"]);
         assert_eq!(
             warnings
                 .iter()
@@ -1111,32 +816,11 @@ mod tests {
     }
 
     #[test]
-    fn overriders_satisfy_their_target_and_a_dropped_one_keeps_it() {
-        let target = catalog("acme/target", "");
+    fn overriders_satisfy_their_target() {
         let user = catalog("acme/user", "requires: [acme/target]\n");
         let replacement = catalog("acme/replacement", "overrides: acme/target\n");
-        let broken = catalog(
-            "acme/broken",
-            "overrides: acme/target\nrequires: [acme/absent]\n",
-        );
-        // The target is not enabled; its overrider stands in for it.
-        let (kept, _) = retain_satisfied_with(&[&user.bundles()[0]], vec![&replacement]).unwrap();
-        assert_eq!(ids(&kept), ["acme/replacement"]);
-        // A dropped overrider leaves the first-party target in the set.
-        let first_party = [&target.bundles()[0], &user.bundles()[0]];
-        let (kept, warnings) = retain_satisfied_with(&first_party, vec![&broken]).unwrap();
-        assert!(kept.is_empty());
-        assert_eq!(warnings[0].0, "acme/broken");
-    }
-
-    #[test]
-    fn every_builtin_selection_endpoint_satisfies_its_own_prerequisites() {
-        for selection in [
-            hya_bundle::BuiltinBundleSelection::full(),
-            hya_bundle::BuiltinBundleSelection::bare(),
-        ] {
-            let (kept, warnings) = retain_satisfied(&selection, Vec::new()).unwrap();
-            assert!(kept.is_empty() && warnings.is_empty());
-        }
+        let (kept, warnings) = retain_satisfied(vec![&user, &replacement]);
+        assert_eq!(ids(&kept), ["acme/user", "acme/replacement"]);
+        assert!(warnings.is_empty());
     }
 }

@@ -752,9 +752,7 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
 }
 
 fn bare_kinds() -> std::sync::Arc<ProviderKinds> {
-    std::sync::Arc::new(
-        crate::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::bare()).unwrap(),
-    )
+    std::sync::Arc::new(hya_provider::ProviderKinds::core())
 }
 
 const MIXED_KINDS: &str = "schema_version: 2\ndefault_model: local/qwen\nproviders:\n  claude:\n    kind: anthropic\n    base_url: https://anthropic.example.test/v1\n    api_key: k\n    models: [sonnet]\n  codex:\n    kind: openai\n    base_url: https://codex.example.test/v1\n    models: [m]\n  local:\n    kind: openai\n    base_url: https://local.example.test/v1\n    api_key: k\n    models: [qwen]\n";
@@ -788,7 +786,7 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
         .unwrap();
     assert_eq!(
         reason,
-        "provider claude: kind `anthropic` is not provided by any enabled bundle (enabled kinds: openai, openai-compatible, openai-completion; provider bundles not loaded: hya/provider-anthropic (disabled), hya/provider-google (disabled), hya/provider-openai (disabled), hya/provider-grok (disabled))"
+        "provider claude: kind `anthropic` is not provided by any enabled bundle (enabled kinds: openai, openai-compatible, openai-completion)"
     );
 
     let resolved = resolve(parse().unwrap().unwrap(), &bare_kinds())

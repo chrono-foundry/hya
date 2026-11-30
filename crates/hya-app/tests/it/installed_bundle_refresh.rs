@@ -66,58 +66,12 @@ async fn install(
         .unwrap()
 }
 
-/// The runtime catalog composes every enabled first-party bundle in
-/// `FIRST_PARTY_BUNDLES` order, except a bundle of only skills and assets
-/// (`hya/core-skills`, `hya/core-commands`), whose content the host reads from
 /// its prepared document instead.
-#[test]
-fn first_party_catalog_set_is_every_enabled_bundle_with_runtime_content() {
-    hya_bundle_prepare::install_source_preparer();
-    let ids = |selection: &hya_bundle::BuiltinBundleSelection| {
-        hya_app::first_party_catalogs_for(selection)
-            .unwrap()
-            .iter()
-            .map(|catalog| catalog.bundles()[0].identity().id.clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        ids(&hya_bundle::BuiltinBundleSelection::full()),
-        [
-            "hya/hashline",
-            "hya/coding-extras",
-            "hya/multi-agent",
-            "hya/network",
-            "hya/core-agents",
-            "hya/agent-channels",
-            "hya/goal",
-            "hya/loop",
-            "hya/workflow",
-            "hya/plan",
-            "hya/basic-tui-components",
-            "hya/compaction",
-            "hya/workspace-files",
-            "hya/session-title",
-            "hya/provider-anthropic",
-            "hya/provider-google",
-            "hya/provider-openai",
-            "hya/provider-grok",
-            "hya/direct-shell",
-        ]
-    );
-    assert!(ids(&hya_bundle::BuiltinBundleSelection::bare()).is_empty());
-    let without_network = hya_bundle::BuiltinBundleSelection {
-        disable: vec!["hya/network".to_owned()],
-        ..hya_bundle::BuiltinBundleSelection::full()
-    };
-    assert!(!ids(&without_network).iter().any(|id| id == "hya/network"));
-}
-
 #[tokio::test]
 async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     hya_bundle_prepare::install_source_preparer();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-            .unwrap(),
+        hya_app::bare_tool_registry(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let registry_path = temp_path("catalog-registry.db");
@@ -139,7 +93,11 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
 
     let old_binding = engine.bind_runtime(&workdir).unwrap();
     let old_gen = old_binding.generation();
-    assert!(old_binding.resolve_agent("hya-task").is_some());
+    assert!(
+        old_binding
+            .resolve_agent(hya_engine::BARE_AGENT_ID)
+            .is_some()
+    );
     assert!(old_binding.resolve_agent("installed-agent").is_none());
 
     // Install Agent+Skill bundle, WorkflowBundle, and Schema bundle.
@@ -260,67 +218,6 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
 }
 
 #[tokio::test]
-async fn installed_goal_loop_override_uninstall_restores_first_party_prompt() {
-    hya_bundle_prepare::install_source_preparer();
-    let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-            .unwrap(),
-        hya_app::builtin_agent_catalog().unwrap(),
-    ));
-    let registry_path = temp_path("goal-loop-registry.db");
-    let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
-        .await
-        .unwrap();
-    let refresh = hya_app::InstalledBundleRefresh::new(registry_path);
-    refresh.refresh_if_changed(&runtime).await.unwrap();
-    let workdir = temp_path("goal-loop-workdir");
-    std::fs::create_dir_all(&workdir).unwrap();
-    let binding = runtime.bind_turn(&workdir).unwrap();
-    let builtin_prompt = binding
-        .bundle_skill_content("hya/goal", "evaluator-prompt")
-        .unwrap();
-    assert!(!builtin_prompt.contains("OVERRIDE_EVALUATOR_PROMPT"));
-
-    install(
-        &registry,
-        BundleSource::new(
-            "goal-override",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: test }\nnamespace: goal\nresources:\n  skills: [{ id: evaluator-prompt, path: evaluator.md }]\n",
-                ),
-                SourceFile::new(
-                    "evaluator.md",
-                    "---\nname: evaluator-prompt\ndescription: override\n---\nOVERRIDE_EVALUATOR_PROMPT\n",
-                ),
-            ],
-        ),
-        0x77,
-    )
-    .await;
-    refresh.refresh_if_changed(&runtime).await.unwrap();
-    assert!(
-        runtime
-            .bind_turn(&workdir)
-            .unwrap()
-            .bundle_skill_content("hya/goal", "evaluator-prompt")
-            .unwrap()
-            .contains("OVERRIDE_EVALUATOR_PROMPT")
-    );
-
-    registry.uninstall("hya/goal").await.unwrap();
-    refresh.refresh_if_changed(&runtime).await.unwrap();
-    assert_eq!(
-        runtime
-            .bind_turn(&workdir)
-            .unwrap()
-            .bundle_skill_content("hya/goal", "evaluator-prompt"),
-        Some(builtin_prompt)
-    );
-}
-
-#[tokio::test]
 async fn process_tools_and_retained_hooks_survive_uninstall() {
     hya_bundle_prepare::install_source_preparer();
     let root = temp_path("process-root");
@@ -330,8 +227,7 @@ async fn process_tools_and_retained_hooks_survive_uninstall() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-            .unwrap(),
+        hya_app::bare_tool_registry(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let refresh = hya_app::InstalledBundleRefresh::new(registry_path);
@@ -370,7 +266,7 @@ for line in sys.stdin:
     refresh.refresh_if_changed(&runtime).await.unwrap();
     let old = runtime.bind_turn(&root).unwrap();
     assert!(old.resolve_tool("process-fixture__echo").is_some());
-    let retained_hooks = old.bundle_hooks_for_agent("hya-main");
+    let retained_hooks = old.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID);
     assert_eq!(retained_hooks.len(), 1);
 
     registry.uninstall("acme/process-fixture").await.unwrap();
@@ -409,8 +305,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-            .unwrap(),
+        hya_app::bare_tool_registry(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let refresh = hya_app::InstalledBundleRefresh::new(registry_path.clone());
@@ -550,8 +445,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     conn.close().await.unwrap();
 
     let rt2 = RuntimeRegistry::new(
-        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-            .unwrap(),
+        hya_app::bare_tool_registry(),
         hya_app::builtin_agent_catalog().unwrap(),
     );
     let rf2 = hya_app::InstalledBundleRefresh::new(old_reg_path);
@@ -561,7 +455,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
         "{err}"
     );
     let binding = rt2.bind_turn(&std::env::temp_dir()).unwrap();
-    assert!(binding.resolve_agent("hya-goal-guide").is_some());
+    assert!(binding.resolve_agent(hya_engine::BARE_AGENT_ID).is_some());
     assert!(binding.resolve_agent("old-fmt-agent").is_none());
     assert!(!rf2.refresh_if_changed(&rt2).await.unwrap());
 }
@@ -576,8 +470,7 @@ async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
         .await
         .unwrap();
     let runtime = Arc::new(RuntimeRegistry::new(
-        hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-            .unwrap(),
+        hya_app::bare_tool_registry(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
     let config_file = root.join("config-home/hya/config.yaml");

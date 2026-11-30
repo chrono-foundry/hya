@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::fixture_catalogs;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,8 +52,7 @@ async fn state() -> AppState {
 fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
     hya_bundle_prepare::install_source_preparer();
     // `hya/core-agents` provides the default `hya-main` agent.
-    let core_agents =
-        hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
+    let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let catalog = BundleCatalog::from_prepared(core_agents.bundles()).expect("sdk test catalog");
     let catalog = hya_engine::AgentCatalog::new(Arc::new(catalog)).expect("sdk agent catalog");
     Arc::new(RuntimeRegistry::from_snapshot(

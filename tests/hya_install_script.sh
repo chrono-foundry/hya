@@ -176,7 +176,7 @@ grep -q riscv64gc-unknown-linux-gnu <<<"$out" || fail 'unknown target error omit
 
 : >"$profile_log"
 out="$(HYA_PROFILE=providers install_into "$scratch/bare" --bare 2>&1)" || fail "bare install failed: $out"
-[[ ! -e "$scratch/bare/bundles/hya-coding-extras.hyabundle" ]] || fail 'bare installed an archive bundle'
+[[ ! -e "$scratch/bare/bundles" ]] || fail 'bare created a bundles directory'
 out="$(HYA_BARE=1 install_into "$scratch/bare-env" 2>&1)" || fail "HYA_BARE install failed: $out"
 out="$(HYA_INSTALL_SKIP_PROFILE=1 install_into "$scratch/update" 2>&1)" || fail "update install failed: $out"
 [[ -f "$scratch/update/bundles/hya-coding-extras.hyabundle" ]] || fail 'update lost archive bundle'
@@ -193,10 +193,18 @@ out="$(HYA_PROFILE=providers HYA_REGISTRY_URL=file:///other HYA_BARE=1 \
 assert_profile "$scratch/profile-flags" minimal --registry file:///mirror
 
 make_release 9.9.6 9.9.6 0 9.9.6 0 1
-out="$(install_into "$scratch/slim" --version 9.9.6 --profile=tui --registry='file:///my mirror' 2>&1)" ||
+(
+  cd "$releases/download/v9.9.6"
+  sdk="hya-abi-sdk-v2-123456789abcdef0-$target.tar.gz"
+  printf 'sdk\n' >"$sdk"
+  sha256 "./$sdk" >>SHA256SUMS
+)
+publish_latest 9.9.6
+out="$(install_into "$scratch/slim" --profile=tui --registry='file:///my mirror' 2>&1)" ||
   fail "slim archive install failed: $out"
 assert_profile "$scratch/slim" tui --registry 'file:///my mirror'
 [[ "$("$scratch/slim/bin/hya" --version)" == 'hya 9.9.6' ]] || fail 'slim archive version mismatch'
+[[ ! -e "$scratch/slim/bundles" ]] || fail 'slim install created a bundles directory'
 
 make_release 9.9.7 0.0.1 0 9.9.7 0 1
 : >"$profile_log"

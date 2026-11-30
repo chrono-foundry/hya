@@ -27,7 +27,7 @@ use hya_tool::rewrite::{CompactionHooks, ModelHost, RewriteCtx, SessionLog, Tran
 use hya_tool::{
     AgentDef, PermissionPlane, PermissionRules, SkillCatalogEntry, ToolCtx, ToolRegistry,
 };
-use hya_tool_loader::{LoadError, load_native_bundles, load_v2, load_v2_from_path};
+use hya_tool_loader::{LoadError, load_v2, load_v2_from_path};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -841,15 +841,6 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
         .ok_or("expected DisabledOrMissing error for absent bundle")?;
     assert!(matches!(missing_err, AbiError::DisabledOrMissing { .. }));
 
-    // An id that is no first-party native bundle fails to load, cleanly.
-    let unknown_err =
-        load_native_bundles(&ToolRegistry::default(), &["hya/unknown-family"], runtime)
-            .err()
-            .ok_or("expected a load error for an unknown bundle")?;
-    assert!(
-        unknown_err.to_string().contains("load hya/unknown-family"),
-        "{unknown_err}"
-    );
     Ok(())
 }
 
@@ -858,11 +849,16 @@ fn a_missing_or_unknown_bundle_fails_to_load_cleanly() -> Result<(), Box<dyn std
 fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "HYA_TEST_MISSING_NATIVE_LIBRARY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        hya_bundle_prepare::install_source_preparer();
-        // The host's startup load path (`hya-app` runtime) for an enabled bundle.
-        let Err(error) = hya_tool_loader::load_native_bundles(
+        let bundle = hya_bundle_prepare::prepare_package(hya_bundle::BundleSource::new(
+            "missing-library",
+            vec![hya_bundle::SourceFile::new(
+                "bundle.yaml",
+                "kind: Bundle\nschema_version: 2\nidentity: { id: hya/fixture-missing, version: 1.0.0, publisher: fixture }\n",
+            )],
+        ))?;
+        let Err(error) = hya_tool_loader::load_native_bundle(
             &ToolRegistry::default(),
-            &["hya/compaction"],
+            &bundle.bundles()[0],
             Arc::new(hya_tool_loader::MinimalHostRuntime::empty()),
         ) else {
             panic!("startup must return a bundle load error");
@@ -872,7 +868,7 @@ fn missing_native_bundle_library_fails_startup_load() -> Result<(), Box<dyn std:
             matches!(
                 &error,
                 LoadError::Library { bundle, error: AbiError::DisabledOrMissing { .. } }
-                    if bundle == "hya/compaction"
+                    if bundle == "hya/fixture-missing"
             ),
             "{error}"
         );

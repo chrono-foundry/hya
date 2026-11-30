@@ -44,7 +44,7 @@ curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
 | `providers` | Anthropic, Google, OpenAI, and Grok providers |
 | `tui` | Basic TUI components and the agents, skills, and commands presets |
 
-The registry's distribution profile, such as `/v1/profiles/default.json`, names the bundles to install. With Config v3, the runtime profile at `~/.config/hya/profiles/default.toml` configures which installed bundles are enabled and how bundles and models behave when Hya runs. The installer uses the distribution profile to populate the installed bundle registry without editing the runtime profile.
+The registry's distribution profile, such as `/v1/profiles/default.json`, names the bundles to install. The installer populates the registry. Use `hya bundle enable`, `hya bundle disable`, or `bundles.builtin` in `config.yaml` to choose which installed bundles run.
 
 If installing a profile fails, the verified core remains in place. Run the retry command printed by the installer once the registry is reachable. Use `--force` if you rerun the installer for a core version that is already installed.
 
@@ -144,6 +144,13 @@ hya update
 
 `hya update` checks the download's SHA-256 checksum before swapping any files. If anything goes wrong during the update, it rolls back automatically so you are never left with a broken install. If Hya's background server is already running, `hya update` restarts it cleanly and reconnects your open chats.
 
+If you are updating from a release with bundles under its installation
+prefix, add the official profile to the user registry once:
+
+```sh
+hya bundle install --profile default -y
+```
+
 ### Pin a specific version or install location
 
 ```sh
@@ -175,6 +182,7 @@ Clone the repository and run the source installer:
 git clone https://github.com/chrono-foundry/hya.git
 cd hya
 ./install.sh --prefix "$HOME/.local"
+"$HOME/.local/bin/hya" bundle install --profile default -y
 ```
 
 ---

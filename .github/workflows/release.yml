@@ -72,11 +72,6 @@ jobs:
           curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.2"
           test "$("$HOME/.bun/bin/bun" --version)" = "1.4.2"
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
-      - name: Install 7-Zip for package smoke test
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then brew install p7zip; else sudo apt-get update && sudo apt-get install -y p7zip-full; fi
       - name: Install pinned Rust toolchain and release target
         run: rustup target add "$TARGET"
       - id: cache
@@ -104,8 +99,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked -p hya-backend -p hya-migration --bins --target "$TARGET"
-          cargo build --release --locked -p hya-multi-agent --lib --target "$TARGET"
-          cargo build --release --locked -p hya-hashline -p hya-coding-extras -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell --lib --target "$TARGET"
           cargo build --locked -p xtask --target "$TARGET"
       - name: Package unified release asset
         if: github.ref_type == 'tag'
@@ -115,15 +108,17 @@ jobs:
           set -euo pipefail
           export COPYFILE_DISABLE=1
           package_dir="hya-${VERSION}-${TARGET}"
-          rm -rf dist
+          rm -rf dist dist-sdk
           cargo run --locked -p xtask --target "$TARGET" -- stage-release \
-            --target "$TARGET" --version "$VERSION" --library-dir "target/$TARGET/release" \
-            --package-root "dist/$package_dir" --assets dist
-          cargo run --locked -p xtask --target "$TARGET" -- package-abi-sdk --out dist
-          mv dist/abi-manifest.json "dist/abi-manifest-$TARGET.json"
+            --bin-dir "target/$TARGET/release" \
+            --package-root "dist/$package_dir"
+          cargo run --locked -p xtask --target "$TARGET" -- package-abi-sdk --out dist-sdk
+          sdk=$(find dist-sdk -maxdepth 1 -name "hya-abi-sdk-*.tar.gz" -print)
+          mv "$sdk" "dist/$(basename "${sdk%.tar.gz}")-$TARGET.tar.gz"
+          mv dist-sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
           archive="$package_dir.tar.gz"
           tar -czf "dist/$archive" -C dist "$package_dir"
-          (cd dist && shasum -a 256 ./*.tar.gz ./*.hyabundle "./abi-manifest-$TARGET.json" > "SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 ./*.tar.gz "./abi-manifest-$TARGET.json" > "SHA256SUMS-$TARGET")
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
       - name: Smoke test unified package
         if: github.ref_type == 'tag'
@@ -135,6 +130,7 @@ jobs:
           scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
           tar -xzf "dist/$archive" -C "$scratch"
           listing="$scratch/listing"; tar -tzf "dist/$archive" > "$listing"
+          test ! -d "$scratch/$package_dir/bundles"
           grep -Fx "$package_dir/bin/hya" "$listing"
           grep -Fx "$package_dir/bin/hya-migration" "$listing"
           grep -Fx "$package_dir/lib/hya/bin/bun" "$listing"
@@ -163,7 +159,8 @@ jobs:
           HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
             XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
             HYA_RELEASES_URL="file://$releases" \
-            sh scripts/hya-install.sh --prefix "$installed"
+            sh scripts/hya-install.sh --bare --prefix "$installed"
+          test ! -d "$installed/bundles"
           test "$("$installed/bin/hya" --version)" = "hya $VERSION"
           test "$("$installed/bin/hya-migration" --version)" = "hya-migration $VERSION"
           HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
@@ -177,7 +174,6 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
-            dist/*.hyabundle
             dist/abi-manifest-*.json
             dist/SHA256SUMS-*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -186,7 +182,6 @@ jobs:
           name: release-assets-${{ matrix.target }}
           path: |
             dist/*.tar.gz
-            dist/*.hyabundle
             dist/abi-manifest-*.json
             dist/SHA256SUMS-*
           if-no-files-found: error
@@ -218,7 +213,7 @@ jobs:
           for directory in artifacts/release-assets-*; do
             targets=$((targets + 1))
             (cd "$directory" && shasum -a 256 -c SHA256SUMS-*)
-            for asset in "$directory"/*.tar.gz "$directory"/*.hyabundle "$directory"/abi-manifest-*.json; do
+            for asset in "$directory"/*.tar.gz "$directory"/abi-manifest-*.json; do
               name="$(basename "$asset")"
               if [[ -e "dist/$name" ]]; then
                 cmp "$asset" "dist/$name"
@@ -228,7 +223,7 @@ jobs:
             done
           done
           test "$targets" -eq 3
-          (cd dist && shasum -a 256 ./*.tar.gz ./*.hyabundle ./abi-manifest-*.json > SHA256SUMS)
+          (cd dist && shasum -a 256 ./*.tar.gz ./abi-manifest-*.json > SHA256SUMS)
           (cd dist && shasum -a 256 -c SHA256SUMS)
           cp CHANGELOG.md RELEASE_NOTES.md
           printf "\n\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" \
@@ -243,3 +238,23 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/*
           fail_on_unmatched_files: true
+
+  notify-bundles-abi:
+    name: notify official bundle repository
+    runs-on: ubuntu-22.04
+    needs: release
+    if: github.ref_type == 'tag'
+    steps:
+      - name: Dispatch the published ABI
+        env:
+          GH_TOKEN: ${{ secrets.HYA_BUNDLES_DISPATCH_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            exit 0
+          fi
+          gh api --method POST repos/chrono-foundry/hya-bundles/dispatches \
+            -f event_type=hya-abi-changed \
+            -f "client_payload[hya_version]=${GITHUB_REF_NAME#v}" \
+            -f "client_payload[release_tag]=$GITHUB_REF_NAME"

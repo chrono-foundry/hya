@@ -250,23 +250,6 @@ fn host_handle() -> Result<tokio::runtime::Handle, ToolError> {
     })
 }
 
-#[cfg(unix)]
-fn native_package_directory(parent: &std::path::Path) -> std::path::PathBuf {
-    let root = match parent.file_name().and_then(std::ffi::OsStr::to_str) {
-        Some("bin" | "deps") => parent.parent().unwrap_or(parent),
-        _ => parent,
-    };
-    root.join("bundles")
-}
-
-#[cfg(unix)]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LibrarySource {
-    /// Libraries left by a Cargo build, the most likely match first.
-    Local(Vec<std::path::PathBuf>),
-    Package(std::path::PathBuf),
-}
-
 /// Libraries Cargo built for `stem` in its per-unit build directory, newest first.
 ///
 /// Cargo 1.100 dropped the shared `deps/` directory: each build unit writes to
@@ -303,8 +286,7 @@ fn build_unit_libraries(
 
 /// Environment variable listing one or more `:`-separated directories of
 /// prebuilt native bundle shared libraries to search as a fallback after fresh
-/// local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and before
-/// staged `.hyabundle` packages.
+/// local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`).
 ///
 /// Every candidate library still passes `hya_native_abi_v2` lockstep ABI digest
 /// verification during `dlopen`, so stale or mismatched libraries are rejected.
@@ -337,22 +319,13 @@ fn prebuilt_libraries(
     found
 }
 
-/// Choose the lockstep library to load for one bundle.
-///
-/// A Cargo build leaves the library it just linked in `deps/` or in a build
-/// unit (and may uplift a copy beside the executable). That library matches
-/// the running host, while a package staged under `bundles/` can be stale and
-/// is costly to verify in unoptimized builds. When no fresh local library is
-/// present, [`PREBUILT_BUNDLES_DIR_ENV`] (one or more `:`-separated
-/// directories) is searched next; `dlopen` still verifies the lockstep ABI
-/// digest. Installed layouts carry no adjacent library, so they load the
-/// verified package beside `bin/`.
+/// Find a development library beside the binary or in an explicit prebuilt directory.
 #[cfg(unix)]
 pub(crate) fn library_source(
     parent: &std::path::Path,
     filename: &str,
     stem: &str,
-) -> Option<LibrarySource> {
+) -> Option<Vec<std::path::PathBuf>> {
     let prebuilt_dirs = std::env::var_os(PREBUILT_BUNDLES_DIR_ENV)
         .filter(|value| !value.is_empty())
         .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
@@ -366,7 +339,7 @@ fn library_source_with_prebuilt(
     filename: &str,
     stem: &str,
     prebuilt_dirs: &[std::path::PathBuf],
-) -> Option<LibrarySource> {
+) -> Option<Vec<std::path::PathBuf>> {
     let mut local = [parent.join("deps").join(filename), parent.join(filename)]
         .into_iter()
         .filter(|path| path.is_file())
@@ -374,15 +347,10 @@ fn library_source_with_prebuilt(
         .collect::<Vec<_>>();
     local.extend(build_unit_libraries(parent, filename, stem));
     if !local.is_empty() {
-        return Some(LibrarySource::Local(local));
+        return Some(local);
     }
     let prebuilt = prebuilt_libraries(prebuilt_dirs, filename, stem);
-    if !prebuilt.is_empty() {
-        return Some(LibrarySource::Local(prebuilt));
-    }
-    let package =
-        native_package_directory(parent).join(format!("{}.hyabundle", stem.replace('_', "-")));
-    package.is_file().then_some(LibrarySource::Package(package))
+    (!prebuilt.is_empty()).then_some(prebuilt)
 }
 
 const STAGED_TEMP_PREFIX: &str = "hya-native-tool-";
@@ -551,7 +519,6 @@ fn symbol(_handle: usize, _name: &[u8]) -> Result<usize, String> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::path::Path;
 
     #[test]
     fn verified_native_cache_reuses_inode_and_repairs_corruption() -> std::io::Result<()> {
@@ -597,23 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn native_package_directory_matches_backend_and_test_layouts() {
-        assert_eq!(
-            super::native_package_directory(Path::new("/tmp/target/debug")),
-            Path::new("/tmp/target/debug/bundles")
-        );
-        assert_eq!(
-            super::native_package_directory(Path::new("/tmp/target/debug/deps")),
-            Path::new("/tmp/target/debug/bundles")
-        );
-        assert_eq!(
-            super::native_package_directory(Path::new("/tmp/release/bin")),
-            Path::new("/tmp/release/bundles")
-        );
-    }
-
-    #[test]
-    fn cargo_build_layout_prefers_fresh_library_over_staged_package() -> std::io::Result<()> {
+    fn cargo_build_layout_finds_fresh_library() -> std::io::Result<()> {
         let root =
             std::env::temp_dir().join(format!("hya-native-library-select-{}", std::process::id()));
         let debug = root.join("target/debug");
@@ -628,7 +579,7 @@ mod tests {
         for parent in [debug.clone(), debug.join("deps")] {
             assert_eq!(
                 super::library_source(&parent, "libhya_demo_tools.so", "hya_demo_tools"),
-                Some(super::LibrarySource::Local(vec![fresh.clone()])),
+                Some(vec![fresh.clone()]),
                 "{}",
                 parent.display()
             );
@@ -645,7 +596,7 @@ mod tests {
                 "libhya_demo_tools.so",
                 "hya_demo_tools"
             ),
-            Some(super::LibrarySource::Package(package))
+            None
         );
         assert_eq!(
             super::library_source(&root, "libhya_demo_tools.so", "hya_demo_tools"),
@@ -675,7 +626,7 @@ mod tests {
         for parent in [debug.clone(), test_binary] {
             assert_eq!(
                 super::library_source(&parent, "libhya_demo_tools.so", "hya_demo_tools"),
-                Some(super::LibrarySource::Local(vec![new.clone(), old.clone()])),
+                Some(vec![new.clone(), old.clone()]),
                 "{}",
                 parent.display()
             );
@@ -684,8 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn prebuilt_bundles_dir_falls_back_after_local_and_before_staged_package() -> std::io::Result<()>
-    {
+    fn prebuilt_bundles_dir_is_used_after_local_outputs() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!(
             "hya-native-library-prebuilt-{}",
             std::process::id()
@@ -716,10 +666,7 @@ mod tests {
                 "hya_demo_tools",
                 &dirs,
             ),
-            Some(super::LibrarySource::Local(vec![
-                prebuilt_a.clone(),
-                prebuilt_b.clone(),
-            ]))
+            Some(vec![prebuilt_a.clone(), prebuilt_b.clone(),])
         );
 
         // When only the second directory has the library, it is still found
@@ -732,7 +679,7 @@ mod tests {
                 "hya_demo_tools",
                 &dirs,
             ),
-            Some(super::LibrarySource::Local(vec![prebuilt_b]))
+            Some(vec![prebuilt_b])
         );
 
         // Fresh local Cargo build always wins over prebuilt fallback.
@@ -745,7 +692,7 @@ mod tests {
                 "hya_demo_tools",
                 &dirs,
             ),
-            Some(super::LibrarySource::Local(vec![fresh]))
+            Some(vec![fresh])
         );
 
         // Without local or prebuilt libraries, falls back to staged package.
@@ -759,7 +706,7 @@ mod tests {
                 "hya_demo_tools",
                 &[empty],
             ),
-            Some(super::LibrarySource::Package(staged))
+            None
         );
 
         std::fs::remove_dir_all(root)

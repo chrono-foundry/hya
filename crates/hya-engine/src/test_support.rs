@@ -88,20 +88,24 @@ pub(crate) fn first_party(ids: &[&str]) -> Vec<Bundle> {
 
 /// The prepared catalog of the first-party package `id`.
 pub(crate) fn first_party_catalog(id: &str) -> &'static hya_bundle::PreparedCatalog {
-    hya_bundle_prepare::install_source_preparer();
-    let Ok(catalog) = hya_bundle::first_party_bundle(id) else {
-        panic!("first-party {id} must load");
-    };
-    catalog
+    stand_ins::fixture_catalog(id)
 }
 
 /// Tool ids every first-party manifest declares, as hya-app hands them to
 /// [`RuntimeRegistry::set_known_bundle_tools`].
 pub(crate) fn first_party_declared_tools() -> std::collections::BTreeSet<String> {
-    hya_bundle::FIRST_PARTY_BUNDLES
-        .iter()
-        .flat_map(|id| first_party_catalog(id).bundles())
-        .flat_map(Bundle::tools)
-        .map(|tool| tool.local_id.clone())
-        .collect()
+    [
+        "hya/hashline",
+        "hya/coding-extras",
+        "hya/multi-agent",
+        "hya/agent-channels",
+        "hya/network",
+        "hya/plan",
+        "hya/workflow",
+    ]
+    .iter()
+    .flat_map(|id| first_party_catalog(id).bundles())
+    .flat_map(Bundle::tools)
+    .map(|tool| tool.local_id.clone())
+    .collect()
 }

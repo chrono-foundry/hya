@@ -443,7 +443,7 @@ pub(super) async fn remove(
                 .into_iter()
                 .find(|record| record.id == bundle_id && record.scope == bundle_admin::SCOPE_USER);
             let Some(record) = installed else {
-                // Not installed: the shared removal names why (preset, first-party, or not found).
+                // Missing user bundle: let the removal path report the error.
                 bundle_admin::remove(bundle_id, None).await?;
                 anyhow::bail!("bundle `{bundle_id}` is not installed");
             };

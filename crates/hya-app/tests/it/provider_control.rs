@@ -135,10 +135,17 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
 }
 
 fn full_kinds() -> Arc<hya_provider::ProviderKinds> {
-    hya_bundle_prepare::install_source_preparer();
-    Arc::new(
-        hya_app::provider_kinds::first_party(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
-    )
+    let mut kinds = hya_provider::ProviderKinds::core();
+    kinds
+        .register(
+            "fixture/anthropic",
+            hya_provider::ProviderKindEntry {
+                protocol: hya_provider_test_support::stub_protocol("anthropic"),
+                auth_flow: None,
+            },
+        )
+        .unwrap();
+    Arc::new(kinds)
 }
 
 async fn app(engine_router: hya_provider::ProviderRouter) -> (axum::Router, hya_server::AppState) {

@@ -232,13 +232,6 @@ impl PreparedSource {
         self
     }
 
-    /// Attach external URI-scheme claims to this prepared runtime source.
-    #[must_use]
-    pub(crate) fn with_schemas(mut self, schemas: Vec<SourceSchema>) -> Self {
-        self.schemas = schemas;
-        self
-    }
-
     /// Consume this validated candidate into the immutable runtime source shape.
     pub(crate) fn into_runtime_source(self) -> RuntimeSource {
         let exports = self

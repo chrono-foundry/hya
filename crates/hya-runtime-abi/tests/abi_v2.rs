@@ -1037,7 +1037,7 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
         ("hya-bundle", "catalog_document.rs"),
         ("hya-bundle", "cli_validation.rs"),
         ("hya-bundle", "error.rs"),
-        ("hya-bundle", "first_party.rs"),
+        ("hya-bundle", "selection.rs"),
         ("hya-bundle", "hook.rs"),
         ("hya-bundle", "lib.rs"),
         ("hya-bundle", "package.rs"),
@@ -1087,7 +1087,7 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
     for excluded in [
         ("hya-proto", "bench.rs"),
         ("hya-proto", "projection/tests.rs"),
-        ("hya-bundle", "first_party.rs"),
+        ("hya-bundle", "selection.rs"),
         ("hya-bundle", "package.rs"),
         ("hya-bundle", "prepared.rs"),
     ] {

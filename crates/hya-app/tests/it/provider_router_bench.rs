@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt as _;
-use hya_bundle::BuiltinBundleSelection;
 use hya_proto::{Event, MessageId, SessionId};
 use hya_provider::{HttpProvider, OpenAiChatProtocol, Protocol, ProviderRouter, RouteCredential};
 use hya_provider_test_support as test_support;
@@ -203,7 +202,7 @@ fn median(values: &[f64]) -> f64 {
 async fn benchmark_shipped_provider_router_dlopen_vs_core() {
     // 1. Cold dlopen + ABI digest + registration of all 4 first-party provider cdylibs.
     let dlopen_start = Instant::now();
-    let kinds = hya_app::provider_kinds::first_party(&BuiltinBundleSelection::full()).unwrap();
+    let kinds = hya_app::provider_kinds::configured().await.unwrap();
     let dlopen_ms = dlopen_start.elapsed().as_secs_f64() * 1_000.0;
 
     let responses_proto = kinds

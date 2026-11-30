@@ -264,13 +264,6 @@ fn parse_tool_descriptor_header(rel: &str, bytes: &[u8]) -> anyhow::Result<ToolD
     }
 }
 
-/// Package one bundle source directory at `output`.
-pub(crate) fn package_directory(source: &Path, output: &Path) -> anyhow::Result<()> {
-    let bundle = BundleSource::read_directory(source)
-        .with_context(|| format!("read bundle source directory {}", source.display()))?;
-    write_package(bundle, output.to_path_buf())
-}
-
 fn write_package(source: BundleSource, output: PathBuf) -> anyhow::Result<()> {
     let parent = output
         .parent()

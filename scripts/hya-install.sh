@@ -43,7 +43,7 @@ Install hya and its runtimes from a release, then install a bundle profile.
 
   --version VERSION  install this release (`0.47.0`, `v0.47.0`, or `v0.47.0-dev.1`;
                      default: the latest stable release)
-  --prefix DIR       install into DIR/bin, DIR/lib/hya, DIR/bundles
+  --prefix DIR       install into DIR/bin and DIR/lib/hya
                      (default: $HOME/.local)
   --force            reinstall even when this version is already installed
   --bare             install core only (also HYA_BARE=1)
@@ -274,7 +274,7 @@ while read -r sum name; do
   name=${name#\*}
   name=${name#./}
   case $name in
-    hya-*-"$target".tar.gz)
+    hya-[0-9]*-"$target".tar.gz)
       if [ -z "$version" ] || [ "$name" = "hya-$version-$target.tar.gz" ]; then
         archive=$name
         expected=$sum
@@ -302,7 +302,7 @@ actual=$(sha256_of "$tmp/$archive")
   die "checksum mismatch for $archive: expected $expected, got $actual"
 
 # Unpack beside the install so every placement is a same-filesystem rename.
-mkdir -p "$prefix/bin" "$prefix/lib/hya" "$prefix/bundles"
+mkdir -p "$prefix/bin" "$prefix/lib/hya"
 stage=$prefix/.hya-install.$$
 mkdir -p "$stage/new" "$stage/old/bin" "$stage/old/lib" "$stage/old/bundles"
 tar -xzf "$tmp/$archive" -C "$stage/new"
@@ -317,6 +317,9 @@ done
 if [ "$bare" -eq 0 ] && [ -d "$package_dir/bundles" ]; then
   (cd "$package_dir/bundles" && for name in hya-*.hyabundle; do if [ -e "$name" ]; then printf '%s\n' "$name"; fi; done)
 fi >"$stage/bundles.list"
+if [ -s "$stage/bundles.list" ]; then
+  mkdir -p "$prefix/bundles"
+fi
 
 swapping=1
 while IFS= read -r name; do

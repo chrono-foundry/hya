@@ -43,14 +43,8 @@ fn collect_text(events: &[Envelope]) -> String {
 
 /// T0.1, T1.2–T1.5, T1.9, T1.11–T1.15, T1.24 on one booted backend.
 #[tokio::test]
-async fn core_session_tools_skills_context_and_compact() {
-    const FETCH_BODY: &str = "hya-native-network-tool";
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fetch_url = format!("http://{}/doc", listener.local_addr().unwrap());
-    let app = axum::Router::new().route("/doc", axum::routing::get(|| async { FETCH_BODY }));
-    let fetch_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-    let mut env = E2eEnvBuilder::new()
+async fn core_session_tools_skills_and_context() {
+    let env = E2eEnvBuilder::new()
         .project_file(
             "AGENTS.md",
             format!("# Project agents\n\n{AGENTS_MARKER}\n").into_bytes(),
@@ -60,23 +54,6 @@ async fn core_session_tools_skills_context_and_compact() {
         .build()
         .await
         .expect("e2e env");
-    // T1.24 fetches a test-local 127.0.0.1 HTTP server; opt into private
-    // networks explicitly because `hya/network` fails closed on SSRF by default.
-    let net_cfg_dir = env
-        .backend
-        .xdg_config_home
-        .join("hya/bundles/hya%2Fnetwork");
-    std::fs::create_dir_all(&net_cfg_dir).expect("network config dir");
-    std::fs::write(
-        net_cfg_dir.join("config.yml"),
-        "webfetch:\n  allow_private_networks: true\n",
-    )
-    .expect("network config");
-    env.reopen().expect("reopen with network config");
-    env.fake
-        .set_title_reply("Widget audit")
-        .expect("title reply");
-
     // T0.1: backend URL responds.
     let health = reqwest::get(format!("{}/v2/health", env.backend.url))
         .await
@@ -115,24 +92,6 @@ async fn core_session_tools_skills_context_and_compact() {
         "model request must include AGENTS.md guidance: {req0}"
     );
 
-    // Poll until background hya-title agent titles session A.
-    let session_url = format!("{}/v2/sessions/{session_a}", env.backend.url);
-    let mut title = Value::Null;
-    for _ in 0..200 {
-        let info: Value = reqwest::get(&session_url)
-            .await
-            .expect("get session")
-            .json()
-            .await
-            .expect("session json");
-        title = info["title"].clone();
-        if !title.is_null() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(title, json!("Widget audit"), "{}", env.diagnostics());
-
     // T1.9: /v2/skills lists the project skill before the tool call.
     let skills = env
         .get_json(&format!(
@@ -151,9 +110,8 @@ async fn core_session_tools_skills_context_and_compact() {
     // T1.3–T1.5, T1.9, T1.15, T1.24: single multi-round tool loop on session A.
     let before_tools = env.fake.requests().unwrap().len();
     let expected_read_input = json!({
-        "filePath": "e2e-note.txt",
         "path": "e2e-note.txt",
-        "offset": 0,
+        "offset": 1,
         "limit": 2000
     });
     env.fake
@@ -167,7 +125,7 @@ async fn core_session_tools_skills_context_and_compact() {
                 "edit",
                 json!({
                     "path": "edit-me.txt",
-                    "edits": [{ "op": "replace_text", "oldText": "OLD_TOKEN", "newText": "NEW_TOKEN" }]
+                    "old": "OLD_TOKEN", "new": "NEW_TOKEN"
                 }),
             ),
             tool_step(
@@ -187,15 +145,13 @@ async fn core_session_tools_skills_context_and_compact() {
                 "todo",
                 json!({ "ops": [{ "op": "status", "id": "1", "status": "in_progress" }] }),
             ),
-            tool_step("webfetch", json!({ "url": fetch_url, "format": "text" })),
             tool_step("skill", json!({ "name": "e2e-skill" })),
             text_step("TOOLS_AND_SKILL_DONE"),
         ])
         .expect("push tool loop");
     let tool_turn = env
-        .prompt(session_a, "run write/read/edit/bash/todo/webfetch/skill")
+        .prompt(session_a, "run write/read/edit/bash/todo/skill")
         .await;
-    fetch_server.abort();
     tool_turn.expect("tool loop turn");
 
     // Disk side-effect oracles (T1.4, T1.5, T1.15).
@@ -222,20 +178,6 @@ async fn core_session_tools_skills_context_and_compact() {
         })
     });
     assert!(has_read_result, "correlated read ToolResult missing");
-    let fetch_call = events_a
-        .iter()
-        .find_map(|e| match &e.event {
-            Event::ToolCallRequested { call, name, .. } if name.as_str() == "webfetch" => {
-                Some(*call)
-            }
-            _ => None,
-        })
-        .expect("webfetch call");
-    assert!(events_a.iter().any(|e| matches!(
-        &e.event,
-        Event::ToolResult { call, output, .. }
-            if *call == fetch_call && output["status"] == 200 && output["output"] == FETCH_BODY
-    )));
     assert!(collect_text(&events_a).contains("TOOLS_AND_SKILL_DONE"));
 
     // T1.9: skill body reached the follow-up FakeLlm request (not just args).
@@ -256,14 +198,6 @@ async fn core_session_tools_skills_context_and_compact() {
             && (todos_blob.contains("\"id\":\"1\"") || todos_blob.contains("\"id\": \"1\"")),
         "todo route missing expected items/status/id: {todos}"
     );
-
-    // Background titling ran only once for session A.
-    assert_eq!(env.fake.title_requests().unwrap().len(), 1);
-    let titled_count = events_a
-        .iter()
-        .filter(|e| matches!(e.event, Event::SessionTitled { .. }))
-        .count();
-    assert_eq!(titled_count, 1);
 
     // T1.11 + T1.12: second session + list_sessions + /v2/sessions/{id}/messages projection.
     let session_b = env.create_session().await.expect("session b");
@@ -300,58 +234,6 @@ async fn core_session_tools_skills_context_and_compact() {
             && ctx_blob.contains("ROLE_USER")
             && ctx_blob.contains("ROLE_ASSISTANT"),
         "context projection incomplete: {ctx_a}"
-    );
-
-    // T1.14: compact session A, verify rewrite marker & eviction on follow-up turn.
-    env.compact_session(&session_a)
-        .await
-        .expect("compact session a");
-    let compacted = env
-        .session_context(&session_a)
-        .await
-        .expect("compacted context");
-    let compacted_blob = compacted.to_string();
-    assert!(
-        compacted_blob.contains("Earlier context was removed by the harness")
-            && compacted_blob.contains("ALPHA_TOPIC"),
-        "compact must record rewrite marker with removed user prompt: {compacted}"
-    );
-    env.fake
-        .push_scripts([text_step("AFTER_COMPACT_OK")])
-        .expect("push post-compact");
-    env.prompt(session_a, "continue after compaction")
-        .await
-        .expect("post-compact turn");
-    let post_events = env.events(session_a, None).await.expect("post events");
-    assert!(collect_text(&post_events).contains("AFTER_COMPACT_OK"));
-    let last_req = env.fake.requests().unwrap().last().unwrap().to_string();
-    assert!(
-        last_req.contains("Earlier context was removed by the harness")
-            && !last_req.contains("E2E_HELLO"),
-        "post-compact request must carry marker instead of turn 1: {last_req}"
-    );
-
-    // T1.14: /v2/sessions/{id}/summarize path on session B.
-    let sum_result = env
-        .post_json(&format!("/v2/sessions/{session_b}/summarize"), &Value::Null)
-        .await
-        .expect("summarize");
-    assert!(
-        sum_result
-            .get("summaryMessage")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty()),
-        "summarize must return summaryMessage id: {sum_result}"
-    );
-    let sum_ctx = env
-        .session_context(&session_b)
-        .await
-        .expect("summarized context")
-        .to_string();
-    assert!(
-        sum_ctx.contains("Earlier context was removed by the harness")
-            && sum_ctx.contains("summarize detail A"),
-        "summarize must add rewrite marker: {sum_ctx}"
     );
 }
 
@@ -570,7 +452,6 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
         &["serve", "start"],
         &["serve"],
         &["exec", "hello"],
-        &["workflow", "list"],
         &["sessions"],
         &["tail-session", "invalid-session"],
         &[],
@@ -772,119 +653,24 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
     assert_eq!(user_msg["content"], prompt);
 }
 
-/// A `ShellTurn` runs the user's own command as a `bash` call under the
-/// `default` permission model without asking, makes no model request, and
-/// records the user note and the `bash` call and result.
+/// A shell turn is refused without a bundle that implements it.
 #[tokio::test]
-async fn direct_shell_turn_runs_bash_without_asking_and_records_tool_append() {
+async fn core_refuses_shell_turns_without_a_bundle() {
     let env = E2eEnvBuilder::new()
-        .yolo(false)
-        .permission_model("default")
-        .build()
-        .await
-        .expect("e2e env");
-    let session = env.create_session().await.expect("session");
-    let command = "printf ok > shell.txt";
-
-    let reply = tokio::time::timeout(
-        Duration::from_secs(30),
-        env.post_json(
-            &format!("/v2/sessions/{session}/turns"),
-            &json!({ "shell": { "command": command } }),
-        ),
-    )
-    .await
-    .expect("the user's own command never waits on an ask")
-    .expect("shell turn");
-    assert_eq!(reply["turn"]["state"], "TURN_STATE_FINISHED", "{reply}");
-    assert_eq!(env.read_project_file("shell.txt").unwrap(), "ok");
-    assert!(env.fake.requests().unwrap().is_empty(), "no model round");
-
-    let events = env.events(session, None).await.expect("events");
-    let message: hya_proto::MessageId = reply["turn"]["id"].as_str().unwrap().parse().unwrap();
-    assert!(events.iter().any(|env_evt| matches!(
-        &env_evt.event,
-        Event::TextDelta { delta, .. } if delta == "The following tool was executed by the user"
-    )));
-    let call = events
-        .iter()
-        .find_map(|env_evt| match &env_evt.event {
-            Event::ToolCallRequested {
-                message: m,
-                call,
-                name,
-                input,
-                ..
-            } if *m == message && name.as_str() == "bash" => {
-                assert_eq!(input, &json!({ "command": command }));
-                Some(*call)
-            }
-            _ => None,
-        })
-        .expect("bash call on the shell turn's message");
-    assert!(
-        events.iter().any(|env_evt| matches!(
-            &env_evt.event,
-            Event::ToolResult { call: c, .. } if *c == call
-        )),
-        "{}",
-        env.diagnostics()
-    );
-}
-
-/// T2.62 — the `!` command belongs to `hya/direct-shell`. With the bundle
-/// disabled or under `--bare`, a `ShellTurn` is refused with the bundle's name
-/// and runs and records nothing; a bare profile enabling only that bundle runs
-/// it.
-#[tokio::test]
-async fn direct_shell_turn_follows_the_direct_shell_bundle() {
-    let shell = json!({ "shell": { "command": "printf on > shell.txt" } });
-    let off = [
-        (
-            "disabled",
-            E2eEnvBuilder::new().disable_builtin_bundle("hya/direct-shell"),
-        ),
-        ("--bare", E2eEnvBuilder::new().bare(true).agent("hya-bare")),
-    ];
-    for (case, builder) in off {
-        let env = builder.build().await.expect("e2e env");
-        let session = env.create_session().await.expect("session");
-        let refused = env
-            .post_json(&format!("/v2/sessions/{session}/turns"), &shell)
-            .await
-            .expect_err("no bundle runs `!`")
-            .to_string();
-        assert!(
-            refused.contains("400") && refused.contains("hya/direct-shell"),
-            "{case}: {refused}"
-        );
-        assert!(!env.project_path("shell.txt").exists(), "{case}");
-        let events = env.events(session, None).await.expect("events");
-        assert!(
-            !events.iter().any(|env_evt| matches!(
-                env_evt.event,
-                Event::MessageStarted { .. } | Event::ToolCallRequested { .. }
-            )),
-            "{case}: the refused turn admits nothing"
-        );
-    }
-
-    let mut env = E2eEnvBuilder::new()
+        .bare(true)
         .agent("hya-bare")
         .build()
         .await
-        .expect("e2e env");
-    let config = env.backend.xdg_config_home.join("hya/config.yaml");
-    let mut text = std::fs::read_to_string(&config).unwrap();
-    assert!(!text.contains("\nbundles:"), "{text}");
-    text.push_str("bundles:\n  builtin:\n    profile: bare\n    enable: [hya/direct-shell]\n");
-    std::fs::write(&config, text).unwrap();
-    env.reopen().expect("reopen with only hya/direct-shell");
-    let session = env.create_session().await.expect("session");
-    let reply = env
-        .post_json(&format!("/v2/sessions/{session}/turns"), &shell)
+        .unwrap();
+    let session = env.create_session().await.unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{}/v2/sessions/{session}/turns", env.backend.url))
+        .json(&json!({ "shell": { "command": "printf bad > shell.txt" } }))
+        .send()
         .await
-        .expect("bare plus hya/direct-shell runs `!`");
-    assert_eq!(reply["turn"]["state"], "TURN_STATE_FINISHED", "{reply}");
-    assert_eq!(env.read_project_file("shell.txt").unwrap(), "on");
+        .unwrap();
+    assert!(!response.status().is_success());
+    assert!(response.text().await.unwrap().contains("hya/direct-shell"));
+    assert!(!env.backend.project.join("shell.txt").exists());
+    assert!(env.fake.requests().unwrap().is_empty());
 }

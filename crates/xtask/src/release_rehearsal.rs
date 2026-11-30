@@ -12,7 +12,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
-use crate::first_party_release::StageOptions;
 use crate::release_staging::{
     self, BUN_ADAPTER_RUNTIME, BUN_VERSION, BunRuntime, CLAUDE_ADAPTER_RUNTIME, CODE_MODE_RUNTIME,
     PACKAGED_BUN, PACKAGED_RUNTIMES, TUI_RUNTIME, TUI_SDK_RUNTIME, TUI_WEB_RUNTIME, copy_file,
@@ -482,13 +481,6 @@ fn prepare_and_build(root: &Path, target: &str) -> Result<()> {
     ];
     run_checked(OsStr::new("cargo"), &args, root, &[], &[])
         .context("run locked release build for hya-backend and hya-migration")?;
-    let mut libraries = arg_list(&["build", "--release", "--locked"]);
-    for library in crate::first_party_release::first_party_native_bundle_crates(root)? {
-        libraries.extend(["-p".to_owned(), library]);
-    }
-    libraries.extend(["--lib".to_owned(), "--target".to_owned(), target.to_owned()]);
-    run_checked(OsStr::new("cargo"), &libraries, root, &[], &[])
-        .context("run locked release build for the native bundle libraries")?;
     Ok(())
 }
 
@@ -512,30 +504,29 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
         .as_str()
         .context("cargo metadata did not report a target directory")?;
     let release_inputs = Path::new(target_dir).join(target).join("release");
-    let staged = release_staging::stage(
-        root,
-        &StageOptions {
-            version: version.to_owned(),
-            library_dir: release_inputs,
-            package_root: package_root.clone(),
-            target: Some(target.to_owned()),
-            assets: Some(dist.clone()),
-        },
-        bun,
-    )
-    .context("stage the release package")?;
-    let assets = staged
-        .iter()
-        .map(|bundle| {
-            bundle
-                .asset
-                .as_ref()
-                .and_then(|asset| asset.file_name())
-                .and_then(OsStr::to_str)
-                .map(str::to_owned)
-                .context("first-party bundle asset has no UTF-8 file name")
-        })
-        .collect::<Result<Vec<_>>>()?;
+    release_staging::stage(root, &release_inputs, &package_root, bun)
+        .context("stage the release package")?;
+    let mut sdk = arg_list(&["run", "--locked", "-p", "xtask", "--target"]);
+    sdk.extend([
+        target.to_owned(),
+        "--".into(),
+        "package-abi-sdk".into(),
+        "--out".into(),
+        dist.display().to_string(),
+    ]);
+    run_checked(OsStr::new("cargo"), &sdk, root, &[], &[]).context("package ABI SDK")?;
+    let manifest = dist.join("abi-manifest.json");
+    let info: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    let abi_id = info["abi_id"]
+        .as_str()
+        .context("SDK manifest has no ABI id")?;
+    let target_manifest = format!("abi-manifest-{target}.json");
+    fs::rename(&manifest, dist.join(&target_manifest))?;
+    let sdk_archive = format!("hya-abi-sdk-{abi_id}-{target}.tar.gz");
+    fs::rename(
+        dist.join(format!("hya-abi-sdk-{abi_id}.tar.gz")),
+        dist.join(&sdk_archive),
+    )?;
 
     let archive_name = format!("{package_name}.tar.gz");
     let archive = dist.join(&archive_name);
@@ -555,7 +546,11 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     )
     .context("create release tar.gz archive")?;
 
-    write_and_verify_checksums(&dist, target, &archive_name, &assets)?;
+    write_and_verify_checksums(
+        &dist,
+        &archive_name,
+        &[sdk_archive, target_manifest.clone()],
+    )?;
 
     verify_package_layout(&package_root, target)?;
     let extract_root = scratch.path().join("extract");
@@ -577,36 +572,14 @@ fn rehearse_package(root: &Path, version: &str, target: &str, bun: &Path) -> Res
     let extracted = extract_root.join(&package_name);
     verify_package_layout(&extracted, target)?;
     verify_archive_listing(root, &archive, &package_name, &scratch)?;
-    smoke_packaged_release(&extracted, &scratch, version)?;
+    smoke_packaged_release(&extracted, &scratch, version, &dist.join(target_manifest))?;
     verify_tui_imports_resolve(&extracted, &scratch)?;
     smoke_release_installer(root, &dist, &archive_name, target, version, &scratch)?;
-    for bundle in &staged {
-        let asset = bundle
-            .asset
-            .as_ref()
-            .context("first-party bundle asset is missing")?;
-        let installed = bundle
-            .installed
-            .strip_prefix(&package_root)
-            .context("staged bundle is outside the package root")?;
-        ensure!(
-            fs::read(asset).with_context(|| format!("read {}", asset.display()))?
-                == fs::read(extracted.join(installed))
-                    .with_context(|| format!("read extracted {}", installed.display()))?,
-            "release asset {} differs from the archived package",
-            asset.display()
-        );
-    }
     Ok(())
 }
 
-/// Write SHA256SUMS for the archive and bundle assets, then verify it like CI.
-fn write_and_verify_checksums(
-    dist: &Path,
-    _target: &str,
-    archive_name: &str,
-    assets: &[String],
-) -> Result<()> {
+/// Write SHA256SUMS for the archive and SDK assets, then verify it like CI.
+fn write_and_verify_checksums(dist: &Path, archive_name: &str, assets: &[String]) -> Result<()> {
     let mut files = arg_list(&["-a", "256"]);
     files.push(archive_name.to_owned());
     files.extend(assets.iter().cloned());
@@ -660,14 +633,10 @@ fn verify_package_layout(package_root: &Path, target: &str) -> Result<()> {
         "packaged TUI build entry point",
     )?;
     verify_tui_layout(package_root, target)?;
-    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
-        let name = hya_bundle::first_party_package_name(identity)
-            .with_context(|| format!("no package name for {identity}"))?;
-        require_file(
-            &package_root.join("bundles").join(name),
-            "packaged first-party bundle",
-        )?;
-    }
+    ensure!(
+        !package_root.join("bundles").exists(),
+        "release contains a bundles directory"
+    );
     Ok(())
 }
 
@@ -776,15 +745,12 @@ fn verify_archive_listing(
             "release tar listing",
         )?;
     }
-    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
-        let name = hya_bundle::first_party_package_name(identity)
-            .with_context(|| format!("no package name for {identity}"))?;
-        require_listing_line(
-            &listing,
-            &format!("{package_name}/bundles/{name}"),
-            "release tar listing",
-        )?;
-    }
+    ensure!(
+        !listing
+            .lines()
+            .any(|line| line.starts_with(&format!("{package_name}/bundles/"))),
+        "release archive contains bundles"
+    );
     Ok(())
 }
 
@@ -793,6 +759,7 @@ fn smoke_packaged_release(
     package_root: &Path,
     scratch: &ScratchDirectory,
     version: &str,
+    abi_manifest: &Path,
 ) -> Result<()> {
     let backend = package_root.join("bin/hya");
     let version_output = run_checked(
@@ -835,7 +802,19 @@ fn smoke_packaged_release(
         &[],
     )
     .context("smoke packaged hya-migration --help")?;
-    smoke_first_party_bundles(&backend, scratch, version)?;
+    let abi = run_checked(
+        backend.as_os_str(),
+        &arg_list(&["abi", "info", "--json"]),
+        scratch.path(),
+        &[],
+        &[],
+    )
+    .context("read the packaged binary ABI manifest")?;
+    ensure!(
+        abi.stdout == fs::read(abi_manifest)?,
+        "packaged binary and ABI SDK disagree"
+    );
+
     let bun = package_root.join(PACKAGED_BUN);
     let bun_version = run_checked(
         bun.as_os_str(),
@@ -852,40 +831,6 @@ fn smoke_packaged_release(
 
     smoke_bun_adapter(&package_root.join("lib/hya/bun-adapter"), scratch)?;
     smoke_tui_runtime(package_root, scratch)
-}
-
-/// Require the packaged backend to load every first-party bundle at `version`.
-fn smoke_first_party_bundles(
-    backend: &Path,
-    scratch: &ScratchDirectory,
-    version: &str,
-) -> Result<()> {
-    let home = scratch.path().join("smoke-home");
-    fs::create_dir_all(&home).with_context(|| format!("create {}", home.display()))?;
-    let envs = [
-        ("HOME", home.as_os_str().to_os_string()),
-        ("XDG_CONFIG_HOME", home.join("config").into_os_string()),
-        ("XDG_DATA_HOME", home.join("data").into_os_string()),
-        ("XDG_STATE_HOME", home.join("state").into_os_string()),
-        ("XDG_CACHE_HOME", home.join("cache").into_os_string()),
-    ];
-    let output = run_checked(
-        backend.as_os_str(),
-        &arg_list(&["bundle", "list"]),
-        scratch.path(),
-        &envs,
-        &[],
-    )
-    .context("list first-party bundles with the packaged backend")?;
-    let listing = String::from_utf8_lossy(&output.stdout);
-    for identity in hya_bundle::FIRST_PARTY_BUNDLES {
-        let row = format!("{identity} {version} ");
-        ensure!(
-            listing.lines().any(|line| line.starts_with(&row)),
-            "packaged bundle list lacks `{identity}` at {version}"
-        );
-    }
-    Ok(())
 }
 
 /// Install the unified archive with `scripts/hya-install.sh` from a `file://`
@@ -922,6 +867,7 @@ fn smoke_release_installer(
         OsStr::new("sh"),
         &[
             root.join("scripts/hya-install.sh").display().to_string(),
+            "--bare".to_owned(),
             "--prefix".to_owned(),
             installed.display().to_string(),
         ],

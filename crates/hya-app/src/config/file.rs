@@ -19,7 +19,7 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct BundlesConfig {
-    /// Built-in first-party bundle profile and selective enable/disable lists.
+    /// Installed bundle profile and selective enable/disable lists.
     pub builtin: BuiltinBundleSelection,
 }
 
@@ -205,7 +205,7 @@ pub fn configured_code_mode() -> CodeMode {
         .map_or_else(CodeMode::default, |tools| tools.code.mode)
 }
 
-/// Built-in first-party bundle selection from the active `config.yaml`,
+/// Installed bundle selection from the active `config.yaml`,
 /// defaulting to [`BuiltinBundleSelection::full`] when no `config.yaml` exists
 /// or it is blank.
 ///

@@ -1,6 +1,6 @@
 // Shared isolated backend setup for browser and direct-PTY TUI tests.
-import { spawn, type ChildProcess } from "node:child_process"
-import { existsSync } from "node:fs"
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
+import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -32,18 +32,70 @@ export type PermissionModel = "default" | "allow" | "danger"
 /** Files of one bundle source directory, by path relative to it (`bundle.yaml`, …). */
 export type BundleFiles = Record<string, string>
 
+/** Local TUI-only fixture for specs that open the workspace sidebars. */
+export function basicTuiComponents(): BundleFiles {
+  const source = join(repoRoot, "packages/hya-tui/test/fixtures/registry-bundles/basic-tui-components")
+  const files = ["bundle.yaml", ...readdirSync(join(source, "tui")).map((file) => `tui/${file}`)]
+  return Object.fromEntries(files.map((file) => [file, readFileSync(join(source, file), "utf8")]))
+}
+
+export const workspaceFilesFixture: BundleFiles = {
+  "bundle.yaml": `kind: Bundle
+schema_version: 2
+identity: { id: hya/workspace-files, version: 1.0.0, publisher: hya }
+runtime: { kind: js, mode: process, command: [bun, '\${BUNDLE_ROOT}/main.ts'] }
+assets: [{ id: runtime, path: main.ts }]
+apis:
+  - { id: find, method: GET, scope: global, path: /fs/find }
+  - { id: read, method: GET, scope: global, path: /fs/read }
+`,
+  "main.ts": `import { createInterface } from "node:readline"
+import { join } from "node:path"
+
+async function request(method, params) {
+  if (method === "initialize") return {
+    protocol_version: 1, plugin: { id: "workspace-files", version: "1.0.0", kind: "bun" },
+    tools: [], hooks: [], apis: [{ name: "find" }, { name: "read" }],
+  }
+  if (method !== "api/request") return {}
+  const { directory, pattern, path } = params.query
+  if (params.api === "find") return { body: { paths: pattern.includes("workspace") ? ["workspace-file.txt"] : [] } }
+  const missing = { status: 404, body: { error: { code: "path_not_found", message: "path not found" } } }
+  if (!directory || path !== "shots/remote-ui.png") return missing
+  const file = Bun.file(join(directory, path))
+  if (!await file.exists()) return missing
+  const content = Buffer.from(await file.arrayBuffer()).toString("base64")
+  return { body: { content, text: false, mime: "image/png" } }
+}
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line)
+  if (id !== undefined) console.log(JSON.stringify({ jsonrpc: "2.0", id, result: await request(method, params) }))
+  if (method === "shutdown") break
+}
+`,
+}
+
 /** The Bun adapter entry (`crates/hya-plugin-bun/adapter`) that hosts a bundle's JS extension. */
 export const bunAdapterMain = join(repoRoot, "crates/hya-plugin-bun/adapter/src/main.ts")
 
-/** Write project bundles into `<dir>/.hya/bundles/<name>/`; they load once a session's workdir (`dir`) ensures a Project rooted there. */
-async function writeProjectBundles(dir: string, bundles: Record<string, BundleFiles>): Promise<void> {
-  for (const [name, files] of Object.entries(bundles)) {
-    for (const [path, content] of Object.entries(files)) {
-      const target = join(dir, ".hya/bundles", name, path)
-      await mkdir(dirname(target), { recursive: true })
-      await writeFile(target, content)
-    }
+/** Materialize a fixture bundle's declared source files. */
+async function writeBundleFiles(dir: string, files: BundleFiles): Promise<void> {
+  for (const [path, content] of Object.entries(files)) {
+    const target = join(dir, path)
+    await mkdir(dirname(target), { recursive: true })
+    await writeFile(target, content)
   }
+}
+
+/** Install a fixture into an isolated user registry so it can expose global APIs. */
+export async function installBundleFixture(root: string, name: string, files: BundleFiles, isolated: Record<string, string>): Promise<void> {
+  const source = join(root, name)
+  const archive = join(root, `${name}.hyabundle`)
+  await writeBundleFiles(source, files)
+  const env = { ...process.env, ...isolated }
+  execFileSync(hyaBin, ["bundle", "pack", source, archive], { env })
+  execFileSync(hyaBin, ["bundle", "install", "-y", archive], { env })
 }
 
 /** Settings of the isolated backend (the `model` and `projectBundles` options). */
@@ -52,6 +104,7 @@ export type BackendSetup = {
   protocol: Protocol
   permission: PermissionModel
   bundles: Record<string, BundleFiles> | undefined
+  userBundles?: Record<string, BundleFiles>
   modelIds?: string[]
   contextLimit?: number
   /** `modalities.input` per model id (docs/configuration.md), e.g. `{ model: ["text"] }` to make a model refuse image attachments. */
@@ -102,7 +155,9 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
     await mkdir(env[name]!, { recursive: true })
   }
   await mkdir(dir, { recursive: true })
-  if (bundles) await writeProjectBundles(dir, bundles)
+  for (const [name, files] of Object.entries(bundles ?? {})) {
+    await writeBundleFiles(join(dir, ".hya/bundles", name), files)
+  }
   if (fakeModel) {
     const hyaCfgDir = join(env.config!, "hya")
     await mkdir(join(hyaCfgDir, "auth"), { recursive: true })
@@ -136,10 +191,11 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
     await mkdir(hyaCfgDir, { recursive: true })
     await writeFile(join(hyaCfgDir, "config.yaml"), `schema_version: 2\n${mcpYaml(mcpServers)}`)
   }
-  return {
-    dir,
-    env: { HOME: env.home!, XDG_CONFIG_HOME: env.config!, XDG_DATA_HOME: env.data!, XDG_STATE_HOME: env.state!, XDG_CACHE_HOME: env.cache! },
+  const isolated = { HOME: env.home!, XDG_CONFIG_HOME: env.config!, XDG_DATA_HOME: env.data!, XDG_STATE_HOME: env.state!, XDG_CACHE_HOME: env.cache! }
+  for (const [name, files] of Object.entries(setup.userBundles ?? {})) {
+    await installBundleFixture(root, name, files, isolated)
   }
+  return { dir, env: isolated }
 }
 
 export async function startBackend(root: string, setup: BackendSetup): Promise<{ child: ChildProcess; backend: Backend }> {

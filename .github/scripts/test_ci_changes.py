@@ -124,7 +124,6 @@ class ClassifyPathsTests(unittest.TestCase):
     def test_independent_builtin_bundle_ci_skips_main_ci(self) -> None:
         res = classify_paths([
             "scripts/bundle-ci/verify.mjs",
-            ".github/workflows/builtin-bundles.yml",
         ])
         self.assertEqual(res, ScopeResult())
         self.assertFalse(res.rust)
@@ -132,19 +131,6 @@ class ClassifyPathsTests(unittest.TestCase):
         self.assertFalse(res.build_bin)
         self.assertFalse(res.tui)
         self.assertFalse(res.docs)
-
-    def test_builtin_bundles_trigger_rust_and_tui_in_main_ci(self) -> None:
-        res = classify_paths(["bundles/builtin/coding-extras/native/src/lib.rs"])
-        self.assertEqual(res, ScopeResult(rust=True))
-        self.assertTrue(res.build_bin)
-        self.assertTrue(res.tui)
-        self.assertFalse(res.frontend)
-
-    def test_builtin_tui_bundle_triggers_both_rust_and_frontend(self) -> None:
-        res = classify_paths(["bundles/builtin/basic-tui-components/tui/main.ts"])
-        self.assertEqual(res, ScopeResult(rust=True, frontend=True))
-        self.assertTrue(res.build_bin)
-        self.assertTrue(res.tui)
 
 
 class CheckWebHelpersTests(unittest.TestCase):

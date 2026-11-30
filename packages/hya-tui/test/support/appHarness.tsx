@@ -1133,9 +1133,9 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
 
 let basicComponentsDir: string | undefined
 
-/** Build a `ListTuiExtensions` catalog entry from any in-tree `bundles/builtin/<name>` directory. */
+/** Build a `ListTuiExtensions` catalog entry from an offline extension fixture. */
 export function builtinTuiCatalogEntry(name: string): Record<string, unknown> {
-  const bundleDir = join(import.meta.dir, "../../../../bundles/builtin", name)
+  const bundleDir = join(import.meta.dir, "../fixtures/registry-bundles", name)
   const yaml = readFileSync(join(bundleDir, "bundle.yaml"), "utf8")
   const idMatch = /^  id:\s*(.+)$/m.exec(yaml)
   const bundleId = idMatch?.[1]?.trim() ?? `hya/${name}`
@@ -1163,7 +1163,7 @@ export function builtinTuiCatalogEntry(name: string): Record<string, unknown> {
   }
 }
 
-/** Load the real first-party `hya/basic-tui-components` extension once for suites testing Sessions/Projects/Todos/Context panes. */
+/** Load the fixture for `hya/basic-tui-components` extension once for suites testing Sessions/Projects/Todos/Context panes. */
 export async function loadBasicComponents(): Promise<void> {
   if (extensionManager.list().some((e) => e.id === "hya/basic-tui-components" && e.state === "running")) return
   basicComponentsDir ??= mkdtempSync(join(tmpdir(), "hya-tui-basic-ext-"))

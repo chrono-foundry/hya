@@ -451,9 +451,7 @@ impl ServerState {
             scratch_root: app.scratch_root,
             streams: app.streams,
             pure_guidance: app.pure_guidance,
-            bundle_commands: app.bundle_commands.unwrap_or_else(|| {
-                Arc::from(crate::support::command_catalog::default_bundle_commands().to_vec())
-            }),
+            bundle_commands: app.bundle_commands.unwrap_or_default(),
             session_list: app.session_list,
             relay: app.relay,
             ephemeral_grace: app.ephemeral_grace,

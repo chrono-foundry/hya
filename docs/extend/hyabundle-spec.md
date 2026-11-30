@@ -28,78 +28,24 @@ For a quick authoring walkthrough, see **[Creating Bundles (`.hyabundle`)](bundl
 ### 1.2 Core Invariants
 
 1. **Declaration separated from implementation:** Regardless of runtime (`js`, `native`, or `static`), every exported tool, hook, MCP server, agent, skill, and slash command is declared via standardized descriptor files. Hya can statically validate schemas, index catalogs, display permission postures, register MCP endpoints, and clamp agent tool views without spawning a process or loading a dynamic library.
-2. **Minimal `hya --bare` bootability:** `hya --bare`, `hya serve --bare`, and `hya exec --bare` run the empty built-in bundle set and must always boot and run with the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) and zero dependency on `bundles/builtin/`. Each built-in bundle adds its capabilities on top of that set, and any subset works (`bundles.builtin` in `config.yaml`; prerequisites in `requires:`).
+2. **Minimal `hya --bare` bootability:** `hya --bare`, `hya serve --bare`, and `hya exec --bare` run without installed or project bundles and must always boot and run with the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`). Installed bundles add their capabilities on top of that set (`bundles.builtin` in `config.yaml`; prerequisites in `requires:`).
 3. **Packaged artifact separated from source tree:** Source directories may hold tests (`*.test.ts`), Rust source trees (`native/src/`), and READMEs. Packaging into `.hyabundle` includes only the declared closure and target runtime artifacts (JS entrypoints or compiled platform dynamic libraries), ensuring compact, deterministic, and optionally closed-source distribution.
 4. **Portable, independent CI:** Bundle verification does not depend on Hya's main workspace test suite, `hya-e2e`, or TUI suites. The official extras and examples are packaged from the [Hya bundles repository](https://github.com/chrono-foundry/hya-bundles).
 
 ---
 
-## 2. Standard Repository Layout & Bundle Inventory
+## 2. Bundle repositories and distribution
 
-The repository organizes all bundles into **three top-level directories** (consolidating the legacy `presets/`, `first-party/`, and `internal/` groups into `bundles/builtin/`):
+Bundle source, build jobs, and releases live in the publisher's repository.
+[chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles)
+publishes the official bundles and examples. The official registry's
+`default` profile includes 17 native, three static, and one standalone TUI
+bundle. [Tools, agents, and bundles](../reference/tools-and-presets.md)
+lists the profile's features.
 
-```text
-bundles/
-├── builtin/        # 21 trusted first-party bundles upgrading hya --bare to full mode
-├── shared/         # Pure helper crates shared only among first-party native bundles (file-diff, iteration-driver, team-contract)
-├── extra/          # 6 optional official extension bundles (Marketplace-ready)
-└── examples/       # Developer starter & workflow examples
-```
-
-### 2.1 `bundles/builtin/` (21 Built-in Bundles)
-
-All 21 bundles in `bundles/builtin/` (17 native ABI v2 bundles—4 of which are hybrid `native` + `tui` bundles and 4 of which are provider bundles—3 static preset bundles, and 1 standalone `@hya/tui-sdk` v2 bundle) ship in every release archive under `<prefix>/bundles/hya-<name>.hyabundle` and are verified by the independent `builtin-bundles` CI workflow. (`skill` and `code-mode` live inside `hya-bare` core — `crates/hya-core/src/kernel/tools/skill.rs` and `packages/hya-code-mode/` + `crates/hya-app/src/code_mode.rs` — per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md).)
-
-| Path | Bundle ID | Runtime | Capabilities | `bare` vs `full` loading role |
-| --- | --- | --- | --- | --- |
-| `bundles/builtin/hashline` | `hya/hashline` | **Native ABI v2** (`cdylib`) | 4 tools (`overrides: hya/bare`): `read`, `write`, `edit`, `grep` + `HashlineRuntime` | **Full default** via `hya-tool-loader` (`load_v2`); disable via `bundles.builtin.disable: [hya/hashline]` or `--bare` to fall back to `hya-bare` standard file tools |
-| `bundles/builtin/coding-extras` | `hya/coding-extras` | **Native ABI v2** (`cdylib`) | 7 tools (`ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`; `project_activity` reads the kernel's `HostSessionStore::project_changes`), `lsp-formatter` `NativeService`, `tool.execute.after` + `tool.visibility` `NativeHook`s, and a `NativeBundleApiHandler` (`apis`: `GET /lsp/symbols`); the bundle owns its formatter and LSP state, the core has neither | **Full default** via `hya-tool-loader` (`load_v2`); disable via `bundles.builtin.disable: [hya/coding-extras]` or `--bare` |
-| `bundles/builtin/multi-agent` | `hya/multi-agent` | **Native ABI v2** (`cdylib`) + **TUI v2** | 6 tools (`list_agents`, `search_agent`, `task`, `archive`, `wait`, `report`), 3 built-in subagents (`hya-task`, `hya-scout`, `hya-reviewer`), the team supervisor service (`services`) with session fences (`bundle_claim` under `hya/session-fence`) and `bundle_state` checkpoints, one lifecycle `NativeHook` (`hooks`) declaring `hya/multi-agent:spawn`, `ProjectionReducer` (`extensions["hya/multi-agent"]`, observing `hya/agent-channels` mail), `NativeBundleApiHandler` (`apis`: `/members`, `/archive`, `/steer`, the member endpoints), and `@hya/tui-sdk` v2 `subagents` / `subagent-viewer` panes + `/subagents` command | **Full catalog + native ABI v2 + TUI v2** via `hya-tool-loader` & `hya-app`; skipped in `--bare` |
-| `bundles/builtin/network` | `hya/network` | **Native ABI v2** (`cdylib`) | 2 tools (`webfetch`, `websearch`) + `NetworkService` + `ToolVisibility` hook (`config.yml`) | **Full default** via `hya-tool-loader`; disableable for air-gapped operation & skipped in `--bare` |
-| `bundles/builtin/agent-channels` | `hya/agent-channels` | **Native ABI v2** (`cdylib`) + **TUI v2** | 2 tools (`send`, `list_channel`), `AgentChannelsService` (`services`), `channel://` `UriSchemaHandler` (`schemas`), `unread-mail-steer` `NativeHook` (`hooks`), read-only `BundleApi` (`apis`), `ProjectionReducer`, 2 default channel templates as assets (`channels/unit-default.yaml`, `channels/parent-dm-default.yaml`; see [Channel templates](#channel-templates-channelsidyaml-assets)), and `@hya/tui-sdk` v2 `send`/`list_channel`/`report` renderers + unread mail status badge | **Full default** via `hya-tool-loader` (`load_v2`); skipped in `--bare` |
-| `bundles/builtin/compaction` | `hya/compaction` | **Native ABI v2** (`cdylib`) | 1 `Rewriter` (`shake` + `remote`, reads `keep_recent` from its own `config.yml`) + 1 `ProjectionReducer` (`extensions["hya/compaction"]`; eviction notices through `tool_output_overrides`) | Loaded through native bundle registration when enabled; disabled by the bare profile |
-| `bundles/builtin/direct-shell` | `hya/direct-shell` | **Native ABI v2** (`cdylib`, `capabilities: [hooks]`) | the `!` command: a `command.execute.before` `NativeHook` declaratively claims a `/v2` shell turn (`command: "!"`) with `NativeCommandBeforeOutcome::ExecuteUserTool { tool: "bash", input: {"command": text} }`, and the host engine runs that user-issued call under the inbound shell turn's lease and cancellation token | **Full default**; skipped in `--bare`; without it shell turns are refused with `invalid_argument` (without mutating model or archive state); bare plus `!` is `profile: bare` with `enable: [hya/direct-shell]` |
-| `bundles/builtin/workspace-files` | `hya/workspace-files` | **Native ABI v2** (`cdylib`) | [Filesystem and Git worktree endpoints](../protocol/README.md#workspace-files-and-worktrees) over `BundleApi` | **Full catalog + native ABI v2**, skipped in `--bare` |
-| `bundles/builtin/session-title` | `hya/session-title` | **Native ABI v2** (`cdylib`, `capabilities: [hooks, services]`, `requires: [hya/core-agents]`) | an `event` `NativeHook` that queues the first model turn of a root session, and `TitleService` (`services`), which makes one `hya-title` call through `HostModelCaller::complete` and appends `UsageRecorded { purpose: title }` and `SessionTitled` | **Full default** through native bundle registration; skipped in `--bare`; disabled, sessions keep their default title |
-| `bundles/builtin/provider-anthropic` | `hya/provider-anthropic` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kind `anthropic` (Messages wire, `x-api-key`, prompt cache, paged model list) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-anthropic]` |
-| `bundles/builtin/provider-google` | `hya/provider-google` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kind `google` (Gemini `streamGenerateContent`, `x-goog-api-key`, paged model list) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-google]` |
-| `bundles/builtin/provider-openai` | `hya/provider-openai` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kinds `openai-response` and `openai-codex` (Responses wire and `/responses/compact` from `native/core`, `hya-provider-openai-core`) with the Codex OAuth flow (`--type openai-codex`) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-openai]` |
-| `bundles/builtin/provider-grok` | `hya/provider-grok` | **Native ABI v2** (`cdylib`, `capabilities: [providers]`) | provider kind `grok-build` (Responses wire from `hya-provider-openai-core`, Grok session headers) with its OAuth flow (`--type grok-build`) | **Full default**; loaded once at config time (`hya_app::provider_kinds::load`), not at engine time; skipped in `--bare`; bare plus this provider is `profile: bare` with `enable: [hya/provider-grok]` |
-| `bundles/builtin/plan` | `hya/plan` | **Native ABI v2** (`cdylib`) + **TUI v2** | `hya-plan` read-only main agent, `plan_exit` tool (hidden alias `plan`), `tool.visibility` native hook, and `@hya/tui-sdk` v2 `plan_exit` card renderer + `Plan` status badge | **Full catalog + native ABI v2 + TUI v2** via `hya-tool-loader` & `hya-app`; skipped in `--bare` |
-| `bundles/builtin/goal` | `hya/goal` | **Native ABI v2** (`cdylib`) | the `goal` driver (`drivers`, `hya/goal:goal`) + `GoalDriverService` (`services`), 3 goal skills (`goal-contract`, `guided-goal`, `evaluator-prompt`), and 2 private agents (`hya-goal-guide`, `hya-goal-verifier`) | **Full catalog + native ABI v2** via `hya-tool-loader` & `HostRuntime::goal_driver()`; skipped in `--bare` (`hya -p` errors cleanly when disabled) |
-| `bundles/builtin/loop` | `hya/loop` | **Native ABI v2** (`cdylib`) | the `loop` driver (`hya/loop:loop`), `LoopService` (`capabilities: [services, drivers]`), and `loop-verifier-prompt` / `loop-planner-prompt` skills | **Full catalog + native ABI v2** via `hya-tool-loader` & `HostRuntime::loop_driver()`; skipped in `--bare` (`hya loop` errors cleanly when disabled) |
-| `bundles/builtin/workflow` | `hya/workflow` | **Native ABI v2** (`cdylib`) + **TUI v2** | `workflow` tool, `WorkflowService` (`services`) DAG execution & durable replay, `ProjectionReducer` (`extensions["hya/workflow"]`), `NativeBundleApiHandler` (`apis`: `GET /workflows`, `GET /state`, `POST /command`), built-in default workflow (`workflows/plan-impl-review.hya.md`) + 3 private stage agents (`hya-pir-{planner,implementer,reviewer}`), and `@hya/tui-sdk` v2 `workflows` pane + `/workflow` slash commands | **Full catalog + native ABI v2 + TUI v2** via `hya-tool-loader` & `hya-app`; skipped in `--bare` (`hya workflow` errors cleanly when disabled) |
-| `bundles/builtin/core-agents` | `hya/core-agents` | **Static** | 2 agents: `hya-main` (`default_agent`, `can_spawn: ["*"]`) and the private `hya-title` | **Full default** through the bundle catalog like any agent bundle; without it the default agent is the core's `hya-bare` |
-| `bundles/builtin/core-skills` | `hya/core-skills` | **Static** | 2 built-in skills (`agent-bundle-authoring`, `secure-self-update`) | **Full required** via `hya-engine::skill_catalog` |
-| `bundles/builtin/core-commands` | `hya/core-commands` | **Static** | 2 built-in slash commands (`/init`, `/review`) | **Full required** via `hya-server::support::command_catalog` |
-| `bundles/builtin/basic-tui-components` | `hya/basic-tui-components` | **Static + TUI v2** (`@hya/tui-sdk`) | Standard TUI panels (Projects, Sessions, Todos, Context, Project View, Jobs) | **Full catalog** published by `hya-app::first_party_catalogs()`, loaded by `packages/hya-tui` |
-
-### 2.2 `bundles/extra/` (6 Official Extra Bundles)
-
-Source lives in the [Hya bundles repository](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/extra).
-
-Optional bundles installed on demand (`hya bundle pack` + `hya bundle install`). Verified by the standalone `bundles` CI workflow and structured for future extraction into a dedicated Marketplace repository.
-
-| Path | Bundle ID | Runtime | Capabilities | Self-check |
-| --- | --- | --- | --- | --- |
-| `bundles/extra/jev-model-router` | `hya-extra/jev-model-router` | **JS** (`process: bun`) | Hook: `chat.params` (difficulty-based dynamic model routing) | `router.test.ts` (`check: [bun, test]`) |
-| `bundles/extra/model-fallback` | `hya-extra/model-fallback` | **JS** (`process: bun`) | Hook: `model.fallback` (per-model fallback chains) | `fallback.test.ts` (`check: [bun, test]`) |
-| `bundles/extra/orchestrator` | `hya-extra/orchestrator` | **JS** (`process: bun`) | Tool: `workflow` + 4 agents (`orchestrator`, `orchestrator-scout`, `orchestrator-runner`, `orchestrator-editor`) | Static + protocol smoke |
-| `bundles/extra/token-summary` | `hya-extra/token-summary` | **JS** (`process: bun`) | Tool: `token_summary` + Session API `GET /usage` + JSON Schema | `summary.test.ts` (`check: [bun, test]`) |
-| `bundles/extra/scout` | `hya-extra/scout` | **Static + MCP** | MCP: `zvec-grep` (`stdio`) + Agent: `scout` | Static schema check |
-| `bundles/extra/zvec-grep` | `hya-extra/zvec-grep` | **Static + MCP** | MCP: `zvec-grep` (`stdio`) + Skill: `zvec-grep` | Static schema check |
-
-### 2.3 `bundles/examples/` (Developer Examples)
-
-Source lives in the [Hya bundles repository](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples).
-
-| Path | Bundle ID | Runtime | Purpose |
-| --- | --- | --- | --- |
-| `bundles/examples/argus-example` | `hya/argus-example` | **Static** | Multi-stage Workflow example with 10 subagents. |
-| `bundles/examples/cli-driver-example` | `hya/cli-driver-example` | **Native ABI v2** (`cdylib`) | `hya` commands routed to a native driver and to native BundleApi endpoints (see [CLI commands](#cli-commands-cli)). |
-| `bundles/examples/mini-agents` | `example/mini-agents` | **Native ABI v2** (`cdylib`) + **TUI v2** | Replaceability example: a `task` tool and child session built only against `hya-runtime-abi` and `@hya/tui-sdk`; installed, it replaces `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)). |
-
----
+Publish each bundle with its own SemVer identity. Users install packages
+from a registry or a local archive. The [registry protocol](registry-protocol.md)
+defines artifact selection and trust verification.
 
 ## 3. Source Directory Layout & Manifest Schema
 
@@ -149,15 +95,14 @@ schema_version: 2               # Required: v2 only (migrate v1 manifests via `h
 
 identity:
   id: acme/my-bundle            # Required: <publisher>/<name>
-  version: 1.0.0                # Required: SemVer (builtin bundles use 0.0.0 + version_ref: hya)
+  version: 1.0.0                # Required: independent bundle SemVer
   publisher: acme               # Required: publisher identifier
-version_ref: hya                # Optional: builtin bundles only; resolved to versions.toml at prepare time
 
 namespace: my-bundle            # Optional: defaults to <name>; reserved: mcp, harness, builtin, plugin
 overrides: hya/bare             # Optional: declare bundle-level override of another bundle (e.g. hya/bare)
 requires: [hya/agent-channels]  # Optional: bundles that must be enabled with this one (see "Prerequisites and default agent")
 default_agent: my-lead          # Optional: this bundle's `role: main` Agent that becomes the default primary agent
-tool_plane: internal_public     # Optional: internal_public (default) | full (honored only for trusted first-party bundles)
+tool_plane: internal_public     # Optional: internal_public (default) | full (requires verified official provenance)
 
 # Unified runtime declaration: static (default) | js | native
 runtime:
@@ -317,7 +262,7 @@ cli:
 
 Preparation rejects an invalid name, a leaf without exactly one route, a `driver` route on a non-native bundle, an `api` route to an undeclared endpoint of a JS bundle, duplicate names or flags, `conflicts_with` naming an unknown argument, `database` on a driver route or on `kind: prompt`, `value: session` or `routed_refuse` without `database: true`, more than one `value: session` argument, and a `routed_refuse` entry without exactly one known `arg` or `flag` and a `reason`. At startup `hya` rejects a command that shadows a core command or that two enabled bundles both contribute.
 
-A user-installed native bundle (`runtime.library`) contributes commands the same way, and keeps them under `--bare`; [`bundles/examples/cli-driver-example`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/cli-driver-example) routes one command to a driver, one to a native Global BundleApi endpoint, and two `database: true` commands to a Global and a Session-scope endpoint.
+A user-installed native bundle (`runtime.library`) contributes commands the same way, when enabled by the runtime selection; [`bundles/examples/cli-driver-example`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/cli-driver-example) routes one command to a driver, one to a native Global BundleApi endpoint, and two `database: true` commands to a Global and a Session-scope endpoint.
 
 #### Prerequisites and default agent (`requires:`, `default_agent:`, `can_spawn: ["*"]`)
 
@@ -547,7 +492,7 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 
 ### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
 
-All 17 first-party native bundles under `bundles/builtin/` target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` through the one path every native bundle takes, first-party or installed (`load_native_bundle`), per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
+Official native bundles target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` through the one path every native bundle takes, first-party or installed (`load_native_bundle`), per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
 
 | Exported C symbol | Required | Purpose |
 | --- | --- | --- |
@@ -605,35 +550,23 @@ hya bundle install --project -y ./my-bundle.hyabundle
 
 ---
 
-## 7. Loading, Resolution & Precedence Hierarchy
+## 7. Loading, resolution, and precedence
 
-### 7.1 `hya --bare` vs Full Mode Resolution
+Hya reads installed packages from the user registry and project bundles from
+the registered Project roots' `.hya/bundles` directories. The first root
+wins among project bundles. Project bundles shadow installed bundles by ID
+or namespace. Hya omits disabled bundles and bundles with missing
+prerequisites. Without a declared default agent, Hya uses `hya-bare`.
 
-```mermaid
-flowchart TD
-    Bare["hya --bare / hya serve --bare / hya exec --bare"] --> BareProfile["Unified SessionEngine (empty built-in bundle set)<br/>8 bare tools + code-mode (no agent()) + hya-bare agent<br/>Zero bundles/builtin/ loaded (optional user/project tiers)"]
+`--bare` excludes both bundle tiers. `--pure` also suppresses external runtime
+context and extensions. `--bundles <SPEC>` selects installed bundles and
+overrides `HYA_BUILTIN_BUNDLES` and `config.yaml` `bundles.builtin`.
 
-    Full["hya / hya serve / hya exec (Full Mode)"] --> L1["1. Native Rewriters (bundle registration)<br/>bundles/builtin/compaction"]
-    L1 --> L2["2. Native bundles (hya-tool-loader, one load path)<br/>every enabled first-party native bundle"]
-    L2 --> L3["3. Built-in Presets (immutable)<br/>core-agents, core-skills, core-commands"]
-    L3 --> L4["4. Built-in Catalogs (hya-app)<br/>multi-agent, agent-channels, plan, goal, loop, workflow, basic-tui-components"]
-    L4 --> L5["5. Global Installed Registry<br/>$XDG_DATA_HOME/hya/bundles/registry.sqlite3"]
-    L5 --> L6["6. Project Tier (highest precedence, ADR-0027)<br/>&lt;project-root&gt;/.hya/bundles/&lt;name&gt;/"]
-```
-
-- **Precedence (highest to lowest):** `Project Tier` (`<root>/.hya/bundles/`, ordered by registered Project roots, first root wins) → `Global Installed Registry` (`registry.sqlite3`) → `Built-in Catalog Tier`.
-- **Immutability guard:** Built-in identities (`hya/*` presets) cannot be uninstalled or replaced in place, and no bundle may declare the core's `hya-bare` agent id; any other agent id clash (such as a second `hya-main`) fails catalog composition as a duplicate agent id.
-
-### 7.2 Physical Load Sources for `bundles/builtin/`
-
-Hya selects the physical load source for the 21 built-in bundles automatically based on how `hya` is launched:
-
-1. **Development checkout (Cargo build outside `<prefix>/bin/`):**
-   - *Manifests & static assets:* Reads directly from `bundles/builtin/<name>/` (or `HYA_FIRST_PARTY_SOURCE_ROOT` when pinned by daemon rollback snapshots), falling back to `<target-dir>/bundles/hya-<name>.hyabundle`.
-   - *Native dynamic libraries:* Searches `<exe-dir>/deps/libhya_<name>.*`, `<exe-dir>/libhya_<name>.*`, and Cargo per-unit `build/hya-<name>/*/out/libhya_<name>.*`, verifying the 32-byte ABI digest before falling back to `.hyabundle` extraction.
-2. **Installed release prefix (`<prefix>/bin/hya`):**
-   - *Strict allowlist:* Trusts only `<prefix>/bundles/hya-<name>.hyabundle`, ignoring source directories outside the prefix.
-   - *Native extraction & cache:* Verifies archive SHA-256 and manifest integrity, extracts `native/libhya_<name>.*` to a read-only content-addressed cache (preserving stable inodes), verifies the 32-byte ABI digest, and loads via `dlopen(RTLD_NOW | RTLD_LOCAL)`.
+`runtime.native_artifact` in `.hya-prepared.json` records `target`,
+`abi_version`, `abi_digest`, `rustc`, and `library_sha256`. The loader checks
+the library's actual ABI digest at registration. Only a bundle with
+verified `TrustTier::Official` can activate `tool_plane: full`. See the
+[registry protocol](registry-protocol.md) for the exact fields and policy.
 
 ### 7.3 Config Injection & Runtime Materialization
 
@@ -645,34 +578,10 @@ Hya selects the physical load source for the 21 built-in bundles automatically b
 
 ---
 
-## 8. Independent Bundle CI Architecture
+## 8. Independent bundle releases
 
-Bundle CI is split out of Hya's core workspace workflow (`.github/workflows/ci.yml`) into a dedicated built-in bundle workflow backed by a zero-dependency portable runner under `scripts/bundle-ci/`:
-
-```text
-.github/workflows/
-├── ci.yml                  # Core Hya CI (Rust crates, E2E, Frontend, TUI, Docs)
-└── builtin-bundles.yml     # Workflow: builtin-bundles (bundles/builtin/**, required branch gate)
-
-scripts/bundle-ci/
-├── discover.mjs            # Scans bundle roots, classifies native/js/tui/static, emits Actions matrix JSON
-└── verify.mjs              # Zero-dependency verifier: static checks, check.command, JSON-RPC smoke, pack check
-```
-
-### 8.1 `builtin-bundles` Workflow (`.github/workflows/builtin-bundles.yml`)
-
-Scoped strictly to `bundles/builtin/**` (plus the bundle core, loader, and tooling crates and workflow self-changes), running without `hya-e2e`, unrelated crates, or TUI suites:
-
-1. **`discover`** — scans `bundles/builtin/*` and emits separate `native` (17 ABI v2 bundles) and `js_static` (4 static / TUI bundles) matrices.
-2. **`validate`** — runs `scripts/bundle-ci/verify.mjs` static schema and descriptor validation across all 21 built-in bundles.
-3. **`test-native`** *(17-way matrix)* — runs per-crate `cargo clippy` and `cargo test`, compiles the `cdylib`, verifies the zero-linkage red line and all four required ABI v2 exported symbols (`hya_native_abi_v2`, `hya_native_with_runtime_v2`, `hya_native_share_deadline_v2`, `hya_native_register_v2`), and packs/verifies `.hyabundle`.
-4. **`test-js-static`** *(4-way matrix)* — requires only Bun (no Rust build); executes `check.command` and black-box JSON-RPC / TUI checks via `scripts/bundle-ci/verify.mjs`, plus `.hyabundle` pack/verify.
-5. **`bare-vs-full-smoke`** — confirms `hya exec --bare` runs without `bundles/builtin/` and that all 21 staged `.hyabundle` packages load cleanly.
-6. **`builtin-bundles-gate`** — single summary status check for branch protection.
-
-### 8.2 Official extra and example bundle releases
-
-The [Hya bundles release workflow](https://github.com/chrono-foundry/hya-bundles/actions/workflows/release-official-bundle.yml)
-packs and signs these bundles on tagged releases. The official registry lists
-portable and target-specific artifacts. Native artifacts carry the target triple,
-ABI version, and ABI digest used by the host to select a compatible package.
+The [official bundle repository](https://github.com/chrono-foundry/hya-bundles)
+builds native packages against the four-crate ABI SDK and publishes
+target-specific signed archives. Core CI uses local fixtures. The host
+release publishes a target-specific SDK and can notify the official bundle
+repository with the `hya-abi-changed` event.

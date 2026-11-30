@@ -2,7 +2,7 @@
 //!
 //! A bundle's user-owned configuration file lives beside the bundle's scope:
 //!
-//! * user installs and first-party bundles use
+//! * user-installed bundles use
 //!   `<hya config dir>/bundles/<percent-encoded-bundle-id>/config.yml`, where
 //!   the Hya config dir holds the active `config.yaml`;
 //! * project bundles (`hya bundle install --project`) use their own source
@@ -30,7 +30,7 @@ pub const USER_BUNDLE_CONFIG_DIR_NAME: &str = "bundles";
 /// Where one bundle's configuration is resolved from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleConfigScope<'a> {
-    /// User/global installs and first-party bundles.
+    /// User-installed bundles.
     User,
     /// A project bundle rooted at its source directory under `.hya/bundles`.
     Project(&'a Path),

@@ -282,12 +282,10 @@ fn strict_open_rejects_unopenable_database_across_serve_and_short_commands() -> 
     assert!(det_err.contains("open store") || log.contains("open store"));
 
     let sid = hya_proto::SessionId::new().to_string();
-    for args in [
-        vec!["sessions", "archive", &sid],
-        vec!["workflow", "state", "--session", &sid],
-    ] {
+    {
+        let args = ["sessions", "archive", &sid];
         let out = run_bounded(
-            scratch.hya().arg("--db").arg(&db).args(&args),
+            scratch.hya().arg("--db").arg(&db).args(args),
             Duration::from_secs(10),
         )?;
         let err = String::from_utf8_lossy(&out.stderr);

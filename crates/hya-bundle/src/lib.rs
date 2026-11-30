@@ -8,35 +8,30 @@ mod catalog;
 mod catalog_document;
 mod cli_validation;
 mod error;
-mod first_party;
 mod hook;
 mod package;
 mod prepared;
 mod prerequisites;
+mod selection;
 mod source;
 
 pub use catalog::BundleCatalog;
 pub use catalog_document::{PreparedBundleIndex, PreparedCatalog};
 pub use error::BundleError;
-pub use first_party::{
-    BUILTIN_BUNDLE_PRESETS, BUILTIN_BUNDLES_ENV, BuiltinBundleEntry, BuiltinBundleProfile,
-    BuiltinBundleSelection, BuiltinBundleStatus, BuiltinResolutionReport, FIRST_PARTY_BUNDLES,
-    FIRST_PARTY_PREREQUISITES, FIRST_PARTY_SOURCE_ROOT_ENV, FirstPartySource, PRESET_BUNDLES,
-    first_party_bundle, first_party_bundle_optional, first_party_package_name, first_party_source,
-    first_party_source_directory, first_party_source_root, grants_full_tool_plane,
-    grants_full_tool_plane_for_tier, is_trusted_first_party, load_first_party,
-    resolve_first_party_bundles, resolve_first_party_bundles_with,
-};
 pub use hook::{
     IdentityReaderFn, SourcePreparerFn, has_source_preparer, prepare_source_via_hook,
     read_bundle_identity_via_hook, register_source_preparer,
 };
+pub use hya_bundle_trust::TrustTier;
 pub use hya_proto::bundle::*;
 pub use package::{
     PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES, PackageFormat, closure_paths,
     detect_package_format, inspect_public_package, read_public_package,
 };
 pub use prerequisites::missing_prerequisites;
+pub use selection::{
+    BUILTIN_BUNDLE_PRESETS, BUILTIN_BUNDLES_ENV, BuiltinBundleProfile, BuiltinBundleSelection,
+};
 pub use source::{BundleSource, SourceFile};
 
 /// Shared prepared-level validation primitives used by both runtime decoding
@@ -51,4 +46,10 @@ pub mod validation {
         validate_override_target, validate_overrides, validate_permission_modes, validate_process,
         validate_relations, validate_resource_views, validate_schemas, validate_tui,
     };
+}
+
+/// Whether a bundle requests the full Harness plane and has verified provenance for it.
+#[must_use]
+pub fn grants_full_tool_plane_for_tier(bundle: &Bundle, tier: hya_bundle_trust::TrustTier) -> bool {
+    bundle.tool_plane() == crate::BundleToolPlane::Full && tier.allows_full_tool_plane()
 }

@@ -87,7 +87,7 @@ Saved keys from `hya login` or `/key` always take priority over `api_key` in `co
 
 ## Where provider kinds come from
 
-Every `kind` a provider uses is registered when Hya starts. The core always registers `openai` (aliases `openai-compatible` and `openai-completion`). Every other kind, with its OAuth login and its model-list adapter, lives in a provider bundle under `bundles/builtin/`, a native library that Hya loads at startup when the built-in bundle selection (`bundles.builtin` in `config.yaml`) enables it:
+Hya registers provider kinds at startup. The core registers `openai` (aliases `openai-compatible` and `openai-completion`). The official `providers` and `default` registry profiles supply the other kinds and their OAuth and model-list adapters. Run `hya bundle install --profile providers -y` to install the provider bundles.
 
 | Bundle id | Kinds | OAuth type |
 | --- | --- | --- |
@@ -96,7 +96,7 @@ Every `kind` a provider uses is registered when Hya starts. The core always regi
 | `hya/provider-openai` | `openai-response`, `openai-codex` | `openai-codex` |
 | `hya/provider-grok` | `grok-build` | `grok-build` |
 
-`profile: full` (the default) enables them all. `hya --bare` and `profile: bare` enable none, so only `openai` (and the offline `hya/offline` model) routes; list an id under `enable` to add its kinds back:
+The runtime's `bundles.builtin.profile: full` default selects every enabled installed provider bundle. With `profile: bare`, select the provider bundle IDs you need. `openai` and `hya/offline` are available with an empty selection.
 
 ```yaml
 bundles:

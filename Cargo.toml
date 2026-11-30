@@ -5,31 +5,6 @@ resolver = "3"
 default-members = ["crates/hya-backend"]
 members = [
     "crates/*",
-    "bundles/shared/file-diff",
-    "bundles/shared/iteration-driver",
-    "bundles/shared/team-contract",
-    "bundles/builtin/hashline/native",
-    "bundles/builtin/coding-extras/native/core",
-    "bundles/builtin/coding-extras/native",
-    "bundles/builtin/multi-agent/native/core",
-    "bundles/builtin/multi-agent/native",
-    "bundles/builtin/agent-channels/native/core",
-    "bundles/builtin/agent-channels/native",
-    "bundles/builtin/network/native",
-    "bundles/builtin/compaction/native",
-    "bundles/builtin/plan/native",
-    "bundles/builtin/goal/native",
-    "bundles/builtin/loop/native",
-    "bundles/builtin/workflow/native/core",
-    "bundles/builtin/workflow/native",
-    "bundles/builtin/workspace-files/native",
-    "bundles/builtin/session-title/native",
-    "bundles/builtin/provider-anthropic/native",
-    "bundles/builtin/provider-google/native",
-    "bundles/builtin/provider-openai/native/core",
-    "bundles/builtin/provider-openai/native",
-    "bundles/builtin/provider-grok/native",
-    "bundles/builtin/direct-shell/native",
     "crates/hya-backend/tests/fixtures/cli-driver-example/native",
     "crates/hya-e2e/tests/fixtures/mini-agents/native",
 ]
@@ -55,18 +30,6 @@ hya-provider-test-support = { path = "crates/hya-provider-test-support" }
 hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
 hya-runtime-abi = { path = "crates/hya-runtime-abi" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
-hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
-hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
-hya-bundle-team-contract = { path = "bundles/shared/team-contract" }
-hya-hashline = { path = "bundles/builtin/hashline/native" }
-hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
-hya-coding-extras = { path = "bundles/builtin/coding-extras/native" }
-hya-multi-agent-core = { path = "bundles/builtin/multi-agent/native/core" }
-hya-agent-channels-core = { path = "bundles/builtin/agent-channels/native/core" }
-hya-agent-channels = { path = "bundles/builtin/agent-channels/native" }
-hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
-hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
-hya-workflow = { path = "bundles/builtin/workflow/native" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
 hya-engine = { path = "crates/hya-engine" }
@@ -141,9 +104,6 @@ indexmap = { version = "2", features = ["serde"] }
 serde_norway = "0.9" # maintained serde_yaml fork — YAML config parsing
 regex = "1"
 rand_core = { version = "0.9", features = ["os_rng"] }
-similar = "2"
-xxhash-rust = { version = "0.8", features = ["xxh32"] }
-mime_guess = "2.0.5"
 libc = "0.2"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "json", "uuid", "time", "macros", "migrate"] }
 thiserror = "1"

@@ -2,7 +2,6 @@
 //! `cargo run -p xtask -- --help` to list the available tasks.
 
 mod boundary;
-mod first_party_release;
 mod gen_api;
 mod gen_plugin;
 mod gen_relay;
@@ -31,7 +30,6 @@ const TASKS: &[(&str, Task)] = &[
         "package-native-tool-library",
         package_bundle::run_native_library,
     ),
-    ("stage-first-party-bundles", first_party_release::run),
     ("stage-release", release_staging::run),
     ("stage-bun-programs", release_staging::run_bun_programs),
     ("release-rehearsal", release_rehearsal::run),

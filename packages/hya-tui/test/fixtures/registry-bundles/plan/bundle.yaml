@@ -1,0 +1,13 @@
+identity:
+  id: hya/plan
+assets:
+  - { id: tui-main, path: tui/main.ts }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.render
+    - tui.status_item
+    - tui.session.read
+    - tui.transcript.read

@@ -133,7 +133,7 @@ test.describe("daemon lifecycle, archive/resume, and empty-session cleanup", () 
     const backend = await backendOf(workspace)
     // Seed an earlier session of the directory so --continue falls back to it.
     const { session: older } = await api<{ session: { id: string } }>(backend, "POST", "/v2/sessions", {
-      agent: "hya-main", model: fakeModelRef, workdir: backend.dir,
+      model: fakeModelRef, workdir: backend.dir,
     })
     await api(backend, "PATCH", `/v2/sessions/${older.id}`, { title: "Older work" })
 

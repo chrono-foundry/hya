@@ -73,7 +73,6 @@ IGNORED_EXACT_FILES = {
     ".gitattributes",
     ".gitignore",
     ".github/PULL_REQUEST_TEMPLATE.md",
-    ".github/workflows/builtin-bundles.yml",
     ".github/workflows/install-smoke.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/release.yml",
@@ -102,11 +101,6 @@ GENERATED_PROTOCOL_DOCS = {
 
 # Cross-boundary Rust crates / plugin adapters where backend & frontend meet.
 CONTRACT_PREFIXES = (
-    "bundles/builtin/agent-channels/tui/",
-    "bundles/builtin/basic-tui-components/",
-    "bundles/builtin/multi-agent/tui/",
-    "bundles/builtin/plan/tui/",
-    "bundles/builtin/workflow/tui/",
     "crates/hya-api/",
     "crates/hya-backend/",
     "crates/hya-plugin/",
@@ -132,7 +126,6 @@ CONTRACT_EXACT_FILES = {
 # `tui` via `rust=True` so implicit backend <-> TUI regressions are caught).
 RUST_ONLY_PREFIXES = (
     ".config/",
-    "bundles/builtin/",
     "crates/",
     "plugins/",
     "proto/",

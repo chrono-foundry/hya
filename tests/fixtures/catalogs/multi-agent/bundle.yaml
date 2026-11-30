@@ -1,0 +1,27 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/multi-agent
+  version: 1.0.0
+  publisher: fixture
+tool_plane: full
+namespace: multi-agent
+resources:
+  tools:
+  - id: list_agents
+    path: tools/list_agents.json
+  - id: task
+    path: tools/task.json
+  - id: search_agent
+    path: tools/search_agent.json
+  - id: archive
+    path: tools/archive.json
+  - id: wait
+    path: tools/wait.json
+  - id: report
+    path: tools/report.json
+agents:
+- path: agents/hya-task.md
+- path: agents/hya-scout.md
+- path: agents/hya-reviewer.md
+runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }

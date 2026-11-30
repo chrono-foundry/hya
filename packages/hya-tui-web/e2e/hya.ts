@@ -17,7 +17,7 @@ import {
   api, hyaTui, bunAdapterMain, fakeModelRef, hyaBin, prepareBackend, requireHya, startBackend, tuiMain,
   type Backend, type BackendSetup, type BundleFiles, type McpServerOption, type PermissionModel,
 } from "./backend"
-export { api, hyaTui, fakeModelRef, hyaBin, mcpToolsServer, tuiMain, type Backend, type BundleFiles, type McpServerOption, type PermissionModel } from "./backend"
+export { api, basicTuiComponents, hyaTui, fakeModelRef, hyaBin, mcpToolsServer, tuiMain, type Backend, type BundleFiles, type McpServerOption, type PermissionModel } from "./backend"
 
 /**
  * A `kind: Bundle` package that declares `permission_modes:` and answers
@@ -95,7 +95,7 @@ export type FakeModelOption = {
   contextLimit?: number
   /** `modalities.input` per model id (docs/configuration.md), e.g. `{ model: ["text"] }` to make a model refuse image attachments. */
   modelModalities?: Record<string, string[]>
-  /** Pin agents' models in the backend config (`agents.<id>.model`), e.g. `{ "hya-main": "fake/beta" }`. */
+  /** Pin agents' models in the backend config (`agents.<id>.model`), e.g. `{ "hya-bare": "fake/beta" }`. */
   agentModels?: Record<string, string>
 }
 
@@ -130,6 +130,8 @@ type Options = {
    * default) writes none.
    */
   projectBundles: Record<string, BundleFiles> | undefined
+  /** Fixtures installed in the isolated backend's user bundle registry. */
+  userBundles: Record<string, BundleFiles> | undefined
   /**
    * Stdio MCP servers for the isolated backend's config `mcp:` map, by
    * server name (`test.use({ mcpServers: { many: { command: mcpToolsServer(40) } } })`);
@@ -172,6 +174,7 @@ const setupOf = (fakeModel: FakeModel | undefined, model: FakeModelOption | unde
 const withOptions = base.extend<{ fakeModel: FakeModel | undefined } & Options>({
   model: [undefined, { option: true }],
   projectBundles: [undefined, { option: true }],
+  userBundles: [undefined, { option: true }],
   mcpServers: [undefined, { option: true }],
   preset: [undefined, { option: true }],
   bare: [undefined, { option: true }],
@@ -214,10 +217,10 @@ export const launchTest = withOptions.extend<{ workspace: Workspace }>({
 })
 
 export const test = withOptions.extend<Fixtures>({
-  backend: async ({ fakeModel, model, projectBundles, mcpServers, bare }, use) => {
+  backend: async ({ fakeModel, model, projectBundles, userBundles, mcpServers, bare }, use) => {
     requireHya()
     const root = await mkdtemp(join(tmpdir(), "hya-tui-web-"))
-    const { child, backend } = await startBackend(root, setupOf(fakeModel, model, projectBundles, mcpServers, bare))
+    const { child, backend } = await startBackend(root, { ...setupOf(fakeModel, model, projectBundles, mcpServers, bare), userBundles })
     await use(backend)
     if (child.exitCode === null) {
       const exited = new Promise((resolve) => child.once("exit", resolve))
@@ -273,7 +276,7 @@ export async function waitForSession(backend: Backend, timeout = 15_000): Promis
  * Returns the new session's id.
  */
 export async function headlessTurn(backend: Backend, text: string): Promise<string> {
-  const { session } = await api<{ session: { id: string } }>(backend, "POST", "/v2/sessions", { agent: "hya-main", model: fakeModelRef, workdir: backend.dir })
+  const { session } = await api<{ session: { id: string } }>(backend, "POST", "/v2/sessions", { model: fakeModelRef, workdir: backend.dir })
   await api(backend, "POST", `/v2/sessions/${session.id}/turns`, { prompt: { text } })
   return session.id
 }

@@ -185,9 +185,9 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     Ok(())
 }
 
-/// A `--protocol` whose provider bundle is disabled names that bundle.
+/// An uninstalled provider kind is unavailable.
 #[test]
-fn protocol_of_a_disabled_bundle_names_the_bundle() -> TestResult {
+fn protocol_requires_an_installed_provider_bundle() -> TestResult {
     let s = Scratch::new("hya-provider-bare-protocol")?;
     let dir = s.0.join("config/hya");
     fs::create_dir_all(&dir)?;
@@ -198,9 +198,7 @@ fn protocol_of_a_disabled_bundle_names_the_bundle() -> TestResult {
     let out = provider(&s, &["add", "--name", "x", "--protocol", "anthropic"], "")?;
     let text = combined_text(&out);
     assert!(
-        !out.status.success()
-            && text.contains("unknown provider kind `anthropic`")
-            && text.contains("hya/provider-anthropic (disabled)"),
+        !out.status.success() && text.contains("unknown provider kind `anthropic`"),
         "{text}"
     );
     Ok(())

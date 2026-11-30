@@ -23,9 +23,7 @@ use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::installed_bundle_refresh::{
-    ActiveBundles, composes_into_catalog, is_shadowed_by, resolve_active_bundles, retain_satisfied,
-};
+use crate::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles, retain_satisfied};
 
 /// One bundle's CLI contribution.
 #[derive(Clone, Debug)]
@@ -36,13 +34,10 @@ pub struct CliContribution {
     pub command: CliCommand,
 }
 
-/// The CLI contributions of the active bundles: unshadowed enabled first-party
-/// bundles (none with `bare`) and, unless `pure`, enabled satisfied installed
-/// bundles, after applying installed-over-first-party shadowing.
+/// The CLI commands contributed by selected user-installed bundles.
 ///
 /// # Errors
-/// A first-party bundle or the installed registry fails to load, or an explicit
-/// `HYA_BUILTIN_BUNDLES` specification is invalid.
+/// The registry fails to load or the runtime selection is invalid.
 pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<CliContribution>> {
     cli_contributions_for(bare, None, pure).await
 }
@@ -50,13 +45,12 @@ pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<Cli
 /// [`cli_contributions`] with an explicit `--bundles <SPEC>` override.
 ///
 /// Precedence matches [`crate::builtin_selection_for`], except malformed
-/// `config.yaml` falls back to default built-ins so `hya --help` and read-only
+/// `config.yaml` falls back to the default selection so `hya --help` and read-only
 /// inspection keep working. Explicit `--bundles` or `HYA_BUILTIN_BUNDLES`
 /// syntax errors are still returned so typos surface immediately.
 ///
 /// # Errors
-/// A `--bundles` / `HYA_BUILTIN_BUNDLES` specification is invalid, or a
-/// first-party bundle or the installed registry fails to load.
+/// The selection is invalid or the registry fails to load.
 pub async fn cli_contributions_for(
     bare: bool,
     bundles: Option<&str>,
@@ -95,10 +89,8 @@ fn resolve_cli_selection(
 
 fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
     active
-        .first_party
+        .installed
         .iter()
-        .map(|(_, catalog)| *catalog)
-        .chain(active.installed.iter())
         .flat_map(PreparedCatalog::bundles)
         .flat_map(|bundle| {
             bundle.cli().iter().map(|command| CliContribution {
@@ -166,24 +158,11 @@ pub async fn invoke_read_only_bundle_api_for(
         .await
         .context("resolve active bundles for read-only CLI command")?;
 
-    // Resolve the target bundle: installed replacement wins over first-party.
-    let installed_target = active
+    let target_bundle = active
         .installed
         .iter()
-        .find(|catalog| catalog.bundles()[0].identity().id == bundle_id);
-    let first_party_target = if installed_target.is_none() {
-        active
-            .first_party
-            .iter()
-            .find(|(id, _)| *id == bundle_id)
-            .copied()
-    } else {
-        None
-    };
-
-    let target_bundle = installed_target
-        .map(|catalog| &catalog.bundles()[0])
-        .or_else(|| first_party_target.map(|(_, catalog)| &catalog.bundles()[0]))
+        .flat_map(PreparedCatalog::bundles)
+        .find(|bundle| bundle.identity().id == bundle_id)
         .with_context(|| format!("bundle `{bundle_id}` is not active"))?;
 
     let is_native_v2 = target_bundle
@@ -193,34 +172,19 @@ pub async fn invoke_read_only_bundle_api_for(
         return Ok(None);
     }
 
-    let snapshot = build_read_only_scope_snapshot(&selection, &active, &cwd, &project_roots, pure)?;
+    let snapshot =
+        build_read_only_scope_snapshot(&active, &cwd, &project_roots, pure || selection.is_bare())?;
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
         noop: hya_tool_loader::noop_host_runtime(),
         config_file: crate::config::active_config_path(),
         snapshot,
     });
 
-    let regs = if let Some(catalog) = installed_target {
-        hya_tool_loader::load_installed_native_bundle(
-            &hya_tool::ToolRegistry::default(),
-            &catalog.bundles()[0],
-            Arc::clone(&host_runtime),
-        )
-        .map_err(anyhow::Error::msg)?
-    } else if let Some((fp_id, _)) = first_party_target {
-        let mut loaded = hya_tool_loader::load_native_bundles(
-            &hya_tool::ToolRegistry::default(),
-            &[fp_id],
-            Arc::clone(&host_runtime),
-        )
-        .map_err(|error| anyhow::anyhow!("load native bundle `{fp_id}`: {error}"))?;
-        loaded
-            .pop()
-            .map(|(_, regs)| regs)
-            .with_context(|| format!("native bundle `{fp_id}` returned no registrations"))?
-    } else {
-        anyhow::bail!("bundle `{bundle_id}` is not active");
-    };
+    let regs = hya_tool_loader::load_installed_native_bundle(
+        &hya_tool::ToolRegistry::default(),
+        target_bundle,
+        Arc::clone(&host_runtime),
+    )?;
 
     let (handler, endpoint) = regs
         .api_handlers
@@ -261,7 +225,6 @@ pub async fn invoke_read_only_bundle_api_for(
 /// (unless `pure`), shadowing rules, and load diagnostics — without starting
 /// `SessionEngine`, plugins, MCP servers, or native services.
 fn build_read_only_scope_snapshot(
-    selection: &BuiltinBundleSelection,
     active: &ActiveBundles,
     cwd: &Path,
     project_roots: &[PathBuf],
@@ -356,7 +319,7 @@ fn build_read_only_scope_snapshot(
         }
     }
 
-    // Precedence: project > installed > first-party (matching `compose`).
+    // Project bundles take precedence over installed bundles.
     let project_bundles: Vec<&Bundle> = project_catalogs
         .iter()
         .map(|catalog| &catalog.bundles()[0])
@@ -373,23 +336,9 @@ fn build_read_only_scope_snapshot(
         }
     }
     third_party_refs.extend(project_catalogs.iter());
-    let (third_party_refs, unsatisfied) = retain_satisfied(selection, third_party_refs)
-        .map_err(|error| anyhow::anyhow!("resolve read-only scope prerequisites: {error}"))?;
+    let (catalog_refs, unsatisfied) = retain_satisfied(third_party_refs);
     for (_, warning) in unsatisfied {
         diagnostics.push(warning);
-    }
-
-    let higher_bundles: Vec<&Bundle> = third_party_refs
-        .iter()
-        .map(|catalog| &catalog.bundles()[0])
-        .collect();
-    let mut catalog_refs = third_party_refs;
-    for (_, catalog) in &active.first_party {
-        let bundle = &catalog.bundles()[0];
-        if composes_into_catalog(bundle) && !is_shadowed_by(bundle, higher_bundles.iter().copied())
-        {
-            catalog_refs.push(*catalog);
-        }
     }
 
     let bundle_catalog = BundleCatalog::from_verified_catalogs(&catalog_refs)
@@ -547,16 +496,15 @@ mod tests {
     }
 
     #[test]
-    fn installed_same_id_shadows_first_party_cli_with_or_without_cli_section() {
+    fn installed_bundle_cli_is_driven_by_its_manifest() {
         let selection = BuiltinBundleSelection::full();
 
-        // Replacement with its own `-p` claim: only replacement appears, no duplicate.
+        // The installed manifest supplies the prompt claim.
         let replacement_goal = prepare(
             "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [drivers] }\ncli:\n  - { kind: prompt, driver: custom-goal }\n",
         );
         let active =
-            resolve_active_bundles_from(&selection, vec![replacement_goal], BTreeSet::new())
-                .unwrap();
+            resolve_active_bundles_from(&selection, vec![replacement_goal], BTreeSet::new());
         let contribs = contributions_of(&active);
         let prompts: Vec<_> = contribs
             .iter()
@@ -566,27 +514,25 @@ mod tests {
         assert_eq!(prompts[0].bundle, "hya/goal");
         assert_eq!(prompts[0].command.driver.as_deref(), Some("custom-goal"));
 
-        // Replacement that omits `cli:` completely: first-party `-p` claim is suppressed!
+        // An installed bundle without a CLI declaration contributes no command.
         let silent_goal = prepare(
             "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\n",
         );
-        let active =
-            resolve_active_bundles_from(&selection, vec![silent_goal], BTreeSet::new()).unwrap();
+        let active = resolve_active_bundles_from(&selection, vec![silent_goal], BTreeSet::new());
         let contribs = contributions_of(&active);
         assert!(
             contribs
                 .iter()
                 .all(|c| c.command.kind != CliCommandKind::Prompt),
-            "shadowed first-party `hya/goal` `-p` claim must be suppressed: {contribs:?}"
+            "no bundle declares a prompt command: {contribs:?}"
         );
 
-        // Replacement using `overrides: hya/workflow` with a different id suppresses first-party `hya workflow`.
+        // A third-party bundle can contribute a workflow command.
         let override_workflow = prepare(
             "kind: Bundle\nschema_version: 2\nidentity: { id: acme/my-workflow, version: 1.0.0, publisher: acme }\noverrides: hya/workflow\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [apis] }\ncli:\n  - { name: workflow, api: custom_wf }\n",
         );
         let active =
-            resolve_active_bundles_from(&selection, vec![override_workflow], BTreeSet::new())
-                .unwrap();
+            resolve_active_bundles_from(&selection, vec![override_workflow], BTreeSet::new());
         let contribs = contributions_of(&active);
         let wf_cmds: Vec<_> = contribs
             .iter()

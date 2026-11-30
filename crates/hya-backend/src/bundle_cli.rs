@@ -655,19 +655,19 @@ mod tests {
         ));
     }
 
-    fn first_party(ids: &[&str]) -> Vec<CliContribution> {
-        hya_bundle_tooling::install_source_preparer();
+    fn fixture_commands(ids: &[&str]) -> Vec<CliContribution> {
         ids.iter()
             .flat_map(|id| {
-                let catalog = hya_bundle::first_party_bundle(id).unwrap();
-                catalog.bundles()[0]
-                    .cli()
-                    .iter()
-                    .map(|command| CliContribution {
-                        bundle: (*id).to_string(),
-                        command: command.clone(),
-                    })
-                    .collect::<Vec<_>>()
+                let yaml = match *id {
+                    "hya/goal" => include_str!("../tests/fixtures/goal-cli.yaml"),
+                    "hya/loop" => include_str!("../tests/fixtures/loop-cli.yaml"),
+                    "hya/workflow" => include_str!("../tests/fixtures/workflow-cli.yaml"),
+                    _ => panic!("no fixture for {id}"),
+                };
+                contributions(yaml).into_iter().map(|mut contribution| {
+                    contribution.bundle = (*id).to_string();
+                    contribution
+                })
             })
             .collect()
     }
@@ -675,7 +675,7 @@ mod tests {
     /// `hya -p` and `hya loop` keep their pre-bundle flag surface.
     #[test]
     fn goal_and_loop_flags_are_byte_compatible() {
-        let contributions = first_party(&["hya/goal", "hya/loop"]);
+        let contributions = fixture_commands(&["hya/goal", "hya/loop"]);
         let Parsed::Prompt { route, args, .. } = parse_with(
             argv("hya -p ship --max-iterations 3 --evaluator-model deep/o3-mini"),
             &contributions,
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn prompt_contributed_flags_require_prompt_and_validate_u32_bounds() {
-        let contributions = first_party(&["hya/goal", "hya/loop"]);
+        let contributions = fixture_commands(&["hya/goal", "hya/loop"]);
         // Bare `hya`, core subcommands, and other bundle commands still parse
         // cleanly even though `--max-iterations` has a default and requires `-p`.
         assert!(matches!(
@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn scan_global_flags_ignores_flag_values_and_post_double_dash_tokens() {
-        let contributions = first_party(&["hya/goal", "hya/loop", "hya/workflow"]);
+        let contributions = fixture_commands(&["hya/goal", "hya/loop", "hya/workflow"]);
         let (full, _, _) = build_command(&contributions).unwrap();
 
         // Flag value `--bare` for `--target` or `-p` is NOT global `--bare`.

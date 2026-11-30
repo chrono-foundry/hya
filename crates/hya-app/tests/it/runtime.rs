@@ -8,73 +8,10 @@ use std::path::PathBuf;
 use tower::ServiceExt;
 
 #[test]
-fn builtin_agent_catalog_includes_first_party_workflow_bundle() {
-    hya_bundle_prepare::install_source_preparer();
-    let catalog = builtin_agent_catalog().expect("builtin agent catalog must build");
-    assert!(
-        catalog.bundles().bundles().len() >= 2,
-        "fresh process includes the immutable first-party bundles"
-    );
-    assert!(
-        catalog.bundles().bundles().iter().any(|bundle| {
-            bundle.identity().id == "hya/workflow"
-                && bundle
-                    .extensions()
-                    .iter()
-                    .any(|asset| asset.source_path == "workflows/plan-impl-review.hya.md")
-        }),
-        "first-party Workflow source must be cataloged"
-    );
-    let goal = catalog
-        .bundles()
-        .bundles()
-        .iter()
-        .find(|bundle| bundle.identity().id == "hya/goal")
-        .expect("goal first-party bundle");
-    assert_eq!(goal.kind(), hya_bundle::PreparedBundleKind::Bundle);
-    assert_eq!(goal.agents().len(), 2);
-    for skill in ["goal-contract", "guided-goal", "evaluator-prompt"] {
-        assert!(
-            goal.skills()
-                .iter()
-                .any(|resource| resource.local_id == skill)
-        );
-    }
-    assert!(
-        catalog
-            .bundles()
-            .bundles()
-            .iter()
-            .all(|bundle| bundle.identity().id != "hya/goal-loop"),
-        "legacy hya/goal-loop must be retired once hya/goal and hya/loop are extracted"
-    );
-    let loop_bundle = catalog
-        .bundles()
-        .bundles()
-        .iter()
-        .find(|bundle| bundle.identity().id == "hya/loop")
-        .expect("loop first-party bundle");
-    assert_eq!(loop_bundle.kind(), hya_bundle::PreparedBundleKind::Bundle);
-    for skill in ["loop-verifier-prompt", "loop-planner-prompt"] {
-        assert!(
-            loop_bundle
-                .skills()
-                .iter()
-                .any(|resource| resource.local_id == skill)
-        );
-    }
-    for id in [
-        "hya-main",
-        "hya-plan",
-        "hya-scout",
-        "hya-task",
-        "hya-reviewer",
-    ] {
-        assert!(
-            catalog.resolve(id).is_some(),
-            "builtin `{id}` must resolve without any installed bundle"
-        );
-    }
+fn core_catalog_starts_with_the_bare_agent() {
+    let catalog = builtin_agent_catalog().expect("core agent catalog");
+    assert!(catalog.bundles().bundles().is_empty());
+    assert_eq!(catalog.default_agent_id(), hya_engine::BARE_AGENT_ID);
 }
 
 #[test]

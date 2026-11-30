@@ -1,8 +1,31 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context as _, bail};
-use hya_bundle::FIRST_PARTY_BUNDLES;
 use hya_bundle_tooling::registry::RegistryProfile;
+
+const DEFAULT: &[&str] = &[
+    "hya/hashline",
+    "hya/coding-extras",
+    "hya/multi-agent",
+    "hya/network",
+    "hya/core-skills",
+    "hya/core-commands",
+    "hya/core-agents",
+    "hya/agent-channels",
+    "hya/goal",
+    "hya/loop",
+    "hya/workflow",
+    "hya/plan",
+    "hya/basic-tui-components",
+    "hya/compaction",
+    "hya/workspace-files",
+    "hya/session-title",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/direct-shell",
+];
 
 const TUI: &[&str] = &[
     "hya/core-agents",
@@ -30,7 +53,7 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     let minimal = [TUI, PROVIDERS, CODING].concat();
 
     for (name, description, bundles) in [
-        ("default", "All first-party bundles", FIRST_PARTY_BUNDLES),
+        ("default", "All first-party bundles", DEFAULT),
         ("minimal", "Lightweight coding setup", minimal.as_slice()),
         ("providers", "Model providers", PROVIDERS),
         ("tui", "Terminal UI components and static presets", TUI),
@@ -65,7 +88,7 @@ mod tests {
         };
         let first = generate("first")?;
         let second = generate("second")?;
-        let first_party: BTreeSet<_> = FIRST_PARTY_BUNDLES.iter().copied().collect();
+        let first_party: BTreeSet<_> = DEFAULT.iter().copied().collect();
         assert_eq!(first_party.len(), 21);
         assert_eq!(fs::read_dir(&first)?.count(), 4);
 

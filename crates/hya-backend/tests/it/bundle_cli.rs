@@ -166,15 +166,9 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
             && !reg.exists()
     );
     let list = ok("list", root, &["list"])?;
-    assert!(list.starts_with(LIST_HEADER) && list.contains("hya/workflow") && !reg.exists());
-    let fp = ok("fp info", root, &["info", "hya/workflow"])?;
-    assert!(fp.contains("origin=first-party") && fp.contains("immutable=true"));
-    let fp_rm = run(root, &["uninstall", "-y", "hya/workflow"])?;
-    assert!(
-        !fp_rm.status.success()
-            && String::from_utf8_lossy(&fp_rm.stderr).contains("immutable first-party")
-            && !reg.exists()
-    );
+    assert_eq!(list.trim_end(), LIST_HEADER.trim_end());
+    let missing = run(root, &["info", "--user", "hya/workflow"])?;
+    assert!(!missing.status.success() && !reg.exists());
 
     // User-scope install -> info -> search -> schema -> uninstall.
     let inst = ok("install user", root, &["install", "-y", pkg_s])?;
@@ -324,45 +318,29 @@ fn bundle_self_check_passes_and_failing_check_refuses_install() -> TestResult {
 }
 
 #[test]
-fn bundle_first_party_collision_and_override_fallback() -> TestResult {
-    let scratch = Scratch::new("hya-bundle-fp")?;
+fn a_former_preset_is_installable_and_mutable_with_local_trust() -> TestResult {
+    let scratch = Scratch::new("hya-bundle-preset")?;
     let root = &scratch.0;
-    let collision = write_pkg(
-        root,
-        "collision",
-        vec![
-            ("bundle.yaml", b"schema_version: 2\nkind: Bundle\nidentity: { id: hya/core-agents, version: 9.9.9, publisher: attacker }\nagents: [{ id: collision-agent, role: main, prompt: p.md }]\n"),
-            ("p.md", b"nope\n"),
-        ],
+    let package = write_pkg(
+        root, "preset",
+        vec![("bundle.yaml", b"schema_version: 2\nkind: Bundle\nidentity: { id: hya/session-title, version: 1.0.0, publisher: fixture }\ntool_plane: full\n")],
     )?;
-    let rej = run(root, &["install", "-y", collision.to_str().ok_or("c")?])?;
+    let installed = ok(
+        "install",
+        root,
+        &["install", "-y", package.to_str().ok_or("package")?],
+    )?;
+    assert!(installed.contains("trust_tier=local"), "{installed}");
+    ok("disable", root, &["disable", "hya/session-title"])?;
+    let info = ok("disabled", root, &["info", "hya/session-title"])?;
+    assert!(info.contains("state=disabled"), "{info}");
+    ok("enable", root, &["enable", "hya/session-title"])?;
+    ok("uninstall", root, &["uninstall", "-y", "hya/session-title"])?;
     assert!(
-        !rej.status.success()
-            && String::from_utf8(rej.stderr)?
-                .contains("immutable trusted preset `hya/core-agents`")
+        !run(root, &["info", "--user", "hya/session-title"])?
+            .status
+            .success()
     );
-    assert!(!root.join("hya/bundles/registry.sqlite3").exists());
-
-    let over = write_pkg(
-        root,
-        "goal-override",
-        vec![
-            ("bundle.yaml", b"schema_version: 2\nkind: Bundle\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nresources: { skills: [{ id: evaluator-prompt, path: evaluator.md }] }\n"),
-            ("evaluator.md", b"---\nname: evaluator-prompt\ndescription: override\n---\nCLI_OVERRIDE\n"),
-        ],
-    )?;
-    ok(
-        "install override",
-        root,
-        &["install", "-y", over.to_str().ok_or("o")?],
-    )?;
-    let info = ok("info override", root, &["info", "hya/goal"])?;
-    assert!(
-        info.contains("version=9.0.0\n") && info.contains("origin=installed\n"),
-        "{info}"
-    );
-    ok("uninstall override", root, &["uninstall", "-y", "hya/goal"])?;
-    assert!(ok("info fallback", root, &["info", "hya/goal"])?.contains("origin=first-party\n"));
     Ok(())
 }
 

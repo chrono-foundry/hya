@@ -32,8 +32,6 @@ pub use listings::{BundleManager, listings, listings_for};
 pub const SCOPE_USER: &str = "user";
 /// Project bundles (`<directory>/.hya/bundles`).
 pub const SCOPE_PROJECT: &str = "project";
-/// Trusted presets and first-party bundles shipped with hya.
-pub const SCOPE_FIRST_PARTY: &str = "first_party";
 
 fn invalid(message: impl Into<String>) -> BundleControlError {
     BundleControlError::new(BUNDLE_INVALID_REQUEST, message)

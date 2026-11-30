@@ -90,7 +90,7 @@ pub(crate) struct Cli {
     /// and the minimal `hya-bare` default agent.
     #[arg(long, global = true)]
     pub(crate) bare: bool,
-    /// Select built-in first-party bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
+    /// Select installed bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
     /// and `config.yaml` `bundles.builtin`). Accepts `bare`, `full`, or a
     /// comma-separated list of bundle names/IDs, presets (`static`, `presets`,
     /// `tui`, `providers`), and negations (`-network`, `-multi-agent`).
@@ -687,7 +687,7 @@ mod tests {
             "hya bundle search",
             "hya bundle schemas",
         ]);
-        assert!(Cli::try_parse_from(["hya", "bundle", "search", "   "]).is_err());
+        assert!(Cli::try_parse_from(["hya", "bundle", "search", "--remote", ""]).is_ok());
     }
 
     #[test]

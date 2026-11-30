@@ -1,4 +1,4 @@
-//! `hya agent list`: the agent catalog of the enabled first-party bundles,
+//! `hya agent list`: the agent catalog of the selected installed bundles,
 //! without composing a runtime.
 
 use std::io::Write as _;
@@ -14,14 +14,19 @@ pub(crate) enum AgentCommand {
     List,
 }
 
-pub(crate) fn run(command: AgentCommand, bare: bool, bundles: Option<&str>) -> anyhow::Result<()> {
+pub(crate) async fn run(
+    command: AgentCommand,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<()> {
     match command {
-        AgentCommand::List => list(bare, bundles),
+        AgentCommand::List => list(bare, bundles, pure).await,
     }
 }
 
-fn list(bare: bool, bundles: Option<&str>) -> anyhow::Result<()> {
-    let text = list_text(bare, bundles)?;
+async fn list(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Result<()> {
+    let text = list_text(bare, bundles, pure).await?;
     let mut out = std::io::stdout().lock();
     if let Err(error) = out.write_all(text.as_bytes()) {
         if error.kind() == std::io::ErrorKind::BrokenPipe {
@@ -35,9 +40,10 @@ fn list(bare: bool, bundles: Option<&str>) -> anyhow::Result<()> {
 /// Render the catalog's selectable agents, one block each: `id (mode)` plus
 /// its origin, then the description when it has one. Private agents (such as
 /// the `hya-title` system agent) are excluded; so is anything from disk.
-fn list_text(bare: bool, bundles: Option<&str>) -> anyhow::Result<String> {
+async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Result<String> {
     let catalog =
-        hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection_for(bare, bundles)?)?;
+        hya_app::installed_agent_catalog(&hya_app::builtin_selection_for(bare, bundles)?, pure)
+            .await?;
     let mut ordinary = catalog.selectable();
     ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
 
@@ -76,8 +82,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn list_shows_the_catalog_and_never_disk_agents() {
+    #[tokio::test]
+    async fn list_shows_the_catalog_and_never_disk_agents() {
         hya_bundle_tooling::install_source_preparer();
         // Disk agents must never appear: the listing is catalog-only.
         let dir = std::env::temp_dir().join(format!("hya-agent-list-{}", std::process::id()));
@@ -89,17 +95,15 @@ mod tests {
         )
         .expect("write agent file");
 
-        let text = list_text(false, None).expect("render agent list");
+        let text = list_text(true, None, false)
+            .await
+            .expect("render agent list");
         std::fs::remove_dir_all(&dir).ok();
         let names = listed_agent_names(&text);
 
         assert!(
-            names.iter().any(|name| name == "hya-main"),
+            names.iter().any(|name| name == "hya-bare"),
             "the built-in primary agent must list:\n{text}"
-        );
-        assert!(
-            names.iter().any(|name| name == "hya-task"),
-            "catalog ordinary agents must list:\n{text}"
         );
         assert!(
             !names.iter().any(|name| name == "tester"),

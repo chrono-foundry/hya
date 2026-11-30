@@ -1051,7 +1051,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Command::Agent { command }) => agent_cmd::run(command, bare, bundles.as_deref()),
+        Some(Command::Agent { command }) => {
+            agent_cmd::run(command, bare, bundles.as_deref(), pure).await
+        }
         Some(Command::Bundle { command }) => {
             let selection = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
             hya_bundle_tooling::cli::run_with_selection(
@@ -1208,12 +1210,7 @@ mod tests {
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model_pure("hya/offline", None);
-        // The root prompt's title call would take one of the two awaited requests.
-        let mut settings = config::EngineSettings::default();
-        settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
-            disable: vec!["hya/session-title".into()],
-            ..hya_bundle::BuiltinBundleSelection::full()
-        });
+        let settings = config::EngineSettings::default();
         let mut built = hya_app::build_session_engine_pure(
             SessionStore::connect_memory().await.unwrap(),
             router,
@@ -1240,59 +1237,42 @@ mod tests {
             .headless_run_lines(root, hya_runtime_abi::HeadlessRunPhase::Start)
             .await;
         engine.notify_runtime_restored().await.unwrap();
-        let host = built.host_runtime();
-        let members = |method, path: String, body| {
-            let host = Arc::clone(&host);
-            async move {
-                host.extension_registry()
-                    .invoke_bundle_api(hya_runtime_abi::BundleApiInvocation {
-                        bundle: "hya/multi-agent".into(),
-                        method,
-                        session: Some(root),
-                        path,
-                        query: Default::default(),
-                        body,
-                    })
-                    .await
-                    .unwrap()
-            }
-        };
-        let spawned = members(
-            hya_bundle::ApiMethod::Post,
-            "/members/spawn".into(),
-            serde_json::json!({ "caller": agent.name, "agent": "hya-scout", "label": "member work" }),
-        )
-        .await;
-        assert_eq!(spawned.status, 200, "{}", spawned.body);
-        let child: SessionId = serde_json::from_value(spawned.body["session"].clone()).unwrap();
-        let _activation = tokio::spawn(members(
-            hya_bundle::ApiMethod::Post,
-            format!("/members/{child}/activate"),
-            serde_json::json!({ "directive": "member work" }),
-        ));
-        let admitted = engine
-            .admit_turn(
-                root,
-                hya_runtime_abi::TurnStart::Always,
-                &CancellationToken::new(),
-                async {
-                    engine
-                        .admit_user_prompt(root, "root work".into())
-                        .await
-                        .map(Some)
-                },
-            )
+        let child = engine
+            .create(hya_engine::CreateSession {
+                parent: Some(root),
+                agent: agent.name.clone(),
+                model: agent.model.clone(),
+                workdir: agent.workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: hya_proto::SessionKind::Project,
+            })
             .await
-            .unwrap()
             .unwrap();
-        let turn = tokio::spawn({
+        let mut turns = Vec::new();
+        for session in [root, child] {
+            let admitted = engine
+                .admit_turn(
+                    session,
+                    hya_runtime_abi::TurnStart::Always,
+                    &CancellationToken::new(),
+                    async {
+                        engine
+                            .admit_user_prompt(session, "work".into())
+                            .await
+                            .map(Some)
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
             let engine = engine.clone();
-            async move {
+            let agent = agent.clone();
+            turns.push(tokio::spawn(async move {
                 engine
                     .run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None)
                     .await
-            }
-        });
+            }));
+        }
         for _ in 0..2 {
             tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
                 .await
@@ -1300,7 +1280,9 @@ mod tests {
                 .unwrap();
         }
         built.drain(StopSignal::Interrupt.cause()).await;
-        turn.await.unwrap().unwrap();
+        for turn in turns {
+            turn.await.unwrap().unwrap();
+        }
         assert!(
             engine
                 .store()
@@ -1320,14 +1302,6 @@ mod tests {
                 .unwrap();
             assert_eq!(answer.cause, Some(FinishCause::UserCancel));
         }
-        let projection = engine.read_projection(root).await.unwrap();
-        let rows = projection.extensions["hya/multi-agent"]["members"]
-            .as_array()
-            .unwrap();
-        assert_eq!(
-            rows.last().unwrap()["summary"],
-            "stopped: cancelled by the user"
-        );
         built.shutdown().await.unwrap();
     }
 }

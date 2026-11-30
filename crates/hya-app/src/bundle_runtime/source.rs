@@ -1,15 +1,19 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::Arc;
 
 use hya_bundle::{PreparedResource, PreparedSchema};
 use hya_engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use hya_plugin::messages::{PluginContributionSet, SkillContribution};
 use hya_tool::SkillCatalogEntry;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::plugin_adapter::source::parse_skill_contribution;
-use crate::runtime_reconcile::{PreparedSource, ReconcileError, SourceId, update_bytes};
+use crate::runtime_reconcile::ReconcileError;
+#[cfg(test)]
+use crate::runtime_reconcile::{PreparedSource, SourceId, update_bytes};
 
 /// Convert prepared bundle Skill resources through the shared contribution seam.
 pub(crate) fn adapt_prepared_bundle_skills(
@@ -26,6 +30,7 @@ pub(crate) fn adapt_prepared_bundle_skills(
 }
 
 /// Prepare a static bundle source whose Skills are already validated and parsed.
+#[cfg(test)]
 pub(crate) fn prepared_static_bundle_source(
     bundle_id: &str,
     resources: &[PreparedResource],
@@ -155,6 +160,7 @@ pub(crate) fn prepared_bundle_skill_exports(
 }
 
 /// Build deterministic declaration identity bytes for a static bundle Skill source.
+#[cfg(test)]
 fn digest_static_bundle_skills(bundle_id: &str, skills: &[RuntimeSourceSkill]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"hya:static-bundle-skill-declaration:v1\0");

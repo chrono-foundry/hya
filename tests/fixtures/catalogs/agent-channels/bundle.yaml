@@ -1,0 +1,14 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/agent-channels
+  version: 1.0.0
+  publisher: fixture
+namespace: agent-channels
+resources:
+  tools:
+  - id: send
+    path: tools/send.json
+  - id: list_channel
+    path: tools/list_channel.json
+runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }

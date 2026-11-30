@@ -148,33 +148,24 @@ async fn verify_directory(
     };
 
     let identity = bundle.identity();
-    let is_preset = hya_app::trusted_preset_inventory()
-        .context("decode trusted presets")?
-        .iter()
-        .any(|preset| preset.id == identity.id);
-
     println!("verified {} {}", identity.id, identity.version);
     println!("format=source");
     println!("kind={}", bundle.kind().as_str());
     println!("prepared_digest={}", prepared.digest());
     println!("scope={}", scope.as_str());
-    if is_preset {
-        println!("action=builtin-source");
-    } else {
-        let staged = tempfile::tempdir().context("create temp dir for directory verify preview")?;
-        let pkg_path = staged.path().join("verify.hyabundle");
-        fs::write(&pkg_path, &archive_a).context("write temp package for preview")?;
-        let public = bundle_admin::inspect_package(&pkg_path)?;
-        let registry = match scope {
-            Scope::User => bundle_admin::existing_registry().await?,
-            Scope::Project => None,
-        };
-        let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
-        println!("target={}", preview.target);
-        println!("action={}", action_label(&preview.action));
-        for displaced in preview.displaced {
-            println!("removes={displaced}");
-        }
+    let staged = tempfile::tempdir().context("create temp dir for directory verify preview")?;
+    let pkg_path = staged.path().join("verify.hyabundle");
+    fs::write(&pkg_path, &archive_a).context("write temp package for preview")?;
+    let public = bundle_admin::inspect_package(&pkg_path)?;
+    let registry = match scope {
+        Scope::User => bundle_admin::existing_registry().await?,
+        Scope::Project => None,
+    };
+    let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
+    println!("target={}", preview.target);
+    println!("action={}", action_label(&preview.action));
+    for displaced in preview.displaced {
+        println!("removes={displaced}");
     }
     if strict {
         println!("strict=passed");

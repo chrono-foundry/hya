@@ -9,9 +9,6 @@ Use this page to navigate the repository and quickly find which crate, built-in 
 ```text
 hya/
 ├── crates/                  # Rust workspace crates (backend, kernel, runtime-abi, engine, store, server, SDK, migration, relay, xtask, e2e)
-├── bundles/
-│   ├── builtin/             # 21 trusted first-party bundles (17 native ABI v2, 4 of them provider bundles; 3 static presets, 1 JS/TUI v2)
-│   └── shared/              # Helpers shared by first-party native bundles
 ├── packages/
 │   ├── hya-code-mode/       # Core Code Mode JS runtime (promoted into hya-bare)
 │   ├── hya-tui/             # Interactive Bun/OpenTUI terminal frontend (hya.v2)
@@ -30,6 +27,12 @@ hya/
 
 ---
 
+The core checkout contains the host and test fixtures. The [official bundle
+repository](https://github.com/chrono-foundry/hya-bundles) uses the published
+four-crate ABI SDK (`hya-proto`, `hya-tool`, `hya-provider`, and
+`hya-runtime-abi`). The [static registry](../extend/registry-protocol.md)
+publishes independent bundle releases.
+
 ## Rust workspace crates (`crates/`)
 
 Lower-level crates never depend on `hya-backend` or frontend packages. `hya-proto` stays dependency-light, `hya-runtime-abi` carries zero store/engine/server dependencies, and `hya-relay` and `hya-updater` do not depend on runtime crates.
@@ -39,14 +42,13 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-proto`** | Newtyped IDs (`SessionId`, `MessageId`, …), canonical kernel `Event` + `Event::Extension` / `Envelope`, message parts, DTOs, and the deterministic `Projection` reducer (with `Projection::extensions`). |
 | **`hya-version`** | Compile-time `VERSION`, `BACKEND_VERSION`, `RUSTC`, and `MINIMUM_BACKEND_VERSION` read from `versions.toml`. |
 | **`hya-api`** | Generated `proto/hya/v2` types (`prost` / `tonic` / `pbjson`), cursor helpers, and HTTP ↔ gRPC error-code table (`xtask -- gen-api`). |
-| **`hya-context`** | Token estimation, context-window accounting, and the `Rewriter` trait used by context-reduction extensions. |
-| **`hya-tool-error`** | Shared tool and permission error types across host and native libraries. |
 | **`hya-tool`** | `Tool` trait, `ToolRegistry` (enforcing permanently reserved `todo`/`rewrite`), `PermissionPlane`, symlink-safe multi-root `ProjectScope`, `HandleRouter` (`DynamicUriHandler`), slim single-agent `ToolCtx` + `ExtensionPlanes` (`ErasedPlane`), and the sources the ABI digest hashes (`tool::NATIVE_ABI_SOURCES`). No bundle domain plane (`project_activity` is a `hya/coding-extras` tool over `HostSessionStore::project_changes`). |
-| **`hya-runtime-abi`** | Lockstep Native Runtime ABI v2 (`export_native_bundle_v2!`, `abi_digest_v2`, `NativePluginContext`, `NativeRegistrations`, `Arc<dyn HostRuntime>` + 7 sub-traits, and native extension traits; re-exports `hya_proto`, `hya_tool`, and `hya_tool_error`, so a bundle can build against this crate alone; see **[Native Bundle Runtime ABI v2](../extend/native-abi.md)**). |
-| **`hya-tool-loader`** | One native load path for every bundle, first-party or installed (`load_native_bundle`: `load_v2` beside the executable or `load_v2_from_path` from a package): verifies the lockstep ABI v2 digest, bridges the Tokio runtime and deadline cell, collects provider kinds only from a bundle that declares the `providers` capability, and registers the exported tools from the bundle's own `resources.tools` descriptors. Core tests load no first-party library. |
-| **`hya-provider`** | Provider contract (`Provider`, `Protocol`, `ProviderKinds`, `ProviderAuthFlow`), router, preflight, the one HTTP+SSE transport and model-list discovery loop, OpenAI-compatible Chat, scripted `FakeProvider`, and offline `DevProvider`; the other wires (Anthropic, Gemini, OpenAI Responses/Codex, Grok Build) are provider kinds registered by `bundles/builtin/provider-*`. |
+| **`hya-runtime-abi`** | Lockstep Native Runtime ABI v2 (`export_native_bundle_v2!`, `abi_digest_v2`, `NativePluginContext`, `NativeRegistrations`, `Arc<dyn HostRuntime>` + 7 sub-traits, and native extension traits; re-exports contract types from `hya-proto` and `hya-tool`, so a bundle can build against this crate alone; see **[Native Bundle Runtime ABI v2](../extend/native-abi.md)**). |
+| **`hya-bundle-trust`** | Offline Sigstore verification for artifact signatures and advisories. |
+| **`hya-tool-loader`** | One native load path for every bundle, from an installed package (`load_native_bundle` and `load_v2_from_path`): verifies the lockstep ABI v2 digest, bridges the Tokio runtime and deadline cell, collects provider kinds only from a bundle that declares the `providers` capability, and registers the exported tools from the bundle's own `resources.tools` descriptors. Core tests load no first-party library. |
+| **`hya-provider`** | Provider contract (`Provider`, `Protocol`, `ProviderKinds`, `ProviderAuthFlow`), router, preflight, the one HTTP+SSE transport and model-list discovery loop, OpenAI-compatible Chat, scripted `FakeProvider`, and offline `DevProvider`; the other wires (Anthropic, Gemini, OpenAI Responses/Codex, Grok Build) are provider kinds registered by `provider-*` in the official bundle repository. |
 | **`hya-store`** | SQLite WAL v2 persistence (`format_version = 2`): `schema_meta`, `event_log`, `projection_snapshot`, `project`/`project_root`, generic `bundle_state` (CAS KV), generic `bundle_claim` (fenced leases), `pending_resume`, `saved_permission`, `file_blob`, and `<db>.runtime-owner.lock`. Fails fast on unmigrated v1 databases. |
-| **`hya-bundle`** | `.hyabundle` `schema_version: 2` preparation, `overrides: hya/bare` resolution, `BuiltinBundleProfile`/`BuiltinBundleSelection`, digest/closure validation, the public package reader (`read_public_package`) and the declared closure a package holds (`package_closure`), `BundleCatalog`, and loader for the 21 trusted built-in bundles. First-party knowledge is data only (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES`, and `PRESET_BUNDLES`, the immutable presets an installed bundle cannot replace); no channel templates (they are `hya/agent-channels` assets). |
+| **`hya-bundle`** | Prepared catalog and `.hyabundle` reader, archive closure verification, installed bundle selection, and `overrides: hya/bare`. Verified official provenance gates the full tool plane. |
 | **`hya-child-io`** | Bounded NDJSON line framing and async I/O task tracking shared by MCP and plugin child processes. |
 | **`hya-mcp`** | MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
 | **`hya-plugin`** | Out-of-process NDJSON JSON-RPC 2.0 plugin host, hook chain dispatcher, permission bridge, and `host/capability` handler. |
@@ -71,12 +73,12 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 
 ```mermaid
 flowchart BT
-    Foundation["hya-proto · hya-version · hya-api · hya-tool-error"]
-    Planes["hya-context · hya-tool · hya-runtime-abi · hya-tool-loader · hya-provider · hya-store · hya-bundle"]
+    Foundation["hya-proto · hya-version · hya-api"]
+    Planes["hya-tool · hya-runtime-abi · hya-tool-loader · hya-provider · hya-store · hya-bundle"]
     Sidecars["hya-child-io · hya-mcp · hya-plugin · hya-plugin-bun · hya-plugin-claude"]
     Kernel["hya-core (3-primitive kernel + 8 bare tools)"]
     Engine["hya-engine (SessionEngine + Extension Host)"]
-    Bundles["bundles/builtin/* (11 native ABI v2 cdylibs · 3 static · 1 TUI v2)"]
+    Bundles["Installed and project bundles"]
     App["hya-app (Composition · HostRuntime · Code Mode)"]
     Surface["hya-server · hya-sdk · hya-migration · hya-relay · hya-updater"]
     Tooling["hya-bundle-tooling (package writer · install admin · hya bundle CLI)"]
@@ -102,20 +104,20 @@ flowchart BT
 | A wire `Event` / `Event::Extension`, ID type, or `Projection` folding rule | `crates/hya-proto` |
 | A `/v2` HTTP route, gRPC method, or error code | `proto/hya/v2/*.proto` → run `cargo run -p xtask -- gen-api` → `crates/hya-server` |
 | Lockstep Native ABI v2 traits, `HostRuntime`, or `export_native_bundle_v2!` | `crates/hya-runtime-abi` (and `crates/hya-tool-loader` / `crates/hya-app/src/host_runtime.rs`) |
-| An LLM provider encoder/decoder or capability check | `crates/hya-provider` (contract, transport, OpenAI-compatible) or its `bundles/builtin/provider-*` bundle |
+| An LLM provider encoder/decoder or capability check | `crates/hya-provider` (contract, transport, OpenAI-compatible) or its `provider-*` in the official bundle repository bundle |
 | One of the 8 bare-mode core tools (`read`/`write`/`edit`/`bash`/`grep`/`todo`/`rewrite`/`skill`) or `Rewrite` rules | `crates/hya-core/src/kernel` |
 | Core Code Mode runtime | `packages/hya-code-mode` + `crates/hya-app/src/code_mode.rs` |
-| Hashline file tools, LSP/formatters, project activity, web tools, plan mode, goal/loop drivers, subagents, channels (and channel templates), workflows, or compaction | `bundles/builtin/{hashline,coding-extras,network,plan,goal,loop,multi-agent,agent-channels,workflow,compaction}/native` |
+| Hashline file tools, LSP/formatters, project activity, web tools, plan mode, goal/loop drivers, subagents, channels (and channel templates), workflows, or compaction | `{hashline,coding-extras,network,plan,goal,loop,multi-agent,agent-channels,workflow,compaction}/native` in the official bundle repository |
 | An example of an external bundle built only against `hya-runtime-abi` and `@hya/tui-sdk` | [`example/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) |
 | Permission rules, `ProjectScope`, `HandleRouter`, `ExtensionPlanes`, or the `Tool` trait | `crates/hya-tool` |
 | SQLite v2 tables, migrations, locks, `bundle_state`/`bundle_claim`, or event batching | `crates/hya-store` |
 | Offline v1-to-v2 migration or SHA-256 rollback | `crates/hya-migration` |
-| `.hyabundle` `schema_version: 2` manifest parsing or validation | `crates/hya-bundle` |
+| `.hyabundle` `schema_version: 2` source manifest parsing or validation | `crates/hya-bundle-prepare` |
 | `hya bundle …` (pack, verify, install, remove, list), package writing, or what the server's bundle management routes do | `crates/hya-bundle-tooling` |
-| `*.hya.md` Workflow syntax or DAG compilation | `bundles/builtin/workflow/native/core` (`src/compile/`) |
+| `*.hya.md` Workflow syntax or DAG compilation | `workflow/native/core` in the official bundle repository (`src/compile/`) |
 | Single-agent turn loops or extension host wiring | `crates/hya-engine` |
 | `config.yaml` v2 loading, per-bundle `config.yml`, OAuth, or Project catalog refresh | `crates/hya-app` |
 | CLI flags (`--bare`, `--pure`), daemon start/stop, or bare `hya` process launch | `crates/hya-backend` |
-| TUI core shell, slash commands, keybindings, or `tui.toml` | `packages/hya-tui` (and built-in TUI bundles under `bundles/builtin/*/tui/`) |
+| TUI core shell, slash commands, keybindings, or `tui.toml` | `packages/hya-tui` (and built-in TUI bundles under `*/tui/` in the official bundle repository) |
 | Browser WebUI host or PTY test runner | `packages/hya-tui-web` |
 | `@hya/tui-sdk` v2 extension API or QuickJS VM sandbox | `packages/hya-tui-sdk` |

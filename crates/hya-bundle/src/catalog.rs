@@ -12,6 +12,7 @@ const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identit
 #[derive(Debug)]
 pub struct BundleCatalog {
     bundles: Vec<Arc<Bundle>>,
+    official: BTreeSet<String>,
     full_tool_plane: BTreeSet<String>,
     agents: BTreeMap<String, (usize, usize)>,
     resources: BTreeMap<(ExportKind, String), (usize, usize)>,
@@ -32,6 +33,7 @@ impl BundleCatalog {
     fn from_shared(bundles: Vec<Arc<Bundle>>) -> Result<Self, BundleError> {
         let mut catalog = Self {
             bundles,
+            official: BTreeSet::new(),
             full_tool_plane: BTreeSet::new(),
             agents: BTreeMap::new(),
             resources: BTreeMap::new(),
@@ -130,14 +132,27 @@ impl BundleCatalog {
             .map(|catalog| Arc::clone(&catalog.bundle))
             .collect::<Vec<_>>();
         let mut catalog = Self::from_shared(bundles)?;
+        catalog.official = catalogs
+            .iter()
+            .filter(|catalog| catalog.trust_tier == hya_bundle_trust::TrustTier::Official)
+            .map(|catalog| catalog.bundle.identity().id.clone())
+            .collect();
         catalog.full_tool_plane = catalogs
             .iter()
-            .filter(|catalog| catalog.full_tool_plane)
+            .filter(|catalog| {
+                crate::grants_full_tool_plane_for_tier(&catalog.bundle, catalog.trust_tier)
+            })
             .map(|catalog| catalog.bundle.identity().id.clone())
             .collect();
         let records = encode_verified_catalog_records(catalogs)?;
         catalog.semantic_identity_v1 = Some(encode_semantic_identity_v1(&records)?);
         Ok(catalog)
+    }
+
+    /// Whether the host verified official provenance for the bundle.
+    #[must_use]
+    pub fn is_official(&self, bundle_id: &str) -> bool {
+        self.official.contains(bundle_id)
     }
 
     /// Whether the host granted this bundle access to the full Harness plane.
@@ -259,7 +274,9 @@ fn encode_verified_catalog_records(
             append_bytes(&mut record, bundle.identity().publisher.as_bytes())?;
             append_bytes(&mut record, bundle.digest().as_bytes())?;
         }
-        record.push(u8::from(catalog.full_tool_plane));
+        record.push(u8::from(
+            catalog.trust_tier == hya_bundle_trust::TrustTier::Official,
+        ));
         records.push(record);
     }
     records.sort();
