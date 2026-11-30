@@ -310,20 +310,20 @@ impl Agent {
 
     pub(super) async fn delete(&self, id: &acp::SessionId) -> Result<acp::DeleteSessionResponse> {
         self.ready()?;
+        let sdk = Sdk::for_local_daemon(&self.url, "").map_err(Error::into_internal_error)?;
+        let result = match sdk.delete_session(&id.0).await {
+            Ok(()) => Ok(acp::DeleteSessionResponse::new()),
+            Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
+                Err(unknown_session(&id.0))
+            }
+            Err(error) => return Err(api(error)),
+        };
         if let Some(session) = lock(&self.sessions).remove(id)
             && let Some(turn) = lock(&session.active).as_ref()
         {
             turn.cancel();
         }
-        let sdk = Sdk::for_local_daemon(&self.url, "").map_err(Error::into_internal_error)?;
-        match sdk.delete_session(&id.0).await {
-            Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
-                Err(unknown_session(&id.0))
-            }
-            other => other
-                .map_err(api)
-                .map(|()| acp::DeleteSessionResponse::new()),
-        }
+        result
     }
 
     /// Set config option `option` (`None`: the mode) and tell the editor

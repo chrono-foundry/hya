@@ -575,3 +575,62 @@ async fn load_clears_empty_mcp_and_publishes_live_updates_after_replay() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test]
+async fn refused_delete_keeps_the_open_session_and_active_turn() {
+    let cwd = std::env::current_dir().unwrap();
+    let (streams, _opened) = mpsc::unbounded_channel();
+    let (writes, _written) = mpsc::unbounded_channel();
+    let daemon = Arc::new(TabDaemon {
+        info: Mutex::new(pb::SessionInfo {
+            id: "s".into(),
+            workdir: cwd.to_string_lossy().into_owned(),
+            model: Some(model("one", "")),
+            ..Default::default()
+        }),
+        events: Mutex::default(),
+        streams,
+        writes,
+    });
+    let app = TabDaemon::app(daemon).route(
+        "/v2/sessions/:id",
+        axum::routing::delete(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {"code": "internal", "message": "delete refused"}
+                })),
+            )
+        }),
+    );
+    let (url, server) = mock_daemon(app).await;
+    let agent = Arc::new(Agent {
+        url,
+        ..Default::default()
+    });
+    let (mut editor, task) = connect(&agent).await;
+    request(
+        &editor,
+        2,
+        "session/new",
+        json!({"cwd":cwd, "mcpServers":[]}),
+    );
+    assert_eq!(next(&mut editor).await["result"]["sessionId"], "s");
+    assert_eq!(
+        next(&mut editor).await["params"]["update"]["sessionUpdate"],
+        "available_commands_update"
+    );
+    let id = acp::SessionId::new("s");
+    let session = agent.session(&id).unwrap();
+    let active = tokio_util::sync::CancellationToken::new();
+    *lock(&session.active) = Some(active.clone());
+
+    request(&editor, 3, "session/delete", json!({"sessionId":"s"}));
+    assert_eq!(next(&mut editor).await["error"]["code"], -32603);
+    assert!(Arc::ptr_eq(&agent.session(&id).unwrap(), &session));
+    assert!(!active.is_cancelled());
+
+    disconnect(&agent, editor, task).await;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
