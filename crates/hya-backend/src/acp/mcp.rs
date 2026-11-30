@@ -18,13 +18,15 @@ pub(super) struct Peers {
 }
 
 impl Peers {
-    /// Connect `servers` to `session`, or to a new session in `cwd`.
+    /// Connect `servers` to `session`, or to a new session in `cwd` (a temp
+    /// chat with `temp_chat`).
     pub(super) async fn open(
         url: &str,
         cwd: &Path,
         model: String,
         servers: Vec<acp::McpServer>,
         session: Option<&str>,
+        temp_chat: bool,
     ) -> anyhow::Result<(String, Self)> {
         let dir = tempfile::Builder::new()
             .prefix("hya-acp-")
@@ -67,6 +69,7 @@ impl Peers {
                 peers,
                 session: session.unwrap_or_default().to_owned(),
                 ephemeral: session.is_none(),
+                temp_chat,
             })
             .await?
             .into_inner();

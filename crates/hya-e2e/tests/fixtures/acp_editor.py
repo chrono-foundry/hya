@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socketserver
 import sys
+import tempfile
 import threading
 
 
@@ -172,8 +173,8 @@ def peer(tool):
             "env": [{"name": "FIXTURE_TOOL", "value": tool}]}
 
 
-async def launch(binary, db, version=1):
-    proc = await asyncio.create_subprocess_exec(binary, "--db", db, "acp",
+async def launch(binary, db, version=1, *flags):
+    proc = await asyncio.create_subprocess_exec(binary, "--db", db, "acp", *flags,
                                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     editor = Editor(proc)
     req = editor.request("initialize", protocolVersion=version, clientCapabilities={})
@@ -185,7 +186,32 @@ async def launch(binary, db, version=1):
     assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
     for method in ("list", "delete", "resume", "close"):
         assert capabilities["sessionCapabilities"][method] == {}, result
+    # A fork is an ordinary session: a temp-chat adapter offers none.
+    assert ("fork" in capabilities["sessionCapabilities"]) == ("--temp" not in flags), result
     return editor
+
+
+async def temp_chat(binary, db):
+    """`hya acp --temp`, as an orchestrator's title generation uses it: a
+    prompted session in a folder of no Project is neither listed nor kept."""
+    d = await launch(binary, db, 1, "--temp")
+    try:
+        folder = Path(tempfile.mkdtemp(prefix="acp-temp-"))
+        chat = (await d.new(folder, []))["result"]["sessionId"]
+        updates = []
+        done = await d.response(d.request("session/prompt", sessionId=chat,
+                                          prompt=[{"type": "text", "text": "title please"}]), updates)
+        assert done["result"]["stopReason"] == "end_turn", done
+        assert "TITLE" in "".join(u["content"]["text"] for u in updates
+                                  if u["sessionUpdate"] == "agent_message_chunk"), updates
+        listed = (await d.response(d.request("session/list", cwd=str(folder))))["result"]["sessions"]
+        assert listed == [], listed
+        d.proc.stdin.close()
+        assert await asyncio.wait_for(d.proc.wait(), 6) == 0
+    finally:
+        if d.proc.returncode is None:
+            d.proc.kill()
+            await d.proc.wait()
 
 
 def option(result, ident):
@@ -252,6 +278,14 @@ async def reopen(binary, db, first):
         await c.commands(first)
         missing = await c.response(c.request("session/load", sessionId="missing", cwd=str(cwd), mcpServers=[]))
         assert missing["error"]["code"] == -32002, missing
+
+        forked = await c.response(c.request("session/fork", sessionId=first, cwd=str(cwd), mcpServers=[]))
+        fork = forked["result"]["sessionId"]
+        assert fork != first and "mode" in [o["id"] for o in forked["result"]["configOptions"]], forked
+        await c.commands(fork)
+        listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
+        assert fork in [s["sessionId"] for s in listed], listed
+        assert "result" in await c.response(c.request("session/delete", sessionId=fork))
 
         doomed = (await c.new(cwd, []))["result"]["sessionId"]
         assert "result" in await c.response(c.request("session/delete", sessionId=doomed))
@@ -325,6 +359,7 @@ async def editor_main(binary, db):
         for pidfile in [cwd / "partial.pid", cwd / "alpha.pid"]:
             await exited(pidfile)
         await reopen(binary, db, first)
+        await temp_chat(binary, db)
     finally:
         for editor in (a, b):
             if editor.proc.returncode is None:

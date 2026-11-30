@@ -1029,7 +1029,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Command::Acp) => {
+        Some(Command::Acp(args)) => {
             validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
             startup::preflight_project_trust(&cli)?;
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
@@ -1039,6 +1039,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 cli.bare,
                 cli.bundles,
                 cli.pure,
+                args.temp,
             )
             .await
         }

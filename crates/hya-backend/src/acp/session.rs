@@ -86,7 +86,7 @@ impl Agent {
         }
         let model = self.model.clone().unwrap_or_default();
         let (id, peers) = if !servers.is_empty() {
-            let (id, peers) = mcp::Peers::open(&self.url, cwd, model, servers, existing)
+            let (id, peers) = mcp::Peers::open(&self.url, cwd, model, servers, existing, self.temp)
                 .await
                 .map_err(|e| Error::invalid_params().data(e.to_string()))?;
             (id, Some(peers))
@@ -99,6 +99,7 @@ impl Agent {
                 workdir: Some(dir.into()),
                 model,
                 ephemeral: true,
+                temp_chat: self.temp,
                 ..Default::default()
             };
             (sdk.create_session(request).await.map_err(api)?.id, None)
@@ -177,6 +178,20 @@ impl Agent {
         Ok(())
     }
 
+    /// Fork a session at its head and open the fork for the editor.
+    pub(super) async fn fork(&self, request: acp::ForkSessionRequest) -> Result<Opened> {
+        self.ready()?;
+        let sdk = Sdk::for_local_daemon(&self.url, "").map_err(Error::into_internal_error)?;
+        let forked = match sdk.fork_session(&request.session_id.0).await {
+            Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
+                return Err(unknown_session(&request.session_id.0));
+            }
+            other => other.map_err(api)?,
+        };
+        self.open(&request.cwd, request.mcp_servers, Some(&forked.id))
+            .await
+    }
+
     pub(super) async fn list(
         &self,
         request: acp::ListSessionsRequest,
@@ -207,6 +222,7 @@ impl Agent {
             .filter(|s| {
                 s.parent.is_empty()
                     && !s.ephemeral
+                    && !s.temp_chat
                     && request
                         .cwd
                         .as_ref()

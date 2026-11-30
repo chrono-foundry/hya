@@ -33,6 +33,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Agent {
     url: String,
     model: Option<String>,
+    /// `--temp`: new sessions are temp chats.
+    temp: bool,
     /// What the editor declared in `initialize`.
     client: OnceLock<acp::ClientCapabilities>,
     sessions: Mutex<HashMap<acp::SessionId, Arc<Session>>>,
@@ -59,7 +61,9 @@ impl Agent {
             .list(acp::SessionListCapabilities::new())
             .delete(acp::SessionDeleteCapabilities::new())
             .resume(acp::SessionResumeCapabilities::new())
-            .close(acp::SessionCloseCapabilities::new());
+            .close(acp::SessionCloseCapabilities::new())
+            // A fork is an ordinary session, so a temp-chat adapter offers none.
+            .fork((!self.temp).then(acp::SessionForkCapabilities::new));
         Ok(acp::InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(acp::Implementation::new("hya", hya_version::VERSION))
             .agent_capabilities(
@@ -159,6 +163,7 @@ pub(super) async fn run(
     bare: bool,
     bundles: Option<String>,
     pure: bool,
+    temp: bool,
 ) -> anyhow::Result<()> {
     let _ = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
     let spec = daemon::DaemonSpec {
@@ -190,12 +195,14 @@ pub(super) async fn run(
     let agent = Arc::new(Agent {
         url,
         model,
+        temp,
         ..Default::default()
     });
     let init = agent.clone();
     let new = agent.clone();
     let load = agent.clone();
     let resume = agent.clone();
+    let fork = agent.clone();
     let list = agent.clone();
     let delete = agent.clone();
     let mode = agent.clone();
@@ -266,6 +273,23 @@ pub(super) async fn run(
                 Ok(opened) => {
                     responder.respond(
                         acp::ResumeSessionResponse::new()
+                            .modes(opened.modes.clone())
+                            .config_options(opened.options.clone()),
+                    )?;
+                    opened.announce(&client)
+                }
+                Err(error) => responder.respond_with_error(error),
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::ForkSessionRequest, responder, client| match fork
+                .fork(request)
+                .await
+            {
+                Ok(opened) => {
+                    responder.respond(
+                        acp::ForkSessionResponse::new(opened.session.id.clone())
                             .modes(opened.modes.clone())
                             .config_options(opened.options.clone()),
                     )?;

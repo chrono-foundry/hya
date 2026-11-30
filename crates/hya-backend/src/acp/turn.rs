@@ -20,6 +20,8 @@ pub(super) struct Wants {
     elicitation: bool,
     /// `compaction_update`s.
     compaction: bool,
+    /// `notice`s.
+    notices: bool,
 }
 
 impl Wants {
@@ -33,6 +35,7 @@ impl Wants {
                 .session
                 .as_ref()
                 .is_some_and(|s| s.compaction.is_some()),
+            notices: client.session.as_ref().is_some_and(|s| s.notices.is_some()),
         }
     }
 }
@@ -219,6 +222,15 @@ impl Output<'_> {
             _ => {}
         }
         let own = event.session.is_empty() || event.session == self.session.id;
+        // The daemon's last frame on every stream: the turn ends with an error next.
+        if let Some(P::ServerStopping(stopping)) = &event.payload
+            && self.wants.notices
+        {
+            self.send(acp::SessionUpdate::Notice(
+                acp::Notice::new(acp::NoticeSeverity::Warning, "The hya daemon is stopping")
+                    .description(stopping.reason.clone()),
+            ))?;
+        }
         if let Some(P::SessionUpdated(update)) = &event.payload
             && own
         {

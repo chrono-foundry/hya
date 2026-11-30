@@ -24,6 +24,13 @@ Add `hya` with argument `"acp"` to your editor's custom agent settings. For exam
 
 Open a project folder in Zed, open the Agent panel, pick **hya**, and start chatting!
 
+### Orchestrators (Paseo, T3 Code)
+
+Orchestrators run `hya acp` like an editor (Paseo: a provider with `"extends": "acp"` and `"command": ["hya", "acp"]`; T3 Code: **Settings → Providers → Add provider → Local ACP command** `hya` with argument `acp`). They also open throwaway sessions to generate titles, branch names, and commit messages. Give those their own entry with `--temp`, so they leave no session or Project in Hya:
+
+- **T3 Code:** add a second local ACP command, `hya` with arguments `acp` and `--temp` (named, say, "hya (temp)"), and pick one of its models under **Settings → Threads → Text generation model**.
+- **Paseo:** add a provider `"hya-temp": { "extends": "acp", "label": "hya (temp)", "command": ["hya", "acp", "--temp"] }` and list it under `agents.metadataGeneration.providers` (Paseo's Automatic choice may otherwise pick the regular `hya` entry).
+
 ### Tips for first-time setup
 - **Set up your API key once:** `hya acp` uses whatever model and credentials you already configured in Hya (`hya provider add`, `hya auth login`, or `/key` in the TUI). Override the starting model per editor entry with `"args": ["--model", "anthropic/claude-sonnet-4-6", "acp"]`, or switch it per session from the editor's model menu.
 - **Quick offline test (no API key needed):** Set `"args": ["--db", "/tmp/hya-editor.db", "--model", "hya/offline", "acp"]` and send `"hello"`—the built-in offline model echoes your message right inside your editor.
@@ -45,10 +52,11 @@ Open a project folder in Zed, open the Agent panel, pick **hya**, and start chat
 
 - **Stdio JSON-RPC 2.0:** Your editor talks to `hya acp` over newline-delimited JSON-RPC on `stdin`/`stdout` (logs go to `stderr`).
 - **One prompt at a time per session:** A prompt that meets another turn on the session (another client's, or a multi-agent lead's own wake) waits for it: `hya acp` retries `CreateTurn` on `session_busy` with a short backoff (100 ms rising to 1 s, about 6 s in all), then again after each turn end on the session stream, until the prompt is admitted or `session/cancel` ends the wait with `stopReason: "cancelled"`. Closing the editor tab or `stdin` cancels any active turn, stops editor-launched MCP servers for that session, and leaves your Hya background daemon and saved chat history intact.
+- **Temp chats (`hya acp --temp`):** every new session is a temp chat: the daemon deletes it, used or not, a few seconds after the editor closes it or exits (even when killed), and it never registers a Project—it joins the Project that already contains `cwd`, else it has none. Temp chats are never listed, and the adapter offers no `session/fork` (a fork is an ordinary session). See [temp chats](../protocol/README.md).
 - **Unused sessions leave nothing behind:** a session opened with `session/new` is created ephemeral. `hya acp` keeps it alive while the editor holds it open; one that is closed (or whose editor exits) before its first prompt is deleted by the daemon a few seconds later. Orchestrators that open a session only to read the models and modes therefore do not fill your session list.
 - **Protocol version:** `hya acp` speaks ACP v1; a client that asks for a newer version in `initialize` gets `protocolVersion: 1` back and falls back.
-- **Hya runs the tools:** file reads, edits, and commands run in the hya backend under hya's own permission rules, so `hya acp` does not use the editor's `fs/*` and `terminal/*` methods. Unsaved editor buffers are therefore not visible to the agent; save first.
-- **Not supported:** audio prompts, per-session system prompts, and additional workspace directories (add extra folders as roots of the Project instead); `authMethods` is empty—configure credentials with `hya auth login <provider>`.
+- **Hya runs the tools:** file reads, edits, and commands run in the Hya daemon, shared with the TUI and other clients, under Hya's own permission rules, file snapshots (for revert), and output limits. `hya acp` therefore does not use the editor's (stable) `fs/*` and `terminal/*` methods, which would route around all three. Unsaved editor buffers are not visible to the agent; save first.
+- **Not supported:** audio prompts, per-session system prompts, additional workspace directories (add extra folders as roots of the Project instead), `logout` (Hya keeps one credential per provider and offers no `authenticate`; configure credentials with `hya auth login <provider>`, `authMethods` is empty), and the unstable `providers/*` methods.
 
 ---
 
@@ -66,13 +74,13 @@ Open a project folder in Zed, open the Agent panel, pick **hya**, and start chat
     "loadSession": true,
     "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
     "mcpCapabilities": { "http": true, "sse": true },
-    "sessionCapabilities": { "list": {}, "delete": {}, "resume": {}, "close": {} }
+    "sessionCapabilities": { "list": {}, "delete": {}, "resume": {}, "close": {}, "fork": {} }
   },
   "authMethods": []
 }
 ```
 
-Hya reads the editor's `clientCapabilities.elicitation.form` to decide whether to ask questions through `elicitation/create`, and `clientCapabilities.session.compaction` to decide whether to send `compaction_update`. It does not call the editor's `fs/*` or `terminal/*` methods, and sends no `notice` updates (hya's errors end the prompt with an error response instead).
+Hya reads the editor's `clientCapabilities.elicitation.form` to decide whether to ask questions through `elicitation/create`, `clientCapabilities.session.compaction` to decide whether to send `compaction_update`, and `clientCapabilities.session.notices` to decide whether to send a `notice` when the daemon stops during a turn (other Hya errors end the prompt with an error response). It does not call the editor's `fs/*` or `terminal/*` methods. `fork` is ACP's unstable `session/fork` and is not offered with `--temp`.
 
 ### Methods
 
@@ -82,14 +90,15 @@ Hya reads the editor's `clientCapabilities.elicitation.form` to decide whether t
 | `session/new` | Editor → Hya | `{ cwd, mcpServers }`: creates a session in the absolute directory `cwd` (resolving its Project) and returns `{ sessionId, modes, configOptions }`, followed by an `available_commands_update`. |
 | `session/load` | Editor → Hya | `{ sessionId, cwd, mcpServers }`: replays the transcript and plan as `session/update` notifications, then returns `{ modes, configOptions }`, followed by an `available_commands_update`. |
 | `session/resume` | Editor → Hya | Same as `session/load` without the replay. |
-| `session/list` | Editor → Hya | `{ cwd?, cursor? }`: used root sessions (of `cwd` when given), newest first, as `{ sessionId, cwd, title, updatedAt }`, with `nextCursor` while more remain. |
+| `session/fork` | Editor → Hya | Unstable. `{ sessionId, cwd, mcpServers }`: forks the session at its head into a new session (an ordinary one, with the default permission mode) and returns `{ sessionId, modes, configOptions }`, followed by an `available_commands_update`. |
+| `session/list` | Editor → Hya | `{ cwd?, cursor? }`: used root sessions that are not temp chats (of `cwd` when given), newest first, as `{ sessionId, cwd, title, updatedAt }`, with `nextCursor` while more remain. |
 | `session/delete` | Editor → Hya | `{ sessionId }`: deletes the session and its event log. |
 | `session/set_mode` | Editor → Hya | `{ sessionId, modeId }`: sets the permission mode; a `config_option_update` follows. |
 | `session/set_config_option` | Editor → Hya | `{ sessionId, configId, value }` for `mode`, `model`, or `effort`; returns every option, and a `current_mode_update` when the mode changed. |
 | `session/prompt` | Editor → Hya | `{ sessionId, prompt }` with `text`, `image`, `resource` (text, or an image blob), and `resource_link` blocks. Resolves with `{ stopReason: "end_turn" \| "max_tokens" \| "cancelled" }`. |
 | `session/cancel` | Editor → Hya | Notification `{ sessionId }` cancelling the active turn cleanly (idempotent). |
 | `session/close` | Editor → Hya | Cancels any active turn on `{ sessionId }` and shuts down its session-scoped MCP servers while keeping the saved transcript. |
-| `session/update` | Hya → Editor | `user_message_chunk` (replay only), `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `config_option_update`, `session_info_update` (title), `usage_update` (context tokens used and the model's window, when known), and `compaction_update` (a completed compaction with its summary, when the client advertised `session.compaction`). |
+| `session/update` | Hya → Editor | `user_message_chunk` (replay only), `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `config_option_update`, `session_info_update` (title), `usage_update` (context tokens used and the model's window, when known), `compaction_update` (a completed compaction with its summary, when the client advertised `session.compaction`), and `notice` (a warning that the daemon is stopping, when the client advertised `session.notices`). |
 | `session/request_permission` | Hya → Editor | `{ sessionId, toolCall, options }`: `toolCall` carries `kind`, `locations`, `content` (an edit's diff), and `rawInput`; option ids are `allow`, `always` (when offered), and `deny`. Any other outcome rejects once. |
 | `elicitation/create` | Hya → Editor | Form mode, session scope, one required string field `answer` (an `enum` of the question's options when it has any). `accept` answers; `decline` and `cancel` reject the question. |
 
