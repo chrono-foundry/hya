@@ -106,7 +106,7 @@ jobs:
           cargo build --release --locked -p hya-backend -p hya-migration --bins --target "$TARGET"
           cargo build --release --locked -p hya-multi-agent --lib --target "$TARGET"
           cargo build --release --locked -p hya-hashline -p hya-coding-extras -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell --lib --target "$TARGET"
-          cargo build --locked -p xtask
+          cargo build --locked -p xtask --target "$TARGET"
       - name: Package unified release asset
         if: github.ref_type == 'tag'
         id: package
@@ -116,12 +116,14 @@ jobs:
           export COPYFILE_DISABLE=1
           package_dir="hya-${VERSION}-${TARGET}"
           rm -rf dist
-          cargo run --locked -p xtask -- stage-release \
+          cargo run --locked -p xtask --target "$TARGET" -- stage-release \
             --target "$TARGET" --version "$VERSION" --library-dir "target/$TARGET/release" \
             --package-root "dist/$package_dir" --assets dist
+          cargo run --locked -p xtask --target "$TARGET" -- package-abi-sdk --out dist
+          mv dist/abi-manifest.json "dist/abi-manifest-$TARGET.json"
           archive="$package_dir.tar.gz"
           tar -czf "dist/$archive" -C dist "$package_dir"
-          (cd dist && shasum -a 256 "$archive" ./*.hyabundle > "SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 ./*.tar.gz ./*.hyabundle "./abi-manifest-$TARGET.json" > "SHA256SUMS-$TARGET")
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
       - name: Smoke test unified package
         if: github.ref_type == 'tag'
@@ -146,6 +148,8 @@ jobs:
           grep -Fx "$package_dir/lib/hya/tui-sdk/src/main.ts" "$listing"
           grep -Fx "$package_dir/examples/hya-argus-example.hyabundle" "$listing"
           test "$("$scratch/$package_dir/bin/hya" --version)" = "hya $VERSION"
+          "$scratch/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
+          diff -u "dist/abi-manifest-$TARGET.json" "$scratch/abi-info.json"
           test "$("$scratch/$package_dir/bin/hya-migration" --version)" = "hya-migration $VERSION"
           test "$("$scratch/$package_dir/lib/hya/bin/bun" --version)" = "1.4.2"
           (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET")
@@ -175,6 +179,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.hyabundle
+            dist/abi-manifest-*.json
             dist/SHA256SUMS-*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: github.ref_type == 'tag'
@@ -183,6 +188,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.hyabundle
+            dist/abi-manifest-*.json
             dist/SHA256SUMS-*
           if-no-files-found: error
 
@@ -213,7 +219,7 @@ jobs:
           for directory in artifacts/release-assets-*; do
             targets=$((targets + 1))
             (cd "$directory" && shasum -a 256 -c SHA256SUMS-*)
-            for asset in "$directory"/*.tar.gz "$directory"/*.hyabundle; do
+            for asset in "$directory"/*.tar.gz "$directory"/*.hyabundle "$directory"/abi-manifest-*.json; do
               name="$(basename "$asset")"
               if [[ -e "dist/$name" ]]; then
                 cmp "$asset" "dist/$name"
@@ -223,7 +229,7 @@ jobs:
             done
           done
           test "$targets" -eq 3
-          (cd dist && shasum -a 256 ./*.tar.gz ./*.hyabundle > SHA256SUMS)
+          (cd dist && shasum -a 256 ./*.tar.gz ./*.hyabundle ./abi-manifest-*.json > SHA256SUMS)
           (cd dist && shasum -a 256 -c SHA256SUMS)
           cp CHANGELOG.md RELEASE_NOTES.md
           printf "\n\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" \

@@ -369,6 +369,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: Option<crate::sessions_cmd::SessionsAction>,
     },
+    /// Inspect this executable's native bundle ABI.
+    Abi {
+        #[command(subcommand)]
+        command: AbiCommand,
+    },
     /// Update hya: bare `hya update` reinstalls the latest GitHub release into
     /// this hya's prefix (docs/getting-started/installation.md); `hya update
     /// version` prints the updater's package version.
@@ -577,6 +582,17 @@ pub(crate) fn merge_model_effort(
         anyhow::bail!("--effort conflicts with a model effort suffix");
     }
     Ok(Some(format!("{model}#{effort}")))
+}
+
+/// Native ABI commands.
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum AbiCommand {
+    /// Show the target, toolchain, and lockstep ABI identity.
+    Info {
+        /// Emit a JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[cfg(test)]

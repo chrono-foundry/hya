@@ -48,8 +48,8 @@ A native tool registers under its own `Tool::name()`, whatever the publisher. Wh
 
 Every native bundle crate MUST respect the **zero-linkage red line** (enforced in CI and crate boundaries):
 
-- **Allowed host/contract crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, `hya-tool-error`, `hya-context`, `hya-bundle`, `hya-provider`, `hya-version`.
-- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and `ApiMethod`/`ApiScope` from `hya-bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) does exactly that: its `task` tool and child session replace `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
+- **ABI boundary crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, and `hya-provider`.
+- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and the bundle types from `hya_proto::bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) does exactly that: its `task` tool and child session replace `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
 - **Forbidden host-internal crates:** `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, `tonic`.
 
 > **Tip (rlib core + thin `cdylib` wrapper):** If a workspace test or another crate needs to import your bundle's Rust types directly alongside other native bundles, put the domain logic in a pure library crate (`crate-type = ["rlib"]`) and keep `export_native_bundle_v2!` inside a thin `cdylib`-only wrapper crate so two linked crates never export colliding `#[no_mangle]` ABI v2 C symbols.
@@ -510,3 +510,34 @@ pub struct ExtensionPlanes {
 | --- | --- |
 | **`HostError`** (`#[serde(tag = "type", content = "detail", rename_all = "snake_case")]`) | `NotFound(String)`, `Conflict(String)`, `StaleClaim(String)`, `InvalidInput(String)`, `PermissionDenied(String)`, `Unavailable(String)`, `Cancelled`, `Storage(String)`, `Internal(String)`. Converts bidirectionally with `hya_tool_error::ToolError`. |
 | **`AbiError`** | `InvalidBundleIdentity(String)`, `DisabledOrMissing { bundle, detail }`, `LoadFailed { bundle, detail }`, `MissingSymbol { bundle, symbol }`, `DigestMismatch { bundle }`, `RegistrationFailed { bundle, detail }`, `RuntimeBridge(String)`. |
+
+## ABI identity and source SDK
+
+The ABI digest covers the pinned compiler, full Cargo target triple, resolved
+versions and features of the cross-boundary dependencies, and the Rust source
+and layouts of the boundary. The Hya release version can advance independently.
+Native bundle registration can read the running release through
+`NativePluginContext::host_version() -> Option<&str>`. The loader supplies it
+at registration time.
+
+Run `hya abi info` for key-value lines or `hya abi info --json` for an object
+with string fields `hya_version`, `target`, `rustc`, `abi_digest` and
+`abi_id`, plus the integer `abi_version`. The digest is 64 lowercase hex
+characters. The ID is `v2-` followed by the first 16 characters of the digest.
+Use the full digest for compatibility checks.
+
+```sh
+hya abi info --json
+cargo run --locked -p xtask -- package-abi-sdk --out dist
+```
+
+The SDK command writes `hya-abi-sdk-<abi_id>.tar.gz` and
+`abi-manifest.json`. The manifest uses the same fields as the CLI. It is also
+included in the archive. Release assets publish the stand-alone manifest as
+`abi-manifest-<target>.json`. The archive contains a Cargo workspace with
+`hya-proto`, `hya-tool`, `hya-provider`, and `hya-runtime-abi`. Extract the
+SDK, copy `Cargo.lock.abi` to `Cargo.lock`, and add your bundle crate as a
+workspace member with a dependency on `hya-runtime-abi` at
+`crates/hya-runtime-abi` relative to the SDK root. Preserve the SDK's
+cross-boundary dependency features and use its pinned toolchain and target.
+Build the library and package it with a `hya` reporting the same full ABI digest.

@@ -8,6 +8,7 @@ mod gen_plugin;
 mod gen_relay;
 mod lifecycle_bench;
 mod matrix_check;
+mod package_abi_sdk;
 mod package_bundle;
 mod release_rehearsal;
 mod release_staging;
@@ -22,6 +23,7 @@ const TASKS: &[(&str, Task)] = &[
     ("startup-bench", startup_bench::run),
     ("lifecycle-bench", lifecycle_bench::run),
     ("matrix-check", matrix_check::run),
+    ("package-abi-sdk", package_abi_sdk::run),
     ("package-bundle", package_bundle::run),
     (
         "package-native-tool-library",

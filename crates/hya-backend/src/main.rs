@@ -721,6 +721,29 @@ async fn cmd_tail_session(id: String, db: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn print_abi_info(json: bool) -> anyhow::Result<()> {
+    use hya_runtime_abi::{
+        ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_digest_v2_hex, abi_id_v2,
+    };
+
+    let info = serde_json::json!({
+        "hya_version": hya_version::VERSION,
+        "target": TARGET_TRIPLE,
+        "rustc": RUSTC_VERSION,
+        "abi_version": ABI_VERSION_V2,
+        "abi_digest": abi_digest_v2_hex(),
+        "abi_id": abi_id_v2(),
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else if let Some(fields) = info.as_object() {
+        for (key, value) in fields {
+            println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     hya_bundle_tooling::install_source_preparer();
     tokio::runtime::Builder::new_multi_thread()
@@ -1126,6 +1149,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             sessions_cmd::run(resolve_interactive_db(&path), action, listing).await
         }
         // Install without composing a runtime, then notify the database daemon.
+        Some(Command::Abi {
+            command: cli_args::AbiCommand::Info { json },
+        }) => print_abi_info(json),
         Some(Command::Update { command, install }) => match command {
             Some(command) => {
                 let mut stdout = std::io::stdout().lock();
