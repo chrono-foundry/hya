@@ -1,5 +1,5 @@
 /* ==========================================================================
-   HYA — 温润纸墨 × 真实终端工程感（GitHub Pages 根主页）
+   HYA — 精密工程质感 × 真实终端体验（GitHub Pages 根主页）
    严格遵循 GoogleChrome/modern-web-guidance 标准：
    @layer 级联分层、color-scheme + light-dark() 零闪烁主题、CSS Anchor Positioning、
    Cross-Document View Transitions、尊重 OS 字号缩放与减弱动态效果。
@@ -10,64 +10,73 @@
 /* ---------- 1. Theme & Design Tokens ---------- */
 @layer theme {
   :root {
-    --hya-periwinkle: #5b7ee0;
-    --hya-periwinkle-light: #89a6f5;
-    --hya-periwinkle-deep: #3b5ec4;
-    --hya-navy: #1b2334;
+    --hya-cyan: #2994c2;
+    --hya-cyan-light: #73c8e8;
+    --hya-cyan-deep: #0b6f94;
+    --hya-navy: #121c29;
     --hya-teal: #79c9c0;
     --hya-teal-deep: #216e68;
 
-    --bg-light: #f5f3ee;
-    --bg-dark: #0f141e;
-    --surface-light: #fcfbf8;
-    --surface-dark: #151c2a;
-    --surface-subtle-light: #efece4;
-    --surface-subtle-dark: #1a2334;
-    --surface-sunk-light: #e7e3d8;
-    --surface-sunk-dark: #202b40;
+    --logo-wordmark-light: #121c29;
+    --logo-crest-top-light: #0b6f94;
+    --logo-crest-bot-light: #102030;
+    --logo-sym-main-light: #ffffff;
+    --logo-sym-mod-light: #73c8e8;
+    --logo-wordmark-dark: #e8edf3;
+    --logo-crest-top-dark: #8cd6f2;
+    --logo-crest-bot-dark: #2589b5;
+    --logo-sym-main-dark: #0b111b;
+    --logo-sym-mod-dark: #ffffff;
 
-    --ink-light: #1b2334;
-    --ink-dark: #eaeff7;
-    --copy-light: #364156;
-    --copy-dark: #bbc5d8;
-    --muted-light: #5c6880;
-    --muted-dark: #8e9bb5;
+    --bg-light: #f4f6f9;
+    --bg-dark: #0b1019;
+    --surface-light: #ffffff;
+    --surface-dark: #101824;
+    --surface-subtle-light: #eaf0f6;
+    --surface-subtle-dark: #162030;
+    --surface-sunk-light: #dfe7f0;
+    --surface-sunk-dark: #1c293d;
 
-    --line-light: rgba(27, 35, 52, 0.14);
-    --line-dark: rgba(226, 234, 248, 0.12);
-    --line-strong-light: rgba(27, 35, 52, 0.26);
-    --line-strong-dark: rgba(226, 234, 248, 0.22);
+    --ink-light: #121c29;
+    --ink-dark: #e8edf3;
+    --copy-light: #334155;
+    --copy-dark: #b8c4d4;
+    --muted-light: #59697d;
+    --muted-dark: #8e9eb2;
 
-    --accent-light: var(--hya-periwinkle-deep);
-    --accent-dark: var(--hya-periwinkle-light);
-    --accent-soft-light: rgba(66, 99, 199, 0.1);
-    --accent-soft-dark: rgba(137, 166, 245, 0.13);
-    --accent-border-light: rgba(66, 99, 199, 0.32);
-    --accent-border-dark: rgba(137, 166, 245, 0.36);
+    --line-light: rgba(18, 28, 41, 0.13);
+    --line-dark: rgba(232, 237, 243, 0.12);
+    --line-strong-light: rgba(18, 28, 41, 0.24);
+    --line-strong-dark: rgba(232, 237, 243, 0.22);
+
+    --accent-light: var(--hya-cyan-deep);
+    --accent-dark: var(--hya-cyan-light);
+    --accent-soft-light: rgba(11, 111, 148, 0.09);
+    --accent-soft-dark: rgba(115, 200, 232, 0.13);
+    --accent-border-light: rgba(11, 111, 148, 0.34);
+    --accent-border-dark: rgba(115, 200, 232, 0.38);
 
     --status-light: var(--hya-teal-deep);
     --status-dark: var(--hya-teal);
 
-    --grid-line-light: rgba(27, 35, 52, 0.032);
-    --grid-line-dark: rgba(226, 234, 248, 0.025);
-    --wash-glow-light: rgba(91, 126, 224, 0.11);
-    --wash-glow-dark: rgba(91, 126, 224, 0.16);
+    --grid-line-light: rgba(18, 28, 41, 0.032);
+    --grid-line-dark: rgba(232, 237, 243, 0.025);
+    --wash-glow-light: rgba(41, 148, 194, 0.1);
+    --wash-glow-dark: rgba(82, 182, 223, 0.14);
 
-    --shadow-sm-light: rgba(20, 27, 43, 0.05);
+    --shadow-sm-light: rgba(15, 23, 36, 0.05);
     --shadow-sm-dark: rgba(0, 0, 0, 0.28);
-    --shadow-lg-light: rgba(20, 27, 43, 0.04);
+    --shadow-lg-light: rgba(15, 23, 36, 0.04);
     --shadow-lg-dark: rgba(0, 0, 0, 0.2);
-    --stage-sm-light: rgba(15, 21, 34, 0.08);
+    --stage-sm-light: rgba(15, 23, 36, 0.08);
     --stage-sm-dark: rgba(0, 0, 0, 0.45);
-    --stage-lg-light: rgba(15, 21, 34, 0.12);
+    --stage-lg-light: rgba(15, 23, 36, 0.12);
     --stage-lg-dark: rgba(0, 0, 0, 0.42);
-    --mascot-shadow-light: rgba(20, 27, 43, 0.1);
-    --mascot-shadow-dark: rgba(0, 0, 0, 0.44);
 
-    --scrollbar-thumb-light: #6e788c;
-    --scrollbar-thumb-dark: #7d8ba3;
-    --scrollbar-track-light: #ebe7dd;
-    --scrollbar-track-dark: #141b28;
+    --scrollbar-thumb-light: #6e7d91;
+    --scrollbar-thumb-dark: #7d8da3;
+    --scrollbar-track-light: #e6ecf2;
+    --scrollbar-track-dark: #121a27;
 
     --tui-chrome-light: #141b26;
     --tui-chrome-dark: #101621;
@@ -104,7 +113,11 @@
     --shadow-lg: var(--shadow-lg-light);
     --stage-sm: var(--stage-sm-light);
     --stage-lg: var(--stage-lg-light);
-    --mascot-shadow: var(--mascot-shadow-light);
+    --logo-wordmark: var(--logo-wordmark-light);
+    --logo-crest-top: var(--logo-crest-top-light);
+    --logo-crest-bot: var(--logo-crest-bot-light);
+    --logo-sym-main: var(--logo-sym-main-light);
+    --logo-sym-mod: var(--logo-sym-mod-light);
     --scrollbar-thumb: var(--scrollbar-thumb-light);
     --scrollbar-track: var(--scrollbar-track-light);
     --tui-chrome: var(--tui-chrome-light);
@@ -132,7 +145,11 @@
         --shadow-lg: var(--shadow-lg-dark);
         --stage-sm: var(--stage-sm-dark);
         --stage-lg: var(--stage-lg-dark);
-        --mascot-shadow: var(--mascot-shadow-dark);
+        --logo-wordmark: var(--logo-wordmark-dark);
+        --logo-crest-top: var(--logo-crest-top-dark);
+        --logo-crest-bot: var(--logo-crest-bot-dark);
+        --logo-sym-main: var(--logo-sym-main-dark);
+        --logo-sym-mod: var(--logo-sym-mod-dark);
         --scrollbar-thumb: var(--scrollbar-thumb-dark);
         --scrollbar-track: var(--scrollbar-track-dark);
         --tui-chrome: var(--tui-chrome-dark);
@@ -161,7 +178,11 @@
       --shadow-lg: var(--shadow-lg-dark);
       --stage-sm: var(--stage-sm-dark);
       --stage-lg: var(--stage-lg-dark);
-      --mascot-shadow: var(--mascot-shadow-dark);
+      --logo-wordmark: var(--logo-wordmark-dark);
+      --logo-crest-top: var(--logo-crest-top-dark);
+      --logo-crest-bot: var(--logo-crest-bot-dark);
+      --logo-sym-main: var(--logo-sym-main-dark);
+      --logo-sym-mod: var(--logo-sym-mod-dark);
       --scrollbar-thumb: var(--scrollbar-thumb-dark);
       --scrollbar-track: var(--scrollbar-track-dark);
       --tui-chrome: var(--tui-chrome-dark);
@@ -189,7 +210,11 @@
       --shadow-lg: light-dark(var(--shadow-lg-light), var(--shadow-lg-dark));
       --stage-sm: light-dark(var(--stage-sm-light), var(--stage-sm-dark));
       --stage-lg: light-dark(var(--stage-lg-light), var(--stage-lg-dark));
-      --mascot-shadow: light-dark(var(--mascot-shadow-light), var(--mascot-shadow-dark));
+      --logo-wordmark: light-dark(var(--logo-wordmark-light), var(--logo-wordmark-dark));
+      --logo-crest-top: light-dark(var(--logo-crest-top-light), var(--logo-crest-top-dark));
+      --logo-crest-bot: light-dark(var(--logo-crest-bot-light), var(--logo-crest-bot-dark));
+      --logo-sym-main: light-dark(var(--logo-sym-main-light), var(--logo-sym-main-dark));
+      --logo-sym-mod: light-dark(var(--logo-sym-mod-light), var(--logo-sym-mod-dark));
       --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
       --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
       --tui-chrome: light-dark(var(--tui-chrome-light), var(--tui-chrome-dark));
@@ -231,6 +256,11 @@
       --accent: LinkText;
       --accent-border: Highlight;
       --status: Highlight;
+      --logo-wordmark: CanvasText;
+      --logo-crest-top: CanvasText;
+      --logo-crest-bot: CanvasText;
+      --logo-sym-main: Canvas;
+      --logo-sym-mod: Highlight;
     }
   }
 }
@@ -467,10 +497,10 @@
     align-items: center;
     min-block-size: 2rem;
 
-    & img {
+    & svg {
       inline-size: auto;
-      block-size: 2rem;
-      aspect-ratio: 800 / 413;
+      block-size: 1.9rem;
+      aspect-ratio: 448 / 202;
     }
   }
   .nav-divider {
@@ -699,12 +729,12 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 1.5rem;
+    gap: 1.45rem;
   }
   .hero-logo {
-    inline-size: min(68dvw, 18.5rem);
+    inline-size: min(62dvw, 15.5rem);
     block-size: auto;
-    aspect-ratio: 800 / 413;
+    aspect-ratio: 448 / 202;
     cursor: pointer;
 
     @media (prefers-reduced-motion: no-preference) {
@@ -718,9 +748,9 @@
   .hero-subtitle {
     max-inline-size: 100%;
     font-family: var(--display);
-    font-size: clamp(1.25rem, 0.78rem + 2.4vw, 2.55rem);
+    font-size: clamp(1.22rem, 0.76rem + 2.2vw, 2.35rem);
     font-weight: 700;
-    line-height: 1.18;
+    line-height: 1.24;
     letter-spacing: -0.025em;
     color: var(--ink);
   }
@@ -728,7 +758,7 @@
     display: block;
     white-space: nowrap;
 
-    @media (max-width: 30rem) {
+    @media (max-width: 38rem) {
       white-space: normal;
       text-wrap: balance;
     }
@@ -739,40 +769,15 @@
 
   /* Install Tab Box */
   .tab-box {
-    --hero-mascot-h: clamp(6.15rem, min(9.8vw, 13.6svh), 8.75rem);
     position: relative;
     inline-size: 100%;
     max-inline-size: 46rem;
-    margin-block-start: calc(var(--hero-mascot-h) * 0.62);
+    margin-block-start: 0.85rem;
     text-align: start;
     border: 1px solid var(--line-strong);
     border-radius: var(--radius);
     background: var(--surface);
     box-shadow: var(--card-shadow);
-
-    @media (max-width: 34em) {
-      --hero-mascot-h: 4.65rem;
-    }
-  }
-  .hero-mascot {
-    position: absolute;
-    z-index: 3;
-    inset-inline-end: clamp(0.45rem, 2.2vw, 1.5rem);
-    inset-block-start: calc(var(--hero-mascot-h) * -0.6903);
-    block-size: var(--hero-mascot-h);
-    inline-size: auto;
-    aspect-ratio: 564 / 840;
-    pointer-events: none;
-    user-select: none;
-    filter: drop-shadow(0 5px 12px var(--mascot-shadow));
-
-    @media (max-width: 34em) {
-      inset-inline-end: 0.15rem;
-    }
-
-    @media (prefers-reduced-motion: no-preference) {
-      animation: fade-up 560ms 80ms cubic-bezier(0.22, 1, 0.36, 1) both;
-    }
   }
   .tab-list {
     position: relative;
@@ -780,7 +785,7 @@
     gap: 0.15rem;
     overflow-x: auto;
     scroll-snap-type: inline proximity;
-    padding: 0.42rem 5.25rem 0 0.5rem;
+    padding: 0.42rem 0.75rem 0 0.5rem;
     border-block-end: 1px solid var(--line);
     border-start-start-radius: calc(var(--radius) - 1px);
     border-start-end-radius: calc(var(--radius) - 1px);
@@ -1587,21 +1592,6 @@
       translate: 0 0.875rem;
     }
   }
-  .section-mascot {
-    margin-block-end: clamp(0.65rem, 1.2svh, 1.05rem);
-    pointer-events: none;
-    user-select: none;
-
-    & img {
-      inline-size: auto;
-      block-size: clamp(5.75rem, min(9.6vw, 14.5svh), 9.5rem);
-      filter: drop-shadow(0 6px 14px var(--mascot-shadow));
-
-      @media (min-width: 105em) and (min-height: 58em) {
-        block-size: clamp(7.5rem, min(8.8vw, 14svh), 10.25rem);
-      }
-    }
-  }
   .section-kicker {
     display: inline-block;
     margin-block-end: 0.45rem;
@@ -1694,22 +1684,15 @@
     color: var(--muted);
     font-size: 0.85rem;
   }
-  .footer-mascot {
-    position: absolute;
-    inset-inline-end: clamp(0.25rem, 1.5vw, 1rem);
-    inset-block-end: calc(100% + var(--footer-pad-top) + 2px);
-    block-size: clamp(2.65rem, 3.6vw, 3.4rem);
-    inline-size: auto;
-    aspect-ratio: 420 / 359;
-    opacity: 0.92;
-    pointer-events: none;
-    user-select: none;
-    filter: drop-shadow(0 4px 10px var(--mascot-shadow));
-  }
   .footer-left {
     display: flex;
-    flex-direction: column;
-    gap: 0.2rem;
+    align-items: center;
+    gap: 0.55rem;
+  }
+  .footer-mark {
+    inline-size: 1.35rem;
+    block-size: 1.35rem;
+    flex: none;
   }
   .footer-links {
     display: flex;
