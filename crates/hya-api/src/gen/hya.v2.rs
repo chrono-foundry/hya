@@ -8271,6 +8271,10 @@ pub struct OpenMcpSessionRequest {
     /// They replace any peers an earlier stream attached to it.
     #[prost(string, tag = "4")]
     pub session: ::prost::alloc::string::String,
+    /// Create the new session ephemeral (see `CreateSessionRequest.ephemeral`).
+    /// Ignored with `session`.
+    #[prost(bool, tag = "5")]
+    pub ephemeral: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionResponse {

@@ -202,6 +202,9 @@ message OpenMcpSessionRequest {
   // Attach the peers to this existing session instead of creating one.
   // They replace any peers an earlier stream attached to it.
   string session = 4;
+  // Create the new session ephemeral (see `CreateSessionRequest.ephemeral`).
+  // Ignored with `session`.
+  bool ephemeral = 5;
 }
 
 message OpenMcpSessionResponse {

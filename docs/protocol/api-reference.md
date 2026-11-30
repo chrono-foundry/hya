@@ -2200,6 +2200,7 @@ server the backend connects to itself (`url`). Exactly one is set.
 | `model` (2) | `string` | Optional provider/model override. Ignored with `session`. |
 | `peers` (3) | `repeated SessionMcpPeer` |  |
 | `session` (4) | `string` | Attach the peers to this existing session instead of creating one. They replace any peers an earlier stream attached to it. |
+| `ephemeral` (5) | `bool` | Create the new session ephemeral (see `CreateSessionRequest.ephemeral`). Ignored with `session`. |
 
 ### `OpenMcpSessionResponse`
 

@@ -3498,6 +3498,9 @@
           },
           "session": {
             "type": "string"
+          },
+          "ephemeral": {
+            "type": "boolean"
           }
         }
       },

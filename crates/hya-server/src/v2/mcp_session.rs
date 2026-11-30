@@ -227,6 +227,7 @@ pub(super) async fn open(
             Json(pb::CreateSessionRequest {
                 workdir: Some(request.workdir),
                 model: request.model,
+                ephemeral: request.ephemeral,
                 ..Default::default()
             }),
         )

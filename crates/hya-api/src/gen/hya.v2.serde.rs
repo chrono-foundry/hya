@@ -18052,6 +18052,9 @@ impl serde::Serialize for OpenMcpSessionRequest {
         if !self.session.is_empty() {
             len += 1;
         }
+        if self.ephemeral {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.OpenMcpSessionRequest", len)?;
         if !self.workdir.is_empty() {
             struct_ser.serialize_field("workdir", &self.workdir)?;
@@ -18064,6 +18067,9 @@ impl serde::Serialize for OpenMcpSessionRequest {
         }
         if !self.session.is_empty() {
             struct_ser.serialize_field("session", &self.session)?;
+        }
+        if self.ephemeral {
+            struct_ser.serialize_field("ephemeral", &self.ephemeral)?;
         }
         struct_ser.end()
     }
@@ -18079,6 +18085,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
             "model",
             "peers",
             "session",
+            "ephemeral",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -18087,6 +18094,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
             Model,
             Peers,
             Session,
+            Ephemeral,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -18112,6 +18120,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                             "model" => Ok(GeneratedField::Model),
                             "peers" => Ok(GeneratedField::Peers),
                             "session" => Ok(GeneratedField::Session),
+                            "ephemeral" => Ok(GeneratedField::Ephemeral),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -18135,6 +18144,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                 let mut model__ = None;
                 let mut peers__ = None;
                 let mut session__ = None;
+                let mut ephemeral__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Workdir => {
@@ -18161,6 +18171,12 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                             }
                             session__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Ephemeral => {
+                            if ephemeral__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ephemeral"));
+                            }
+                            ephemeral__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(OpenMcpSessionRequest {
@@ -18168,6 +18184,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                     model: model__.unwrap_or_default(),
                     peers: peers__.unwrap_or_default(),
                     session: session__.unwrap_or_default(),
+                    ephemeral: ephemeral__.unwrap_or_default(),
                 })
             }
         }
