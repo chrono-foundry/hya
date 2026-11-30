@@ -327,6 +327,7 @@ fn validate_release_metadata(root: &Path, version: &str, target: &str) -> Result
     );
     validate_lockfile_versions(&read_text(root, "Cargo.lock")?, version)?;
     validate_newest_changelog(&read_text(root, "CHANGELOG.md")?, "CHANGELOG.md", version)?;
+    crate::abi_lock::check(root)?;
     let readme = read_text(root, "README.md")?;
     ensure!(
         readme.contains(&format!("`{version}`")),
@@ -460,6 +461,15 @@ fn is_safe_target(target: &str) -> bool {
 #[cfg(test)]
 fn is_release_tag(tag: &str) -> bool {
     let Some(version) = tag.strip_prefix('v') else {
+        return false;
+    };
+    !version.contains('+') && is_semver(version)
+}
+
+/// Check whether a Git tag matches the independent `abi-vx.x.x` / `abi-vx.x.x-<suffix>` pattern.
+#[cfg(test)]
+fn is_abi_release_tag(tag: &str) -> bool {
+    let Some(version) = tag.strip_prefix("abi-v") else {
         return false;
     };
     !version.contains('+') && is_semver(version)
@@ -810,9 +820,26 @@ fn smoke_packaged_release(
         &[],
     )
     .context("read the packaged binary ABI manifest")?;
+    let mut binary_abi: serde_json::Value =
+        serde_json::from_slice(&abi.stdout).context("decode packaged binary ABI info")?;
+    let sdk_abi: serde_json::Value =
+        serde_json::from_slice(&fs::read(abi_manifest)?).context("decode ABI SDK manifest")?;
     ensure!(
-        abi.stdout == fs::read(abi_manifest)?,
-        "packaged binary and ABI SDK disagree"
+        sdk_abi.get("hya_version").is_none(),
+        "ABI SDK manifest must not embed host hya_version"
+    );
+    ensure!(
+        binary_abi
+            .as_object_mut()
+            .and_then(|map| map.remove("hya_version"))
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .as_deref()
+            == Some(version),
+        "packaged binary ABI info reported wrong hya_version"
+    );
+    ensure!(
+        binary_abi == sdk_abi,
+        "packaged binary and ABI SDK disagree: binary={binary_abi}, sdk={sdk_abi}"
     );
 
     let bun = package_root.join(PACKAGED_BUN);
@@ -1424,8 +1451,21 @@ mod tests {
             "phase1",
             "v0.47.0+build.1",
             "v1.2",
+            "abi-v2.0.0",
         ] {
             assert!(!is_release_tag(invalid), "expected invalid tag `{invalid}`");
+        }
+        for valid in ["abi-v2.0.0", "abi-v2.1.0-rc.1"] {
+            assert!(
+                is_abi_release_tag(valid),
+                "expected valid ABI tag `{valid}`"
+            );
+        }
+        for invalid in ["v2.0.0", "abi-2.0.0", "abi/v2.0.0", "abi-v2.0.0+meta"] {
+            assert!(
+                !is_abi_release_tag(invalid),
+                "expected invalid ABI tag `{invalid}`"
+            );
         }
     }
 
@@ -1478,9 +1518,10 @@ mod tests {
 
         let backend = read_text(&root, "crates/hya-backend/Cargo.toml")?;
         assert!(backend.contains("version.workspace = true"));
-        let component = read_text(&root, "crates/hya-provider/Cargo.toml")?;
+        let component = read_text(&root, "crates/hya-core/Cargo.toml")?;
         assert!(component.contains("version = \"0.0.0\""));
         assert!(component.contains("version-reference = \"hya\""));
+        crate::abi_lock::validate_versions_and_manifests(&root)?;
 
         let source = read_text(&root, "packages/hya-tui/frontend-version.ts")?;
         ensure!(

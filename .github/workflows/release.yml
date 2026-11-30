@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
+      - "abi-v[0-9]*.[0-9]*.[0-9]*"
     # A tag run can restore caches saved on the default branch, never those of
     # another tag. Main therefore keeps one warm dependency cache per target;
     # it rebuilds it when the dependency set changes, and the daily schedule
@@ -59,15 +60,22 @@ jobs:
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
-            echo "release tag '$tag' must match vx.x.x or vx.x.x-<suffix> (for example v0.47.0 or v0.47.0-dev.1)" >&2
+          if [[ "$tag" =~ ^abi-v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            release_kind="abi"
+            version="${BASH_REMATCH[1]}"
+          elif [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            release_kind="hya"
+            version="${BASH_REMATCH[1]}"
+          else
+            echo "release tag '$tag' must match vx.x.x[-suffix] or abi-vx.x.x[-suffix]" >&2
             exit 1
           fi
-          version="${tag#v}"
+          echo "kind=$release_kind" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_KIND=$release_kind" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Install Bun 1.4.2
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && steps.release.outputs.kind == 'hya'
         shell: bash
         run: |
           curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.2"
@@ -80,50 +88,66 @@ jobs:
         with:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Validate unified version and changelog
+      - name: Validate version and ABI metadata
         if: github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
-          cargo_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "hya-backend"))')"
-          test "$cargo_version" = "$VERSION"
-          manifest_version="$(awk -F '"' '/^version[[:space:]]*=/{print $2; exit}' versions.toml)"
-          test "$manifest_version" = "$VERSION"
-          frontend_version="$(awk -F '"' '/export const frontendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
-          test "$frontend_version" = "$VERSION"
-          test -s CHANGELOG.md
-          first_heading="$(grep -m1 -E '^# ' CHANGELOG.md || true)"
-          test "$first_heading" = "# $VERSION"
+          if [[ "$RELEASE_KIND" == "abi" ]]; then
+            abi_version="$(awk -F '"' '/^abi_version[[:space:]]*=/{print $2; exit}' versions.toml)"
+            test "$abi_version" = "$VERSION"
+          else
+            cargo_version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "hya-backend"))')"
+            test "$cargo_version" = "$VERSION"
+            manifest_version="$(awk -F '"' '/^version[[:space:]]*=/{print $2; exit}' versions.toml)"
+            test "$manifest_version" = "$VERSION"
+            frontend_version="$(awk -F '"' '/export const frontendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
+            test "$frontend_version" = "$VERSION"
+            test -s CHANGELOG.md
+            first_heading="$(grep -m1 -E '^# ' CHANGELOG.md || true)"
+            test "$first_heading" = "# $VERSION"
+          fi
       - name: Build release inputs
         if: github.ref_type == 'tag' || steps.cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p hya-backend -p hya-migration --bins --target "$TARGET"
+          if [[ "${RELEASE_KIND:-hya}" == "hya" ]]; then
+            cargo build --release --locked -p hya-backend -p hya-migration --bins --target "$TARGET"
+          fi
           cargo build --locked -p xtask --target "$TARGET"
-      - name: Package unified release asset
+      - name: Verify ABI contract lock
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p xtask --target "$TARGET" -- check-abi
+      - name: Package release assets
         if: github.ref_type == 'tag'
         id: package
         shell: bash
         run: |
           set -euo pipefail
           export COPYFILE_DISABLE=1
-          package_dir="hya-${VERSION}-${TARGET}"
           rm -rf dist dist-sdk
-          cargo run --locked -p xtask --target "$TARGET" -- stage-release \
-            --bin-dir "target/$TARGET/release" \
-            --package-root "dist/$package_dir"
+          mkdir -p dist
           cargo run --locked -p xtask --target "$TARGET" -- package-abi-sdk --out dist-sdk
           sdk=$(find dist-sdk -maxdepth 1 -name "hya-abi-sdk-*.tar.gz" -print)
           mv "$sdk" "dist/$(basename "${sdk%.tar.gz}")-$TARGET.tar.gz"
           mv dist-sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
-          archive="$package_dir.tar.gz"
-          tar -czf "dist/$archive" -C dist "$package_dir"
-          (cd dist && shasum -a 256 "./$archive" > "SHA256SUMS-$TARGET")
           (cd dist && shasum -a 256 ./hya-abi-sdk-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          if [[ "$RELEASE_KIND" == "hya" ]]; then
+            package_dir="hya-${VERSION}-${TARGET}"
+            cargo run --locked -p xtask --target "$TARGET" -- stage-release \
+              --bin-dir "target/$TARGET/release" \
+              --package-root "dist/$package_dir"
+            archive="$package_dir.tar.gz"
+            tar -czf "dist/$archive" -C dist "$package_dir"
+            (cd dist && shasum -a 256 "./$archive" > "SHA256SUMS-$TARGET")
+            echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          fi
       - name: Smoke test unified package
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && steps.release.outputs.kind == 'hya'
         shell: bash
         run: |
           set -euo pipefail
@@ -146,7 +170,14 @@ jobs:
           grep -Fx "$package_dir/lib/hya/tui-sdk/src/main.ts" "$listing"
           test "$("$scratch/$package_dir/bin/hya" --version)" = "hya $VERSION"
           "$scratch/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
-          diff -u "dist/abi-manifest-$TARGET.json" "$scratch/abi-info.json"
+          python3 - "$scratch/abi-info.json" "dist/abi-manifest-$TARGET.json" "$VERSION" <<'PY'
+          import json, sys
+          binary = json.load(open(sys.argv[1]))
+          sdk = json.load(open(sys.argv[2]))
+          assert "hya_version" not in sdk, f"SDK manifest must not carry hya_version: {sdk}"
+          assert binary.pop("hya_version") == sys.argv[3], "hya_version mismatch"
+          assert binary == sdk, f"binary ABI {binary} != SDK ABI {sdk}"
+          PY
           test "$("$scratch/$package_dir/bin/hya-migration" --version)" = "hya-migration $VERSION"
           test "$("$scratch/$package_dir/lib/hya/bin/bun" --version)" = "1.4.2"
           (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
@@ -170,6 +201,12 @@ jobs:
             HYA_RELEASES_URL="file://$releases" \
             "$installed/bin/hya" update > "$scratch/update.txt"
           grep -F "hya $VERSION is already installed" "$scratch/update.txt"
+      - name: Verify ABI SDK checksums
+        if: github.ref_type == 'tag' && steps.release.outputs.kind == 'abi'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && shasum -a 256 -c "ABI-SDK-SHA256SUMS-$TARGET")
       - name: Attest release assets
         if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -177,8 +214,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/abi-manifest-*.json
-            dist/SHA256SUMS-*
-            dist/ABI-SDK-SHA256SUMS-*
+            dist/*SHA256SUMS-*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: github.ref_type == 'tag'
         with:
@@ -186,8 +222,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/abi-manifest-*.json
-            dist/SHA256SUMS-*
-            dist/ABI-SDK-SHA256SUMS-*
+            dist/*SHA256SUMS-*
           if-no-files-found: error
 
   release:
@@ -200,42 +235,118 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    outputs:
+      release_kind: ${{ steps.assemble.outputs.release_kind }}
+      abi_changed: ${{ steps.assemble.outputs.abi_changed }}
+      abi_semver: ${{ steps.assemble.outputs.abi_semver }}
+      abi_contract_digest: ${{ steps.assemble.outputs.abi_contract_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: release-assets-*
           path: artifacts
-      - name: Assemble release assets and body
+      - name: Assemble release assets and detect ABI change
+        id: assemble
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          version="${tag#v}"
-          mkdir -p dist
+          if [[ "$tag" == abi-v* ]]; then
+            release_kind="abi"
+            version="${tag#abi-v}"
+          else
+            release_kind="hya"
+            version="${tag#v}"
+          fi
+          mkdir -p dist staging-sdk
           targets=0
           for directory in artifacts/release-assets-*; do
             targets=$((targets + 1))
-            (cd "$directory" && shasum -a 256 -c SHA256SUMS-* ABI-SDK-SHA256SUMS-*)
-            cat "$directory"/SHA256SUMS-* >> dist/SHA256SUMS
-            cat "$directory"/ABI-SDK-SHA256SUMS-* >> dist/ABI-SDK-SHA256SUMS
-            for asset in "$directory"/*.tar.gz "$directory"/abi-manifest-*.json; do
-              name="$(basename "$asset")"
-              if [[ -e "dist/$name" ]]; then
-                cmp "$asset" "dist/$name"
-              else
-                cp "$asset" "dist/$name"
-              fi
+            if [[ "$release_kind" == "hya" ]]; then
+              (cd "$directory" && shasum -a 256 -c SHA256SUMS-* ABI-SDK-SHA256SUMS-*)
+              cat "$directory"/SHA256SUMS-* >> dist/SHA256SUMS
+            else
+              (cd "$directory" && shasum -a 256 -c ABI-SDK-SHA256SUMS-*)
+            fi
+            cat "$directory"/ABI-SDK-SHA256SUMS-* >> staging-sdk/ABI-SDK-SHA256SUMS
+            for asset in "$directory"/abi-manifest-*.json; do
+              cp "$asset" "dist/$(basename "$asset")"
             done
+            for asset in "$directory"/hya-abi-sdk-*.tar.gz; do
+              cp "$asset" "staging-sdk/$(basename "$asset")"
+            done
+            if [[ "$release_kind" == "hya" ]]; then
+              for asset in "$directory"/hya-[0-9]*.tar.gz; do
+                cp "$asset" "dist/$(basename "$asset")"
+              done
+            fi
           done
           test "$targets" -eq 3
-          (cd dist && shasum -a 256 -c SHA256SUMS ABI-SDK-SHA256SUMS)
-          cp CHANGELOG.md RELEASE_NOTES.md
-          printf "\n\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" \
-            "$version" >> RELEASE_NOTES.md
+
+          abi_semver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["abi_semver"])' dist/abi-manifest-x86_64-unknown-linux-gnu.json)"
+          abi_contract_digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["abi_contract_digest"])' dist/abi-manifest-x86_64-unknown-linux-gnu.json)"
+          current_linux_digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["abi_digest"])' dist/abi-manifest-x86_64-unknown-linux-gnu.json)"
+
+          abi_changed="true"
+          if [[ "$release_kind" == "hya" ]]; then
+            # Skip republishing ABI SDKs and notifying hya-bundles if this exact ABI
+            # was already published under abi-v<abi_semver> or the latest hya release.
+            for candidate_tag in "abi-v${abi_semver}" "$(gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName --jq '.[] | select(.tagName | startswith("v")) | select(.tagName != "'"$tag"'") | .tagName' | head -n 1)"; do
+              [[ -n "$candidate_tag" ]] || continue
+              prev_manifest="$(mktemp)"
+              if gh release download "$candidate_tag" --repo "$GITHUB_REPOSITORY" --pattern "abi-manifest-x86_64-unknown-linux-gnu.json" --output "$prev_manifest" >/dev/null 2>&1; then
+                prev_digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("abi_digest",""))' "$prev_manifest" 2>/dev/null || true)"
+                rm -f "$prev_manifest"
+                if [[ "$prev_digest" == "$current_linux_digest" ]]; then
+                  abi_changed="false"
+                  echo "ABI unchanged (matches $candidate_tag digest $current_linux_digest); skipping ABI SDK publish and bundle dispatch."
+                  break
+                fi
+              else
+                rm -f "$prev_manifest"
+              fi
+            done
+          fi
+
+          if [[ "$abi_changed" == "true" ]]; then
+            mv staging-sdk/hya-abi-sdk-*.tar.gz dist/
+            mv staging-sdk/ABI-SDK-SHA256SUMS dist/
+            (cd dist && shasum -a 256 -c ABI-SDK-SHA256SUMS)
+          fi
+          if [[ "$release_kind" == "hya" ]]; then
+            (cd dist && shasum -a 256 -c SHA256SUMS)
+            cp CHANGELOG.md RELEASE_NOTES.md
+            printf "\n\nNative ABI version: \`%s\` (contract \`%s\`, ABI changed: \`%s\`).\n" \
+              "$abi_semver" "${abi_contract_digest:0:16}" "$abi_changed" >> RELEASE_NOTES.md
+            printf "\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" \
+              "$version" >> RELEASE_NOTES.md
+          else
+            {
+              printf "# Native ABI v%s\n\n" "$abi_semver"
+              printf "Independent Native Runtime ABI v2 SDK release (contract \`%s\`).\n\n" "$abi_contract_digest"
+              printf "| Target | ABI ID | Rustc |\n| --- | --- | --- |\n"
+              for manifest in dist/abi-manifest-*.json; do
+                python3 - "$manifest" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print(f"| `{m['target']}` | `{m['abi_id']}` | `{m['rustc']}` |")
+          PY
+              done
+            } > RELEASE_NOTES.md
+          fi
+
+          echo "release_kind=$release_kind" >> "$GITHUB_OUTPUT"
+          echo "abi_changed=$abi_changed" >> "$GITHUB_OUTPUT"
+          echo "abi_semver=$abi_semver" >> "$GITHUB_OUTPUT"
+          echo "abi_contract_digest=$abi_contract_digest" >> "$GITHUB_OUTPUT"
       - name: Install Cosign
+        if: steps.assemble.outputs.abi_changed == 'true'
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
       - name: Sign ABI SDK archives with keyless Sigstore bundles
+        if: steps.assemble.outputs.abi_changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -249,12 +360,12 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/SHA256SUMS
-            dist/ABI-SDK-SHA256SUMS
+            dist/*SHA256SUMS
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           body_path: RELEASE_NOTES.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(github.ref_name, '-') && steps.assemble.outputs.release_kind == 'hya' || (steps.assemble.outputs.release_kind == 'abi' && contains(steps.assemble.outputs.abi_semver, '-')) }}
+          make_latest: ${{ steps.assemble.outputs.release_kind == 'abi' && 'false' || (contains(github.ref_name, '-') && 'false' || 'true') }}
           files: dist/*
           fail_on_unmatched_files: true
 
@@ -262,18 +373,29 @@ jobs:
     name: notify official bundle repository
     runs-on: ubuntu-22.04
     needs: release
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && needs.release.outputs.abi_changed == 'true'
     steps:
       - name: Dispatch the published ABI
         env:
           GH_TOKEN: ${{ secrets.HYA_BUNDLES_DISPATCH_TOKEN }}
+          ABI_SEMVER: ${{ needs.release.outputs.abi_semver }}
+          ABI_CONTRACT_DIGEST: ${{ needs.release.outputs.abi_contract_digest }}
+          RELEASE_KIND: ${{ needs.release.outputs.release_kind }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ -z "$GH_TOKEN" ]]; then
+            echo "HYA_BUNDLES_DISPATCH_TOKEN is not configured; skipping hya-abi-changed dispatch." >&2
             exit 0
+          fi
+          hya_version=""
+          if [[ "$RELEASE_KIND" == "hya" ]]; then
+            hya_version="${GITHUB_REF_NAME#v}"
           fi
           gh api --method POST repos/chrono-foundry/hya-bundles/dispatches \
             -f event_type=hya-abi-changed \
-            -f "client_payload[hya_version]=${GITHUB_REF_NAME#v}" \
+            -f "client_payload[release_kind]=$RELEASE_KIND" \
+            -f "client_payload[abi_semver]=$ABI_SEMVER" \
+            -f "client_payload[abi_contract_digest]=$ABI_CONTRACT_DIGEST" \
+            -f "client_payload[hya_version]=$hya_version" \
             -f "client_payload[release_tag]=$GITHUB_REF_NAME"

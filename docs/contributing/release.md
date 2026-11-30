@@ -12,7 +12,8 @@ Backend, first-party bundles, TUI, and WebUI share **one unified release version
   - `README.md`, and
   - `# <version>` (exact first line of `CHANGELOG.md`, **no** leading `v`).
 - **`versions.toml` (`minimum_backend_version`):** Mirrored as `minimumBackendVersion` in `packages/hya-tui/frontend-version.ts`. Declares the oldest backend daemon or remote server this TUI accepts. Bump it **only** when a frontend change requires a newer `/v2` backend contract.
-- **Placeholder `0.0.0` everywhere else:** All other Rust crates, frontend/adapter `package.json` files (`@hya/tui-sdk` keeps its own independent `2.0.0` SDK version), and bundle source manifests use `0.0.0` with `version-reference = "hya"` / `version_ref: hya` (resolved automatically at package time).
+- **`versions.toml` (`abi_version`):** Independently versioned SemVer for Native Runtime ABI v2 (mirrored by `hya_runtime_abi::ABI_SEMVER` and locked in root `abi-contract.lock`). The four ABI boundary crates (`hya-proto`, `hya-provider`, `hya-runtime-abi`, `hya-tool`) use placeholder `0.0.0` with `version-reference = "abi"`. Bump `abi_version` and refresh `abi-contract.lock` (`cargo run -p xtask -- update-abi-lock`) **only** when the ABI contract, cross-boundary dependency contract, or pinned Rust toolchain intentionally changes. Ordinary `hya` releases keep `abi_version` unchanged so existing native bundles stay binary-compatible.
+- **Placeholder `0.0.0` everywhere else:** All other Rust crates, frontend/adapter `package.json` files (`@hya/tui-sdk` keeps its own independent SDK version), and bundle source manifests use `0.0.0` with `version-reference = "hya"` / `version_ref: hya` (resolved automatically at package time).
 
 ### When to bump the version
 
@@ -23,11 +24,14 @@ Backend, first-party bundles, TUI, and WebUI share **one unified release version
 
 ## 2. Git Tag Rules (Strict Contract)
 
-Releases are published exclusively by `.github/workflows/release.yml` when a canonical `v<version>` tag is pushed:
+Releases are published exclusively by `.github/workflows/release.yml` when a canonical `v<version>` or independent `abi-v<abi_version>` tag is pushed:
 
-- **Allowed grammar** (`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`):
-  - **Stable release:** `v0.48.0` → publishes a GitHub Release (`Latest`, picked up by default `install.sh` and `hya update`).
-  - **Pre-release:** `v0.48.0-dev.1` or `v0.48.0-rc.1` → publishes a GitHub Pre-release (installed only when pinned with `--version v0.48.0-dev.1`).
+- **Allowed grammar:**
+  - **Host release** (`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`):
+    - **Stable release:** `v0.53.0` → publishes a GitHub Release (`Latest`, picked up by default `install.sh` and `hya update`). If the ABI is unchanged from the last published ABI release, no duplicate `hya-abi-sdk-*` archive is published and `hya-bundles` is not dispatched.
+    - **Pre-release:** `v0.53.0-dev.1` or `v0.53.0-rc.1` → publishes a GitHub Pre-release (installed only when pinned with `--version v0.53.0-dev.1`).
+  - **Independent ABI SDK release** (`^abi-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`):
+    - Example: `abi-v2.0.0` → publishes only `hya-abi-sdk-<abi_id>-<target>.tar.gz` (plus Sigstore signatures), `abi-manifest-<target>.json`, and `ABI-SDK-SHA256SUMS` as a non-latest GitHub Release (`make_latest: false`), and dispatches `hya-abi-changed` to `chrono-foundry/hya-bundles`.
 - **Forbidden tags:** Split prefixes (`backend/*`, `frontend/*`), milestone tags (`phase*`), bare versions without `v` (`0.48.0`), and `+` build metadata are rejected by `xtask` and CI and must never exist locally or on `origin`.
 
 ---

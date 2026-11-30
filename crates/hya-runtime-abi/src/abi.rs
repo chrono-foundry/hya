@@ -18,6 +18,19 @@ use crate::{AbiError, HostError};
 /// Major version of the lockstep native runtime ABI.
 pub const ABI_VERSION_V2: u32 = 2;
 
+/// Independently iterated Semantic Version of the Native Runtime ABI contract.
+///
+/// Bumped only when the ABI contract or cross-boundary dependency/toolchain
+/// surface changes; `hya` host releases that leave the ABI intact keep this
+/// value unchanged.
+pub const ABI_SEMVER: &str = "2.0.0";
+
+/// Resolved target-specific ABI dependency fingerprint (`name=version:features;...`).
+pub const ABI_DEPENDENCIES: &str = env!("HYA_ABI_DEPENDENCIES");
+
+/// Platform-independent ABI dependency contract (`name=version:features;...`).
+pub const ABI_CONTRACT_DEPENDENCIES: &str = env!("HYA_ABI_CONTRACT_DEPENDENCIES");
+
 /// Full Cargo target triple of this build.
 pub const TARGET_TRIPLE: &str = env!("HYA_ABI_TARGET");
 
@@ -212,30 +225,79 @@ impl<E: Display> IntoRegistrationResult for Result<(), E> {
 /// Curated source paths hashed by the protocol crate.
 pub use hya_proto::NATIVE_ABI_SOURCES as UPSTREAM_ABI_SOURCES;
 
+/// Compute the target- and compiler-independent Native ABI v2 contract digest.
+///
+/// This digest is identical across supported build targets and changes only
+/// when the ABI contract version, cross-boundary dependency contract, or
+/// normalized ABI-crossing source files change. Comments, formatting, unit
+/// tests (`#[cfg(test)]`), and host-only modules (`scoped.rs`,
+/// `hya-tool/src/registry.rs`, `hya-tool/src/permission/policy.rs`,
+/// `hya-provider/src/registry.rs`) are excluded.
+#[must_use]
+pub fn abi_contract_digest_v2() -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"hya.runtime.native-bundle-abi-contract/v2");
+    hash.update(ABI_VERSION_V2.to_be_bytes());
+    hash.update(ABI_SEMVER.as_bytes());
+    hash.update([0]);
+    hash.update(ABI_CONTRACT_DEPENDENCIES.as_bytes());
+    hash.update([0]);
+
+    for (name, raw) in [
+        ("lib.rs", include_bytes!("lib.rs").as_slice()),
+        ("error.rs", include_bytes!("error.rs").as_slice()),
+        ("host.rs", include_bytes!("host.rs").as_slice()),
+        ("extensions.rs", include_bytes!("extensions.rs").as_slice()),
+        ("abi.rs", include_bytes!("abi.rs").as_slice()),
+    ] {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(hya_proto::abi_norm::normalize_abi_source(raw));
+        hash.update([0xff]);
+    }
+    for source in hya_tool::tool::NATIVE_ABI_SOURCES {
+        hash.update(hya_proto::abi_norm::normalize_abi_source(source));
+        hash.update([0xff]);
+    }
+    hash.update(hya_proto::abi_norm::normalize_abi_source(
+        hya_tool::post_write::NATIVE_ABI_SOURCE,
+    ));
+    hash.update([0xff]);
+    hash.update(hya_proto::NATIVE_ABI_DIGEST);
+    hash.update(hya_provider::NATIVE_ABI_DIGEST);
+    hash.finalize().into()
+}
+
+/// Target-independent ABI v2 contract digest as lowercase hexadecimal.
+#[must_use]
+pub fn abi_contract_digest_v2_hex() -> String {
+    format!(
+        "{:064x}",
+        sha2::digest::Output::<Sha256>::from(abi_contract_digest_v2())
+    )
+}
+
 /// Compute the lockstep ABI v2 digest verified before any Rust object crosses
 /// the host/bundle FFI boundary.
 ///
 /// The digest covers:
-/// - the ABI v2 domain separator,
+/// - the ABI v2 domain separator, major version, and independent [`ABI_SEMVER`],
 /// - the compiler identity captured by the local build script,
 /// - the full Cargo target triple and cross-boundary dependency versions and features,
 /// - sizes and alignments of every ABI-crossing context, registration, domain, and trait object type,
-/// - raw source bytes of every `hya-runtime-abi` ABI file (not `state.rs`: [`crate::StateEdit`]
-///   edits a bundle's own reducer state and crosses no boundary), of every `hya-tool` file whose
-///   types cross through [`ToolCtx`] ([`hya_tool::tool::NATIVE_ABI_SOURCES`]),
-/// - the build-time SHA-256 of the protocol ABI sources ([`hya_proto::NATIVE_ABI_DIGEST`])
-///   and of the provider ABI sources
-///   ([`hya_provider::NATIVE_ABI_DIGEST`]).
+/// - the normalized contract digest ([`abi_contract_digest_v2`]) spanning the four boundary crates.
 #[must_use]
 pub fn abi_digest_v2() -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"hya.runtime.native-bundle-abi/v2");
     hash.update(ABI_VERSION_V2.to_be_bytes());
+    hash.update(ABI_SEMVER.as_bytes());
+    hash.update([0]);
     hash.update(RUSTC_VERSION.as_bytes());
     hash.update([0]);
     hash.update(TARGET_TRIPLE.as_bytes());
     hash.update([0]);
-    hash.update(env!("HYA_ABI_DEPENDENCIES").as_bytes());
+    hash.update(ABI_DEPENDENCIES.as_bytes());
     hash.update([0]);
 
     record_layout::<NativePluginContext>(&mut hash);
@@ -267,18 +329,7 @@ pub fn abi_digest_v2() -> [u8; 32] {
     record_layout::<tokio::runtime::Handle>(&mut hash);
     record_layout::<Option<String>>(&mut hash);
 
-    hash.update(include_bytes!("lib.rs"));
-    hash.update(include_bytes!("error.rs"));
-    hash.update(include_bytes!("host.rs"));
-    hash.update(include_bytes!("scoped.rs"));
-    hash.update(include_bytes!("extensions.rs"));
-    hash.update(include_bytes!("abi.rs"));
-    for source in hya_tool::tool::NATIVE_ABI_SOURCES {
-        hash.update(source);
-    }
-    hash.update(hya_tool::post_write::NATIVE_ABI_SOURCE);
-    hash.update(hya_proto::NATIVE_ABI_DIGEST);
-    hash.update(hya_provider::NATIVE_ABI_DIGEST);
+    hash.update(abi_contract_digest_v2());
     hash.finalize().into()
 }
 
