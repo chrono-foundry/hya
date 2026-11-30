@@ -1,29 +1,40 @@
 //! Session lifecycle: open a new or existing hya session for the editor,
 //! replay a loaded one, list, delete, and change its mode and options.
 use agent_client_protocol::{Error, Result, v1::schema as acp};
-use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_sdk::Sdk;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64},
+    },
 };
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::{Agent, Editor, api, config::Config, lock, mcp, updates};
+use super::{
+    Agent, Editor, api,
+    config::{Config, EFFORT},
+    lock, mcp,
+    turn::Wants,
+    updates, watch,
+};
 
 pub(super) struct Session {
-    pub(super) sdk: Sdk,
+    pub(super) sdk: Arc<Sdk>,
     pub(super) id: String,
     /// The session's own workdir, against which tool paths resolve.
     pub(super) workdir: PathBuf,
     pub(super) active: Mutex<Option<CancellationToken>>,
+    pub(super) idle: Arc<Notify>,
+    pub(super) seen_seq: AtomicU64,
+    pub(super) stopping_notified: AtomicBool,
     pub(super) peers: Option<mcp::Peers>,
     pub(super) config: Mutex<Config>,
     /// Slash command names its command turns expand.
     pub(super) commands: Vec<String>,
-    /// Stops the watch that keeps a new, still unused session from being
-    /// dropped while the editor holds it.
+    /// Stops the task that follows session changes and keeps the daemon's watch alive.
     _watch: DropGuard,
 }
 
@@ -33,23 +44,33 @@ pub(super) struct Opened {
     pub(super) modes: acp::SessionModeState,
     pub(super) options: Vec<acp::SessionConfigOption>,
     commands: Vec<acp::AvailableCommand>,
+    ready: oneshot::Sender<()>,
 }
 
 impl Opened {
     /// Tell the editor the session's commands, once it knows the session.
-    pub(super) fn announce(self, client: &Editor) -> Result<()> {
+    pub(super) fn announce(self, agent: &Agent, client: &Editor) -> Result<()> {
         client.send_notification(acp::SessionNotification::new(
             self.session.id.clone(),
             acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
                 self.commands,
             )),
-        ))
+        ))?;
+        // Reopening replaces the earlier handle and cancels its prompt.
+        let id = acp::SessionId::new(self.session.id.clone());
+        if let Some(earlier) = lock(&agent.sessions).insert(id, self.session)
+            && let Some(turn) = lock(&earlier.active).as_ref()
+        {
+            turn.cancel();
+        }
+        let _ = self.ready.send(());
+        Ok(())
     }
 }
 
 /// Codes the backend answers for a session id that names no session
 /// (`invalid_argument`: not even a session id).
-fn missing(code: &str) -> bool {
+pub(super) fn missing(code: &str) -> bool {
     matches!(code, "session_not_found" | "invalid_argument")
 }
 
@@ -57,93 +78,132 @@ pub(super) fn unknown_session(id: &str) -> Error {
     Error::new(-32002, "Unknown session").data(serde_json::json!({ "sessionId": id }))
 }
 
+/// Validate the workspace before creating a session or starting MCP peers.
+async fn workspace(cwd: &Path) -> Result<PathBuf> {
+    let invalid =
+        || Error::invalid_params().data("cwd must be an existing absolute directory".to_owned());
+    if !cwd.is_absolute() {
+        return Err(invalid());
+    }
+    let canonical = tokio::fs::canonicalize(cwd).await.map_err(|_| invalid())?;
+    if !tokio::fs::metadata(&canonical)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Err(invalid());
+    }
+    crate::permissions_cmd::preflight(&canonical, None)
+        .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+    Ok(canonical)
+}
+
 impl Agent {
-    /// Open `existing`, or a new session, in `cwd` with the editor's MCP servers.
+    /// Open `existing`, or a new session, in the validated workspace.
     pub(super) async fn open(
         &self,
         cwd: &Path,
         servers: Vec<acp::McpServer>,
         existing: Option<&str>,
+        client: Editor,
+        wants: Wants,
     ) -> Result<Opened> {
-        self.ready()?;
-        if !cwd.is_absolute() || !tokio::fs::metadata(cwd).await.is_ok_and(|m| m.is_dir()) {
-            return Err(Error::invalid_params()
-                .data("cwd must be an existing absolute directory".to_owned()));
-        }
-        let dir = cwd.to_str().ok_or_else(Error::invalid_params)?;
-        if std::env::current_dir().is_ok_and(|current| current != cwd) {
-            crate::permissions_cmd::preflight(cwd, None)
-                .map_err(|error| Error::invalid_params().data(error.to_string()))?;
-        }
-        let sdk = Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?;
-        if let Some(id) = existing {
-            match sdk.get_session(id).await {
-                Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
-                    return Err(unknown_session(id));
-                }
-                other => drop(other.map_err(api)?),
-            }
-        }
-        let model = self.model.clone().unwrap_or_default();
-        let (id, peers) = if !servers.is_empty() {
-            let (id, peers) = mcp::Peers::open(&self.url, cwd, model, servers, existing, self.temp)
-                .await
-                .map_err(|e| Error::invalid_params().data(e.to_string()))?;
-            (id, Some(peers))
-        } else if let Some(id) = existing {
-            (id.to_owned(), None)
+        let canonical = workspace(cwd).await?;
+        let dir = canonical.to_str().ok_or_else(Error::invalid_params)?;
+        let sdk =
+            Arc::new(Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?);
+        let id = if let Some(id) = existing {
+            id.to_owned()
         } else {
             // Ephemeral: a session the editor closes without prompting (an
             // orchestrator's model probe, say) leaves nothing behind.
             let request = pb::CreateSessionRequest {
                 workdir: Some(dir.into()),
-                model,
+                model: self.model.clone().unwrap_or_default(),
                 ephemeral: true,
                 temp_chat: self.temp,
                 ..Default::default()
             };
-            (sdk.create_session(request).await.map_err(api)?.id, None)
+            sdk.create_session(request).await.map_err(api)?.id
         };
-        let info = sdk.get_session(&id).await.map_err(api)?;
-        // The server keeps an unused ephemeral session only while a stream watches it.
-        let watch = sdk.stream_session(&id, info.last_seq).await.map_err(api)?;
-        let stop = CancellationToken::new();
-        tokio::spawn({
-            let stop = stop.clone();
-            async move {
-                tokio::select! {
-                    () = stop.cancelled() => {}
-                    () = watch.for_each(|_| std::future::ready(())) => {}
-                }
+        let replace = existing.is_some();
+        let opened = self
+            .attach(&sdk, &id, &canonical, servers, replace, client, wants)
+            .await;
+        if opened.is_err() && !replace {
+            let _ = sdk.delete_session(&id).await;
+        }
+        opened
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attach(
+        &self,
+        sdk: &Arc<Sdk>,
+        id: &str,
+        cwd: &Path,
+        servers: Vec<acp::McpServer>,
+        replace: bool,
+        client: Editor,
+        wants: Wants,
+    ) -> Result<Opened> {
+        let info = match sdk.get_session(id).await {
+            Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
+                return Err(unknown_session(id));
             }
-        });
-        let watch = stop.drop_guard();
-        let config = Config::read(&sdk, &info).await?;
-        let commands = commands(&sdk, &id).await?;
+            other => other.map_err(api)?,
+        };
+        // Attach before MCP discovery, which may outlast the unused-session grace period.
+        let stream = sdk.stream_session(id, info.last_seq).await.map_err(api)?;
+        let config = Config::read(sdk, &info).await?;
+        let commands = commands(sdk, id).await?;
+        let (modes, options) = (config.modes(), config.options());
+        // All fallible reads precede the lease replacement.
+        let has_peers = !servers.is_empty();
+        let peers = if replace || has_peers {
+            let (_, lease) = mcp::Peers::open(
+                &self.url,
+                cwd,
+                self.model.clone().unwrap_or_default(),
+                servers,
+                Some(id),
+                self.temp,
+            )
+            .await
+            .map_err(|e| Error::invalid_params().data(e.to_string()))?;
+            // An empty lease has already cleared the old exports.
+            has_peers.then_some(lease)
+        } else {
+            None
+        };
+        let stop = self.shutdown.child_token();
         let session = Arc::new(Session {
-            workdir: PathBuf::from(&info.workdir),
-            sdk,
-            id: id.clone(),
+            workdir: PathBuf::from(info.workdir),
+            sdk: sdk.clone(),
+            id: id.to_owned(),
             active: Mutex::default(),
+            idle: Arc::default(),
+            seen_seq: AtomicU64::new(info.last_seq),
+            stopping_notified: AtomicBool::default(),
             peers,
             commands: commands.iter().map(|c| c.name.clone()).collect(),
             config: Mutex::new(config),
-            _watch: watch,
+            _watch: stop.clone().drop_guard(),
         });
-        // Opening a session again replaces the editor's earlier handle on it.
-        if let Some(earlier) = lock(&self.sessions).insert(acp::SessionId::new(id), session.clone())
-            && let Some(turn) = lock(&earlier.active).as_ref()
-        {
-            turn.cancel();
-        }
-        let config = lock(&session.config);
-        let (modes, options) = (config.modes(), config.options());
-        drop(config);
+        let (ready, gate) = oneshot::channel();
+        self.work.spawn(watch::run(
+            Arc::downgrade(&session),
+            stream,
+            client,
+            wants,
+            stop,
+            gate,
+        ));
         Ok(Opened {
             session,
             modes,
             options,
             commands,
+            ready,
         })
     }
 
@@ -179,17 +239,40 @@ impl Agent {
     }
 
     /// Fork a session at its head and open the fork for the editor.
-    pub(super) async fn fork(&self, request: acp::ForkSessionRequest) -> Result<Opened> {
-        self.ready()?;
-        let sdk = Sdk::for_local_daemon(&self.url, "").map_err(Error::into_internal_error)?;
+    pub(super) async fn fork(
+        &self,
+        request: acp::ForkSessionRequest,
+        client: Editor,
+        wants: Wants,
+    ) -> Result<Opened> {
+        if self.temp {
+            return Err(Error::method_not_found());
+        }
+        let cwd = workspace(&request.cwd).await?;
+        let dir = cwd.to_str().ok_or_else(Error::invalid_params)?;
+        let sdk =
+            Arc::new(Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?);
         let forked = match sdk.fork_session(&request.session_id.0).await {
             Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
                 return Err(unknown_session(&request.session_id.0));
             }
             other => other.map_err(api)?,
         };
-        self.open(&request.cwd, request.mcp_servers, Some(&forked.id))
-            .await
+        let opened = self
+            .attach(
+                &sdk,
+                &forked.id,
+                &cwd,
+                request.mcp_servers,
+                true,
+                client,
+                wants,
+            )
+            .await;
+        if opened.is_err() {
+            let _ = sdk.delete_session(&forked.id).await;
+        }
+        opened
     }
 
     pub(super) async fn list(
@@ -271,12 +354,26 @@ impl Agent {
         client: &Editor,
     ) -> Result<Vec<acp::SessionConfigOption>> {
         let session = self.session(id)?;
-        let request =
-            lock(&session.config).update(&session.id, option.unwrap_or("mode"), &value)?;
+        let refreshed = if option == Some(EFFORT) {
+            Some(session.sdk.get_session(&session.id).await.map_err(api)?)
+        } else {
+            None
+        };
+        let request = {
+            let mut config = lock(&session.config);
+            if let Some(info) = &refreshed
+                && info.last_seq >= session.watermark()
+            {
+                config.follow(info);
+            }
+            config.update(&session.id, option.unwrap_or("mode"), &value)?
+        };
         let info = session.sdk.update_session(request).await.map_err(api)?;
         let mut config = lock(&session.config);
         let mode = config.mode().to_owned();
-        config.follow(&info);
+        if info.last_seq >= session.watermark() {
+            config.follow(&info);
+        }
         let options = config.options();
         if config.mode() != mode && option.is_some() {
             client.send_notification(acp::SessionNotification::new(

@@ -21,7 +21,7 @@ pub(super) struct Wants {
     /// `compaction_update`s.
     compaction: bool,
     /// `notice`s.
-    notices: bool,
+    pub(super) notices: bool,
 }
 
 impl Wants {
@@ -47,12 +47,7 @@ pub(super) async fn run(
     wants: Wants,
     cancel: &CancellationToken,
 ) -> Result<acp::StopReason> {
-    let watermark = session
-        .sdk
-        .get_session(&session.id)
-        .await
-        .map_err(api)?
-        .last_seq;
+    let watermark = session.watermark();
     let mut live = session
         .sdk
         .stream_session(&session.id, watermark)
@@ -84,7 +79,11 @@ pub(super) async fn run(
         replies: FuturesUnordered::new(),
         tree: crate::routed::Asks::new(session.id.clone()),
     };
-    let result = output.drive(live, cancel).await;
+    let result = async {
+        output.replay().await?;
+        output.drive(live, cancel).await
+    }
+    .await;
     if result.is_err() {
         let _ = session
             .sdk
@@ -223,26 +222,16 @@ impl Output<'_> {
             _ => {}
         }
         let own = event.session.is_empty() || event.session == self.session.id;
-        // The daemon's last frame on every stream: the turn ends with an error next.
-        if let Some(P::ServerStopping(stopping)) = &event.payload
-            && self.wants.notices
-        {
-            self.send(acp::SessionUpdate::Notice(
-                acp::Notice::new(acp::NoticeSeverity::Warning, "The hya daemon is stopping")
-                    .description(stopping.reason.clone()),
-            ))?;
+        if let Some(P::ServerStopping(stopping)) = &event.payload {
+            self.session
+                .publish_stopping(&self.client, self.wants, stopping)?;
         }
-        if let Some(P::SessionUpdated(update)) = &event.payload
-            && own
-        {
-            self.session_updated(update)?;
-        }
+        self.session.publish_event(&self.client, &event)?;
         if !self.within {
             self.mirror.last_seq = self.mirror.last_seq.max(event.seq);
             return Ok(());
         }
         match &event.payload {
-            Some(P::TodoUpdated(todo)) if own => self.send(updates::plan(&todo.items))?,
             // Title and summarizer side calls name no message and say nothing about the context.
             Some(P::TokensRecorded(tokens)) if own && !tokens.message.is_empty() => {
                 let size = lock(&self.session.config).context_limit();
@@ -312,32 +301,7 @@ impl Output<'_> {
     }
 
     fn send(&self, update: acp::SessionUpdate) -> Result<()> {
-        self.client.send_notification(acp::SessionNotification::new(
-            self.session.id.clone(),
-            update,
-        ))
-    }
-
-    /// Follow a title, mode, or model change, whoever made it.
-    fn session_updated(&self, update: &pb::SessionUpdated) -> Result<()> {
-        if let Some(title) = &update.title {
-            self.send(acp::SessionUpdate::SessionInfoUpdate(
-                acp::SessionInfoUpdate::new().title(title.clone()),
-            ))?;
-        }
-        if update.permission_mode.is_none() && update.model.is_none() {
-            return Ok(());
-        }
-        let mut config = lock(&self.session.config);
-        config.follow_update(update);
-        if let Some(mode) = &update.permission_mode {
-            self.send(acp::SessionUpdate::CurrentModeUpdate(
-                acp::CurrentModeUpdate::new(mode.clone()),
-            ))?;
-        }
-        self.send(acp::SessionUpdate::ConfigOptionUpdate(
-            acp::ConfigOptionUpdate::new(config.options()),
-        ))
+        self.session.send(&self.client, update)
     }
 
     fn ask(&mut self, ask: pb::Interaction) {

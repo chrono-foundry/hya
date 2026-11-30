@@ -28,17 +28,23 @@ impl Peers {
         session: Option<&str>,
         temp_chat: bool,
     ) -> anyhow::Result<(String, Self)> {
-        let dir = tempfile::Builder::new()
-            .prefix("hya-acp-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")?;
+        let mut dir = None;
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
         let mut peers = Vec::new();
         for server in servers {
             let (name, transport, url, headers) = match server {
                 acp::McpServer::Stdio(server) => {
-                    peers.push(bridged(&dir, server, cwd, &stop)?);
+                    let dir = match &dir {
+                        Some(dir) => dir,
+                        None => dir.insert(
+                            tempfile::Builder::new()
+                                .prefix("hya-acp-")
+                                .permissions(std::fs::Permissions::from_mode(0o700))
+                                .tempdir_in("/tmp")?,
+                        ),
+                    };
+                    peers.push(bridged(dir, server, cwd, &stop)?);
                     continue;
                 }
                 acp::McpServer::Http(server) => (server.name, "http", server.url, server.headers),

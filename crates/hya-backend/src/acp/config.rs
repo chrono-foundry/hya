@@ -8,7 +8,7 @@ use super::api;
 
 const MODE: &str = "mode";
 const MODEL: &str = "model";
-const EFFORT: &str = "effort";
+pub(super) const EFFORT: &str = "effort";
 /// The effort choice that names no variant: the model's own default.
 const DEFAULT_EFFORT: &str = "default";
 

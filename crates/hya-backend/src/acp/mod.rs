@@ -5,12 +5,15 @@ mod config;
 mod mcp;
 mod prompt;
 mod session;
+#[cfg(test)]
+mod tests;
 mod turn;
 mod updates;
+mod watch;
 
 use crate::daemon;
 use agent_client_protocol::{
-    Client, Error, Result, Stdio,
+    Client, ConnectTo, Error, Result, Stdio,
     schema::ProtocolVersion,
     v1::{ConnectionTo, Responder, schema as acp},
 };
@@ -130,8 +133,10 @@ impl Agent {
                 result = &mut run => result,
                 () = request_cancel.cancelled() => {cancel.cancel(); run.await}
             };
-            lock(&session.active).take();
+            let mut active = lock(&session.active);
             let _ = responder.respond_with_result(result.map(acp::PromptResponse::new));
+            active.take();
+            session.idle.notify_one();
         });
         Ok(())
     }
@@ -198,6 +203,15 @@ pub(super) async fn run(
         temp,
         ..Default::default()
     });
+    let result = endpoint(&agent).connect_to(Stdio::new()).await;
+    agent.shutdown.cancel();
+    agent.work.close();
+    agent.work.wait().await;
+    result?;
+    Ok(())
+}
+
+fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let init = agent.clone();
     let new = agent.clone();
     let load = agent.clone();
@@ -210,7 +224,7 @@ pub(super) async fn run(
     let prompt = agent.clone();
     let close = agent.clone();
     let cancel = agent.clone();
-    let result = agent_client_protocol::Agent
+    agent_client_protocol::Agent
         .v1()
         .name("hya")
         .on_receive_request(
@@ -220,82 +234,110 @@ pub(super) async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::NewSessionRequest, responder, client| match new
-                .open(&request.cwd, request.mcp_servers, None)
-                .await
-            {
-                Ok(opened) => {
-                    responder.respond(
-                        acp::NewSessionResponse::new(opened.session.id.clone())
-                            .modes(opened.modes.clone())
-                            .config_options(opened.options.clone()),
-                    )?;
-                    opened.announce(&client)
+            async move |request: acp::NewSessionRequest, responder, client| {
+                let result = async {
+                    let wants = turn::Wants::of(new.ready()?);
+                    new.open(
+                        &request.cwd,
+                        request.mcp_servers,
+                        None,
+                        client.clone(),
+                        wants,
+                    )
+                    .await
                 }
-                Err(error) => responder.respond_with_error(error),
+                .await;
+                match result {
+                    Ok(opened) => {
+                        responder.respond(
+                            acp::NewSessionResponse::new(opened.session.id.clone())
+                                .modes(opened.modes.clone())
+                                .config_options(opened.options.clone()),
+                        )?;
+                        opened.announce(&new, &client)
+                    }
+                    Err(error) => responder.respond_with_error(error),
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: acp::LoadSessionRequest, responder, client| {
-                let opened = match load
-                    .open(
-                        &request.cwd,
-                        request.mcp_servers,
-                        Some(&request.session_id.0),
-                    )
-                    .await
-                {
+                let result = async {
+                    let wants = turn::Wants::of(load.ready()?);
+                    let opened = load
+                        .open(
+                            &request.cwd,
+                            request.mcp_servers,
+                            Some(&request.session_id.0),
+                            client.clone(),
+                            wants,
+                        )
+                        .await?;
+                    load.replay(&opened.session, &client).await?;
+                    Ok(opened)
+                }
+                .await;
+                let opened = match result {
                     Ok(opened) => opened,
                     Err(error) => return responder.respond_with_error(error),
                 };
-                if let Err(error) = load.replay(&opened.session, &client).await {
-                    return responder.respond_with_error(error);
-                }
                 responder.respond(
                     acp::LoadSessionResponse::new()
                         .modes(opened.modes.clone())
                         .config_options(opened.options.clone()),
                 )?;
-                opened.announce(&client)
+                opened.announce(&load, &client)
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::ResumeSessionRequest, responder, client| match resume
-                .open(
-                    &request.cwd,
-                    request.mcp_servers,
-                    Some(&request.session_id.0),
-                )
-                .await
-            {
-                Ok(opened) => {
-                    responder.respond(
-                        acp::ResumeSessionResponse::new()
-                            .modes(opened.modes.clone())
-                            .config_options(opened.options.clone()),
-                    )?;
-                    opened.announce(&client)
+            async move |request: acp::ResumeSessionRequest, responder, client| {
+                let result = async {
+                    let wants = turn::Wants::of(resume.ready()?);
+                    resume
+                        .open(
+                            &request.cwd,
+                            request.mcp_servers,
+                            Some(&request.session_id.0),
+                            client.clone(),
+                            wants,
+                        )
+                        .await
                 }
-                Err(error) => responder.respond_with_error(error),
+                .await;
+                match result {
+                    Ok(opened) => {
+                        responder.respond(
+                            acp::ResumeSessionResponse::new()
+                                .modes(opened.modes.clone())
+                                .config_options(opened.options.clone()),
+                        )?;
+                        opened.announce(&resume, &client)
+                    }
+                    Err(error) => responder.respond_with_error(error),
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::ForkSessionRequest, responder, client| match fork
-                .fork(request)
-                .await
-            {
-                Ok(opened) => {
-                    responder.respond(
-                        acp::ForkSessionResponse::new(opened.session.id.clone())
-                            .modes(opened.modes.clone())
-                            .config_options(opened.options.clone()),
-                    )?;
-                    opened.announce(&client)
+            async move |request: acp::ForkSessionRequest, responder, client| {
+                let result = async {
+                    let wants = turn::Wants::of(fork.ready()?);
+                    fork.fork(request, client.clone(), wants).await
                 }
-                Err(error) => responder.respond_with_error(error),
+                .await;
+                match result {
+                    Ok(opened) => {
+                        responder.respond(
+                            acp::ForkSessionResponse::new(opened.session.id.clone())
+                                .modes(opened.modes.clone())
+                                .config_options(opened.options.clone()),
+                        )?;
+                        opened.announce(&fork, &client)
+                    }
+                    Err(error) => responder.respond_with_error(error),
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -360,11 +402,4 @@ pub(super) async fn run(
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .connect_to(Stdio::new())
-        .await;
-    agent.shutdown.cancel();
-    agent.work.close();
-    agent.work.wait().await;
-    result?;
-    Ok(())
 }
