@@ -1,6 +1,23 @@
 //! Resolve the inputs to the lockstep Native ABI digest.
 
-use std::{collections::BTreeMap, env, fs, io, process::Command};
+use std::{collections::BTreeMap, env, fs, io, path::Path, process::Command};
+
+// Resolved features of the SDK contract, also used by Cargo's normalized
+// package when its unpublished Hya dependencies are in Cargo's private
+// verification registry. Keep these in sync with the workspace ABI graph.
+const SDK_FEATURES: [(&str, &str); 5] = [
+    ("indexmap", "default,serde,std"),
+    (
+        "serde_json",
+        "alloc,default,float_roundtrip,indexmap,preserve_order,raw_value,std",
+    ),
+    (
+        "tokio",
+        "bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,test-util,time,tokio-macros",
+    ),
+    ("tokio-util", "codec,default,futures-util,io,libc,rt"),
+    ("uuid", "default,rng,serde,sha1,std,v4,v5,v7"),
+];
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-env-changed=RUSTC");
@@ -24,47 +41,85 @@ fn main() -> io::Result<()> {
     println!("cargo:rustc-env=HYA_RUSTC={}", version.trim());
     let target = env::var("TARGET").map_err(io::Error::other)?;
     println!("cargo:rustc-env=HYA_ABI_TARGET={target}");
-    let mut tree =
-        Command::new(env::var_os("CARGO").ok_or_else(|| io::Error::other("CARGO is not set"))?);
-    tree.args([
-        "tree",
-        "--offline",
-        "--target",
-        &target,
-        "--edges",
-        "normal",
-        "--prefix",
-        "none",
-        "--format",
-        "{p}|{f}",
-    ]);
-    let output = tree.args(["-p", "hya-runtime-abi"]).output()?;
-    let fingerprint = dependency_fingerprint(output)?;
-    // Cargo records optional dependencies selected anywhere in the workspace.
-    // Check the lock as well as the ABI crate's own feature graph so a sibling
-    // cannot silently unify parking_lot into this build.
-    if let Some(lock) = manifest
+    let lock = manifest
         .ancestors()
         .map(|root| root.join("Cargo.lock"))
         .find(|path| path.is_file())
-    {
-        println!("cargo:rerun-if-changed={}", lock.display());
-        let lock = fs::read_to_string(lock)?;
-        for entry in lock.split("[[package]]") {
-            if entry.lines().any(|line| line == "name = \"tokio\"")
-                && entry
-                    .lines()
-                    .any(|line| line.trim_start().starts_with("\"parking_lot"))
-            {
-                return Err(io::Error::other("native ABI forbids tokio/parking_lot"));
-            }
+        .map(fs::read_to_string)
+        .transpose()?;
+    let packages = lock.as_deref().unwrap_or_default().split("[[package]]");
+    // Cargo records optional dependencies selected anywhere in the workspace.
+    // Check the lock so a sibling cannot silently unify parking_lot.
+    for entry in packages.clone() {
+        if lock_field(entry, "name = ") == Some("tokio")
+            && entry
+                .lines()
+                .any(|line| line.trim_start().starts_with("\"parking_lot"))
+        {
+            return Err(io::Error::other("native ABI forbids tokio/parking_lot"));
         }
     }
+
+    let entries = if manifest.join("Cargo.toml.orig").is_file() && lock.is_some() {
+        let windows = env::var("CARGO_CFG_TARGET_OS").map_err(io::Error::other)? == "windows";
+        SDK_FEATURES
+            .into_iter()
+            .map(|(name, features)| {
+                let mut versions = packages.clone().filter_map(|entry| {
+                    (lock_field(entry, "name = ") == Some(name))
+                        .then(|| lock_field(entry, "version = "))
+                        .flatten()
+                });
+                let version = versions.next().ok_or_else(|| {
+                    io::Error::other(format!("missing ABI dependency in package lock: {name}"))
+                })?;
+                if versions.next().is_some() {
+                    return Err(io::Error::other(format!(
+                        "ambiguous ABI dependency in package lock: {name}"
+                    )));
+                }
+                let windows_feature = if windows && name == "tokio" {
+                    ",windows-sys"
+                } else {
+                    ""
+                };
+                Ok(format!("{name}={version}:{features}{windows_feature}"))
+            })
+            .collect::<io::Result<Vec<_>>>()?
+    } else {
+        resolve_dependencies(&target)?
+    };
+    let fingerprint = entries.join(";");
     println!("cargo:rustc-env=HYA_ABI_DEPENDENCIES={fingerprint}");
     Ok(())
 }
 
-fn dependency_fingerprint(output: std::process::Output) -> io::Result<String> {
+fn lock_field<'a>(entry: &'a str, prefix: &str) -> Option<&'a str> {
+    entry.lines().find_map(|line| {
+        line.strip_prefix(prefix)?
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    })
+}
+
+fn resolve_dependencies(target: &str) -> io::Result<Vec<String>> {
+    let cargo = env::var_os("CARGO").ok_or_else(|| io::Error::other("CARGO is not set"))?;
+    let output = Command::new(cargo)
+        .args([
+            "tree",
+            "--offline",
+            "--target",
+            target,
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}|{f}",
+            "-p",
+            "hya-runtime-abi",
+        ])
+        .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "resolve native ABI dependencies: {}",
@@ -77,13 +132,25 @@ fn dependency_fingerprint(output: std::process::Output) -> io::Result<String> {
         let Some((package, features)) = line.split_once('|') else {
             continue;
         };
+        if let Some((_, path)) = package
+            .strip_suffix(')')
+            .and_then(|pkg| pkg.rsplit_once(" ("))
+        {
+            let path = Path::new(path);
+            if path.is_absolute() {
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    path.join("Cargo.toml").display()
+                );
+            }
+        }
         let Some((name, version)) = package.split_once(" v") else {
             continue;
         };
-        if !matches!(
-            name,
-            "tokio" | "tokio-util" | "serde_json" | "indexmap" | "uuid"
-        ) {
+        if !SDK_FEATURES
+            .iter()
+            .any(|(dependency, _)| name == *dependency)
+        {
             continue;
         }
         if name == "tokio" && features.split(',').any(|feature| feature == "parking_lot") {
@@ -100,7 +167,7 @@ fn dependency_fingerprint(output: std::process::Output) -> io::Result<String> {
             )));
         }
     }
-    if fingerprint.len() != 5 {
+    if fingerprint.len() != SDK_FEATURES.len() {
         return Err(io::Error::other(
             "native ABI dependency fingerprint is incomplete",
         ));
@@ -108,6 +175,5 @@ fn dependency_fingerprint(output: std::process::Output) -> io::Result<String> {
     Ok(fingerprint
         .into_iter()
         .map(|(name, entry)| format!("{name}={entry}"))
-        .collect::<Vec<_>>()
-        .join(";"))
+        .collect())
 }
