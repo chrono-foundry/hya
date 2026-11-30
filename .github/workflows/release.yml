@@ -118,7 +118,8 @@ jobs:
           mv dist-sdk/abi-manifest.json "dist/abi-manifest-$TARGET.json"
           archive="$package_dir.tar.gz"
           tar -czf "dist/$archive" -C dist "$package_dir"
-          (cd dist && shasum -a 256 ./*.tar.gz "./abi-manifest-$TARGET.json" > "SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 "./$archive" > "SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 ./hya-abi-sdk-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
       - name: Smoke test unified package
         if: github.ref_type == 'tag'
@@ -147,7 +148,7 @@ jobs:
           diff -u "dist/abi-manifest-$TARGET.json" "$scratch/abi-info.json"
           test "$("$scratch/$package_dir/bin/hya-migration" --version)" = "hya-migration $VERSION"
           test "$("$scratch/$package_dir/lib/hya/bin/bun" --version)" = "1.4.2"
-          (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
           releases="$scratch/releases"
           mkdir -p "$releases/download/v$VERSION" "$releases/latest/download"
           cp "dist/$archive" "$releases/download/v$VERSION/"
@@ -176,6 +177,7 @@ jobs:
             dist/*.tar.gz
             dist/abi-manifest-*.json
             dist/SHA256SUMS-*
+            dist/ABI-SDK-SHA256SUMS-*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: github.ref_type == 'tag'
         with:
@@ -184,6 +186,7 @@ jobs:
             dist/*.tar.gz
             dist/abi-manifest-*.json
             dist/SHA256SUMS-*
+            dist/ABI-SDK-SHA256SUMS-*
           if-no-files-found: error
 
   release:
@@ -212,7 +215,9 @@ jobs:
           targets=0
           for directory in artifacts/release-assets-*; do
             targets=$((targets + 1))
-            (cd "$directory" && shasum -a 256 -c SHA256SUMS-*)
+            (cd "$directory" && shasum -a 256 -c SHA256SUMS-* ABI-SDK-SHA256SUMS-*)
+            cat "$directory"/SHA256SUMS-* >> dist/SHA256SUMS
+            cat "$directory"/ABI-SDK-SHA256SUMS-* >> dist/ABI-SDK-SHA256SUMS
             for asset in "$directory"/*.tar.gz "$directory"/abi-manifest-*.json; do
               name="$(basename "$asset")"
               if [[ -e "dist/$name" ]]; then
@@ -223,15 +228,16 @@ jobs:
             done
           done
           test "$targets" -eq 3
-          (cd dist && shasum -a 256 ./*.tar.gz ./abi-manifest-*.json > SHA256SUMS)
-          (cd dist && shasum -a 256 -c SHA256SUMS)
+          (cd dist && shasum -a 256 -c SHA256SUMS ABI-SDK-SHA256SUMS)
           cp CHANGELOG.md RELEASE_NOTES.md
           printf "\n\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" \
             "$version" >> RELEASE_NOTES.md
       - name: Attest combined checksums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/SHA256SUMS
+          subject-path: |
+            dist/SHA256SUMS
+            dist/ABI-SDK-SHA256SUMS
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           body_path: RELEASE_NOTES.md

@@ -1,5 +1,15 @@
 # 0.52.2
 
+## Upgrading from `0.52.0` or earlier
+
+To upgrade to `0.52.2`, run the updated installer once. This release moves
+built-in bundles out of the release archive. The installer installs
+`hya-bare` and then installs the `default` bundle profile from the registry.
+
+```sh
+curl -fsSL https://hya.ed-aisys.com/install.sh | sh
+```
+
 ## Bundle distribution
 
 - Hya releases ship the core, migration binary, Bun, and frontend runtimes. The 21 official bundles ship separately with independent versions.
