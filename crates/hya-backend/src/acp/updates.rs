@@ -148,16 +148,107 @@ impl Updates {
 /// What a permission ask shows of the call it gates: its kind, the files it
 /// touches, and an edit's diff, so a client's policy can judge it alone.
 pub(super) fn ask_fields(
+    action: Option<&str>,
+    resource: Option<&str>,
     tool: &str,
     input: Option<&Value>,
-    workdir: &Path,
 ) -> acp::ToolCallUpdateFields {
-    let call = ToolView::new(tool, input, workdir);
+    let file_action = action.filter(|name| matches!(*name, "read" | "edit" | "write" | "grep"));
+    let name = file_action.unwrap_or(if tool.is_empty() {
+        action.unwrap_or_default()
+    } else {
+        tool
+    });
+    let (kind, locations, diff) = if action == Some("external_directory") {
+        let locations = resource
+            .map(|path| match path.strip_suffix("/*") {
+                Some("") => "/",
+                Some(dir) => dir,
+                None => path,
+            })
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .map(|path| acp::ToolCallLocation::new(resolve_existing_ancestors(path)))
+            .into_iter()
+            .collect();
+        (acp::ToolKind::Other, locations, None)
+    } else {
+        let kind = match name {
+            "bash" => acp::ToolKind::Execute,
+            "webfetch" | "websearch" => acp::ToolKind::Fetch,
+            "read" => acp::ToolKind::Read,
+            "write" | "edit" => acp::ToolKind::Edit,
+            "grep" => acp::ToolKind::Search,
+            _ => acp::ToolKind::Other,
+        };
+        let path = resource
+            .filter(|res| file_action.is_some() && !res.contains("://"))
+            .filter(|_| {
+                input
+                    .and_then(|i| i["path"].as_str())
+                    .is_none_or(|p| !p.contains("://"))
+            })
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .map(resolve_existing_ancestors);
+        let (locations, diff) = file_details(name, input, path);
+        (kind, locations, diff)
+    };
     acp::ToolCallUpdateFields::new()
-        .kind(call.kind)
-        .locations(call.locations)
-        .content(call.diff.into_iter().collect::<Vec<_>>())
+        .kind(kind)
+        .locations(locations)
+        .content(diff.into_iter().collect::<Vec<_>>())
         .raw_input(input.cloned())
+}
+
+fn resolve_existing_ancestors(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(mut resolved) = std::fs::canonicalize(ancestor)
+            && let Ok(tail) = path.strip_prefix(ancestor)
+        {
+            append_normalized(&mut resolved, tail);
+            return resolved;
+        }
+    }
+    let mut resolved = PathBuf::new();
+    append_normalized(&mut resolved, path);
+    resolved
+}
+
+fn append_normalized(path: &mut PathBuf, tail: &Path) {
+    for component in tail.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                path.pop();
+            }
+            other => path.push(other.as_os_str()),
+        }
+    }
+}
+
+fn file_details(
+    tool: &str,
+    input: Option<&Value>,
+    path: Option<PathBuf>,
+) -> (Vec<acp::ToolCallLocation>, Option<acp::ToolCallContent>) {
+    let Some(path) = path else {
+        return (Vec::new(), None);
+    };
+    let field = |name: &str| input.and_then(|i| i[name].as_str());
+    let line = input
+        .and_then(|i| i["offset"].as_u64())
+        .and_then(|line| u32::try_from(line).ok());
+    let diff = match tool {
+        "write" => field("content").map(|new| acp::Diff::new(path.clone(), new)),
+        "edit" => field("new")
+            .map(|new| acp::Diff::new(path.clone(), new).old_text(field("old").map(str::to_owned))),
+        _ => None,
+    };
+    (
+        vec![acp::ToolCallLocation::new(path).line(line)],
+        diff.map(acp::ToolCallContent::Diff),
+    )
 }
 
 /// How the editor shows one call of a hya tool, from its name and input.
@@ -174,15 +265,7 @@ impl ToolView {
         let raw_path = field("path");
         let path = raw_path.filter(|raw| !raw.contains("://")).map(|raw| {
             let mut normalized = PathBuf::new();
-            for component in workdir.join(raw).components() {
-                match component {
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        normalized.pop();
-                    }
-                    other => normalized.push(other.as_os_str()),
-                }
-            }
+            append_normalized(&mut normalized, &workdir.join(raw));
             normalized
         });
         let shown = match &path {
@@ -209,26 +292,11 @@ impl ToolView {
             ("webfetch" | "websearch", ..) => (acp::ToolKind::Fetch, tool.to_owned()),
             _ => (acp::ToolKind::Other, tool.to_owned()),
         };
-        let line = input
-            .and_then(|i| i["offset"].as_u64())
-            .and_then(|line| u32::try_from(line).ok());
-        let diff = match (tool, &path) {
-            ("write", Some(path)) => field("content")
-                .map(|new| acp::ToolCallContent::Diff(acp::Diff::new(path.clone(), new))),
-            ("edit", Some(path)) => field("new").map(|new| {
-                acp::ToolCallContent::Diff(
-                    acp::Diff::new(path.clone(), new).old_text(field("old").map(str::to_owned)),
-                )
-            }),
-            _ => None,
-        };
+        let (locations, diff) = file_details(tool, input, path);
         Self {
             title,
             kind,
-            locations: path
-                .map(|path| acp::ToolCallLocation::new(path).line(line))
-                .into_iter()
-                .collect(),
+            locations,
             diff,
         }
     }
@@ -344,6 +412,85 @@ mod tests {
             panic!("expected a diff");
         };
         assert_eq!(diff.path, Path::new("/repo/outside.rs"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn external_directory_ask_from_read_shows_the_directory_grant() {
+        let outside = tempfile::tempdir().unwrap();
+        let resource = format!("{}/*", outside.path().display());
+        let input = serde_json::json!({"path": "link_in_ws", "offset": 4});
+        let fields = ask_fields(
+            Some("external_directory"),
+            Some(&resource),
+            "read",
+            Some(&input),
+        );
+        assert_eq!(fields.kind, Some(acp::ToolKind::Other));
+        assert_eq!(
+            fields.locations.unwrap(),
+            [acp::ToolCallLocation::new(
+                outside.path().canonicalize().unwrap()
+            )]
+        );
+        assert!(fields.content.unwrap().is_empty());
+
+        let root = ask_fields(Some("external_directory"), Some("/*"), "grep", None);
+        assert_eq!(root.locations.unwrap(), [acp::ToolCallLocation::new("/")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn file_ask_uses_the_same_resolved_target_for_location_and_diff() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().canonicalize().unwrap().join("file.rs");
+        std::fs::write(&target, "x").unwrap();
+        let link = workspace.path().join("escape_link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let input = serde_json::json!({"path": "escape_link", "old": "x", "new": "y"});
+        let fields = ask_fields(Some("edit"), link.to_str(), "edit", Some(&input));
+        assert_eq!(fields.kind, Some(acp::ToolKind::Edit));
+        assert_eq!(fields.locations.unwrap()[0].path, target);
+        let content = fields.content.unwrap();
+        let [acp::ToolCallContent::Diff(diff)] = content.as_slice() else {
+            panic!("expected one edit diff");
+        };
+        assert_eq!(diff.path, target);
+
+        let dir_link = workspace.path().join("outside");
+        std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
+        let missing = dir_link.join("new/dir/file.rs");
+        let input = serde_json::json!({"path": "outside/new/dir/file.rs", "content": "new"});
+        let fields = ask_fields(Some("write"), missing.to_str(), "write", Some(&input));
+        assert_eq!(
+            fields.locations.unwrap()[0].path,
+            outside
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("new/dir/file.rs")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn file_ask_uses_the_childs_resource_and_omits_handle_details() {
+        let input = serde_json::json!({"path": "file.rs", "offset": 7});
+        let resource = "/child/dir/file.rs";
+        let fields = ask_fields(Some("read"), Some(resource), "read", Some(&input));
+        assert_eq!(
+            fields.locations.unwrap(),
+            [acp::ToolCallLocation::new(resource).line(Some(7))]
+        );
+
+        let input = serde_json::json!({"path": "local://file", "new": "y"});
+        let fields = ask_fields(Some("edit"), Some(resource), "edit", Some(&input));
+        assert_eq!(fields.kind, Some(acp::ToolKind::Edit));
+        assert!(fields.locations.unwrap().is_empty());
+        assert!(fields.content.unwrap().is_empty());
     }
 
     #[test]

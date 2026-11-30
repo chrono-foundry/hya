@@ -21,9 +21,10 @@ pub(super) async fn answer(
         let call = acp::ToolCallUpdate::new(
             payload["callId"].as_str().unwrap_or(&ask.id).to_owned(),
             updates::ask_fields(
+                payload["action"].as_str(),
+                payload["resource"].as_str(),
                 payload["tool"].as_str().unwrap_or_default(),
                 payload.get("input"),
-                &session.workdir,
             )
             .title(ask.title),
         );
