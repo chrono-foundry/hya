@@ -22,6 +22,7 @@ mod db_writer;
 mod exec_stream;
 mod frontend;
 mod models_cmd;
+mod profile_cmd;
 mod prompt;
 mod provider_cmd;
 mod proxy_cmd;
@@ -860,6 +861,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let pure = cli.pure;
     let db = cli.db.clone();
     match cli.command {
+        Some(Command::Profile { command }) => profile_cmd::run(command),
         // Bare `hya` on a terminal starts the TUI and the WebUI against the
         // database's backend daemon (frontend.rs, daemon.rs); without a
         // terminal it only points at the other surfaces.

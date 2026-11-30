@@ -33,6 +33,10 @@ pub(crate) struct FileConfig {
     /// Required schema version (`3` only).
     #[serde(default)]
     pub(super) schema_version: Option<u32>,
+    /// Selected standalone profile.
+    pub(super) profile: Option<String>,
+    /// Models catalog path override.
+    pub(super) models_file: Option<String>,
     /// Model used when neither `--model` nor `HYA_MODEL` is set.
     #[serde(default)]
     pub(super) default_model: Option<String>,
@@ -49,7 +53,7 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     pub(super) mcp: BTreeMap<String, McpServerConfig>,
     #[serde(default)]
-    pub(super) plugins: BTreeMap<String, PluginEntry>,
+    pub(crate) plugins: BTreeMap<String, PluginEntry>,
     #[serde(default)]
     pub(crate) bundles: BundlesConfig,
     #[serde(default)]
@@ -80,16 +84,29 @@ pub(crate) struct FileConfig {
 /// Immutable on-disk startup settings shared with the engine builder.
 #[derive(Debug, Default)]
 pub struct EngineSettings {
-    pub(super) file: FileConfig,
+    pub(crate) file: FileConfig,
     pub(super) config_file: Option<PathBuf>,
 }
 
 impl EngineSettings {
     pub(crate) fn load_at(path: &Path) -> anyhow::Result<Self> {
-        Ok(Self {
-            file: read_config_at(path)?.unwrap_or_default(),
-            config_file: Some(path.to_path_buf()),
-        })
+        Ok(super::load_layers(path, &[])?.settings)
+    }
+
+    pub(crate) fn load_existing_at(path: &Path) -> anyhow::Result<Self> {
+        Ok(super::layers::load_existing_layers(path, &[])?.settings)
+    }
+
+    /// Active standalone profile name.
+    #[must_use]
+    pub fn active_profile(&self) -> &str {
+        self.file.profile.as_deref().unwrap_or("default")
+    }
+
+    /// Models catalog path override from the base file or active profile.
+    #[must_use]
+    pub fn models_file(&self) -> Option<&str> {
+        self.file.models_file.as_deref()
     }
 
     pub(crate) fn resolved_config_file(&self) -> PathBuf {
@@ -100,7 +117,16 @@ impl EngineSettings {
     /// or unreadable).
     #[must_use]
     pub fn bundle_config_json(&self, bundle_id: &str) -> serde_json::Value {
-        read_bundle_config_json(&self.resolved_config_file(), bundle_id)
+        crate::bundle_config::BundleConfigResolver::new(
+            self.resolved_config_file(),
+            BTreeMap::new(),
+        )
+        .with_inline(self.file.bundles.inline.clone())
+        .read(bundle_id)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, bundle_id, "read bundle configuration");
+            serde_json::Value::Null
+        })
     }
 
     /// Active built-in bundle selection from `bundles.builtin`.
@@ -221,36 +247,24 @@ impl CodeMode {
 /// file reads as [`CodeMode::Normal`]; starting a runtime reports it.
 #[must_use]
 pub fn configured_code_mode() -> CodeMode {
-    config_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .filter(|yaml| !yaml.trim().is_empty())
-        .and_then(|yaml| parse_config(&yaml).ok())
-        .and_then(|file| file.tools)
-        .map_or_else(CodeMode::default, |tools| tools.code.mode)
+    EngineSettings::load_at(&active_config_path())
+        .map(|settings| settings.code_mode())
+        .unwrap_or_default()
 }
 
 /// Built-in first-party bundle selection from the active `config.toml`,
-/// defaulting to [`BuiltinBundleSelection::full`] when no `config.toml` exists
-/// or it is blank.
+/// after applying the active profile. Defaults to [`BuiltinBundleSelection::full`]
+/// when neither layer selects built-ins.
 ///
 /// # Errors
 /// Returns an error when an existing `config.toml` cannot be read or fails
-/// schema/YAML validation (never silently falling back to defaults).
+/// TOML or schema validation.
 pub fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
     configured_builtin_bundles_at(&active_config_path())
 }
 
 pub(crate) fn configured_builtin_bundles_at(path: &Path) -> anyhow::Result<BuiltinBundleSelection> {
-    Ok(read_config_at(path)?.unwrap_or_default().bundles.builtin)
-}
-
-pub(crate) fn read_bundle_config_json(config_file: &Path, bundle_id: &str) -> serde_json::Value {
-    crate::bundle_config::BundleConfigResolver::new(config_file.to_owned(), BTreeMap::new())
-        .read(bundle_id)
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, bundle_id, "read bundle configuration");
-            serde_json::Value::Null
-        })
+    Ok(EngineSettings::load_at(path)?.file.bundles.builtin)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -325,7 +339,7 @@ pub fn selected_config_path() -> Option<PathBuf> {
     })
 }
 
-fn check_legacy_config(path: &Path) -> anyhow::Result<()> {
+pub(super) fn check_legacy_config(path: &Path) -> anyhow::Result<()> {
     if selected_config_path().is_none() && path == default_config_path() && !path.try_exists()? {
         let legacy = path.with_file_name("config.yaml");
         if legacy.try_exists()? {
@@ -577,7 +591,7 @@ pub(crate) fn parse_plugin_config(
 }
 
 pub(crate) fn configured_plugins(path: &Path) -> anyhow::Result<BTreeMap<String, PluginEntry>> {
-    Ok(read_existing_config_at(path)?.unwrap_or_default().plugins)
+    Ok(EngineSettings::load_existing_at(path)?.file.plugins)
 }
 
 /// IDs of plugins with a launch declaration in base config.

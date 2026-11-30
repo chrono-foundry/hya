@@ -225,6 +225,9 @@ fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -
             .arg("--config")
             .arg(std::path::absolute(&path).unwrap_or(path));
     }
+    if let Some(profile) = hya_app::config::cli_profile() {
+        command.args(["--profile", profile]);
+    }
     if let Some(model) = &spec.model {
         command.args(["--model", model]);
     }

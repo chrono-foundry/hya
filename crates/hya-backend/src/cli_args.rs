@@ -23,6 +23,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) config: Option<std::path::PathBuf>,
 
+    /// Standalone user profile (overrides HYA_PROFILE).
+    #[arg(long, global = true, env = "HYA_PROFILE", value_name = "NAME")]
+    pub(crate) profile: Option<String>,
+
     /// Headless prompt. An enabled bundle may claim `-p` with its own driver
     /// and flags (`hya/goal`: goal mode); otherwise it runs one headless turn.
     #[arg(short = 'p', long = "prompt", value_name = "GOAL")]
@@ -263,6 +267,12 @@ pub(crate) enum ServeRelayAction {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// List or inspect standalone user profiles.
+    Profile {
+        /// Profile operation.
+        #[command(subcommand)]
+        command: crate::profile_cmd::ProfileCommand,
+    },
     /// Serve an ACP v1 editor over standard input and output.
     Acp,
     /// Run a single prompt headlessly and print the resulting transcript.

@@ -98,6 +98,7 @@ pub(crate) enum Parsed {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FlagScan {
     config: Option<std::path::PathBuf>,
+    profile: Option<String>,
     bare: bool,
     bundles: Option<String>,
     pure: bool,
@@ -108,6 +109,8 @@ fn is_global_flag_token(token: &OsString) -> bool {
     token.to_str().is_some_and(|text| {
         text == "--config"
             || text.starts_with("--config=")
+            || text == "--profile"
+            || text.starts_with("--profile=")
             || text == "--bare"
             || text == "--pure"
             || text == "--bundles"
@@ -186,6 +189,19 @@ fn scan_global_flags(argv: &[OsString], root: &ClapCommand) -> FlagScan {
         }
         if let Some(path) = token.strip_prefix("--config=") {
             scan.config = Some(path.into());
+            i += 1;
+            continue;
+        }
+        if token == "--profile" {
+            scan.profile = argv
+                .get(i + 1)
+                .and_then(|value| value.to_str())
+                .map(str::to_owned);
+            i += 2;
+            continue;
+        }
+        if let Some(name) = token.strip_prefix("--profile=") {
+            scan.profile = Some(name.to_owned());
             i += 1;
             continue;
         }
@@ -273,6 +289,14 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
             if let Some(path) = &cli.config {
                 hya_app::config::set_cli_config_path(std::path::absolute(path)?);
             }
+            if let Some(profile) = &cli.profile {
+                // Clap also populates the field from the environment. Leave that
+                // source to the config loader unless the flag was present.
+                let scan = scan_global_flags(&argv, &Cli::command());
+                if scan.profile.is_some() {
+                    hya_app::config::set_cli_profile(profile.clone());
+                }
+            }
             Ok(Parsed::Core(cli))
         }
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => error.exit(),
@@ -280,6 +304,9 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
             let initial = scan_global_flags(&argv, &Cli::command());
             if let Some(path) = &initial.config {
                 hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+            }
+            if let Some(profile) = &initial.profile {
+                hya_app::config::set_cli_profile(profile.clone());
             }
             let contributions = if initial.ambiguous {
                 // Unknown flags preceded `--bare`, `--bundles`, or `--pure`;
@@ -825,6 +852,7 @@ mod tests {
             scan_global_flags(&argv("hya loop --target --bare"), &full),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -835,6 +863,7 @@ mod tests {
             scan_global_flags(&argv("hya -p --bare"), &full),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -845,6 +874,7 @@ mod tests {
             scan_global_flags(&argv("hya loop --target --bundles"), &full),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -859,6 +889,7 @@ mod tests {
             ),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: false,
                 bundles: None,
                 pure: false,
@@ -870,6 +901,7 @@ mod tests {
             scan_global_flags(&argv("hya --bare --pure -p hi"), &Cli::command()),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: true,
                 bundles: None,
                 pure: true,
@@ -880,6 +912,7 @@ mod tests {
             scan_global_flags(&argv("hya --bundles workflow,tui workflow list"), &full),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: false,
                 bundles: Some("workflow,tui".to_string()),
                 pure: false,
@@ -890,6 +923,7 @@ mod tests {
             scan_global_flags(&argv("hya workflow list --json --bundles=workflow"), &full),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: false,
                 bundles: Some("workflow".to_string()),
                 pure: false,
@@ -900,6 +934,7 @@ mod tests {
             scan_global_flags(&argv("hya workflow list --json --bare"), &full),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: true,
                 bundles: None,
                 pure: false,
@@ -910,6 +945,7 @@ mod tests {
             scan_global_flags(&argv("hya --connect --bare"), &Cli::command()),
             FlagScan {
                 config: None,
+                profile: None,
                 bare: true,
                 bundles: None,
                 pure: false,

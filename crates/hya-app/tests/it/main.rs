@@ -11,6 +11,7 @@ mod installed_bundle_refresh;
 mod loop_driver;
 mod plugin_adapter;
 mod preset_inventory;
+mod profiles;
 mod project_activity_tool;
 mod project_bundles;
 mod project_plugins;

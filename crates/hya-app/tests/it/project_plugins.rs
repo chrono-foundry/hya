@@ -141,7 +141,8 @@ impl Harness {
         hya_bundle_prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            hya_app::builtin_agent_catalog().unwrap(),
+            hya_app::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())
+                .unwrap(),
         ));
         let installed = Arc::new(hya_app::InstalledBundleRefresh::new(
             state.join("registry.db"),
@@ -205,6 +206,16 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     write_plugin(&first, "shared", "shared", "first");
     write_plugin(&second, "shared", "shared", "second");
     write_plugin(&second, "only", "only", "second");
+    std::fs::write(
+        first.join(".hya/config.toml"),
+        "[plugins.shared.config]\norigin = 'shared config'",
+    )
+    .unwrap();
+    std::fs::write(
+        second.join(".hya/config.local.toml"),
+        "[plugins.shared.config]\norigin = 'local config'",
+    )
+    .unwrap();
 
     // 1. Lazy start, scope isolation, hooks, and first-root wins by plugin ID.
     let h = Harness::new(&state).await;
@@ -218,7 +229,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     let bound = h.bind(&multi).await;
     let shared = echo(&bound, "shared__echo");
     let only = echo(&bound, "only__echo");
-    assert_eq!(shared.origin, "first");
+    assert_eq!(shared.origin, "local config");
     assert_eq!(shared.cwd, first);
     assert_eq!(only.cwd, second);
     assert_eq!(starts(&first), vec![shared.pid]);

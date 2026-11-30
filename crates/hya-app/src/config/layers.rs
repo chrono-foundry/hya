@@ -1,0 +1,496 @@
+//! Configuration layer precedence, project key validation, and provenance.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, ensure};
+
+use super::file::{EngineSettings, check_legacy_config, parse_config};
+use super::profile::{profile_chain, profile_override, profile_path};
+
+/// Origin of a value in the effective configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfigSource {
+    /// Built-in default.
+    Default,
+    /// External bundle configuration file.
+    ExternalBundle(PathBuf),
+    /// User's base configuration file.
+    BaseConfig(PathBuf),
+    /// An active or inherited profile.
+    Profile {
+        /// Profile name.
+        name: String,
+        /// Profile file.
+        path: PathBuf,
+    },
+    /// Shared configuration of a registered Project.
+    ProjectShared(PathBuf),
+    /// Machine-local configuration of a registered Project.
+    ProjectLocal(PathBuf),
+    /// Environment variable.
+    Env(String),
+    /// Command-line flag.
+    Cli(String),
+    /// Managed policy file.
+    Policy(PathBuf),
+}
+
+/// Value origins keyed by TOML key segments (bundle IDs and dotted keys stay intact).
+/// A concatenated array records sources in ascending precedence order.
+pub type LayerProvenance = BTreeMap<Vec<String>, Vec<ConfigSource>>;
+
+/// Merged settings and their origins, before credential interpolation.
+#[derive(Debug)]
+pub struct EffectiveConfigReport {
+    /// Effective startup settings.
+    pub settings: EngineSettings,
+    /// Effective file values before secret interpolation.
+    pub table: toml::Table,
+    /// Source of each explicitly merged leaf.
+    pub provenance: LayerProvenance,
+}
+
+pub(crate) fn read_table(path: &Path) -> anyhow::Result<Option<toml::Table>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => toml::from_str(&raw)
+            .map(Some)
+            .with_context(|| format!("parse {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+pub(super) fn merge_layer(
+    table: &mut toml::Table,
+    higher: toml::Table,
+    provenance: &mut LayerProvenance,
+    source: &ConfigSource,
+) {
+    merge_at(table, higher, provenance, source, &mut Vec::new());
+}
+
+fn merge_at(
+    table: &mut toml::Table,
+    higher: toml::Table,
+    provenance: &mut LayerProvenance,
+    source: &ConfigSource,
+    path: &mut Vec<String>,
+) {
+    for (key, value) in higher {
+        path.push(key.clone());
+        let existing = table.get_mut(&key);
+        match (existing, value) {
+            (Some(toml::Value::Array(base)), toml::Value::Array(higher))
+                if path.as_slice() == ["permission", "rules"] =>
+            {
+                base.extend(higher);
+                provenance
+                    .entry(path.clone())
+                    .or_default()
+                    .push(source.clone());
+            }
+            (existing, toml::Value::Table(higher)) if !higher.is_empty() => {
+                if !matches!(existing, Some(toml::Value::Table(_))) {
+                    provenance.retain(|key, _| !key.starts_with(path));
+                }
+                let value = table
+                    .entry(key)
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if !value.is_table() {
+                    *value = toml::Value::Table(toml::Table::new());
+                }
+                if let Some(base) = value.as_table_mut() {
+                    provenance.remove(path);
+                    merge_at(base, higher, provenance, source, path);
+                }
+            }
+            (Some(toml::Value::Table(_)), toml::Value::Table(_)) => {}
+            (_, value) => {
+                provenance.retain(|key, _| !key.starts_with(path));
+                provenance.insert(path.clone(), vec![source.clone()]);
+                table.insert(key, value);
+            }
+        }
+        path.pop();
+    }
+}
+
+fn declared_project_plugins(roots: &[PathBuf]) -> anyhow::Result<BTreeSet<String>> {
+    let mut declared = BTreeSet::new();
+    for root in roots {
+        let dir = crate::plugins::root_plugins_dir(root);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("list {}", dir.display())),
+        };
+        for entry in entries {
+            let path = entry?.path().join("plugin.toml");
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(manifest) = hya_plugin::manifest::Manifest::parse(&raw)
+            {
+                declared.insert(manifest.id);
+            }
+        }
+    }
+    Ok(declared)
+}
+
+fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::Result<()> {
+    for key in table.keys() {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "default_model"
+                    | "default_agent"
+                    | "reasoning"
+                    | "profile"
+                    | "roles"
+                    | "categories"
+                    | "agents"
+                    | "permission"
+                    | "mcp"
+                    | "tools"
+                    | "context"
+                    | "bundles"
+                    | "plugins"
+            ),
+            "forbidden project key {key:?}; move it to your user configuration"
+        );
+    }
+    if let Some(profile) = table.get("profile") {
+        let name = profile.as_str().context("project profile must be a name")?;
+        let profile = profile_path(config, name)?;
+        ensure!(
+            profile.is_file(),
+            "project profile {name:?} must exist at {}",
+            profile.display()
+        );
+    }
+    if !local {
+        ensure!(
+            table
+                .get("permission")
+                .and_then(|value| value.get("model"))
+                .and_then(toml::Value::as_str)
+                != Some("danger"),
+            "shared project configuration cannot set permission.model = \"danger\""
+        );
+    }
+    if let Some(plugins) = table.get("plugins") {
+        for (id, entry) in plugins.as_table().context("plugins must be a table")? {
+            for key in entry
+                .as_table()
+                .context("plugin overrides must be tables")?
+                .keys()
+            {
+                ensure!(
+                    matches!(key.as_str(), "enabled" | "config"),
+                    "forbidden project key plugins.{id}.{key}; use a plugin manifest or user configuration"
+                );
+            }
+        }
+    }
+    if let Some(bundles) = table.get("bundles") {
+        for (id, value) in bundles.as_table().context("bundles must be a table")? {
+            if id == "builtin" {
+                let selection: hya_bundle::BuiltinBundleSelection = value.clone().try_into()?;
+                ensure!(
+                    value.get("profile").is_none() && selection.disable.is_empty(),
+                    "project bundles.builtin cannot change the built-in profile or disable built-in bundles"
+                );
+                for enabled in &selection.enable {
+                    ensure!(
+                        hya_bundle::FIRST_PARTY_BUNDLES.contains(&enabled.as_str()),
+                        "invalid project bundles.builtin.enable identity {enabled:?}"
+                    );
+                }
+            } else {
+                crate::bundle_config::split_bundle_id(id)?;
+                ensure!(
+                    value.is_table(),
+                    "project bundle {id:?} settings must be a table"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the effective configuration from a base file and registered Project roots.
+///
+/// The caller supplies roots from trusted Project registration, with the primary root
+/// first. Pass an empty slice for global or unregistered directory configuration.
+/// Missing optional files are skipped. Invalid layers return an error.
+pub fn load_effective_config(
+    config_file: &Path,
+    registered_roots: &[PathBuf],
+) -> anyhow::Result<EffectiveConfigReport> {
+    let mut report = load_layers(config_file, registered_roots)?;
+    add_external_bundles(config_file, &mut report)?;
+    apply_environment(&mut report)?;
+    report.settings.file = parse_config(&toml::to_string(&report.table)?)
+        .with_context(|| format!("load effective config for {}", config_file.display()))?;
+    Ok(report)
+}
+
+// Startup reads bundles lazily by identity, so an unrelated bundle file
+// cannot prevent an engine from starting.
+pub(crate) fn load_layers(
+    config_file: &Path,
+    registered_roots: &[PathBuf],
+) -> anyhow::Result<EffectiveConfigReport> {
+    check_legacy_config(config_file)?;
+    load_existing_layers(config_file, registered_roots)
+}
+
+pub(crate) fn load_existing_layers(
+    config_file: &Path,
+    registered_roots: &[PathBuf],
+) -> anyhow::Result<EffectiveConfigReport> {
+    let base = read_table(config_file).context("parse hya config.toml")?;
+    if let Some(base) = &base {
+        ensure!(
+            base.get("schema_version").and_then(toml::Value::as_integer)
+                == Some(i64::from(super::CONFIG_SCHEMA_VERSION)),
+            "{} requires schema_version = 3; run `hya-migration run` to migrate",
+            config_file.display()
+        );
+    }
+    let mut table = toml::Table::new();
+    let mut provenance = LayerProvenance::new();
+    let mut project_layers = Vec::new();
+    for (filename, local) in [("config.toml", false), ("config.local.toml", true)] {
+        for root in registered_roots.iter().rev() {
+            let path = root.join(".hya").join(filename);
+            if let Some(project) = read_table(&path)? {
+                validate_project(config_file, &project, local)
+                    .with_context(|| format!("load {}", path.display()))?;
+                let source = if local {
+                    ConfigSource::ProjectLocal(path)
+                } else {
+                    ConfigSource::ProjectShared(path)
+                };
+                project_layers.push((project, source));
+            }
+        }
+    }
+    let base_source = ConfigSource::BaseConfig(config_file.to_owned());
+    let mut active = ("default".to_owned(), ConfigSource::Default);
+    for (layer, source) in base
+        .iter()
+        .map(|table| (table, &base_source))
+        .chain(project_layers.iter().map(|(table, source)| (table, source)))
+    {
+        if let Some(value) = layer.get("profile") {
+            let name = value
+                .as_str()
+                .with_context(|| format!("profile must be a string in {source:?}"))?;
+            profile_path(config_file, name)?;
+            active = (name.into(), source.clone());
+        }
+    }
+    let (name, source) = profile_override().unwrap_or(active);
+    if let Some(base) = base {
+        merge_layer(&mut table, base, &mut provenance, &base_source);
+    }
+    for (profile, layer) in profile_chain(config_file, &name, true)? {
+        merge_layer(
+            &mut table,
+            layer,
+            &mut provenance,
+            &ConfigSource::Profile {
+                name: profile.name,
+                path: profile.path,
+            },
+        );
+    }
+    if project_layers
+        .iter()
+        .any(|(layer, _)| layer.contains_key("plugins"))
+    {
+        let declared = declared_project_plugins(registered_roots)?;
+        let user_plugins = table.get("plugins").and_then(toml::Value::as_table);
+        for (layer, source) in &project_layers {
+            if let Some(plugins) = layer.get("plugins").and_then(toml::Value::as_table) {
+                for id in plugins.keys() {
+                    ensure!(
+                        declared.contains(id)
+                            || user_plugins.is_some_and(|plugins| plugins.contains_key(id)),
+                        "project plugins.{id} has no user declaration or project manifest in {source:?}"
+                    );
+                }
+            }
+        }
+    }
+    for (layer, source) in project_layers {
+        merge_layer(&mut table, layer, &mut provenance, &source);
+    }
+    table.insert("profile".into(), toml::Value::String(name));
+    provenance.insert(vec!["profile".into()], vec![source]);
+    if !table.contains_key("schema_version") {
+        table.insert(
+            "schema_version".into(),
+            toml::Value::Integer(i64::from(super::CONFIG_SCHEMA_VERSION)),
+        );
+        provenance.insert(vec!["schema_version".into()], vec![ConfigSource::Default]);
+    }
+    let file = parse_config(&toml::to_string(&table)?)
+        .with_context(|| format!("load effective config for {}", config_file.display()))?;
+    Ok(EffectiveConfigReport {
+        settings: EngineSettings {
+            file,
+            config_file: Some(config_file.to_owned()),
+        },
+        table,
+        provenance,
+    })
+}
+
+fn add_external_bundles(
+    config_file: &Path,
+    report: &mut EffectiveConfigReport,
+) -> anyhow::Result<()> {
+    let root = crate::bundle_config::user_bundle_config_root(config_file);
+    let namespaces = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("list {}", root.display())),
+    };
+    for namespace in namespaces {
+        let namespace = namespace?;
+        if !namespace.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(namespace.path())? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "toml") || !path.is_file() {
+                continue;
+            }
+            let id = format!(
+                "{}/{}",
+                namespace.file_name().to_string_lossy(),
+                path.file_stem().unwrap_or_default().to_string_lossy()
+            );
+            if crate::bundle_config::split_bundle_id(&id).is_err() {
+                continue;
+            }
+            let Some(external) = read_table(&path)? else {
+                continue;
+            };
+            let mut external_sources = LayerProvenance::new();
+            let mut merged = toml::Table::new();
+            merge_layer(
+                &mut merged,
+                external,
+                &mut external_sources,
+                &ConfigSource::ExternalBundle(path),
+            );
+            if let Some(inline) = report.settings.file.bundles.inline.get(&id) {
+                merge_layer(
+                    &mut merged,
+                    inline.clone(),
+                    &mut external_sources,
+                    &ConfigSource::Default,
+                );
+            }
+            for (key, source) in external_sources {
+                let key = ["bundles".to_owned(), id.clone()]
+                    .into_iter()
+                    .chain(key)
+                    .collect();
+                report.provenance.entry(key).or_insert(source);
+            }
+            let bundles = report
+                .table
+                .entry("bundles")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .context("bundles must be a table")?;
+            bundles.insert(id, toml::Value::Table(merged));
+        }
+    }
+    Ok(())
+}
+
+fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
+    let mut add = |name: &str, table| {
+        merge_layer(
+            &mut report.table,
+            table,
+            &mut report.provenance,
+            &ConfigSource::Env(name.to_owned()),
+        )
+    };
+    if let Ok(model) = std::env::var("HYA_MODEL") {
+        add(
+            "HYA_MODEL",
+            toml::Table::from_iter([("default_model".into(), toml::Value::String(model))]),
+        );
+    }
+    if let Ok(value) = std::env::var("HYA_TOKEN_ACCOUNTING")
+        && hya_engine::TokenAccountingMode::parse(&value).is_some()
+    {
+        add(
+            "HYA_TOKEN_ACCOUNTING",
+            toml::Table::from_iter([(
+                "context".into(),
+                toml::Value::Table(toml::Table::from_iter([(
+                    "token_accounting".into(),
+                    toml::Value::String(value),
+                )])),
+            )]),
+        );
+    }
+    for (env, key, minimum) in [
+        ("HYA_PROVIDER_RETRY_MAX_ATTEMPTS", "max_attempts", 0),
+        ("HYA_PROVIDER_RETRY_BACKOFF_BASE_MS", "backoff_base_ms", 1),
+        ("HYA_PROVIDER_RETRY_BACKOFF_MAX_MS", "backoff_max_ms", 1),
+    ] {
+        if let Ok(value) = std::env::var(env)
+            && let Ok(value) = value.trim().parse::<i64>()
+            && value >= minimum
+        {
+            add(
+                env,
+                toml::Table::from_iter([(
+                    "provider_retry".into(),
+                    toml::Value::Table(toml::Table::from_iter([(
+                        key.into(),
+                        toml::Value::Integer(value),
+                    )])),
+                )]),
+            );
+        }
+    }
+    if let Some(spec) = std::env::var(hya_bundle::BUILTIN_BUNDLES_ENV)
+        .ok()
+        .filter(|spec| !spec.trim().is_empty())
+    {
+        let selection = hya_bundle::BuiltinBundleSelection::parse_spec(&spec)?;
+        report
+            .provenance
+            .retain(|key, _| !key.starts_with(&["bundles".into(), "builtin".into()]));
+        if let Some(bundles) = report
+            .table
+            .get_mut("bundles")
+            .and_then(toml::Value::as_table_mut)
+        {
+            bundles.remove("builtin");
+        }
+        merge_layer(
+            &mut report.table,
+            toml::Table::from_iter([(
+                "bundles".into(),
+                toml::Value::Table(toml::Table::from_iter([(
+                    "builtin".into(),
+                    toml::Value::try_from(selection)?,
+                )])),
+            )]),
+            &mut report.provenance,
+            &ConfigSource::Env(hya_bundle::BUILTIN_BUNDLES_ENV.into()),
+        );
+    }
+    Ok(())
+}

@@ -27,12 +27,16 @@ pub enum BundleConfigScope<'a> {
 /// Absolute configuration directory and file for one bundle.
 ///
 /// The file need not exist; absence means an empty configuration.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct BundleConfigLocation {
     dir: PathBuf,
     file: PathBuf,
     base: PathBuf,
     id: String,
+    #[serde(skip)]
+    inline: Option<toml::Table>,
+    #[serde(skip)]
+    snapshot: bool,
 }
 
 impl BundleConfigLocation {
@@ -73,8 +77,15 @@ impl BundleConfigLocation {
                 return Err(error).with_context(|| format!("read {}", self.file.display()));
             }
         };
-        let inline = crate::config::read_existing_config_at(&self.base)?
-            .and_then(|mut file| file.bundles.inline.remove(&self.id));
+        let inline = if self.snapshot {
+            self.inline.clone()
+        } else {
+            crate::config::EngineSettings::load_existing_at(&self.base)?
+                .file
+                .bundles
+                .inline
+                .remove(&self.id)
+        };
         Ok((external, inline))
     }
 
@@ -155,6 +166,8 @@ pub fn bundle_config_location(
         file,
         base: config_file.to_owned(),
         id: bundle_id.to_owned(),
+        inline: None,
+        snapshot: false,
     })
 }
 
@@ -175,10 +188,11 @@ pub fn user_bundle_config_root(config_file: &Path) -> PathBuf {
 /// refresh publishes). A project bundle shadows a user install of the same
 /// id, so an id present in the project map resolves to its project source
 /// directory and every other id resolves to the user scope.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BundleConfigResolver {
     config_file: PathBuf,
     project: BTreeMap<String, PathBuf>,
+    inline: Option<BTreeMap<String, toml::Table>>,
 }
 
 impl BundleConfigResolver {
@@ -188,7 +202,13 @@ impl BundleConfigResolver {
         Self {
             config_file,
             project,
+            inline: None,
         }
+    }
+
+    pub(crate) fn with_inline(mut self, inline: BTreeMap<String, toml::Table>) -> Self {
+        self.inline = Some(inline);
+        self
     }
 
     /// Active Hya `config.toml` path this resolver is rooted at.
@@ -220,7 +240,12 @@ impl BundleConfigResolver {
             .map_or(BundleConfigScope::User, |dir| {
                 BundleConfigScope::Project(dir)
             });
-        bundle_config_location(&self.config_file, bundle_id, scope)
+        let mut location = bundle_config_location(&self.config_file, bundle_id, scope)?;
+        if let Some(inline) = &self.inline {
+            location.snapshot = true;
+            location.inline = inline.get(bundle_id).cloned();
+        }
+        Ok(location)
     }
 }
 

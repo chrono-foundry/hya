@@ -11,7 +11,7 @@ use hya_provider::{
 use super::ResolvedConfig;
 use super::edit::ConfigEditError;
 use super::file::{
-    EngineSettings, FileConfig, active_config_path, read_config_at, resolve_mcp, resolve_permission,
+    EngineSettings, FileConfig, active_config_path, resolve_mcp, resolve_permission,
 };
 use super::provider::{
     EffectiveModel, ParsedProvider, ProviderCredential, ProviderSupport, kind_protocol,
@@ -440,14 +440,20 @@ fn plan_supported(
     })
 }
 
-/// Read and schema-check `config.toml`; `None` when there is none or it is
-/// blank.
+/// Read and validate the base config and active profile. Returns `None`
+/// when both files are absent.
 ///
 /// # Errors
 /// The file cannot be read or does not parse.
 pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
     let path = active_config_path();
-    Ok(read_config_at(&path)?.map(|file| ParsedConfig { file, path }))
+    let report = super::load_layers(&path, &[])?;
+    let configured = path.try_exists()?
+        || super::profile::profile_path(&path, report.settings.active_profile())?.try_exists()?;
+    Ok(configured.then_some(ParsedConfig {
+        file: report.settings.file,
+        path,
+    }))
 }
 
 /// Resolve a parsed config against the registered provider `kinds`: resolve

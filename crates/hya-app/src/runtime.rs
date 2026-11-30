@@ -1232,6 +1232,7 @@ async fn build_session_engine_with_mcp_defer(
             crate::ProjectScopeRefresh::new(Arc::new(
                 InstalledBundleRefresh::new(bundle_registry_path())
                     .with_builtin_selection(builtins)
+                    .with_config_file(settings.resolved_config_file())
                     .with_io_tasks(lifecycle.io_tasks.clone())
                     .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
             ))

@@ -92,7 +92,7 @@ impl ProjectPlugins {
         &mut self,
         roots: &[PathBuf],
         settings: &ProjectPluginSettings,
-        entries: Result<BTreeMap<String, hya_plugin::config::PluginEntry>, String>,
+        entries: BTreeMap<String, hya_plugin::config::PluginEntry>,
         retained: &[RuntimeSource],
         explicit: bool,
     ) -> (Vec<RuntimeSource>, Vec<String>, bool) {
@@ -102,10 +102,6 @@ impl ProjectPlugins {
         }
         let mut changed = false;
         let mut configured = settings.configured.clone();
-        let entries = match entries {
-            Ok(entries) => entries,
-            Err(error) => return (retained.to_vec(), vec![error], false),
-        };
         configured.extend(
             entries
                 .iter()

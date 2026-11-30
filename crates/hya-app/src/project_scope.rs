@@ -40,6 +40,7 @@ struct ProjectSources {
     attempted: Option<[u8; 32]>,
     bundle_inputs: Option<[u8; 32]>,
     plugins: ProjectPlugins,
+    inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
 }
 
@@ -141,6 +142,8 @@ impl ProjectScopeRefresh {
             return Ok(false);
         }
         state.attempted = Some(inputs.fingerprint);
+        let bundle_config_changed = state.inline != inputs.inline;
+        state.inline = inputs.inline;
         let mut changed = runtime.scope_overlay(&key).is_none()
             || state.base_revision != base.revision
             || state.roots != roots;
@@ -253,14 +256,18 @@ impl ProjectScopeRefresh {
                 Some(digest) => digest.as_ref().ok().copied(),
                 None => record.attempted,
             };
-            if enabled_changed
+            if bundle_config_changed
+                || enabled_changed
                 || (scan_bundles && (record.attempted != attempted || record.attempted.is_none()))
                 || (explicit && record.error.is_some())
             {
                 record.attempted = attempted;
                 let prepared = match digest {
                     Some(Err(error)) => Err(error),
-                    _ => self.prepare_bundle(dir, &base.disabled).await,
+                    _ => {
+                        self.prepare_bundle(dir, &base.disabled, &state.inline)
+                            .await
+                    }
                 };
                 match prepared {
                     Ok(bundle) => {
@@ -391,6 +398,7 @@ impl ProjectScopeRefresh {
         &self,
         dir: &std::path::Path,
         disabled: &BTreeSet<String>,
+        inline: &BTreeMap<String, toml::Table>,
     ) -> Result<PublishedBundle, CoreError> {
         let mut published = prepare_bundle_catalog(dir, disabled)?;
         if !published.enabled {
@@ -400,7 +408,8 @@ impl ProjectScopeRefresh {
         let resolver = BundleConfigResolver::new(
             self.installed.config_file().to_path_buf(),
             BTreeMap::from([(id, dir.to_path_buf())]),
-        );
+        )
+        .with_inline(inline.clone());
         let composition = hya_child_io::io_tasks::scope(
             self.installed.io_tasks(),
             compose(
@@ -576,7 +585,8 @@ struct ScopeInputs {
     /// published as [`ScopeOverlay::fingerprint`].
     fingerprint: [u8; 32],
     bundle_inputs: [u8; 32],
-    plugins: Result<BTreeMap<String, hya_plugin::config::PluginEntry>, String>,
+    plugins: BTreeMap<String, hya_plugin::config::PluginEntry>,
+    inline: BTreeMap<String, toml::Table>,
 }
 
 impl ScopeInputs {
@@ -591,29 +601,27 @@ impl ScopeInputs {
         tokio::task::spawn_blocking(move || {
             let mut plugin_hasher = sha2::Sha256::new();
             plugin_hasher.update(b"hya-project-plugins-v1\0");
+            let settings = crate::config::load_existing_layers(&config_file, &roots)
+                .map_err(|error| CoreError::Invalid(format!("{error:#}")))?
+                .settings;
+            let inline = settings.file.bundles.inline;
             let plugins = if plugins_enabled {
-                crate::config::configured_plugins(&config_file)
-                    .map_err(|error| format!("{error:#}"))
+                settings.file.plugins
             } else {
-                Ok(BTreeMap::new())
+                BTreeMap::new()
             };
             if plugins_enabled {
-                match &plugins {
-                    Ok(entries) => {
-                        for (id, entry) in entries {
-                            plugin_hasher.update(id.as_bytes());
-                            plugin_hasher.update([
-                                entry.enabled.map(u8::from).unwrap_or(2),
-                                u8::from(entry.declares_process()),
-                            ]);
-                            plugin_hasher.update(
-                                serde_json::to_vec(&entry.config)
-                                    .map_err(|error| CoreError::Invalid(error.to_string()))?,
-                            );
-                            plugin_hasher.update(b"\0");
-                        }
-                    }
-                    Err(error) => plugin_hasher.update(error.as_bytes()),
+                for (id, entry) in &plugins {
+                    plugin_hasher.update(id.as_bytes());
+                    plugin_hasher.update([
+                        entry.enabled.map(u8::from).unwrap_or(2),
+                        u8::from(entry.declares_process()),
+                    ]);
+                    plugin_hasher.update(
+                        serde_json::to_vec(&entry.config)
+                            .map_err(|error| CoreError::Invalid(error.to_string()))?,
+                    );
+                    plugin_hasher.update(b"\0");
                 }
                 for root in &roots {
                     plugin_hasher.update(b"root\0");
@@ -632,10 +640,15 @@ impl ScopeInputs {
             });
             hasher.update(bundle_inputs);
             hasher.update(plugin_digest);
+            hasher.update(
+                serde_json::to_vec(&inline)
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?,
+            );
             Ok(Self {
                 fingerprint: hasher.finalize().into(),
                 bundle_inputs,
                 plugins,
+                inline,
             })
         })
         .await
