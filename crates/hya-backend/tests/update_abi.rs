@@ -187,8 +187,11 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     let release_url = reqwest::Url::from_directory_path(&releases).unwrap();
     let db = root.join("daemon.db");
     let restart_marker = root.join("restart.marker");
+    let hya_bin = std::env::var("NEXTEST_BIN_EXE_hya")
+        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya"))
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya").to_owned());
     let hya = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hya"));
+        let mut cmd = Command::new(&hya_bin);
         cmd.arg("--db")
             .arg(&db)
             .current_dir(root)

@@ -27,8 +27,8 @@ mod workflow_cli;
 
 #[test]
 fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
-    let hya = env!("CARGO_BIN_EXE_hya");
-    let output = std::process::Command::new(hya)
+    let hya = common::hya_bin();
+    let output = std::process::Command::new(&hya)
         .args(["abi", "info", "--json"])
         .output()?;
     assert!(
@@ -44,7 +44,7 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
     assert_eq!(info["abi_digest"], hya_runtime_abi::abi_digest_v2_hex());
     assert_eq!(info["abi_id"], hya_runtime_abi::abi_id_v2());
 
-    let output = std::process::Command::new(hya)
+    let output = std::process::Command::new(&hya)
         .args(["abi", "info"])
         .output()?;
     assert!(output.status.success());

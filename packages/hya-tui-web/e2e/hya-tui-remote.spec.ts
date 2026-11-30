@@ -98,9 +98,9 @@ async function prompt(term: Tui, text: string): Promise<void> {
 const secretOf = (link: string): string => link.slice(link.indexOf("#") + 1)
 
 async function enableRemoteProjectView(workspace: Workspace): Promise<void> {
-  const config = join(workspace.env.XDG_CONFIG_HOME!, "hya")
-  await mkdir(config, { recursive: true })
-  await writeFile(join(config, "tui.json"), JSON.stringify({ extensionEnabled: { "hya/basic-tui-components": true } }))
+  const state = join(workspace.env.XDG_STATE_HOME!, "hya")
+  await mkdir(state, { recursive: true })
+  await writeFile(join(state, "tui-state.json"), JSON.stringify({ extensionEnabled: { "hya/basic-tui-components": true } }))
 }
 
 test.describe("/connect-remote", () => {
