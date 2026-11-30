@@ -23,6 +23,7 @@ interface BackendOptions {
   startRemoteBridge: ((link: string, flags: BridgeFlags, onLine: (line: string) => void) => Promise<Bridge>) | undefined
   home: (() => Promise<ServerSwitch>) | undefined
   onScopeChanged: (() => void | Promise<void>) | undefined
+  allowProject: (paths: readonly string[]) => Promise<boolean>
   status: (text: string) => void
   isClosing: () => boolean
   refresh: () => Promise<void>
@@ -53,7 +54,7 @@ export function createBackendLifecycle({
   probe = (url) => probeHealth(url, fetch, undefined, url.replace(/\/+$/, "") === client.baseUrl ? client.token : undefined),
   startRemoteBridge, home, onScopeChanged, status, isClosing, refresh, refreshVcs, subscribeFocus,
   startGlobalStream, startStream, stopGlobalStream, leaveOpenSession, activateProject, openProjectOverlay,
-  openSession, newSession, resume,
+  openSession, newSession, resume, allowProject,
 }: BackendOptions) {
   /** No `EnsureProjectForPath`; new sessions need a chosen Project: `--remote`, or connected through `/connect-remote`. */
   let remote = startedRemote
@@ -69,8 +70,15 @@ export function createBackendLifecycle({
 
   /** Set while `start()` runs; a prompt with no session yet waits for it (see `submit`). */
   let starting: Promise<void> | undefined
+  let projectOpeningBlocked = !startedRemote
+
+  async function authorizeLocalProject(): Promise<boolean> {
+    projectOpeningBlocked = true
+    const existing = await client.resolveProject(directory)
+    return allowProject([...new Set([directory, ...(existing?.roots ?? [])])])
+  }
   /**
-   * Initial load: bootstrap, the Project of `--dir` (`EnsureProjectForPath`;
+   * Initial load: trust, bootstrap, the Project of `--dir` (`EnsureProjectForPath`;
    * skipped with `--remote`, which starts without an active Project),
    * catalogs, then the session `startup` names (`--session <id>`, or
    * `--continue`: the most recent nonarchived root of that Project). A
@@ -107,6 +115,7 @@ export function createBackendLifecycle({
     try {
       // A remote backend has no use for this machine's --dir: no scope until a Project is chosen.
       if (remote) client.setDirectory("")
+      else if (!await authorizeLocalProject()) return
       const bootstrap = await client.bootstrap()
       requireCompatibleBackend(bootstrap.location?.version)
       store.applyBootstrap(bootstrap)
@@ -114,11 +123,8 @@ export function createBackendLifecycle({
       let missing = ""
       let ensured: ProjectInfo | undefined
       if (!remote) {
-        // A failure (an older backend) leaves no active Project: new sessions then send `--dir` alone.
-        ensured = await client.ensureProjectForPath(directory).then((result) => result.project, (error: unknown) => {
-          missing += ` · no project for ${directory}: ${String(error)}`
-          return undefined
-        })
+        ensured = (await client.ensureProjectForPath(directory)).project
+        projectOpeningBlocked = false
       }
       await refresh()
       if (ensured) activateProject(ensured)
@@ -237,15 +243,14 @@ export function createBackendLifecycle({
     let detail = ""
     let ok = true
     try {
+      if (!remote && !await authorizeLocalProject()) return { ok: false, detail: "" }
       const bootstrap = await client.bootstrap()
       requireCompatibleBackend(bootstrap.location?.version)
       store.applyBootstrap(bootstrap)
       let ensured: ProjectInfo | undefined
       if (!remote) {
-        ensured = await client.ensureProjectForPath(directory).then((result) => result.project, (error: unknown) => {
-          detail += ` · no project for ${directory}: ${String(error)}`
-          return undefined
-        })
+        ensured = (await client.ensureProjectForPath(directory)).project
+        projectOpeningBlocked = false
       }
       await refresh()
       if (ensured) activateProject(ensured)
@@ -446,6 +451,7 @@ export function createBackendLifecycle({
 
   return {
     start, connectRemote, disconnectRemote, reconnectNow, onStopping, serverLost, refreshStaleCatalog, stopBridge,
+    get projectOpeningBlocked() { return projectOpeningBlocked },
     get starting() { return starting },
     get remote() { return remote },
     get bridgeDown() { return bridgeDown },

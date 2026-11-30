@@ -51,7 +51,7 @@ interface FileMenu {
  * line walk the input history. Esc closes the `@file` list, else declines a
  * shown prompt, else cancels the running turn, else clears the input (composer/escape.ts).
  * Key order: the modal picker (every key but Ctrl+C), a full-screen view,
- * the command pane, the Projects sidebar, the one-line yolo confirmation,
+ * the command pane, the Projects sidebar, the one-line bypass confirmation,
  * the file list, the prompt dock, and the key bindings
  * (docs/tui.md "Essential default shortcuts").
  *
@@ -500,7 +500,7 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
 
   const onEditorKey = (key: KeyEvent) => {
     const consume = (): void => { key.preventDefault(); key.stopPropagation() }
-    // The yolo confirmation line takes Enter, Esc, and Shift+Tab before the
+    // The bypass confirmation line takes Enter, Esc, and Shift+Tab before the
     // lists and the prompt dock (so they never answer an ask); any other key
     // cancels it and is handled as usual.
     if (store.state.modeConfirm && controller.modes.key(key)) {

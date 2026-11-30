@@ -13,7 +13,7 @@ export interface SessionInfo {
   model?: { providerId?: string; modelId?: string; variant?: string }
   busy?: boolean
   lastSeq?: string
-  /** `manual`, `yolo`, or a `<bundle-id>/<mode-id>`; empty when the server leaves it unset. */
+  /** A built-in or `<bundle-id>/<mode-id>` permission mode. Older sessions may report `manual` or `yolo`. */
   permissionMode?: string
   /** Parent session id when this is a subagent's session. */
   parent?: string
@@ -348,6 +348,17 @@ export interface SavedRule {
   timeCreated?: string
   /** Project the rule is scoped to, or the literal `"global"` for a rule that applies everywhere (ADR-0026). */
   projectId?: string
+  rule?: string
+  bucket?: string
+  projectPath?: string
+}
+
+export type ProjectTrust = "none" | "limited" | "all"
+
+export interface ProjectTrustInfo {
+  canonicalPath: string
+  trust?: ProjectTrust | ""
+  detectedArtifacts?: string[]
 }
 
 /** `McpServerStatus` (`GET /v2/mcp`): one configured MCP server. */
@@ -915,7 +926,15 @@ export class HyaClient {
     return result?.project ?? undefined
   }
 
-  /** `EnsureProjectForPath` (`POST /v2/projects/ensure`): the Project containing `path`, else a new one rooted at it. */
+  getProjectTrust(path: string): Promise<ProjectTrustInfo> {
+    return this.request("GET", `/v2/projects/trust?path=${encodeURIComponent(path)}`)
+  }
+
+  setProjectTrust(path: string, trust: ProjectTrust): Promise<{ canonicalPath: string; trust: ProjectTrust }> {
+    return this.request("PUT", "/v2/projects/trust", { path, trust })
+  }
+
+  /** `EnsureProjectForPath`: the Project containing `path`, else a new one rooted at it. */
   async ensureProjectForPath(path: string): Promise<{ project: ProjectInfo; created: boolean }> {
     const result = await this.request<{ project: ProjectInfo; created?: boolean }>("POST", "/v2/projects/ensure", { path })
     return { project: result.project, created: result.created === true }

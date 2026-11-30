@@ -8,7 +8,7 @@ async function respondAndReload(context: CommandContext, respond: Promise<unknow
 
 export const permissionModeCommand: CommandSpec = {
   name: "/permissions",
-  description: "Pick the session's permission mode (manual, yolo, bundle modes), or set one directly",
+  description: "Pick the session's permission mode (default, accept_edits, plan, dont_ask, bypass, bundle modes), or set one directly",
   argumentHint: "[mode]",
   complete: ({ words, current, head }, context) => words.length === 1 ? matchValues(head, current, context.permissionModes ?? []) : [],
   run: async ({ store, client, actions }, { args }) => {
@@ -27,6 +27,13 @@ export const permissionModeCommand: CommandSpec = {
 }
 
 export const interactionCommands: CommandSpec[] = [
+  {
+    name: "/trust",
+    description: "Show Project trust and detected artifacts, or set trust in permissions.toml",
+    argumentHint: "[all|limited|none]",
+    complete: ({ words, current, head }) => words.length === 1 ? matchValues(head, current, ["all", "limited", "none"]) : [],
+    run: ({ actions }, { args }) => actions.projectTrust(args),
+  },
   {
     name: "/pending",
     description: "Open the oldest pending request in another session",

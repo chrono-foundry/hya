@@ -218,7 +218,7 @@ describe("command pane, overlay, and height", () => {
     await app.submit("/status")
     await app.waitForText(/Session\s+Bug fix session/)
     await app.waitForText(/Agent\s+hya-main/)
-    await app.waitForText(/Mode\s+manual/)
+    await app.waitForText(/Mode\s+default/)
 
     await app.type("/open bug")
     await app.waitForText(/▸ \/open Bug fix session \(hysec_\w+\)/)

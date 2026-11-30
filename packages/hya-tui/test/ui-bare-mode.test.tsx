@@ -78,7 +78,7 @@ describe("bare TUI startup without TUI bundles", () => {
     expect(screen).not.toContain("─Sessions─")
     expect(screen).not.toContain("─Projects─")
     expect(screen).toContain("Message, !shell")
-    expect(screen).toContain("model · manual")
+    expect(screen).toContain("model · default")
 
     // Chat turn, activity line, and status line work end to end in bare mode.
     await app.submit("hello bare")
@@ -134,7 +134,7 @@ describe("bare TUI startup without TUI bundles", () => {
     expect(screen).not.toContain("─Sessions─")
     expect(screen).not.toContain("─Projects─")
     expect(screen).toContain("Message, !shell")
-    expect(screen).toContain("model · manual")
+    expect(screen).toContain("model · default")
     // Workspace todos fall back into the dock because the Todos sidebar pane is absent.
     expect(screen).toContain("verify bare layout")
     // User's saved workspace layout in tui.json stays intact for full mode.
@@ -256,7 +256,7 @@ describe("core overlays remain operational in bare mode", () => {
     // 5. RulesView (/rules)
     await runCmd(app, "/rules")
     await app.waitForText("Saved Rules")
-    await app.waitForText(/allow\s+bash\s+bun test/)
+    await app.waitForText(/allow\s+global\s+bash\(bun test\)/)
     await app.press("d")
     await app.waitForText("Enter confirms · Esc cancels")
     await app.press("RETURN")

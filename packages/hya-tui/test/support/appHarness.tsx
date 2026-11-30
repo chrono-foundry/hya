@@ -376,6 +376,10 @@ export class FakeBackend {
     }
 
     // Projects
+    if (pathname === "/v2/projects/trust") {
+      if (method === "GET") return jsonResponse({ canonicalPath: url.searchParams.get("path"), trust: "all", detectedArtifacts: [] })
+      if (method === "PUT") return jsonResponse({ canonicalPath: body?.path, trust: body?.trust })
+    }
     if (method === "POST" && pathname === "/v2/projects/ensure") {
       const path = String(body?.path ?? this.directory)
       let project = this.projects.find((p) => p.roots.some((r) => path === r || path.startsWith(`${r}/`)))

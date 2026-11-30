@@ -1,0 +1,159 @@
+import { expect, test } from "bun:test"
+import { builtinModes } from "../src/state/modes"
+import { renderApp } from "./support/appHarness"
+
+const trustRoute = "/v2/projects/trust"
+const project = { id: "prj_other", name: "Other", roots: ["/other"] }
+const undecided = { canonicalPath: "/canonical/work", detectedArtifacts: [".hya/config.toml", ".agents/skills"] }
+
+for (const [choice, key] of [["all", "ARROW_DOWN"], ["limited", undefined], ["decline", "ARROW_UP"], ["escape", "ESCAPE"]] as const) {
+  test(`startup Project Trust · ${choice}`, async () => {
+    const app = await renderApp({
+      skipStart: true,
+      seed: { onRequest: (method, path) => method === "GET" && path.startsWith(trustRoute) ? Response.json(undecided) : undefined },
+    })
+    try {
+      const start = app.controller.start()
+      await app.waitForText("Project Trust")
+      await app.waitForText("/canonical/work")
+      await app.waitForText(".agents/skills")
+      expect(app.backend.calls.map((call) => call.path)).not.toContain("/v2/projects/ensure")
+      expect(app.backend.calls.some((call) => call.path.startsWith("/v2/bootstrap"))).toBe(false)
+      if (key) await app.press(key)
+      if (key !== "ESCAPE") await app.press("RETURN")
+      await start
+      const writes = app.backend.calls.filter((call) => call.method === "PUT" && call.path === trustRoute)
+      if (choice === "all" || choice === "limited") {
+        expect(writes.map((call) => call.body)).toEqual([{ path: "/canonical/work", trust: choice }])
+        const ensure = app.backend.calls.findIndex((call) => call.path === "/v2/projects/ensure")
+        expect(ensure).toBeGreaterThan(app.backend.calls.indexOf(writes[0]!))
+        expect(app.store.state.selected).toBeDefined()
+      } else {
+        expect(writes).toEqual([])
+        expect(app.quitCalls).toEqual(["background"])
+        expect(app.backend.calls.map((call) => call.path)).not.toContain("/v2/projects/ensure")
+        expect(app.store.state.selected).toBeUndefined()
+      }
+    } finally {
+      await app.dispose()
+    }
+  })
+}
+
+test("persisted none exits startup with instructions before opening a Project", async () => {
+  const app = await renderApp({
+    seed: { onRequest: (_method, path) => path.startsWith(trustRoute) ? Response.json({ ...undecided, trust: "none" }) : undefined },
+  })
+  try {
+    expect(app.quitCalls).toEqual(["background"])
+    expect(app.store.state.picker).toBeUndefined()
+    expect(app.store.state.status).toContain('permissions.toml · run hya trust "/canonical/work" limited|all')
+    expect(app.backend.calls.map((call) => call.path)).not.toContain("/v2/projects/ensure")
+    expect(app.store.state.selected).toBeUndefined()
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("declining a Project switch preserves the open Project and session", async () => {
+  const app = await renderApp({
+    seed: {
+      projects: [project],
+      onRequest: (method, path) => method === "GET" && path === `${trustRoute}?path=%2Fother`
+        ? Response.json({ canonicalPath: "/other" }) : undefined,
+    },
+  })
+  try {
+    const initial = app.store.state.selected?.id
+    const initialProject = app.store.state.activeProjectId
+    const switching = app.controller.switchProject(project.id)
+    await app.waitForText("Project Trust")
+    await app.press("ESCAPE")
+    await switching
+    expect(app.store.state.activeProjectId).toBe(initialProject)
+    expect(app.store.state.selected?.id).toBe(initial)
+    expect(app.quitCalls).toEqual([])
+    expect(app.backend.calls.some((call) => call.method === "PUT" && call.path === trustRoute)).toBe(false)
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("/trust shows project trust and persists all, limited, and an explicit block", async () => {
+  const app = await renderApp({
+    seed: { onRequest: (method, path) => method === "GET" && path.startsWith(trustRoute)
+      ? Response.json({ ...undecided, trust: "all" }) : undefined },
+  })
+  try {
+    await app.controller.submit("/trust", "command")
+    expect(app.store.state.status).toContain("all · /canonical/work · detected artifacts: .hya/config.toml")
+    for (const level of ["all", "limited", "none"]) {
+      const before = app.backend.calls.length
+      await app.controller.submit(`/trust ${level}`, "command")
+      const calls = app.backend.calls.slice(before)
+      expect(calls).toContainEqual({ method: "PUT", path: trustRoute, body: { path: "/workspace", trust: level } })
+      expect(app.store.state.status).toContain(level)
+      if (level !== "none") expect(calls.some((call) => call.path.startsWith("/v2/permission-modes"))).toBe(true)
+    }
+    expect(app.quitCalls).toEqual(["background"])
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("Shift+Tab cycles mainstream modes, confirms bypass, then reaches bundle modes", async () => {
+  const app = await renderApp({
+    seed: { permissionModes: [...builtinModes, { id: "test/tools/review", title: "Review" }] },
+  })
+  try {
+    for (const mode of ["accept_edits", "plan", "dont_ask"]) {
+      await app.press("TAB", { shift: true })
+      await app.waitFor(() => app.store.state.selected?.permissionMode === mode, mode)
+    }
+    await app.press("TAB", { shift: true })
+    await app.waitForText("Enable bypass?")
+    expect(app.store.state.selected?.permissionMode).toBe("dont_ask")
+    await app.press("RETURN")
+    await app.waitForText("⚠ bypass")
+    await app.press("TAB", { shift: true })
+    await app.waitFor(() => app.store.state.selected?.permissionMode === "test/tools/review", "bundle mode")
+    await app.press("TAB", { shift: true })
+    await app.waitFor(() => app.store.state.selected?.permissionMode === "default", "default mode")
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("a persisted block on a secondary root refuses the whole Project switch", async () => {
+  const app = await renderApp({
+    seed: {
+      projects: [{ ...project, roots: ["/other", "/blocked"] }],
+      onRequest: (method, path) => method === "GET" && path === `${trustRoute}?path=%2Fblocked`
+        ? Response.json({ canonicalPath: "/blocked", trust: "none" }) : undefined,
+    },
+  })
+  try {
+    const selected = app.store.state.selected?.id
+    await app.controller.switchProject(project.id)
+    expect(app.store.state.selected?.id).toBe(selected)
+    expect(app.store.state.picker).toBeUndefined()
+    expect(app.store.state.status).toContain("Project blocked by permissions.toml")
+    expect(app.quitCalls).toEqual([])
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("startup fails closed when the backend has no trust route", async () => {
+  const app = await renderApp({
+    seed: { onRequest: (_method, path) => path.startsWith(trustRoute) ? new Response(null, { status: 404 }) : undefined },
+  })
+  try {
+    expect(app.quitCalls).toEqual(["background"])
+    expect(app.store.state.picker).toBeUndefined()
+    expect(app.store.state.status).toContain("Could not check or save Project trust")
+    expect(app.backend.calls.map((call) => call.path)).not.toContain("/v2/projects/ensure")
+  } finally {
+    await app.dispose()
+  }
+})

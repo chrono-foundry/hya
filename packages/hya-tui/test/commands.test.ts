@@ -41,6 +41,7 @@ function harness(client: Partial<HyaClient> = {}, copyWorks = true) {
     quit: (mode) => { calls.push(`quit ${mode}`) },
     resume: async (id) => { calls.push(`resume ${id ?? ""}`.trim()) },
     openPicker: (picker) => { pickers.push(picker) },
+    projectTrust: async () => undefined,
     requestPermissionMode: async (mode) => { calls.push(`mode ${mode}`) },
     openHelp: () => { calls.push("help") },
     savePreferences: (patch) => { calls.push(`prefs ${JSON.stringify(patch)}`) },
@@ -563,7 +564,7 @@ test("/status shows server, version, directory, session, agent, model, and mode"
   expect(text).toContain("Agent       hya-main")
   expect(text).toContain("Model       openai/gpt")
   expect(text).toContain("Thinking    default")
-  expect(text).toContain("Mode        yolo")
+  expect(text).toContain("Mode        bypass")
   expect(text).not.toContain("WebUI")
 })
 

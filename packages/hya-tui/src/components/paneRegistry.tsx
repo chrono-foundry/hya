@@ -3,6 +3,7 @@ import { Show, type Component } from "solid-js"
 import type { DiffScroller, PaneInputHandle } from "../app/context"
 import { useApp } from "../app/context"
 import { resolveBinding } from "../keys/bindings"
+import { canonicalMode, effectiveMode } from "../state/modes"
 import { modelReference, shownServer } from "../state/format"
 import { paneDefinitions, paneKinds, type BundledPaneKind, type PaneDefinition, type PaneKind, type PaneLeaf } from "../state/panes"
 import type { AppState } from "../state/store"
@@ -52,7 +53,7 @@ function statusPaneText(state: AppState, server: string): string {
     `Session     ${state.selected?.title || state.selected?.id || "none"}`,
     `Agent       ${state.selected?.agent || "none"}`,
     `Model       ${state.selected ? modelReference(state.selected) || "default" : "none"}`,
-    `Mode        ${state.selected?.permissionMode || "manual"}`,
+    `Mode        ${canonicalMode(effectiveMode(state))}`,
     `Directory   ${state.selected?.workdir || "none"}`,
   ].join("\n")
 }

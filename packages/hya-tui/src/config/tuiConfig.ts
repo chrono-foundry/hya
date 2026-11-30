@@ -429,7 +429,7 @@ version = ${tuiConfigVersion}
 # theme = "hya"
 # vim = false
 # notifications = true
-# permission_mode = "manual"
+# permission_mode = "default"
 
 # Built-in presets:
 ${presets}

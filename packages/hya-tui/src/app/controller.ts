@@ -101,6 +101,7 @@ import type { Chip } from "../composer/chips"
 import { shellCommand } from "../composer/shell"
 import type { KeyLike } from "../keys/bindings"
 import { helpPickerHint, helpPickerRows } from "../commands"
+import { createProjectTrust } from "./projectTrust"
 import { createBackendLifecycle } from "./backendLifecycle"
 import { currentModel, modelReference } from "../state/format"
 import { editText } from "../composer/editor"
@@ -151,7 +152,7 @@ export interface ControllerOptions {
   remote?: boolean
   registry?: CommandRegistry
   /** Leave the TUI (destroys the renderer, which restores the terminal); `mode` is what happens to the open session (app/sessionKeeper.ts). */
-  quit?: (mode: "archive" | "background") => void
+  quit?: (mode: "archive" | "background", message?: string) => void
   /** Which session to open at start (`--continue`, `--session`, `--resume [id]`; src/launch.ts `initialSessionId`, app/resume.ts). Default: a new one. */
   startup?: { continue: boolean; session?: string; resume?: { id?: string } }
   /** Appended to the status line when the backend cannot be reached. */
@@ -251,7 +252,10 @@ export function createController({ client, store, directory, remote: startedRemo
   /** Status line text never carries the loopback bridge URL (a label replaces it) or a relay link's secret. */
   const status = (text: string): void => store.setStatus(redactRelayLinks(shownServerText(text)))
 
+  const trust = createProjectTrust({ client, openPicker, status, quit, refresh, onScopeChanged })
+
   const backend = createBackendLifecycle({
+    allowProject: (paths) => trust.allow(paths, true),
     client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, probe,
     startRemoteBridge, home, onScopeChanged, status, isClosing: () => subscriptions.closing, refresh, refreshVcs,
     subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((focused) => store.setFocused(focused)) },
@@ -375,7 +379,14 @@ export function createController({ client, store, directory, remote: startedRemo
         if (listed) return listed
         throw error
       })
-    followSessionScope(session)
+    if (trust.exiting || (!backend.remote && backend.projectOpeningBlocked)) return
+    if (!session.parent && session.projectId && session.projectId !== store.state.activeProjectId) {
+      const project = store.state.projects.find((row) => row.id === session.projectId) ?? await client.getProject(session.projectId)
+      if (!await trust.allow(project.roots, !store.state.activeProjectId)) return
+      activateProject(project)
+    } else {
+      followSessionScope(session)
+    }
     store.openSession(session)
     await refreshMessages()
     void refreshTodos()
@@ -415,6 +426,7 @@ export function createController({ client, store, directory, remote: startedRemo
    */
   async function switchProject(id: string): Promise<void> {
     const project = store.state.projects.find((row) => row.id === id) ?? await client.getProject(id)
+    if (!await trust.allow(project.roots, !store.state.activeProjectId)) return
     activateProject(project)
     const target = newestTopLevelSession(await client.listSessions({ projectId: project.id }), project.id)
     if (target) await openSession(target.id)
@@ -436,6 +448,7 @@ export function createController({ client, store, directory, remote: startedRemo
    * `--remote` start refuses (status `noProjectStatus`, `NoProjectError`).
    */
   async function newSession(agentArg?: string, modelArg?: string, options: { temporary?: boolean } = {}): Promise<void> {
+    if (trust.exiting || (!backend.remote && backend.projectOpeningBlocked)) return
     const placement = sessionPlacement({ project: activeProject(store.state), directory, remote: backend.remote, ...(options.temporary ? { temporary: true } : {}) })
     if (!placement) {
       status(noProjectStatus)
@@ -467,6 +480,7 @@ export function createController({ client, store, directory, remote: startedRemo
 
   /** Open the modal picker; keys go to it (components/Composer.tsx) until a row is chosen, a row action commits, or Esc closes it. */
   function openPicker(spec: PickerSpec): void {
+    if (store.state.picker?.description) return
     store.setPicker({
       ...createPicker(spec),
       onSelect: spec.onSelect,
@@ -845,6 +859,10 @@ export function createController({ client, store, directory, remote: startedRemo
     openMcp: () => mcp.open(),
     openBundles: () => bundles.open(),
     openRules: () => rules.open(),
+    projectTrust: (args) => trust.command(
+      activeProject(store.state)?.roots[0] ?? client.directory,
+      args,
+    ),
     openAgents: () => agentsView.open(),
     openSkills: (filter) => skills.open(filter),
     openProjectOverlay: () => openProjectOverlay(),
@@ -1023,7 +1041,7 @@ export function createController({ client, store, directory, remote: startedRemo
   /** Submit text from a named input surface. `auto` preserves programmatic callers. */
   async function submit(value: string, source: "auto" | "message" | "command" = "auto"): Promise<void> {
     const text = value.trim()
-    if (!text) return
+    if (!text || trust.exiting || store.state.picker?.description) return
     try {
       // A relay link is a credential: only `/connect-remote` takes it, nothing else sends it anywhere.
       if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) {
@@ -1046,6 +1064,7 @@ export function createController({ client, store, directory, remote: startedRemo
       // A prompt typed before startup has opened its session belongs to that session; creating one
       // here as well would leave the prompt in a session startup then navigates away from.
       if (!store.state.selected) await backend.starting
+      if (trust.exiting || (!backend.remote && backend.projectOpeningBlocked)) return
       if (store.state.selected?.parent) {
         status(readOnlyStatus)
         return

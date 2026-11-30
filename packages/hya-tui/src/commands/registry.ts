@@ -64,6 +64,7 @@ export interface AppActions {
   /** Open the key and command help overlay (`/help`, `?`; commands/help.ts). */
   openHelp(): void
   /** Switch the session tree's permission mode (app/modes.ts): yolo asks first once per process; no session → applied on creation. */
+  projectTrust(args: readonly string[]): Promise<void>
   requestPermissionMode(mode: string): Promise<void>
   /** Merge `patch` into the TUI preferences file (src/prefs.ts); throws when it cannot be written. */
   savePreferences(patch: Partial<TuiPreferences>): void

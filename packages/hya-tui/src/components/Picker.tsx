@@ -97,7 +97,10 @@ export function Picker() {
                 </>
               }
             >
-              <Show when={!open().contextMenu}>
+              <Show when={open().description}>
+                <text width="100%" wrapMode="word" fg={colors.fg}>{open().description}</text>
+              </Show>
+              <Show when={!open().contextMenu && !open().description}>
               <text height={1} wrapMode="none">
                 <span style={{ fg: colors.muted }}>Filter </span>
                 <span style={{ fg: colors.fg }}>{open().query}</span>

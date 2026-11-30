@@ -49,7 +49,7 @@ test("help rows are grouped in the fixed group order", () => {
   const rows = helpRows(entries)
   const order = rows.map((row) => helpGroups.indexOf(row.group))
   expect(order).toEqual([...order].sort((a, b) => a - b))
-  expect([...new Set(rows.map((row) => row.group))]).toEqual(helpGroups.filter((group) => group !== "Modes"))
+  expect([...new Set(rows.map((row) => row.group))]).toEqual([...helpGroups])
 })
 
 test("picker rows tag keys by group and commands by source; ids are unique", () => {

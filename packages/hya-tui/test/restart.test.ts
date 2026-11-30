@@ -99,6 +99,8 @@ function harness() {
         models: [{ id: "hya/echo", providerId: "hya", modelId: "echo" }],
       }
     },
+    resolveProject: async () => undefined,
+    getProjectTrust: async (path: string) => ({ canonicalPath: path, trust: "all", detectedArtifacts: [] }),
     ensureProjectForPath: async () => ({ project: work, created: false }),
     listProjects: async () => [work],
     listSessions: async () => sessions,
