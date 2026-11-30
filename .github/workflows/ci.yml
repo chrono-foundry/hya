@@ -200,7 +200,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Ensure the pinned rust-toolchain.toml channel is installed once before
       # xtask tests invoke rustc/cargo in parallel.
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - name: install pinned Rust toolchain
+        run: rustc -V && cargo -V
       # hya-app runs executable Bundle sidecars under Bun; without it those
       # tests fail with "Bun must be available".
       - uses: ./.github/actions/setup-bun
