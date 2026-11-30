@@ -320,7 +320,8 @@ async fn remote_registry_cli_lifecycle() {
     bundle(&root, "native", &[matching], "local");
     cli(&["install", "acme/native", "-y"]).await.unwrap();
 
-    let mut cyclic = release(&root, "cyclic", "1.0.0", &["acme/cyclic"], false);
+    let mut cyclic = release(&root, "cyclic", "1.0.0", &[], false);
+    cyclic["requires"] = json!(["acme/cyclic"]);
     bundle(&root, "cyclic", &[cyclic.clone()], "local");
     assert!(
         cli(&["install", "acme/cyclic", "-y"])
