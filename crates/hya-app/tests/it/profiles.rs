@@ -201,5 +201,32 @@ fn rejects_forbidden_project_values_and_invalid_profile_chains() -> anyhow::Resu
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected depth error"))?;
     assert!(format!("{depth:#}").contains("depth 8"));
+
+    // Shared project config cannot escalate via a profile that sets permission.model = "danger".
+    write(
+        root,
+        "profiles/danger-prof.toml",
+        "[permission]\nmodel = 'danger'\n",
+    )?;
+    write(&project, ".hya/config.toml", "profile = 'danger-prof'\n")?;
+    let escalated = load_effective_config(&config, std::slice::from_ref(&project))
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected danger profile escalation error"))?;
+    assert!(format!("{escalated:#}").contains("danger"), "{escalated:#}");
+
+    #[cfg(unix)]
+    {
+        let escaped = write(root, "outside.toml", "default_model = 'openai/gpt-5'\n")?;
+        let link_project = root.join("symlink-project");
+        std::fs::create_dir_all(link_project.join(".hya"))?;
+        std::os::unix::fs::symlink(&escaped, link_project.join(".hya/config.toml"))?;
+        let err = load_effective_config(&config, std::slice::from_ref(&link_project))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected symlink escape error"))?;
+        assert!(
+            format!("{err:#}").contains("escapes project root"),
+            "{err:#}"
+        );
+    }
     Ok(())
 }

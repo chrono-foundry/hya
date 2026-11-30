@@ -53,12 +53,35 @@ pub struct EffectiveConfigReport {
 
 pub(crate) fn read_table(path: &Path) -> anyhow::Result<Option<toml::Table>> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => toml::from_str(&raw)
-            .map(Some)
-            .with_context(|| format!("parse {}", path.display())),
+        Ok(raw) => toml::from_str(&raw).map(Some).map_err(|error| {
+            anyhow::anyhow!(
+                "parse {}: {}",
+                path.display(),
+                super::file::format_toml_error(&error, &raw)
+            )
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
+}
+
+fn ensure_contained_project_config(root: &Path, path: &Path) -> anyhow::Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("canonicalize project root {}", root.display()))?;
+    let canonical_path = path
+        .canonicalize()
+        .with_context(|| format!("canonicalize project config {}", path.display()))?;
+    ensure!(
+        canonical_path.starts_with(&canonical_root),
+        "project config {} escapes project root {}",
+        path.display(),
+        root.display()
+    );
+    Ok(true)
 }
 
 pub(super) fn merge_layer(
@@ -264,6 +287,9 @@ pub(crate) fn load_existing_layers(
     for (filename, local) in [("config.toml", false), ("config.local.toml", true)] {
         for root in registered_roots.iter().rev() {
             let path = root.join(".hya").join(filename);
+            if !ensure_contained_project_config(root, &path)? {
+                continue;
+            }
             if let Some(project) = read_table(&path)? {
                 validate_project(config_file, &project, local)
                     .with_context(|| format!("load {}", path.display()))?;
@@ -292,10 +318,23 @@ pub(crate) fn load_existing_layers(
         }
     }
     let (name, source) = profile_override().unwrap_or(active);
+    let selected_by_shared_project = matches!(source, ConfigSource::ProjectShared(_));
     if let Some(base) = base {
         merge_layer(&mut table, base, &mut provenance, &base_source);
     }
     for (profile, layer) in profile_chain(config_file, &name, true)? {
+        if selected_by_shared_project
+            && layer
+                .get("permission")
+                .and_then(|value| value.get("model"))
+                .and_then(toml::Value::as_str)
+                == Some("danger")
+        {
+            anyhow::bail!(
+                "shared project configuration cannot select profile {:?} because it sets permission.model = \"danger\"",
+                profile.name
+            );
+        }
         merge_layer(
             &mut table,
             layer,

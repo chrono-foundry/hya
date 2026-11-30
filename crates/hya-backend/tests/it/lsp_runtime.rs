@@ -38,11 +38,14 @@ async fn symbols_response(
     )?;
     let mut backend = tokio::process::Command::new(hya_bin())
         .args(["serve", "--bind", "127.0.0.1:0"])
+        .env_remove("HYA_HOME")
         .env("HOME", scratch.0.join("home"))
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_STATE_HOME", scratch.0.join("state"))
         .env("XDG_DATA_HOME", scratch.0.join("data"))
         .env("XDG_CACHE_HOME", scratch.0.join("cache"))
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .current_dir(&project)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -59,6 +62,7 @@ async fn symbols_response(
     })
     .await??;
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()?;
     client

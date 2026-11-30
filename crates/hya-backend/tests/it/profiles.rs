@@ -84,3 +84,34 @@ fn profile_flag_wins_over_environment_at_startup() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn profile_show_redacts_secrets() -> TestResult {
+    let scratch = Scratch::new("profile-redact")?;
+    let config = scratch.0.join("config.toml");
+    let profiles = scratch.0.join("profiles");
+    std::fs::create_dir_all(&profiles)?;
+    let sentinel = "super-secret-profile-token-xyz";
+    std::fs::write(
+        profiles.join("secret.toml"),
+        format!(
+            "[mcp.srv]\nurl = \"https://user:{sentinel}@mcp.example/sse\"\nheaders = {{ Authorization = \"Bearer {sentinel}\" }}\n\n[plugins.p.config]\napi_token = \"{sentinel}\"\n"
+        ),
+    )?;
+    let output = run_bounded(
+        scratch
+            .hya()
+            .arg("--config")
+            .arg(&config)
+            .args(["profile", "show", "secret"]),
+        Duration::from_secs(10),
+    )?;
+    assert_success("profile show secret", &output);
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        !stdout.contains(sentinel),
+        "profile show leaked secret: {stdout}"
+    );
+    assert!(stdout.contains("<redacted>"), "{stdout}");
+    Ok(())
+}

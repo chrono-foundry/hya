@@ -460,8 +460,28 @@ pub(super) fn validate_base_config_shape(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Format a TOML parse error with message and line/column location without
+/// quoting raw source lines that might contain adjacent inline secrets.
+pub(super) fn format_toml_error(error: &toml::de::Error, raw: &str) -> String {
+    if let Some(span) = error.span() {
+        let offset = span.start.min(raw.len());
+        let prefix = &raw[..offset];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix
+            .rfind('\n')
+            .map_or(prefix.chars().count() + 1, |idx| {
+                prefix[idx + 1..].chars().count() + 1
+            });
+        format!("{} (line {line}, column {col})", error.message())
+    } else {
+        error.message().to_owned()
+    }
+}
+
 fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
-    let file: FileConfig = toml::from_str(raw).context("parse hya config.toml")?;
+    let file: FileConfig = toml::from_str(raw).map_err(|error| {
+        anyhow::anyhow!("parse hya config.toml: {}", format_toml_error(&error, raw))
+    })?;
     anyhow::ensure!(
         file.schema_version == Some(CONFIG_SCHEMA_VERSION),
         "config.toml requires schema_version = 3; run `hya-migration run` to migrate"

@@ -88,9 +88,9 @@ precedence over `api_key`. A configured key can be a literal,
    `models-discovered/<provider>.json` under the cache root. Set
    `catalog.discover_local = false` to disable automatic local discovery.
 3. Explicit `models.toml` entries override fields on matching models and can
-   add IDs. Provider `include` and `exclude` globs filter the resulting list.
-   An explicit `cost` sets input, output, and optional cache pricing in USD
-   per million tokens.
+   add IDs. Provider `include` and `exclude` globs filter discovered model
+   rows while keeping explicit `models` entries intact. An explicit `cost`
+   sets input, output, and optional cache pricing in USD per million tokens.
 4. `[roles]` and `[categories]` in `config.toml` select ordered candidates
    from the resulting routes.
 

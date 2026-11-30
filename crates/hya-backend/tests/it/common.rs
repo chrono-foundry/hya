@@ -45,6 +45,8 @@ impl Scratch {
             .env("XDG_DATA_HOME", self.0.join("data"))
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("XDG_CACHE_HOME", self.0.join("cache"))
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
             .env("NO_COLOR", "1")
             .current_dir(&self.0)
             .stdin(Stdio::null());

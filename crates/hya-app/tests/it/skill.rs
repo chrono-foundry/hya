@@ -208,6 +208,8 @@ async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
     let home = tempdir();
     let workdir = tempdir();
     let mut env = EnvVarGuard::new();
+    env.remove("HYA_HOME");
+    env.remove("XDG_CONFIG_HOME");
     env.set("HOME", &home);
 
     let dirs = skill_dirs_for_workdir(&workdir);

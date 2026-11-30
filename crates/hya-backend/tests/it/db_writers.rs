@@ -294,8 +294,12 @@ fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestR
     std::fs::create_dir_all(s.0.0.join("config/hya"))?;
     std::fs::write(
         s.0.0.join("config/hya/config.toml"),
+        "schema_version = 3\ndefault_model = \"stall/m\"\n",
+    )?;
+    std::fs::write(
+        s.0.0.join("config/hya/models.toml"),
         format!(
-            "schema_version = 3\ndefault_model = \"stall/m\"\n\n[providers.stall]\nkind = \"openai-completion\"\nbase_url = \"{provider}\"\napi_key = \"test\"\nmodels = [\"m\"]\n"
+            "schema_version = 1\n\n[providers.stall]\nkind = \"openai-completion\"\nbase_url = \"{provider}\"\napi_key = \"test\"\nmodels = [\"m\"]\n"
         ),
     )?;
     let mut exec = s

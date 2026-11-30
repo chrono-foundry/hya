@@ -208,7 +208,7 @@ pub(super) fn bundles(_: &mut SchemaGenerator) -> Schema {
                 "additionalProperties": false
             }
         },
-        "propertyNames": {"anyOf": [{"const": "builtin"}, {"pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"}]},
+        "propertyNames": {"anyOf": [{"const": "builtin"}, {"pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"}]},
         "additionalProperties": {"type": "object"}
     })
 }
@@ -240,6 +240,7 @@ struct Tui {
     theme: Option<Theme>,
     vim: Option<bool>,
     notifications: Option<bool>,
+    #[schemars(length(min = 1))]
     permission_mode: Option<String>,
     keys: Option<BTreeMap<String, KeyBinding>>,
     presets: Option<BTreeMap<String, TuiPreset>>,

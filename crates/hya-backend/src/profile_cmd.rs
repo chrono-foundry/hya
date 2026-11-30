@@ -33,7 +33,9 @@ pub(crate) fn run(command: ProfileCommand) -> anyhow::Result<()> {
                     println!("# {line}");
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&profile.effective)?);
+            let mut effective = serde_json::to_value(&profile.effective)?;
+            crate::config_cmd::redact_config_json(&mut effective);
+            println!("{}", serde_json::to_string_pretty(&effective)?);
         }
     }
     Ok(())

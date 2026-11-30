@@ -104,25 +104,26 @@ fn write_fake_provider_config(
     base_url: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cfg_dir = scratch.0.join("config/hya");
-    let auth_dir = cfg_dir.join("auth");
-    fs::create_dir_all(&auth_dir)?;
-    let yaml = format!(
-        r#"schema_version = 3
+    fs::create_dir_all(&cfg_dir)?;
+    let config = r#"schema_version = 3
 default_model = "fake/model"
+
+[permission]
+model = "allow"
+rules = []
+"#;
+    let models = format!(
+        r#"schema_version = 1
 
 [providers.fake]
 kind = "openai-compatible"
 base_url = "{base_url}"
 api_key = "test-key"
 models = [{{ id = "model" }}]
-
-[permission]
-model = "allow"
-rules = []
 "#
     );
-    fs::write(cfg_dir.join("config.toml"), yaml)?;
-    fs::write(auth_dir.join("fake.yaml"), "token: test-key\n")?;
+    fs::write(cfg_dir.join("config.toml"), config)?;
+    fs::write(cfg_dir.join("models.toml"), models)?;
     Ok(())
 }
 
@@ -505,8 +506,11 @@ fn bare_and_pure_propagate_to_oauth_and_models_and_login_validates_provider_id()
     fs::create_dir_all(&cfg_dir)?;
     fs::write(
         cfg_dir.join("config.toml"),
-        r#"schema_version = 3
-default_model = "gw/gpt-5"
+        "schema_version = 3\ndefault_model = \"gw/gpt-5\"\n",
+    )?;
+    fs::write(
+        cfg_dir.join("models.toml"),
+        r#"schema_version = 1
 
 [providers.gw]
 kind = "openai"

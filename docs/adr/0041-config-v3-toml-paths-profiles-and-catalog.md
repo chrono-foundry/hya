@@ -27,12 +27,13 @@ metadata and compatibility overrides.
    resolves to the four named subdirectories below. Otherwise each non-empty
    XDG variable contributes its path with `hya` appended. The final tier uses
    non-empty `HOME`. A missing or empty variable contributes no path.
-3. **Layer configuration and report provenance.** Managed policy establishes
-   the allowed providers and models and enforces deny rules. A system policy
-   may live at `/etc/hya/policy.toml`. For ordinary
-   values, precedence is CLI flags, environment, trusted project-local
-   config, trusted project-shared config, active profile, user base config,
+3. **Layer configuration and report provenance.** Precedence for ordinary
+   values is CLI flags, environment, registered project-local config,
+   registered project-shared config, active profile, user base config,
    external bundle config, and built-in defaults, from highest to lowest.
+   `ConfigSource::Policy` (system managed policy at `/etc/hya/policy.toml`) is
+   reserved in the provenance model for a future enterprise-policy phase and
+   is not yet enforced in v3.0.
 4. **Apply a four-layer model catalog.** Combine embedded and synced registry
    metadata, provider discovery, user declarations, and role routing.
 5. **Keep credentials and mutable TUI state in their own roots.** Store

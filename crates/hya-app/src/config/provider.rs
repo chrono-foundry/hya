@@ -456,19 +456,21 @@ pub(super) fn resolve_provider_credential(
                 .map(|oauth| oauth.oauth_type.clone()),
         });
     }
-    let token = provider
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            preset(&provider.id)?.key_env.iter().find_map(|name| {
-                std::env::var(name)
-                    .ok()
-                    .filter(|key| !key.trim().is_empty())
-            })
-        });
+    let token = match provider.api_key.as_deref() {
+        Some(raw) => {
+            let resolved = resolve_secret(raw)?;
+            let trimmed = resolved.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => None,
+    }
+    .or_else(|| {
+        preset(&provider.id)?.key_env.iter().find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+        })
+    });
     Ok(ProviderCredential {
         token,
         account_id: None,
@@ -635,15 +637,11 @@ pub(super) fn resolve_providers_filtered(
                 },
             });
         }
-        let api_key = if resolve_secrets {
-            provider
-                .api_key
-                .as_deref()
-                .map(resolve_secret)
-                .transpose()?
-        } else {
-            provider.api_key.clone()
-        };
+        // Keep inline api_key unresolved here so saved credentials in `auth.json`
+        // take precedence in `resolve_provider_credential` without failing on an
+        // unused `{env:...}` or `{file:...}` reference.
+        let _ = resolve_secrets;
+        let api_key = provider.api_key.clone();
         out.push(ParsedProvider {
             id: id.clone(),
             kind: kind.to_string(),

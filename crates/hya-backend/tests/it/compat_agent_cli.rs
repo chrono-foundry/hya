@@ -28,7 +28,7 @@ fn write_config_with_default_agent(scratch: &Scratch, agent_id: &str) -> TestRes
     std::fs::write(
         dir.join("config.toml"),
         format!(
-            "schema_version = 3\ndefault_model = \"hya/offline\"\nproviders = {{}}\nmcp = {{}}\nplugins = {{}}\ndefault_agent = \"{agent_id}\"\n\n[permission]\nmodel = \"default\"\nrules = []\n"
+            "schema_version = 3\ndefault_model = \"hya/offline\"\nmcp = {{}}\nplugins = {{}}\ndefault_agent = \"{agent_id}\"\n\n[permission]\nmodel = \"default\"\nrules = []\n"
         ),
     )?;
     Ok(())

@@ -303,6 +303,19 @@ impl Plan {
                 Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
                 _ => return Err(invalid(&path, "invalid credential type")),
             };
+            if kind == "api" {
+                let token_missing = match value.get("token") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if token_missing
+                    && let Some(Value::String(access)) = value.remove("access_token")
+                    && !access.trim().is_empty()
+                {
+                    value.insert("token".into(), Value::String(access));
+                }
+            }
             value.insert("type".into(), Value::String(kind));
             let credential: Credential = serde_json::from_value(Value::Object(value))
                 .map_err(|_| invalid(&path, "incomplete or unsupported legacy credential"))?;

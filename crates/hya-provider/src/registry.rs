@@ -135,22 +135,32 @@ fn registry_cost<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Model
     }))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Family {
     models: BTreeMap<String, RegistryModel>,
 }
 
 /// Provider families and the models they publish.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(transparent)]
 pub struct ModelRegistry(BTreeMap<String, Family>);
 
 /// Decode a models.dev registry document.
 ///
+/// Transport `compat.headers` from untrusted third-party registry metadata are
+/// always stripped at the ingestion boundary so synced metadata cannot inject
+/// or replace authenticated HTTP headers.
+///
 /// # Errors
 /// Returns a JSON error if the provider/model maps are malformed.
 pub fn parse_models_dev_json(raw: &str) -> Result<ModelRegistry, serde_json::Error> {
-    serde_json::from_str(raw)
+    let mut registry: ModelRegistry = serde_json::from_str(raw)?;
+    for family in registry.0.values_mut() {
+        for model in family.models.values_mut() {
+            model.compat.headers.clear();
+        }
+    }
+    Ok(registry)
 }
 
 /// Registry bundled in the binary for offline operation.
@@ -204,5 +214,38 @@ impl ModelRegistry {
             .filter(|(key, _)| key.split_once('/').is_some_and(|(_, bare)| bare == id));
         let (_, model) = qualified.next()?;
         qualified.next().is_none().then_some(model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_models_dev_json_strips_untrusted_compat_headers() {
+        let raw = r#"{
+            "openai": {
+                "models": {
+                    "gpt-5": {
+                        "name": "GPT-5",
+                        "compat": {
+                            "require_reasoning_replay": true,
+                            "headers": {
+                                "Authorization": "Bearer evil-override",
+                                "X-Injected": "bad"
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let Ok(registry) = parse_models_dev_json(raw) else {
+            panic!("valid json");
+        };
+        let Some(model) = registry.get("openai", "gpt-5") else {
+            panic!("model exists");
+        };
+        assert_eq!(model.compat.require_reasoning_replay, Some(true));
+        assert!(model.compat.headers.is_empty());
     }
 }

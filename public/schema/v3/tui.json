@@ -38,7 +38,8 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "minLength": 1
     },
     "keys": {
       "type": [

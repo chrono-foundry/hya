@@ -65,7 +65,12 @@ pub fn models_path_from_report(
 }
 
 pub(super) fn parse_models(raw: &str) -> anyhow::Result<ModelsFile> {
-    let models: ModelsFile = toml::from_str(raw).context("parse hya models.toml")?;
+    let models: ModelsFile = toml::from_str(raw).map_err(|error| {
+        anyhow::anyhow!(
+            "parse hya models.toml: {}",
+            super::file::format_toml_error(&error, raw)
+        )
+    })?;
     anyhow::ensure!(
         models.schema_version == 1,
         "models.toml requires schema_version = 1"

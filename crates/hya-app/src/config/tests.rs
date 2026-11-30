@@ -466,7 +466,14 @@ fn model_limits_and_modalities_validate_and_reach_route_capabilities() {
             "{limit}: {err}"
         );
     }
-    assert!(format!("{:#}", parse_providers("[providers.g]\nkind = \"openai\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", modalities = { input = \"image\" } }]\n").unwrap_err()).contains("modalities"));
+    let modalities_err = format!(
+        "{:#}",
+        parse_providers("[providers.g]\nkind = \"openai\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", modalities = { input = \"image\" } }]\n").unwrap_err()
+    );
+    assert!(
+        modalities_err.contains("parse hya models.toml") && modalities_err.contains("sequence"),
+        "{modalities_err}"
+    );
 }
 
 #[test]
@@ -1294,4 +1301,46 @@ fn profile_relative_models_file_resolves_against_declaring_profile() {
     let declarations = provider_declarations().unwrap();
     assert_eq!(declarations.len(), 1);
     assert_eq!(declarations[0].id, "corp");
+}
+
+#[test]
+fn toml_parse_error_never_echoes_adjacent_inline_secret() {
+    let sentinel = "sk-super-secret-sentinel-987654321";
+    let bad = format!(
+        "schema_version = 1\n[providers.gw]\nkind = \"openai\"\nbase_url = \"https://gw.example/v1\"\napi_key = \"{sentinel}\"\nenabled = \"not-a-bool\"\n"
+    );
+    let err = super::models_file::parse_models(&bad).unwrap_err();
+    let rendered = format!("{err:#}");
+    assert!(
+        !rendered.contains(sentinel),
+        "TOML parse error leaked secret: {rendered}"
+    );
+    assert!(rendered.contains("line"), "{rendered}");
+}
+
+#[test]
+fn saved_credential_wins_over_unresolved_inline_api_key() {
+    let home = std::env::temp_dir().join(format!(
+        "hya-saved-cred-win-{}",
+        hya_proto::SessionId::new()
+    ));
+    let mut env = EnvGuard::with_home(&home, &home);
+    env.set("XDG_DATA_HOME", home.join("data"));
+    env.remove("MISSING_OLD_API_KEY_SENTINEL");
+    crate::auth::save_credential_in(
+        &crate::auth::auth_dir().unwrap(),
+        "gw",
+        &crate::auth::AuthCredential::Api {
+            token: "saved-token".into(),
+        },
+    )
+    .unwrap();
+    let models = super::models_file::parse_models(
+        "schema_version = 1\n[providers.gw]\nkind = \"openai\"\nbase_url = \"https://gw.example/v1\"\napi_key = \"{env:MISSING_OLD_API_KEY_SENTINEL}\"\nmodels = [\"m1\"]\n",
+    )
+    .unwrap();
+    let parsed = super::provider::resolve_providers_filtered(&models, None, None, true).unwrap();
+    let cred = super::provider::resolve_provider_credential(&parsed[0]).unwrap();
+    assert_eq!(cred.token.as_deref(), Some("saved-token"));
+    let _ = std::fs::remove_dir_all(&home);
 }

@@ -214,8 +214,7 @@ fn source_label(source: &ConfigSource) -> String {
     }
 }
 
-fn show(report: EffectiveConfigReport, sources: bool, json: bool) -> anyhow::Result<()> {
-    let mut effective = serde_json::to_value(report.table)?;
+pub(crate) fn redact_config_json(effective: &mut Value) {
     if let Some(bundles) = effective.get_mut("bundles").and_then(Value::as_object_mut) {
         for (id, settings) in bundles {
             if id != "builtin" {
@@ -230,7 +229,12 @@ fn show(report: EffectiveConfigReport, sources: bool, json: bool) -> anyhow::Res
             }
         }
     }
-    redact(&mut effective, false);
+    redact(effective, false);
+}
+
+fn show(report: EffectiveConfigReport, sources: bool, json: bool) -> anyhow::Result<()> {
+    let mut effective = serde_json::to_value(report.table)?;
+    redact_config_json(&mut effective);
     let provenance = report
         .provenance
         .into_iter()

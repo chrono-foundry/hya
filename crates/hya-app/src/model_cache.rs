@@ -186,31 +186,47 @@ async fn load_registry(
     ttl: Duration,
     force: bool,
 ) -> anyhow::Result<ModelRegistry> {
+    let cached_registry = match tokio::fs::read_to_string(path).await {
+        Ok(raw) => parse_models_dev_json(&raw).ok(),
+        Err(_) => None,
+    };
     if !force
+        && let Some(registry) = &cached_registry
         && let Ok(metadata) = tokio::fs::metadata(path).await
         && let Ok(age) = metadata.modified()?.elapsed()
         && age < ttl
-        && let Ok(raw) = tokio::fs::read_to_string(path).await
-        && let Ok(registry) = parse_models_dev_json(&raw)
     {
-        return Ok(registry);
+        return Ok(registry.clone());
     }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024,
-            "models.dev registry exceeds 32 MiB"
-        );
-        bytes.extend_from_slice(&chunk);
+    let fetch_result = async {
+        let mut response = client.get(url).send().await?.error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(
+                bytes.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024,
+                "models.dev registry exceeds 32 MiB"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let raw = String::from_utf8(bytes)?;
+        let registry = parse_models_dev_json(&raw)?;
+        Ok::<_, anyhow::Error>((raw, registry))
     }
-    let raw = String::from_utf8(bytes)?;
-    let registry = parse_models_dev_json(&raw)?;
+    .await;
+    let (raw, registry) = match fetch_result {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            if let Some(stale) = cached_registry {
+                return Ok(stale);
+            }
+            return Err(error);
+        }
+    };
     let path = path.to_owned();
     match tokio::task::spawn_blocking(move || write_json(&path, &raw)).await? {
         Ok(()) => {}
