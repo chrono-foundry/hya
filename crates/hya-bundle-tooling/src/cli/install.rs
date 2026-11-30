@@ -242,7 +242,7 @@ pub(super) fn action_label(action: &BundleInstallAction) -> String {
 
 /// Ask `question` on stderr and read one answer line from stdin. Only `y` or
 /// `yes` (any case) proceeds; anything else, including closed stdin, cancels.
-fn confirm(summary: &str, verb: &str, yes: bool) -> anyhow::Result<()> {
+pub(crate) fn confirm(summary: &str, verb: &str, yes: bool) -> anyhow::Result<()> {
     confirm_from(
         summary,
         verb,

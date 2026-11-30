@@ -5,6 +5,7 @@ mod config;
 mod mirror;
 mod resolve;
 mod schema;
+pub mod source_build;
 
 pub use client::{RegistryClient, VerifiedArchive};
 pub use config::{OFFICIAL_REGISTRY_URL, RegistryConfig, RegistryEntry};
@@ -51,3 +52,5 @@ fn atomic_json(path: &std::path::Path, data: &impl serde::Serialize) -> anyhow::
     file.persist(path)?;
     Ok(())
 }
+
+pub(crate) use resolve::{SelectedBundle, resolve_selected};

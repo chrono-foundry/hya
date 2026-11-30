@@ -280,8 +280,9 @@ self-check flow as a local package. Registry installs resolve transitive
 | `hya bundle registry refresh [NAME]` | Fetch or revalidate the selected index, or all configured indexes when omitted. |
 | `hya bundle search <QUERY> [--remote] [--installed] [--registry <NAME>]` | Search local metadata by default. A remote selector searches index IDs, summaries, tags, and capabilities and prints `NAME VERSION RUNTIME TRUST INSTALLED REGISTRY`. `--installed` filters to installed user or project bundles. |
 | `hya bundle info <TARGET> [--registry <NAME>]` | Inspect a local package or catalog entry, then look up a missing qualified ID remotely. An explicit registry selects the remote manifest and prints its v1 JSON. |
-| `hya bundle install <publisher/name[@version]> [--registry <NAME>] [--user\|--project] [--overwrite] [-y]` | Resolve a bundle ID, optionally pinned to an exact SemVer, then verify and install its closure. |
+| `hya bundle install <publisher/name[@version]> [--registry <NAME>] [--user\|--project] [--overwrite] [--from-source] [--auto-toolchain] [-y]` | Resolve a bundle ID, optionally pinned to an exact SemVer, then verify and install its closure. |
 | `hya bundle install --profile <NAME> [--registry <NAME>] [--user\|--project] [--overwrite] [-y]` | Resolve and install a named profile. Choose one install source from a positional target, `--profile`, or `--claude`. |
+| `hya bundle install 'git:<url>[?subdir=<path>]#<ref>' [--registry <NAME>] [--auto-toolchain] [--user\|--project] [--overwrite] [-y]` | Build and install a native bundle from the Git commit resolved by the ref. |
 | `hya bundle upgrade [BUNDLE_ID \| --all] [--registry <NAME>] [-y]` | Check installed user bundles for newer compatible releases and install their closures. |
 | `hya bundle mirror --profile <NAME> --target <TRIPLE> [--abi-digest <HEX>] --out <DIR> [--registry <NAME>]` | Export a profile and its dependency closure from its source registry. The ABI digest defaults to the running host's digest. Use an absent or empty output directory. |
 
@@ -317,6 +318,36 @@ hya bundle install --profile default -y
 hya bundle mirror --profile default --target x86_64-unknown-linux-gnu --out ./offline
 hya bundle install --profile default --registry "file://$PWD/offline" -y
 ```
+
+### Build a native bundle from source
+
+Use `--from-source` to allow a source build when a registry release has a
+pinned recipe and no compatible prebuilt archive. A Git target always builds
+from source. It accepts an HTTPS or local `file://` URL, a Git ref after
+`#`, and an optional `?subdir=<path>` relative to the checkout. Put
+`bundle.yaml` in that directory and specify its native library under
+`runtime.library`. The Cargo manifest defaults to `Cargo.toml` alongside it,
+or follows the relative `runtime.crate_dir` or registry recipe.
+
+```sh
+hya bundle install example/native@1.2.3 --from-source --auto-toolchain
+hya bundle install "git:file://$PWD/my-bundle?subdir=bundles/native#v1.2.3" -y
+```
+
+Before Cargo runs, Hya prints the resolved commit, target, and exact
+`rustc -V` string and asks for confirmation. Cargo build scripts can execute
+code as your user. For automation, `-y` (`--yes`) supplies consent. Use
+`--auto-toolchain` to install and select the pinned compiler with Rustup.
+Hya checks the resolved Cargo lock against `Cargo.lock.abi` and verifies the
+compiled library's exported ABI digest before installing it at local trust.
+
+Hya caches extracted SDKs under `$XDG_CACHE_HOME/hya/abi-sdk/<digest>/` and
+Cargo artifacts under `$XDG_CACHE_HOME/hya/native-build-target/<digest>/`
+(default `$HOME/.cache/hya/`). Set `HYA_ABI_SDK_DIR` to an extracted SDK or
+`HYA_ABI_SDK_ARCHIVE` to a local SDK archive path or `file://` URL.
+The extracted directory takes precedence over the cache, which takes
+precedence over the archive override and registry download.
+`HYA_NATIVE_BUILD_TARGET_DIR` overrides the Cargo target directory.
 
 Use a detached Sigstore bundle to install an official release that requests
 `tool_plane: full`.

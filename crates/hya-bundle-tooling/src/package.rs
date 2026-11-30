@@ -293,6 +293,22 @@ impl Drop for StagedPackage {
 /// Returns a typed preparation error when the source is invalid, or
 /// [`BundleError::Io`] when the archive cannot be encoded.
 pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleError> {
+    write_public_package_for_abi(
+        source,
+        TARGET_TRIPLE,
+        ABI_VERSION_V2,
+        &abi_digest_v2_hex(),
+        RUSTC_VERSION,
+    )
+}
+
+pub(crate) fn write_public_package_for_abi(
+    source: &BundleSource,
+    target: &str,
+    abi_version: u32,
+    abi_digest: &str,
+    rustc: &str,
+) -> Result<Vec<u8>, BundleError> {
     let (prepared, closure) = package_closure_with_prepared(source)?;
     let [bundle] = prepared.bundles() else {
         return Err(BundleError::NonCanonicalPreparedCatalog);
@@ -307,10 +323,10 @@ pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleErro
             .find(|resource| resource.source_path == library)
             .ok_or(BundleError::NonCanonicalPreparedCatalog)?;
         prepared.with_native_artifact(PreparedNativeArtifact {
-            target: TARGET_TRIPLE.to_owned(),
-            abi_version: ABI_VERSION_V2,
-            abi_digest: abi_digest_v2_hex(),
-            rustc: RUSTC_VERSION.to_owned(),
+            target: target.to_owned(),
+            abi_version,
+            abi_digest: abi_digest.to_owned(),
+            rustc: rustc.to_owned(),
             library_sha256: resource.digest.clone(),
         })?
     } else {

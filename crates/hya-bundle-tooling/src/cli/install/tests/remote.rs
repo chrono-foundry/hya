@@ -397,3 +397,194 @@ async fn remote_registry_cli_lifecycle() {
     .unwrap();
     assert!(records().await.iter().any(|r| r.bundle_id == "acme/top"));
 }
+
+#[tokio::test]
+async fn native_registry_and_git_source_builds_use_the_released_sdk() {
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "HYA_TEST_NATIVE_SOURCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let sdk = scratch.path().join("sdk");
+        let generated = Command::new(env!("CARGO"))
+            .current_dir(workspace)
+            .args([
+                "run",
+                "--locked",
+                "--offline",
+                "-p",
+                "xtask",
+                "--",
+                "package-abi-sdk",
+                "--out",
+            ])
+            .arg(&sdk)
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let archive = sdk
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "gz"))
+            .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli::install::tests::remote::native_registry_and_git_source_builds_use_the_released_sdk", "--nocapture"])
+            .current_dir(scratch.path())
+            .env(CHILD, "1")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("RUSTUP_TOOLCHAIN", hya_runtime_abi::RUSTC_VERSION.split_whitespace().nth(1).unwrap())
+            .env("HYA_ABI_SDK_ARCHIVE", archive)
+            .env_remove("HYA_ABI_SDK_DIR")
+            .env("HYA_NATIVE_BUILD_TARGET_DIR", scratch.path().join("target"))
+            .env("HYA_BUILTIN_BUNDLES", "bare")
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("XDG_DATA_HOME", scratch.path().join("data"))
+            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+            .stdin(Stdio::null())
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let cwd = std::env::current_dir().unwrap();
+    let repo = cwd.join("repo");
+    let registry = cwd.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry_url = format!("http://{}", listener.local_addr().unwrap());
+    let registry_root = registry.clone();
+    let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        serve_file(registry_root.clone(), Arc::default(), uri, headers)
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    cli(&["registry", "add", "source-fixture", &registry_url])
+        .await
+        .unwrap();
+    let git_url = reqwest::Url::from_directory_path(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    write(
+        &repo.join("Cargo.toml"),
+        r#"
+[package]
+name = "source_fixture"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hya-runtime-abi = "=0.0.0"
+"#,
+    );
+    write(
+        &repo.join("src/lib.rs"),
+        "hya_runtime_abi::export_native_bundle_v2!(|_ctx, _out| { Ok::<(), String>(()) });",
+    );
+    let identity = |name: &str| {
+        format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: 1.0.0 }}\nruntime: {{ kind: native, abi_version: 2, library: libfixture.so }}\n"
+        )
+    };
+    write(&repo.join("bundle.yaml"), identity("source-fixture"));
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "source fixture",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    bundle(
+        &registry,
+        "source-fixture",
+        &[json!({
+            "version": "1.0.0", "published_at": "2026-01-01T00:00:00Z", "requires": [],
+            "runtime_kind": "native", "artifacts": [],
+            "source": { "git_url": git_url.as_str(), "commit": commit, "crate_dir": ".", "abi_version": 2 }
+        })],
+        "local",
+    );
+    let args = [
+        "install",
+        "acme/source-fixture",
+        "--registry",
+        "source-fixture",
+        "--from-source",
+    ];
+    let refused = cli(&args).await.unwrap_err().to_string();
+    assert!(refused.contains("require -y"), "{refused}");
+    assert!(!cwd.join("target").exists());
+    cli(&[args.as_slice(), &["-y"]].concat()).await.unwrap();
+
+    write(&repo.join("bundle.yaml"), identity("direct-fixture"));
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "direct fixture",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let spec = format!("git:{git_url}#{commit}");
+    cli(&[
+        "install",
+        &spec,
+        "--registry",
+        "source-fixture",
+        "--auto-toolchain",
+        "-y",
+    ])
+    .await
+    .unwrap();
+
+    let registry = crate::admin::existing_registry().await.unwrap().unwrap();
+    let installed = registry.snapshot_with_catalogs().await.unwrap().bundles;
+    assert_eq!(installed.len(), 2);
+    for loaded in installed {
+        assert_eq!(loaded.trust_tier, TrustTier::Local);
+        let artifact = loaded.prepared.bundles()[0]
+            .runtime()
+            .unwrap()
+            .native_artifact
+            .as_ref()
+            .unwrap();
+        assert_eq!(artifact.abi_digest, hya_runtime_abi::abi_digest_v2_hex());
+        assert_eq!(artifact.target, hya_runtime_abi::TARGET_TRIPLE);
+    }
+    server.abort();
+}

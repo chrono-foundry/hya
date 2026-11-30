@@ -10,7 +10,8 @@ use semver::Version;
 use super::{FindBackend, Scope, bundle_admin, install::install_inspected, project_dir};
 use crate::registry::{
     ArtifactTarget, BundleSpec, RegistryConfig, RegistryEntry, RegistryError, ResolvedBundle,
-    find_bundle, find_profile, resolve, select,
+    find_bundle, find_profile, resolve, resolve_selected, select,
+    source_build::{self, BuildOptions},
 };
 
 /// Manage named static registries.
@@ -147,10 +148,60 @@ pub(super) struct InstallOptions<'a> {
     pub(super) find_backend: &'a FindBackend,
 }
 
+pub(super) async fn install_git(
+    git: &str,
+    registry: Option<&str>,
+    auto_toolchain: bool,
+    options: &InstallOptions<'_>,
+) -> anyhow::Result<()> {
+    let target = ArtifactTarget::current()?;
+    let recipe = source_build::git_recipe(git, target.abi_version)?;
+    let clients = RegistryConfig::load()?.clients(registry)?;
+    let bytes = source_build::build(
+        &recipe,
+        &clients,
+        &build_options(&target, auto_toolchain, options),
+    )
+    .await?;
+    install_source(&bytes, options).await
+}
+
+fn build_options<'a>(
+    target: &'a ArtifactTarget,
+    auto_toolchain: bool,
+    options: &InstallOptions<'_>,
+) -> BuildOptions<'a> {
+    BuildOptions {
+        target,
+        rustc: hya_runtime_abi::RUSTC_VERSION,
+        yes: options.yes,
+        auto_toolchain,
+        abi_sdk_override: None,
+    }
+}
+
+async fn install_source(bytes: &[u8], options: &InstallOptions<'_>) -> anyhow::Result<()> {
+    let staged = tempfile::tempdir()?;
+    let path = staged.path().join("source.hyabundle");
+    std::fs::write(&path, bytes)?;
+    let public = bundle_admin::inspect_installable(&path)?;
+    install_inspected(
+        public,
+        None,
+        options.policy,
+        options.scope,
+        options.yes,
+        options.db,
+        options.find_backend,
+    )
+    .await
+}
+
 pub(super) async fn install(
     spec: Option<BundleSpec>,
     profile: Option<&str>,
     registry: Option<&str>,
+    (from_source, auto_toolchain): (bool, bool),
     options: &InstallOptions<'_>,
 ) -> anyhow::Result<()> {
     let mut clients = RegistryConfig::load()?.clients(registry)?;
@@ -171,12 +222,34 @@ pub(super) async fn install(
     } else {
         BTreeMap::new()
     };
-    install_resolved(
-        resolve(&clients, &roots, &ArtifactTarget::current()?).await?,
-        &installed,
-        options,
-    )
-    .await
+    let target = ArtifactTarget::current()?;
+    let bundles = resolve_selected(&clients, &roots, &target, from_source)
+        .await
+        .map_err(|error| {
+            if let Some(RegistryError::NoMatchingNativeArtifact {
+                bundle_id,
+                version,
+                has_source_recipe: true,
+                ..
+            }) = error.downcast_ref()
+            {
+                let hint =
+                    format!("{error}; try hya bundle install {bundle_id}@{version} --from-source");
+                return error.context(hint);
+            }
+            error
+        })?;
+    for bundle in bundles {
+        if bundle.artifact.is_some() {
+            install_resolved(vec![bundle.into_prebuilt()?], &installed, options).await?;
+        } else {
+            let bytes = bundle
+                .build_source(&build_options(&target, auto_toolchain, options))
+                .await?;
+            install_source(&bytes, options).await?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn upgrade(

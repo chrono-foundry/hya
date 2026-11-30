@@ -102,6 +102,26 @@ pub struct ResolvedBundle {
     pub artifact: RegistryArtifact,
 }
 
+pub(crate) struct SelectedBundle {
+    pub registry: RegistryClient,
+    pub manifest: RegistryBundleManifest,
+    pub version: RegistryBundleVersion,
+    pub artifact: Option<RegistryArtifact>,
+}
+
+impl SelectedBundle {
+    pub(crate) fn into_prebuilt(self) -> anyhow::Result<ResolvedBundle> {
+        Ok(ResolvedBundle {
+            registry: self.registry,
+            manifest: self.manifest,
+            version: self.version,
+            artifact: self
+                .artifact
+                .context("expected a resolved prebuilt artifact")?,
+        })
+    }
+}
+
 impl ResolvedBundle {
     /// Check the prepared archive identity against the resolved release.
     ///
@@ -263,6 +283,33 @@ pub fn select(
     )
 }
 
+pub(super) fn select_for_install(
+    manifest: &RegistryBundleManifest,
+    pin: Option<&Version>,
+    target: &ArtifactTarget,
+    from_source: bool,
+) -> anyhow::Result<(RegistryBundleVersion, Option<RegistryArtifact>)> {
+    match select(manifest, pin, target) {
+        Ok((version, artifact)) => Ok((version, Some(artifact))),
+        Err(error) => {
+            if from_source
+                && let Some(RegistryError::NoMatchingNativeArtifact {
+                    version,
+                    has_source_recipe: true,
+                    ..
+                }) = error.downcast_ref()
+                && let Some(release) = manifest
+                    .versions
+                    .iter()
+                    .find(|release| &release.version == version)
+            {
+                return Ok((release.clone(), None));
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Resolve specs and their transitive requirements, with dependencies first.
 ///
 /// Registry priority follows input order. Exact pins on roots and dependencies
@@ -275,6 +322,19 @@ pub async fn resolve(
     roots: &[BundleSpec],
     target: &ArtifactTarget,
 ) -> anyhow::Result<Vec<ResolvedBundle>> {
+    resolve_selected(clients, roots, target, false)
+        .await?
+        .into_iter()
+        .map(SelectedBundle::into_prebuilt)
+        .collect()
+}
+
+pub(crate) async fn resolve_selected(
+    clients: &[RegistryClient],
+    roots: &[BundleSpec],
+    target: &ArtifactTarget,
+    from_source: bool,
+) -> anyhow::Result<Vec<SelectedBundle>> {
     let mut root_pins = BTreeMap::new();
     for root in roots {
         pin(&mut root_pins, root)?;
@@ -282,6 +342,7 @@ pub async fn resolve(
     let mut resolver = Resolver {
         clients,
         target,
+        from_source,
         pins: root_pins.clone(),
         observed_pins: BTreeMap::new(),
         manifests: BTreeMap::new(),
@@ -315,11 +376,12 @@ pub async fn resolve(
 struct Resolver<'a> {
     clients: &'a [RegistryClient],
     target: &'a ArtifactTarget,
+    from_source: bool,
     pins: BTreeMap<String, Version>,
     observed_pins: BTreeMap<String, Version>,
     manifests: BTreeMap<String, (RegistryClient, RegistryBundleManifest)>,
     nodes: BTreeMap<String, bool>,
-    result: Vec<ResolvedBundle>,
+    result: Vec<SelectedBundle>,
 }
 
 fn pin(pins: &mut BTreeMap<String, Version>, spec: &BundleSpec) -> anyhow::Result<()> {
@@ -350,10 +412,11 @@ impl Resolver<'_> {
                     entry.insert(find_bundle(self.clients, id).await?)
                 }
             };
-            let (version, artifact) = select(
+            let (version, artifact) = select_for_install(
                 manifest,
                 self.observed_pins.get(id).or_else(|| self.pins.get(id)),
                 self.target,
+                self.from_source,
             )?;
             let dependencies = version
                 .requires
@@ -369,7 +432,7 @@ impl Resolver<'_> {
                 self.visit(&dependency.id).await?;
             }
             self.nodes.insert(id.into(), true);
-            self.result.push(ResolvedBundle {
+            self.result.push(SelectedBundle {
                 registry,
                 manifest,
                 version,

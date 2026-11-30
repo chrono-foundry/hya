@@ -11,7 +11,7 @@ use hya_app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolic
 use crate::admin as bundle_admin;
 
 mod claude;
-mod install;
+pub(crate) mod install;
 mod inventory;
 mod registry;
 pub use registry::RegistryCommand;
@@ -83,7 +83,7 @@ pub enum BundleCommand {
     /// Install a bundle package or a Claude Code plugin source. Asks for
     /// confirmation unless `-y` is given.
     Install {
-        /// Local package path or registry bundle ID, optionally pinned with @version.
+        /// Local package, registry bundle ID with optional @version, or git:<url>#<ref>.
         #[arg(value_name = "TARGET", conflicts_with_all = ["claude", "profile"])]
         package: Option<PathBuf>,
         /// Claude Code plugin source: a local directory or
@@ -96,6 +96,12 @@ pub enum BundleCommand {
         /// Registry name or direct file:// mirror URL.
         #[arg(long)]
         registry: Option<String>,
+        /// Build native bundles from their pinned source when no prebuilt archive matches.
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        from_source: bool,
+        /// Install and select the exact Rust toolchain for a native source build.
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        auto_toolchain: bool,
         /// Detached Sigstore bundle JSON for a user-scope package install.
         #[arg(
             long,
@@ -331,10 +337,28 @@ async fn run_inner(
             profile,
             registry,
             sigstore,
+            from_source,
+            auto_toolchain,
             overwrite,
             scope,
             yes,
         } => {
+            let install = registry::InstallOptions {
+                policy: policy(overwrite),
+                scope: scope.target(),
+                yes,
+                db: &db,
+                find_backend,
+            };
+            if let Some(git) = package
+                .as_deref()
+                .and_then(Path::to_str)
+                .filter(|value| value.starts_with("git:"))
+            {
+                anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
+                return registry::install_git(git, registry.as_deref(), auto_toolchain, &install)
+                    .await;
+            }
             let remote = package
                 .as_deref()
                 .and_then(Path::to_str)
@@ -349,21 +373,19 @@ async fn run_inner(
                     profile.is_some() || remote.is_some(),
                     "expected a bundle ID or --profile"
                 );
-                let install = registry::InstallOptions {
-                    policy: policy(overwrite),
-                    scope: scope.target(),
-                    yes,
-                    db: &db,
-                    find_backend,
-                };
                 return registry::install(
                     remote,
                     profile.as_deref(),
                     registry.as_deref(),
+                    (from_source, auto_toolchain),
                     &install,
                 )
                 .await;
             }
+            anyhow::ensure!(
+                !from_source && !auto_toolchain,
+                "source build flags require a registry or Git source"
+            );
             install_dispatch(
                 InstallInput {
                     package,

@@ -1,0 +1,712 @@
+//! Compile a pinned native bundle against the released ABI SDK.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{Cursor, IsTerminal as _},
+    path::{Component, Path, PathBuf},
+    process::{Command, Output},
+};
+
+use anyhow::{Context as _, ensure};
+use hya_bundle::BundleSource;
+use reqwest::Url;
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+
+use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, digest};
+
+const CRATES: [&str; 4] = ["hya-proto", "hya-provider", "hya-runtime-abi", "hya-tool"];
+
+/// User consent and SDK selection for one native build.
+pub struct BuildOptions<'a> {
+    /// Expected host target and ABI.
+    pub target: &'a ArtifactTarget,
+    /// Exact host compiler identity.
+    pub rustc: &'a str,
+    /// Run without prompting.
+    pub yes: bool,
+    /// Install and select the pinned Rust toolchain.
+    pub auto_toolchain: bool,
+    /// Use this extracted SDK ahead of the environment and cache.
+    pub abi_sdk_override: Option<PathBuf>,
+}
+
+/// Parse a direct Git source specification.
+///
+/// # Errors
+/// The URL, ref, or optional subdirectory is malformed.
+pub fn git_recipe(spec: &str, abi_version: u32) -> anyhow::Result<RegistrySourceRecipe> {
+    let mut url = Url::parse(
+        spec.strip_prefix("git:")
+            .context("expected git:<url>#<ref>")?,
+    )?;
+    let reference = url
+        .fragment()
+        .filter(|value| !value.is_empty())
+        .context("Git source requires #<ref>")?
+        .to_owned();
+    let mut query = url.query_pairs();
+    let subdir = match query.next() {
+        Some((key, value)) if key == "subdir" && !value.is_empty() && query.next().is_none() => {
+            Some(value.into_owned())
+        }
+        None => None,
+        _ => anyhow::bail!("Git source accepts only ?subdir=<path>"),
+    };
+    url.set_fragment(None);
+    url.set_query(None);
+    Ok(RegistrySourceRecipe {
+        git_url: url.into(),
+        commit: reference,
+        subdir,
+        crate_dir: String::new(),
+        abi_version,
+        compatible_abi_sdk: None,
+    })
+}
+
+/// Build a native package from a Git source and verify its exported ABI.
+///
+/// # Errors
+/// Consent, SDK acquisition, toolchain or ABI verification, Git, build, or packaging fails.
+pub async fn build(
+    recipe: &RegistrySourceRecipe,
+    registries: &[RegistryClient],
+    options: &BuildOptions<'_>,
+) -> anyhow::Result<Vec<u8>> {
+    let target = options.target;
+    ensure!(
+        recipe.abi_version == target.abi_version,
+        "source recipe requires ABI version {}",
+        recipe.abi_version
+    );
+    let expected_digest = digest(&target.abi_digest)?;
+    super::segment(&target.target)?;
+    let url = Url::parse(&recipe.git_url)?;
+    super::config::validate_url(&url)?;
+    ensure!(
+        matches!(url.scheme(), "https" | "file"),
+        "Git source must use https:// or file://"
+    );
+    ensure!(
+        !recipe.commit.is_empty()
+            && !recipe.commit.starts_with('-')
+            && !recipe.commit.contains(':'),
+        "invalid Git ref"
+    );
+
+    let checkout = tempfile::tempdir()?;
+    let root = checkout.path().join("source");
+    fs::create_dir(&root)?;
+    let root = root.canonicalize()?;
+    let git = |args: &[&str]| {
+        checked(
+            Command::new("git")
+                .current_dir(&root)
+                .env("GIT_DIR", checkout.path().join("git"))
+                .env("GIT_WORK_TREE", &root)
+                .args(args),
+            "git",
+        )
+    };
+    git(&["init", "--quiet"])?;
+    git(&[
+        "fetch",
+        "--quiet",
+        "--depth=1",
+        "--no-tags",
+        "--",
+        &recipe.git_url,
+        &recipe.commit,
+    ])?;
+    let commit = String::from_utf8(git(&["rev-parse", "FETCH_HEAD^{commit}"])?.stdout)?;
+    if matches!(recipe.commit.len(), 40 | 64)
+        && recipe.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        ensure!(
+            commit.trim().eq_ignore_ascii_case(&recipe.commit),
+            "fetched Git commit does not match the pinned recipe"
+        );
+    }
+    let summary = format!(
+        "Build {}@{} for {} with {} (Cargo may execute build scripts).\n",
+        recipe.git_url,
+        commit.trim(),
+        target.target,
+        options.rustc
+    );
+    if options.yes {
+        eprint!("{summary}");
+    } else {
+        ensure!(
+            std::io::stdin().is_terminal(),
+            "{summary}source builds require -y with non-interactive stdin"
+        );
+        crate::cli::install::confirm(&summary, "build", false)?;
+    }
+
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .context("set XDG_CACHE_HOME or HOME to locate the native build cache")?
+        .join("hya");
+    let toolchain = options
+        .rustc
+        .split_whitespace()
+        .nth(1)
+        .context("missing Rust toolchain version")?;
+    if options.auto_toolchain
+        && !Command::new("rustup")
+            .args(["which", "--toolchain", toolchain, "rustc"])
+            .output()
+            .context("locate pinned Rust toolchain")?
+            .status
+            .success()
+    {
+        checked(
+            Command::new("rustup").args([
+                "toolchain",
+                "install",
+                toolchain,
+                "--profile",
+                "minimal",
+            ]),
+            "install pinned Rust toolchain",
+        )?;
+    }
+    let tool = |name: &str| {
+        if options.auto_toolchain {
+            let mut cmd = Command::new("rustup");
+            cmd.args(["run", toolchain, name]);
+            cmd
+        } else {
+            Command::new(name)
+        }
+    };
+    let actual = tool("rustc").arg("-V").output().context("run rustc -V")?;
+    let actual_version = String::from_utf8_lossy(&actual.stdout);
+    ensure!(
+        actual.status.success() && actual_version.trim() == options.rustc,
+        "expected {}, got {}; run rustup toolchain install {toolchain} and select it, or pass --auto-toolchain",
+        options.rustc,
+        actual_version.trim()
+    );
+
+    let mut sdk = sdk_path(recipe, registries, options, &cache).await?;
+    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
+    if fs::read(sdk.join("Cargo.lock")).ok().as_ref() != Some(&sdk_lock) {
+        let copy = checkout.path().join("sdk");
+        checked(
+            Command::new("cp").arg("-R").arg(&sdk).arg(&copy),
+            "copy SDK into the build directory",
+        )?;
+        fs::write(copy.join("Cargo.lock"), &sdk_lock)?;
+        sdk = copy.canonicalize()?;
+    }
+
+    git(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "checkout",
+        "--quiet",
+        "--detach",
+        "FETCH_HEAD",
+    ])?;
+    let bundle = if let Some(subdir) = &recipe.subdir {
+        inside(&root, subdir)?
+    } else {
+        root.clone()
+    };
+    let doc: Manifest = serde_norway::from_slice(&fs::read(inside(&bundle, "bundle.yaml")?)?)?;
+    let runtime = doc.runtime;
+    ensure!(
+        runtime.kind == "native" && runtime.abi_version == target.abi_version,
+        "expected native ABI {} in bundle.yaml",
+        target.abi_version
+    );
+    let crate_dir = if recipe.crate_dir.is_empty() {
+        runtime.crate_dir.as_deref().unwrap_or(".")
+    } else {
+        &recipe.crate_dir
+    };
+    let manifest = inside(&bundle, &format!("{crate_dir}/Cargo.toml"))?;
+    let source = BundleSource::read_directory(&bundle)?;
+    let build_cache = std::env::var_os("HYA_NATIVE_BUILD_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cache.join("native-build-target").join(&target.abi_digest));
+    fs::create_dir_all(&build_cache)?;
+    let build_cache = build_cache.canonicalize()?;
+    let build_lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(build_cache.join(".hya-source-build.lock"))?;
+    build_lock
+        .try_lock()
+        .context("another build is using this native build cache")?;
+    let sysroot = checked(
+        tool("rustc").args(["--print", "sysroot"]),
+        "locate pinned Rust compiler",
+    )?;
+    let compiler = Path::new(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
+    let mut patches = Vec::new();
+    for name in CRATES {
+        let path = sdk.join("crates").join(name);
+        let value = toml::Value::String(path.to_str().context("SDK path must be UTF-8")?.into());
+        patches.extend([
+            "--config".into(),
+            format!("patch.crates-io.{name}.path={value}"),
+        ]);
+    }
+    let cargo = || {
+        let mut command = tool("cargo");
+        command
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &build_cache)
+            .env("RUSTC", &compiler)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .args(&patches);
+        command
+    };
+
+    let locate = checked(
+        cargo()
+            .args([
+                "locate-project",
+                "--workspace",
+                "--message-format",
+                "plain",
+                "--manifest-path",
+            ])
+            .arg(&manifest),
+        "locate bundle Cargo workspace",
+    )?;
+    let workspace = PathBuf::from(String::from_utf8(locate.stdout)?.trim()).canonicalize()?;
+    ensure!(
+        workspace.starts_with(&root),
+        "bundle Cargo workspace is outside the Git checkout"
+    );
+    let lock = workspace.with_file_name("Cargo.lock");
+    fs::write(&lock, &sdk_lock)?;
+    checked(
+        cargo()
+            .args(["metadata", "--format-version", "1", "--filter-platform"])
+            .arg(&target.target)
+            .arg("--manifest-path")
+            .arg(&manifest),
+        "resolve source dependencies",
+    )?;
+    check_lock(&sdk_lock, &fs::read(&lock)?)?;
+
+    let tree = |command: &mut Command, manifest: &Path| {
+        checked(
+            command
+                .args([
+                    "tree", "--locked", "--edges", "normal", "--prefix", "none", "--format",
+                    "{p}|{f}", "--target",
+                ])
+                .arg(&target.target)
+                .arg("--manifest-path")
+                .arg(manifest),
+            "check native ABI dependency features",
+        )
+    };
+    let sdk_tree = tree(
+        tool("cargo")
+            .current_dir(&sdk)
+            .env("RUSTC", &compiler)
+            .env("CARGO_NET_OFFLINE", "true"),
+        &sdk.join("Cargo.toml"),
+    )?;
+    let source_tree = tree(&mut cargo(), &manifest)?;
+    let source_tree_text = std::str::from_utf8(&source_tree.stdout)?;
+    for name in CRATES {
+        let sdk_crate = sdk.join("crates").join(name);
+        ensure!(
+            source_tree_text.lines().any(|line| {
+                line.starts_with(&format!("{name} v"))
+                    && line.contains(&format!(" ({})|", sdk_crate.display()))
+            }),
+            "source build must use SDK crate {name}; declare it as a crates.io dependency or path to the ABI SDK"
+        );
+    }
+    let sdk_dependencies = abi_features(&sdk_tree.stdout);
+    let source_dependencies = abi_features(&source_tree.stdout);
+    ensure!(
+        sdk_dependencies == source_dependencies,
+        "source build changes native ABI dependency versions or features: expected {sdk_dependencies:?}, got {source_dependencies:?}"
+    );
+
+    let mut child = cargo()
+        .args(["build", "--locked", "--release", "--target"])
+        .arg(&target.target)
+        .args([
+            "--message-format=json-render-diagnostics",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("start Cargo build")?;
+    use std::io::BufRead as _;
+    let stdout = child.stdout.take().context("read Cargo build output")?;
+    let mut libraries = BTreeSet::new();
+    let outputs = (|| -> anyhow::Result<()> {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line?;
+            let message: serde_json::Value = match serde_json::from_str(&line) {
+                Ok(message) => message,
+                Err(_) => {
+                    eprintln!("{line}");
+                    continue;
+                }
+            };
+            if let Some(rendered) = message["message"]["rendered"].as_str() {
+                eprint!("{rendered}");
+            }
+            if message["reason"] == "compiler-artifact"
+                && message["manifest_path"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path) == manifest)
+                && message["target"]["crate_types"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|item| item == "cdylib"))
+                && let Some(files) = message["filenames"].as_array()
+            {
+                libraries.extend(
+                    files
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(PathBuf::from)
+                        .filter(|file| {
+                            matches!(
+                                file.extension().and_then(|ext| ext.to_str()),
+                                Some("so" | "dylib")
+                            )
+                        }),
+                );
+            }
+        }
+        Ok(())
+    })();
+    let status = child.wait()?;
+    outputs?;
+    ensure!(status.success(), "native Cargo build failed ({status})");
+    ensure!(
+        libraries.len() == 1,
+        "expected one cdylib from {}",
+        manifest.display()
+    );
+    let library = libraries
+        .first()
+        .context("Cargo did not produce a cdylib")?;
+    check_library(library, expected_digest)?;
+    let source = source.with_file(runtime.library, fs::read(library)?);
+    Ok(crate::package::write_public_package_for_abi(
+        &source,
+        &target.target,
+        target.abi_version,
+        &target.abi_digest,
+        options.rustc,
+    )?)
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    runtime: Runtime,
+}
+
+#[derive(Deserialize)]
+struct Runtime {
+    kind: String,
+    abi_version: u32,
+    library: String,
+    crate_dir: Option<String>,
+}
+
+fn inside(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    let relative = Path::new(relative);
+    ensure!(
+        relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+        "source path must be relative to the checkout: {}",
+        relative.display()
+    );
+    let path = root.join(relative).canonicalize()?;
+    ensure!(
+        path.starts_with(root),
+        "source path leaves the checkout: {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn checked(command: &mut Command, what: &str) -> anyhow::Result<Output> {
+    let output = command.output().with_context(|| format!("run {what}"))?;
+    ensure!(
+        output.status.success(),
+        "{what} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output)
+}
+
+fn abi_features(tree: &[u8]) -> BTreeMap<String, BTreeSet<String>> {
+    // These are the dependency feature sets included by hya-runtime-abi/build.rs.
+    const ABI_DEPS: [&str; 5] = ["indexmap", "serde_json", "tokio", "tokio-util", "uuid"];
+    let mut result = BTreeMap::<String, BTreeSet<String>>::new();
+    for line in String::from_utf8_lossy(tree).lines() {
+        if let Some((package, features)) = line.split_once('|')
+            && let Some((name, version)) = package.split_once(" v")
+            && ABI_DEPS.contains(&name)
+        {
+            result
+                .entry(name.to_owned())
+                .or_default()
+                .insert(format!("{version}:{}", features.trim_end_matches(" (*)")));
+        }
+    }
+    result
+}
+
+fn check_lock(seed: &[u8], resolved: &[u8]) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct Lock {
+        package: Vec<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        version: String,
+        source: Option<String>,
+        checksum: Option<String>,
+        #[serde(default)]
+        dependencies: Vec<String>,
+    }
+    let seed: Lock = toml::from_str(std::str::from_utf8(seed)?)?;
+    let resolved: Lock = toml::from_str(std::str::from_utf8(resolved)?)?;
+    for package in &resolved.package {
+        ensure!(
+            package.name != "tokio"
+                || !package
+                    .dependencies
+                    .iter()
+                    .any(|dep| dep.split_whitespace().next() == Some("parking_lot")),
+            "native ABI forbids tokio/parking_lot"
+        );
+    }
+    for package in &resolved.package {
+        let mut locked = seed
+            .package
+            .iter()
+            .filter(|dep| dep.name == package.name)
+            .peekable();
+        if locked.peek().is_some() {
+            ensure!(
+                locked.any(|dep| dep.version == package.version
+                    && dep.source == package.source
+                    && dep.checksum == package.checksum),
+                "source build lockfile diverges from Cargo.lock.abi at {} {}",
+                package.name,
+                package.version
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_sdk(path: &Path, options: &BuildOptions<'_>) -> anyhow::Result<()> {
+    let info: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("abi-manifest.json"))?)?;
+    ensure!(
+        info["abi_digest"] == options.target.abi_digest
+            && info["abi_version"] == options.target.abi_version
+            && info["target"] == options.target.target
+            && info["rustc"] == options.rustc,
+        "SDK manifest at {} does not match the host ABI",
+        path.display()
+    );
+    Ok(())
+}
+
+async fn sdk_path(
+    recipe: &RegistrySourceRecipe,
+    registries: &[RegistryClient],
+    options: &BuildOptions<'_>,
+    cache: &Path,
+) -> anyhow::Result<PathBuf> {
+    let parent = cache.join("abi-sdk");
+    let cached = parent.join(&options.target.abi_digest);
+    let override_dir = options
+        .abi_sdk_override
+        .clone()
+        .or_else(|| std::env::var_os("HYA_ABI_SDK_DIR").map(PathBuf::from));
+    if let Some(path) = override_dir {
+        let path = path.canonicalize()?;
+        validate_sdk(&path, options)?;
+        return Ok(path);
+    }
+    fs::create_dir_all(&parent)?;
+    let cache_lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(format!(".{}.lock", options.target.abi_digest)))?;
+    cache_lock
+        .try_lock()
+        .context("another process is caching this ABI SDK")?;
+    if cached.is_dir() && validate_sdk(&cached, options).is_ok() {
+        return Ok(cached.canonicalize()?);
+    }
+    let (bytes, lock_sha) = if let Some(archive) = std::env::var_os("HYA_ABI_SDK_ARCHIVE") {
+        let path = if let Some(url) = archive
+            .to_str()
+            .filter(|value| value.starts_with("file://"))
+        {
+            Url::parse(url)?
+                .to_file_path()
+                .map_err(|()| anyhow::anyhow!("invalid SDK file URL"))?
+        } else {
+            PathBuf::from(archive)
+        };
+        (fs::read(path)?, None)
+    } else {
+        let mut download = None;
+        for registry in registries {
+            let snapshot = registry.abi_snapshot(&options.target.abi_digest).await?;
+            if let Some(url) = snapshot
+                .as_ref()
+                .and_then(|item| item.abi_sdk_url.as_deref())
+                .or(recipe.compatible_abi_sdk.as_deref())
+            {
+                let url = registry.url(url)?;
+                let bytes = registry
+                    .bytes(&url, 128 * 1024 * 1024)
+                    .await?
+                    .with_context(|| format!("ABI SDK missing at {url}"))?;
+                download = Some((bytes, snapshot.and_then(|item| item.cargo_lock_sha256)));
+                break;
+            }
+        }
+        download.context(
+            "no ABI SDK published for this host; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE",
+        )?
+    };
+    let staging = tempfile::tempdir_in(&parent)?;
+    extract_sdk(&bytes, staging.path())?;
+    validate_sdk(staging.path(), options)?;
+    let lock = fs::read(staging.path().join("Cargo.lock.abi"))?;
+    if let Some(sha) = lock_sha {
+        ensure!(
+            Sha256::digest(&lock)[..] == digest(&sha)?,
+            "ABI SDK lockfile checksum mismatch"
+        );
+    }
+    fs::write(staging.path().join("Cargo.lock"), lock)?;
+    if cached.is_dir() {
+        fs::remove_dir_all(&cached).context("remove invalid cached ABI SDK")?;
+    }
+    fs::rename(staging.path(), &cached).context("cache extracted ABI SDK")?;
+    Ok(cached.canonicalize()?)
+}
+
+fn extract_sdk(bytes: &[u8], to: &Path) -> anyhow::Result<()> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(bytes)));
+    let mut size = 0u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        ensure!(
+            entry
+                .path()?
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+            "invalid ABI SDK archive path"
+        );
+        let kind = entry.header().entry_type();
+        ensure!(
+            kind.is_file() || kind.is_dir(),
+            "unexpected ABI SDK archive entry type"
+        );
+        size = size.saturating_add(entry.size());
+        ensure!(
+            size <= 256 * 1024 * 1024,
+            "extracted ABI SDK exceeds size limit"
+        );
+        ensure!(
+            entry.unpack_in(to)?,
+            "ABI SDK archive entry leaves extraction directory"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_library(path: &Path, expected: [u8; 32]) -> anyhow::Result<()> {
+    use std::ffi::{CStr, CString};
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    // The user has already consented to native code execution for this source.
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        let error = unsafe { CStr::from_ptr(libc::dlerror()) };
+        anyhow::bail!("load built native bundle: {}", error.to_string_lossy());
+    }
+    let symbol = unsafe { libc::dlsym(handle, hya_runtime_abi::SYMBOL_ABI_V2.as_ptr().cast()) };
+    let mut actual = [0; 32];
+    if !symbol.is_null() {
+        // The native bundle contract defines this symbol's C signature.
+        let abi: hya_runtime_abi::AbiDigestFn = unsafe { std::mem::transmute(symbol) };
+        unsafe { abi(actual.as_mut_ptr()) };
+    }
+    unsafe { libc::dlclose(handle) };
+    ensure!(
+        !symbol.is_null(),
+        "built library does not export hya_native_abi_v2"
+    );
+    ensure!(
+        actual == expected,
+        "built library ABI {} does not match host ABI {}",
+        hex::encode(actual),
+        hex::encode(expected)
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_library(_path: &Path, _expected: [u8; 32]) -> anyhow::Result<()> {
+    anyhow::bail!("native source builds require a Unix host")
+}
+
+impl super::SelectedBundle {
+    pub(crate) async fn build_source(&self, options: &BuildOptions<'_>) -> anyhow::Result<Vec<u8>> {
+        let recipe = self
+            .version
+            .source
+            .as_ref()
+            .context("missing registry source recipe")?;
+        ensure!(
+            matches!(recipe.commit.len(), 40 | 64)
+                && recipe.commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "registry source recipe must pin a full Git commit"
+        );
+        let bytes = build(recipe, std::slice::from_ref(&self.registry), options).await?;
+        let catalog = hya_bundle::inspect_public_package(&bytes)?;
+        let [bundle] = catalog.bundles() else {
+            anyhow::bail!("expected one native bundle");
+        };
+        let identity = bundle.identity();
+        ensure!(
+            identity.id == self.manifest.id
+                && identity.publisher == self.manifest.publisher
+                && identity.version == self.version.version,
+            "source identity does not match {}@{}",
+            self.manifest.id,
+            self.version.version
+        );
+        Ok(bytes)
+    }
+}

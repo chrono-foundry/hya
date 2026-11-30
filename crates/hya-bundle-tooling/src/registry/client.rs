@@ -95,7 +95,7 @@ impl RegistryClient {
         &self.name
     }
 
-    fn url(&self, path: &str) -> anyhow::Result<Url> {
+    pub(super) fn url(&self, path: &str) -> anyhow::Result<Url> {
         let url = self.root.join(path.trim_start_matches('/'))?;
         validate_url(&url)?;
         anyhow::ensure!(
@@ -163,7 +163,7 @@ impl RegistryClient {
         Ok(Fetch::Data(bytes, etag))
     }
 
-    async fn bytes(&self, url: &Url, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+    pub(super) async fn bytes(&self, url: &Url, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
         match self.fetch(url, None, limit).await? {
             Fetch::Data(bytes, _) => Ok(Some(bytes)),
             Fetch::Missing => Ok(None),
