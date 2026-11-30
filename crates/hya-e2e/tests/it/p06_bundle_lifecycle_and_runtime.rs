@@ -64,7 +64,7 @@ fn uninstall(env: &E2eEnv, id: &str) {
             "--db",
             env.backend.db.to_str().unwrap(),
             "bundle",
-            "uninstall",
+            "remove",
             "-y",
             id,
         ])
@@ -370,7 +370,7 @@ for line in sys.stdin:
 }
 
 /// T2.22 — native bundle process + MCP, owner-scoped private tools/hooks, agentless JS
-/// plugin, `chat.params` request lineage, `model.fallback` recovery, and live `config.yaml`
+/// plugin, `chat.params` request lineage, `model.fallback` recovery, and live `config.toml`
 /// plugin reload — all on one running backend PID.
 #[tokio::test]
 async fn bundle_process_mcp_hooks_js_and_live_config() {
@@ -693,8 +693,8 @@ for line in sys.stdin:
     );
     uninstall(&env, "acme/fallback");
 
-    // Phase F: live `config.yaml` plugin edit publishes tools + hooks without restarting backend.
-    let config_path = env.backend.xdg_config_home.join("hya/config.yaml");
+    // Phase F: live `config.toml` plugin edit publishes tools + hooks without restarting backend.
+    let config_path = env.backend.xdg_config_home.join("hya/config.toml");
     let original_config = std::fs::read_to_string(&config_path).unwrap();
     let plugin_path = env.backend.project.join("live-plugin.py");
     let live_script = proc_script
@@ -706,12 +706,12 @@ for line in sys.stdin:
         );
     std::fs::write(&plugin_path, live_script).unwrap();
     let declaration = format!(
-        "plugins:\n  live-config:\n    command: [python3, {}]",
+        "[plugins.live-config]\ncommand = [\"python3\", {}]",
         serde_json::to_string(&plugin_path).unwrap()
     );
     std::fs::write(
         &config_path,
-        original_config.replace("plugins: {}", &declaration),
+        original_config.replace("[plugins]", &declaration),
     )
     .unwrap();
     let before = env.fake.requests().unwrap().len();

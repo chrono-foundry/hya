@@ -368,11 +368,18 @@ Both Project files forbid `[permission]`, `[permissions]`,
 `profile`, `roles`, `categories`, `agents`, `mcp`, `tools`,
 `context`, `bundles`, and `plugins`. A Project-selected profile must exist
 in the user profile directory. Shared Project config cannot select a profile
-with a preset that switches to bypass. Under `bundles.builtin`, Project config can
+with a preset that switches to `bypass` or `allow` or enables `bypass_ignores_deny`. Under `bundles.builtin`, Project config can
 enable known first-party bundle IDs but cannot set the built-in `profile` or
 use a nonempty `disable` list. Other bundle entries must be tables keyed by
 bundle ID. Project plugin entries allow only `enabled` and `config` for IDs
 declared in user configuration or a Project plugin manifest.
+
+> **Runtime scope note:** `hya config show` and `hya config validate` evaluate
+> the full merged Project layer for a registered Project root. In the live
+> daemon runtime, per-Project scope currently applies project-layered
+> `bundles` and `plugins` per registered Project root while process-wide
+> startup settings (`default_model`, `mcp`, `tools`, `context`, etc.) are
+> resolved from user configuration and active profile layers.
 
 ## Provider and model declarations (`models.toml`)
 

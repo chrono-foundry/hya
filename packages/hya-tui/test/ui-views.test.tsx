@@ -90,7 +90,7 @@ describe("Provider View (/key)", () => {
     await app.type("4000")
     await app.press("RETURN")
     await app.press("RETURN")
-    await app.waitForText("Saved manual-1 to config.yaml")
+    await app.waitForText("Saved manual-1 to models.toml")
     await app.waitForText(/manual-1\s+Manual One\s+config\s+32k \/ 4k/)
 
     await app.resize(80, 37)

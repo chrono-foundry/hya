@@ -402,13 +402,15 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             .build_headless()
             .await
             .expect("headless env");
-        let config_path = env.xdg_config_home.join("hya/config.yaml");
-        let cfg = std::fs::read_to_string(&config_path).unwrap().replacen(
-            "    - id: model\n",
-            "    - id: model\n      limit:\n        context: 120000\n",
+        let models_path = env.xdg_config_home.join("hya/models.toml");
+        let original = std::fs::read_to_string(&models_path).unwrap();
+        let updated = original.replacen(
+            "id = \"model\"\n",
+            "id = \"model\"\nlimit = { context = 120000 }\n",
             1,
         );
-        std::fs::write(&config_path, cfg).unwrap();
+        assert_ne!(original, updated, "models.toml should contain model entry");
+        std::fs::write(&models_path, updated).unwrap();
 
         let mut cmd = env.exec_command("stepfold.db");
         cmd.args(["--json", PROMPT])

@@ -129,8 +129,12 @@ fn cli_use_run_and_state_share_durable_session_and_reject_bad_inputs() -> TestRe
             && combined_text(&malformed).contains("--input expects KEY=VALUE, got `v`")
     );
     let root_sessions = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let out = s.hya().args(["sessions", "--db"]).arg(&db).output()?;
-        assert_success("sessions", &out);
+        let out = s
+            .hya()
+            .args(["session", "list", "--db"])
+            .arg(&db)
+            .output()?;
+        assert_success("session list", &out);
         Ok(String::from_utf8(out.stdout)?
             .lines()
             .filter(|l| l.starts_with("hysec_"))

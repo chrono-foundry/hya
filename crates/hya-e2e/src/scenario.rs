@@ -166,15 +166,15 @@ impl E2eEnvBuilder {
         self
     }
 
-    /// Disable a built-in bundle id in `config.yaml` (`bundles.builtin.disable`).
+    /// Disable a built-in bundle id in `config.toml` (`bundles.builtin.disable`).
     #[must_use]
     pub fn disable_builtin_bundle(mut self, bundle_id: impl Into<String>) -> Self {
         self.disabled_builtin_bundles.push(bundle_id.into());
         self
     }
 
-    /// Enable exactly `bundle_ids` on the empty built-in set in `config.yaml`
-    /// (`bundles.builtin.profile: bare` + `enable`).
+    /// Enable exactly `bundle_ids` on the empty built-in set in `config.toml`
+    /// (`bundles.builtin.profile = "bare"` + `enable`).
     #[must_use]
     pub fn builtin_bundles(mut self, bundle_ids: &[&str]) -> Self {
         self.enabled_builtin_bundles = Some(bundle_ids.iter().map(|id| (*id).to_owned()).collect());
@@ -339,6 +339,9 @@ impl HeadlessEnv {
         cmd.current_dir(&self.project)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
+            .env_remove("HYA_HOME")
+            .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+            .env("HYA_DISABLE_MODELS_FETCH", "1")
             .env("XDG_DATA_HOME", &self.xdg_data_home)
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))

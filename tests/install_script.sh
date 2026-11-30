@@ -106,10 +106,10 @@ if bash ./install.sh --dry-run --bin-dir /tmp/hya-install-test/tools >/dev/null 
   fail "installer accepted a --bin-dir the backend cannot find bundles from"
 fi
 
-contains "$dry_run" 'XDG_CONFIG_HOME/hya/config.yaml'
-contains "$dry_run" 'hya login anthropic "$ANTHROPIC_API_KEY"'
-contains "$dry_run" "hya models"
-contains "$dry_run" "hya serve"
+contains "$dry_run" 'XDG_CONFIG_HOME/hya/config.toml'
+contains "$dry_run" 'hya auth login anthropic --api-key-stdin'
+contains "$dry_run" "hya model list"
+contains "$dry_run" "hya server start"
 
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT

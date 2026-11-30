@@ -34,13 +34,13 @@ If you use a ChatGPT / Codex subscription or xAI Grok Build, you can sign in thr
 
 ```sh
 # ChatGPT / OpenAI Codex (prints a URL and one-time code—works great over SSH or WSL!)
-hya oauth login --provider codex --type openai-codex
+hya auth login codex --oauth openai-codex
 
 # xAI SuperGrok / Grok Build
-hya oauth login --provider grok --type grok-build
+hya auth login grok --oauth grok-build
 
 # Check login status anytime
-hya oauth status
+hya auth status
 ```
 
 Add `--browser` if you want Hya to open the login URL in your default browser automatically.
@@ -73,10 +73,13 @@ These provider IDs supply preset defaults. Set `kind`, `base_url` or
 | `ollama` | `openai` | `http://127.0.0.1:11434/v1` | — |
 | `lmstudio` | `openai` | `http://127.0.0.1:1234/v1` | — |
 
-Save a static token with `hya login <provider> <token>` or use `/key`.
-Saved API keys and OAuth credentials live in data-root `auth.json`
-(normally `$XDG_DATA_HOME/hya/auth.json`, mode `0600` on Unix) and take
-precedence over `api_key`. A configured key can be a literal,
+```sh
+printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin
+```
+
+Saved API keys and OAuth credentials from `hya auth login` or `/key` live in data-root `auth.json`
+(normally `$XDG_DATA_HOME/hya/auth.json`, mode `0600` on Unix) and always take
+precedence over `api_key` in `models.toml`. A configured key can be a literal,
 `"{env:VAR}"`, or `"{file:/path/to/key}"`.
 
 ### How Hya builds the model catalog
@@ -96,8 +99,9 @@ precedence over `api_key`. A configured key can be a literal,
 
 Opening `/model` without arguments refreshes the model list from the
 attached backend, which reloads the active model declarations and cached
-catalog. Edits to `models.toml` can appear without restarting `hya serve`.
-Use `hya models --refresh` to request fresh discovery.
+catalog. Edits to `models.toml` can appear without restarting `hya server`
+(or run `hya server restart` after hand-editing `config.toml`).
+Use `hya model list --refresh` to request fresh discovery.
 
 ### Compatibility for Chat Completions gateways
 
@@ -114,6 +118,8 @@ require_reasoning_replay = true
 A model-level `compat` table can override provider defaults. See the
 [configuration reference](../reference/configuration.md#provider-and-model-declarations-modelstoml)
 for all fields.
+
+---
 
 ## Where provider kinds come from
 
@@ -148,7 +154,7 @@ the affected model while other servable models can still route. That happens whe
 hya: provider claude: kind `anthropic` is not provided by any enabled bundle (enabled kinds: openai, openai-compatible, openai-completion; provider bundles not loaded: hya/provider-anthropic (disabled), hya/provider-google (disabled), hya/provider-openai (disabled), hya/provider-grok (disabled))
 ```
 
-`hya models` does not list its models, and the `/v2` provider summary reports `result: unavailable` with that reason as its error. Enable the bundle that provides the kind (or reinstall, for a missing library), or change the `kind`, and restart.
+`hya model list` does not list its models, and the `/v2` provider summary reports `result: unavailable` with that reason as its error. Enable the bundle that provides the kind (or reinstall, for a missing library), or change the `kind`, and restart.
 
 Adding or editing a provider (`/key`, `hya provider add`, `PUT /v2/providers/{id}`) checks only the kind it writes: an unregistered kind is rejected, and other providers with unregistered kinds do not block the edit.
 

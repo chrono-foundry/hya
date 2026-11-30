@@ -151,11 +151,7 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
         PermissionsCommand::Show { dir, json } => {
             let dir = working_dir(dir)?;
             let view = config::inspect_project_trust(&config_path, &dir)?;
-            let mut roots = crate::config_cmd::registered_roots(
-                &crate::absolute_db(crate::resolve_interactive_db(db)),
-                Some(dir),
-            )
-            .await?;
+            let mut roots = crate::config_cmd::registered_roots(db, Some(dir)).await?;
             let permissions =
                 PermissionsStore::open(config::active_permissions_path()?)?.snapshot();
             let registered = !roots.is_empty();

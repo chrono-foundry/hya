@@ -3,7 +3,7 @@
 When you run `hya` in a terminal, you get two interfaces connected to the same background server:
 
 - **The Terminal UI (TUI)** right where you ran the command.
-- **The Browser WebUI** at `http://127.0.0.1:3250` (change the port with `hya --port 8000`, or pick a free port with `hya --port 0`).
+- **The Browser WebUI** at `http://127.0.0.1:3250` (change the port with `hya --web-port 8000`, or pick a free port with `hya --web-port 0`).
 
 Both draw the exact same screen, share the same chats, and stay in sync live. Start typing in your terminal, switch to your browser, or close either window—nothing is lost.
 

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use clap::{Args, Subcommand};
+use clap::{Subcommand, ValueEnum};
 use futures::future::BoxFuture;
 use hya_app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolicy};
 
@@ -23,21 +23,31 @@ use inventory::{info, info_file, list, search};
 use schema::schema;
 use verify::{pack, verify};
 
-/// Where a bundle command reads or writes: `--user` (the installed-bundle
-/// registry, the default for install/remove/verify) or `--project`
-/// (`.hya/bundles` under the current directory). `list` and `info` show every
-/// scope unless one is named.
-#[derive(Args, Clone, Copy, Debug, Default)]
-pub struct ScopeArgs {
-    /// Project scope: bundle source directories under `./.hya/bundles`.
-    #[arg(long, conflicts_with = "user")]
-    project: bool,
+/// Target scope for mutating or verifying a bundle (`user` or `project`).
+#[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WriteScope {
     /// User scope: the installed-bundle registry (default).
-    #[arg(long)]
-    user: bool,
+    #[default]
+    User,
+    /// Project scope: bundle source directories under `./.hya/bundles`.
+    Project,
 }
 
-/// One concrete bundle scope.
+/// Filter scope for read-only bundle inspection (`all`, `builtin`, `user`, `project`).
+#[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReadScope {
+    /// Every scope (default).
+    #[default]
+    All,
+    /// Built-in first-party and preset bundles only.
+    Builtin,
+    /// User-installed bundles only.
+    User,
+    /// Project bundles under `./.hya/bundles` only.
+    Project,
+}
+
+/// One concrete writable bundle scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scope {
     User,
@@ -53,24 +63,40 @@ impl Scope {
     }
 }
 
-impl ScopeArgs {
-    /// Scope a write (or verify) targets: user unless `--project`.
-    fn target(self) -> Scope {
-        if self.project {
-            Scope::Project
-        } else {
-            Scope::User
+impl From<WriteScope> for Scope {
+    fn from(scope: WriteScope) -> Self {
+        match scope {
+            WriteScope::User => Self::User,
+            WriteScope::Project => Self::Project,
         }
     }
+}
 
-    /// Scope a read is narrowed to, or `None` for every scope.
-    fn filter(self) -> Option<Scope> {
-        if self.project {
-            Some(Scope::Project)
-        } else if self.user {
-            Some(Scope::User)
-        } else {
-            None
+/// Concrete read filter for bundle queries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScopeFilter {
+    Builtin,
+    User,
+    Project,
+}
+
+impl ScopeFilter {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::User => "user",
+            Self::Project => "project",
+        }
+    }
+}
+
+impl ReadScope {
+    fn filter(self) -> Option<ScopeFilter> {
+        match self {
+            Self::All => None,
+            Self::Builtin => Some(ScopeFilter::Builtin),
+            Self::User => Some(ScopeFilter::User),
+            Self::Project => Some(ScopeFilter::Project),
         }
     }
 }
@@ -82,19 +108,28 @@ pub enum BundleCommand {
     /// confirmation unless `-y` is given.
     Install {
         /// Bundle package (`.hyabundle`); conflicts with `--claude`.
-        #[arg(value_name = "PACKAGE")]
+        #[arg(
+            value_name = "PACKAGE",
+            conflicts_with = "claude",
+            required_unless_present = "claude"
+        )]
         package: Option<PathBuf>,
         /// Claude Code plugin source: a local directory or
         /// `<marketplace-root>#<entry>` translated into a standard bundle.
-        #[arg(long, value_name = "SOURCE")]
+        #[arg(
+            long,
+            value_name = "SOURCE",
+            conflicts_with = "package",
+            required_unless_present = "package"
+        )]
         claude: Option<PathBuf>,
         /// Accept a namespace conflict (replacing the incumbent bundle) and
         /// same-bundle downgrades instead of failing.
         #[arg(long)]
         overwrite: bool,
-        /// Scope selection.
-        #[command(flatten)]
-        scope: ScopeArgs,
+        /// Target scope (`user` or `project`).
+        #[arg(long, value_enum, default_value_t = WriteScope::User)]
+        scope: WriteScope,
         /// Install without asking for confirmation.
         #[arg(short = 'y', long)]
         yes: bool,
@@ -113,29 +148,34 @@ pub enum BundleCommand {
     Refresh,
     /// List bundles with their scope (builtin, user, project).
     List {
-        /// Scope selection.
-        #[command(flatten)]
-        scope: ScopeArgs,
+        /// Scope filter (`all`, `builtin`, `user`, `project`).
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        /// Emit JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
-    /// Search bundles in every scope by a case-insensitive substring over
-    /// bundle ids, agent ids, and skill ids.
+    /// Search bundles by a case-insensitive substring over bundle, agent, skill,
+    /// and tool ids.
     Search {
-        /// Substring matched against bundle ids, agent ids, and skill ids
+        /// Substring matched against bundle, agent, skill, and tool ids
         /// (case-insensitive).
         #[arg(value_name = "QUERY", value_parser = parse_search_query)]
         query: String,
-        /// Scope selection.
-        #[command(flatten)]
-        scope: ScopeArgs,
+        /// Scope filter (`all`, `builtin`, `user`, `project`).
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        /// Emit JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove an installed bundle. Asks for confirmation unless `-y` is given.
-    #[command(visible_alias = "uninstall")]
     Remove {
         /// Bundle id, for example `acme/tools`.
         name: String,
-        /// Scope selection.
-        #[command(flatten)]
-        scope: ScopeArgs,
+        /// Target scope (`user` or `project`).
+        #[arg(long, value_enum, default_value_t = WriteScope::User)]
+        scope: WriteScope,
         /// Remove without asking for confirmation.
         #[arg(short = 'y', long)]
         yes: bool,
@@ -165,35 +205,36 @@ pub enum BundleCommand {
         /// `initialize` (matching declared tools/hooks/apis) and `shutdown`.
         #[arg(long)]
         protocol_smoke: bool,
-        /// Scope selection.
-        #[command(flatten)]
-        scope: ScopeArgs,
+        /// Target scope (`user` or `project`).
+        #[arg(long, value_enum, default_value_t = WriteScope::User)]
+        scope: WriteScope,
+        /// Emit JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
-    /// Show bundle metadata by bundle id or from a package file.
+    /// Show bundle metadata by bundle id or from a `.hyabundle` package file.
     Info {
         /// Bundle id, or a path to a `.hyabundle` package file.
-        #[arg(required_unless_present = "file", conflicts_with = "file")]
-        name: Option<String>,
-        /// Package file to read.
-        #[arg(
-            short = 'f',
-            long,
-            value_name = "FILE",
-            required_unless_present = "name",
-            conflicts_with = "name"
-        )]
-        file: Option<PathBuf>,
-        /// Scope selection.
-        #[command(flatten)]
-        scope: ScopeArgs,
+        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
+        target: String,
+        /// Scope filter (`all`, `builtin`, `user`, `project`).
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        /// Emit JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Show the URI-scheme extensions one bundle declares.
     Schema {
         /// Bundle id, or a path to a `.hyabundle` package file.
-        name: String,
-        /// Scope selection.
-        #[command(flatten)]
-        scope: ScopeArgs,
+        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
+        target: String,
+        /// Scope filter (`all`, `builtin`, `user`, `project`).
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        /// Emit JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -232,11 +273,11 @@ pub async fn run(
     db: String,
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
-    run_inner(command, db, find_backend, None).await
+    run_inner(command, db, find_backend, None, false).await
 }
 
 /// [`run`] evaluated against an explicit built-in bundle selection (from
-/// `--bare`, `--bundles`, or `HYA_BUILTIN_BUNDLES`).
+/// `--bare`, `--bundles`, or `HYA_BUILTIN_BUNDLES`) and optional `--pure`.
 ///
 /// # Errors
 /// Propagates bundle command errors.
@@ -245,8 +286,9 @@ pub async fn run_with_selection(
     db: String,
     find_backend: &FindBackend,
     selection: &hya_bundle::BuiltinBundleSelection,
+    pure: bool,
 ) -> anyhow::Result<()> {
-    run_inner(command, db, find_backend, Some(selection)).await
+    run_inner(command, db, find_backend, Some(selection), pure).await
 }
 
 async fn run_inner(
@@ -254,6 +296,7 @@ async fn run_inner(
     db: String,
     find_backend: &FindBackend,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    pure: bool,
 ) -> anyhow::Result<()> {
     crate::install_source_preparer();
     match command {
@@ -268,7 +311,7 @@ async fn run_inner(
                 package,
                 claude,
                 policy(overwrite),
-                scope.target(),
+                scope.into(),
                 yes,
                 &db,
                 find_backend,
@@ -278,10 +321,12 @@ async fn run_inner(
         BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
         BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
         BundleCommand::Refresh => refresh_daemon(&db, None, find_backend).await,
-        BundleCommand::List { scope } => list(scope.filter(), selection).await,
-        BundleCommand::Search { query, scope } => search(&query, scope.filter(), selection).await,
+        BundleCommand::List { scope, json } => list(scope.filter(), selection, pure, json).await,
+        BundleCommand::Search { query, scope, json } => {
+            search(&query, scope.filter(), selection, pure, json).await
+        }
         BundleCommand::Remove { name, scope, yes } => {
-            remove(&name, scope.target(), yes, &db, find_backend).await
+            remove(&name, scope.into(), yes, &db, find_backend).await
         }
         BundleCommand::Pack { source, output } => pack(&source, &output),
         BundleCommand::Verify {
@@ -290,34 +335,35 @@ async fn run_inner(
             strict,
             protocol_smoke,
             scope,
+            json,
         } => {
             verify(
                 &package,
                 policy(overwrite),
-                scope.target(),
+                scope.into(),
                 strict,
                 protocol_smoke,
+                json,
             )
             .await
         }
         BundleCommand::Info {
-            name: Some(name),
-            file: None,
+            target,
             scope,
+            json,
         } => {
-            let as_file = Path::new(&name);
-            if name.ends_with(".hyabundle") && as_file.is_file() {
-                info_file(as_file)
+            let as_file = Path::new(&target);
+            if target.ends_with(".hyabundle") && as_file.is_file() {
+                info_file(as_file, json)
             } else {
-                info(&name, scope.filter()).await
+                info(&target, scope.filter(), json).await
             }
         }
-        BundleCommand::Info {
-            file: Some(package),
-            ..
-        } => info_file(&package),
-        BundleCommand::Info { .. } => anyhow::bail!("bundle info requires a bundle name"),
-        BundleCommand::Schema { name, scope } => schema(&name, scope.filter()).await,
+        BundleCommand::Schema {
+            target,
+            scope,
+            json,
+        } => schema(&target, scope.filter(), json).await,
     }
 }
 
@@ -394,7 +440,7 @@ fn policy(overwrite: bool) -> NamespaceInstallPolicy {
 }
 
 /// Project bundle directory of the current working directory:
-/// `$CWD/.hya/bundles`. `hya bundle install|remove --project` legitimately
+/// `$CWD/.hya/bundles`. `hya bundle install|remove --scope project` legitimately
 /// uses the caller's cwd directly (unlike the runtime, which loads project
 /// bundles per registered Project from every Project root — see
 /// `hya_app::ProjectScopeRefresh`).
@@ -406,7 +452,7 @@ fn project_bundles_dir() -> Option<PathBuf> {
 /// Project scope root: `.hya/bundles` under the current directory, the same
 /// directory the runtime loads project bundles from.
 fn project_dir() -> anyhow::Result<PathBuf> {
-    project_bundles_dir().context("resolve the current directory for --project")
+    project_bundles_dir().context("resolve the current directory for `--scope project`")
 }
 
 async fn installed_record_if_exists(

@@ -235,7 +235,7 @@ impl OfflineNotice {
              hya: running in OFFLINE mode — the built-in provider only echoes input, \
              so models cannot reason or use tools.\n\
              hya: to connect a real model, edit {path} (see docs/configuration.md)\n\
-             hya:   and/or save a provider token with `hya login <provider> <token>`."
+             hya:   and/or save a provider token with `hya auth login <provider>`."
         )
     }
 

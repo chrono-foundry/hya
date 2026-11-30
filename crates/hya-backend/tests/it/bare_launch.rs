@@ -26,7 +26,7 @@ fn bare_hya_without_a_terminal_prints_the_banner_with_default_or_custom_port() -
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(!scratch.0.join("state/hya/hya.log").exists());
 
-    let custom = scratch.hya().args(["--port", "4321"]).output()?;
+    let custom = scratch.hya().args(["--web-port", "4321"]).output()?;
     assert!(custom.status.success());
     assert!(String::from_utf8(custom.stdout)?.contains("http://127.0.0.1:4321"));
     Ok(())

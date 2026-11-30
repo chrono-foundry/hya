@@ -1121,7 +1121,12 @@ async function main(): Promise<void> {
   let judge: JudgeConfig | null = null;
   let judgeError: string | undefined;
   try {
-    if (process.env.HYA_BUNDLE_CONFIG_FILE) judge = parseJudgeConfig(Bun.YAML.parse(readFileSync(process.env.HYA_BUNDLE_CONFIG_FILE, "utf8")));
+    if (process.env.HYA_BUNDLE_CONFIG_FILE) {
+      const cfgPath = process.env.HYA_BUNDLE_CONFIG_FILE;
+      const cfgText = readFileSync(cfgPath, "utf8");
+      const parsed = cfgPath.endsWith(".yml") || cfgPath.endsWith(".yaml") ? Bun.YAML.parse(cfgText) : Bun.TOML.parse(cfgText);
+      judge = parseJudgeConfig(parsed);
+    }
   } catch (error) {
     judgeError = `Invalid judge config: ${message(error)}`;
     process.stderr.write(`orchestrator: ${judgeError}\n`);

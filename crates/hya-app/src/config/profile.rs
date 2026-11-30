@@ -1,29 +1,38 @@
 //! Standalone user profiles and their inheritance.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 
 use super::layers::{ConfigSource, merge_layer, read_table};
 
-static CLI_PROFILE: OnceLock<String> = OnceLock::new();
+static CLI_PROFILE: RwLock<Option<String>> = RwLock::new(None);
 
 /// Store the process-wide profile selected by the CLI.
 pub fn set_cli_profile(name: String) {
-    let _ = CLI_PROFILE.set(name);
+    if let Ok(mut slot) = CLI_PROFILE.write() {
+        *slot = Some(name);
+    }
+}
+
+/// Clear the process-wide CLI profile override (for refined flag scans).
+pub fn clear_cli_profile() {
+    if let Ok(mut slot) = CLI_PROFILE.write() {
+        *slot = None;
+    }
 }
 
 /// Profile provided explicitly on the command line, for daemon forwarding.
 #[must_use]
-pub fn cli_profile() -> Option<&'static str> {
-    CLI_PROFILE.get().map(String::as_str)
+pub fn cli_profile() -> Option<String> {
+    CLI_PROFILE.read().ok().and_then(|slot| slot.clone())
 }
 
 pub(super) fn profile_override() -> Option<(String, ConfigSource)> {
     cli_profile()
-        .map(|name| (name.to_owned(), ConfigSource::Cli("--profile".into())))
+        .map(|name| (name, ConfigSource::Cli("--profile".into())))
         .or_else(|| {
             std::env::var("HYA_PROFILE")
                 .ok()

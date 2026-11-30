@@ -74,17 +74,22 @@ impl Drop for RunningBackend {
     }
 }
 
-fn write_yaml(root: &Path, yaml: &str) -> PathBuf {
+fn write_config(root: &Path, config_toml: &str, models_toml: &str) -> (PathBuf, PathBuf) {
     let dir = root.join("config/hya");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.yaml");
-    std::fs::write(&path, yaml).unwrap();
-    path
+    let config_path = dir.join("config.toml");
+    let models_path = dir.join("models.toml");
+    std::fs::write(&config_path, config_toml).unwrap();
+    std::fs::write(&models_path, models_toml).unwrap();
+    (config_path, models_path)
 }
 
 fn run_models(binary: &Path, root: &Path) -> std::process::Output {
     Command::new(binary)
-        .arg("models")
+        .args(["model", "list"])
+        .env_remove("HYA_HOME")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_STATE_HOME", root.join("state"))
@@ -100,6 +105,9 @@ fn run_exec(binary: &Path, root: &Path, prompt: &str) -> std::process::Output {
         .args(["--yolo", "--db"])
         .arg(root.join("exec.db"))
         .args(["exec", prompt])
+        .env_remove("HYA_HOME")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_STATE_HOME", root.join("state"))
@@ -114,8 +122,11 @@ async fn start_backend(binary: &Path, root: &Path) -> RunningBackend {
     let mut child = TokioCommand::new(binary)
         .args(["--yolo", "--db"])
         .arg(root.join("server.db"))
-        .args(["serve", "--bind", "127.0.0.1:0"])
+        .args(["server", "run", "--bind", "127.0.0.1:0"])
         .current_dir(root)
+        .env_remove("HYA_HOME")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_STATE_HOME", root.join("state"))
@@ -186,13 +197,15 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
     std::fs::write(&foreign, b"foreign catalog sentinel").unwrap();
     let gw_url = format!("http://{address}/gateway/v1");
 
-    let cfg1 = write_yaml(
+    let (cfg1, models1) = write_config(
         &root1.0,
+        "schema_version = 3\ndefault_model = \"gateway/discovered\"\n",
         &format!(
-            "schema_version: 2\ndefault_model: gateway/discovered\nproviders:\n  gateway:\n    kind: openai\n    base_url: {gw_url}\n    models:\n      - explicit\n      - ' explicit '\n      - ''\n"
+            "schema_version = 1\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"{gw_url}\"\nmodels = [\"explicit\", \" explicit \", \"\"]\n"
         ),
     );
-    let pinned_bytes = std::fs::read(&cfg1).unwrap();
+    let pinned_cfg_bytes = std::fs::read(&cfg1).unwrap();
+    let pinned_models_bytes = std::fs::read(&models1).unwrap();
     let explicit = run_models(&binary, &root1.0);
     assert!(explicit.status.success());
     assert_eq!(
@@ -200,19 +213,22 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
         "gateway/discovered\ngateway/explicit"
     );
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
-    assert_eq!(std::fs::read(&cfg1).unwrap(), pinned_bytes);
+    assert_eq!(std::fs::read(&cfg1).unwrap(), pinned_cfg_bytes);
+    assert_eq!(std::fs::read(&models1).unwrap(), pinned_models_bytes);
     // Cached rows exist: pinned provider does not re-fetch.
     assert!(run_models(&binary, &root1.0).status.success());
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
 
-    // Empty `models: []` rediscovers anonymously each run without mutating config.
-    write_yaml(
+    // Empty `models = []` rediscovers anonymously each run without mutating config.
+    write_config(
         &root1.0,
+        "schema_version = 3\ndefault_model = \"gateway/discovered\"\n",
         &format!(
-            "schema_version: 2\ndefault_model: gateway/discovered\nproviders:\n  gateway:\n    kind: openai\n    base_url: {gw_url}\n    models: []\n"
+            "schema_version = 1\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"{gw_url}\"\nmodels = []\n"
         ),
     );
-    let empty_bytes = std::fs::read(&cfg1).unwrap();
+    let empty_cfg_bytes = std::fs::read(&cfg1).unwrap();
+    let empty_models_bytes = std::fs::read(&models1).unwrap();
     for expected in 2..=3 {
         let out = run_models(&binary, &root1.0);
         assert!(out.status.success());
@@ -221,7 +237,8 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
             "gateway/discovered"
         );
         assert_eq!(state.requests.load(Ordering::SeqCst), expected);
-        assert_eq!(std::fs::read(&cfg1).unwrap(), empty_bytes);
+        assert_eq!(std::fs::read(&cfg1).unwrap(), empty_cfg_bytes);
+        assert_eq!(std::fs::read(&models1).unwrap(), empty_models_bytes);
     }
     assert!(!state.saw_auth.load(Ordering::SeqCst));
 
@@ -245,7 +262,8 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
             && exec_out
                 .contains("No live provider is available. Configure a provider to continue.")
     );
-    assert_eq!(std::fs::read(&cfg1).unwrap(), empty_bytes);
+    assert_eq!(std::fs::read(&cfg1).unwrap(), empty_cfg_bytes);
+    assert_eq!(std::fs::read(&models1).unwrap(), empty_models_bytes);
     assert_eq!(
         std::fs::read(&foreign).unwrap(),
         b"foreign catalog sentinel"
@@ -253,13 +271,15 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
 
     // 2. Mixed valid + failed (500) + credentialed-forbidden (403) across CLI and all v1 surfaces.
     let root2 = TempDir(unique_temp_dir("hya-model-catalog-2").unwrap());
-    let cfg2 = write_yaml(
+    let (cfg2, models2) = write_config(
         &root2.0,
+        "schema_version = 3\ndefault_model = \"valid/discovered\"\n",
         &format!(
-            "schema_version: 2\ndefault_model: valid/discovered\nproviders:\n  valid:\n    kind: openai\n    base_url: http://{address}/valid/v1\n    models: []\n  failed:\n    kind: openai\n    base_url: http://{address}/failed/v1\n    models: []\n  rejected:\n    kind: openai\n    base_url: http://{address}/rejected/v1\n    api_key: credential-token\n    models: []\n"
+            "schema_version = 1\n\n[providers.valid]\nkind = \"openai\"\nbase_url = \"http://{address}/valid/v1\"\nmodels = []\n\n[providers.failed]\nkind = \"openai\"\nbase_url = \"http://{address}/failed/v1\"\nmodels = []\n\n[providers.rejected]\nkind = \"openai\"\nbase_url = \"http://{address}/rejected/v1\"\napi_key = \"credential-token\"\nmodels = []\n"
         ),
     );
     let cfg2_bytes = std::fs::read(&cfg2).unwrap();
+    let models2_bytes = std::fs::read(&models2).unwrap();
     let cli = run_models(&binary, &root2.0);
     assert!(cli.status.success());
     assert_eq!(
@@ -297,6 +317,7 @@ async fn model_catalog_discovery_mixed_providers_and_offline_fallback() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(model_ids(&bootstrap), expected);
     assert_eq!(std::fs::read(&cfg2).unwrap(), cfg2_bytes);
+    assert_eq!(std::fs::read(&models2).unwrap(), models2_bytes);
 
     let _ = backend.child.kill().await;
     let _ = backend.child.wait().await;

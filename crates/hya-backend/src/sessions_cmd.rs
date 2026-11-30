@@ -1,10 +1,7 @@
-//! `hya sessions` (docs/cli.md "`hya sessions`"): list a database's sessions
-//! and archive or unarchive root sessions.
-//!
-//! Listing reads the database directly. `archive`/`unarchive` append the
-//! event directly while holding the database lock, or, when a server holds
-//! the database (ADR-0022), go through that server's `UpdateSession` so its
-//! clients see the change live.
+//! `hya session list|archive|unarchive|events`: list a database's sessions,
+//! archive/unarchive root sessions, and export a session's event log as JSONL.
+
+use std::io::Write as _;
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -12,11 +9,22 @@ use hya_proto::{SessionId, session_archive_event};
 
 use crate::db_writer::{self, Writer};
 
-/// `hya sessions archive|unarchive <id>`.
+/// `hya session` subcommands.
 #[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SessionsAction {
-    /// Archive a root session: hide it from default session lists (a
-    /// running turn still finishes).
+pub(crate) enum SessionCommand {
+    /// List sessions stored in the database (active root sessions by default).
+    List {
+        /// Include child sessions and archived sessions.
+        #[arg(long, conflicts_with = "archived")]
+        all: bool,
+        /// List only archived root sessions.
+        #[arg(long)]
+        archived: bool,
+        /// Emit sessions as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Archive a root session: hide it from default session lists (a running turn still finishes).
     Archive {
         /// Session id (`hysec_...`, `ses_...`, or legacy raw UUID).
         id: String,
@@ -26,9 +34,14 @@ pub(crate) enum SessionsAction {
         /// Session id (`hysec_...`, `ses_...`, or legacy raw UUID).
         id: String,
     },
+    /// Dump a session's durable event log from the database as JSONL.
+    Events {
+        /// Session id (`hysec_...`, `ses_...`, or legacy raw UUID).
+        id: String,
+    },
 }
 
-/// Which sessions `hya sessions` lists.
+/// Which sessions `hya session list` shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Listing {
     /// Non-archived root sessions (the default).
@@ -39,28 +52,38 @@ pub(crate) enum Listing {
     Archived,
 }
 
-/// Run `hya sessions` on the resolved database path `db`.
-pub(crate) async fn run(
-    db: String,
-    action: Option<SessionsAction>,
-    listing: Listing,
-) -> anyhow::Result<()> {
-    match action {
-        None => list(&db, listing).await,
-        Some(SessionsAction::Archive { id }) => set_archived(&db, &id, true).await,
-        Some(SessionsAction::Unarchive { id }) => set_archived(&db, &id, false).await,
+/// Run one `hya session` subcommand on the resolved database path `db`.
+pub(crate) async fn run(db: String, command: SessionCommand) -> anyhow::Result<()> {
+    match command {
+        SessionCommand::List {
+            all,
+            archived,
+            json,
+        } => {
+            let listing = if archived {
+                Listing::Archived
+            } else if all {
+                Listing::All
+            } else {
+                Listing::Active
+            };
+            list(&db, listing, json).await
+        }
+        SessionCommand::Archive { id } => set_archived(&db, &id, true).await,
+        SessionCommand::Unarchive { id } => set_archived(&db, &id, false).await,
+        SessionCommand::Events { id } => events(&db, &id).await,
     }
 }
 
-async fn list(db: &str, listing: Listing) -> anyhow::Result<()> {
-    print!("{}", render_list(db, listing).await?);
-    Ok(())
+struct SessionRow {
+    id: String,
+    events: u64,
+    started_ms: i64,
+    archived_ms: Option<i64>,
+    parent: Option<String>,
 }
 
-async fn render_list(db: &str, listing: Listing) -> anyhow::Result<String> {
-    use std::fmt::Write as _;
-    // A read never persists projection snapshots: another process (the
-    // database's server) may own it.
+async fn collect_rows(db: &str, listing: Listing) -> anyhow::Result<Vec<SessionRow>> {
     let store = hya_store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
@@ -71,8 +94,7 @@ async fn render_list(db: &str, listing: Listing) -> anyhow::Result<String> {
             .cmp(&left.started_millis)
             .then_with(|| left.session.cmp(&right.session))
     });
-    let mut out = String::new();
-    let mut shown = 0usize;
+    let mut rows = Vec::new();
     for row in sessions {
         let projection = store
             .read_projection_shared(row.session)
@@ -87,15 +109,54 @@ async fn render_list(db: &str, listing: Listing) -> anyhow::Result<String> {
         if !keep {
             continue;
         }
-        shown += 1;
-        let archived = archived_at.map_or_else(String::new, |ms| format!("  archived_ms={ms}"));
+        rows.push(SessionRow {
+            id: row.session.to_string(),
+            events: row.events,
+            started_ms: row.started_millis,
+            archived_ms: archived_at,
+            parent: projection.session.parent.map(|p| p.to_string()),
+        });
+    }
+    Ok(rows)
+}
+
+async fn list(db: &str, listing: Listing, json: bool) -> anyhow::Result<()> {
+    if json {
+        let rows = collect_rows(db, listing).await?;
+        let items: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "id": row.id,
+                    "events": row.events,
+                    "started_ms": row.started_ms,
+                    "archived_ms": row.archived_ms,
+                    "parent": row.parent,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+    print!("{}", render_list(db, listing).await?);
+    Ok(())
+}
+
+async fn render_list(db: &str, listing: Listing) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let rows = collect_rows(db, listing).await?;
+    let mut out = String::new();
+    for row in &rows {
+        let archived = row
+            .archived_ms
+            .map_or_else(String::new, |ms| format!("  archived_ms={ms}"));
         let _ = writeln!(
             out,
             "{}  events={}  started_ms={}{archived}",
-            row.session, row.events, row.started_millis
+            row.id, row.events, row.started_ms
         );
     }
-    if shown == 0 {
+    if rows.is_empty() {
         let what = match listing {
             Listing::Archived => "no archived sessions",
             Listing::Active | Listing::All => "no sessions",
@@ -105,12 +166,31 @@ async fn render_list(db: &str, listing: Listing) -> anyhow::Result<String> {
     Ok(out)
 }
 
+async fn events(db: &str, id: &str) -> anyhow::Result<()> {
+    let session: SessionId = id.parse().context("parse session id")?;
+    let store = hya_store::SessionStore::connect_read_only(db)
+        .await
+        .with_context(|| format!("open existing database read-only at {db}"))?;
+    let envelopes = store.replay(session).await.context("replay session")?;
+    let mut out = std::io::stdout().lock();
+    for env in envelopes {
+        let line = serde_json::to_string(&env).context("serialize envelope")?;
+        if let Err(e) = writeln!(out, "{line}") {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(e).context("write envelope");
+        }
+    }
+    Ok(())
+}
+
 async fn set_archived(db: &str, id: &str, archived: bool) -> anyhow::Result<()> {
     let session: SessionId = id
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid session id: {id}"))?;
     let verb = if archived { "archived" } else { "unarchived" };
-    match db_writer::claim(db, "sessions").await? {
+    match db_writer::claim(db, "session").await? {
         Writer::Server(server) => {
             update_through_server(&server.url, session, archived).await?;
         }
@@ -151,8 +231,6 @@ async fn set_archived(db: &str, id: &str, archived: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// `PATCH <url>/v2/sessions/<id> {"archived": ...}` on the server that
-/// holds the database.
 async fn update_through_server(
     url: &str,
     session: SessionId,
@@ -232,7 +310,6 @@ mod tests {
             .unwrap();
         drop(parked_proj);
         store.append_event(parked, &archive_event).await.unwrap();
-        // Updating `kept` keeps its creation timestamp ordering intact.
         store
             .append_event(
                 kept,

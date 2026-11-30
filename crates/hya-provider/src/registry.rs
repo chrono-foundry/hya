@@ -119,6 +119,10 @@ pub struct RegistryModel {
     pub compat: ModelCompat,
 }
 
+fn valid_rate(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
 fn registry_cost<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ModelCost>, D::Error> {
     #[derive(Deserialize)]
     struct Rates {
@@ -127,11 +131,18 @@ fn registry_cost<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Model
         cache_read: Option<f64>,
         cache_write: Option<f64>,
     }
-    Ok(Option::<Rates>::deserialize(de)?.map(|rates| ModelCost {
-        input: rates.input,
-        output: rates.output,
-        cache_read: rates.cache_read,
-        cache_write: rates.cache_write,
+    Ok(Option::<Rates>::deserialize(de)?.and_then(|rates| {
+        if !valid_rate(rates.input) || !valid_rate(rates.output) {
+            return None;
+        }
+        let cache_read = rates.cache_read.filter(|value| valid_rate(*value));
+        let cache_write = rates.cache_write.filter(|value| valid_rate(*value));
+        Some(ModelCost {
+            input: rates.input,
+            output: rates.output,
+            cache_read,
+            cache_write,
+        })
     }))
 }
 
@@ -145,22 +156,50 @@ struct Family {
 #[serde(transparent)]
 pub struct ModelRegistry(BTreeMap<String, Family>);
 
+fn sanitize_model_name(name: Option<String>) -> Option<String> {
+    name.map(|raw| {
+        raw.chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>()
+    })
+    .map(|clean| clean.trim().to_owned())
+    .filter(|clean| !clean.is_empty())
+}
+
 /// Decode a models.dev registry document.
 ///
 /// Transport `compat.headers` from untrusted third-party registry metadata are
 /// always stripped at the ingestion boundary so synced metadata cannot inject
-/// or replace authenticated HTTP headers.
+/// or replace authenticated HTTP headers. Malformed individual provider or
+/// model entries are skipped so upstream schema drift in one entry does not
+/// drop the rest of the catalog.
 ///
 /// # Errors
-/// Returns a JSON error if the provider/model maps are malformed.
+/// Returns a JSON error if the top-level document is not a valid JSON object.
 pub fn parse_models_dev_json(raw: &str) -> Result<ModelRegistry, serde_json::Error> {
-    let mut registry: ModelRegistry = serde_json::from_str(raw)?;
-    for family in registry.0.values_mut() {
-        for model in family.models.values_mut() {
+    let top: BTreeMap<String, serde_json::Value> = serde_json::from_str(raw)?;
+    let mut families = BTreeMap::new();
+    for (family_id, family_value) in top {
+        let Some(models_obj) = family_value
+            .get("models")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        let mut models = BTreeMap::new();
+        for (model_id, model_value) in models_obj {
+            let Ok(mut model) = serde_json::from_value::<RegistryModel>(model_value.clone()) else {
+                continue;
+            };
             model.compat.headers.clear();
+            model.name = sanitize_model_name(model.name);
+            models.insert(model_id.clone(), model);
+        }
+        if !models.is_empty() {
+            families.insert(family_id, Family { models });
         }
     }
-    Ok(registry)
+    Ok(ModelRegistry(families))
 }
 
 /// Registry bundled in the binary for offline operation.
@@ -247,5 +286,43 @@ mod tests {
         };
         assert_eq!(model.compat.require_reasoning_replay, Some(true));
         assert!(model.compat.headers.is_empty());
+    }
+
+    #[test]
+    fn parse_models_dev_json_skips_malformed_entries_and_sanitizes_fields() {
+        let raw = r#"{
+            "broken_provider": "not-an-object",
+            "openai": {
+                "models": {
+                    "bad_model": { "limit": { "context": "not-a-number" } },
+                    "good_model": {
+                        "name": "GPT\u001b[31m-5\n",
+                        "cost": { "input": -1.0, "output": 2.0 }
+                    },
+                    "priced_model": {
+                        "name": "Priced",
+                        "cost": { "input": 1.5, "output": 3.0, "cache_read": -0.5 }
+                    }
+                }
+            }
+        }"#;
+        let Ok(registry) = parse_models_dev_json(raw) else {
+            panic!("valid json");
+        };
+        assert!(registry.get("openai", "bad_model").is_none());
+        let Some(good) = registry.get("openai", "good_model") else {
+            panic!("good model exists");
+        };
+        assert_eq!(good.name.as_deref(), Some("GPT[31m-5"));
+        assert!(good.cost.is_none());
+        let Some(priced) = registry.get("openai", "priced_model") else {
+            panic!("priced model exists");
+        };
+        let Some(cost) = priced.cost else {
+            panic!("priced cost exists");
+        };
+        assert_eq!(cost.input, 1.5);
+        assert_eq!(cost.output, 3.0);
+        assert!(cost.cache_read.is_none());
     }
 }

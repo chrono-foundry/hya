@@ -272,7 +272,8 @@ fn time_backend_ready(bin: &Path, options: &BackendRunOptions) -> anyhow::Result
     let t0_wall = wall_ms();
     let mut child = Command::new(bin)
         .args([
-            "serve",
+            "server",
+            "run",
             "--bind",
             "127.0.0.1:0",
             "--db",

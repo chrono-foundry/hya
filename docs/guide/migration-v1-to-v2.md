@@ -29,11 +29,11 @@ If you open an unmigrated v1 database or config with Hya v2, `hya` fails fast wi
 
 ### End-to-end migration & rollback walkthrough
 
-> **Important:** Stop any running `hya serve` daemon before migrating `sessions.db` so no active writer holds the database lock or writes to the WAL while migrating.
+> **Important:** Stop any running `hya server` daemon before migrating `sessions.db` so no active writer holds the database lock or writes to the WAL while migrating.
 
 ```sh
 # 1. Stop your running v1 daemon (if any)
-hya serve stop
+hya server stop
 
 # 2. Inspect all default locations read-only
 hya-migration check
@@ -48,8 +48,8 @@ hya-migration run --backup-dir ~/.config/hya/migration-backups/pre-v2
 hya-migration --json check
 
 # 5. Start the v2 daemon and verify your migrated sessions & config
-hya serve start
-hya sessions
+hya server start
+hya session list
 hya bundle list
 ```
 
@@ -57,7 +57,7 @@ If you need to revert to the exact pre-migration bytes at any time:
 
 ```sh
 # Stop the v2 daemon first so it does not hold sessions.db open
-hya serve stop
+hya server stop
 
 # Verify every backed-up file's SHA-256 digest and restore originals atomically
 hya-migration rollback --backup ~/.config/hya/migration-backups/pre-v2

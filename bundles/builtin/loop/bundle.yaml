@@ -22,25 +22,19 @@ resources:
 cli:
   - name: loop
     about: >-
-      Loop mode: iterate the agent toward `--target` until the deterministic
+      Loop mode: iterate the agent toward `<TARGET>` until the deterministic
       `--while`/`--until` condition, a `hya/loop:should_stop` hook, or the
       independent verifier stops the run.
     driver: loop
     args:
       - id: target
-        long: target
         required: true
+        value_name: TARGET
         help: "The loop target: what \"done\" means, judged independently."
-      - id: budget
-        long: budget
-        value: integer
-        help: Iteration budget (clamped to 1..=100 by the loop's hard ceiling).
       - id: max_iterations
         long: max-iterations
         value: integer
-        help: >-
-          Alias for `--budget` (mirrors `-p` goal mode's flag); `--budget` wins
-          when both are given.
+        help: Iteration budget (clamped to 1..=100 by the loop's hard ceiling).
       - id: while
         long: while
         value_name: CMD

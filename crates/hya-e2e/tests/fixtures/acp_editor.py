@@ -175,7 +175,7 @@ async def editor_main(binary, db):
             frame = await b.read()
             if frame.get("id") == req:
                 assert frame["error"]["code"] == -32000, frame
-                assert "hya login" in frame["error"]["data"]["hint"]
+                assert "hya auth login" in frame["error"]["data"]["hint"]
                 break
             assert frame.get("method") == "session/update", frame
         b.proc.stdin.close()

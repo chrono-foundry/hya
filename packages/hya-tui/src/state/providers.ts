@@ -180,9 +180,9 @@ export const providerKeyRows: readonly ProviderKeyRow[] = [
   { keys: "Enter", description: "Open the highlighted provider's models", hint: "Enter open", screens: ["list"] },
   { keys: "a", description: "Add a provider: name, protocol, base URL, key; its models are fetched right after", hint: "a add", screens: ["list"] },
   { keys: "t", description: "Test the highlighted model: sends hi with 1 output token and shows the reply, finish, and latency", hint: "t test", screens: ["detail"] },
-  { keys: "m", description: "Add a model by hand (written to the provider's models: in config.yaml)", hint: "m add model", screens: ["detail"] },
-  { keys: "e", description: "Edit the highlighted model's display name, context / output limits, and reasoning (config.yaml)", hint: "e edit", screens: ["detail"] },
-  { keys: "d", description: "Delete the highlighted model's config.yaml entry (asks first); a remote model stays listed", hint: "d delete override", screens: ["detail"] },
+  { keys: "m", description: "Add a model by hand (written to the provider's models in models.toml)", hint: "m add model", screens: ["detail"] },
+  { keys: "e", description: "Edit the highlighted model's display name, context / output limits, and reasoning (models.toml)", hint: "e edit", screens: ["detail"] },
+  { keys: "d", description: "Delete the highlighted model's models.toml entry (asks first); a remote model stays listed", hint: "d delete override", screens: ["detail"] },
   { keys: "k", description: "Set or replace the provider's API key (hidden input; applies at once)", hint: "k key", screens: ["list", "detail"] },
   { keys: "x", description: "Remove the provider's saved key (asks first)", hint: "x remove key", screens: ["list", "detail"] },
   { keys: "r", description: "Fetch the provider's latest model list", hint: "r refresh", screens: ["list", "detail"] },
@@ -442,7 +442,7 @@ function limitFields(model?: ModelSummary): FormField[] {
  * The `SetProviderModel` body of a submitted model form: only the fields the
  * user changed (add model: filled in), so values the server shows for a
  * model without real metadata (a fallback context limit, `reasoning`) are
- * never written into config.yaml. A cleared text or limit field is sent
+ * never written into models.toml. A cleared text or limit field is sent
  * empty / `0`, which removes that field from the entry; `default` reasoning
  * is omitted. `undefined` when an edit changed nothing.
  */
@@ -620,7 +620,7 @@ export function providerViewKey(view: ProviderViewState, key: KeyLike, data: Pro
     case "k": return { type: "update", view: { ...view, notice: undefined, form: setKeyForm(provider.id) } }
     case "x":
       if (provider.keySource !== "saved" && provider.keySource !== "oauth") {
-        return note(view, `${provider.id} has no saved key${provider.keySource === "config" ? " (its key comes from config.yaml)" : ""}`)
+        return note(view, `${provider.id} has no saved key${provider.keySource === "config" ? " (its key comes from models.toml)" : ""}`)
       }
       return { type: "update", view: { ...view, notice: undefined, form: confirmForm(`Remove the saved key of ${provider.id}? · Enter removes · Esc cancels`, "removeKey", provider.id) } }
     case "r": return { type: "command", command: { kind: "refresh", provider: provider.id } }
@@ -633,8 +633,8 @@ export function providerViewKey(view: ProviderViewState, key: KeyLike, data: Pro
   if (action === "t") return { type: "command", command: { kind: "test", provider: provider.id, model: id } }
   if (action === "e") return { type: "update", view: { ...view, notice: undefined, form: editModelForm(provider.id, model) } }
   // `d`
-  if (model.source !== "config" && model.source !== "override") return note(view, `${id} comes from the ${model.source || "remote"} list: it has no config.yaml entry to delete`)
-  return { type: "update", view: { ...view, notice: undefined, form: confirmForm(`Delete the config.yaml entry of ${id}? · Enter deletes · Esc cancels`, "deleteModel", provider.id, id) } }
+  if (model.source !== "config" && model.source !== "override") return note(view, `${id} comes from the ${model.source || "remote"} list: it has no models.toml entry to delete`)
+  return { type: "update", view: { ...view, notice: undefined, form: confirmForm(`Delete the models.toml entry of ${id}? · Enter deletes · Esc cancels`, "deleteModel", provider.id, id) } }
 }
 
 /** The footer hint for the current screen, filter, or pop-up. */

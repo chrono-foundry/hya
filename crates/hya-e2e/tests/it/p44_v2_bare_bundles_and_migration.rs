@@ -1876,7 +1876,7 @@ async fn hya_migration_check_run_v2_replay_and_rollback() {
     let bundles_str = bundles_dir.display().to_string();
     let backup_str = backup_dir.display().to_string();
 
-    let pre_check_hya = run_hya(&["--db", &db_str, "sessions"]);
+    let pre_check_hya = run_hya(&["--db", &db_str, "session", "list"]);
     assert!(
         !pre_check_hya.status.success(),
         "v2 hya must refuse unmigrated v1 database"
@@ -1966,20 +1966,20 @@ async fn hya_migration_check_run_v2_replay_and_rollback() {
     );
 
     // 5. Real v2 `hya` replays the migrated SQLite database cleanly.
-    let sessions_out = run_hya(&["--db", &db_str, "sessions"]);
+    let sessions_out = run_hya(&["--db", &db_str, "session", "list"]);
     assert!(
         sessions_out.status.success(),
-        "v2 hya sessions failed on migrated DB: stderr={}",
+        "v2 hya session list failed on migrated DB: stderr={}",
         String::from_utf8_lossy(&sessions_out.stderr)
     );
     let sessions_stdout = String::from_utf8_lossy(&sessions_out.stdout);
     let session_str = session_id.to_string();
     assert!(
         sessions_stdout.contains(&session_str),
-        "migrated session {session_str} missing from `hya sessions`: {sessions_stdout}"
+        "migrated session {session_str} missing from `hya session list`: {sessions_stdout}"
     );
 
-    let tail_out = run_hya(&["--db", &db_str, "tail-session", &session_str]);
+    let tail_out = run_hya(&["--db", &db_str, "session", "events", &session_str]);
     assert!(
         tail_out.status.success(),
         "v2 hya tail-session failed on migrated DB: stderr={}",
@@ -2016,25 +2016,39 @@ async fn hya_migration_check_run_v2_replay_and_rollback() {
     assert_eq!(std::fs::read(&bundle_yaml_path).unwrap(), orig_bundle);
 
     // Confirm restored DB is v1 again (rejected by v2 `hya`).
-    let post_rollback_hya = run_hya(&["--db", &db_str, "sessions"]);
+    let post_rollback_hya = run_hya(&["--db", &db_str, "session", "list"]);
     assert!(
         !post_rollback_hya.status.success(),
         "rolled-back v1 DB must once again be rejected by v2 hya"
     );
 }
 
-/// The config of a bare selection plus `enable`, a provider `p` of `kind` and
-/// an OpenAI-compatible provider `local`, both served by FakeLlm at `base`.
-fn provider_bundle_config(kind: &str, enable: &[&str], base: &str, api_key: bool) -> String {
+/// The config and models files of a bare selection plus `enable`, a provider
+/// `p` of `kind` and an OpenAI-compatible provider `local`, both served by
+/// FakeLlm at `base`.
+fn provider_bundle_config(
+    kind: &str,
+    enable: &[&str],
+    base: &str,
+    api_key: bool,
+) -> (String, String) {
     let key = if api_key {
-        "    api_key: e2e-test-key\n"
+        "api_key = \"e2e-test-key\"\n"
     } else {
         ""
     };
-    format!(
-        "schema_version: 2\ndefault_model: local/model\nproviders:\n  p:\n    kind: {kind}\n    base_url: {base}\n{key}    models:\n      - id: model\n  local:\n    kind: openai\n    base_url: {base}\n    api_key: e2e-test-key\n    models:\n      - id: model\npermission:\n  model: allow\n  rules: []\nbundles:\n  builtin:\n    profile: bare\n    enable: [{}]\n",
-        enable.join(", ")
-    )
+    let enable_items = enable
+        .iter()
+        .map(|id| format!("\"{id}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let config = format!(
+        "schema_version = 3\ndefault_model = \"local/model\"\n\n[permission]\nmodel = \"allow\"\nrules = []\n\n[bundles.builtin]\nprofile = \"bare\"\nenable = [{enable_items}]\n"
+    );
+    let models = format!(
+        "schema_version = 1\n\n[providers.p]\nkind = \"{kind}\"\nbase_url = \"{base}\"\n{key}models = [\"model\"]\n\n[providers.local]\nkind = \"openai\"\nbase_url = \"{base}\"\napi_key = \"e2e-test-key\"\nmodels = [\"model\"]\n"
+    );
+    (config, models)
 }
 
 /// T2.63 — bare plus one provider bundle against fake wire streams.
@@ -2104,16 +2118,16 @@ async fn bare_plus_one_provider_bundle_matrix() {
             .expect("headless env");
         let codex = kind == "openai-codex";
         let hya = env.xdg_config_home.join("hya");
-        std::fs::write(
-            hya.join("config.yaml"),
-            provider_bundle_config(kind, &[bundle], &env.fake.base_url(), !codex),
-        )
-        .unwrap();
+        let (config_toml, models_toml) =
+            provider_bundle_config(kind, &[bundle], &env.fake.base_url(), !codex);
+        std::fs::write(hya.join("config.toml"), config_toml).unwrap();
+        std::fs::write(hya.join("models.toml"), models_toml).unwrap();
         if codex {
-            // A credential exactly as 0.51 writes it, valid for a long time.
+            let hya_data = env.xdg_data_home.join("hya");
+            std::fs::create_dir_all(&hya_data).unwrap();
             std::fs::write(
-                hya.join("auth/p.yaml"),
-                "type: oauth\ntoken: null\noauth_type: openai-codex\naccess_token: codex-e2e-access\nrefresh_token: codex-e2e-refresh\nexpires_at: 2099-01-01T00:00:00Z\naccount_id: acct-e2e\nid_token: null\n",
+                hya_data.join("auth.json"),
+                r#"{"p":{"type":"oauth","oauth_type":"openai-codex","access_token":"codex-e2e-access","refresh_token":"codex-e2e-refresh","expires_at":"2099-01-01T00:00:00Z","account_id":"acct-e2e"}}"#,
             )
             .unwrap();
         }
@@ -2161,11 +2175,11 @@ async fn bare_plus_one_provider_bundle_matrix() {
         .build_headless()
         .await
         .expect("headless env");
-    std::fs::write(
-        env.xdg_config_home.join("hya/config.yaml"),
-        provider_bundle_config("anthropic", &[], &env.fake.base_url(), true),
-    )
-    .unwrap();
+    let (config_toml, models_toml) =
+        provider_bundle_config("anthropic", &[], &env.fake.base_url(), true);
+    let hya = env.xdg_config_home.join("hya");
+    std::fs::write(hya.join("config.toml"), config_toml).unwrap();
+    std::fs::write(hya.join("models.toml"), models_toml).unwrap();
     let run = |model: &str| {
         let mut exec = env.command();
         exec.args(["--yolo", "--model", model, "--db"])

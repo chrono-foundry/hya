@@ -22,7 +22,7 @@ impl Foreground {
     fn start(scratch: &Scratch, db: &std::path::Path, grpc_bind: &str) -> Self {
         let mut child = scratch
             .hya()
-            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
             .arg(db)
             .env("HYA_GRPC_BIND", grpc_bind)
             .stdout(Stdio::piped())

@@ -15,8 +15,8 @@ Bare `hya` opens the TUI and WebUI only when both `stdin` and `stdout` are real 
 Another process (often a second `hya` window!) is already using port `3250`. Your terminal TUI still works fine. To get a WebUI for this window too, pick another port or let Hya pick a free one:
 
 ```sh
-hya --port 3251
-hya --port 0       # Picks a free port; check /status to see the URL
+hya --web-port 3251
+hya --web-port 0       # Picks a free port; check /status to see the URL
 ```
 
 ### `Bun is required...` or `the TUI is not installed`
@@ -30,14 +30,14 @@ hya --port 0       # Picks a free port; check /status to see the URL
 
 ### Where do I find Hya's crash or error logs?
 
-Check these two log files:
+Run `hya doctor` for a quick health check, or inspect the log files directly:
 
 ```sh
+# Background server (daemon) log
+hya server logs -n 50        # Or: hya server logs -f
+
 # TUI launcher & WebUI host log
 tail -n 50 ~/.local/state/hya/hya.log
-
-# Background server (daemon) log
-tail -n 50 ~/.local/state/hya/sessions.db.server.log
 ```
 
 ---
@@ -48,26 +48,26 @@ tail -n 50 ~/.local/state/hya/sessions.db.server.log
 
 Only one Hya server can own a `.db` file at a time (`<db>.runtime-owner.lock`).
 
-- **Starting a second `hya serve` on the default DB?** You don't need to—just run `hya` and it attaches to the running daemon automatically, or pass a separate `--db ./test.db`.
-- **Running `hya --db ... exec --bare` or `--pure` while a daemon owns that DB?** A running daemon already loaded its full config, so `--bare` and `--pure` cannot piggyback on it. Omit `--db` (to run in memory), pass a different `--db`, or stop the daemon first with `hya serve stop`.
+- **Starting a second `hya server run` on the default DB?** You don't need to—just run `hya` and it attaches to the running daemon automatically, or pass a separate `--db ./test.db`.
+- **Running `hya --db ... exec --bare` or `--pure` while a daemon owns that DB?** A running daemon already loaded its full config, so `--bare` and `--pure` cannot piggyback on it. Pass `--ephemeral` (to run in memory), pass a different `--db`, or stop the daemon first with `hya server stop`.
 - **Daemon hung during startup?** Force-restart it:
   ```sh
-  hya serve stop --force
-  hya serve start
+  hya server stop --force
+  hya server start
   ```
   *(Never delete `<db>.runtime-owner.lock` by hand—the OS kernel releases the lock automatically as soon as the process exits.)*
 
-### `backend 0.x ≠ tui 0.y · hya serve restart`
+### `backend 0.x ≠ tui 0.y · hya server restart`
 
 You updated `hya`, and the old background server is still running from before the update. Restart it—any open TUI windows will reconnect automatically:
 
 ```sh
-hya serve restart
+hya server restart
 ```
 
-### `Backend stopped (hya serve stop) · /reconnect starts it again`
+### `Backend stopped (hya server stop) · /reconnect starts it again`
 
-Someone ran `hya serve stop` in another terminal. Type **`/reconnect`** inside the TUI (or run `hya serve start`) to bring the server back up.
+Someone ran `hya server stop` in another terminal. Type **`/reconnect`** inside the TUI (or run `hya server start`) to bring the server back up.
 
 ---
 
@@ -76,15 +76,15 @@ Someone ran `hya serve stop` in another terminal. Type **`/reconnect`** inside t
 ### Hya is stuck on `hya/offline` and just echoes my messages
 
 No live model was found! Check:
-1. Open **`/key`** in the TUI (or run `hya provider list`) to see whether any provider is configured and marked `ready`.
-2. If you edited `models.toml`, check for a `[providers.<id>]` table and run `hya config validate`. Reopen `/model` to reload the catalog.
-3. If you used `api_key: "{env:ANTHROPIC_API_KEY}"`, verify `echo "$ANTHROPIC_API_KEY"` is non-empty in the shell *before* starting the daemon (or save the key permanently with `hya login anthropic "$ANTHROPIC_API_KEY"`).
+1. Open **`/key`** in the TUI (or run `hya provider list` / `hya doctor`) to see whether any provider is configured and marked `ready`.
+2. If you edited `~/.config/hya/models.toml` by hand, check for a `[providers.<id>]` table and run `hya config validate`. Reopen `/model` to reload the catalog (or run `hya server restart`).
+3. If you used `api_key = "{env:ANTHROPIC_API_KEY}"`, verify `echo "$ANTHROPIC_API_KEY"` is non-empty in the shell *before* starting the daemon (or save the key permanently with `printf '%s\n' "$ANTHROPIC_API_KEY" | hya auth login anthropic --api-key-stdin`).
 
 ### `unknown provider for model`
 
-The model ID you asked for isn't listed under any configured provider. Run `hya models --refresh` to pull the latest remote model list, then check `hya models` for the exact `provider/model` spelling.
+The model ID you asked for isn't listed under any configured provider. Run `hya model list --refresh` to pull the latest remote model list, then check `hya model list` for the exact `provider/model` spelling.
 
-### Edits or shell commands immediately fail in `hya exec`, `-p`, or `hya loop`
+### Edits or shell commands immediately fail in `hya exec`, `hya goal`, or `hya loop`
 
 In non-interactive headless runs, there is no human at the keyboard to answer `"Allow this command?"` prompts—so any `"ask"` prompt is **denied automatically** for safety.
 
@@ -103,17 +103,17 @@ To block malicious websites from attacking your local Hya server through your br
 If you intentionally reach Hya over a LAN IP, Tailscale hostname, or reverse proxy, allow that hostname explicitly:
 
 ```sh
-hya serve --bind 0.0.0.0:8080 --allow-host 192.168.1.20 --allow-host my-box.ts.net
+hya server run --bind 0.0.0.0:8080 --allow-host 192.168.1.20 --allow-host my-box.ts.net
 # Or on the background daemon:
-hya serve restart --allow-host my-box.ts.net
+hya server restart --allow-host my-box.ts.net
 ```
 
 ### `503 unavailable: remote backend is offline, or the relay link was rotated or is wrong`
 
-Your laptop reached `hya proxy`, but couldn't open a room to your workstation:
-1. On your workstation, check `hya serve relay status`. If disconnected, run `hya serve relay connect <proxy-url>`.
-2. Did you run `hya serve relay rotate`? Old links look identical to an offline machine so strangers can't probe rooms. Grab the fresh link on your workstation with `hya serve relay link`.
-3. Putting nginx, Caddy, or Cloudflare Tunnel in front of `hya proxy`? Run diagnostics to check whether HTTP/2 or WebSockets are being stripped:
+Your laptop reached `hya relay proxy`, but couldn't open a room to your workstation:
+1. On your workstation, check `hya relay status`. If disconnected, run `hya relay connect <proxy-url>`.
+2. Did you run `hya relay rotate`? Old links look identical to an offline machine so strangers can't probe rooms. Grab the fresh link on your workstation with `hya relay link`.
+3. Putting nginx, Caddy, or Cloudflare Tunnel in front of `hya relay proxy`? Run diagnostics to check whether HTTP/2 or WebSockets are being stripped:
    ```sh
    hya relay doctor https://relay.example.com
    ```

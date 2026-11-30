@@ -79,7 +79,7 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
     create_db(&root.join("s.db"))?;
     let started = scratch
         .hya()
-        .args(["serve", "start", "--json", "--db"])
+        .args(["server", "start", "--json", "--db"])
         .arg(root.join("s.db"))
         .output()?;
     let info: Value = serde_json::from_slice(&started.stdout)?;
