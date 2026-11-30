@@ -395,6 +395,25 @@ impl Sdk {
         .await
     }
 
+    /// `POST /v2/sessions/{id}/fork` — fork a session at its current head.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn fork_session(&self, session: &str) -> Result<pb::SessionInfo, SdkError> {
+        let response: pb::ForkSessionResponse = self
+            .call(
+                reqwest::Method::POST,
+                &format!("/v2/sessions/{}/fork", encode_component(session)),
+                None,
+                Some(&pb::ForkSessionRequest {
+                    session: session.to_owned(),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        Ok(response.session.unwrap_or_default())
+    }
+
     /// `DELETE /v2/sessions/{id}` — delete a session and its subagent tree.
     ///
     /// # Errors
