@@ -53,6 +53,15 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
     let mut manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: {version} }}\n"
     );
+    if !requires.is_empty() {
+        let ids: Vec<_> = requires
+            .iter()
+            .map(|spec| spec.split_once('@').map_or(*spec, |(id, _)| id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        manifest.push_str(&format!("requires: {}\n", json!(ids)));
+    }
     let mut files = Vec::new();
     let runtime = if native {
         manifest.push_str("runtime: { kind: native, abi_version: 2, library: libfixture.so }\n");
@@ -414,6 +423,18 @@ async fn remote_registry_cli_lifecycle() {
         error
             .to_string()
             .contains("official artifact acme/leaf requires a Sigstore bundle"),
+        "{error:#}"
+    );
+
+    // A publisher's signed archive prerequisites cannot be suppressed in registry metadata.
+    let mut omitted = signed.clone();
+    omitted["requires"] = json!([]);
+    bundle(&root, "signed", &[omitted], "official");
+    let error = cli(&["install", "acme/signed", "-y"]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("omits archive prerequisite acme/leaf"),
         "{error:#}"
     );
 

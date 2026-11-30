@@ -37,7 +37,8 @@ hya abi info --json
   `--registry URL` selects a source. A direct URL can use HTTPS, loopback HTTP
   (for example `http://127.0.0.1:8080`), or a local `file://` path.
   `--require-official` verifies official Sigstore provenance for every
-  archive in the dependency closure. Installs from the built-in `official`
+  archive in the dependency closure. The registry release must list every
+  prerequisite declared inside the archive. Installs from the built-in `official`
   registry enforce the same policy automatically. `-y` accepts prompts.
 - `install --from-source` permits a pinned source build when no prebuilt
   archive matches. `--auto-toolchain` permits installing the exact Rust

@@ -146,6 +146,15 @@ impl ResolvedBundle {
             self.manifest.id,
             self.version.version
         );
+        for required in bundle.requires() {
+            anyhow::ensure!(
+                self.version.requires.iter().any(|spec| {
+                    spec.split_once('@').map_or(spec.as_str(), |(id, _)| id) == required
+                }),
+                "registry release for {} omits archive prerequisite {required}",
+                identity.id
+            );
+        }
         let native = bundle
             .runtime()
             .filter(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native);
