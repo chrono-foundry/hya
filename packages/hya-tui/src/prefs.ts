@@ -16,7 +16,7 @@ export interface TuiPreferences {
   vim?: boolean
   /** Desktop notifications when unfocused (`/notifications`; src/notify.ts); default on. */
   notifications?: boolean
-  /** Default permission mode for sessions this TUI creates; unset defaults to manual. */
+  /** Default permission mode for sessions this TUI creates; legacy manual and yolo are aliases for default and bypass. */
   permissionMode?: string
   /** Versioned whole-workspace split tree; exactly one conversation pane. */
   paneLayout?: PaneLayout

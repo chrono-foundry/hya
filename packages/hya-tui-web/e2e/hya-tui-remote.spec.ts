@@ -5,7 +5,7 @@
 // the terminal after it was submitted.
 
 import { spawn, type ChildProcess } from "node:child_process"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Tui } from "./harness"
@@ -36,6 +36,13 @@ const test = launchTest.extend<{ remote: Remote }>({
     const root = await mkdtemp(join(tmpdir(), "hya-tui-remote-"))
     const env: Record<string, string> = {}
     for (const name of ["home", "config", "data", "state", "cache", "work"]) await mkdir((env[name] = join(root, name)), { recursive: true })
+    const remoteCfgDir = join(env.config!, "hya")
+    const realWork = await realpath(env.work!)
+    await mkdir(remoteCfgDir, { recursive: true })
+    await writeFile(
+      join(remoteCfgDir, "permissions.toml"),
+      `schema_version = 1\n\n[projects.${JSON.stringify(realWork)}]\ntrust = "all"\n`,
+    )
     const isolated = {
       HOME: env.home!,
       XDG_CONFIG_HOME: env.config!,

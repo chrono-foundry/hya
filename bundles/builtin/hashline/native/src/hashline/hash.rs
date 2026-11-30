@@ -224,19 +224,6 @@ pub(super) fn visible_lines(text: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
-/// Count visible normalized lines without copying their contents.
-#[must_use]
-pub(super) fn visible_line_count(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    let count = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    if text.ends_with('\n') {
-        count.saturating_sub(1)
-    } else {
-        count
-    }
-}
 
 /// Format one visible line with a caller-selected number-column width.
 pub(super) fn format_hashline_line_with_width<L: AsRef<str>>(

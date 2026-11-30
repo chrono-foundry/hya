@@ -87,11 +87,21 @@ impl Route {
         match self {
             Self::Driver(_) => FlagCaps::DRIVER_RUNTIME,
             Self::Api {
-                database: Some(db), ..
-            } if db.read => FlagCaps::BUNDLES_AND_DB,
+                bundle,
+                database: Some(db),
+                ..
+            } if db.read => FlagCaps {
+                trust: bundle == "hya/workflow",
+                ..FlagCaps::BUNDLES_AND_DB
+            },
             Self::Api {
-                database: Some(_), ..
-            } => FlagCaps::FULL_RUNTIME,
+                bundle,
+                database: Some(_),
+                ..
+            } => FlagCaps {
+                trust: bundle == "hya/workflow",
+                ..FlagCaps::FULL_RUNTIME
+            },
             Self::Api { database: None, .. } => FlagCaps::DRIVER_RUNTIME,
         }
     }

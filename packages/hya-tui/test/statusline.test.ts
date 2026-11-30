@@ -27,7 +27,7 @@ test("the ctx bar fills a cell per 20%, at least one above 0%", () => {
 test("segments read the session, mode, usage, and workspace; empty facts are omitted", () => {
   const store = open({ title: "Fix tests", effectiveEffort: "high", usage: { input: "12000", output: "300" } })
   expect(statusPart(store.state, "model", env)).toEqual({ id: "model", text: "model · high", tone: "fg" })
-  expect(statusPart(store.state, "mode", env)).toEqual({ id: "mode", text: "manual", tone: "muted" })
+  expect(statusPart(store.state, "mode", env)).toEqual({ id: "mode", text: "default", tone: "muted" })
   expect(statusPart(store.state, "agent", env)?.text).toBe("hya-main")
   expect(statusPart(store.state, "cwd", env)?.text).toBe("~/src/work")
   expect(statusPart(store.state, "tokens", env)?.text).toBe("12.3k tok")
@@ -54,7 +54,7 @@ test("ctx warns from 80% and alarms from 95%; yolo is the error color", () => {
   round("950")
   expect(statusPart(store.state, "ctx", env)?.tone).toBe("error")
   store.setSelected({ ...store.state.selected!, permissionMode: "yolo" })
-  expect(statusPart(store.state, "mode", env)).toEqual({ id: "mode", text: "⚠ yolo", tone: "error" })
+  expect(statusPart(store.state, "mode", env)).toEqual({ id: "mode", text: "⚠ bypass", tone: "error" })
 })
 
 test("the project name stands for the directory when a Project is active", () => {
@@ -92,7 +92,7 @@ test("statusLine keeps the configured order and skips empty segments", () => {
   const line = statusLine(store.state, [...statusSegments], 200, env)
   expect(line.left.map((item) => item.id)).toEqual(["model", "mode", "agent", "cwd", "tokens"])
   expect(line.right?.text).toBe("hysec_1")
-  expect(borderInfoText(store.state, ["model", "mode"], 80, env)).toBe(" model · manual ")
+  expect(borderInfoText(store.state, ["model", "mode"], 80, env)).toBe(" model · default ")
   expect(borderInfoText(store.state, ["model", "mode"], 6, env)).toBe(" mode…")
   expect(borderInfoText(store.state, [], 80, env)).toBe("")
 })

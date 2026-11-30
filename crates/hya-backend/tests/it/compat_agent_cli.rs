@@ -28,7 +28,7 @@ fn write_config_with_default_agent(scratch: &Scratch, agent_id: &str) -> TestRes
     std::fs::write(
         dir.join("config.toml"),
         format!(
-            "schema_version = 3\ndefault_model = \"hya/offline\"\nmcp = {{}}\nplugins = {{}}\ndefault_agent = \"{agent_id}\"\n\n[permission]\nmodel = \"default\"\nrules = []\n"
+            "schema_version = 3\ndefault_model = \"hya/offline\"\nmcp = {{}}\nplugins = {{}}\ndefault_agent = \"{agent_id}\"\n"
         ),
     )?;
     Ok(())
@@ -209,6 +209,10 @@ fn exec_resolves_project_bundle_default_agent_and_rejects_unselectable_agent() -
         "You are the project lead.\n",
     )?;
     write_config_with_default_agent(&scratch, "exec-project-lead")?;
+    assert_success(
+        "trust exec project",
+        &scratch.hya().args(["trust", "set", "all"]).output()?,
+    );
 
     let ok = scratch.hya().args(["exec", "--json", "hello"]).output()?;
     assert_success("exec project bundle agent", &ok);

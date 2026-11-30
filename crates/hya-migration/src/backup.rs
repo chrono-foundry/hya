@@ -49,6 +49,8 @@ pub enum ArtifactKind {
     ConfigToml,
     /// Standalone model catalog.
     ModelsToml,
+    /// User-local permission policy and Project trust.
+    PermissionsToml,
     /// Legacy provider credential.
     AuthYaml,
     /// Unified credential store.

@@ -17,11 +17,19 @@ pub enum ConfigSchemaKind {
     Profile,
     /// Terminal UI preferences and structure.
     Tui,
+    /// User-local permission policy and Project trust.
+    Permissions,
 }
 
 impl ConfigSchemaKind {
     /// All published schemas.
-    pub const ALL: [Self; 4] = [Self::Config, Self::Models, Self::Profile, Self::Tui];
+    pub const ALL: [Self; 5] = [
+        Self::Config,
+        Self::Models,
+        Self::Profile,
+        Self::Tui,
+        Self::Permissions,
+    ];
 
     /// Parse a lowercase schema name.
     pub fn parse(name: &str) -> Option<Self> {
@@ -35,6 +43,7 @@ impl ConfigSchemaKind {
             Self::Models => "models",
             Self::Profile => "profile",
             Self::Tui => "tui",
+            Self::Permissions => "permissions",
         }
     }
 
@@ -57,6 +66,7 @@ pub fn generate_schema(kind: ConfigSchemaKind) -> Value {
         }
         ConfigSchemaKind::Models => schemars::schema_for!(super::models_file::ModelsFile),
         ConfigSchemaKind::Tui => schemars::schema_for!(Tui),
+        ConfigSchemaKind::Permissions => schemars::schema_for!(PermissionsFile),
     }
     .to_value();
     match kind {
@@ -64,7 +74,9 @@ pub fn generate_schema(kind: ConfigSchemaKind) -> Value {
             schema["properties"]["schema_version"] = json!({"const": super::CONFIG_SCHEMA_VERSION});
             schema["required"] = json!(["schema_version"]);
         }
-        ConfigSchemaKind::Models => schema["properties"]["schema_version"] = json!({"const": 1}),
+        ConfigSchemaKind::Models | ConfigSchemaKind::Permissions => {
+            schema["properties"]["schema_version"] = json!({"const": 1});
+        }
         ConfigSchemaKind::Profile => {
             let mut properties = BTreeMap::new();
             if let Some(base) = schema["properties"].as_object() {
@@ -132,23 +144,6 @@ enum PluginKind {
     Bun,
     Claude,
     Other,
-}
-
-#[derive(JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Permission {
-    Allow,
-    Default,
-    Strict,
-    Danger,
-}
-
-#[derive(JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Target {
-    Tool,
-    Mcp,
-    Command,
 }
 
 #[derive(JsonSchema)]
@@ -228,6 +223,70 @@ pub(super) fn models(generator: &mut SchemaGenerator) -> Schema {
             {"type": "object", "additionalProperties": table}
         ]
     })
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PermissionsFile {
+    schema_version: u32,
+    #[serde(flatten)]
+    policy: PermissionFields,
+    presets: Option<BTreeMap<String, PermissionPresetConfig>>,
+    projects: Option<BTreeMap<String, ProjectPermissionsConfig>>,
+}
+
+#[derive(JsonSchema)]
+struct PermissionFields {
+    #[schemars(default, schema_with = "permission_mode")]
+    default_mode: Option<String>,
+    bypass_ignores_deny: Option<bool>,
+    allow: Option<Vec<String>>,
+    ask: Option<Vec<String>>,
+    deny: Option<Vec<String>>,
+    additional_directories: Option<Vec<std::path::PathBuf>>,
+}
+
+fn permission_mode(_: &mut SchemaGenerator) -> Schema {
+    let labels = [
+        "default",
+        "accept_edits",
+        "acceptEdits",
+        "auto_edits",
+        "plan",
+        "dont_ask",
+        "dontAsk",
+        "bypass",
+        "bypassPermissions",
+        "yolo",
+        "allow",
+        "strict",
+        "danger",
+    ];
+    json_schema!({"enum": labels})
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PermissionPresetConfig {
+    #[serde(flatten)]
+    policy: PermissionFields,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProjectPermissionsConfig {
+    trust: Option<Trust>,
+    updated_at: Option<String>,
+    #[serde(flatten)]
+    policy: PermissionFields,
+}
+
+#[derive(JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Trust {
+    None,
+    Limited,
+    All,
 }
 
 // Keep these definitions aligned with the rules in tuiConfig.ts and presets.ts.

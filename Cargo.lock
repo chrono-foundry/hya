@@ -1357,6 +1357,7 @@ dependencies = [
  "serde_norway",
  "sha2",
  "sqlx",
+ "tempfile",
  "thiserror 1.0.69",
  "time",
  "tokio",
@@ -1371,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",

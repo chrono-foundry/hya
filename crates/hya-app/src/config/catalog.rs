@@ -10,9 +10,7 @@ use hya_provider::{
 
 use super::ResolvedConfig;
 use super::edit::ConfigEditError;
-use super::file::{
-    EngineSettings, FileConfig, active_config_path, resolve_mcp, resolve_permission,
-};
+use super::file::{EngineSettings, FileConfig, active_config_path, resolve_mcp};
 use super::models_file::{ModelsFile, load_models_at, models_path_from_report};
 use super::provider::{
     EffectiveModel, ParsedProvider, ProviderCredential, ProviderSupport, is_local_preset,
@@ -38,9 +36,17 @@ pub struct ParsedConfig {
     path: std::path::PathBuf,
     file: FileConfig,
     models: ModelsFile,
+    permissions_store: Arc<super::PermissionsStore>,
 }
 
 impl ParsedConfig {
+    pub(crate) fn permission_settings(&self) -> (Arc<super::PermissionsStore>, Option<String>) {
+        (
+            self.permissions_store.clone(),
+            self.file.permission_preset.clone(),
+        )
+    }
+
     /// The file's built-in bundle selection (`bundles.builtin`).
     #[must_use]
     pub fn builtin_bundles(&self) -> &hya_bundle::BuiltinBundleSelection {
@@ -485,16 +491,24 @@ pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
     let path = active_config_path();
     let report = super::load_layers(&path, &[])?;
     let models_file = models_path_from_report(&path, &report);
+    let permissions_path = super::permissions_path_from_report(&path, &report);
     let configured = path.try_exists()?
         || super::profile::profile_path(&path, report.settings.active_profile())?.try_exists()?
-        || models_file.try_exists()?;
+        || models_file.try_exists()?
+        || permissions_path.try_exists()?
+        || report.settings.file.permission_preset.is_some();
     if !configured {
         return Ok(None);
     }
     let models = load_models_at(&models_file)?;
+    let permissions_store = Arc::new(super::PermissionsStore::with_preset(
+        permissions_path,
+        report.settings.file.permission_preset.clone(),
+    )?);
     Ok(Some(ParsedConfig {
         file: report.settings.file,
         models,
+        permissions_store,
         path,
     }))
 }
@@ -557,8 +571,14 @@ pub async fn resolve(
         path,
         file,
         mut models,
+        permissions_store,
     } = parsed;
-    let permission = resolve_permission(&file)?;
+    let permission = super::compile_effective_policy(
+        &permissions_store.snapshot(),
+        file.permission_preset.as_deref(),
+        &[],
+        None,
+    )?;
     let mcp = resolve_mcp(&file)?;
     let local = local_discovery_enabled(&models);
     let implicit_local = if local {
@@ -723,6 +743,8 @@ pub async fn resolve(
         settings: EngineSettings {
             file,
             config_file: Some(path),
+            permissions_store: Some(permissions_store),
+            permission_mode_override: None,
         },
     })
 }

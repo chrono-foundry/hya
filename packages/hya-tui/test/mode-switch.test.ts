@@ -12,6 +12,7 @@ const ask: Interaction = { id: "perm_1", session: "hysec_1", type: "INTERACTION_
 
 function harness(options: { interactions?: Interaction[][]; fail?: boolean; preferredMode?: string } = {}) {
   const store = createAppStore()
+  store.setPermissionModes([{ id: "manual" }, { id: "yolo" }])
   const calls: Array<{ method: string; body?: unknown }> = []
   const saved: string[] = []
   const listings = [...(options.interactions ?? [])]
@@ -67,7 +68,7 @@ test("Shift+Tab to yolo asks first; Enter applies it, re-lists interactions, and
   expect(store.state.modeConfirm).toBeUndefined()
   expect(calls).toEqual([{ method: "PATCH hysec_1", body: { permissionMode: "yolo" } }, { method: "listInteractions" }])
   expect(store.state.selected?.permissionMode).toBe("yolo")
-  expect(notices(store)).toEqual(["Permission mode → yolo"])
+  expect(notices(store)).toEqual(["Permission mode → bypass"])
   // Confirmed once per process: the next switch to yolo applies at once.
   modes.cycle()
   await modes.idle()
@@ -76,7 +77,7 @@ test("Shift+Tab to yolo asks first; Enter applies it, re-lists interactions, and
   expect(store.state.modeConfirm).toBeUndefined()
   await modes.idle()
   expect(store.state.selected?.permissionMode).toBe("yolo")
-  expect(notices(store)).toEqual(["Permission mode → yolo", "Permission mode → manual", "Permission mode → yolo"])
+  expect(notices(store)).toEqual(["Permission mode → bypass", "Permission mode → default", "Permission mode → bypass"])
 })
 
 test("switching to yolo closes the pending asks the backend allowed", async () => {
@@ -96,7 +97,7 @@ test("Esc cancels the yolo confirmation and nothing is sent", () => {
   expect(store.state.modeConfirm).toBeUndefined()
   expect(store.state.selected?.permissionMode).toBe("manual")
   expect(calls).toEqual([])
-  expect(store.state.status).toBe("Permission mode unchanged · manual")
+  expect(store.state.status).toBe("Permission mode unchanged · default")
 })
 
 test("another key cancels the confirmation and is not consumed", () => {
@@ -177,7 +178,7 @@ test("a sessionUpdated frame with a new mode updates the session and adds one no
   // The same mode again (our own PATCH echoed) adds no second notice.
   store.applyPermissionMode("yolo")
   store.applyEvent({ seq: "6", session: "hysec_1", sessionUpdated: { permissionMode: "yolo" } })
-  expect(notices(store)).toEqual(["Permission mode → yolo"])
+  expect(notices(store)).toEqual(["Permission mode → bypass"])
   // A frame of another session is ignored.
   store.applyEvent({ seq: "7", session: "hysec_other", sessionUpdated: { permissionMode: "manual" } })
   expect(store.state.selected?.permissionMode).toBe("yolo")
@@ -190,5 +191,5 @@ test("a notice added while the transcript is empty stays above later messages", 
   store.setMessages("hysec_1", [{ id: "msg_1", role: "ROLE_USER", parts: [{ id: "p1", text: { text: "hi" } }] }] as never)
   store.applyPermissionMode("manual")
   expect(transcriptViews(store.state).map((view) => view.role === "divider" ? view.blocks.map((block) => block.kind === "text" ? block.text : "").join("") : view.id))
-    .toEqual(["Permission mode → yolo", "msg_1", "Permission mode → manual"])
+    .toEqual(["Permission mode → bypass", "msg_1", "Permission mode → default"])
 })

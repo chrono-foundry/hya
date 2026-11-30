@@ -22,10 +22,10 @@ function harness(client: Partial<HyaClient> = {}, copyWorks = true) {
     reviewPending: async () => { calls.push("pending") },
     refresh: async () => { calls.push("refresh") },
     refreshMessages: async () => { calls.push("refreshMessages") },
-    openSession: async (id) => { calls.push(`open ${id}`) },
+    openSession: async (id) => { calls.push(`open ${id}`); return true },
     newSession: async (agent, model) => { calls.push(`new ${agent ?? ""} ${model ?? ""}`.trim()) },
     newTemporarySession: async () => { calls.push("new temp") },
-    switchProject: async (id) => { calls.push(`project ${id}`) },
+    switchProject: async (id) => { calls.push(`project ${id}`); return true },
     refreshProjects: async () => { calls.push("projects") },
     openProviders: () => { calls.push("providers") },
     openDiff: () => { calls.push("diff") },
@@ -41,6 +41,7 @@ function harness(client: Partial<HyaClient> = {}, copyWorks = true) {
     quit: (mode) => { calls.push(`quit ${mode}`) },
     resume: async (id) => { calls.push(`resume ${id ?? ""}`.trim()) },
     openPicker: (picker) => { pickers.push(picker) },
+    projectTrust: async () => undefined,
     requestPermissionMode: async (mode) => { calls.push(`mode ${mode}`) },
     openHelp: () => { calls.push("help") },
     savePreferences: (patch) => { calls.push(`prefs ${JSON.stringify(patch)}`) },
@@ -563,7 +564,7 @@ test("/status shows server, version, directory, session, agent, model, and mode"
   expect(text).toContain("Agent       hya-main")
   expect(text).toContain("Model       openai/gpt")
   expect(text).toContain("Thinking    default")
-  expect(text).toContain("Mode        yolo")
+  expect(text).toContain("Mode        bypass")
   expect(text).not.toContain("WebUI")
 })
 

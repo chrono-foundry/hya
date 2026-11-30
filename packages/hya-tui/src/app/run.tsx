@@ -92,7 +92,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   // The terminal title (src/title.ts): written straight to stdout like the notification sequences below.
   const title = new TitleWriter((sequence) => { process.stdout.write(sequence) })
   let stopping = false
-  const shutdown = async (code: number, mode: ExitMode): Promise<void> => {
+  const shutdown = async (code: number, mode: ExitMode, message?: string): Promise<void> => {
     // Once: `renderer.destroy()` re-enters here synchronously (its "destroy" event).
     if (stopping) return
     stopping = true
@@ -103,6 +103,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     }
     // After the renderer's own teardown, which clears the title: restore the one saved at start.
     title.stop()
+    if (message) process.stderr.write(`hya-tui: ${message}\n`)
     await extensionManager.stopAll().catch(() => undefined)
     await controller?.close(mode).catch(() => undefined)
     grpcClient?.close()
@@ -223,7 +224,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   const reload = db ? reloadTui : undefined
   controller = createController({
     client, store, directory: options.directory, remote: options.remote === true,
-    quit: (mode) => void shutdown(0, mode),
+    quit: (mode, message) => void shutdown(message ? 1 : 0, mode, message),
     startup: { continue: options.continue, ...(options.session ? { session: options.session } : {}), ...(options.resume ? { resume: options.resume } : {}) },
     connectionHint: db
       ? `the hya server daemon of ${db} did not answer · hya serve status`
@@ -335,6 +336,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   ), renderer)
   startupMark("tui_tree_mounted")
   await starting
+  if (stopping || !store.state.ready || (!store.state.remote && !store.state.activeProjectId)) return
   startupMark("tui_controller_ready", store.state.status)
   void refreshExtensions()
   if (launch.reloaded) warnings.unshift(reloadedNotice)

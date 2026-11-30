@@ -1,3 +1,5 @@
+mod permissions;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -24,13 +26,14 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn build(
+    pub(crate) async fn build(
         targets: &MigrationTargets,
         config: &ConfigMigrationPlan,
         tui: &TuiMigrationPlan,
     ) -> Result<Self> {
         let mut plan = Self::default();
-        plan.config(targets, config)?;
+        let legacy_permissions = plan.config(targets, config)?;
+        plan.permissions(targets, legacy_permissions).await?;
         plan.auth(targets)?;
         plan.tui(targets, tui)?;
         for path in [&targets.model_cache_db]
@@ -111,7 +114,9 @@ impl Plan {
                     }
                     Some(0o600)
                 }
-                ArtifactKind::ConfigToml | ArtifactKind::ModelsToml => Some(0o600),
+                ArtifactKind::ConfigToml
+                | ArtifactKind::ModelsToml
+                | ArtifactKind::PermissionsToml => Some(0o600),
                 _ => file_mode(path),
             };
             atomic_write_bytes_with_mode(path, bytes, mode)?;
@@ -130,6 +135,9 @@ impl Plan {
                     hya_app::config::validate_models_file(path).map_err(|_| {
                         invalid(path, "migrated catalog does not match the models schema")
                     })?
+                }
+                ArtifactKind::PermissionsToml => {
+                    permissions::validate(path)?;
                 }
                 ArtifactKind::AuthJson => {
                     use hya_app::auth::{CredentialStore as _, JsonFileCredentialStore};
@@ -196,7 +204,11 @@ impl Plan {
         Ok(())
     }
 
-    fn config(&mut self, targets: &MigrationTargets, legacy: &ConfigMigrationPlan) -> Result<()> {
+    fn config(
+        &mut self,
+        targets: &MigrationTargets,
+        legacy: &ConfigMigrationPlan,
+    ) -> Result<Option<Toml>> {
         let path = &targets.config;
         let raw = read(path)?;
         let bundles_root = path.with_file_name("bundles");
@@ -210,7 +222,7 @@ impl Plan {
             }
         }
         if raw.is_none() && bundle_files.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let dest = path.with_file_name("config.toml");
         let mut config = legacy
@@ -222,6 +234,7 @@ impl Plan {
             .unwrap_or_default();
         config.insert("schema_version".into(), Toml::Integer(3));
         let providers = config.remove("providers");
+        let permissions = config.remove("permission");
 
         let original_bundle_files: Vec<_> = bundle_files.keys().cloned().collect();
         bundle_files.extend(legacy.bundle_config_writes.clone());
@@ -290,7 +303,7 @@ impl Plan {
             }
             self.empty_dirs.insert(bundles_root.clone());
         }
-        Ok(())
+        Ok(permissions)
     }
 
     fn auth(&mut self, targets: &MigrationTargets) -> Result<()> {

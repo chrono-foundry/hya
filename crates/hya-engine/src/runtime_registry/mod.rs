@@ -125,6 +125,10 @@ struct SessionSources {
 /// One published scope overlay and its composed snapshot.
 struct ScopeEntry {
     overlay: Arc<ScopeOverlay>,
+    /// When true, this scope carries only non-catalog overlays (such as trust
+    /// and permission slots) and inherits the base snapshot's catalog and
+    /// bundle sources on every recomposition.
+    inherits_base_catalog: bool,
     project_bundle_dirs: Arc<BTreeMap<String, PathBuf>>,
     /// Base generation `snapshot` was composed from; a different active base
     /// generation makes the next scoped bind recompose.
@@ -412,10 +416,7 @@ impl RuntimeRegistry {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        let directory = (!workdir.as_os_str().is_empty()).then_some(workdir);
-        self.bind_scoped_with_skills(scope, workdir, || {
-            self.discover_skills(directory, &[]).skills
-        })
+        self.bind_for_engine(scope, workdir, false)
     }
 
     /// [`Self::bind_scoped`] with caller-supplied skill discovery for
@@ -431,15 +432,94 @@ impl RuntimeRegistry {
         workdir: &Path,
         discover: impl FnOnce() -> Vec<SkillCatalogEntry>,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        let discovered = if self.pure_skills {
-            (self.builtin_skills)()
+        self.bind_scoped_inner(scope, workdir, false, Some(discover))
+    }
+
+    pub(crate) fn bind_for_engine(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        managed: bool,
+    ) -> Result<TurnBinding, RuntimeRefreshError> {
+        self.bind_scoped_inner(
+            scope,
+            workdir,
+            managed,
+            None::<fn() -> Vec<SkillCatalogEntry>>,
+        )
+    }
+
+    fn bind_scoped_inner(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        managed: bool,
+        discover: Option<impl FnOnce() -> Vec<SkillCatalogEntry>>,
+    ) -> Result<TurnBinding, RuntimeRefreshError> {
+        let supplied = if self.pure_skills {
+            Some((self.builtin_skills)())
         } else {
-            discover()
+            discover.map(|discover| discover())
         };
-        let mut last_generation = self
-            .publication
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = scope.key();
+        let (mut last_generation, overlay, discovered) = loop {
+            let before = self.scope_overlay(&key);
+            if managed
+                && scope
+                    .roots()
+                    .iter()
+                    .any(|root| !root.as_os_str().is_empty())
+                && before
+                    .as_ref()
+                    .is_none_or(|overlay| overlay.trusted_skill_roots.is_none())
+            {
+                return Err(RuntimeRefreshError::InvalidCandidate(format!(
+                    "catalog scope {key} has no active authorization overlay"
+                )));
+            }
+            let discovered = supplied.is_none().then(|| {
+                let directory = (!workdir.as_os_str().is_empty()).then_some(workdir);
+                let (directory, roots) = match before
+                    .as_ref()
+                    .and_then(|overlay| overlay.trusted_skill_roots.as_deref())
+                {
+                    Some(roots) => (
+                        directory
+                            .filter(|dir| {
+                                crate::catalog_scope::trusted_workdir(dir, scope.roots(), roots)
+                            })
+                            .or_else(|| roots.first().map(PathBuf::as_path)),
+                        roots,
+                    ),
+                    None if managed => (None, &[] as &[PathBuf]),
+                    None => (directory, scope.project_roots()),
+                };
+                self.discover_skills(directory, roots).skills
+            });
+            let generation = self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.scope_overlay(&key);
+            let before_roots = before
+                .as_ref()
+                .and_then(|overlay| overlay.trusted_skill_roots.as_deref());
+            let current_roots = current
+                .as_ref()
+                .and_then(|overlay| overlay.trusted_skill_roots.as_deref());
+            if before_roots.is_some() && current_roots.is_none() {
+                return Err(RuntimeRefreshError::InvalidCandidate(format!(
+                    "catalog scope {key} was invalidated during binding"
+                )));
+            }
+            if supplied.is_some() || before_roots == current_roots {
+                break (
+                    generation,
+                    current,
+                    supplied.or(discovered).unwrap_or_default(),
+                );
+            }
+        };
         let mut base = self.active();
         let agent_model_preferences = self.agent_model_preferences.borrow().clone();
         let mut agent_model_configuration = self.agent_model_configuration.borrow().clone();
@@ -454,7 +534,6 @@ impl RuntimeRegistry {
             base = self.publish_candidate(&mut last_generation, &base, candidate, &mut retired)?;
         }
 
-        let key = scope.key();
         let mut scopes = self
             .scopes
             .lock()
@@ -468,8 +547,13 @@ impl RuntimeRegistry {
                         Arc::clone(snapshot)
                     }
                     _ => {
-                        let composed =
-                            compose_scope(&mut last_generation, &base, &entry.overlay, &key)?;
+                        let composed = compose_scope(
+                            &mut last_generation,
+                            &base,
+                            &entry.overlay,
+                            entry.inherits_base_catalog,
+                            &key,
+                        )?;
                         entry.last_binding = Arc::downgrade(&composed);
                         replaced = entry.snapshot.replace(Arc::clone(&composed));
                         entry.base_generation = base.generation;
@@ -497,6 +581,12 @@ impl RuntimeRegistry {
             session_agent_models: Arc::new(BTreeMap::new()),
             place: Arc::new(BindingPlace {
                 workdir: workdir.to_path_buf(),
+                permission: overlay
+                    .as_ref()
+                    .and_then(|overlay| overlay.permission.clone()),
+                trusted_skill_roots: overlay
+                    .and_then(|overlay| overlay.trusted_skill_roots.clone())
+                    .or_else(|| managed.then(Vec::new)),
                 scope: scope.clone(),
                 project_bundle_dirs,
                 bundle_efforts,
@@ -539,17 +629,52 @@ impl RuntimeRegistry {
         key: ScopeKey,
         overlay: ScopeOverlay,
     ) -> Result<ConfigGeneration, RuntimeRefreshError> {
+        self.publish_scope_with_inheritance(key, overlay, false)
+    }
+
+    /// Publish (or replace) a scope overlay that inherits the base snapshot's
+    /// catalog and bundle sources on every composition instead of pinning the
+    /// catalog carried by `overlay`.
+    ///
+    /// Used for scopes without Project-local bundles (for example untrusted or
+    /// non-Project workdirs) so subsequent base catalog updates remain visible
+    /// without re-publishing the overlay.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::publish_scope`].
+    pub fn publish_scope_inheriting_base(
+        &self,
+        key: ScopeKey,
+        overlay: ScopeOverlay,
+    ) -> Result<ConfigGeneration, RuntimeRefreshError> {
+        self.publish_scope_with_inheritance(key, overlay, true)
+    }
+
+    fn publish_scope_with_inheritance(
+        &self,
+        key: ScopeKey,
+        overlay: ScopeOverlay,
+        inherits_base_catalog: bool,
+    ) -> Result<ConfigGeneration, RuntimeRefreshError> {
         let mut last_generation = self
             .publication
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let base = self.active();
-        let snapshot = compose_scope(&mut last_generation, &base, &overlay, &key)?;
+        let snapshot = compose_scope(
+            &mut last_generation,
+            &base,
+            &overlay,
+            inherits_base_catalog,
+            &key,
+        )?;
         self.remember_source_owners(snapshot.sources.values());
         let generation = snapshot.generation;
         let entry = ScopeEntry {
             project_bundle_dirs: Arc::new(overlay.project_bundle_dirs.clone()),
             overlay: Arc::new(overlay),
+            inherits_base_catalog,
             base_generation: base.generation,
             last_binding: Arc::downgrade(&snapshot),
             snapshot: Some(snapshot),
@@ -726,6 +851,15 @@ impl RuntimeRegistry {
             .active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = published;
+        let retired: Vec<_> = self
+            .scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+            .filter_map(|entry| entry.snapshot.take())
+            .collect();
+        drop(last_generation);
+        drop(retired);
         Ok(generation)
     }
 
@@ -848,6 +982,12 @@ impl RuntimeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Agent catalog of the last base publication.
+    #[must_use]
+    pub fn base_catalog(&self) -> Arc<AgentCatalog> {
+        Arc::clone(&self.active().catalog)
+    }
+
     /// Bundle sources of the last base publication, for composing Project
     /// catalogs without preparing unrelated running sources again.
     #[must_use]
@@ -954,6 +1094,7 @@ fn compose_scope(
     last_generation: &mut ConfigGeneration,
     base: &RuntimeSnapshot,
     overlay: &ScopeOverlay,
+    inherits_base_catalog: bool,
     key: &ScopeKey,
 ) -> Result<Arc<RuntimeSnapshot>, RuntimeRefreshError> {
     let failed = |source: RuntimeRefreshError| RuntimeRefreshError::ScopeCompose {
@@ -971,10 +1112,12 @@ fn compose_scope(
         ))));
     }
     let mut candidate = RuntimeCandidate::from_snapshot(base);
-    candidate.replace_catalog(Arc::clone(&overlay.catalog));
-    candidate
-        .replace_sources_of_kind(RuntimeSourceKind::Bundle, overlay.bundle_sources.clone())
-        .map_err(failed)?;
+    if !inherits_base_catalog {
+        candidate.replace_catalog(Arc::clone(&overlay.catalog));
+        candidate
+            .replace_sources_of_kind(RuntimeSourceKind::Bundle, overlay.bundle_sources.clone())
+            .map_err(failed)?;
+    }
     let plugins = overlay
         .plugin_sources
         .iter()

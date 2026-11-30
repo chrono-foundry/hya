@@ -36,7 +36,7 @@ fn schema_outputs_all_published_ids_and_writes_files() -> anyhow::Result<()> {
         json(run(home.path(), &["config", "schema"])?)?["$id"],
         "https://hya.ed-aisys.com/schema/v3/config.json"
     );
-    for kind in ["models", "profile", "tui"] {
+    for kind in ["models", "profile", "tui", "permissions"] {
         let output = run(
             home.path(),
             &["config", "schema", kind, "-o", "schema.json"],
@@ -194,7 +194,7 @@ fn paths_and_validate_resolve_inherited_models_and_tui() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn validates_only_registered_project_layers() -> anyhow::Result<()> {
+async fn validates_only_trusted_registered_project_layers() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     write(
         home.path(),
@@ -216,6 +216,26 @@ async fn validates_only_registered_project_layers() -> anyhow::Result<()> {
     store
         .create_project("Example", &[project.to_string_lossy().into_owned()])
         .await?;
+    assert_eq!(json(run(home.path(), &args)?)?["ok"], true);
+    for trust in ["none", "limited"] {
+        write(
+            home.path(),
+            "config/permissions.toml",
+            &format!(
+                "schema_version = 1\n[projects.{}]\ntrust = '{trust}'",
+                serde_json::to_string(&project)?
+            ),
+        )?;
+        assert_eq!(json(run(home.path(), &args)?)?["ok"], true);
+    }
+    write(
+        home.path(),
+        "config/permissions.toml",
+        &format!(
+            "schema_version = 1\n[projects.{}]\ntrust = 'all'",
+            serde_json::to_string(&project)?
+        ),
+    )?;
     let output = run(home.path(), &args)?;
     assert!(!output.status.success());
     let error: Value = serde_json::from_slice(&output.stdout)?;

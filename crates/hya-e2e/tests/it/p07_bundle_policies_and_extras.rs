@@ -185,6 +185,9 @@ for line in sys.stdin:
             "--max-iterations",
             "3",
         ])
+        .env_remove("HYA_HOME")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("MIAO_LOG", &log_path)
         .env("XDG_CONFIG_HOME", &env.backend.xdg_config_home)
         .env("XDG_DATA_HOME", &env.backend.xdg_data_home)
@@ -228,6 +231,9 @@ for line in sys.stdin:
         .unwrap();
     let bare_goal = Command::new(&env.backend.binary)
         .args(["--bare", "-p", "verify bare failure"])
+        .env_remove("HYA_HOME")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("XDG_CONFIG_HOME", &env.backend.xdg_config_home)
         .env("XDG_DATA_HOME", &env.backend.xdg_data_home)
         .env(
@@ -252,6 +258,16 @@ for line in sys.stdin:
     std::fs::write(
         disabled_cfg_dir.join("hya/config.toml"),
         "schema_version = 3\n\n[bundles.builtin]\nprofile = \"full\"\ndisable = [\"hya/goal\"]\n",
+    )
+    .unwrap();
+    let canonical_project =
+        std::fs::canonicalize(&env.backend.project).unwrap_or_else(|_| env.backend.project.clone());
+    std::fs::write(
+        disabled_cfg_dir.join("hya/permissions.toml"),
+        format!(
+            "schema_version = 1\n\n[projects.{}]\ntrust = \"all\"\n",
+            serde_json::to_string(&canonical_project.to_string_lossy()).unwrap(),
+        ),
     )
     .unwrap();
     let disabled_goal = Command::new(&env.backend.binary)

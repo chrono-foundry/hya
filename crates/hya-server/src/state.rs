@@ -39,6 +39,7 @@ pub struct AppState {
     question_requests: pending::QuestionRequests,
     mcp_control: Arc<dyn McpControl>,
     agent_model_control: Arc<dyn AgentModelControl>,
+    permissions_control: Option<Arc<dyn crate::PermissionsControl>>,
     provider_control: Arc<dyn ProviderControl>,
     bundle_control: Arc<dyn BundleControl>,
     default_agent: Option<String>,
@@ -153,6 +154,7 @@ impl AppState {
             question_requests: pending::QuestionRequests::new(),
             mcp_control: Arc::new(EmptyMcpControl),
             agent_model_control: Arc::new(EmptyAgentModelControl),
+            permissions_control: None,
             provider_control: Arc::new(EmptyProviderControl),
             bundle_control: Arc::new(EmptyBundleControl),
             default_agent: None,
@@ -298,8 +300,12 @@ impl AppState {
     /// Attach the permission-ask receiver and start the pending-request bridge.
     #[must_use]
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
-        self.permission_requests =
-            pending::PermissionRequests::spawn(rx, self.engine.store().clone(), &self.handlers);
+        self.permission_requests = pending::PermissionRequests::spawn(
+            rx,
+            self.engine.store().clone(),
+            Some(self.engine.clone()),
+            &self.handlers,
+        );
         self.reconfigured()
     }
 
@@ -311,6 +317,9 @@ impl AppState {
     /// # Errors
     /// Returns the store error when the saved rows cannot be read.
     pub async fn restore_saved_permissions(&self) -> Result<usize, hya_store::StoreError> {
+        if self.permissions_control.is_some() {
+            return Ok(0);
+        }
         self.permission_requests
             .restore_saved(self.engine.permission_plane())
             .await
@@ -339,6 +348,13 @@ impl AppState {
     #[must_use]
     pub fn with_agent_model_control(mut self, control: Arc<dyn AgentModelControl>) -> Self {
         self.agent_model_control = control;
+        self.reconfigured()
+    }
+
+    /// Attach the app-owned user permissions store.
+    #[must_use]
+    pub fn with_permissions_control(mut self, control: Arc<dyn crate::PermissionsControl>) -> Self {
+        self.permissions_control = Some(control);
         self.reconfigured()
     }
 
@@ -406,6 +422,7 @@ pub(crate) struct ServerState {
     pub(crate) global: support::global_state::GlobalState,
     pub(crate) mcp_control: Arc<dyn McpControl>,
     pub(crate) agent_model_control: Arc<dyn AgentModelControl>,
+    pub(crate) permissions_control: Option<Arc<dyn crate::PermissionsControl>>,
     pub(crate) provider_control: Arc<dyn ProviderControl>,
     pub(crate) bundle_control: Arc<dyn BundleControl>,
     pub(crate) pty: support::pty_state::PtyState,
@@ -442,6 +459,7 @@ impl ServerState {
             global: support::global_state::GlobalState::new(),
             mcp_control: app.mcp_control,
             agent_model_control: app.agent_model_control,
+            permissions_control: app.permissions_control,
             provider_control: app.provider_control,
             bundle_control: app.bundle_control,
             pty: support::pty_state::PtyState::new(),

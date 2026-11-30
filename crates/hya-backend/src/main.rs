@@ -20,6 +20,7 @@ mod doctor_cmd;
 mod exec_stream;
 mod frontend;
 mod models_cmd;
+mod permissions_cmd;
 mod profile_cmd;
 mod prompt;
 mod provider_cmd;
@@ -40,7 +41,7 @@ use std::io::{Read as _, Write as _};
 use anyhow::Context as _;
 use hya_app::{prepare_driver, run_headless_lead};
 use hya_engine::render_transcript;
-use hya_proto::{ProjectId, SessionId};
+use hya_proto::SessionId;
 use hya_store::SessionStore;
 use tokio_util::sync::CancellationToken;
 
@@ -147,11 +148,20 @@ async fn exec_entry(
     bundles: Option<String>,
     pure: bool,
     time_budget: Option<u64>,
+    trust_override: bool,
     session_arg: Option<String>,
     continue_session: bool,
 ) -> anyhow::Result<()> {
     match db_writer::claim_or_memory(db, "exec").await? {
         db_writer::Writer::Server(server) => {
+            if trust_override {
+                db_writer::exit_unroutable(
+                    "exec",
+                    db,
+                    &server,
+                    "--trust is local to the process that runs the session",
+                );
+            }
             if output == ExecOutput::TreeJson {
                 db_writer::exit_unroutable(
                     "exec",
@@ -228,18 +238,6 @@ async fn exec_entry(
             .await
         }
     }
-}
-
-/// Ensure a Project for `workdir`.
-pub(crate) async fn ensure_project_for_workdir(
-    store: &SessionStore,
-    workdir: &std::path::Path,
-) -> anyhow::Result<ProjectId> {
-    let (project, _created) = store
-        .ensure_project_for_path(&workdir.to_string_lossy())
-        .await
-        .context("ensure project for the working directory")?;
-    Ok(project.id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,6 +475,14 @@ async fn cmd_database_api(
     };
     match claimed {
         db_writer::Writer::Server(server) => {
+            if cli.trust.is_some() {
+                db_writer::exit_unroutable(
+                    command,
+                    &db_path,
+                    &server,
+                    "--trust is local to the process that runs the session",
+                );
+            }
             if let Some(reason) = database.refusal(&args, cli) {
                 db_writer::exit_unroutable(command, &db_path, &server, reason);
             }
@@ -517,16 +523,7 @@ async fn read_scope_roots(
     db: &str,
 ) -> anyhow::Result<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
     let cwd = std::env::current_dir().context("resolve current directory")?;
-    let cwd_str = cwd.to_string_lossy();
-    let project = if !db.is_empty() && std::path::Path::new(db).try_exists()? {
-        SessionStore::connect_read_only(db)
-            .await
-            .with_context(|| format!("open existing database read-only at {db}"))?
-            .resolve_project_by_path(&cwd_str)
-            .await?
-    } else {
-        None
-    };
+    let project = read_scope_project(db, &cwd).await?;
     let roots = match project {
         Some(project) if !project.roots.is_empty() => project
             .roots
@@ -540,28 +537,40 @@ async fn read_scope_roots(
 
 async fn read_scope_store(db: &str) -> anyhow::Result<SessionStore> {
     let cwd = std::env::current_dir().context("resolve current directory")?;
-    let cwd = cwd.to_string_lossy();
-    let project = if !db.is_empty() && std::path::Path::new(db).try_exists()? {
-        SessionStore::connect_read_only(db)
-            .await
-            .with_context(|| format!("open existing database read-only at {db}"))?
-            .resolve_project_by_path(&cwd)
-            .await?
-    } else {
-        None
-    };
+    let project = read_scope_project(db, &cwd).await?;
     let store = open_store("").await?;
     match project {
         Some(project) => {
             store.create_project(&project.name, &project.roots).await?;
         }
         None => {
-            store.ensure_project_for_path(&cwd).await?;
+            store
+                .ensure_project_for_path(&cwd.to_string_lossy())
+                .await?;
         }
     }
     Ok(store)
 }
 
+async fn read_scope_project(
+    db: &str,
+    cwd: &std::path::Path,
+) -> anyhow::Result<Option<hya_store::Project>> {
+    if db.is_empty() || !std::path::Path::new(db).try_exists()? {
+        return Ok(None);
+    }
+    let store = SessionStore::connect_read_only(db)
+        .await
+        .with_context(|| format!("open existing database read-only at {db}"))?;
+    Ok(hya_engine::catalog_scope::resolve_project(&store, cwd).await?)
+}
+
+/// Call a bundle's BundleApi endpoint `api` headlessly on `store` with
+/// `{"args": …, "cwd": …}` and print the reply's `{stdout, stderr,
+/// exit_code}`. A Session-scope endpoint gets `session` (`<command> Session …
+/// was not found` when missing) or a new session, deleted again when the call
+/// fails without writing to it; a Global one none.
+/// `offline` composes [`startup::HeadlessRuntime::start_offline`].
 #[allow(clippy::too_many_arguments)]
 async fn cmd_bundle_api(
     bundle: &str,
@@ -729,6 +738,11 @@ async fn run_bundle_command(
     }
     cli_args::reject_bare_only_flags(&cli)?;
     validate_flag_caps(&cli, label, route.flag_caps())?;
+    if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
+        startup::preflight_project_trust(&cli)?;
+    } else {
+        startup::apply_trust_override(&cli);
+    }
     let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
     if let bundle_cli::Route::Api {
         bundle,
@@ -795,10 +809,12 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             anyhow::bail!("-p/--print cannot be combined with a subcommand");
         }
         cli_args::reject_bare_only_flags(&cli)?;
-        validate_flag_caps(&cli, "hya -p", FlagCaps::FULL_RUNTIME)?;
+        validate_flag_caps(&cli, "hya -p", FlagCaps::HEADLESS_RUNTIME)?;
+        startup::preflight_project_trust(&cli)?;
         let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
         let prompt = read_prompt_arg(raw_prompt)?;
         let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+        let trust_override = cli.trust.is_some();
         return exec_entry(
             prompt,
             model,
@@ -809,6 +825,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             cli.bundles,
             cli.pure,
             None,
+            trust_override,
             None,
             false,
         )
@@ -821,6 +838,15 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     }
 
     match command {
+        Some(Command::Trust { command }) => {
+            validate_flag_caps(&cli, "hya trust", FlagCaps::NONE)?;
+            permissions_cmd::trust(command)
+        }
+        Some(Command::Permissions { command }) => {
+            validate_flag_caps(&cli, "hya permissions", FlagCaps::DB_ONLY)?;
+            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            permissions_cmd::permissions(command, &db).await
+        }
         Some(Command::Profile { command }) => {
             validate_flag_caps(&cli, "hya profile", FlagCaps::NONE)?;
             profile_cmd::run(command)
@@ -836,6 +862,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                     bundles: true,
                     pure: false,
                     db: true,
+                    trust: false,
                 },
             };
             validate_flag_caps(&cli, "hya config", caps)?;
@@ -945,7 +972,8 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             session,
             ephemeral,
         })) => {
-            validate_flag_caps(&cli, "hya exec", FlagCaps::FULL_RUNTIME)?;
+            validate_flag_caps(&cli, "hya exec", FlagCaps::HEADLESS_RUNTIME)?;
+            startup::preflight_project_trust(&cli)?;
             if ephemeral && cli.db.is_some() {
                 anyhow::bail!("--ephemeral conflicts with --db");
             }
@@ -973,6 +1001,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 cli.bundles,
                 cli.pure,
                 time_budget,
+                cli.trust.is_some(),
                 session,
                 continue_session,
             )
@@ -980,6 +1009,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Acp) => {
             validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
+            startup::preflight_project_trust(&cli)?;
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
             acp::run(
                 absolute_db(resolve_default_db(cli.db.as_deref())),

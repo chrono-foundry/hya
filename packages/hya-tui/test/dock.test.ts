@@ -62,6 +62,6 @@ test("a band status line needs the band input; the band rule carries border info
   store.setStructure({ ...builtinPreset("dock"), composer: { ...builtinPreset("dock").composer, style: "box" } })
   expect(statusLineShown(store.state, 120, "below")).toBe(true)
   store.setStructure({ ...builtinPreset("dock"), statusline: { ...builtinPreset("dock").statusline, enabled: false }, composer: { ...builtinPreset("dock").composer, border_info: ["mode"] } })
-  expect(bandRule(store.state, 20, {})).toBe("─────────── manual ─")
+  expect(bandRule(store.state, 20, {})).toBe("────────── default ─")
   expect(Bun.stringWidth(bandRule(store.state, 20, {}))).toBe(20)
 })

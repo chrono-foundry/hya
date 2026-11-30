@@ -90,15 +90,19 @@ impl IsolatedRunEnv {
         }
         fs::write(project.join("README.md"), "hya-e2e-robust\n").expect("seed readme");
 
+        let canonical_project = fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
+        let permissions = format!(
+            "schema_version = 1\ndefault_mode = \"allow\"\n\n[projects.{}]\ntrust = \"all\"\n",
+            serde_json::to_string(&canonical_project.to_string_lossy())
+                .expect("serialize project path"),
+        );
+        fs::write(hya_cfg.join("permissions.toml"), permissions).expect("write permissions.toml");
+
         if let Some(base_url) = fake_base_url {
             let config = r#"schema_version = 3
 default_model = "fake/model"
 
 [plugins]
-
-[permission]
-model = "allow"
-rules = []
 "#;
             let models = format!(
                 r#"schema_version = 1

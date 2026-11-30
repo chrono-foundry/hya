@@ -141,4 +141,4 @@ enable = ["hya/loop"]
 
 ## Permissions in headless runs
 
-Remember that Hya checks permissions in headless commands (including `--bare` unless you pass `--yolo`). When running unattended inside a disposable CI container or VM where no human is sitting at the keyboard to press `1`, pass `--yolo` or configure explicit `allow` rules in `~/.config/hya/config.toml` (see **[Projects & Permissions](projects-and-permissions.md)**) so Hya can run your build and test commands without waiting.
+Headless commands, including `--bare`, use the active permission policy. Configure explicit `allow` rules in `permissions.toml` for unattended builds and tests. In a disposable CI container or VM, `--yolo` selects `bypass` and skips prompts while honoring denials by default. See [Projects, permissions, and trust](projects-and-permissions.md).

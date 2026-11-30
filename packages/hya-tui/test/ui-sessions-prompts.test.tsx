@@ -166,13 +166,13 @@ describe("permission & question prompts, returning chat, and permission modes", 
 
     // Switching to yolo asks for confirmation; Esc cancels; Enter confirms and saves preference; subsequent yolo doesn't re-ask.
     await runCmd(app, "/permissions yolo")
-    await app.waitForText("⚠ Enable yolo?")
+    await app.waitForText("⚠ Enable bypass?")
     await app.press("ESCAPE")
-    await app.waitForGone("⚠ Enable yolo?")
+    await app.waitForGone("⚠ Enable bypass?")
     expect(app.store.state.selected?.permissionMode).toBe("e2e/approver/echo-only")
 
     await runCmd(app, "/permissions yolo")
-    await app.waitForText("⚠ Enable yolo?")
+    await app.waitForText("⚠ Enable bypass?")
     await app.press("RETURN")
     await app.waitFor(() => app!.store.state.selected?.permissionMode === "yolo", "yolo confirmed")
     expect(JSON.parse(readFileSync(app.preferencesPath, "utf8")).permissionMode).toBe("yolo")
@@ -180,7 +180,7 @@ describe("permission & question prompts, returning chat, and permission modes", 
     await runCmd(app, "/permissions manual")
     await app.waitFor(() => app!.store.state.selected?.permissionMode === "manual", "manual restored")
     await runCmd(app, "/permissions yolo")
-    expect(app.find("⚠ Enable yolo?")).toBeNull() // already confirmed this process
+    expect(app.find("⚠ Enable bypass?")).toBeNull() // already confirmed this process
     await app.waitFor(() => app!.store.state.selected?.permissionMode === "yolo", "yolo without re-confirm")
   })
 })

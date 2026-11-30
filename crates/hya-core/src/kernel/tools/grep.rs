@@ -8,19 +8,21 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_proto::ToolSchema;
 use hya_tool::path::{display_path, resolve_file};
 use hya_tool::{
-    Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy, cap_tool_output_with_policy,
-    serialized_string_len,
+    Action, PermissionPlane, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy,
+    cap_tool_output_with_policy, serialized_string_len,
 };
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -71,7 +73,7 @@ impl Tool for Grep {
     fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "grep",
-            "Search file contents with a regex or literal pattern, respecting .gitignore and .ignore files.",
+            "Search permitted file contents with a regex or literal pattern, respecting .gitignore and .ignore files.",
             json!({
                 "pattern": {
                     "type": "string",
@@ -140,18 +142,21 @@ impl Tool for Grep {
             .as_deref()
             .map_or_else(|| workdir.clone(), |path| resolve_file(&workdir, path));
 
-        ctx.permission
-            .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
-            .await?;
-        check_cancel(ctx)?;
+        let permission = ctx.permission.with_permission_workdir(workdir.clone());
         assert_external_search_target(ctx, &root).await?;
         check_cancel(ctx)?;
 
         let metadata = tokio::fs::metadata(&root).await.map_err(ToolError::Io)?;
         check_cancel(ctx)?;
         let (search_root, explicit_file) = if metadata.is_dir() {
+            permission
+                .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
+                .await?;
             (root.clone(), None)
         } else if metadata.is_file() {
+            permission
+                .assert(Action::Grep, file_resource(&root))
+                .await?;
             let parent = root
                 .parent()
                 .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
@@ -168,7 +173,9 @@ impl Tool for Grep {
             search_root.clone()
         };
 
+        let recursive = explicit_file.is_none();
         let mut search = run_native_search(SearchRequest {
+            permission: permission.clone(),
             search_root: search_root.clone(),
             explicit_file,
             ignore_base,
@@ -201,15 +208,29 @@ impl Tool for Grep {
         let warnings = search.warnings;
         let mut display_truncated = false;
 
-        for (path, match_lines) in search.matches {
+        for (path, (file, match_lines)) in search.matches {
             check_cancel(ctx)?;
             if groups.len() >= MAX_DISPLAY_GROUPS || total_rows >= MAX_DISPLAY_ROWS {
                 display_truncated = true;
                 break;
             }
-            let Ok(bytes) = tokio::fs::read(&path).await else {
+            if recursive
+                && !permission
+                    .is_resource_allowed(Action::Grep, &file_resource(&path))
+                    .await
+            {
+                continue;
+            }
+            // Reuse the authorized file handle so a changed path cannot
+            // substitute another file between scanning and rendering.
+            let Ok(file) = file.try_clone() else {
                 continue;
             };
+            let mut file = tokio::fs::File::from_std(file);
+            let mut bytes = Vec::new();
+            if file.rewind().await.is_err() || file.read_to_end(&mut bytes).await.is_err() {
+                continue;
+            }
             if is_binary(&path, &bytes[..bytes.len().min(4096)]) {
                 continue;
             }
@@ -460,7 +481,12 @@ fn summary_text(matches: usize, files: usize, truncated: bool, limit: usize) -> 
     format!("{matches} {match_word} in {files} {file_word}.{suffix}")
 }
 
+fn file_resource(path: &Path) -> Resource {
+    Resource::Path(path.to_string_lossy().into_owned())
+}
+
 struct SearchRequest {
+    permission: PermissionPlane,
     search_root: PathBuf,
     explicit_file: Option<PathBuf>,
     ignore_base: PathBuf,
@@ -471,8 +497,17 @@ struct SearchRequest {
     cancel: CancellationToken,
 }
 
+impl SearchRequest {
+    fn allows_file(&self, path: &Path) -> bool {
+        tokio::runtime::Handle::current().block_on(
+            self.permission
+                .is_resource_allowed(Action::Grep, &file_resource(path)),
+        )
+    }
+}
+
 struct SearchResult {
-    matches: BTreeMap<PathBuf, Vec<usize>>,
+    matches: BTreeMap<PathBuf, (Arc<File>, Vec<usize>)>,
     total: usize,
     truncated: bool,
     warnings: Vec<String>,
@@ -503,19 +538,26 @@ async fn run_native_search(request: SearchRequest) -> Result<SearchResult, ToolE
     }
 }
 
-fn retain_lexical_match(result: &mut SearchResult, path: &Path, line: usize, limit: usize) {
+fn retain_lexical_match(
+    result: &mut SearchResult,
+    path: &Path,
+    file: &Arc<File>,
+    line: usize,
+    limit: usize,
+) {
     if result.total < limit {
         result.total = result.total.saturating_add(1);
         result
             .matches
             .entry(path.to_path_buf())
-            .or_default()
+            .or_insert_with(|| (file.clone(), Vec::new()))
+            .1
             .push(line);
         return;
     }
 
     result.truncated = true;
-    let Some((greatest_path, greatest_lines)) = result.matches.last_key_value() else {
+    let Some((greatest_path, (_, greatest_lines))) = result.matches.last_key_value() else {
         return;
     };
     let Some(&greatest_line) = greatest_lines.last() else {
@@ -525,7 +567,7 @@ fn retain_lexical_match(result: &mut SearchResult, path: &Path, line: usize, lim
         return;
     }
     let greatest_path = greatest_path.clone();
-    let remove_path = if let Some(lines) = result.matches.get_mut(&greatest_path) {
+    let remove_path = if let Some((_, lines)) = result.matches.get_mut(&greatest_path) {
         lines.pop();
         lines.is_empty()
     } else {
@@ -537,7 +579,8 @@ fn retain_lexical_match(result: &mut SearchResult, path: &Path, line: usize, lim
     result
         .matches
         .entry(path.to_path_buf())
-        .or_default()
+        .or_insert_with(|| (file.clone(), Vec::new()))
+        .1
         .push(line);
 }
 
@@ -554,11 +597,11 @@ fn search_blocking(request: SearchRequest) -> Result<SearchResult, SearchError> 
     let mut rules = IgnoreRules::from_ancestor(
         &request.ignore_base,
         &request.search_root,
-        &request.cancel,
+        &request,
         &mut result.warnings,
     )?;
     if let Some(path) = request.explicit_file.as_ref() {
-        rules.load_directory(&request.search_root, &request.cancel, &mut result.warnings)?;
+        rules.load_directory(&request.search_root, &request, &mut result.warnings)?;
         if !(rules.matches_with_cancel(path, false, &request.cancel)?)
             && glob_allows(request.glob.as_deref(), path, &request.glob_base)
         {
@@ -580,7 +623,7 @@ fn visit_directory(
         return Err(SearchError::Cancelled);
     }
     let inherited_rule_count = rules.rules.len();
-    rules.load_directory(directory, &request.cancel, &mut result.warnings)?;
+    rules.load_directory(directory, request, &mut result.warnings)?;
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(_) => {
@@ -611,6 +654,7 @@ fn visit_directory(
         } else if file_type.is_file()
             && !(rules.matches_with_cancel(&path, false, &request.cancel)?)
             && glob_allows(request.glob.as_deref(), &path, &request.glob_base)
+            && request.allows_file(&path)
         {
             scan_file(path.as_path(), request, result)?;
         }
@@ -627,11 +671,11 @@ fn scan_file(
     if request.cancel.is_cancelled() {
         return Err(SearchError::Cancelled);
     }
-    let Ok(mut sample_file) = File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         return Ok(());
     };
     let mut sample = [0_u8; 4096];
-    let Ok(sample_len) = sample_file.read(&mut sample) else {
+    let Ok(sample_len) = file.read(&mut sample) else {
         return Ok(());
     };
     if request.cancel.is_cancelled() {
@@ -640,10 +684,11 @@ fn scan_file(
     if is_binary(path, &sample[..sample_len]) {
         return Ok(());
     }
-    let Ok(file) = File::open(path) else {
+    if file.rewind().is_err() {
         return Ok(());
-    };
-    let mut reader = BufReader::new(file);
+    }
+    let file = Arc::new(file);
+    let mut reader = BufReader::new(file.as_ref());
     let mut line = Vec::new();
     let mut line_number = 0usize;
     let mut oversized_warning_emitted = false;
@@ -683,7 +728,7 @@ fn scan_file(
                     return Err(SearchError::Cancelled);
                 }
                 if matched {
-                    retain_lexical_match(result, path, line_number, request.limit);
+                    retain_lexical_match(result, path, &file, line_number, request.limit);
                 }
             }
         }
@@ -953,7 +998,7 @@ impl IgnoreRules {
     fn from_ancestor(
         ancestor: &Path,
         target: &Path,
-        cancel: &CancellationToken,
+        request: &SearchRequest,
         warnings: &mut Vec<String>,
     ) -> Result<Self, SearchError> {
         let mut rules = Self::default();
@@ -961,15 +1006,15 @@ impl IgnoreRules {
             let relative = target.strip_prefix(ancestor).unwrap_or(target);
             let mut components = relative.components().peekable();
             if components.peek().is_some() {
-                rules.load_directory(ancestor, cancel, warnings)?;
+                rules.load_directory(ancestor, request, warnings)?;
                 let mut directory = ancestor.to_path_buf();
                 while let Some(component) = components.next() {
-                    if cancel.is_cancelled() {
+                    if request.cancel.is_cancelled() {
                         return Err(SearchError::Cancelled);
                     }
                     directory.push(component.as_os_str());
                     if components.peek().is_some() {
-                        rules.load_directory(&directory, cancel, warnings)?;
+                        rules.load_directory(&directory, request, warnings)?;
                     }
                 }
             }
@@ -980,14 +1025,18 @@ impl IgnoreRules {
     fn load_directory(
         &mut self,
         directory: &Path,
-        cancel: &CancellationToken,
+        request: &SearchRequest,
         warnings: &mut Vec<String>,
     ) -> Result<(), SearchError> {
+        let cancel = &request.cancel;
         for name in [".gitignore", ".ignore"] {
             if cancel.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
             let path = directory.join(name);
+            if !request.allows_file(&path) {
+                continue;
+            }
             let Ok(file) = File::open(&path) else {
                 continue;
             };

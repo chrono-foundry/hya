@@ -7,7 +7,6 @@ use hya_engine::{CategoryEntry, CategoryRegistry, TokenAccountingMode};
 use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginEntry;
 use hya_provider::ReasoningEffort;
-use hya_tool::{InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionTarget};
 use serde::Deserialize;
 
 use super::provider::ProviderRetryFile;
@@ -37,6 +36,10 @@ pub(crate) struct FileConfig {
     pub(super) profile: Option<String>,
     /// Models catalog path override.
     pub(super) models_file: Option<String>,
+    /// User-local permissions file override.
+    pub(super) permissions_file: Option<String>,
+    /// Named preset in the selected permissions file.
+    pub(crate) permission_preset: Option<String>,
     /// Model used when neither `--model` nor `HYA_MODEL` is set.
     #[serde(default)]
     pub(super) default_model: Option<String>,
@@ -74,7 +77,8 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     roles: Roles,
     #[serde(default)]
-    permission: Option<PermissionConfig>,
+    #[schemars(skip)]
+    permission: Option<serde::de::IgnoredAny>,
     /// Default replay budget for every provider route. Per-provider `retry:`
     /// blocks override individual fields; `HYA_PROVIDER_RETRY_*` env vars win
     /// over both. Absent → [`hya_provider::RetryConfig`] defaults.
@@ -94,6 +98,8 @@ pub(crate) struct FileConfig {
 pub struct EngineSettings {
     pub(crate) file: FileConfig,
     pub(super) config_file: Option<PathBuf>,
+    pub(crate) permissions_store: Option<std::sync::Arc<super::PermissionsStore>>,
+    pub(crate) permission_mode_override: Option<hya_tool::PermissionModel>,
 }
 
 impl EngineSettings {
@@ -115,6 +121,12 @@ impl EngineSettings {
     #[must_use]
     pub fn models_file(&self) -> Option<&str> {
         self.file.models_file.as_deref()
+    }
+
+    /// Permission preset selected by the effective profile.
+    #[must_use]
+    pub fn permission_preset(&self) -> Option<&str> {
+        self.file.permission_preset.as_deref()
     }
 
     pub(crate) fn resolved_config_file(&self) -> PathBuf {
@@ -273,46 +285,6 @@ pub fn configured_builtin_bundles() -> anyhow::Result<BuiltinBundleSelection> {
 
 pub(crate) fn configured_builtin_bundles_at(path: &Path) -> anyhow::Result<BuiltinBundleSelection> {
     Ok(EngineSettings::load_at(path)?.file.bundles.builtin)
-}
-
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PermissionConfig {
-    /// Policy model (`allow` / `default` / `strict` / `danger`).
-    #[serde(default)]
-    #[schemars(!default)]
-    #[schemars(with = "Option<super::schema::Permission>")]
-    model: PermissionModel,
-    #[serde(default)]
-    rules: Vec<PermissionRuleConfig>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PermissionRuleConfig {
-    #[schemars(with = "super::schema::Target")]
-    target: PermissionTarget,
-    selector: String,
-    permission: PermissionModeConfig,
-}
-
-/// Rule effect, spelled in lowercase like `permission.model`.
-#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum PermissionModeConfig {
-    Allow,
-    Deny,
-    Ask,
-}
-
-impl From<PermissionModeConfig> for Mode {
-    fn from(permission: PermissionModeConfig) -> Self {
-        match permission {
-            PermissionModeConfig::Allow => Self::Allow,
-            PermissionModeConfig::Deny => Self::Deny,
-            PermissionModeConfig::Ask => Self::Ask,
-        }
-    }
 }
 
 /// `context:` block of `config.toml`.
@@ -503,6 +475,10 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
         file.providers.is_none(),
         "move [providers] from config.toml to models.toml (schema_version = 1)"
     );
+    anyhow::ensure!(
+        file.permission.is_none(),
+        "move [permission] from config.toml to permissions.toml (schema_version = 1); run `hya-migration run` to migrate"
+    );
     for id in file.bundles.inline.keys() {
         crate::bundle_config::split_bundle_id(id)?;
     }
@@ -513,27 +489,6 @@ pub(crate) fn parse_config(raw: &str) -> anyhow::Result<FileConfig> {
     let file = parse_config_shape(raw)?;
     resolve_categories(&file)?;
     Ok(file)
-}
-
-pub(super) fn resolve_permission(file: &FileConfig) -> anyhow::Result<InvocationPolicy> {
-    let model = file
-        .permission
-        .as_ref()
-        .map_or(PermissionModel::Default, |permission| permission.model);
-    let rules = file
-        .permission
-        .as_ref()
-        .map(|permission| {
-            permission
-                .rules
-                .iter()
-                .map(|rule| {
-                    InvocationRule::new(rule.target, &rule.selector, rule.permission.into())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    InvocationPolicy::compile(model, rules).context("compile permission.rules selector regex")
 }
 
 pub(super) fn resolve_mcp(file: &FileConfig) -> anyhow::Result<BTreeMap<String, McpServerConfig>> {

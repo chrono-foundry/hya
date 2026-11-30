@@ -36,6 +36,8 @@ pub enum SessionPermissionMode {
     /// Every check is allowed immediately, including explicit deny rules
     /// (the `danger` invocation model, same as `--yolo`).
     Yolo,
+    /// An explicit mode from the unified permission policy.
+    Policy(PermissionModel),
     /// Manual policy plus the declaring bundle's `permission.approve` hook,
     /// consulted after every `permission.ask` interceptor deferred.
     Bundle {
@@ -47,7 +49,7 @@ pub enum SessionPermissionMode {
 }
 
 impl SessionPermissionMode {
-    /// Parse `manual`, `yolo`, or `<bundle-id>/<mode-id>`.
+    /// Parse a built-in policy mode, compatibility name, or `<bundle-id>/<mode-id>`.
     ///
     /// A bundle mode splits at the last `/`; both parts must be non-empty
     /// and the bundle id must itself contain a `/` (bundle ids are
@@ -57,6 +59,11 @@ impl SessionPermissionMode {
         match text {
             MANUAL => Some(Self::Manual),
             YOLO => Some(Self::Yolo),
+            "default" => Some(Self::Policy(PermissionModel::Default)),
+            "accept_edits" => Some(Self::Policy(PermissionModel::AcceptEdits)),
+            "plan" => Some(Self::Policy(PermissionModel::Plan)),
+            "dont_ask" => Some(Self::Policy(PermissionModel::DontAsk)),
+            "bypass" => Some(Self::Policy(PermissionModel::Bypass)),
             _ => {
                 let (bundle, mode) = text.rsplit_once('/')?;
                 (!mode.is_empty() && bundle.contains('/') && !bundle.starts_with('/')).then(|| {
@@ -69,25 +76,24 @@ impl SessionPermissionMode {
         }
     }
 
-    /// Wire form (`manual`, `yolo`, `<bundle-id>/<mode-id>`).
+    /// Stable wire ID of this mode.
     #[must_use]
     pub fn as_wire(&self) -> String {
         match self {
             Self::Manual => MANUAL.to_string(),
             Self::Yolo => YOLO.to_string(),
+            Self::Policy(model) => model.as_str().to_owned(),
             Self::Bundle { bundle, mode } => format!("{bundle}/{mode}"),
         }
     }
 
-    /// Mode used when the root projection records none: `yolo` when the
-    /// process invocation model is `danger` (config or `--yolo`), else
-    /// `manual`.
+    /// Wire mode corresponding to the policy inherited by the session tree.
     #[must_use]
     pub fn process_default(process_model: Option<PermissionModel>) -> Self {
-        if process_model == Some(PermissionModel::Danger) {
-            Self::Yolo
-        } else {
-            Self::Manual
+        match process_model {
+            Some(PermissionModel::Danger) => Self::Yolo,
+            Some(PermissionModel::Allow | PermissionModel::Strict) | None => Self::Manual,
+            Some(model) => Self::Policy(model),
         }
     }
 }
@@ -118,10 +124,10 @@ pub struct PublishedPermissionMode {
     pub source: String,
 }
 
-/// The two built-in modes, in listing order.
+/// The built-in modes, with the compatibility names first.
 #[must_use]
 pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
-    vec![
+    let mut modes = vec![
         PublishedPermissionMode {
             id: MANUAL.to_string(),
             title: "Manual".to_string(),
@@ -135,13 +141,49 @@ pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
                 .to_string(),
             source: BUILTIN_SOURCE.to_string(),
         },
-    ]
+    ];
+    modes.extend(
+        [
+            (
+                "default",
+                "Default",
+                "Ask before actions that need permission.",
+            ),
+            (
+                "accept_edits",
+                "Accept edits",
+                "Also allow workspace edits and writes.",
+            ),
+            (
+                "plan",
+                "Plan",
+                "Allow read-only analysis and ask before mutations.",
+            ),
+            (
+                "dont_ask",
+                "Don't ask",
+                "Reject actions that would require approval.",
+            ),
+            (
+                "bypass",
+                "Bypass",
+                "Skip prompts while honoring explicit denies by default.",
+            ),
+        ]
+        .map(|(id, title, description)| PublishedPermissionMode {
+            id: id.into(),
+            title: title.into(),
+            description: description.into(),
+            source: BUILTIN_SOURCE.into(),
+        }),
+    );
+    modes
 }
 
 /// Derive one tool call's plane from the process plane and the mode.
 ///
 /// `yolo` → the `danger` invocation model on this plane only. `manual` and
-/// bundle modes → the process policy with a process-level `danger` lowered
+/// bundle modes → the process policy with a process-level bypass lowered
 /// to `default`, so asks really reach the user (or approver). `approver`
 /// (bundle modes only) is appended after the existing interceptors. The
 /// process plane itself is never mutated: rules, grants, and the ask channel
@@ -153,9 +195,20 @@ pub(crate) fn derive_plane(
     approver: Option<Arc<dyn PermissionInterceptor>>,
 ) -> PermissionPlane {
     match mode {
-        SessionPermissionMode::Yolo => process.with_invocation_model(PermissionModel::Danger),
+        SessionPermissionMode::Yolo => {
+            let model = if process.has_policy() {
+                PermissionModel::Bypass
+            } else {
+                PermissionModel::Danger
+            };
+            process.with_invocation_model(model)
+        }
+        SessionPermissionMode::Policy(model) => process.with_invocation_model(*model),
         SessionPermissionMode::Manual | SessionPermissionMode::Bundle { .. } => {
-            let plane = if process.invocation_model() == Some(PermissionModel::Danger) {
+            let plane = if matches!(
+                process.invocation_model(),
+                Some(PermissionModel::Danger | PermissionModel::Bypass)
+            ) {
                 process.with_invocation_model(PermissionModel::Default)
             } else {
                 process.clone()
@@ -268,13 +321,24 @@ mod tests {
         );
         for model in [
             None,
-            Some(PermissionModel::Default),
             Some(PermissionModel::Allow),
             Some(PermissionModel::Strict),
         ] {
             assert_eq!(
                 SessionPermissionMode::process_default(model),
                 SessionPermissionMode::Manual
+            );
+        }
+        for model in [
+            PermissionModel::Default,
+            PermissionModel::AcceptEdits,
+            PermissionModel::Plan,
+            PermissionModel::DontAsk,
+            PermissionModel::Bypass,
+        ] {
+            assert_eq!(
+                SessionPermissionMode::process_default(Some(model)),
+                SessionPermissionMode::Policy(model)
             );
         }
     }
@@ -299,5 +363,48 @@ mod tests {
         assert_eq!(strict.invocation_model(), Some(PermissionModel::Strict));
         let manual = derive_plane(&strict, &SessionPermissionMode::Manual, None);
         assert_eq!(manual.invocation_model(), Some(PermissionModel::Strict));
+    }
+
+    #[test]
+    fn yolo_with_policy_maps_to_bypass_and_honors_deny_rules() {
+        let deny_policy = hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+            default_mode: PermissionModel::Default,
+            bypass_ignores_deny: false,
+            deny: vec!["Bash(rm -rf *)".into()],
+            ..hya_tool::PermissionRuleSpec::default()
+        })
+        .unwrap_or_else(|error| panic!("compile policy: {error}"));
+        let (base, _asks) = PermissionPlane::new(hya_tool::PermissionRules::default());
+        let plane = base.with_policy(deny_policy);
+
+        let yolo = derive_plane(&plane, &SessionPermissionMode::Yolo, None);
+        assert_eq!(yolo.invocation_model(), Some(PermissionModel::Bypass));
+        assert_eq!(
+            yolo.evaluate_invocation(&hya_tool::Invocation::command("bash", "rm -rf /"))
+                .mode,
+            hya_tool::Mode::Deny
+        );
+        assert_eq!(
+            yolo.evaluate_invocation(&hya_tool::Invocation::command("bash", "git status"))
+                .mode,
+            hya_tool::Mode::Allow
+        );
+
+        let ignore_deny_policy =
+            hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+                default_mode: PermissionModel::Default,
+                bypass_ignores_deny: true,
+                deny: vec!["Bash(rm -rf *)".into()],
+                ..hya_tool::PermissionRuleSpec::default()
+            })
+            .unwrap_or_else(|error| panic!("compile policy: {error}"));
+        let plane = base.with_policy(ignore_deny_policy);
+        let yolo = derive_plane(&plane, &SessionPermissionMode::Yolo, None);
+        assert_eq!(yolo.invocation_model(), Some(PermissionModel::Bypass));
+        assert_eq!(
+            yolo.evaluate_invocation(&hya_tool::Invocation::command("bash", "rm -rf /"))
+                .mode,
+            hya_tool::Mode::Allow
+        );
     }
 }

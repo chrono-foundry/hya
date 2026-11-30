@@ -375,19 +375,34 @@ impl Harness {
             workdir: dir.clone(),
             reasoning: None,
         };
-        let built = build_session_engine_pure(
-            store,
-            ProviderRouter::new().with(provider.clone()),
-            &agent,
-            BTreeMap::new(),
-            plugins,
-            (
-                InvocationPolicy::default().with_model(PermissionModel::Danger),
-                super::settings(extra),
-            ),
-        )
-        .await
-        .unwrap();
+        let config_dir = dir.join(".test-config");
+        let tool_config = (
+            InvocationPolicy::default().with_model(PermissionModel::Danger),
+            super::settings_with_trusted_dir(extra, &config_dir, &dir),
+        );
+        let built = if std::env::var_os("HYA_M4_SIDECAR_TEST").is_some() {
+            hya_app::build_session_engine(
+                store,
+                ProviderRouter::new().with(provider.clone()),
+                &agent,
+                BTreeMap::new(),
+                plugins,
+                tool_config,
+            )
+            .await
+            .unwrap()
+        } else {
+            build_session_engine_pure(
+                store,
+                ProviderRouter::new().with(provider.clone()),
+                &agent,
+                BTreeMap::new(),
+                plugins,
+                tool_config,
+            )
+            .await
+            .unwrap()
+        };
         let engine = built.engine();
         let root = match root {
             Some(root) => root,
@@ -766,7 +781,8 @@ pub fn isolated_config_in(module: &str, test: &str, entries: &[(&str, &str)]) ->
     if std::env::var("HYA_M4_CONFIG_CHILD").as_deref() == Ok(test) {
         return false;
     }
-    let result = std::process::Command::new("timeout")
+    let mut command = std::process::Command::new("timeout");
+    command
         .arg("45")
         .arg(std::env::current_exe().unwrap())
         .args([
@@ -776,10 +792,14 @@ pub fn isolated_config_in(module: &str, test: &str, entries: &[(&str, &str)]) ->
             "--test-threads=1",
             "--nocapture",
         ])
-        .env("HYA_M4_CONFIG_CHILD", test)
-        .envs(entries.iter().copied())
-        .output()
-        .unwrap();
+        .env("HYA_M4_CONFIG_CHILD", test);
+    if entries
+        .iter()
+        .any(|(key, _)| matches!(*key, "XDG_DATA_HOME" | "XDG_CONFIG_HOME"))
+    {
+        command.env_remove("HYA_HOME");
+    }
+    let result = command.envs(entries.iter().copied()).output().unwrap();
     assert!(
         result.status.success(),
         "isolated configuration failed ({:?}):\n{}\n{}",
@@ -1004,7 +1024,11 @@ pub fn isolated_sidecar_config_in(module: &str, test: &str) -> bool {
     isolated_config_in(
         module,
         test,
-        &[("XDG_DATA_HOME", path), ("XDG_CONFIG_HOME", path)],
+        &[
+            ("XDG_DATA_HOME", path),
+            ("XDG_CONFIG_HOME", path),
+            ("HYA_M4_SIDECAR_TEST", "1"),
+        ],
     )
 }
 

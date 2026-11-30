@@ -4,6 +4,8 @@
 //! and SHA-256-verified byte-exact restoration (`rollback`) for:
 //! - SQLite session database (`sessions.db`)
 //! - Hya configuration (`config.yaml` + per-bundle `config.yml`)
+//! - User permissions (`permission` from `config.yaml` and SQLite saved grants into
+//!   `permissions.toml`, schema version 1)
 //! - TUI configuration and saved workspace layout (`tui.toml`, `tui.json`)
 //! - User bundle manifests (`.hya/bundles/`) and installed registry (`registry.sqlite3`)
 
@@ -171,7 +173,7 @@ pub async fn check_all(targets: &MigrationTargets) -> Result<CheckReport> {
     let db = check_db(&targets.db).await?;
     let mut config = check_config(&targets.config)?;
     let mut tui = check_tui(&targets.tui_toml, &targets.tui_json)?;
-    let plan = plan_v3(targets)?;
+    let plan = plan_v3(targets).await?;
     let v3_files = plan.backup_targets();
     let config_toml = targets.config.with_file_name("config.toml");
     if v3_files
@@ -222,10 +224,10 @@ pub async fn check_all(targets: &MigrationTargets) -> Result<CheckReport> {
     })
 }
 
-fn plan_v3(targets: &MigrationTargets) -> Result<v3::Plan> {
+async fn plan_v3(targets: &MigrationTargets) -> Result<v3::Plan> {
     let config = plan_config_migration(&targets.config)?;
     let tui = plan_tui_migration(&targets.tui_toml, &targets.tui_json)?;
-    v3::Plan::build(targets, &config, &tui)
+    v3::Plan::build(targets, &config, &tui).await
 }
 
 /// Execute offline migration across all configured targets.
@@ -235,7 +237,7 @@ fn plan_v3(targets: &MigrationTargets) -> Result<v3::Plan> {
 /// every byte-exact original.
 pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> Result<RunReport> {
     let db_check = check_db(&targets.db).await?;
-    let plan = plan_v3(targets)?;
+    let plan = plan_v3(targets).await?;
     let v3_files = plan.backup_targets();
     let bundles_plan = plan_bundles_migration(&targets.registry, &targets.bundles_dirs).await?;
 

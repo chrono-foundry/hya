@@ -70,8 +70,10 @@ pub struct ProfileConfig {
     pub plugins: Option<toml::Table>,
     /// Named MCP server settings.
     pub mcp: Option<toml::Table>,
-    /// Permission model and rules.
-    pub permission: Option<toml::Table>,
+    /// User-local permissions file override.
+    pub permissions_file: Option<String>,
+    /// Named preset in the selected permissions file.
+    pub permission_preset: Option<String>,
     /// Tool settings.
     pub tools: Option<toml::Table>,
     /// Context accounting settings.

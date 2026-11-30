@@ -127,6 +127,7 @@ function composerRows(): HelpRow[] {
 
 /** Keys of the permission/question prompt (state/prompts.ts `promptKey`): they win over the bindings while a prompt shows. */
 const promptRows: HelpRow[] = [
+  { group: "Prompts", keys: "Project Trust: Up / Down, Enter, Esc", description: "Choose Trust All or Limited to save in permissions.toml. Do not trust or Esc declines this opening. /trust none saves a block." },
   { group: "Prompts", keys: "1 / 2 / 3", description: "Permission prompt, input empty: allow once / always allow / deny" },
   { group: "Prompts", keys: "1-9", description: "Question prompt, input empty: pick that option" },
   { group: "Prompts", keys: "Up / Down, Enter", description: "Move the highlighted option, choose it" },

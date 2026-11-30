@@ -7,7 +7,7 @@ import {
   modeRows,
   nextMode,
   requestMode,
-  yoloConfirmText,
+  bypassConfirmText,
   type PermissionModeInfo,
 } from "../src/state/modes"
 
@@ -29,7 +29,7 @@ test("the cycle is manual → yolo → bundle modes in listing order, and wraps"
   expect(modeCycle(builtin)).toEqual(["manual", "yolo"])
   expect(modeCycle(plugin)).toEqual(["manual", "yolo", "acme/approver/careful", "acme/approver/ci"])
   // No listing (not loaded yet, or an older backend): the built-ins.
-  expect(modeCycle([])).toEqual(["manual", "yolo"])
+  expect(modeCycle([])).toEqual(["default", "accept_edits", "plan", "dont_ask", "bypass"])
   // Built-ins come first even if the listing orders them differently.
   expect(modeCycle([plugin[2]!, plugin[1]!, plugin[0]!])).toEqual(["manual", "yolo", "acme/approver/careful"])
   const cycle = modeCycle(plugin)
@@ -47,7 +47,7 @@ test("switching to yolo needs a confirmation until it was confirmed once", () =>
   expect(requestMode("manual", "yolo", false)).toEqual({ type: "apply", mode: "manual" })
   expect(requestMode("acme/approver/careful", "manual", false)).toEqual({ type: "apply", mode: "acme/approver/careful" })
   expect(requestMode("manual", "manual", false)).toEqual({ type: "same" })
-  expect(yoloConfirmText).toBe("Enable yolo? Every tool call runs without asking · Enter confirms · Esc cancels")
+  expect(bypassConfirmText).toBe("Enable bypass? Tools can run without permission prompts · Enter confirms · Esc cancels")
 })
 
 test("the confirmation takes Enter, Esc, and Shift+Tab; any other key cancels it and passes through", () => {
@@ -64,17 +64,17 @@ test("the confirmation takes Enter, Esc, and Shift+Tab; any other key cancels it
 })
 
 test("each mode has its status bar text and tone", () => {
-  expect(modeDisplay("manual", plugin)).toEqual({ text: "manual", tone: "normal" })
-  expect(modeDisplay("", plugin)).toEqual({ text: "manual", tone: "normal" })
-  expect(modeDisplay("yolo", plugin)).toEqual({ text: "⚠ yolo", tone: "error" })
+  expect(modeDisplay("manual", plugin)).toEqual({ text: "default", tone: "normal" })
+  expect(modeDisplay("", plugin)).toEqual({ text: "default", tone: "normal" })
+  expect(modeDisplay("yolo", plugin)).toEqual({ text: "⚠ bypass", tone: "error" })
   expect(modeDisplay("acme/approver/careful", plugin)).toEqual({ text: "Careful", tone: "accent" })
   // A bundle mode missing from the listing shows its id.
   expect(modeDisplay("gone/b/m", builtin)).toEqual({ text: "gone/b/m", tone: "accent" })
 })
 
 test("the transcript notice names the new mode", () => {
-  expect(modeNotice("yolo", plugin)).toBe("Permission mode → yolo")
-  expect(modeNotice("manual", plugin)).toBe("Permission mode → manual")
+  expect(modeNotice("yolo", plugin)).toBe("Permission mode → bypass")
+  expect(modeNotice("manual", plugin)).toBe("Permission mode → default")
   expect(modeNotice("acme/approver/careful", plugin)).toBe("Permission mode → Careful (acme/approver/careful)")
 })
 
@@ -86,5 +86,5 @@ test("picker rows show title, source, description, and mark the current mode", (
     { id: "acme/approver/ci", label: "CI", tag: "acme/approver", detail: "", current: false },
   ])
   // Without a listing, the built-ins are offered.
-  expect(modeRows([], "manual").map((row) => row.id)).toEqual(["manual", "yolo"])
+  expect(modeRows([], "manual").map((row) => row.id)).toEqual(["default", "accept_edits", "plan", "dont_ask", "bypass"])
 })

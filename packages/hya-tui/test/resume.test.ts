@@ -138,7 +138,11 @@ test("the resumer unarchives before it opens; without an id it offers the active
       listSessions: async (options) => { listed.push(options); return sessions },
       setArchived: async (id: string, archived: boolean) => { patches.push(`${id} ${archived}`); return { ...sessions.find((row) => row.id === id)!, archived } },
     },
-    openSession: async (id) => { opened.push(id) },
+    openSession: async (id, beforeOpen) => {
+      store.openSession(await beforeOpen(sessions.find((row) => row.id === id)!))
+      opened.push(id)
+      return true
+    },
     openPicker: (picker) => { pickers.push(picker) },
   })
   await resumer.resume("arch")

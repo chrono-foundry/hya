@@ -36,6 +36,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "HYA_PROFILE", value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
+    /// Override Project trust for this process without saving a decision (headless runs only).
+    #[arg(long, global = true, value_parser = ["all", "limited"])]
+    pub(crate) trust: Option<String>,
+
     /// Run a single headless prompt turn and print the output (shortcut for `hya exec`).
     /// Never claimed by bundles; use `hya goal` for iterative goal mode.
     #[arg(
@@ -99,6 +103,7 @@ pub(crate) struct FlagCaps {
     pub(crate) bundles: bool,
     pub(crate) pure: bool,
     pub(crate) db: bool,
+    pub(crate) trust: bool,
 }
 
 impl FlagCaps {
@@ -108,6 +113,7 @@ impl FlagCaps {
         bundles: false,
         pure: false,
         db: false,
+        trust: false,
     };
     pub(crate) const DB_ONLY: Self = Self {
         db: true,
@@ -130,6 +136,11 @@ impl FlagCaps {
         bundles: true,
         pure: true,
         db: true,
+        trust: false,
+    };
+    pub(crate) const HEADLESS_RUNTIME: Self = Self {
+        trust: true,
+        ..Self::FULL_RUNTIME
     };
     pub(crate) const DRIVER_RUNTIME: Self = Self {
         model: true,
@@ -137,6 +148,7 @@ impl FlagCaps {
         bundles: true,
         pure: true,
         db: false,
+        trust: true,
     };
     pub(crate) const ACP: Self = Self {
         model: true,
@@ -144,6 +156,7 @@ impl FlagCaps {
         bundles: true,
         pure: true,
         db: true,
+        trust: false,
     };
     pub(crate) const ATTACH: Self = Self {
         model: true,
@@ -151,6 +164,7 @@ impl FlagCaps {
         bundles: false,
         pure: false,
         db: false,
+        trust: false,
     };
 }
 
@@ -176,6 +190,11 @@ pub(crate) fn validate_flag_caps(cli: &Cli, label: &str, caps: FlagCaps) -> anyh
     }
     if !caps.db && cli.db.is_some() {
         anyhow::bail!("--db does not apply to `{label}`");
+    }
+    if !caps.trust && cli.trust.is_some() {
+        anyhow::bail!(
+            "--trust does not apply to `{label}` (use `hya trust` to set the Project decision)"
+        );
     }
     Ok(())
 }
@@ -406,6 +425,16 @@ pub(crate) enum Command {
     Config {
         #[command(subcommand)]
         command: crate::config_cmd::ConfigCommand,
+    },
+    /// Inspect or record Project trust.
+    Trust {
+        #[command(subcommand)]
+        command: crate::permissions_cmd::TrustCommand,
+    },
+    /// Inspect or edit user-local permission rules.
+    Permissions {
+        #[command(subcommand)]
+        command: crate::permissions_cmd::PermissionsCommand,
     },
     /// List or inspect standalone user profiles.
     Profile {

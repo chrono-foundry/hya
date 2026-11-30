@@ -2,7 +2,7 @@
 //! store's `project` tables, and git status/diff/apply.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -20,6 +20,10 @@ use super::{V2Error, scope_directory};
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/projects", get(list_projects).post(create_project))
+        .route(
+            "/v2/projects/trust",
+            get(get_project_trust).put(set_project_trust),
+        )
         .route("/v2/projects/current", get(current_project))
         .route("/v2/projects/resolve", get(resolve_project))
         .route("/v2/projects/ensure", post(ensure_project))
@@ -104,7 +108,18 @@ pub(crate) async fn ensure_project_for_path(
     st: &ServerState,
     path: &str,
 ) -> Result<(Project, bool), V2Error> {
-    let (project, created) = st.engine.store().ensure_project_for_path(path).await?;
+    let path = canonical_workdir(path)?;
+    check_trust(st, &path)?;
+    let store = st.engine.store();
+    if let Some(project) =
+        hya_engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
+    {
+        check_placement(st, &path, &project.roots)?;
+        return Ok((project, false));
+    }
+    let (project, created) = store.ensure_project_for_path(&path).await?;
+    // The transactional ensure may find a Project registered after resolution.
+    check_placement(st, &path, &project.roots)?;
     if created {
         st.notify_projects_updated();
     }
@@ -134,13 +149,9 @@ async fn current_project(
 ) -> Result<Json<pb::ProjectInfo>, V2Error> {
     let request: pb::GetCurrentProjectRequest = super::query_request(&[], &query)?;
     let scope = scope_directory(&request.directory)?;
-    let scope = scope.to_string_lossy();
-    let project = st
-        .engine
-        .store()
-        .resolve_project_by_path(&scope)
+    let project = hya_engine::catalog_scope::resolve_project(st.engine.store(), &scope)
         .await?
-        .ok_or_else(|| V2Error::not_found(format!("no project contains {scope}")))?;
+        .ok_or_else(|| V2Error::not_found(format!("no project contains {}", scope.display())))?;
     Ok(Json(project_info(&st, &project, None).await?))
 }
 
@@ -149,15 +160,14 @@ async fn resolve_project(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ResolveProjectResponse>, V2Error> {
     let request: pb::ResolveProjectRequest = super::query_request(&[], &query)?;
-    let project = match st
-        .engine
-        .store()
-        .resolve_project_by_path(request.path.trim())
-        .await?
-    {
-        Some(project) => Some(project_info(&st, &project, None).await?),
-        None => None,
-    };
+    let path = canonical_workdir(request.path.trim())?;
+    let project =
+        match hya_engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
+            .await?
+        {
+            Some(project) => Some(project_info(&st, &project, None).await?),
+            None => None,
+        };
     Ok(Json(pb::ResolveProjectResponse { project }))
 }
 
@@ -405,4 +415,84 @@ async fn apply_patch(
             "patch cannot be applied to the current working tree",
         )),
     }
+}
+
+pub(super) fn canonical_workdir(path: &str) -> Result<String, V2Error> {
+    let path = hya_store::normalize_project_path(path)?;
+    hya_engine::catalog_scope::canonical_project_path(Path::new(&path))
+        .map_err(|error| V2Error::invalid_argument(format!("resolve {path}: {error}")))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| V2Error::invalid_argument("workdir must be UTF-8"))
+}
+
+pub(super) fn check_placement(
+    st: &ServerState,
+    workdir: &str,
+    roots: &[String],
+) -> Result<(), V2Error> {
+    check_trust(st, workdir)?;
+    for root in roots.iter().filter(|root| root.as_str() != workdir) {
+        check_trust(st, root)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
+    if let Some(control) = &st.permissions_control
+        && control
+            .get_project_trust(Path::new(path))
+            .map_err(V2Error::internal)?
+            .trust
+            == Some(hya_tool::ProjectTrust::None)
+    {
+        return Err(V2Error::new(
+            hya_api::error::Code::ProjectUntrusted,
+            "project trust is set to none; run `hya trust <path> limited|all` to allow opening",
+        ));
+    }
+    Ok(())
+}
+
+async fn get_project_trust(
+    State(st): State<ServerState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Result<Json<pb::GetProjectTrustResponse>, V2Error> {
+    let request: pb::GetProjectTrustRequest = super::query_request(&[], &query)?;
+    let path = hya_store::normalize_project_path(&request.path)?;
+    let view = trust_control(&st)?
+        .get_project_trust(Path::new(&path))
+        .map_err(V2Error::internal)?;
+    Ok(Json(pb::GetProjectTrustResponse {
+        canonical_path: view.canonical_path.to_string_lossy().into_owned(),
+        trust: view.trust.map_or("", |trust| trust.as_str()).to_owned(),
+        detected_artifacts: view.detected_artifacts,
+    }))
+}
+
+async fn set_project_trust(
+    State(st): State<ServerState>,
+    Json(request): Json<pb::SetProjectTrustRequest>,
+) -> Result<Json<pb::SetProjectTrustResponse>, V2Error> {
+    let path = hya_store::normalize_project_path(&request.path)?;
+    let trust = hya_tool::ProjectTrust::parse(&request.trust)
+        .ok_or_else(|| V2Error::invalid_argument("trust must be none, limited, or all"))?;
+    let canonical_path = trust_control(&st)?
+        .set_project_trust(Path::new(&path), trust)
+        .await
+        .map_err(V2Error::internal)?;
+    st.notify_catalog_updated();
+    Ok(Json(pb::SetProjectTrustResponse {
+        canonical_path: canonical_path.to_string_lossy().into_owned(),
+        trust: trust.as_str().to_owned(),
+    }))
+}
+
+fn trust_control(st: &ServerState) -> Result<&dyn crate::PermissionsControl, V2Error> {
+    st.permissions_control.as_deref().ok_or_else(|| {
+        V2Error::new(
+            hya_api::error::Code::Unavailable,
+            "permissions control is unavailable",
+        )
+    })
 }

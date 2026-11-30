@@ -22,8 +22,7 @@ use crate::runtime_registry::RuntimeSource;
 pub enum CatalogScope {
     /// No directory: the base snapshot (user skills only).
     Global,
-    /// A directory that belongs to no registered Project: the base snapshot
-    /// with that directory's inert tiers (skills keyed by the workdir).
+    /// A directory outside any registered Project, with its own trust and inert tiers.
     Directory(PathBuf),
     /// A registered Project: the base snapshot plus the Project's overlay.
     Project {
@@ -75,6 +74,72 @@ impl CatalogScope {
     }
 }
 
+/// Resolve a directory's identity, including aliases in the existing prefix
+/// of a path whose final components do not exist yet.
+///
+/// # Errors
+/// Returns path resolution errors.
+pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    for prefix in absolute.ancestors() {
+        match prefix.canonicalize() {
+            Ok(mut resolved) => {
+                for component in missing.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = prefix.file_name() else {
+                    return Err(error);
+                };
+                missing.push(name);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("an absolute path has a root")
+}
+
+/// Resolve the registered Project whose canonical root most specifically
+/// contains the workdir. The store's recency order breaks ties.
+///
+/// # Errors
+/// Returns database errors or a failure to resolve the working directory.
+pub async fn resolve_project(
+    store: &hya_store::SessionStore,
+    workdir: &Path,
+) -> Result<Option<hya_store::Project>, crate::CoreError> {
+    let workdir = canonical_project_path(workdir).map_err(|error| {
+        crate::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
+    })?;
+    let mut best = None;
+    let mut depth = 0;
+    for row in store
+        .list_projects()
+        .await?
+        .into_iter()
+        .filter(|row| !row.project.archived)
+    {
+        let candidate = row
+            .project
+            .roots
+            .iter()
+            .filter_map(|root| canonical_project_path(Path::new(root)).ok())
+            .filter(|root| workdir.starts_with(root))
+            .map(|root| root.components().count())
+            .max();
+        if let Some(candidate) = candidate
+            && candidate > depth
+        {
+            depth = candidate;
+            best = Some(row.project);
+        }
+    }
+    Ok(best)
+}
+
 /// Workdir-first order for inert catalog discovery. Keep each directory once,
 /// then preserve the registered roots' order. Live Project sources use only
 /// the registered roots.
@@ -86,6 +151,23 @@ pub fn inert_catalog_dirs<'a>(workdir: Option<&'a Path>, roots: &'a [PathBuf]) -
         .chain(roots.iter().map(PathBuf::as_path))
         .filter(|directory| seen.insert(*directory))
         .collect()
+}
+
+/// Whether the workdir belongs to a trusted root, preferring the most specific root.
+#[must_use]
+pub fn trusted_workdir(workdir: &Path, roots: &[PathBuf], trusted_roots: &[PathBuf]) -> bool {
+    if trusted_roots.is_empty() {
+        return false;
+    }
+    let Some(workdir) = workdir.canonicalize().ok() else {
+        return false;
+    };
+    roots
+        .iter()
+        .filter_map(|root| Some((root, root.canonicalize().ok()?)))
+        .filter(|(_, root)| workdir.starts_with(root))
+        .max_by_key(|(_, root)| root.components().count())
+        .is_some_and(|(root, _)| trusted_roots.contains(root))
 }
 
 /// Identity of one scope overlay in the registry.
@@ -139,6 +221,10 @@ pub struct ScopeOverlay {
     /// compare it with [`crate::RuntimeRegistry::scope_overlay`] to skip a
     /// rebuild. The registry never interprets it.
     pub fingerprint: [u8; 32],
+    /// Trusted roots for repository skill discovery. Absent preserves the host's default.
+    pub trusted_skill_roots: Option<Vec<PathBuf>>,
+    /// Isolated Project permission slot shared with existing turn bindings.
+    pub permission: Option<hya_tool::PermissionPlane>,
 }
 
 impl ScopeOverlay {
@@ -153,6 +239,8 @@ impl ScopeOverlay {
             bundle_efforts: BTreeMap::new(),
             project_bundle_dirs: BTreeMap::new(),
             fingerprint: [0; 32],
+            trusted_skill_roots: None,
+            permission: None,
         }
     }
 }

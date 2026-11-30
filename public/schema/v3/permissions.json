@@ -1,0 +1,251 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "default_mode": {
+      "enum": [
+        "default",
+        "accept_edits",
+        "acceptEdits",
+        "auto_edits",
+        "plan",
+        "dont_ask",
+        "dontAsk",
+        "bypass",
+        "bypassPermissions",
+        "yolo",
+        "allow",
+        "strict",
+        "danger"
+      ],
+      "default": null
+    },
+    "bypass_ignores_deny": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "allow": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "ask": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "deny": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "additional_directories": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "presets": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/PermissionPresetConfig"
+      }
+    },
+    "projects": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/ProjectPermissionsConfig"
+      }
+    }
+  },
+  "required": [
+    "schema_version"
+  ],
+  "title": "PermissionsFile",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "PermissionPresetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_mode": {
+          "enum": [
+            "default",
+            "accept_edits",
+            "acceptEdits",
+            "auto_edits",
+            "plan",
+            "dont_ask",
+            "dontAsk",
+            "bypass",
+            "bypassPermissions",
+            "yolo",
+            "allow",
+            "strict",
+            "danger"
+          ],
+          "default": null
+        },
+        "bypass_ignores_deny": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "allow": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "ask": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "additional_directories": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ProjectPermissionsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trust": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Trust"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_mode": {
+          "enum": [
+            "default",
+            "accept_edits",
+            "acceptEdits",
+            "auto_edits",
+            "plan",
+            "dont_ask",
+            "dontAsk",
+            "bypass",
+            "bypassPermissions",
+            "yolo",
+            "allow",
+            "strict",
+            "danger"
+          ],
+          "default": null
+        },
+        "bypass_ignores_deny": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "allow": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "ask": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "additional_directories": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Trust": {
+      "type": "string",
+      "enum": [
+        "none",
+        "limited",
+        "all"
+      ]
+    }
+  },
+  "$id": "https://hya.ed-aisys.com/schema/v3/permissions.json"
+}

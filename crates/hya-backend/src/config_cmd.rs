@@ -15,7 +15,7 @@ pub(crate) enum ConfigCommand {
     /// Print or write the schema for a declarative TOML file.
     Schema {
         /// Schema name.
-        #[arg(default_value = "config", value_parser = ["config", "models", "profile", "tui"])]
+        #[arg(default_value = "config", value_parser = ["config", "models", "profile", "tui", "permissions"])]
         kind: String,
         /// Write the schema to this file.
         #[arg(short, long)]
@@ -89,7 +89,13 @@ pub(crate) async fn run(
 
     let report = async |dir, show| {
         let roots = registered_roots(&db, dir).await?;
-        let result = load_effective_config(&config, &roots);
+        let result = (|| {
+            let policy = hya_app::config::PermissionsStore::open(
+                hya_app::config::active_permissions_path()?,
+            )?;
+            let trust = hya_app::config::runtime_roots_trust(&policy.snapshot(), &roots);
+            load_effective_config(&config, &trust.trusted_all_roots)
+        })();
         // TOML errors can contain entire source lines, including credentials.
         let report = if show {
             result.map_err(|_| {
@@ -144,6 +150,7 @@ pub(crate) async fn run(
                 "cache_dir": paths.cache_dir,
                 "config_file": config,
                 "models_file": models_path_from_report(&config, &report),
+                "permissions_file": hya_app::config::permissions_path_from_report(&config, &report),
                 "profiles_dir": config.with_file_name("profiles"),
                 "active_profile": active_profile,
                 "active_profile_file": profile_path(&config, active_profile)?,
@@ -177,7 +184,10 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-async fn registered_roots(db: &str, dir: Option<PathBuf>) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) async fn registered_roots(
+    db: &str,
+    dir: Option<PathBuf>,
+) -> anyhow::Result<Vec<PathBuf>> {
     let dir = match dir {
         Some(dir) => dir
             .canonicalize()
@@ -193,8 +203,7 @@ async fn registered_roots(db: &str, dir: Option<PathBuf>) -> anyhow::Result<Vec<
     let store = hya_store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(store
-        .resolve_project_by_path(&dir.to_string_lossy())
+    Ok(hya_engine::catalog_scope::resolve_project(&store, &dir)
         .await?
         .map(|project| project.roots.into_iter().map(PathBuf::from).collect())
         .unwrap_or_default())

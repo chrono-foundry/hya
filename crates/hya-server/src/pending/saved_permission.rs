@@ -183,7 +183,7 @@ mod tests {
                     panic!("expected a permission request");
                 };
                 let id = view.id;
-                assert!(requests.reply(session, &id, reply, None).await.unwrap());
+                assert!(requests.reply(session, &id, reply, None, None).await.is_ok_and(|applied| applied));
                 let _result = task.await.unwrap();
                 true
             }
@@ -200,7 +200,7 @@ mod tests {
         let (plane, rx): (PermissionPlane, UnboundedReceiver<AskRequest>) =
             PermissionPlane::new(PermissionRules::default());
         let owner = crate::state::ServerHandlers::default();
-        let requests = PermissionRequests::spawn(rx, store.clone(), &owner);
+        let requests = PermissionRequests::spawn(rx, store.clone(), None, &owner);
         (plane, requests, owner)
     }
 

@@ -226,7 +226,10 @@ describe("Diff, MCP, Rules, Skills, and Bundles views", () => {
       height: 37,
       seed: {
         mcpServers: [{ name: "many", state: "MCP_SERVER_STATE_CONNECTED", tools: tools40 }],
-        savedRules: [{ id: "rule_1", permission: "RULE_PERMISSION_ALLOW", tool: "bash", pattern: "echo saved-rule", projectId: "global", timeCreated: new Date().toISOString() }],
+        savedRules: [
+          { id: "rule_1", permission: "RULE_PERMISSION_ALLOW", tool: "bash", pattern: "echo saved-rule", rule: "Read(.env)", bucket: "deny", projectPath: "/home/user/sample" },
+          { id: "rule_2", permission: "RULE_PERMISSION_ALLOW", rule: "Read(README.md)", bucket: "allow" },
+        ],
         skills: [
           { name: "greet", description: "Say hello to someone", source: "project", location: "/workspace/.hya/skills/greet/SKILL.md", content: "# Greeting\n\nSKILL_BODY_MARKER" },
           { name: "reviewer", description: "Review the diff", source: "project", location: "/workspace/.hya/skills/reviewer/SKILL.md", content: "Read the diff." },
@@ -258,7 +261,12 @@ describe("Diff, MCP, Rules, Skills, and Bundles views", () => {
     // /rules: lists saved rule, d + Esc cancels, r refreshes, d + Enter deletes.
     await runCmd(app, "/rules")
     await app.waitForText("Saved Rules")
-    await app.waitForText(/allow\s+bash\s+echo saved-rule/)
+    await app.waitForText(/deny\s+sample\s+Read\(\.env\)/)
+    await app.press("/")
+    await app.type("deny sample Read")
+    await app.press("RETURN")
+    expect(app.find("Read(README.md)")).toBeNull()
+    await app.waitForText(/deny\s+sample\s+Read\(\.env\)/)
     await app.press("d")
     await app.waitForText("Enter confirms · Esc cancels")
     await app.press("ESCAPE")
@@ -267,7 +275,9 @@ describe("Diff, MCP, Rules, Skills, and Bundles views", () => {
     await app.waitForText("Refreshed")
     await app.press("d")
     await app.press("RETURN")
-    await app.waitForText("Deleted rule")
+    await app.waitForText("Deleted rule rule_1")
+    expect(app.backend.calls.some((call) => call.method === "DELETE" && call.path.startsWith("/v2/permissions/rules/rule_1"))).toBe(true)
+    await app.press("ESCAPE") // clear the filter
     await app.press("ESCAPE")
 
     // /skills: source groups, warning banner, detail body, manual-only flag, `/` filter, `u` inserts `/skill:<name> `.

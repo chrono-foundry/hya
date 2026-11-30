@@ -1,7 +1,7 @@
 // Shared isolated backend setup for browser and direct-PTY TUI tests.
 import { spawn, type ChildProcess } from "node:child_process"
 import { existsSync } from "node:fs"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, realpath, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { FakeModel, Protocol } from "./fake-model"
@@ -26,7 +26,7 @@ export const fakeModelRef = "fake/model"
 /** hya provider kind that speaks each fake-model protocol. */
 const providerKinds: Record<Protocol, string> = { chat: "openai-compatible", responses: "openai-response" }
 
-/** `permission.model` written to the backend config when a fake model is used. */
+/** `default_mode` written to `permissions.toml` for the isolated backend. */
 export type PermissionModel = "default" | "allow" | "danger"
 
 /** Files of one bundle source directory, by path relative to it (`bundle.yaml`, …). */
@@ -61,6 +61,8 @@ export type BackendSetup = {
   mcpServers?: Record<string, McpServerOption>
   /** Pass `--bare` to `hya serve` (zero built-in bundles, `hya-bare` agent). */
   bare?: boolean
+  /** Pre-trust the isolated workspace directory in `permissions.toml` (default `true`). Set `false` to exercise untrusted startup. */
+  trustProject?: boolean
 }
 
 /** One stdio MCP server of the backend config's `mcp:` map (docs/configuration.md). */
@@ -94,7 +96,7 @@ function mcpToml(servers: Record<string, McpServerOption> | undefined): string {
  * the environment a `hya` process needs to use them.
  */
 export async function prepareBackend(root: string, setup: BackendSetup): Promise<{ dir: string; env: Record<string, string> }> {
-  const { fakeModel, protocol, permission, bundles, modelIds = ["model"], contextLimit, modelModalities, agentModels, mcpServers } = setup
+  const { fakeModel, protocol, permission, bundles, modelIds = ["model"], contextLimit, modelModalities, agentModels, mcpServers, trustProject = true } = setup
   const dir = join(root, "work")
   const env: Record<string, string> = {}
   for (const name of ["home", "config", "data", "state", "cache"]) {
@@ -102,11 +104,17 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
     await mkdir(env[name]!, { recursive: true })
   }
   await mkdir(dir, { recursive: true })
+  const realDir = await realpath(dir)
+  const hyaCfgDir = join(env.config!, "hya")
+  await mkdir(hyaCfgDir, { recursive: true })
+  const trustToml = trustProject ? `\n[projects.${JSON.stringify(realDir)}]\ntrust = "all"\n` : ""
+  await writeFile(
+    join(hyaCfgDir, "permissions.toml"),
+    `schema_version = 1\ndefault_mode = ${JSON.stringify(permission)}\n${trustToml}`,
+  )
   if (bundles) await writeProjectBundles(dir, bundles)
   if (fakeModel) {
-    const hyaCfgDir = join(env.config!, "hya")
     const hyaDataDir = join(env.data!, "hya")
-    await mkdir(hyaCfgDir, { recursive: true })
     await mkdir(hyaDataDir, { recursive: true })
     const limit = contextLimit ? `limit = { context = ${contextLimit} }\n` : ""
     const modelsToml = modelIds.map((id) => {
@@ -119,10 +127,7 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
       `schema_version = 3\ndefault_model = ${JSON.stringify(fakeModelRef)}\n` +
         agentsToml(agentModels) +
         mcpToml(mcpServers) +
-        "\n[plugins]\n" +
-        "\n[permission]\n" +
-        `model = ${JSON.stringify(permission)}\n` +
-        "rules = []\n",
+        "\n[plugins]\n",
     )
     await writeFile(
       join(hyaCfgDir, "models.toml"),
@@ -139,8 +144,6 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
     )
   } else if (mcpServers) {
     // No fake model: the offline echo model, plus the MCP servers.
-    const hyaCfgDir = join(env.config!, "hya")
-    await mkdir(hyaCfgDir, { recursive: true })
     await writeFile(join(hyaCfgDir, "config.toml"), `schema_version = 3\n${mcpToml(mcpServers)}`)
   }
   return {

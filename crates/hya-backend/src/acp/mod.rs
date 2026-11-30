@@ -88,6 +88,10 @@ impl Agent {
                 .data("cwd must be an existing absolute directory".to_owned()));
         }
         let dir = args.cwd.to_str().ok_or_else(Error::invalid_params)?;
+        if std::env::current_dir().is_ok_and(|cwd| cwd != args.cwd) {
+            crate::permissions_cmd::preflight(&args.cwd, None)
+                .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+        }
         let sdk = Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?;
         let model = self.model.clone().unwrap_or_default();
         let (id, peers) = if args.mcp_servers.is_empty() {

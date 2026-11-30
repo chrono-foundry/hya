@@ -18,13 +18,14 @@ for an isolated installation.
 | --- | --- | --- |
 | Config | `config.toml` | Backend config v3. `--config` wins over `HYA_CONFIG`. |
 | Config | `models.toml` | Model declarations v1. Defaults beside the active base config. |
+| Config | `permissions.toml` | User-local rules, presets, remembered grants, and Project trust. Defaults beside the active base config, usually `$XDG_CONFIG_HOME/hya/permissions.toml` or `$HYA_HOME/config/permissions.toml`. |
 | Config | `profiles/*.toml` | Standalone profiles beside the active base config. |
 | Config | `bundles/<ns>/<name>.toml` | External bundle defaults beside the active base config. |
 | Config | `tui.toml` | Declarative TUI config v2. |
 | Config | `skills/`, `commands/`, `workflows/` | User skills, slash commands, and Workflows. |
 | Data | `auth.json` | API keys and OAuth credentials. On Unix Hya writes the file with mode `0600` and creates its directory with mode `0700` when missing. |
 | Data | `bundles/registry.sqlite3` | Installed user bundle registry under `bundles/`. |
-| State | `sessions.db` | SQLite event log, Projects, and saved permissions. |
+| State | `sessions.db` | SQLite event log and Projects. |
 | State | `tui-state.json` | Interactive preferences and pane layout. |
 | State | `sessions.db.{server.json,runtime-owner.lock,server.log}` | Daemon discovery, single-writer lock, and log. These follow a custom `--db` path. |
 | State | `sessions.db.relay-identity.json` | Relay identity and link PSK (`0600`). Follows the database path. |
@@ -36,7 +37,7 @@ for an isolated installation.
 ### Project-local folder (`<project-root>/.hya/`)
 
 Hya reads shared `.hya/config.toml` and machine-local `.hya/config.local.toml`
-only under registered Project roots. See the
+only under registered Project roots with `all` trust. See the
 [configuration reference](configuration.md#profiles-and-registered-projects)
 for the restrictions on these files.
 
@@ -62,6 +63,7 @@ Project-local resources include the following.
 | `HYA_CONFIG_HOME` | Deprecated Workflow-only fallback. Workflow looks here after `HYA_HOME/config` and `XDG_CONFIG_HOME/hya`, before `~/.config/hya`. |
 | `HYA_CONFIG` | Base TOML file, overridden by `--config`. |
 | `HYA_PROFILE` | Standalone profile name, overridden by `--profile`. |
+| `HYA_PERMISSIONS_CONFIG` | A nonempty path overrides the active profile or base config’s `permissions_file` and the sibling `permissions.toml` default. |
 | `HYA_MODELS_CONFIG` | Models file path, overriding `models_file` and the sibling default. |
 | `HYA_DISABLE_MODELS_FETCH` | Set to `1` to skip remote models.dev registry sync. |
 | `HYA_DISABLE_LOCAL_DISCOVERY` | Set to `1` to disable automatic local provider discovery. |

@@ -10,6 +10,7 @@
  * browser). The renderer runs with `exitOnCtrlC: false`; Ctrl+C is the
  * `quit` action here.
  */
+import { isShiftTab } from "../state/modes"
 import { isKeyDisabled } from "./custom"
 import type { TextareaAction } from "@opentui/core"
 
@@ -115,6 +116,12 @@ export const keyBindings: readonly KeyBinding[] = [
     label: "Ctrl+V",
     description: "Paste from the system clipboard: an image becomes an image chip, else text (not over SSH; in a browser the browser's own paste applies)",
     matches: (key) => key.ctrl && !key.meta && !key.shift && key.name === "v",
+  },
+  {
+    action: "cycleMode",
+    label: "Shift+Tab",
+    description: "Cycle permission modes (also available via /permissions)",
+    matches: isShiftTab,
   },
   {
     action: "complete",

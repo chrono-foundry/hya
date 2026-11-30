@@ -1,5 +1,6 @@
 import { relativeTime } from "../../state/catalog"
 import { modelReference, thinkingEffortLabel } from "../../state/format"
+import { canonicalMode, effectiveMode } from "../../state/modes"
 import { forkSourceText } from "../../state/revert"
 import type { BackendInfo } from "../../state/store"
 import { matchValues, type CommandSpec } from "../registry"
@@ -37,7 +38,7 @@ export const statusCommand: CommandSpec = {
       `Agent       ${selected?.agent ?? "none"}`,
       `Model       ${selected ? (modelReference(selected) || "default") : "none"}`,
       `Thinking    ${selected ? thinkingEffortLabel(selected) : "default"}`,
-      `Mode        ${selected?.permissionMode || "manual"}`,
+      `Mode        ${canonicalMode(effectiveMode(store.state))}`,
       `Backend     ${backendText(store.state.backend, store.state.serverPid)}`,
     ]
     const web = store.state.web

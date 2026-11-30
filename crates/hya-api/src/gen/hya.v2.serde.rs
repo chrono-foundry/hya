@@ -9158,6 +9158,224 @@ impl<'de> serde::Deserialize<'de> for GetProjectRequest {
         deserializer.deserialize_struct("hya.v2.GetProjectRequest", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for GetProjectTrustRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.path.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.GetProjectTrustRequest", len)?;
+        if !self.path.is_empty() {
+            struct_ser.serialize_field("path", &self.path)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for GetProjectTrustRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "path",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Path,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "path" => Ok(GeneratedField::Path),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = GetProjectTrustRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.GetProjectTrustRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<GetProjectTrustRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut path__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Path => {
+                            if path__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("path"));
+                            }
+                            path__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(GetProjectTrustRequest {
+                    path: path__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.GetProjectTrustRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for GetProjectTrustResponse {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.canonical_path.is_empty() {
+            len += 1;
+        }
+        if !self.trust.is_empty() {
+            len += 1;
+        }
+        if !self.detected_artifacts.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.GetProjectTrustResponse", len)?;
+        if !self.canonical_path.is_empty() {
+            struct_ser.serialize_field("canonicalPath", &self.canonical_path)?;
+        }
+        if !self.trust.is_empty() {
+            struct_ser.serialize_field("trust", &self.trust)?;
+        }
+        if !self.detected_artifacts.is_empty() {
+            struct_ser.serialize_field("detectedArtifacts", &self.detected_artifacts)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for GetProjectTrustResponse {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "canonical_path",
+            "canonicalPath",
+            "trust",
+            "detected_artifacts",
+            "detectedArtifacts",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            CanonicalPath,
+            Trust,
+            DetectedArtifacts,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "canonicalPath" | "canonical_path" => Ok(GeneratedField::CanonicalPath),
+                            "trust" => Ok(GeneratedField::Trust),
+                            "detectedArtifacts" | "detected_artifacts" => Ok(GeneratedField::DetectedArtifacts),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = GetProjectTrustResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.GetProjectTrustResponse")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<GetProjectTrustResponse, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut canonical_path__ = None;
+                let mut trust__ = None;
+                let mut detected_artifacts__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::CanonicalPath => {
+                            if canonical_path__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("canonicalPath"));
+                            }
+                            canonical_path__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Trust => {
+                            if trust__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("trust"));
+                            }
+                            trust__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::DetectedArtifacts => {
+                            if detected_artifacts__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("detectedArtifacts"));
+                            }
+                            detected_artifacts__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(GetProjectTrustResponse {
+                    canonical_path: canonical_path__.unwrap_or_default(),
+                    trust: trust__.unwrap_or_default(),
+                    detected_artifacts: detected_artifacts__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.GetProjectTrustResponse", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for GetProviderRequest {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -24811,6 +25029,15 @@ impl serde::Serialize for SavedRule {
         if !self.project_id.is_empty() {
             len += 1;
         }
+        if self.rule.is_some() {
+            len += 1;
+        }
+        if self.bucket.is_some() {
+            len += 1;
+        }
+        if self.project_path.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.SavedRule", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -24832,6 +25059,15 @@ impl serde::Serialize for SavedRule {
         if !self.project_id.is_empty() {
             struct_ser.serialize_field("projectId", &self.project_id)?;
         }
+        if let Some(v) = self.rule.as_ref() {
+            struct_ser.serialize_field("rule", v)?;
+        }
+        if let Some(v) = self.bucket.as_ref() {
+            struct_ser.serialize_field("bucket", v)?;
+        }
+        if let Some(v) = self.project_path.as_ref() {
+            struct_ser.serialize_field("projectPath", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -24850,6 +25086,10 @@ impl<'de> serde::Deserialize<'de> for SavedRule {
             "timeCreated",
             "project_id",
             "projectId",
+            "rule",
+            "bucket",
+            "project_path",
+            "projectPath",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -24860,6 +25100,9 @@ impl<'de> serde::Deserialize<'de> for SavedRule {
             Pattern,
             TimeCreated,
             ProjectId,
+            Rule,
+            Bucket,
+            ProjectPath,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -24887,6 +25130,9 @@ impl<'de> serde::Deserialize<'de> for SavedRule {
                             "pattern" => Ok(GeneratedField::Pattern),
                             "timeCreated" | "time_created" => Ok(GeneratedField::TimeCreated),
                             "projectId" | "project_id" => Ok(GeneratedField::ProjectId),
+                            "rule" => Ok(GeneratedField::Rule),
+                            "bucket" => Ok(GeneratedField::Bucket),
+                            "projectPath" | "project_path" => Ok(GeneratedField::ProjectPath),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -24912,6 +25158,9 @@ impl<'de> serde::Deserialize<'de> for SavedRule {
                 let mut pattern__ = None;
                 let mut time_created__ = None;
                 let mut project_id__ = None;
+                let mut rule__ = None;
+                let mut bucket__ = None;
+                let mut project_path__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -24950,6 +25199,24 @@ impl<'de> serde::Deserialize<'de> for SavedRule {
                             }
                             project_id__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Rule => {
+                            if rule__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("rule"));
+                            }
+                            rule__ = map_.next_value()?;
+                        }
+                        GeneratedField::Bucket => {
+                            if bucket__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bucket"));
+                            }
+                            bucket__ = map_.next_value()?;
+                        }
+                        GeneratedField::ProjectPath => {
+                            if project_path__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projectPath"));
+                            }
+                            project_path__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(SavedRule {
@@ -24959,6 +25226,9 @@ impl<'de> serde::Deserialize<'de> for SavedRule {
                     pattern: pattern__.unwrap_or_default(),
                     time_created: time_created__,
                     project_id: project_id__.unwrap_or_default(),
+                    rule: rule__,
+                    bucket: bucket__,
+                    project_path: project_path__,
                 })
             }
         }
@@ -27010,6 +27280,223 @@ impl<'de> serde::Deserialize<'de> for SetModelEffortPreferenceRequest {
             }
         }
         deserializer.deserialize_struct("hya.v2.SetModelEffortPreferenceRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for SetProjectTrustRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.path.is_empty() {
+            len += 1;
+        }
+        if !self.trust.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.SetProjectTrustRequest", len)?;
+        if !self.path.is_empty() {
+            struct_ser.serialize_field("path", &self.path)?;
+        }
+        if !self.trust.is_empty() {
+            struct_ser.serialize_field("trust", &self.trust)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for SetProjectTrustRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "path",
+            "trust",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Path,
+            Trust,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "path" => Ok(GeneratedField::Path),
+                            "trust" => Ok(GeneratedField::Trust),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = SetProjectTrustRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.SetProjectTrustRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<SetProjectTrustRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut path__ = None;
+                let mut trust__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Path => {
+                            if path__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("path"));
+                            }
+                            path__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Trust => {
+                            if trust__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("trust"));
+                            }
+                            trust__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(SetProjectTrustRequest {
+                    path: path__.unwrap_or_default(),
+                    trust: trust__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.SetProjectTrustRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for SetProjectTrustResponse {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.canonical_path.is_empty() {
+            len += 1;
+        }
+        if !self.trust.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.SetProjectTrustResponse", len)?;
+        if !self.canonical_path.is_empty() {
+            struct_ser.serialize_field("canonicalPath", &self.canonical_path)?;
+        }
+        if !self.trust.is_empty() {
+            struct_ser.serialize_field("trust", &self.trust)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for SetProjectTrustResponse {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "canonical_path",
+            "canonicalPath",
+            "trust",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            CanonicalPath,
+            Trust,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "canonicalPath" | "canonical_path" => Ok(GeneratedField::CanonicalPath),
+                            "trust" => Ok(GeneratedField::Trust),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = SetProjectTrustResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.SetProjectTrustResponse")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<SetProjectTrustResponse, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut canonical_path__ = None;
+                let mut trust__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::CanonicalPath => {
+                            if canonical_path__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("canonicalPath"));
+                            }
+                            canonical_path__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Trust => {
+                            if trust__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("trust"));
+                            }
+                            trust__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(SetProjectTrustResponse {
+                    canonical_path: canonical_path__.unwrap_or_default(),
+                    trust: trust__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.SetProjectTrustResponse", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for SetProviderAuthRequest {

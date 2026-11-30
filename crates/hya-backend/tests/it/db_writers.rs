@@ -145,6 +145,10 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
 #[tokio::test]
 async fn workflow_use_run_state_and_sessions_archive_route_through_server() -> TestResult {
     let s = WriterScratch::new("hya-writers-wf")?;
+    assert_success(
+        "trust work",
+        &s.hya().args(["trust", "set", "all"]).output()?,
+    );
     let server = s.start_server()?;
 
     let run = s.run(&["workflow", "run", "echo-input", "--input", "v=routed"])?;

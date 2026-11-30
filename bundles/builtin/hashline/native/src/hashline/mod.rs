@@ -271,19 +271,6 @@ pub(super) struct ReadResult {
     /// Bounded decoding and line-ending warnings.
     pub(super) warnings: Vec<String>,
 }
-/// Normalized text and filesystem facts prepared for one Grep file group.
-pub(super) struct GrepText {
-    /// Lexical path supplied by the adapter.
-    pub(super) requested_path: PathBuf,
-    /// Final non-symlink path used for reading and snapshot identity.
-    pub(super) path: PathBuf,
-    /// Normalized LF text loaded from the target.
-    pub(super) text: String,
-    /// Number of visible lines available for requested ranges.
-    pub(super) total_lines: usize,
-    /// Bounded decoding and line-ending warnings.
-    pub(super) warnings: Vec<String>,
-}
 
 /// Text facts exposed to an adapter while a mutation lock remains held.
 pub(super) struct MutationText {
@@ -507,38 +494,6 @@ impl HashlineRuntime {
             truncated: formatted.truncated,
             next_offset: formatted.next_offset,
             first_line_exceeds_limit: formatted.first_line_exceeds_limit,
-            warnings,
-        })
-    }
-    /// Load normalized Grep text through the shared resolved-target policy.
-    pub(super) async fn load_text_for_grep(
-        &self,
-        requested_path: &Path,
-        cancel: CancellationToken,
-    ) -> Result<GrepText, ReadRuntimeError> {
-        if cancel.is_cancelled() {
-            return Err(ReadRuntimeError::Cancelled);
-        }
-        let locked = self
-            .acquire_locked_target(requested_path, &cancel, false)
-            .await
-            .map_err(|error| match error {
-                MutationBeginError::Io(error) => ReadRuntimeError::Io(error),
-                MutationBeginError::Cancelled => ReadRuntimeError::Cancelled,
-            })?;
-        let loaded = fs::load_resolved_text(requested_path, &locked.resolved)
-            .await
-            .map_err(ReadRuntimeError::Io)?;
-        if cancel.is_cancelled() {
-            return Err(ReadRuntimeError::Cancelled);
-        }
-        let total_lines = hash::visible_line_count(&loaded.text);
-        let warnings = bounded_warnings(loaded.warnings().into_iter().map(str::to_owned));
-        Ok(GrepText {
-            requested_path: loaded.requested_path,
-            path: loaded.path,
-            text: loaded.text,
-            total_lines,
             warnings,
         })
     }

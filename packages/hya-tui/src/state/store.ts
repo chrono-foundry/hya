@@ -55,7 +55,7 @@ import type { McpViewState } from "./mcp"
 import { mergeTranscript, TranscriptOverlay, type OverlayEffect } from "./overlay"
 import { mergeInteractions } from "./prompts"
 import { compactionText } from "./format"
-import { manualMode, modeCycle, modeNotice, type ModeConfirm, type PermissionModeInfo } from "./modes"
+import { defaultMode, modeCycle, modeNotice, type ModeConfirm, type PermissionModeInfo } from "./modes"
 import type { ActivePicker, PickerState } from "./picker"
 import type { ProviderViewState } from "./providers"
 import type { BundleViewState } from "./bundles"
@@ -225,7 +225,7 @@ export interface AppState {
   readonly pendingModel: string | undefined
   /** A `/agent` choice made before any session exists; applied at the next `CreateSession` (C12). */
   readonly pendingAgent: string | undefined
-  /** The one-line yolo confirmation, while it is shown. */
+  /** The one-line bypass confirmation, while it is shown. */
   readonly modeConfirm: ModeConfirm | undefined
   /** The open modal picker (components/Picker.tsx), if any. */
   readonly picker: ActivePicker | undefined
@@ -442,7 +442,7 @@ export function createAppStore() {
     set("interactions", at < 0 ? [...rows, interaction] : rows.map((row, index) => index === at ? { ...row, ...interaction } : row))
   }
   /** The mode the transcript last announced (or the opened session's mode): a switch to it adds no second notice. */
-  let noticedMode = manualMode
+  let noticedMode = defaultMode
   let noticeIds = 0
   const addNotice = (text: string, id: string, beforeMessageId?: string): void => {
     if (state.dividers.some((divider) => divider.id === id)) return
@@ -604,7 +604,7 @@ export function createAppStore() {
      */
     openSession(session: SessionInfo): void {
       fold.reset(session.lastSeq ?? "0")
-      noticedMode = session.permissionMode || manualMode
+      noticedMode = session.permissionMode || defaultMode
       batch(() => {
         set("selected", session)
         set("view", "chat")
@@ -646,7 +646,7 @@ export function createAppStore() {
      */
     closeSession(): void {
       fold.reset("0")
-      noticedMode = manualMode
+      noticedMode = defaultMode
       batch(() => {
         set("selected", undefined)
         set("view", "chat")

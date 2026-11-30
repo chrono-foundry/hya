@@ -296,7 +296,7 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
         .get_json(&format!("/v2/sessions/{yolo_session}"))
         .await
         .unwrap();
-    assert_eq!(info["permissionMode"], json!("manual"));
+    assert_eq!(info["permissionMode"], json!("default"));
     env.fake
         .push_scripts([
             tool_step(
@@ -453,19 +453,24 @@ async fn direct_shell_turn_honours_deny_full_and_bare_plus_direct_shell() {
             .build()
             .await
             .expect("e2e env");
-        let config = env.backend.xdg_config_home.join("hya/config.toml");
-        let text = std::fs::read_to_string(&config).unwrap();
-        let denied = text.replace(
-            "rules = []\n",
-            "[[permission.rules]]\ntarget = \"command\"\nselector = \"^printf denied\"\npermission = \"deny\"\n",
+        let permissions = env.backend.xdg_config_home.join("hya/permissions.toml");
+        let perm_text = std::fs::read_to_string(&permissions).unwrap();
+        let denied = perm_text.replacen(
+            "default_mode = \"default\"\n",
+            "default_mode = \"default\"\ndeny = [\"Bash(re:^printf denied)\"]\n",
+            1,
         );
-        assert_ne!(text, denied, "config has an empty rule list");
-        let denied = if bare {
-            denied + "\n[bundles.builtin]\nprofile = \"bare\"\nenable = [\"hya/direct-shell\"]\n"
-        } else {
-            denied
-        };
-        std::fs::write(&config, denied).unwrap();
+        assert_ne!(perm_text, denied, "permissions.toml has default_mode");
+        std::fs::write(&permissions, denied).unwrap();
+        if bare {
+            let config = env.backend.xdg_config_home.join("hya/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(
+                &config,
+                text + "\n[bundles.builtin]\nprofile = \"bare\"\nenable = [\"hya/direct-shell\"]\n",
+            )
+            .unwrap();
+        }
         env.reopen().expect("reopen with the deny rule");
         let session = env.create_session().await.expect("session");
         let shell = |command: &str| {

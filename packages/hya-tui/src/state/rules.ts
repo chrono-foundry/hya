@@ -53,7 +53,7 @@ export const rulesKeyRows: readonly RulesKeyRow[] = [
   { keys: "d", description: "Ask to delete the highlighted rule", hint: "d delete" },
   { keys: "Enter", description: "Confirm a pending delete" },
   { keys: "r", description: "Refresh the rule list", hint: "r refresh" },
-  { keys: "/", description: "Filter the rows by typing; Enter keeps the filter, Esc clears it", hint: "/ filter" },
+  { keys: "/", description: "Filter by rule text, bucket, or scope; Enter keeps the filter, Esc clears it", hint: "/ filter" },
   { keys: "Esc", description: "Cancel a running call, clear the filter, cancel a pending delete, or close the view" },
 ]
 
@@ -83,13 +83,13 @@ function cell(text: string, width: number): string {
   return cut + " ".repeat(Math.max(0, width - Bun.stringWidth(cut)))
 }
 
-/**
- * A rule's pattern column: the server leaves `pattern` empty for a tool-wide
- * grant (distinct from `*`, an action-wide grant across every tool), so an
- * empty pattern is shown as-is, not folded into `*`.
- */
-function patternText(rule: SavedRule): string {
-  return rule.pattern ?? ""
+function ruleText(rule: SavedRule): string {
+  const tool = rule.tool || "*"
+  return rule.rule || (rule.pattern ? `${tool}(${rule.pattern})` : tool)
+}
+
+function ruleBucket(rule: SavedRule): string {
+  return rule.bucket || permissionText(rule.permission)
 }
 
 /**
@@ -99,21 +99,21 @@ function patternText(rule: SavedRule): string {
  * `projectId` at all).
  */
 export function ruleProjectLabel(rule: SavedRule, projects: readonly ProjectInfo[] = []): string {
+  if (rule.projectPath) return rule.projectPath.split(/[\\/]/).filter(Boolean).at(-1) ?? rule.projectPath
   const id = rule.projectId
   if (!id || id === "global") return "global"
   return projects.find((project) => project.id === id)?.name ?? id
 }
 
-const patternWidth = (width: number): number => (width > 60 ? 30 : 20)
+const ruleWidth = (width: number): number => Math.max(8, width - 33)
 
-/** One rule row: effect, tool, pattern, project, relative saved time (fits `width`), e.g. `allow  bash  git status  hya  · 2m ago`. */
+/** A rule row with its bucket, scope, and saved time. */
 export function ruleLine(rule: SavedRule, width: number, projects: readonly ProjectInfo[] = []): string {
-  const line = `${cell(permissionText(rule.permission), 6)} ${cell(rule.tool || "*", 12)} ${cell(patternText(rule), patternWidth(width))} ${cell(ruleProjectLabel(rule, projects), 10)} · ${ruleTimeText(rule.timeCreated)}`
-  return truncate(line.trimEnd(), width)
+  return truncate(`${cell(ruleBucket(rule), 6)} ${cell(ruleProjectLabel(rule, projects), 12)} ${cell(ruleText(rule), ruleWidth(width))} · ${ruleTimeText(rule.timeCreated)}`, width)
 }
 
 export function ruleHeaderLine(width: number): string {
-  return truncate(`${cell("EFFECT", 6)} ${cell("TOOL", 12)} ${cell("PATTERN", patternWidth(width))} ${cell("PROJECT", 10)} · SAVED`, width)
+  return truncate(`${cell("BUCKET", 6)} ${cell("SCOPE", 12)} ${cell("RULE", ruleWidth(width))} · SAVED`, width)
 }
 
 function matches(haystack: string, filter: string): boolean {
@@ -122,10 +122,10 @@ function matches(haystack: string, filter: string): boolean {
   return words.every((word) => text.includes(word))
 }
 
-/** The rules shown now, filtered by tool, pattern, or effect. */
+/** The rules shown now, filtered by rule text, bucket, or scope. */
 export function shownRules(view: Pick<RulesViewState, "filter">, rules: readonly SavedRule[]): SavedRule[] {
   if (!view.filter) return [...rules]
-  return rules.filter((rule) => matches(`${rule.tool ?? ""}\n${rule.pattern ?? ""}\n${permissionText(rule.permission)}`, view.filter))
+  return rules.filter((rule) => matches(`${ruleText(rule)}\n${ruleBucket(rule)}\n${ruleProjectLabel(rule)}\n${rule.projectPath ?? ""}`, view.filter))
 }
 
 export function initialRulesView(rules: readonly SavedRule[]): RulesViewState {

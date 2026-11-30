@@ -4,47 +4,16 @@ use super::*;
 use crate::config::{parse, resolve};
 use crate::test_env::{EnvGuard, StableEnvGuard};
 use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
-use hya_tool::Invocation;
 
 #[test]
 fn permission_catalog_scopes_and_v1_rejection() {
     let _env = StableEnvGuard::new();
-    let file = parse_config(
-        "schema_version = 3\n\n[permission]\nmodel = \"default\"\nrules = [{ target = \"tool\", selector = \"^(read|grep)$\", permission = \"allow\" }, { target = \"mcp\", selector = \"^mcp__github__\", permission = \"ask\" }, { target = \"command\", selector = \"^git (status|diff)\", permission = \"deny\" }]\n\n[catalog_scopes]\nmax = 4\nidle_ttl_secs = 90\n",
-    )
-    .unwrap();
-    let policy = resolve_permission(&file).unwrap();
-    assert_eq!(
-        policy.evaluate(&Invocation::tool("read", Mode::Ask)).mode,
-        Mode::Allow
-    );
-    assert_eq!(
-        policy.evaluate(&Invocation::mcp("mcp__github__issue")).mode,
-        Mode::Ask
-    );
-    assert_eq!(
-        policy
-            .evaluate(&Invocation::command("bash", "git status"))
-            .mode,
-        Mode::Deny
-    );
-    assert!(resolve_permission(&parse_config("schema_version = 3\n").unwrap()).is_ok());
-    assert!(
-        resolve_permission(
-            &parse_config(
-                "schema_version = 3\n\n[permission]\nrules = [{ target = \"tool\", selector = \"(\", permission = \"allow\" }]\n"
-            )
-            .unwrap()
-        )
-        .is_err()
-    );
-    assert!(parse_config("schema_version = 3\n\n[permission]\nmodel = \"unknown\"\n").is_err());
-    assert!(
-        parse_config(
-            "schema_version = 3\n\n[permission]\nrules = [{ target = \"unknown\", selector = \"x\", permission = \"allow\" }]\n"
-        )
-        .is_err()
-    );
+    let file =
+        parse_config("schema_version = 3\n\n[catalog_scopes]\nmax = 4\nidle_ttl_secs = 90\n")
+            .unwrap();
+    let error = parse_config("schema_version = 3\n[permission]\nmodel = 'default'\n").unwrap_err();
+    assert!(error.to_string().contains("move [permission]"));
+    assert!(error.to_string().contains("hya-migration run"));
 
     let cache = resolve_catalog_scope_cache(file.catalog_scopes.as_ref());
     assert_eq!(
@@ -109,6 +78,7 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     let settings = EngineSettings {
         file,
         config_file: Some(cfg_path.clone()),
+        ..Default::default()
     };
     let net_json = settings.bundle_config_json("hya/network");
     assert_eq!(net_json["webfetch"]["enabled"], false);
@@ -141,6 +111,7 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
             ..FileConfig::default()
         },
         config_file: Some(cfg_path.clone()),
+        ..Default::default()
     };
     assert!(!bare_settings.builtin_bundles().is_enabled("hya/network"));
 
@@ -166,6 +137,7 @@ fn tools_categories_and_plugins_sections_parse_and_validate() {
         EngineSettings {
             file: parse_config("schema_version = 3\n").unwrap(),
             config_file: None,
+            ..Default::default()
         }
         .builtin_bundles()
         .is_enabled("hya/network")
@@ -303,6 +275,7 @@ model = "@deep"
 "#,
         )?,
         config_file: None,
+        ..Default::default()
     };
     let registry = settings.categories()?;
     let role = registry.resolve("deep").expect("configured role");

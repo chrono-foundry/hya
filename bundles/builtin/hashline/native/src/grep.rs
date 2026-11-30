@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,15 +18,16 @@ use hya_proto::ToolSchema;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::assert_external_search_target;
 use crate::hashline::{
     HashlineRuntime, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_TARGETS, ReadRuntimeError,
 };
-use crate::read_media::{ReadFileKind, classify_file};
+use hya_tool::media::sniff_image_mime;
 use hya_tool::path::{absolutize, display_path, normalize, resolve_file};
-use hya_tool::{Action, Resource};
+use hya_tool::{Action, PermissionPlane, Resource};
 use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
 
 const DEFAULT_LIMIT: usize = 50;
@@ -174,10 +175,7 @@ impl Tool for GrepTool {
             .path
             .as_deref()
             .map_or_else(|| workdir.clone(), |path| resolve_file(&workdir, path));
-        ctx.permission
-            .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
-            .await?;
-        check_cancel(ctx)?;
+        let permission = ctx.permission.with_permission_workdir(workdir.clone());
         assert_external_search_target(ctx, &root).await?;
         check_cancel(ctx)?;
 
@@ -186,8 +184,14 @@ impl Tool for GrepTool {
         let is_directory = metadata.is_dir();
 
         let (search_root, explicit_file) = if is_directory {
+            permission
+                .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
+                .await?;
             (root.clone(), None)
         } else if metadata.is_file() {
+            permission
+                .assert(Action::Grep, file_resource(&root))
+                .await?;
             let parent = root
                 .parent()
                 .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
@@ -203,7 +207,9 @@ impl Tool for GrepTool {
         } else {
             search_root.clone()
         };
+        let recursive = explicit_file.is_none();
         let mut search = run_native_search(SearchRequest {
+            permission: permission.clone(),
             search_root: search_root.clone(),
             explicit_file,
             ignore_base,
@@ -238,27 +244,41 @@ impl Tool for GrepTool {
         let mut pending_snapshots: VecDeque<(PathBuf, String)> = VecDeque::new();
         let mut pending_snapshot_bytes = 0usize;
 
-        for (path, match_lines) in search.matches {
+        for (path, (file, match_lines)) in search.matches {
             check_cancel(ctx)?;
-            let kind = match classify_file(&path).await {
-                Ok(kind) => kind,
-                Err(_) => continue,
-            };
-            if !matches!(kind, ReadFileKind::Text) {
+            if recursive
+                && !permission
+                    .is_resource_allowed(Action::Grep, &file_resource(&path))
+                    .await
+            {
                 continue;
             }
-            let loaded = match self
-                .runtime
-                .load_text_for_grep(&path, ctx.cancel.clone())
-                .await
-            {
-                Ok(loaded) => loaded,
-                Err(ReadRuntimeError::Cancelled) => return Err(ToolError::Cancelled),
-                Err(ReadRuntimeError::Io(_)) => continue,
-                Err(ReadRuntimeError::Hashline(error)) => {
-                    return Err(ToolError::Input(error.diagnostic()));
-                }
+            // Reuse the authorized file handle so a changed path cannot
+            // substitute another file between scanning and rendering.
+            let Ok(file) = file.try_clone() else {
+                continue;
             };
+            let mut file = tokio::fs::File::from_std(file);
+            let mut bytes = Vec::new();
+            if file.rewind().await.is_err() || file.read_to_end(&mut bytes).await.is_err() {
+                continue;
+            }
+            check_cancel(ctx)?;
+            if is_non_text(&path, &bytes[..bytes.len().min(4096)]) {
+                continue;
+            }
+            let snapshot_path = if !recursive
+                && tokio::fs::symlink_metadata(&path)
+                    .await
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                tokio::fs::canonicalize(&path)
+                    .await
+                    .unwrap_or_else(|_| path.clone())
+            } else {
+                path.clone()
+            };
+            let loaded = decode_grep_text(path, snapshot_path, &bytes);
             check_cancel(ctx)?;
             let valid_match_lines = match_lines
                 .into_iter()
@@ -515,8 +535,79 @@ fn check_cancel(ctx: &ToolCtx) -> Result<(), ToolError> {
     }
 }
 
+/// Convert a filesystem path into a permission resource.
+fn file_resource(path: &Path) -> Resource {
+    Resource::Path(path.to_string_lossy().into_owned())
+}
+
+/// Decoded normalized text extracted from an authorized Grep file handle.
+struct DecodedGrepText {
+    requested_path: PathBuf,
+    path: PathBuf,
+    text: String,
+    total_lines: usize,
+    warnings: Vec<String>,
+}
+
+/// Decode raw file bytes with the same BOM/CRLF normalization and warnings as hashline reads.
+fn decode_grep_text(requested_path: PathBuf, path: PathBuf, bytes: &[u8]) -> DecodedGrepText {
+    let payload = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let invalid_utf8 = std::str::from_utf8(payload).is_err();
+    let mixed_endings = has_mixed_endings(payload);
+    let text = String::from_utf8_lossy(payload)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let total_lines = visible_line_count(&text);
+    let mut warnings = Vec::with_capacity(2);
+    if invalid_utf8 {
+        warnings.push("Invalid UTF-8 was replaced with U+FFFD.".to_string());
+    }
+    if mixed_endings {
+        warnings
+            .push("Mixed line endings detected; preserving the first detected style.".to_string());
+    }
+    DecodedGrepText {
+        requested_path,
+        path,
+        text,
+        total_lines,
+        warnings,
+    }
+}
+
+fn has_mixed_endings(bytes: &[u8]) -> bool {
+    let mut counts = [0usize; 3];
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let slot = match bytes[index] {
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                index += 1;
+                1
+            }
+            b'\r' => 2,
+            b'\n' => 0,
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        counts[slot] = counts[slot].saturating_add(1);
+        index += 1;
+    }
+    counts.iter().filter(|count| **count > 0).count() > 1
+}
+
+fn visible_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let newlines = text.bytes().filter(|byte| *byte == b'\n').count();
+    newlines.saturating_add(usize::from(!text.ends_with('\n')))
+}
+
 /// Native blocking-search request transferred to the worker thread.
 struct SearchRequest {
+    permission: PermissionPlane,
     search_root: PathBuf,
     explicit_file: Option<PathBuf>,
     ignore_base: PathBuf,
@@ -527,9 +618,18 @@ struct SearchRequest {
     cancel: CancellationToken,
 }
 
+impl SearchRequest {
+    fn allows_file(&self, path: &Path) -> bool {
+        tokio::runtime::Handle::current().block_on(
+            self.permission
+                .is_resource_allowed(Action::Grep, &file_resource(path)),
+        )
+    }
+}
+
 /// Search output retaining only the bounded match events and deterministic paths.
 struct SearchResult {
-    matches: BTreeMap<PathBuf, Vec<usize>>,
+    matches: BTreeMap<PathBuf, (Arc<File>, Vec<usize>)>,
     total: usize,
     truncated: bool,
     warnings: Vec<String>,
@@ -580,19 +680,26 @@ async fn run_native_search(request: SearchRequest) -> Result<SearchResult, ToolE
 /// # Returns
 /// Nothing. Observing any extra match marks truncation; a lexically earlier
 /// candidate replaces the current greatest retained row.
-fn retain_lexical_match(result: &mut SearchResult, path: &Path, line: usize, limit: usize) {
+fn retain_lexical_match(
+    result: &mut SearchResult,
+    path: &Path,
+    file: &Arc<File>,
+    line: usize,
+    limit: usize,
+) {
     if result.total < limit {
         result.total = result.total.saturating_add(1);
         result
             .matches
             .entry(path.to_path_buf())
-            .or_default()
+            .or_insert_with(|| (file.clone(), Vec::new()))
+            .1
             .push(line);
         return;
     }
 
     result.truncated = true;
-    let Some((greatest_path, greatest_lines)) = result.matches.last_key_value() else {
+    let Some((greatest_path, (_, greatest_lines))) = result.matches.last_key_value() else {
         return;
     };
     let Some(&greatest_line) = greatest_lines.last() else {
@@ -602,7 +709,7 @@ fn retain_lexical_match(result: &mut SearchResult, path: &Path, line: usize, lim
         return;
     }
     let greatest_path = greatest_path.clone();
-    let remove_path = if let Some(lines) = result.matches.get_mut(&greatest_path) {
+    let remove_path = if let Some((_, lines)) = result.matches.get_mut(&greatest_path) {
         lines.pop();
         lines.is_empty()
     } else {
@@ -614,7 +721,8 @@ fn retain_lexical_match(result: &mut SearchResult, path: &Path, line: usize, lim
     result
         .matches
         .entry(path.to_path_buf())
-        .or_default()
+        .or_insert_with(|| (file.clone(), Vec::new()))
+        .1
         .push(line);
 }
 
@@ -632,11 +740,11 @@ fn search_blocking(request: SearchRequest) -> Result<SearchResult, SearchError> 
     let mut rules = IgnoreRules::from_ancestor(
         &request.ignore_base,
         &request.search_root,
-        &request.cancel,
+        &request,
         &mut result.warnings,
     )?;
     if let Some(path) = request.explicit_file.as_ref() {
-        rules.load_directory(&request.search_root, &request.cancel, &mut result.warnings)?;
+        rules.load_directory(&request.search_root, &request, &mut result.warnings)?;
         if !(rules.matches_with_cancel(path, false, &request.cancel)?)
             && glob_allows(request.glob.as_deref(), path, &request.glob_base)
         {
@@ -659,7 +767,7 @@ fn visit_directory(
         return Err(SearchError::Cancelled);
     }
     let inherited_rule_count = rules.rules.len();
-    rules.load_directory(directory, &request.cancel, &mut result.warnings)?;
+    rules.load_directory(directory, request, &mut result.warnings)?;
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(_) => {
@@ -691,6 +799,7 @@ fn visit_directory(
         } else if file_type.is_file()
             && !(rules.matches_with_cancel(&path, false, &request.cancel)?)
             && glob_allows(request.glob.as_deref(), &path, &request.glob_base)
+            && request.allows_file(&path)
         {
             scan_file(path.as_path(), request, result)?;
         }
@@ -708,26 +817,24 @@ fn scan_file(
     if request.cancel.is_cancelled() {
         return Err(SearchError::Cancelled);
     }
-    let mut sample_file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return Ok(true),
+    let Ok(mut file) = File::open(path) else {
+        return Ok(true);
     };
     let mut sample = [0_u8; 4096];
-    let sample_len = match sample_file.read(&mut sample) {
-        Ok(length) => length,
-        Err(_) => return Ok(true),
+    let Ok(sample_len) = file.read(&mut sample) else {
+        return Ok(true);
     };
     if request.cancel.is_cancelled() {
         return Err(SearchError::Cancelled);
     }
-    if is_binary(path, &sample[..sample_len]) {
+    if is_non_text(path, &sample[..sample_len]) {
         return Ok(true);
     }
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return Ok(true),
-    };
-    let mut reader = BufReader::new(file);
+    if file.rewind().is_err() {
+        return Ok(true);
+    }
+    let file = Arc::new(file);
+    let mut reader = BufReader::new(file.as_ref());
     let mut line = Vec::new();
     let mut line_number = 0usize;
     let mut oversized_warning_emitted = false;
@@ -767,7 +874,7 @@ fn scan_file(
                     return Err(SearchError::Cancelled);
                 }
                 if matched {
-                    retain_lexical_match(result, path, line_number, request.limit);
+                    retain_lexical_match(result, path, &file, line_number, request.limit);
                 }
             }
         }
@@ -860,8 +967,14 @@ fn read_bounded_line<R: BufRead>(
         });
     }
 }
-/// Return whether a sampled file should be excluded as binary data.
-fn is_binary(path: &Path, bytes: &[u8]) -> bool {
+/// Return whether a sampled file should be excluded as binary or attachment data.
+fn is_non_text(path: &Path, bytes: &[u8]) -> bool {
+    if sniff_image_mime(bytes).is_some()
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"%PDF-")
+    {
+        return true;
+    }
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -897,6 +1010,12 @@ fn is_binary(path: &Path, bytes: &[u8]) -> bool {
             | "wasm"
             | "pyc"
             | "pyo"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "pdf"
     ) {
         return true;
     }
@@ -1069,7 +1188,7 @@ impl IgnoreRules {
     fn from_ancestor(
         ancestor: &Path,
         target: &Path,
-        cancel: &CancellationToken,
+        request: &SearchRequest,
         warnings: &mut Vec<String>,
     ) -> Result<Self, SearchError> {
         let mut rules = Self::default();
@@ -1077,15 +1196,15 @@ impl IgnoreRules {
             let relative = target.strip_prefix(ancestor).unwrap_or(target);
             let mut components = relative.components().peekable();
             if components.peek().is_some() {
-                rules.load_directory(ancestor, cancel, warnings)?;
+                rules.load_directory(ancestor, request, warnings)?;
                 let mut directory = ancestor.to_path_buf();
                 while let Some(component) = components.next() {
-                    if cancel.is_cancelled() {
+                    if request.cancel.is_cancelled() {
                         return Err(SearchError::Cancelled);
                     }
                     directory.push(component.as_os_str());
                     if components.peek().is_some() {
-                        rules.load_directory(&directory, cancel, warnings)?;
+                        rules.load_directory(&directory, request, warnings)?;
                     }
                 }
             }
@@ -1097,14 +1216,18 @@ impl IgnoreRules {
     fn load_directory(
         &mut self,
         directory: &Path,
-        cancel: &CancellationToken,
+        request: &SearchRequest,
         warnings: &mut Vec<String>,
     ) -> Result<(), SearchError> {
+        let cancel = &request.cancel;
         for name in [".gitignore", ".ignore"] {
             if cancel.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
             let path = directory.join(name);
+            if !request.allows_file(&path) {
+                continue;
+            }
             let Ok(file) = File::open(&path) else {
                 continue;
             };
@@ -1513,19 +1636,26 @@ mod tests {
 
     #[test]
     fn match_retention_is_lexical_and_exact_limit_is_not_truncated() {
+        let Ok(exe) = std::env::current_exe() else {
+            panic!("current exe should resolve");
+        };
+        let Ok(file) = File::open(exe) else {
+            panic!("dummy file should open");
+        };
+        let dummy = Arc::new(file);
         let mut exact = SearchResult {
             matches: BTreeMap::new(),
             total: 0,
             truncated: false,
             warnings: Vec::new(),
         };
-        retain_lexical_match(&mut exact, Path::new("b.txt"), 1, 2);
-        retain_lexical_match(&mut exact, Path::new("a.txt"), 1, 2);
+        retain_lexical_match(&mut exact, Path::new("b.txt"), &dummy, 1, 2);
+        retain_lexical_match(&mut exact, Path::new("a.txt"), &dummy, 1, 2);
         assert_eq!(exact.total, 2);
         assert!(!exact.truncated);
 
-        retain_lexical_match(&mut exact, Path::new("z.txt"), 1, 2);
-        retain_lexical_match(&mut exact, Path::new("0.txt"), 1, 2);
+        retain_lexical_match(&mut exact, Path::new("z.txt"), &dummy, 1, 2);
+        retain_lexical_match(&mut exact, Path::new("0.txt"), &dummy, 1, 2);
         assert!(exact.truncated);
         assert_eq!(
             exact.matches.keys().cloned().collect::<Vec<_>>(),

@@ -63,7 +63,7 @@ test("every binding is documented and reachable without a browser-reserved short
   reachable.add(resolveBinding(key("e", { ctrl: true }), { chord: "ctrl+x" }))
   for (const name of ["u", "r", "f"]) reachable.add(resolveBinding(key(name, { sequence: name }), { chord: "ctrl+x" }))
   expect([...new Set(keyBindings.map((binding) => binding.action))].sort())
-    .toEqual(["chord", "complete", "eof", "focusPaneDown", "focusPaneLeft", "focusPaneRight", "focusPaneUp", "help", "interrupt", "openCommands", "pageDown", "pageUp", "pasteClipboard", "quit", "scrollBottom", "scrollTop"])
+    .toEqual(["chord", "complete", "cycleMode", "eof", "focusPaneDown", "focusPaneLeft", "focusPaneRight", "focusPaneUp", "help", "interrupt", "openCommands", "pageDown", "pageUp", "pasteClipboard", "quit", "scrollBottom", "scrollTop"])
   for (const binding of keyBindings) expect(reachable.has(binding.action)).toBe(true)
 })
 
@@ -90,8 +90,8 @@ test("the composer submits on Enter and inserts a newline on Ctrl+J, Shift+Enter
   expect(action("end")).toBe("visual-line-end")
 })
 
-test("Shift+Tab has no global default; plain Tab still completes", () => {
-  expect(resolveBinding(key("tab", { shift: true, sequence: "\x1b[Z" }))).toBeUndefined()
+test("Shift+Tab cycles permission modes; plain Tab still completes", () => {
+  expect(resolveBinding(key("tab", { shift: true, sequence: "\x1b[Z" }))).toBe("cycleMode")
   expect(resolveBinding(key("tab", { sequence: "\t" }))).toBe("complete")
 })
 

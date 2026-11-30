@@ -44,7 +44,7 @@ pub struct Envelope {
 | `bundle_state` | Generic `(bundle, scope, key)` JSON key-value store with optimistic-concurrency `version` CAS, exposed to native bundles via `HostBundleStorage`. |
 | `bundle_claim` | Generic `(bundle, resource_key)` fenced leases (`owner_id`, monotonic `epoch`, `expires_at_millis`, `metadata`) replacing v1's domain-specific `resident_actor_claim` table. |
 | `pending_resume` | Root sessions interrupted by a graceful daemon `stop`/`restart` awaiting a restore prompt on next start. |
-| `saved_permission` | User *"Always allow"* grants (global for tools/commands, Project-scoped for `ExternalDirectory`). |
+| `saved_permission` | Legacy grant rows for migration. The standard runtime stores **Always allow** grants in user-local `permissions.toml`. |
 | `file_blob` | Content-addressed file snapshots captured before `write`/`edit`/`apply_patch`/`bash` to power `/undo` & `/redo`. |
 
 *(User-installed `.hyabundle` packages live in a separate SQLite database at `~/.local/share/hya/bundles/registry.sqlite3` so wiping session history never deletes installed bundles.)*

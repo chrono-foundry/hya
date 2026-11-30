@@ -341,13 +341,31 @@ pub struct RuntimeFlags {
 }
 
 impl RuntimeConfig {
-    /// When `yolo` is true, force [`PermissionModel::Danger`] (auto-approve all tools).
+    /// When `yolo` is true, force [`PermissionModel::Bypass`].
     #[must_use]
     pub fn with_yolo(mut self, yolo: bool) -> Self {
         if yolo {
-            self.permission = self.permission.with_model(PermissionModel::Danger);
+            self.permission = self.permission.with_model(PermissionModel::Bypass);
+            self.settings.permission_mode_override = Some(PermissionModel::Bypass);
         }
         self
+    }
+
+    /// Attach the selected user permission policy independently of providers.
+    ///
+    /// # Errors
+    /// Returns configuration or permissions file validation errors.
+    pub fn with_active_permissions(mut self) -> anyhow::Result<Self> {
+        let path = config::active_config_path();
+        let report = config::load_existing_layers(&path, &[])?;
+        let preset = report.settings.file.permission_preset.clone();
+        let permissions_path = config::permissions_path_from_report(&path, &report);
+        self.settings.permissions_store = Some(Arc::new(config::PermissionsStore::with_preset(
+            permissions_path,
+            preset.clone(),
+        )?));
+        self.settings.file.permission_preset = preset;
+        Ok(self)
     }
 
     /// Apply `--bare`, `--bundles`, and `--pure` ([`RuntimeFlags`]) to a
@@ -497,6 +515,9 @@ pub async fn resolve_runtime(
         (from_config, false)
     };
     let kinds = crate::provider_kinds::load(&selection, flags.pure).await?;
+    let permission_settings = parsed
+        .as_ref()
+        .map(config::ParsedConfig::permission_settings);
     let configured = match parsed {
         None => Ok(None),
         Some(parsed) => configured_runtime(model_override.clone(), parsed, Arc::clone(&kinds))
@@ -511,6 +532,22 @@ pub async fn resolve_runtime(
             offline_runtime(model_override, true, kinds)
         }
     };
+    if runtime.settings.permissions_store.is_none() {
+        let (store, preset) = match permission_settings {
+            Some((store, preset)) => {
+                runtime.settings.permission_mode_override = Some(PermissionModel::Strict);
+                (store, preset)
+            }
+            None => (
+                Arc::new(config::PermissionsStore::open(
+                    config::active_permissions_path()?,
+                )?),
+                None,
+            ),
+        };
+        runtime.settings.permissions_store = Some(store);
+        runtime.settings.file.permission_preset = preset;
+    }
     if overridden {
         if !selection.is_enabled("hya/core-agents")
             && runtime.default_agent.as_deref() == Some(BUILTIN_DEFAULT_AGENT_ID)
@@ -544,7 +581,7 @@ async fn configured_runtime(
         plugins: plugins::resolve(cfg.plugins),
         default_agent: cfg.default_agent,
         offline_notice,
-        permission: cfg.permission,
+        permission: InvocationPolicy::default().with_model(cfg.permission.default_mode()),
         pending_discovery: cfg.pending_discovery,
         settings: cfg.settings,
         pure: false,
@@ -637,6 +674,7 @@ pub use hya_server::RuntimeTaskOwner;
 pub struct BuiltSessionEngine {
     engine: Arc<SessionEngine>,
     agent_model_control: PersistentAgentModelControl,
+    catalog_refresh: Arc<RuntimeExtensionsRefresh>,
     asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
     mcp_control: Arc<dyn hya_server::McpControl>,
@@ -1227,6 +1265,36 @@ async fn build_session_engine_with_mcp_defer(
         )
         .context("prepare core code-mode runtime specification")?
     };
+    let (permission, asks) = if settings.permissions_store.is_some() {
+        PermissionPlane::new(PermissionRules::default())
+    } else {
+        let rules = PermissionRules::new(vec![
+            Rule::new(Action::Read, "*", Mode::Allow),
+            Rule::new(Action::Glob, "*", Mode::Allow),
+            Rule::new(Action::Grep, "*", Mode::Allow),
+        ]);
+        PermissionPlane::new_with_policy(rules, invocation_policy)
+    };
+    let permissions = settings
+        .permissions_store
+        .as_ref()
+        .map(|store| {
+            let snapshot = store.snapshot();
+            let preset = settings.file.permission_preset.clone();
+            let mode = settings.permission_mode_override;
+            let policy = config::compile_effective_policy(&snapshot, preset.as_deref(), &[], mode)?;
+            Ok::<_, anyhow::Error>(crate::project_scope::RuntimePermissions::new(
+                store.clone(),
+                preset,
+                mode,
+                permission.with_policy(policy),
+                snapshot,
+            ))
+        })
+        .transpose()?;
+    let permission = permissions
+        .as_ref()
+        .map_or(permission, |config| config.global().clone());
     let catalog_refresh = Arc::new(
         RuntimeExtensionsRefresh::new(
             crate::ProjectScopeRefresh::new(Arc::new(
@@ -1236,19 +1304,14 @@ async fn build_session_engine_with_mcp_defer(
                     .with_io_tasks(lifecycle.io_tasks.clone())
                     .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
             ))
-            .with_project_plugins(project_plugins),
+            .with_project_plugins(project_plugins)
+            .with_permissions(permissions),
             reconciler.clone(),
             options.pure,
         )?
         .with_core_plugins(code_mode_spec.iter().cloned().collect()),
     );
 
-    let rules = PermissionRules::new(vec![
-        Rule::new(Action::Read, "*", Mode::Allow),
-        Rule::new(Action::Glob, "*", Mode::Allow),
-        Rule::new(Action::Grep, "*", Mode::Allow),
-    ]);
-    let (permission, asks) = PermissionPlane::new_with_policy(rules, invocation_policy);
     let (interaction, questions) = InteractionPlane::new();
 
     let bus = EventBus::new(crate::config::resolve_event_bus_capacity());
@@ -1274,7 +1337,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_runtime_owner(owner_run_id)
         .with_global_reasoning(settings.reasoning())
         .with_catalog_scope_cache(settings.scopes())
-        .with_catalog_refresh(catalog_refresh)
+        .with_catalog_refresh(catalog_refresh.clone())
         .with_sidecar_environment(sidecar_environment.clone())
         .with_model_categories(categories.clone())
         // Route `categories:` failover chains into the engine's cross-model
@@ -1388,6 +1451,7 @@ async fn build_session_engine_with_mcp_defer(
         bundle_commands,
         lifecycle,
         agent_model_control,
+        catalog_refresh,
         runtime_owner: owner_guard.disarm(),
     })
 }
@@ -1488,7 +1552,12 @@ impl ServerEngine {
         let engine = self.built.engine();
         let provider_manager = crate::ProviderManager::new(Arc::clone(&engine), self.kinds);
         let bundle_commands = self.built.bundle_commands.clone();
+        let permissions = crate::permissions_control::PermissionsManager::new(
+            engine.clone(),
+            self.built.catalog_refresh.clone(),
+        );
         let state = hya_server::AppState::new(engine, self.agent)
+            .with_permissions_control(Arc::new(permissions))
             .with_provider_control(Arc::new(provider_manager.clone()))
             .with_question_requests(questions)
             .with_mcp_control(self.built.mcp_control())
@@ -1587,7 +1656,7 @@ pub struct RuntimeOptions {
     pub model: Option<String>,
     /// SQLite path, or empty string for an in-memory store.
     pub db: String,
-    /// When true, auto-approve every tool action (Danger permission model).
+    /// When true, bypass permission prompts.
     pub yolo: bool,
     /// Override the preferred primary agent id for new sessions.
     pub default_agent: Option<String>,
@@ -1608,7 +1677,7 @@ impl HyaRuntime {
     /// `BUNDLE_CONTROL_UNAVAILABLE`.
     ///
     /// When `force_offline` is set, uses only [`offline_router`]. Otherwise loads
-    /// config via [`resolve_runtime`]. `yolo` forces Danger permissions and logs
+    /// config via [`resolve_runtime`]. `yolo` forces Bypass permissions and logs
     /// a stderr warning. Returns a runtime whose [`HyaRuntime::router`] can be
     /// served with axum (or inspected by embedders).
     pub async fn start(opts: RuntimeOptions) -> anyhow::Result<Self> {
@@ -1632,7 +1701,8 @@ impl HyaRuntime {
                 false,
                 crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::default(), false)
                     .await?,
-            );
+            )
+            .with_active_permissions()?;
             runtime.default_agent = opts.default_agent;
             runtime
         } else {
@@ -1644,7 +1714,7 @@ impl HyaRuntime {
         }
         .with_yolo(opts.yolo);
         if opts.yolo {
-            eprintln!("hya: --yolo auto-approves ALL tool actions for the hya frontend (RCE risk)");
+            eprintln!("hya: --yolo bypasses tool permission prompts");
         }
         let runtime = ServerEngine::build(store, runtime)
             .await?

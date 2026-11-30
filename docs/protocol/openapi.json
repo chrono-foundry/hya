@@ -521,6 +521,26 @@
         "x-server-streaming": false
       }
     },
+    "/v2/projects/trust": {
+      "get": {
+        "operationId": "Project.GetProjectTrust",
+        "summary": "Inspect a directory's recorded trust and detected repository artifacts.",
+        "tags": [
+          "Project"
+        ],
+        "x-grpc-method": "hya.v2.Project.GetProjectTrust",
+        "x-server-streaming": false
+      },
+      "put": {
+        "operationId": "Project.SetProjectTrust",
+        "summary": "Record a trust decision for a canonical directory.",
+        "tags": [
+          "Project"
+        ],
+        "x-grpc-method": "hya.v2.Project.SetProjectTrust",
+        "x-server-streaming": false
+      }
+    },
     "/v2/projects/{project}": {
       "get": {
         "operationId": "Project.GetProject",
@@ -3170,7 +3190,7 @@
       },
       "SavedRule": {
         "type": "object",
-        "description": "A persisted permission decision: an \"allow always\" reply. Most saved rules are global (shared by every session and project) and reload into the permission plane when the server starts; an `ExternalDirectory` grant (ADR-0026) is scoped to one Project instead. Deleting a rule revokes it live.",
+        "description": "A persisted permission rule. Deleting it revokes it live.",
         "properties": {
           "id": {
             "type": "string"
@@ -3189,6 +3209,15 @@
             "format": "date-time"
           },
           "project_id": {
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "project_path": {
             "type": "string"
           }
         }
@@ -4224,6 +4253,57 @@
             "type": "boolean"
           },
           "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "GetProjectTrustRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "GetProjectTrustResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "canonical_path": {
+            "type": "string"
+          },
+          "trust": {
+            "type": "string"
+          },
+          "detected_artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SetProjectTrustRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "trust": {
+            "type": "string"
+          }
+        }
+      },
+      "SetProjectTrustResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "canonical_path": {
+            "type": "string"
+          },
+          "trust": {
             "type": "string"
           }
         }

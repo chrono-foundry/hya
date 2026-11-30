@@ -13,6 +13,7 @@ mod db_writers;
 mod installed_cli;
 mod loop_cli;
 mod lsp_runtime;
+mod permissions_cli;
 mod profiles;
 mod provider_cli;
 mod proxy_cli;

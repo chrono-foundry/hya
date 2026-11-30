@@ -376,6 +376,10 @@ export class FakeBackend {
     }
 
     // Projects
+    if (pathname === "/v2/projects/trust") {
+      if (method === "GET") return jsonResponse({ canonicalPath: url.searchParams.get("path"), trust: "all", detectedArtifacts: [] })
+      if (method === "PUT") return jsonResponse({ canonicalPath: body?.path, trust: body?.trust })
+    }
     if (method === "POST" && pathname === "/v2/projects/ensure") {
       const path = String(body?.path ?? this.directory)
       let project = this.projects.find((p) => p.roots.some((r) => path === r || path.startsWith(`${r}/`)))
@@ -905,6 +909,7 @@ export interface RenderAppOptions {
   env?: Record<string, string | undefined>
   bridge?: ControllerOptions["bridge"]
   home?: ControllerOptions["home"]
+  reconnect?: ControllerOptions["reconnect"]
   copyAccepts?: boolean
   /** Skip `controller.start()` when testing pre-connect states. */
   skipStart?: boolean
@@ -1019,6 +1024,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     env: options.env ?? process.env,
     ...(options.bridge ? { bridge: options.bridge } : {}),
     ...(options.home ? { home: options.home } : {}),
+    ...(options.reconnect ? { reconnect: options.reconnect } : {}),
     ...(refreshExtensions ? { refreshExtensions, onScopeChanged: refreshExtensions } : {}),
     structure,
   })

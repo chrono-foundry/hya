@@ -111,10 +111,11 @@ pub(crate) fn info(skill: SkillCatalogEntry, place: &CatalogPlace) -> SkillInfo 
 /// in order (first wins); the global view lists user skills and builtins.
 /// With the diagnostics of the skill files skipped or warned about.
 pub(crate) fn listing(st: &ServerState, place: &CatalogPlace) -> SkillListing {
-    let discovery = st
-        .engine
-        .runtime_registry()
-        .discover_skills(place.workdir(), place.roots());
+    let (workdir, roots) = place.inert_workdir_and_roots();
+    let discovery = st.engine.runtime_registry().discover_skills(
+        workdir.or_else(|| roots.first().map(PathBuf::as_path)),
+        roots,
+    );
     SkillListing {
         skills: discovery
             .skills

@@ -134,7 +134,7 @@ async fn cli_catalog(
         let _ = writeln!(warnings, "warning: {diagnostic}");
     }
     Ok(service.cached_catalog(
-        WorkflowCatalogRoots::for_scope(Some(cwd), &scope.project_roots),
+        WorkflowCatalogRoots::for_scope(None, &scope.project_roots),
         &scope.bundles,
     ))
 }

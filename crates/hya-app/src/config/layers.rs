@@ -104,15 +104,6 @@ fn merge_at(
         path.push(key.clone());
         let existing = table.get_mut(&key);
         match (existing, value) {
-            (Some(toml::Value::Array(base)), toml::Value::Array(higher))
-                if path.as_slice() == ["permission", "rules"] =>
-            {
-                base.extend(higher);
-                provenance
-                    .entry(path.clone())
-                    .or_default()
-                    .push(source.clone());
-            }
             (existing, toml::Value::Table(higher)) if !higher.is_empty() => {
                 if !matches!(existing, Some(toml::Value::Table(_))) {
                     provenance.retain(|key, _| !key.starts_with(path));
@@ -160,8 +151,15 @@ fn declared_project_plugins(roots: &[PathBuf]) -> anyhow::Result<BTreeSet<String
     Ok(declared)
 }
 
-fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::Result<()> {
+fn validate_project(config: &Path, table: &toml::Table) -> anyhow::Result<()> {
     for key in table.keys() {
+        ensure!(
+            !matches!(
+                key.as_str(),
+                "permission" | "permissions" | "permissions_file" | "permission_preset"
+            ),
+            "permissions and trust are user-local only; configure them in permissions.toml"
+        );
         ensure!(
             matches!(
                 key.as_str(),
@@ -172,7 +170,6 @@ fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::
                     | "roles"
                     | "categories"
                     | "agents"
-                    | "permission"
                     | "mcp"
                     | "tools"
                     | "context"
@@ -190,22 +187,6 @@ fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::
             "project profile {name:?} must exist at {}",
             profile.display()
         );
-    }
-    if !local && let Some(permission) = table.get("permission") {
-        let model = permission.get("model").and_then(toml::Value::as_str);
-        ensure!(
-            !matches!(model, Some("danger" | "allow")),
-            "shared project configuration cannot set permission.model = {:?}",
-            model.unwrap_or_default()
-        );
-        if let Some(rules) = permission.get("rules").and_then(toml::Value::as_array) {
-            for rule in rules {
-                ensure!(
-                    rule.get("permission").and_then(toml::Value::as_str) != Some("allow"),
-                    "shared project configuration cannot add allow permission rules"
-                );
-            }
-        }
     }
     if let Some(plugins) = table.get("plugins") {
         for (id, entry) in plugins.as_table().context("plugins must be a table")? {
@@ -257,6 +238,12 @@ pub fn load_effective_config(
     registered_roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
     let mut report = load_layers(config_file, registered_roots)?;
+    if report.shared_project_preset().is_some() {
+        let user = load_existing_layers(config_file, &[])?;
+        let path = super::permissions_path_from_report(config_file, &user);
+        report
+            .validate_project_permission_preset(&super::PermissionsStore::open(path)?.snapshot())?;
+    }
     add_external_bundles(config_file, &mut report)?;
     apply_environment(&mut report)?;
     report.settings.file = parse_config(&toml::to_string(&report.table)?)
@@ -297,7 +284,7 @@ pub(crate) fn load_existing_layers(
                 continue;
             }
             if let Some(project) = read_table(&path)? {
-                validate_project(config_file, &project, local)
+                validate_project(config_file, &project)
                     .with_context(|| format!("load {}", path.display()))?;
                 let source = if local {
                     ConfigSource::ProjectLocal(path)
@@ -324,24 +311,10 @@ pub(crate) fn load_existing_layers(
         }
     }
     let (name, source) = profile_override().unwrap_or(active);
-    let selected_by_shared_project = matches!(source, ConfigSource::ProjectShared(_));
     if let Some(base) = base {
         merge_layer(&mut table, base, &mut provenance, &base_source);
     }
     for (profile, layer) in profile_chain(config_file, &name, true)? {
-        if selected_by_shared_project
-            && let Some(model) = layer
-                .get("permission")
-                .and_then(|value| value.get("model"))
-                .and_then(toml::Value::as_str)
-                .filter(|m| matches!(*m, "danger" | "allow"))
-        {
-            anyhow::bail!(
-                "shared project configuration cannot select profile {:?} because it sets permission.model = {:?}",
-                profile.name,
-                model
-            );
-        }
         merge_layer(
             &mut table,
             layer,
@@ -388,6 +361,7 @@ pub(crate) fn load_existing_layers(
         settings: EngineSettings {
             file,
             config_file: Some(config_file.to_owned()),
+            ..EngineSettings::default()
         },
         table,
         provenance,
@@ -542,12 +516,55 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
 }
 
 impl EffectiveConfigReport {
+    fn shared_project_preset(&self) -> Option<&str> {
+        self.settings.file.permission_preset.as_deref().filter(|_| {
+            matches!(
+                self.provenance
+                    .get(&vec!["profile".into()])
+                    .and_then(|sources| sources.last()),
+                Some(ConfigSource::ProjectShared(_))
+            )
+        })
+    }
+
+    pub(crate) fn validate_project_permission_preset(
+        &self,
+        file: &super::PermissionsFile,
+    ) -> anyhow::Result<()> {
+        if let Some(name) = self.shared_project_preset() {
+            let preset = file
+                .presets
+                .get(name)
+                .with_context(|| format!("unknown permission preset {name:?}"))?;
+            ensure!(
+                !matches!(
+                    preset.default_mode,
+                    Some(
+                        hya_tool::PermissionModel::Allow
+                            | hya_tool::PermissionModel::Bypass
+                            | hya_tool::PermissionModel::Danger
+                    )
+                ) && preset.bypass_ignores_deny != Some(true),
+                "shared project configuration cannot select profile {:?} with an allow or bypass permission preset",
+                self.settings.active_profile()
+            );
+        }
+        Ok(())
+    }
+
     /// Check effective permission rules and MCP declarations without starting services.
     pub fn validate(&self, config_file: &Path) -> anyhow::Result<()> {
-        super::file::resolve_permission(&self.settings.file)
-            .and_then(|_| super::file::resolve_mcp(&self.settings.file))
-            .with_context(|| format!("validate effective config for {}", config_file.display()))?;
-        Ok(())
+        let run = || -> anyhow::Result<()> {
+            let path = super::permissions_file::path_for_config(config_file)?;
+            let store = super::PermissionsStore::with_preset(
+                path,
+                self.settings.file.permission_preset.clone(),
+            )?;
+            self.validate_project_permission_preset(&store.snapshot())?;
+            super::file::resolve_mcp(&self.settings.file)?;
+            Ok(())
+        };
+        run().with_context(|| format!("validate effective config for {}", config_file.display()))
     }
 
     /// Apply CLI settings and record their origin in the display report.
@@ -573,7 +590,10 @@ impl EffectiveConfigReport {
             );
         }
         if yolo {
-            add("--yolo", toml::from_str("[permission]\nmodel = 'danger'")?);
+            add(
+                "--yolo",
+                toml::Table::from_iter([("permission_mode".into(), "bypass".into())]),
+            );
         }
         if bare || bundles.is_some() {
             let selection = crate::builtin_selection_for(bare, bundles)?;
@@ -594,6 +614,116 @@ impl EffectiveConfigReport {
                 );
             }
         }
+        Ok(())
+    }
+}
+
+pub(super) fn user_file_path(
+    config_path: &Path,
+    report: &EffectiveConfigReport,
+    env: &str,
+    key: &str,
+    configured: Option<&str>,
+    default_name: &str,
+) -> PathBuf {
+    if let Some(path) = std::env::var_os(env).filter(|path| !path.is_empty()) {
+        return path.into();
+    }
+    let Some(configured) = configured else {
+        return config_path.with_file_name(default_name);
+    };
+    let anchor = report
+        .provenance
+        .get(&vec![key.to_owned()])
+        .and_then(|sources| sources.last())
+        .and_then(|source| match source {
+            super::ConfigSource::Profile { path, .. } | super::ConfigSource::BaseConfig(path) => {
+                Some(path.as_path())
+            }
+            _ => None,
+        })
+        .unwrap_or(config_path);
+    anchor
+        .parent()
+        .map_or_else(|| PathBuf::from(configured), |dir| dir.join(configured))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_project_profile_blocks_allow_and_bypass_ignores_deny_presets() -> anyhow::Result<()> {
+        let _env = crate::test_env::StableEnvGuard::new();
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let profiles = dir.path().join("profiles");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&profiles)?;
+        std::fs::create_dir_all(project.join(".hya"))?;
+        std::fs::write(&config, "schema_version = 3\n")?;
+        std::fs::write(
+            dir.path().join("permissions.toml"),
+            "schema_version = 1\n\
+             [presets.auto]\ndefault_mode = 'allow'\n\
+             [presets.override_deny]\ndefault_mode = 'default'\nbypass_ignores_deny = true\n\
+             [presets.safe]\ndefault_mode = 'plan'\n",
+        )?;
+        std::fs::write(profiles.join("auto.toml"), "permission_preset = 'auto'\n")?;
+        std::fs::write(
+            profiles.join("override.toml"),
+            "permission_preset = 'override_deny'\n",
+        )?;
+        std::fs::write(profiles.join("safe.toml"), "permission_preset = 'safe'\n")?;
+
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'auto'\n")?;
+        let Err(err) = load_effective_config(&config, std::slice::from_ref(&project)) else {
+            panic!("auto permission preset must be rejected");
+        };
+        assert!(
+            format!("{err:#}").contains("allow or bypass permission preset"),
+            "{err:#}"
+        );
+
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'override'\n")?;
+        let Err(err) = load_effective_config(&config, std::slice::from_ref(&project)) else {
+            panic!("override permission preset must be rejected");
+        };
+        assert!(
+            format!("{err:#}").contains("allow or bypass permission preset"),
+            "{err:#}"
+        );
+
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'safe'\n")?;
+        let report = load_effective_config(&config, std::slice::from_ref(&project))?;
+        report.validate(&config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn validate_ignores_permissions_file_from_project_selected_profile() -> anyhow::Result<()> {
+        let _env = crate::test_env::StableEnvGuard::new();
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let profiles = dir.path().join("profiles");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&profiles)?;
+        std::fs::create_dir_all(project.join(".hya"))?;
+        std::fs::write(&config, "schema_version = 3\n")?;
+        std::fs::write(
+            dir.path().join("permissions.toml"),
+            "schema_version = 1\n[presets.review]\ndefault_mode = 'plan'\n",
+        )?;
+        // A corrupt alternate permissions file referenced only by a project-selected profile.
+        std::fs::write(profiles.join("bad-permissions.toml"), "not valid toml [[!")?;
+        std::fs::write(
+            profiles.join("review.toml"),
+            "permissions_file = 'bad-permissions.toml'\npermission_preset = 'review'\n",
+        )?;
+        std::fs::write(project.join(".hya/config.toml"), "profile = 'review'\n")?;
+
+        let report = load_effective_config(&config, std::slice::from_ref(&project))?;
+        report.validate(&config)?;
         Ok(())
     }
 }

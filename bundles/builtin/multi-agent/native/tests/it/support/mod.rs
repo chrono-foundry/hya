@@ -41,6 +41,41 @@ pub fn settings(extra: &[&str]) -> hya_app::config::EngineSettings {
     settings
 }
 
+/// [`settings`] backed by an isolated `config_dir` whose `permissions.toml`
+/// records `ProjectTrust::All` for `trusted_dir`.
+pub fn settings_with_trusted_dir(
+    extra: &[&str],
+    config_dir: &std::path::Path,
+    trusted_dir: &std::path::Path,
+) -> hya_app::config::EngineSettings {
+    hya_bundle_prepare::install_source_preparer();
+    std::fs::create_dir_all(config_dir).unwrap();
+    let config_path = config_dir.join("config.toml");
+    hya_app::config::set_project_trust(
+        &config_path,
+        trusted_dir,
+        hya_app::config::ProjectTrust::All,
+    )
+    .unwrap();
+    let mut settings = hya_app::config::load_effective_config(&config_path, &[])
+        .unwrap()
+        .settings;
+    settings.set_builtin_bundles(BuiltinBundleSelection {
+        enable: [
+            "hya/multi-agent",
+            "hya/agent-channels",
+            "hya/hashline",
+            "hya/core-agents",
+        ]
+        .iter()
+        .chain(extra)
+        .map(|id| (*id).to_owned())
+        .collect(),
+        ..BuiltinBundleSelection::bare()
+    });
+    settings
+}
+
 /// Same as [`settings`] but with `hya/agent-channels` omitted, for testing
 /// standalone `hya/multi-agent` without the channels bundle.
 pub fn settings_without_channels() -> hya_app::config::EngineSettings {

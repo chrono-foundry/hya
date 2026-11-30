@@ -283,6 +283,28 @@ impl SessionEngine {
         let stable_agent_id = spec.agent.as_str().to_string();
         let workdir = PathBuf::from(&spec.workdir);
         let (project, kind) = self.session_project(&spec).await?;
+        if self
+            .catalog_refresh
+            .as_ref()
+            .is_some_and(|refresh| refresh.enforces_project_trust())
+        {
+            let roots = match project {
+                Some(project) => self
+                    .store
+                    .get_project(project)
+                    .await?
+                    .map(|project| {
+                        project
+                            .roots
+                            .into_iter()
+                            .map(PathBuf::from)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            self.validate_scope_trust(&workdir, &roots)?;
+        }
         self.emit(
             id,
             Event::SessionCreated {

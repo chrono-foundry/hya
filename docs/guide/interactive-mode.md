@@ -101,7 +101,7 @@ Instead of editing YAML files by hand, you can manage almost everything inside H
 | `/mcp` | **MCP Servers** | Check connected MCP servers, inspect their tools, connect/disconnect (`c` / `x`), or complete OAuth login (`a`) |
 | `/bundles` | **Bundles** | Install (`.hyabundle`), enable/disable (`e`), trust (`t`), or refresh (`r`) installed and project bundles |
 | `/skills` | **Skills** | Browse every discovered `SKILL.md` and press `u` to use it in the prompt |
-| `/rules` | **Saved Rules** | Review and delete (`d`) "Always allow" permission rules you saved earlier |
+| `/rules` | **Saved Rules** | Review user and Project rules from `permissions.toml`. Press `d` then `Enter` to delete a rule. |
 
 ---
 

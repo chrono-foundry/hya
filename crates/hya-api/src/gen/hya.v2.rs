@@ -1726,8 +1726,7 @@ pub struct ListPermissionModesRequest {
 /// One selectable session permission mode.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PermissionModeSummary {
-    /// Mode id for `UpdateSession.permission_mode` (`manual`, `yolo`, or
-    /// `<bundle-id>/<mode-id>`).
+    /// Built-in mode id or `<bundle-id>/<mode-id>` for `UpdateSession.permission_mode`.
     #[prost(string, tag = "1")]
     pub id: ::prost::alloc::string::String,
     /// Short human-readable name.
@@ -2391,7 +2390,7 @@ pub mod catalog_client {
             self.inner.unary(req, path, codec).await
         }
         /// Session permission modes accepted by `UpdateSession.permission_mode`:
-        /// the built-in `manual` and `yolo`, then every bundle's
+        /// `default`, `accept_edits`, `plan`, `dont_ask`, and `bypass`, then every bundle's
         /// `permission_modes:` as `<bundle-id>/<mode-id>` in the request's catalog
         /// scope: a session's own scope, else the directory's (its Project's
         /// bundles when it lies inside one), else the global view (installed and
@@ -2632,7 +2631,7 @@ pub mod catalog_server {
             tonic::Status,
         >;
         /// Session permission modes accepted by `UpdateSession.permission_mode`:
-        /// the built-in `manual` and `yolo`, then every bundle's
+        /// `default`, `accept_edits`, `plan`, `dont_ask`, and `bypass`, then every bundle's
         /// `permission_modes:` as `<bundle-id>/<mode-id>` in the request's catalog
         /// scope: a session's own scope, else the directory's (its Project's
         /// bundles when it lies inside one), else the global view (installed and
@@ -4916,17 +4915,13 @@ pub struct RespondInteractionResponse {
     #[prost(bool, tag = "1")]
     pub applied: bool,
 }
-/// A persisted permission decision: an "allow always" reply. Most saved rules
-/// are global (shared by every session and project) and reload into the
-/// permission plane when the server starts; an `ExternalDirectory` grant
-/// (ADR-0026) is scoped to one Project instead. Deleting a rule revokes it
-/// live.
+/// A persisted permission rule. Deleting it revokes it live.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SavedRule {
     /// Rule identifier.
     #[prost(string, tag = "1")]
     pub id: ::prost::alloc::string::String,
-    /// Effect of the rule; always RULE_PERMISSION_ALLOW for saved grants.
+    /// Effect of the rule.
     #[prost(enumeration = "RulePermission", tag = "2")]
     pub permission: i32,
     /// Tool the rule matches: the exact tool or MCP tool name for a tool grant,
@@ -4942,16 +4937,23 @@ pub struct SavedRule {
     /// were recorded.
     #[prost(message, optional, tag = "5")]
     pub time_created: ::core::option::Option<::pbjson_types::Timestamp>,
-    /// Project the rule is scoped to, or the literal `"global"` for a rule that
-    /// applies to every session and project (ADR-0026's `GLOBAL_PROJECT`; every
-    /// pre-ADR-0026 row is global).
+    /// Legacy Project ID for a SQLite grant, or `"global"` for a global rule.
+    /// Project-scoped TOML rules use project_path.
     #[prost(string, tag = "6")]
     pub project_id: ::prost::alloc::string::String,
+    /// Exact Claude Code rule text in permissions.toml.
+    #[prost(string, optional, tag = "7")]
+    pub rule: ::core::option::Option<::prost::alloc::string::String>,
+    /// One of allow, ask, or deny.
+    #[prost(string, optional, tag = "8")]
+    pub bucket: ::core::option::Option<::prost::alloc::string::String>,
+    /// Canonical directory for a project-scoped rule, absent for global rules.
+    #[prost(string, optional, tag = "9")]
+    pub project_path: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSavedRulesRequest {
-    /// Accepted for symmetry and ignored: this lists rules of every Project (and
-    /// global rules) regardless of directory; see `SavedRule.project_id`.
+    /// Accepted for symmetry and ignored. Rules from every scope are listed.
     #[prost(string, tag = "1")]
     pub directory: ::prost::alloc::string::String,
     /// Standard pagination controls.
@@ -4970,7 +4972,7 @@ pub struct ListSavedRulesResponse {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteSavedRuleRequest {
     /// Accepted for symmetry and ignored: a rule id is unique across every
-    /// Project (and global rules); see `SavedRule.project_id`.
+    /// Project and the global scope.
     #[prost(string, tag = "1")]
     pub directory: ::prost::alloc::string::String,
     /// Rule identifier to delete.
@@ -10119,6 +10121,37 @@ pub struct ApplyPatchResponse {
     #[prost(string, tag = "2")]
     pub summary: ::prost::alloc::string::String,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetProjectTrustRequest {
+    /// Absolute directory on the backend.
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetProjectTrustResponse {
+    #[prost(string, tag = "1")]
+    pub canonical_path: ::prost::alloc::string::String,
+    /// Empty when undecided (omitted in JSON). Otherwise none, limited, or all.
+    #[prost(string, tag = "2")]
+    pub trust: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    pub detected_artifacts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetProjectTrustRequest {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    /// One of none, limited, or all.
+    #[prost(string, tag = "2")]
+    pub trust: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetProjectTrustResponse {
+    #[prost(string, tag = "1")]
+    pub canonical_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub trust: ::prost::alloc::string::String,
+}
 /// Change status of one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -10345,7 +10378,8 @@ pub mod project_client {
         /// The Project for a local working directory: the Project that contains
         /// `path` (as `ResolveProject`), else a new Project named after the last
         /// component of `path` whose only root is `path`. `created` tells which.
-        /// `invalid_argument` as for `ResolveProject`.
+        /// `invalid_argument` as for `ResolveProject`. A blocked path or Project
+        /// root returns `project_untrusted` (403 / gRPC PermissionDenied).
         ///
         /// hya.http: POST /v2/projects/ensure
         pub async fn ensure_project_for_path(
@@ -10370,6 +10404,60 @@ pub mod project_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Project", "EnsureProjectForPath"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Inspect a directory's recorded trust and detected repository artifacts.
+        ///
+        /// hya.http: GET /v2/projects/trust
+        pub async fn get_project_trust(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetProjectTrustRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetProjectTrustResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Project/GetProjectTrust",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Project", "GetProjectTrust"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Record a trust decision for a canonical directory.
+        ///
+        /// hya.http: PUT /v2/projects/trust
+        pub async fn set_project_trust(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SetProjectTrustRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SetProjectTrustResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Project/SetProjectTrust",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Project", "SetProjectTrust"));
             self.inner.unary(req, path, codec).await
         }
         /// Create a Project. `invalid_argument` for an empty name, no roots, or a
@@ -10661,7 +10749,8 @@ pub mod project_server {
         /// The Project for a local working directory: the Project that contains
         /// `path` (as `ResolveProject`), else a new Project named after the last
         /// component of `path` whose only root is `path`. `created` tells which.
-        /// `invalid_argument` as for `ResolveProject`.
+        /// `invalid_argument` as for `ResolveProject`. A blocked path or Project
+        /// root returns `project_untrusted` (403 / gRPC PermissionDenied).
         ///
         /// hya.http: POST /v2/projects/ensure
         async fn ensure_project_for_path(
@@ -10669,6 +10758,26 @@ pub mod project_server {
             request: tonic::Request<super::EnsureProjectForPathRequest>,
         ) -> std::result::Result<
             tonic::Response<super::EnsureProjectForPathResponse>,
+            tonic::Status,
+        >;
+        /// Inspect a directory's recorded trust and detected repository artifacts.
+        ///
+        /// hya.http: GET /v2/projects/trust
+        async fn get_project_trust(
+            &self,
+            request: tonic::Request<super::GetProjectTrustRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetProjectTrustResponse>,
+            tonic::Status,
+        >;
+        /// Record a trust decision for a canonical directory.
+        ///
+        /// hya.http: PUT /v2/projects/trust
+        async fn set_project_trust(
+            &self,
+            request: tonic::Request<super::SetProjectTrustRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SetProjectTrustResponse>,
             tonic::Status,
         >;
         /// Create a Project. `invalid_argument` for an empty name, no roots, or a
@@ -11005,6 +11114,96 @@ pub mod project_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = EnsureProjectForPathSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Project/GetProjectTrust" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetProjectTrustSvc<T: Project>(pub Arc<T>);
+                    impl<
+                        T: Project,
+                    > tonic::server::UnaryService<super::GetProjectTrustRequest>
+                    for GetProjectTrustSvc<T> {
+                        type Response = super::GetProjectTrustResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetProjectTrustRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Project>::get_project_trust(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetProjectTrustSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/hya.v2.Project/SetProjectTrust" => {
+                    #[allow(non_camel_case_types)]
+                    struct SetProjectTrustSvc<T: Project>(pub Arc<T>);
+                    impl<
+                        T: Project,
+                    > tonic::server::UnaryService<super::SetProjectTrustRequest>
+                    for SetProjectTrustSvc<T> {
+                        type Response = super::SetProjectTrustResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::SetProjectTrustRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Project>::set_project_trust(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = SetProjectTrustSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
@@ -13262,10 +13461,9 @@ pub struct SessionInfo {
     /// from the process run registry, not the durable log).
     #[prost(bool, tag = "11")]
     pub busy: bool,
-    /// Effective permission mode of the session tree: `manual`, `yolo`, or
-    /// `<bundle-id>/<mode-id>`. Recorded on the root session (children report
-    /// the root's mode); the process default (`yolo` under `--yolo` or
-    /// `permission.model: danger`, else `manual`) when none was set.
+    /// Effective permission mode of the session tree. See ListPermissionModes.
+    /// The mode is recorded on the root session and inherited by its children.
+    /// Older sessions can report the compatibility IDs `manual` and `yolo`.
     #[prost(string, tag = "12")]
     pub permission_mode: ::prost::alloc::string::String,
     /// Per-bundle extension state folded from `Event::Extension` events,
@@ -13452,8 +13650,8 @@ pub struct UpdateSessionRequest {
     /// New background flag when set.
     #[prost(bool, optional, tag = "5")]
     pub background: ::core::option::Option<bool>,
-    /// New permission mode for the whole session tree when set: `manual`,
-    /// `yolo`, or a `<bundle-id>/<mode-id>` listed by `ListPermissionModes`.
+    /// New permission mode for the whole session tree. Accepts the IDs from
+    /// `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
     /// Unknown or unavailable modes are rejected with `invalid_argument`.
     /// Switching to `yolo` also allows (once) every pending permission ask of
     /// the tree.

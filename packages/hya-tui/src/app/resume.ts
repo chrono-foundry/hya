@@ -23,7 +23,7 @@ export interface ResumerClient {
 export interface ResumerOptions {
   store: AppStore
   client: ResumerClient
-  openSession(id: string): Promise<void>
+  openSession(id: string, beforeOpen: (session: SessionInfo) => Promise<SessionInfo>): Promise<boolean>
   openPicker(spec: PickerSpec): void
   /** Re-read the session list, so the unarchived session is back in the sidebar. */
   refresh?: () => Promise<void>
@@ -32,10 +32,10 @@ export interface ResumerOptions {
 export function createResumer({ store, client, openSession, openPicker, refresh }: ResumerOptions) {
   /** Unarchive `id`, then open it. */
   async function reopen(id: string): Promise<void> {
-    const info = await client.setArchived(id, false)
+    const opened = await openSession(id, () => client.setArchived(id, false))
+    if (!opened) return
     await refresh?.().catch(() => undefined)
-    await openSession(id)
-    store.setStatus(`Resumed ${info.title || id}`)
+    store.setStatus(`Resumed ${store.state.selected?.title || id}`)
   }
 
   return {

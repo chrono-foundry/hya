@@ -117,7 +117,7 @@ pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
 /// Discover skills under the default roots for `workdir`.
 #[must_use]
 pub fn discover_skills(workdir: &Path) -> Vec<SkillCatalogEntry> {
-    discover_skills_from_dirs(&skill_dirs_for_workdir(workdir))
+    discover_skill_dirs(&skill_dirs_for_workdir(workdir), &[workdir]).skills
 }
 /// [`discover_skills_for_roots_with_builtins`] with the diagnostics of the
 /// files it skipped or warns about.
@@ -126,7 +126,8 @@ pub fn discover_skills_for_roots_with_diagnostics(
     workdir: &Path,
     roots: &[PathBuf],
 ) -> SkillDiscovery {
-    let mut discovery = discover_skills_from_dirs_with_diagnostics(&skill_dirs_for(workdir, roots));
+    let project_dirs = crate::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
+    let mut discovery = discover_skill_dirs(&skill_dirs_for(workdir, roots), &project_dirs);
     discovery.skills = merge_skill_catalog(discovery.skills);
     discovery
 }
@@ -162,7 +163,7 @@ pub fn discover_skills_for_roots_with_builtins(
     workdir: &Path,
     roots: &[PathBuf],
 ) -> Vec<SkillCatalogEntry> {
-    merge_skill_catalog(discover_skills_from_dirs(&skill_dirs_for(workdir, roots)))
+    discover_skills_for_roots_with_diagnostics(workdir, roots).skills
 }
 
 /// Discover project, user, and supplied bundle skills with diagnostics for
@@ -363,11 +364,31 @@ pub fn discover_skills_from_dirs(dirs: &[PathBuf]) -> Vec<SkillCatalogEntry> {
 /// skill and has no diagnostic.
 #[must_use]
 pub fn discover_skills_from_dirs_with_diagnostics(dirs: &[PathBuf]) -> SkillDiscovery {
+    discover_skill_dirs(dirs, &[])
+}
+
+fn discover_skill_dirs(dirs: &[PathBuf], project_dirs: &[&Path]) -> SkillDiscovery {
     let mut first: HashMap<String, PathBuf> = HashMap::new();
     let mut discovery = SkillDiscovery::default();
 
     for root in dirs {
-        let Ok(entries) = std::fs::read_dir(root) else {
+        let project = project_dirs
+            .iter()
+            .find(|dir| *root == dir.join(".hya/skills") || *root == dir.join(".agents/skills"));
+        let (directory, boundary) = match project {
+            Some(project) => {
+                let (Ok(directory), Ok(boundary)) = (root.canonicalize(), project.canonicalize())
+                else {
+                    continue;
+                };
+                if !directory.starts_with(&boundary) {
+                    continue;
+                }
+                (directory, Some(boundary))
+            }
+            None => (root.clone(), None),
+        };
+        let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };
         let mut entries = entries.flatten().collect::<Vec<_>>();
@@ -381,7 +402,18 @@ pub fn discover_skills_from_dirs_with_diagnostics(dirs: &[PathBuf]) -> SkillDisc
                 continue;
             }
             let path = entry.path().join("SKILL.md");
-            let Ok(raw) = std::fs::read_to_string(&path) else {
+            let source = if let Some(boundary) = &boundary {
+                let Ok(resolved) = path.canonicalize() else {
+                    continue;
+                };
+                if !resolved.starts_with(boundary) {
+                    continue;
+                }
+                resolved
+            } else {
+                path.clone()
+            };
+            let Ok(raw) = std::fs::read_to_string(source) else {
                 continue;
             };
             let mut diagnose = |kind: SkillDiagnosticKind, message: String| {
@@ -511,6 +543,37 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_skill_sources_stay_under_the_trusted_directory() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir("contained-skills");
+        let root = tmp.join("project");
+        let skill_root = root.join(".hya/skills");
+        let outside = tmp.join("outside");
+        write_skill(&outside, "external", "outside the repository");
+        write_skill(&skill_root, "local", "in the repository");
+        std::fs::create_dir_all(skill_root.join("linked")).unwrap();
+        symlink(
+            outside.join("external/SKILL.md"),
+            skill_root.join("linked/SKILL.md"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        symlink(&outside, root.join(".agents/skills")).unwrap();
+
+        let discovery = discover_skill_dirs(&[skill_root, root.join(".agents/skills")], &[&root]);
+        assert_eq!(
+            discovery
+                .skills
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            ["local"]
+        );
+    }
 
     #[test]
     fn frontmatter_parsing_naming_and_model_invocation_visibility() {

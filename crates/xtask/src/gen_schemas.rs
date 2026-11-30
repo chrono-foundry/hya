@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn validates_toml_fixtures() -> anyhow::Result<()> {
-        use ConfigSchemaKind::{Config, Models, Profile, Tui};
+        use ConfigSchemaKind::{Config, Models, Permissions, Profile, Tui};
         let cases = [
             (
                 Config,
@@ -141,6 +141,8 @@ mod tests {
                 r#"
 schema_version = 3
 default_model = "@fast"
+permissions_file = "permissions.toml"
+permission_preset = "review"
 [roles]
 fast = ["anthropic/claude-sonnet", "openai/gpt-5"]
 [agents.main]
@@ -153,16 +155,13 @@ kind = "rust"
 config = { filters = [ "rs" ] }
 [bundles."hya/network"]
 webfetch.enabled = false
-[[permission.rules]]
-target = "command"
-selector = "^cargo test"
-permission = "allow"
 [tools.code]
 mode = "only"
 "#,
                 &[
                     "schema_version = 1",
                     "schema_version = 3\n[providers.openai]",
+                    "schema_version = 3\n[permission]\nmodel = 'default'",
                     "schema_version = 3\n[tools.code]\nmode = 'typo'",
                 ][..],
             ),
@@ -201,8 +200,8 @@ cost = { input = 0.55, output = 2.19 }
 extends = "default"
 models_file = "catalog/review.toml"
 reasoning = "high"
-[permission]
-rules = [{ target = "tool", selector = "write", permission = "deny" }]
+permissions_file = "permissions/review.toml"
+permission_preset = "review"
 [plugins.analyzer.config]
 strict = true
 [bundles."hya/network"]
@@ -212,6 +211,39 @@ webfetch.enabled = false
                     "schema_version = 3",
                     "extends = 1",
                     "[context]\ntoken_accounting = 'typo'",
+                ][..],
+            ),
+            (
+                Permissions,
+                "schema_version = 1",
+                r#"
+schema_version = 1
+default_mode = "bypass"
+bypass_ignores_deny = false
+allow = ["Bash(git status)"]
+ask = ["Bash(git push *)"]
+deny = ["Read(.env)"]
+additional_directories = ["/tmp/reference"]
+[presets.review]
+default_mode = "plan"
+deny = ["Edit"]
+[projects."/repo"]
+trust = "all"
+allow = ["mcp__docs__search"]
+ask = ["WebFetch"]
+deny = ["Write"]
+additional_directories = ["/tmp/review"]
+[projects."/limited"]
+trust = "limited"
+[projects."/blocked"]
+trust = "none"
+"#,
+                &[
+                    "schema_version = 2",
+                    "schema_version = 1\nunknown = true",
+                    "schema_version = 1\n[projects.'/repo']\ntrust = 'always'",
+                    "schema_version = 1\n[projects.'/repo']\nunknown = true",
+                    "schema_version = 1\n[presets.review]\ntrust = 'all'",
                 ][..],
             ),
             (

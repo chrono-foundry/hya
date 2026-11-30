@@ -493,11 +493,16 @@ impl HostCatalogReader for MockHostRuntime {
         directory: Option<&Path>,
     ) -> Result<ScopeCatalogSnapshot, HostError> {
         let st = self.state.lock().unwrap();
+        let workdir = directory
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| st.workdir.clone());
+        let mut project_roots = st.project_roots.clone();
+        if !workdir.as_os_str().is_empty() {
+            project_roots.insert(0, workdir.clone());
+        }
         Ok(ScopeCatalogSnapshot {
-            workdir: directory
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| st.workdir.clone()),
-            project_roots: st.project_roots.clone(),
+            workdir,
+            project_roots,
             bundles: st.bundles.clone(),
             runtime_fingerprint: "test-fingerprint-v1".to_string(),
             diagnostics: st.diagnostics.clone(),

@@ -51,7 +51,7 @@ pub struct BackendSpec {
     pub additional_models: Vec<String>,
     /// Provider id in config (default `fake`).
     pub provider_id: String,
-    /// `permission.model` in config.toml (`allow` | `default` | `strict`).
+    /// `default_mode` in permissions.toml (`allow` | `default` | `strict`).
     pub permission_model: String,
     /// Optional MCP servers written into config.
     pub mcp: Vec<McpFixture>,
@@ -229,12 +229,17 @@ pub(crate) fn materialize_root(spec: &BackendSpec) -> Result<MaterializedRoot, E
         format!("\n[bundles.builtin]\nprofile = \"full\"\ndisable = [{items}]\n")
     };
     let config = format!(
-        "schema_version = 3\ndefault_model = {model_ref}\n\n{mcp}\n[plugins]\n\n[permission]\nmodel = {perm}\nrules = []\n{tools}{bundles}",
+        "schema_version = 3\ndefault_model = {model_ref}\n\n{mcp}\n[plugins]\n{tools}{bundles}",
         model_ref = toml_string(&model_ref),
         mcp = mcp_toml,
-        perm = toml_string(&spec.permission_model),
         tools = tools_toml,
         bundles = bundles_toml,
+    );
+    let canonical_project = std::fs::canonicalize(&project).unwrap_or_else(|_| project.clone());
+    let permissions = format!(
+        "schema_version = 1\ndefault_mode = {perm}\n\n[projects.{project_key}]\ntrust = \"all\"\n",
+        perm = toml_string(&spec.permission_model),
+        project_key = toml_string(&canonical_project.to_string_lossy()),
     );
     let models_config = format!(
         "schema_version = 1\n\n[providers.{provider_key}]\nkind = \"openai-compatible\"\nbase_url = {base}\napi_key = \"e2e-test-key\"\n{models}",
@@ -248,6 +253,7 @@ pub(crate) fn materialize_root(spec: &BackendSpec) -> Result<MaterializedRoot, E
         }
     });
     std::fs::write(hya_cfg.join("config.toml"), config)?;
+    std::fs::write(hya_cfg.join("permissions.toml"), permissions)?;
     std::fs::write(hya_cfg.join("models.toml"), models_config)?;
     std::fs::write(hya_data.join("auth.json"), format!("{auth_json}\n"))?;
 

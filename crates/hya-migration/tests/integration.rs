@@ -1360,7 +1360,13 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
         rollback_report.restored_files.len(),
         tracked_originals.len()
     );
-    assert_eq!(rollback_report.removed_created_files.len(), 3);
+    assert_eq!(rollback_report.removed_created_files.len(), 4);
+    assert!(
+        rollback_report
+            .removed_created_files
+            .iter()
+            .any(|path| path.ends_with("permissions.toml"))
+    );
 
     // Every original file must be byte-exact identical to pre-migration SHA-256!
     assert_eq!(snapshot_hashes(&tracked_originals), pre_hashes);
@@ -1795,8 +1801,8 @@ fn tui_v1_binary_layout_upgrades_to_v4_with_dynamic_extension_panes() {
     assert!(dumped.contains("\"kind\":\"projects\""));
 }
 
-#[test]
-fn v2_to_v3_cli_roundtrip() {
+#[tokio::test]
+async fn v2_to_v3_cli_roundtrip() {
     let ws = TempWorkspace::new("v2-roundtrip");
     let original = [
         (
@@ -1820,7 +1826,12 @@ mcp:
   example: {command: [example-mcp], enabled: false}
 plugins:
   sample: {command: [example-plugin], enabled: false, config: {limit: 42}}
-permission: {model: default, rules: []}
+permission:
+  model: danger
+  rules:
+    - {target: command, selector: '^git status$', permission: allow}
+    - {target: tool, selector: '^write$', permission: ask}
+    - {target: mcp, selector: '^mcp__docs__', permission: deny}
 categories: {coding: [openai/gpt-test]}
 roles: {fast: openai/gpt-other}
 agents:
@@ -1853,6 +1864,7 @@ bundles:
     ];
     let created = [
         "config/config.toml",
+        "config/permissions.toml",
         "config/models.toml",
         "data/auth.json",
         "state/tui-state.json",
@@ -1867,6 +1879,46 @@ bundles:
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         }
     }
+
+    let db = ws.root.join("state/sessions.db");
+    fs::create_dir(db.parent().unwrap()).unwrap();
+    let repo = ws.root.join("repo");
+    let second_root = ws.root.join("repo-two");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(&second_root).unwrap();
+    let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
+    let project = store
+        .create_project(
+            "test",
+            &[
+                repo.display().to_string(),
+                second_root.display().to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+    for (id, scope, action, resource) in [
+        ("global", "global".to_owned(), "websearch", "offline*"),
+        ("empty-scope", String::new(), "mcp", "notes:list"),
+        ("project", project.id.to_string(), "write", "notes/*.md"),
+        ("malformed", project.id.to_string(), "tool", ""),
+    ] {
+        store
+            .save_permission(&hya_store::SavedPermission {
+                id: id.into(),
+                project_id: scope,
+                action: action.into(),
+                resource: resource.into(),
+                time_created_ms: None,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .drain_for_exit(std::time::Duration::from_secs(2))
+        .await;
+    drop(store);
+    let db_before = fs::read(&db).unwrap();
 
     let command = |program: &Path| {
         let mut command = Command::new(program);
@@ -1911,6 +1963,7 @@ bundles:
         true
     );
     assert!(!backup.exists());
+    assert_eq!(fs::read(&db).unwrap(), db_before);
     for (path, data) in original {
         assert_eq!(fs::read(ws.root.join(path)).unwrap(), data.as_bytes());
     }
@@ -1922,6 +1975,38 @@ bundles:
         run(&["run", "--backup-dir", "backup"], true)["config"]["migrated"],
         true
     );
+    let permissions = ws.root.join("config/permissions.toml");
+    let file = hya_app::config::PermissionsStore::open(permissions.clone())
+        .unwrap()
+        .snapshot();
+    assert_eq!(file.default_mode.as_str(), "bypass");
+    assert_eq!(
+        file.allow,
+        [
+            "Bash(re:^git status$)",
+            "mcp__notes__list",
+            "WebSearch(offline*)"
+        ]
+    );
+    assert_eq!(file.ask, ["Tool(write)"]);
+    assert_eq!(file.deny, ["mcp__docs__*"]);
+    assert_eq!(file.projects.len(), 2);
+    for root in [repo, second_root] {
+        let root = root.canonicalize().unwrap();
+        let project = &file.projects[root.to_str().unwrap()];
+        assert!(project.trust.is_none());
+        assert_eq!(project.allow, ["Write(notes/*.md)"]);
+        let spec = hya_app::config::effective_permission_spec(&file, None, &[root], None).unwrap();
+        assert!(spec.allow.contains(&"Write(notes/*.md)".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(permissions).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let check = run(&["check"], true);
     assert_eq!(check["needs_migration"], false);
     assert_eq!(check["config"]["status"], "up_to_date");
@@ -2010,6 +2095,7 @@ bundles:
     for path in live {
         assert!(!path.exists());
     }
+    assert_eq!(fs::read(&db).unwrap(), db_before);
 }
 
 #[test]
@@ -2037,7 +2123,8 @@ fn verify_migrated_v2_loaders() {
         table["plugins"]["sample"]["config"]["limit"].as_integer(),
         Some(42)
     );
-    assert_eq!(table["permission"]["model"].as_str(), Some("default"));
+    config::validate_base_config(&path).unwrap();
+    assert!(!table.contains_key("permission"));
     assert_eq!(
         table["categories"]["coding"].as_array().unwrap()[0].as_str(),
         Some("openai/gpt-test")
@@ -2135,7 +2222,14 @@ async fn migration_merges_existing_destinations_and_restores_them_exactly() {
     };
     let config_toml = targets.config.with_extension("toml");
     let models = targets.config.with_file_name("models.toml");
+    let permissions = targets.config.with_file_name("permissions.toml");
+    let repo = ws.root.canonicalize().unwrap();
+    let policy = format!(
+        "schema_version = 1\n# Keep original bytes on rollback\ndefault_mode = 'strict'\ndeny = ['Bash(re:^git push$)']\n[projects.{}]\ntrust = 'limited'\n",
+        toml::Value::String(repo.display().to_string())
+    );
     let existing = [
+        (&permissions, policy.as_str()),
         (
             &config_toml,
             "schema_version = 3\ndefault_agent = \"preserved\"\n",
@@ -2154,9 +2248,23 @@ async fn migration_merges_existing_destinations_and_restores_them_exactly() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, data).unwrap();
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&permissions, fs::Permissions::from_mode(0o640)).unwrap();
+    }
     fs::write(
         &targets.config,
-        "schema_version: 2\ndefault_agent: legacy\nproviders:\n  openai: {models: [legacy]}\n",
+        r#"schema_version: 2
+default_agent: legacy
+providers:
+  openai: {models: [legacy]}
+permission:
+  mode: yolo
+  rules:
+    - {target: command, selector: '^git push$', permission: allow}
+    - {target: tool, selector: '^read$', permission: allow}
+"#,
     )
     .unwrap();
     fs::create_dir(&targets.auth_dir).unwrap();
@@ -2179,9 +2287,19 @@ async fn migration_merges_existing_destinations_and_restores_them_exactly() {
     .await
     .unwrap();
     assert!(!report.v3_files.iter().any(|f| f.path == models));
-    assert_eq!(fs::read_to_string(&models).unwrap(), existing[1].1);
+    assert_eq!(fs::read_to_string(&models).unwrap(), existing[2].1);
     let config = hya_app::config::load_effective_config(&config_toml, &[]).unwrap();
     assert_eq!(config.table["default_agent"].as_str(), Some("preserved"));
+    let file = hya_app::config::PermissionsStore::open(permissions.clone())
+        .unwrap()
+        .snapshot();
+    assert_eq!(file.default_mode.as_str(), "strict");
+    assert_eq!(
+        file.projects[repo.to_str().unwrap()].trust,
+        Some(hya_app::config::ProjectTrust::Limited)
+    );
+    assert_eq!(file.deny, ["Bash(re:^git push$)"]);
+    assert_eq!(file.allow, ["Tool(read)", "Bash(re:^git push$)"]);
     let auth = JsonFileCredentialStore::new(targets.auth_json.clone());
     assert_eq!(
         auth.load("openai").unwrap().unwrap().access_token(),
@@ -2199,6 +2317,14 @@ async fn migration_merges_existing_destinations_and_restores_them_exactly() {
         assert_eq!(fs::read_to_string(path).unwrap(), data);
     }
     assert!(!targets.tui_toml.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(&permissions).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
 
     // Config is written first. Model validation fails later, after both atomic replacements.
     let legacy =

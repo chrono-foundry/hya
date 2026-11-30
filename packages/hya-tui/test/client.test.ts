@@ -495,3 +495,23 @@ test("listSkills and listCommandCatalog name the session, keep the diagnostics, 
   expect(urls.at(-1)).toBe("http://h/v2/commands?page.limit=500&directory=%2Fw")
   expect(await client.refreshSessionContext("hysec_1")).toEqual({ pending: false })
 })
+
+test("Project trust uses a path query and a typed trust write; saved rules retain TOML fields", async () => {
+  const canonicalPath = "/work/my repo"
+  const row = { id: "r1", permission: "RULE_PERMISSION_DENY", rule: "Read(.env)", bucket: "deny", projectPath: canonicalPath }
+  const calls: unknown[] = []
+  const client = new HyaClient("http://localhost", "/work", async (input, init) => {
+    const url = new URL(input)
+    calls.push([init?.method, url.pathname + url.search, init?.body ? JSON.parse(String(init.body)) : undefined])
+    if (init?.method === "PUT") return Response.json({ canonicalPath, trust: "limited" })
+    if (url.pathname === "/v2/projects/trust") return Response.json({ canonicalPath })
+    return Response.json({ rules: [row] })
+  })
+  expect(await client.getProjectTrust(canonicalPath)).toEqual({ canonicalPath })
+  expect(await client.setProjectTrust(canonicalPath, "limited")).toEqual({ canonicalPath, trust: "limited" })
+  expect(await client.listSavedRules()).toEqual([row])
+  expect(calls.slice(0, 2)).toEqual([
+    ["GET", "/v2/projects/trust?path=%2Fwork%2Fmy%20repo", undefined],
+    ["PUT", "/v2/projects/trust", { path: canonicalPath, trust: "limited" }],
+  ])
+})

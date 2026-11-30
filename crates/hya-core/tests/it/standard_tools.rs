@@ -20,9 +20,9 @@ use hya_proto::{SessionId, ToolName, ToolSchema};
 use hya_runtime_abi::{HostError, UriContent, UriResolveCtx, UriSchemaHandler};
 use hya_tool::handle::SchemeRegistryError;
 use hya_tool::{
-    Action, Decision, Mode, PermissionError, PermissionPlane, PermissionRules, Rule,
-    SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx, ToolError, ToolPermission,
-    ToolRegistry, ToolResultPolicy,
+    Action, Decision, Mode, PermissionError, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
+    PermissionRules, Rule, SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx,
+    ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -318,6 +318,85 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
         .await
         .unwrap();
     assert_eq!(ok["total"], 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_authorizes_each_file_before_counting_or_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (path, text) in [
+        (".env", "needle secret-only\nneedle"),
+        ("secret.txt", "needle secret-only"),
+        ("ask.txt", "needle secret-only"),
+        ("visible.txt", "needle public"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    std::os::unix::fs::symlink(".env", root.join("alias.txt")).unwrap();
+    // A denied ignore file cannot influence which allowed files are searched.
+    std::fs::write(root.join(".ignore"), "visible.txt\n").unwrap();
+
+    let (mut ctx, mut asks) = ctx_with(root, vec![], vec![]);
+    ctx.permission = ctx
+        .permission
+        .with_policy(
+            PermissionPolicy::compile(PermissionRuleSpec {
+                deny: vec![
+                    "Read(.env)".into(),
+                    "Read(secret.txt)".into(),
+                    "Read(.ignore)".into(),
+                ],
+                ask: vec!["Read(ask.txt)".into()],
+                ..PermissionRuleSpec::default()
+            })
+            .unwrap(),
+        )
+        .with_permission_workdir(root.to_path_buf());
+    let grep = builtin("grep");
+    let empty = grep
+        .execute(&ctx, json!({"pattern": "secret-only"}))
+        .await
+        .unwrap();
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["metadata"]["files"], 0);
+    assert_eq!(empty["matches"], json!([]));
+
+    let result = grep
+        .execute(&ctx, json!({"pattern": "needle"}))
+        .await
+        .unwrap();
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["metadata"]["files"], 1);
+    assert_eq!(result["matches"][0]["file"], "visible.txt");
+    assert!(!result["output"].as_str().unwrap().contains("secret-only"));
+    assert!(
+        asks.try_recv().is_err(),
+        "recursive grep must skip files without asking"
+    );
+
+    for path in [".env", "alias.txt", "secret.txt"] {
+        let error = grep
+            .execute(&ctx, json!({"pattern": "needle", "path": path}))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ToolError::Permission(PermissionError::Denied {
+                action: Action::Grep,
+                ..
+            })
+        ));
+    }
+
+    let search = grep.execute(&ctx, json!({"pattern": "needle", "path": "ask.txt"}));
+    let approve = async {
+        let ask = asks.recv().await.unwrap();
+        assert_eq!(ask.action, Action::Grep);
+        ask.reply.send(Decision::AllowOnce).unwrap();
+    };
+    let (result, ()) = tokio::join!(search, approve);
+    assert_eq!(result.unwrap()["total"], 1);
 }
 
 // ---------------------------------------------------------------------------

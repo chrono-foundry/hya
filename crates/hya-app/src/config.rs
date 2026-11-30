@@ -11,7 +11,7 @@ use std::sync::Arc;
 use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginEntry;
 use hya_provider::{ProviderCatalogSnapshot, ProviderRouter};
-use hya_tool::InvocationPolicy;
+use hya_tool::PermissionPolicy;
 
 mod catalog;
 pub(crate) mod edit;
@@ -19,6 +19,9 @@ mod file;
 mod layers;
 mod models_file;
 mod profile;
+
+pub mod permissions_file;
+pub use permissions_file::*;
 mod provider;
 pub mod schema;
 pub use models_file::{models_path_from_report, validate_models_file};
@@ -73,8 +76,8 @@ pub struct ResolvedConfig {
     pub plugins: BTreeMap<String, PluginEntry>,
     /// Preferred primary agent id when workdir does not select one.
     pub default_agent: Option<String>,
-    /// Compiled tool permission policy (`permission:` block).
-    pub permission: InvocationPolicy,
+    /// Compiled user-wide permission policy.
+    pub permission: PermissionPolicy,
     /// Providers that still need background discovery refresh after startup.
     pub pending_discovery: Vec<PendingCatalogDiscovery>,
     /// Parsed startup settings passed unchanged to the engine builder.

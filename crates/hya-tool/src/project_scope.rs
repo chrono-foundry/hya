@@ -51,7 +51,7 @@ impl ProjectScope {
             .collect();
         let roots = lexical_roots
             .iter()
-            .map(|root| resolve(root, MAX_SYMLINK_HOPS).unwrap_or_else(|_| root.clone()))
+            .map(|root| resolve_path(root).unwrap_or_else(|_| root.clone()))
             .collect();
         Self {
             workdir,
@@ -82,7 +82,7 @@ impl ProjectScope {
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
         let candidate = self.workdir.join(path);
-        match resolve(&candidate, MAX_SYMLINK_HOPS) {
+        match resolve_path(&candidate) {
             Ok(resolved) => self.roots.iter().any(|root| resolved.starts_with(root)),
             Err(Unresolved::Loop) => {
                 let lexical = lexical_absolute(&candidate);
@@ -123,7 +123,7 @@ impl ProjectScope {
     /// lexical absolute form when it cannot be resolved.
     fn canonical(&self, path: &Path) -> PathBuf {
         let candidate = self.workdir.join(path);
-        resolve(&candidate, MAX_SYMLINK_HOPS).unwrap_or_else(|_| lexical_absolute(&candidate))
+        resolve_path(&candidate).unwrap_or_else(|_| lexical_absolute(&candidate))
     }
 
     /// Ask `ExternalDirectory` for `pattern` unless `path` is inside the scope.
@@ -147,7 +147,7 @@ impl ProjectScope {
 
 /// Why a path could not be resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unresolved {
+pub(crate) enum Unresolved {
     /// A symlink loop (or too many dangling hops): the path names no file.
     Loop,
     /// Anything else, such as permission denied.
@@ -158,6 +158,10 @@ enum Unresolved {
 ///
 /// Missing trailing components are re-appended to the canonical nearest
 /// existing ancestor.
+pub(crate) fn resolve_path(path: &Path) -> Result<PathBuf, Unresolved> {
+    resolve(path, MAX_SYMLINK_HOPS)
+}
+
 fn resolve(path: &Path, hops: usize) -> Result<PathBuf, Unresolved> {
     match std::fs::canonicalize(path) {
         Ok(canonical) => Ok(canonical),

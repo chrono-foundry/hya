@@ -1,7 +1,7 @@
 # Configuration Reference
 
 The backend reads a TOML base configuration for model routing, agent pins,
-permission rules, and extension settings. Set `--config <path>` on a command
+and extension settings. Set `--config <path>` on a command
 to select a file, or set `HYA_CONFIG` for multiple commands. Hya uses the
 flag first, then the environment variable, then `config.toml` in the
 [resolved config directory](env-and-paths.md). Bundle files resolve beside
@@ -36,12 +36,13 @@ profile = "bare"
 | `reasoning` | `string` | — | Global fallback thinking effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `profile` | `string` | `default` | Select a standalone profile. |
 | `models_file` | `string` | Sibling `models.toml` | Override the provider and model declarations file. |
+| `permissions_file` | `string` | Sibling `permissions.toml` | Select a user-local permission and trust file. |
+| `permission_preset` | `string` | — | Select a named preset from the permissions file. |
 | `provider_retry` | `ProviderRetry` | Defaults | Default retry/replay budget for every provider route (overridden per provider or via `HYA_PROVIDER_RETRY_*`). |
 | `agents` | `map<id, AgentPref>` | `{}` | Per-agent pinned `model` and `reasoning` effort, by Agent id whatever bundle provides the Agent. |
 | `roles` | `map<name, string \| string[]>` | `{}` | Named model references, role aliases, and ordered failover candidates. |
 | `categories` | `map<name, string \| string[]>` | `{}` | Compatibility entries. A role with the same name takes precedence. |
 | `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Controls which of the 21 built-in bundles under `bundles/builtin/` load at startup, provider bundles included. |
-| `permission` | `PermissionConfig` | `{model: default, rules: []}` | Default permission posture and ordered regex rules. |
 | `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
 | `tools` | `{code?: {mode: normal \| with_tools \| only}}` | `{code: {mode: normal}}` | Core Code Mode (`packages/hya-code-mode`) mode setting. |
@@ -105,26 +106,55 @@ reasoning = "low"
 
 ---
 
-### `permission`
+### User-local permissions and Project trust
+
+Set permission rules and Project trust in `permissions.toml` beside the user
+`config.toml`. In the base config or a user profile, set `permissions_file` to
+choose a different file. Relative paths resolve beside the file that declares
+them. A nonempty `HYA_PERMISSIONS_CONFIG` takes precedence. Use
+`permission_preset = "review"` in the base config or the active profile to
+apply the preset in this example. If you selected it in
+`profiles/review.toml`, use `hya --profile review permissions show --json`
+from the Project directory to inspect the effective policy.
 
 ```toml
-[permission]
-model = "default"
+#:schema https://hya.ed-aisys.com/schema/v3/permissions.json
+schema_version = 1
+default_mode = "default"
+deny = ["Read(.env)"]
 
-[[permission.rules]]
-target = "command"
-selector = '^cargo (check|test)\b'
-permission = "allow"
+[presets.review]
+default_mode = "plan"
+allow = ["Bash(git status)", "Bash(git diff *)"]
+
+[projects."/home/alex/src/app"]
+trust = "all"
+ask = ["Bash(git push *)"]
 ```
 
-| `permission.model` | Behavior |
-| --- | --- |
-| `default` | Evaluates `rules` in order (last match wins). Unmatched read-only & `task` tools are allowed; edits, MCP calls, web fetches, and `bash` commands ask. |
-| `allow` | Any matching `deny` rule blocks; everything else runs without asking (including outside directories). |
-| `strict` | Any matching `deny` rule blocks; everything else asks unless previously saved with *Always allow*. |
-| `danger` | Allows everything immediately, bypassing even `deny` rules (same as `--yolo`). |
+| Field | Type | Default and behavior |
+| --- | --- | --- |
+| `schema_version` | `u32` | Required. Set to `1`. |
+| `default_mode` | `string` | `"default"`. See the [supported modes](../guide/projects-and-permissions.md#choose-a-permission-mode). |
+| `bypass_ignores_deny` | `boolean` | `false`. Only `bypass` can skip explicit denials when this is `true`. |
+| `allow`, `ask`, `deny` | `string[]` | Empty arrays. Supply [Claude Code-style rule strings](../guide/projects-and-permissions.md#write-rules-in-permissionstoml). Evaluation order is `deny`, `ask`, then `allow`. |
+| `additional_directories` | `string[]` | Empty array. Supply absolute directory paths for external directory access. Missing directories are skipped with a warning. |
+| `[presets.<name>]` | Table | Optional named policy with the same mode, bypass, rule, and directory keys. Select it with `permission_preset`. |
+| `[projects."<canonical-path>"]` | Table | Optional policy for a canonical absolute root, with the same keys as a preset plus `trust` and `updated_at`. |
+| `projects."<canonical-path>".trust` | `"none" \| "limited" \| "all"` | Omit for an undecided root. This decision gates repository resources independently of the permission mode. |
+| `projects."<canonical-path>".updated_at` | `string` | Optional RFC 3339 timestamp written when trust changes. |
 
----
+Rule and directory arrays extend the global lists. Scalar overrides apply
+from the global file to the selected preset to matching Project roots.
+Among roots that set a mode, Hya picks the earliest mode in this order.
+`dont_ask`, `strict`, `plan`, `default`, `accept_edits`, `allow`,
+`bypass`. If roots set `bypass_ignores_deny`, every explicit root value
+must be `true` for the effective value to be `true`. The CLI's `--yolo`
+overrides the mode with `bypass`. A missing permissions file uses defaults.
+The runtime reloads policy at binding and retains its last valid policy if
+a file edit is invalid.
+
+### `provider_retry`
 
 The optional `[provider_retry]` table sets `max_attempts` (nonnegative integer)
 and `backoff_base_ms` and `backoff_max_ms` (positive integer milliseconds).
@@ -135,9 +165,7 @@ Per-provider retry fields override it field by field, and the
 
 Each MCP entry accepts `command` (string array for stdio), `url` (string for a
 remote endpoint), `transport` (string), `env` (string map), `timeout_ms`
-(nonnegative integer), and `enabled` (boolean). Permission rules take
-`target` (`tool`, `mcp`, or `command`), a regex string `selector`,
-and `permission` (`allow`, `deny`, or `ask`).
+(nonnegative integer), and `enabled` (boolean).
 
 ```toml
 [mcp.local-stdio]
@@ -252,7 +280,7 @@ preset = "statusline"
 theme = "ember"
 vim = true
 notifications = false
-permission_mode = "manual"
+permission_mode = "default"
 
 [keys]
 F6 = { command = "/layout focus left", scope = "workspace" }
@@ -304,7 +332,8 @@ selected non-default profile and its ancestors must exist. The highest
 precedence selection comes from `--profile`, then `HYA_PROFILE`, then
 `profile` from the highest applicable Project or user layer. Names use ASCII
 letters, digits, dots, underscores, or hyphens, excluding `.` and `..`.
-Profiles accept the base config keys except `schema_version` and `profile`,
+Profiles accept the base config keys, including `permissions_file` and
+`permission_preset`, except `schema_version` and `profile`,
 plus the optional string fields `description` and `extends`. Hya rejects
 inheritance cycles and chains longer than eight profiles.
 
@@ -321,7 +350,8 @@ model = "@review"
 ```
 
 Hya loads `.hya/config.toml` and `.hya/config.local.toml` only from the
-roots of a registered Project. The layer order, from lowest to highest, is
+roots of a registered Project with `all` trust. A saved `none` on any
+root blocks the Project. The layer order, from lowest to highest, is
 
 1. User `config.toml`.
 2. Selected profile chain, parent first.
@@ -329,16 +359,16 @@ roots of a registered Project. The layer order, from lowest to highest, is
 4. Local Project config, primary root last.
 5. Supported environment overrides and CLI flags, with flags taking precedence.
 
-Tables merge recursively. Scalars and arrays replace earlier values, except
-`permission.rules`, which concatenates arrays in that order. External bundle
+Tables merge recursively. Scalars and arrays replace earlier values. External bundle
 files supply defaults underneath the effective inline bundle table.
 
-Both Project files allow only `default_model`, `default_agent`, `reasoning`,
-`profile`, `roles`, `categories`, `agents`, `permission`, `mcp`, `tools`,
+Both Project files forbid `[permission]`, `[permissions]`,
+`permissions_file`, and `permission_preset`. User `config.toml` and profiles also reject the legacy
+`[permission]` table. Project files allow only `default_model`, `default_agent`, `reasoning`,
+`profile`, `roles`, `categories`, `agents`, `mcp`, `tools`,
 `context`, `bundles`, and `plugins`. A Project-selected profile must exist
-in the user profile directory. Shared Project config rejects
-`permission.model = "danger"`, `permission.model = "allow"`, and `allow`
-permission rules. Under `bundles.builtin`, Project config can
+in the user profile directory. Shared Project config cannot select a profile
+with a preset that switches to `bypass` or `allow` or enables `bypass_ignores_deny`. Under `bundles.builtin`, Project config can
 enable known first-party bundle IDs but cannot set the built-in `profile` or
 use a nonempty `disable` list. Other bundle entries must be tables keyed by
 bundle ID. Project plugin entries allow only `enabled` and `config` for IDs
@@ -406,7 +436,7 @@ boolean `require_reasoning_replay`, `supports_stream_options`, and
 ## Schemas and validation
 
 The Draft 2020-12 schemas ship in `public/schema/v3/` with canonical IDs
-`https://hya.ed-aisys.com/schema/v3/{config,models,profile,tui}.json`. Use the
+`https://hya.ed-aisys.com/schema/v3/{config,models,profile,tui,permissions}.json`. Use the
 matching `#:schema` comment in each TOML file for editor validation. Backend
 config and model declarations reject unknown fields in their defined tables.
 Bundle settings and plugin `config` are extension-owned tables.
