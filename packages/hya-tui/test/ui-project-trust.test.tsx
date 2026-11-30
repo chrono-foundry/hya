@@ -8,9 +8,13 @@ const undecided = { canonicalPath: "/canonical/work", detectedArtifacts: [".hya/
 
 for (const [choice, key] of [["all", "ARROW_DOWN"], ["limited", undefined], ["decline", "ARROW_UP"], ["escape", "ESCAPE"]] as const) {
   test(`startup Project Trust · ${choice}`, async () => {
+    let decision: unknown
     const app = await renderApp({
       skipStart: true,
-      seed: { onRequest: (method, path) => method === "GET" && path.startsWith(trustRoute) ? Response.json(undecided) : undefined },
+      seed: { onRequest: (method, path, body) => {
+        if (method === "PUT" && path === trustRoute) decision = (body as { trust: string }).trust
+        if (method === "GET" && path.startsWith(trustRoute)) return Response.json({ ...undecided, trust: decision })
+      } },
     })
     try {
       const start = app.controller.start()
@@ -18,7 +22,7 @@ for (const [choice, key] of [["all", "ARROW_DOWN"], ["limited", undefined], ["de
       await app.waitForText("/canonical/work")
       await app.waitForText(".agents/skills")
       expect(app.backend.calls.map((call) => call.path)).not.toContain("/v2/projects/ensure")
-      expect(app.backend.calls.some((call) => call.path.startsWith("/v2/bootstrap"))).toBe(false)
+      expect(app.backend.calls.filter((call) => call.path.startsWith("/v2/bootstrap")).map((call) => call.path)).toEqual(["/v2/bootstrap"])
       if (key) await app.press(key)
       if (key !== "ESCAPE") await app.press("RETURN")
       await start
@@ -153,6 +157,116 @@ test("startup fails closed when the backend has no trust route", async () => {
     expect(app.store.state.picker).toBeUndefined()
     expect(app.store.state.status).toContain("Could not check or save Project trust")
     expect(app.backend.calls.map((call) => call.path)).not.toContain("/v2/projects/ensure")
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("an incompatible backend fails global bootstrap before Project trust", async () => {
+  const app = await renderApp({ seed: { version: "0.0.0" } })
+  try {
+    expect(app.store.state.status).toContain("incompatible with frontend")
+    const paths = app.backend.calls.map((call) => call.path)
+    expect(paths.filter((path) => path.startsWith("/v2/bootstrap"))).toEqual(["/v2/bootstrap"])
+    expect(paths.some((path) => path.startsWith(trustRoute))).toBe(false)
+    expect(paths).not.toContain("/v2/projects/ensure")
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("dismissing the first remote Project keeps the TUI open and saves no trust", async () => {
+  const app = await renderApp({
+    remote: true,
+    seed: {
+      projects: [project],
+      onRequest: (method, path) => method === "GET" && path.startsWith(trustRoute)
+        ? Response.json({ canonicalPath: "/other" }) : undefined,
+    },
+  })
+  try {
+    const switching = app.controller.switchProject(project.id)
+    await app.waitForText("Project Trust")
+    await app.press("ESCAPE")
+    expect(await switching).toBe(false)
+    expect(app.store.state.activeProjectId).toBeUndefined()
+    expect(app.quitCalls).toEqual([])
+    expect(app.backend.calls.some((call) => call.method === "PUT" && call.path === trustRoute)).toBe(false)
+  } finally {
+    await app.dispose()
+  }
+})
+
+for (const blocked of [true, false]) {
+  test(`resuming an archived session leaves it archived when trust is ${blocked ? "blocked" : "declined"}`, async () => {
+    const app = await renderApp({
+      remote: true,
+      seed: {
+        projects: [project],
+        sessions: [{ id: "archived", agent: "hya-main", workdir: "/other", projectId: project.id, archived: true }],
+        onRequest: (method, path) => method === "GET" && path.startsWith(trustRoute)
+          ? Response.json({ canonicalPath: "/other", ...(blocked ? { trust: "none" } : {}) }) : undefined,
+      },
+    })
+    try {
+      const resume = app.controller.resume("archived")
+      if (!blocked) {
+        await app.waitForText("Project Trust")
+        await app.press("ESCAPE")
+      }
+      await resume
+      expect(app.backend.calls.some((call) => call.method === "PATCH" && call.path === "/v2/sessions/archived")).toBe(false)
+      expect(app.store.state.selected).toBeUndefined()
+      expect(app.quitCalls).toEqual([])
+    } finally {
+      await app.dispose()
+    }
+  })
+}
+
+test("cancelling a second Project root saves neither trust decision", async () => {
+  const app = await renderApp({
+    seed: {
+      projects: [{ ...project, roots: ["/other", "/second"] }],
+      onRequest: (method, path) => method === "GET" && path.startsWith(trustRoute) && !path.endsWith("%2Fworkspace")
+        ? Response.json({ canonicalPath: new URLSearchParams(path.split("?")[1]).get("path") }) : undefined,
+    },
+  })
+  try {
+    const switching = app.controller.switchProject(project.id)
+    await app.waitForText("/other")
+    await app.press("RETURN")
+    await app.waitForText("/second")
+    await app.press("ESCAPE")
+    expect(await switching).toBe(false)
+    expect(app.backend.calls.some((call) => call.method === "PUT" && call.path === trustRoute)).toBe(false)
+  } finally {
+    await app.dispose()
+  }
+})
+
+test("a replacement backend rechecks trust before restoring the directory scope", async () => {
+  let replaced = false
+  const app = await renderApp({
+    reconnect: async () => {
+      replaced = true
+      return { url: "http://127.0.0.1:9998", pid: 2, started: false }
+    },
+    seed: {
+      onRequest: (method, path) => replaced && method === "GET" && path.startsWith(trustRoute)
+        ? Response.json({ canonicalPath: "/workspace", trust: "none" }) : undefined,
+    },
+  })
+  try {
+    const before = app.backend.calls.length
+    await app.controller.submit("/reconnect", "command")
+    const paths = app.backend.calls.slice(before).map((call) => call.path)
+    expect(paths[0]).toBe("/v2/bootstrap")
+    expect(paths.some((path) => path.startsWith(trustRoute))).toBe(true)
+    expect(paths.some((path) => path.includes("directory="))).toBe(false)
+    expect(app.client.directory).toBe("")
+    expect(app.store.state.status).toContain("Project blocked by permissions.toml")
+    expect(app.quitCalls).toEqual([])
   } finally {
     await app.dispose()
   }

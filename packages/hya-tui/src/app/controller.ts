@@ -255,12 +255,13 @@ export function createController({ client, store, directory, remote: startedRemo
   const trust = createProjectTrust({ client, openPicker, status, quit, refresh, onScopeChanged })
 
   const backend = createBackendLifecycle({
-    allowProject: (paths) => trust.allow(paths, true),
+    allowProject: trust.allow,
     client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, probe,
     startRemoteBridge, home, onScopeChanged, status, isClosing: () => subscriptions.closing, refresh, refreshVcs,
     subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((focused) => store.setFocused(focused)) },
     startGlobalStream: () => subscriptions.startGlobalStream(), startStream: (id) => subscriptions.startStream(id),
-    stopGlobalStream: () => subscriptions.stopGlobalStream(), leaveOpenSession,
+    stopGlobalStream: () => subscriptions.stopGlobalStream(),
+    stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession,
     activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel) => resumer.resume(id, onCancel),
   })
 
@@ -371,7 +372,8 @@ export function createController({ client, store, directory, remote: startedRemo
     store.setVcs(await client.getVcsStatus().catch(() => undefined))
   }
 
-  async function openSession(sessionId: string): Promise<void> {
+  async function openSession(sessionId: string, beforeOpen?: (session: SessionInfo) => Promise<SessionInfo>): Promise<boolean> {
+    if (trust.exiting || backend.projectOpeningBlocked) return false
     const listed = store.state.sessions.find((row) => row.id === sessionId)
     // A fresh read gives the current `lastSeq`, so the stream gap-fill stays small.
     const session = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sessionId)}`)
@@ -379,20 +381,28 @@ export function createController({ client, store, directory, remote: startedRemo
         if (listed) return listed
         throw error
       })
-    if (trust.exiting || (!backend.remote && backend.projectOpeningBlocked)) return
-    if (!session.parent && session.projectId && session.projectId !== store.state.activeProjectId) {
-      const project = store.state.projects.find((row) => row.id === session.projectId) ?? await client.getProject(session.projectId)
-      if (!await trust.allow(project.roots, !store.state.activeProjectId)) return
-      activateProject(project)
-    } else {
-      followSessionScope(session)
+    const project = session.projectId
+      ? store.state.projects.find((row) => row.id === session.projectId) ?? await client.getProject(session.projectId)
+      : undefined
+    if (project) {
+      const scope = session.parent ? client.directory : projectScope(project, directory, backend.remote)
+      if (!await allowInteractiveProject([session.workdir, scope, ...project.roots])) return false
     }
-    store.openSession(session)
+    const opened = beforeOpen ? await beforeOpen(session) : session
+    if (!session.parent) {
+      if (project) activateProject(project)
+      else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) {
+        client.setDirectory(session.workdir)
+        void onScopeChanged?.()
+      }
+    }
+    store.openSession(opened)
     await refreshMessages()
     void refreshTodos()
     void refreshVcs()
     // Leaving `previous` closes its session stream: an unused ephemeral one is the daemon's to drop.
     startStream(session.id)
+    return true
   }
 
   /** Make `project` active and scope the client to it (`--dir` when inside, else the primary root). */
@@ -403,20 +413,10 @@ export function createController({ client, store, directory, remote: startedRemo
     void onScopeChanged?.()
   }
 
-  /**
-   * An opened root session carries its Project: a Project session makes its
-   * (listed) Project active; a temporary session scopes the client to its
-   * scratch workdir and leaves the active Project for the next `/new`.
-   * Subagent sessions change nothing.
-   */
-  function followSessionScope(session: SessionInfo): void {
-    if (session.parent) return
-    if (session.kind === "SESSION_KIND_TEMPORARY") {
-      if (session.workdir) { client.setDirectory(session.workdir); void onScopeChanged?.() }
-      return
-    }
-    const project = session.projectId ? store.state.projects.find((row) => row.id === session.projectId) : undefined
-    if (project) activateProject(project)
+  async function allowInteractiveProject(paths: readonly string[]): Promise<boolean> {
+    if (await trust.allow([...new Set(paths.filter(Boolean))], false)) return true
+    if (backend.remote && !store.state.activeProjectId) void openProjectOverlay()
+    return false
   }
 
   /**
@@ -424,21 +424,26 @@ export function createController({ client, store, directory, remote: startedRemo
    * recently updated root session, or create one there when it has none
    * (which restarts the session stream either way).
    */
-  async function switchProject(id: string): Promise<void> {
+  async function switchProject(id: string): Promise<boolean> {
+    if (trust.exiting || backend.projectOpeningBlocked) return false
     const project = store.state.projects.find((row) => row.id === id) ?? await client.getProject(id)
-    if (!await trust.allow(project.roots, !store.state.activeProjectId)) return
-    activateProject(project)
     const target = newestTopLevelSession(await client.listSessions({ projectId: project.id }), project.id)
-    if (target) await openSession(target.id)
-    else await newSession()
+    if (target) {
+      if (!await openSession(target.id)) return false
+    } else {
+      if (!await allowInteractiveProject([projectScope(project, directory, backend.remote), ...project.roots])) return false
+      activateProject(project)
+      await newSession()
+    }
     status(`Project ${project.name} · ${target ? "opened its latest session" : "new session"}`)
+    return true
   }
 
   /** Leave a subagent's read-only view: open its parent session. */
   async function returnToParent(): Promise<void> {
     const parent = store.state.selected?.parent
     if (!parent) return
-    await openSession(parent)
+    if (!await openSession(parent)) return
     status("Back to the parent session")
   }
 
@@ -448,7 +453,7 @@ export function createController({ client, store, directory, remote: startedRemo
    * `--remote` start refuses (status `noProjectStatus`, `NoProjectError`).
    */
   async function newSession(agentArg?: string, modelArg?: string, options: { temporary?: boolean } = {}): Promise<void> {
-    if (trust.exiting || (!backend.remote && backend.projectOpeningBlocked)) return
+    if (trust.exiting || backend.projectOpeningBlocked) return
     const placement = sessionPlacement({ project: activeProject(store.state), directory, remote: backend.remote, ...(options.temporary ? { temporary: true } : {}) })
     if (!placement) {
       status(noProjectStatus)
@@ -472,7 +477,7 @@ export function createController({ client, store, directory, remote: startedRemo
     // catalog refresh here (sessions, models, providers, and bundles); update
     // only the session index and let the normal live stream refresh catalogs.
     store.upsertSession(session)
-    await openSession(session.id)
+    if (!await openSession(session.id)) return
     status(`Created ${session.id}`)
     // A mode chosen before any session existed applies before the first prompt is admitted.
     await modes.applyPending()
@@ -1064,7 +1069,7 @@ export function createController({ client, store, directory, remote: startedRemo
       // A prompt typed before startup has opened its session belongs to that session; creating one
       // here as well would leave the prompt in a session startup then navigates away from.
       if (!store.state.selected) await backend.starting
-      if (trust.exiting || (!backend.remote && backend.projectOpeningBlocked)) return
+      if (trust.exiting || backend.projectOpeningBlocked) return
       if (store.state.selected?.parent) {
         status(readOnlyStatus)
         return
@@ -1270,7 +1275,7 @@ export function createController({ client, store, directory, remote: startedRemo
   }
 
   /** Open a session's top-level owner; used by mouse navigation in the session tab. */
-  function openRootSession(sessionId: string): Promise<void> {
+  function openRootSession(sessionId: string): Promise<boolean> {
     const byId = new Map(store.state.sessions.map((session) => [session.id, session]))
     let session = byId.get(sessionId)
     const seen = new Set<string>()

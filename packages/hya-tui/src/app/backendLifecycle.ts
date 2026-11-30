@@ -23,7 +23,7 @@ interface BackendOptions {
   startRemoteBridge: ((link: string, flags: BridgeFlags, onLine: (line: string) => void) => Promise<Bridge>) | undefined
   home: (() => Promise<ServerSwitch>) | undefined
   onScopeChanged: (() => void | Promise<void>) | undefined
-  allowProject: (paths: readonly string[]) => Promise<boolean>
+  allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>
   status: (text: string) => void
   isClosing: () => boolean
   refresh: () => Promise<void>
@@ -32,10 +32,11 @@ interface BackendOptions {
   startGlobalStream: () => void
   startStream: (sessionId: string) => void
   stopGlobalStream: () => void
+  stopSessionStream: () => void
   leaveOpenSession: () => Promise<void>
   activateProject: (project: ProjectInfo) => void
   openProjectOverlay: () => void
-  openSession: (sessionId: string) => Promise<void>
+  openSession: (sessionId: string) => Promise<boolean>
   newSession: () => Promise<void>
   resume: (id: string | undefined, onCancel?: () => void) => Promise<void>
 }
@@ -53,7 +54,7 @@ export function createBackendLifecycle({
   client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted,
   probe = (url) => probeHealth(url, fetch, undefined, url.replace(/\/+$/, "") === client.baseUrl ? client.token : undefined),
   startRemoteBridge, home, onScopeChanged, status, isClosing, refresh, refreshVcs, subscribeFocus,
-  startGlobalStream, startStream, stopGlobalStream, leaveOpenSession, activateProject, openProjectOverlay,
+  startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay,
   openSession, newSession, resume, allowProject,
 }: BackendOptions) {
   /** No `EnsureProjectForPath`; new sessions need a chosen Project: `--remote`, or connected through `/connect-remote`. */
@@ -71,14 +72,21 @@ export function createBackendLifecycle({
   /** Set while `start()` runs; a prompt with no session yet waits for it (see `submit`). */
   let starting: Promise<void> | undefined
   let projectOpeningBlocked = !startedRemote
+  let replacementScope: string | undefined
 
-  async function authorizeLocalProject(): Promise<boolean> {
-    projectOpeningBlocked = true
+  async function bootstrapGlobal() {
+    client.setDirectory("")
+    const bootstrap = await client.bootstrap()
+    requireCompatibleBackend(bootstrap.location?.version)
+    return bootstrap
+  }
+
+  async function authorizeLocalProject(exitOnDecline: boolean): Promise<boolean> {
     const existing = await client.resolveProject(directory)
-    return allowProject([...new Set([directory, ...(existing?.roots ?? [])])])
+    return allowProject([...new Set([directory, ...(existing?.roots ?? [])])], exitOnDecline)
   }
   /**
-   * Initial load: trust, bootstrap, the Project of `--dir` (`EnsureProjectForPath`;
+   * Initial load: global compatibility, trust, scoped bootstrap, the Project of `--dir` (`EnsureProjectForPath`;
    * skipped with `--remote`, which starts without an active Project),
    * catalogs, then the session `startup` names (`--session <id>`, or
    * `--continue`: the most recent nonarchived root of that Project). A
@@ -113,19 +121,19 @@ export function createBackendLifecycle({
   async function startOnce(): Promise<void> {
     subscribeFocus()
     try {
-      // A remote backend has no use for this machine's --dir: no scope until a Project is chosen.
-      if (remote) client.setDirectory("")
-      else if (!await authorizeLocalProject()) return
-      const bootstrap = await client.bootstrap()
-      requireCompatibleBackend(bootstrap.location?.version)
+      projectOpeningBlocked = true
+      const global = await bootstrapGlobal()
+      if (!remote && !await authorizeLocalProject(true)) return
+      if (!remote) client.setDirectory(directory)
+      const bootstrap = remote ? global : await client.bootstrap()
       store.applyBootstrap(bootstrap)
       store.setRemote(remote)
       let missing = ""
       let ensured: ProjectInfo | undefined
       if (!remote) {
         ensured = (await client.ensureProjectForPath(directory)).project
-        projectOpeningBlocked = false
       }
+      projectOpeningBlocked = false
       await refresh()
       if (ensured) activateProject(ensured)
       void refreshVcs()
@@ -160,12 +168,10 @@ export function createBackendLifecycle({
       // (unless `--resume` already shows its picker).
       if (remote && !store.state.activeProjectId && !startup.resume) openProjectOverlay()
       const version = bootstrap.location?.version ?? ""
-      const compatibilityError = backendVersionError(version)
-      const mismatch = compatibilityError ? ` · ${compatibilityError}` : ""
       // A WebUI that bare `hya` could not start is the one notice worth the status line.
       // Reopening any session already said `Resumed …`; keep it unless something needs saying.
-      const resumed = !missing && !mismatch && store.state.status.startsWith("Resumed ")
-      if (!resumed) status(webNotice(store.state.web) ?? `Connected to hya ${version} · ? or /help for keys and commands${missing}${mismatch}`)
+      const resumed = !missing && store.state.status.startsWith("Resumed ")
+      if (!resumed) status(webNotice(store.state.web) ?? `Connected to hya ${version} · ? or /help for keys and commands${missing}`)
     } catch (error) {
       status(`Connection failed: ${String(error)} · ${connectionHint}`)
       // Keep the chat surface usable on startup failures; full-screen help is an
@@ -176,29 +182,48 @@ export function createBackendLifecycle({
   }
 
   /** Move to another server (app/reconnect.ts): new base URL, both streams resubscribed, catalogs and the open session reloaded. */
-  async function switchServer(next: ServerSwitch): Promise<void> {
+  async function switchServer(next: ServerSwitch): Promise<boolean> {
+    replacementScope ??= client.directory
+    projectOpeningBlocked = true
+    stopGlobalStream()
+    stopSessionStream()
+    store.setConnected(false)
     client.setBaseUrl(next.url)
     store.setServerUrl(next.url)
     try {
-      const bootstrap = await client.bootstrap()
-      requireCompatibleBackend(bootstrap.location?.version)
-      store.applyBootstrap(bootstrap)
+      const global = await bootstrapGlobal()
+      const scope = replacementScope
+      const projectId = store.state.selected?.projectId ?? store.state.activeProjectId
+      const project = projectId ? await client.getProject(projectId) : undefined
+      const resolved = scope ? await client.resolveProject(scope) : undefined
+      const paths = [scope, store.state.selected?.workdir ?? "", ...(project?.roots ?? []), ...(resolved?.roots ?? [])]
+      const roots = [...new Set(paths.filter(Boolean))]
+      if (roots.length && !await allowProject(roots, false)) return false
+      client.setDirectory(scope)
+      store.applyBootstrap(scope ? await client.bootstrap() : global)
+      replacementScope = undefined
+      projectOpeningBlocked = false
     } catch (error) {
+      client.setDirectory("")
       status(`Connection failed: ${String(error)}`)
-      return
+      return false
     }
     await refresh().catch((error: unknown) => status(`Refresh failed: ${String(error)}`))
     void onScopeChanged?.()
     startGlobalStream()
     const selected = store.state.selected
     if (selected) {
-      await openSession(selected.id).catch(async (error: unknown) => {
+      const opened = await openSession(selected.id).catch(async (error: unknown) => {
         // Gone while no stream watched it (an unused ephemeral session the daemon dropped, or a
         // delete another client made meanwhile): never stay on a session with no log behind it.
-        if (!(error instanceof HttpError && error.status === 404)) return status(`Open failed: ${String(error)}`)
+        if (!(error instanceof HttpError && error.status === 404)) {
+          status(`Open failed: ${String(error)}`)
+          return false
+        }
         store.dropSessionRow(selected.id)
         await newSession().catch((failure: unknown) => status(`Session ${selected.id} is gone · new session failed: ${String(failure)}`))
       })
+      if (opened === false) return false
       // A turn that ran on the old server died with it; the transcript above shows how far it got.
       if (store.state.running && !store.state.selected?.busy) store.endTurn()
     }
@@ -211,6 +236,7 @@ export function createBackendLifecycle({
         ...(next.startedAt !== undefined ? { startedAt: next.startedAt } : {}),
       })
     }
+    return true
   }
 
   const reconnector = reconnect
@@ -237,26 +263,27 @@ export function createBackendLifecycle({
   async function enterServer(url: string, token?: string): Promise<{ ok: boolean; detail: string }> {
     client.setBaseUrl(url, token)
     store.setServerUrl(url)
-    // A remote backend has no use for this machine's --dir: no scope until a Project is chosen.
-    client.setDirectory(remote ? "" : directory)
+    replacementScope = undefined
+    projectOpeningBlocked = true
     store.setActiveProject(undefined)
     let detail = ""
     let ok = true
     try {
-      if (!remote && !await authorizeLocalProject()) return { ok: false, detail: "" }
-      const bootstrap = await client.bootstrap()
-      requireCompatibleBackend(bootstrap.location?.version)
+      const global = await bootstrapGlobal()
+      if (!remote && !await authorizeLocalProject(false)) return { ok: false, detail: "" }
+      if (!remote) client.setDirectory(directory)
+      const bootstrap = remote ? global : await client.bootstrap()
       store.applyBootstrap(bootstrap)
       let ensured: ProjectInfo | undefined
       if (!remote) {
         ensured = (await client.ensureProjectForPath(directory)).project
-        projectOpeningBlocked = false
       }
+      projectOpeningBlocked = false
       await refresh()
       if (ensured) activateProject(ensured)
     } catch (error) {
       ok = false
-      catalogStale = true
+      catalogStale = remote
       detail += ` · ${String(error)}`
     }
     if (ok) {
@@ -438,7 +465,11 @@ export function createBackendLifecycle({
   function refreshStaleCatalog(): Promise<void> | undefined {
     if (catalogStale) {
       catalogStale = false
-      return refresh().catch(() => { catalogStale = true })
+      return bootstrapGlobal().then(async (bootstrap) => {
+        store.applyBootstrap(bootstrap)
+        await refresh()
+        projectOpeningBlocked = false
+      }).catch(() => { catalogStale = true })
     }
   }
 

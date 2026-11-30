@@ -135,7 +135,7 @@ function harness(overrides: Partial<HyaClient> = {}) {
     store,
     client,
     composer: () => ({ text: () => input, setText: (text: string) => { input = text } }),
-    openSession: async (id) => { calls.push(`open ${id}`); store.openSession(session(id)) },
+    openSession: async (id) => { calls.push(`open ${id}`); store.openSession(session(id)); return true },
     refresh: async () => { calls.push("refresh") },
     openPicker: (spec) => { pickers.push(spec) },
   })

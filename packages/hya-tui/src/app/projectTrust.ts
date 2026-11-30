@@ -38,6 +38,7 @@ export function createProjectTrust({ client, openPicker, status, quit, refresh, 
         return false
       }
       const byPath = new Map(decisions.map((info) => [info.canonicalPath, info]))
+      const pending: Array<[string, "all" | "limited"]> = []
       for (const info of byPath.values()) {
         if (info.trust === "all" || info.trust === "limited") continue
         if (info.trust) throw new Error(`Unknown Project trust level: ${info.trust}`)
@@ -60,8 +61,9 @@ export function createProjectTrust({ client, openPicker, status, quit, refresh, 
           if (exitOnDecline) exit()
           return false
         }
-        await client.setProjectTrust(info.canonicalPath, choice)
+        pending.push([info.canonicalPath, choice])
       }
+      for (const [path, choice] of pending) await client.setProjectTrust(path, choice)
       return true
     } catch (error) {
       const message = `Could not check or save Project trust · ${stripTerminalControls(String(error))}`
