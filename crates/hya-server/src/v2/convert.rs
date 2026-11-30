@@ -175,6 +175,7 @@ pub(crate) fn session_info(
         archived: session.is_archived(),
         archived_at: session.archived_at_millis().and_then(timestamp),
         ephemeral: session.ephemeral,
+        temp_chat: crate::ephemeral::is_temp_chat(session.metadata.as_ref()),
         project_id: session
             .project
             .as_ref()

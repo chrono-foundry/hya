@@ -3501,6 +3501,9 @@
           },
           "ephemeral": {
             "type": "boolean"
+          },
+          "temp_chat": {
+            "type": "boolean"
           }
         }
       },
@@ -4737,6 +4740,9 @@
           },
           "effort_source": {
             "$ref": "#/components/schemas/EffortSource"
+          },
+          "temp_chat": {
+            "type": "boolean"
           }
         }
       },
@@ -4776,7 +4782,7 @@
       },
       "CreateSessionRequest": {
         "type": "object",
-        "description": "Where a new root session works is chosen by the client (ADR-0024):  - `kind = SESSION_KIND_TEMPORARY`: no Project; the server creates the session's scratch directory and uses it as the workdir. `project_id` and `workdir` must be unset (`invalid_argument`). - `project_id` set (kind `SESSION_KIND_PROJECT` or unset): the Project must exist (`not_found`). `workdir`, when set, must lie inside one of its roots (`invalid_argument` otherwise); unset means the primary root. - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the Project is found or created as by `EnsureProjectForPath(workdir)` and the session works in `workdir` (a local client passes its cwd). - neither: `invalid_argument`.  A child session (`parent` set) always joins its parent's Project and kind: `project_id` and `kind` must be unset (`invalid_argument`); `workdir` defaults to the parent's. `workdir` must be absolute without `..` components.",
+        "description": "Where a new root session works is chosen by the client (ADR-0024):  - `kind = SESSION_KIND_TEMPORARY`: no Project; the server creates the session's scratch directory and uses it as the workdir. `project_id` and `workdir` must be unset (`invalid_argument`). - `project_id` set (kind `SESSION_KIND_PROJECT` or unset): the Project must exist (`not_found`). `workdir`, when set, must lie inside one of its roots (`invalid_argument` otherwise); unset means the primary root. - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the Project is found or created as by `EnsureProjectForPath(workdir)` and the session works in `workdir` (a local client passes its cwd). A temp chat (`temp_chat`) only joins a Project that already contains `workdir`; with none it is `SESSION_KIND_TEMPORARY` and works in `workdir`. - neither: `invalid_argument`.  A child session (`parent` set) always joins its parent's Project and kind: `project_id` and `kind` must be unset (`invalid_argument`); `workdir` defaults to the parent's. `workdir` must be absolute without `..` components.",
         "properties": {
           "agent": {
             "type": "string"
@@ -4804,6 +4810,9 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SessionKind"
+          },
+          "temp_chat": {
+            "type": "boolean"
           }
         }
       },

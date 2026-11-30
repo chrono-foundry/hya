@@ -228,6 +228,7 @@ pub(super) async fn open(
                 workdir: Some(request.workdir),
                 model: request.model,
                 ephemeral: request.ephemeral,
+                temp_chat: request.temp_chat,
                 ..Default::default()
             }),
         )

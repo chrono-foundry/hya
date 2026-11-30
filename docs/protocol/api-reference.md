@@ -2201,6 +2201,7 @@ server the backend connects to itself (`url`). Exactly one is set.
 | `peers` (3) | `repeated SessionMcpPeer` |  |
 | `session` (4) | `string` | Attach the peers to this existing session instead of creating one. They replace any peers an earlier stream attached to it. |
 | `ephemeral` (5) | `bool` | Create the new session ephemeral (see `CreateSessionRequest.ephemeral`). Ignored with `session`. |
+| `temp_chat` (6) | `bool` | Create the new session as a temp chat (see `CreateSessionRequest.temp_chat`). Ignored with `session`. |
 
 ### `OpenMcpSessionResponse`
 
@@ -2911,6 +2912,7 @@ Projection summary of one session.
 | `kind` (21) | `SessionKind` | Kind of the session: `SESSION_KIND_PROJECT` or `SESSION_KIND_TEMPORARY`. |
 | `effective_effort` (22) | `string` | Effective reasoning effort selected for the current model. Empty means no effort. |
 | `effort_source` (23) | `EffortSource` | Precedence layer that selected effective_effort. |
+| `temp_chat` (24) | `bool` | Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`): the server deletes it, used or not, once no client watches it. |
 
 ### `ForkSource`
 
@@ -2944,7 +2946,9 @@ exist (`not_found`). `workdir`, when set, must lie inside one of its roots
 (`invalid_argument` otherwise); unset means the primary root.
 - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the
 Project is found or created as by `EnsureProjectForPath(workdir)` and the
-session works in `workdir` (a local client passes its cwd).
+session works in `workdir` (a local client passes its cwd). A temp chat
+(`temp_chat`) only joins a Project that already contains `workdir`; with
+none it is `SESSION_KIND_TEMPORARY` and works in `workdir`.
 - neither: `invalid_argument`.
 
 A child session (`parent` set) always joins its parent's Project and kind:
@@ -2963,6 +2967,7 @@ components.
 | `ephemeral` (7) | `bool` | Create the session ephemeral: the server deletes it while it is still unused (no message, title, archive, or fork from it) once no client has a `StreamSessionEvents` stream open on it, after a short grace. For sessions a client opens before the user asked for one (the TUI's session on connect). Ignored with `parent` or `title` set. |
 | `project_id` (8) | `string` | Project of the new root session. |
 | `kind` (9) | `SessionKind` | Kind of the new root session; unset means `SESSION_KIND_PROJECT`. |
+| `temp_chat` (10) | `bool` | Create a temp chat: a root session the server deletes, used or not, once no client has a `StreamSessionEvents` stream open on it (after the same short grace as an ephemeral session), for throwaway work such as an orchestrator's title generation. It never registers a Project: with `workdir` and no `project_id`, it joins the Project whose roots contain `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in `workdir`; no scratch directory). Ignored with `parent`; `title` and `ephemeral` do not keep it. A fork of a temp chat is an ordinary session. |
 
 ### `CreateSessionResponse`
 

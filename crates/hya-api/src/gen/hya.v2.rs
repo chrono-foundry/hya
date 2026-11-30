@@ -8275,6 +8275,10 @@ pub struct OpenMcpSessionRequest {
     /// Ignored with `session`.
     #[prost(bool, tag = "5")]
     pub ephemeral: bool,
+    /// Create the new session as a temp chat (see
+    /// `CreateSessionRequest.temp_chat`). Ignored with `session`.
+    #[prost(bool, tag = "6")]
+    pub temp_chat: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionResponse {
@@ -13539,6 +13543,10 @@ pub struct SessionInfo {
     /// Precedence layer that selected effective_effort.
     #[prost(enumeration = "EffortSource", tag = "23")]
     pub effort_source: i32,
+    /// Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`):
+    /// the server deletes it, used or not, once no client watches it.
+    #[prost(bool, tag = "24")]
+    pub temp_chat: bool,
 }
 /// Where a forked session came from.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -13577,7 +13585,9 @@ pub struct SessionRevert {
 ///    (`invalid_argument` otherwise); unset means the primary root.
 /// - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the
 ///    Project is found or created as by `EnsureProjectForPath(workdir)` and the
-///    session works in `workdir` (a local client passes its cwd).
+///    session works in `workdir` (a local client passes its cwd). A temp chat
+///    (`temp_chat`) only joins a Project that already contains `workdir`; with
+///    none it is `SESSION_KIND_TEMPORARY` and works in `workdir`.
 /// - neither: `invalid_argument`.
 ///
 /// A child session (`parent` set) always joins its parent's Project and kind:
@@ -13621,6 +13631,16 @@ pub struct CreateSessionRequest {
     /// Kind of the new root session; unset means `SESSION_KIND_PROJECT`.
     #[prost(enumeration = "SessionKind", tag = "9")]
     pub kind: i32,
+    /// Create a temp chat: a root session the server deletes, used or not,
+    /// once no client has a `StreamSessionEvents` stream open on it (after the
+    /// same short grace as an ephemeral session), for throwaway work such as
+    /// an orchestrator's title generation. It never registers a Project: with
+    /// `workdir` and no `project_id`, it joins the Project whose roots contain
+    /// `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in
+    /// `workdir`; no scratch directory). Ignored with `parent`; `title` and
+    /// `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
+    #[prost(bool, tag = "10")]
+    pub temp_chat: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateSessionResponse {

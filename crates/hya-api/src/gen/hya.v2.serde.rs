@@ -5255,6 +5255,9 @@ impl serde::Serialize for CreateSessionRequest {
         if self.kind != 0 {
             len += 1;
         }
+        if self.temp_chat {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.CreateSessionRequest", len)?;
         if !self.agent.is_empty() {
             struct_ser.serialize_field("agent", &self.agent)?;
@@ -5285,6 +5288,9 @@ impl serde::Serialize for CreateSessionRequest {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.kind)))?;
             struct_ser.serialize_field("kind", &v)?;
         }
+        if self.temp_chat {
+            struct_ser.serialize_field("tempChat", &self.temp_chat)?;
+        }
         struct_ser.end()
     }
 }
@@ -5305,6 +5311,8 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
             "project_id",
             "projectId",
             "kind",
+            "temp_chat",
+            "tempChat",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -5318,6 +5326,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
             Ephemeral,
             ProjectId,
             Kind,
+            TempChat,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -5348,6 +5357,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                             "ephemeral" => Ok(GeneratedField::Ephemeral),
                             "projectId" | "project_id" => Ok(GeneratedField::ProjectId),
                             "kind" => Ok(GeneratedField::Kind),
+                            "tempChat" | "temp_chat" => Ok(GeneratedField::TempChat),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -5376,6 +5386,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                 let mut ephemeral__ = None;
                 let mut project_id__ = None;
                 let mut kind__ = None;
+                let mut temp_chat__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Agent => {
@@ -5432,6 +5443,12 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                             }
                             kind__ = Some(map_.next_value::<SessionKind>()? as i32);
                         }
+                        GeneratedField::TempChat => {
+                            if temp_chat__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tempChat"));
+                            }
+                            temp_chat__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(CreateSessionRequest {
@@ -5444,6 +5461,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                     ephemeral: ephemeral__.unwrap_or_default(),
                     project_id: project_id__.unwrap_or_default(),
                     kind: kind__.unwrap_or_default(),
+                    temp_chat: temp_chat__.unwrap_or_default(),
                 })
             }
         }
@@ -18055,6 +18073,9 @@ impl serde::Serialize for OpenMcpSessionRequest {
         if self.ephemeral {
             len += 1;
         }
+        if self.temp_chat {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.OpenMcpSessionRequest", len)?;
         if !self.workdir.is_empty() {
             struct_ser.serialize_field("workdir", &self.workdir)?;
@@ -18071,6 +18092,9 @@ impl serde::Serialize for OpenMcpSessionRequest {
         if self.ephemeral {
             struct_ser.serialize_field("ephemeral", &self.ephemeral)?;
         }
+        if self.temp_chat {
+            struct_ser.serialize_field("tempChat", &self.temp_chat)?;
+        }
         struct_ser.end()
     }
 }
@@ -18086,6 +18110,8 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
             "peers",
             "session",
             "ephemeral",
+            "temp_chat",
+            "tempChat",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -18095,6 +18121,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
             Peers,
             Session,
             Ephemeral,
+            TempChat,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -18121,6 +18148,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                             "peers" => Ok(GeneratedField::Peers),
                             "session" => Ok(GeneratedField::Session),
                             "ephemeral" => Ok(GeneratedField::Ephemeral),
+                            "tempChat" | "temp_chat" => Ok(GeneratedField::TempChat),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -18145,6 +18173,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                 let mut peers__ = None;
                 let mut session__ = None;
                 let mut ephemeral__ = None;
+                let mut temp_chat__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Workdir => {
@@ -18177,6 +18206,12 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                             }
                             ephemeral__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::TempChat => {
+                            if temp_chat__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tempChat"));
+                            }
+                            temp_chat__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(OpenMcpSessionRequest {
@@ -18185,6 +18220,7 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                     peers: peers__.unwrap_or_default(),
                     session: session__.unwrap_or_default(),
                     ephemeral: ephemeral__.unwrap_or_default(),
+                    temp_chat: temp_chat__.unwrap_or_default(),
                 })
             }
         }
@@ -25616,6 +25652,9 @@ impl serde::Serialize for SessionInfo {
         if self.effort_source != 0 {
             len += 1;
         }
+        if self.temp_chat {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.SessionInfo", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -25692,6 +25731,9 @@ impl serde::Serialize for SessionInfo {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.effort_source)))?;
             struct_ser.serialize_field("effortSource", &v)?;
         }
+        if self.temp_chat {
+            struct_ser.serialize_field("tempChat", &self.temp_chat)?;
+        }
         struct_ser.end()
     }
 }
@@ -25734,6 +25776,8 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
             "effectiveEffort",
             "effort_source",
             "effortSource",
+            "temp_chat",
+            "tempChat",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -25761,6 +25805,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
             Kind,
             EffectiveEffort,
             EffortSource,
+            TempChat,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -25805,6 +25850,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                             "kind" => Ok(GeneratedField::Kind),
                             "effectiveEffort" | "effective_effort" => Ok(GeneratedField::EffectiveEffort),
                             "effortSource" | "effort_source" => Ok(GeneratedField::EffortSource),
+                            "tempChat" | "temp_chat" => Ok(GeneratedField::TempChat),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -25847,6 +25893,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                 let mut kind__ = None;
                 let mut effective_effort__ = None;
                 let mut effort_source__ = None;
+                let mut temp_chat__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -25989,6 +26036,12 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                             }
                             effort_source__ = Some(map_.next_value::<EffortSource>()? as i32);
                         }
+                        GeneratedField::TempChat => {
+                            if temp_chat__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tempChat"));
+                            }
+                            temp_chat__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(SessionInfo {
@@ -26015,6 +26068,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                     kind: kind__.unwrap_or_default(),
                     effective_effort: effective_effort__.unwrap_or_default(),
                     effort_source: effort_source__.unwrap_or_default(),
+                    temp_chat: temp_chat__.unwrap_or_default(),
                 })
             }
         }

@@ -770,6 +770,48 @@ async fn ephemeral_used_non_ephemeral_and_child_sessions_are_never_reaped() {
     }
 }
 
+/// A temp chat goes once unwatched even after use, registers no Project for
+/// its directory, and leaves an ordinary fork behind.
+#[tokio::test]
+async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
+    let grace = EphemeralGrace {
+        unwatched: Duration::from_millis(40),
+        unclaimed: Duration::from_secs(60),
+        startup: Duration::from_secs(60),
+    };
+    let app = router(ephemeral_state(
+        SessionStore::connect_memory().await.unwrap(),
+        grace,
+    ));
+    let dir = support::tempdir("temp-chat");
+    let session = create_session_with(
+        &app,
+        json!({"workdir": dir.to_string_lossy(), "tempChat": true}),
+    )
+    .await
+    .1["session"]
+        .clone();
+    assert_eq!(session["tempChat"], true);
+    assert_eq!(session["kind"], "SESSION_KIND_TEMPORARY");
+    assert!(session["projectId"].as_str().unwrap_or_default().is_empty());
+    let id = id_str(&session["id"]);
+    let watcher = watch_session(&app, &id).await;
+    run_prompt(&app, &id, "hi").await;
+    let fork =
+        ok_post(&app, &format!("/v2/sessions/{id}/fork"), json!({})).await["session"].clone();
+    assert_ne!(fork["tempChat"], true);
+    let projects = get_json(&app, "/v2/projects").await.1;
+    assert!(
+        !projects.to_string().contains(&*dir.to_string_lossy()),
+        "{projects}"
+    );
+
+    drop(watcher);
+    assert!(gone_within(&app, &id, Duration::from_secs(2)).await);
+    assert!(session_exists(&app, &id_str(&fork["id"])).await);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewatched() {
     let dir = support::tempdir("ephemeral-sweep");

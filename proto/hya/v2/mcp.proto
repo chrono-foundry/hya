@@ -205,6 +205,9 @@ message OpenMcpSessionRequest {
   // Create the new session ephemeral (see `CreateSessionRequest.ephemeral`).
   // Ignored with `session`.
   bool ephemeral = 5;
+  // Create the new session as a temp chat (see
+  // `CreateSessionRequest.temp_chat`). Ignored with `session`.
+  bool temp_chat = 6;
 }
 
 message OpenMcpSessionResponse {
