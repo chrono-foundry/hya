@@ -537,7 +537,7 @@ included in the archive. Release assets publish the stand-alone manifest as
 `abi-manifest-<target>.json`. The archive contains a Cargo workspace with
 `hya-proto`, `hya-tool`, `hya-provider`, and `hya-runtime-abi`. Extract the
 SDK, copy `Cargo.lock.abi` to `Cargo.lock`, and add your bundle crate as a
-workspace member with a dependency on `hya-runtime-abi` at
-`crates/hya-runtime-abi` relative to the SDK root. Preserve the SDK's
+workspace member with `hya-runtime-abi = { workspace = true }`
+in the bundle manifest. Preserve the SDK's
 cross-boundary dependency features and use its pinned toolchain and target.
 Build the library and package it with a `hya` reporting the same full ABI digest.

@@ -61,12 +61,16 @@ fn package(root: &Path, out: &Path) -> Result<PathBuf> {
                 .collect(),
         ),
     );
-    workspace.remove("default-members");
+    workspace.remove("exclude");
+    workspace.insert(
+        "default-members".into(),
+        Value::Array(vec![Value::String("crates/hya-runtime-abi".into())]),
+    );
     let workspace_deps = workspace
         .get_mut("dependencies")
         .and_then(Value::as_table_mut)
         .context("workspace dependencies are missing")?;
-    workspace_deps.retain(|name, _| dependencies.contains(name));
+    workspace_deps.retain(|name, _| name == "hya-runtime-abi" || dependencies.contains(name));
     fs::write(sdk.join("Cargo.toml"), toml::to_string(&manifest)?)?;
     fs::copy(
         root.join("rust-toolchain.toml"),
@@ -182,6 +186,12 @@ mod tests {
         assert_eq!(info["abi_id"], abi_id_v2());
         assert_eq!(info["abi_digest"], abi_digest_v2_hex());
         assert!(extracted.path().join("Cargo.lock.abi").is_file());
+        let workspace: Table =
+            toml::from_str(&fs::read_to_string(extracted.path().join("Cargo.toml"))?)?;
+        assert_eq!(
+            workspace["workspace"]["dependencies"]["hya-runtime-abi"]["path"].as_str(),
+            Some("crates/hya-runtime-abi")
+        );
         for name in CRATES {
             assert!(
                 extracted
