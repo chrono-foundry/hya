@@ -7,7 +7,10 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use flate2::{Compression, GzBuilder};
-use hya_runtime_abi::{ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_digest_v2_hex, abi_id_v2};
+use hya_runtime_abi::{
+    ABI_SEMVER, ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_contract_digest_v2_hex,
+    abi_digest_v2_hex, abi_id_v2,
+};
 use toml::{Table, Value};
 
 const CRATES: [&str; 4] = ["hya-proto", "hya-provider", "hya-runtime-abi", "hya-tool"];
@@ -104,10 +107,11 @@ fn package(root: &Path, out: &Path) -> Result<PathBuf> {
 
     let id = abi_id_v2();
     let mut json = serde_json::to_vec_pretty(&serde_json::json!({
-        "hya_version": hya_version::VERSION,
+        "abi_version": ABI_VERSION_V2,
+        "abi_semver": ABI_SEMVER,
+        "abi_contract_digest": abi_contract_digest_v2_hex(),
         "target": TARGET_TRIPLE,
         "rustc": RUSTC_VERSION,
-        "abi_version": ABI_VERSION_V2,
         "abi_digest": abi_digest_v2_hex(),
         "abi_id": id,
     }))?;
@@ -187,6 +191,12 @@ mod tests {
             fs::read(extracted.path().join("abi-manifest.json"))?
         );
         let info: serde_json::Value = serde_json::from_slice(&manifest)?;
+        assert!(
+            info.get("hya_version").is_none(),
+            "ABI SDK manifest must remain independent of hya_version"
+        );
+        assert_eq!(info["abi_semver"], ABI_SEMVER);
+        assert_eq!(info["abi_contract_digest"], abi_contract_digest_v2_hex());
         assert_eq!(info["abi_id"], abi_id_v2());
         assert_eq!(info["abi_digest"], abi_digest_v2_hex());
         assert!(extracted.path().join("Cargo.lock.abi").is_file());

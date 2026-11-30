@@ -163,6 +163,10 @@ jobs:
       - name: matrix registry check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
         run: target/debug/xtask matrix-check
+      # Fails if the Native ABI v2 contract drifted without an explicit abi_version bump.
+      - name: native ABI contract lock check
+        if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
+        run: target/debug/xtask check-abi
       - name: stage prebuilt binaries
         shell: bash
         run: |

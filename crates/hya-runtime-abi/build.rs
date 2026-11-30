@@ -60,8 +60,8 @@ fn main() -> io::Result<()> {
         }
     }
 
+    let windows = env::var("CARGO_CFG_TARGET_OS").map_err(io::Error::other)? == "windows";
     let entries = if manifest.join("Cargo.toml.orig").is_file() && lock.is_some() {
-        let windows = env::var("CARGO_CFG_TARGET_OS").map_err(io::Error::other)? == "windows";
         SDK_FEATURES
             .into_iter()
             .map(|(name, features)| {
@@ -87,10 +87,21 @@ fn main() -> io::Result<()> {
             })
             .collect::<io::Result<Vec<_>>>()?
     } else {
-        resolve_dependencies(&target)?
+        resolve_dependencies(&target, windows)?
     };
+    let contract_entries = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .strip_suffix(",windows-sys")
+                .unwrap_or(entry.as_str())
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
     let fingerprint = entries.join(";");
+    let contract_fingerprint = contract_entries.join(";");
     println!("cargo:rustc-env=HYA_ABI_DEPENDENCIES={fingerprint}");
+    println!("cargo:rustc-env=HYA_ABI_CONTRACT_DEPENDENCIES={contract_fingerprint}");
     Ok(())
 }
 
@@ -102,7 +113,7 @@ fn lock_field<'a>(entry: &'a str, prefix: &str) -> Option<&'a str> {
     })
 }
 
-fn resolve_dependencies(target: &str) -> io::Result<Vec<String>> {
+fn resolve_dependencies(target: &str, windows: bool) -> io::Result<Vec<String>> {
     let cargo = env::var_os("CARGO").ok_or_else(|| io::Error::other("CARGO is not set"))?;
     let output = Command::new(cargo)
         .env("CARGO_TERM_COLOR", "never")
@@ -150,16 +161,26 @@ fn resolve_dependencies(target: &str) -> io::Result<Vec<String>> {
         let Some((name, version)) = package.split_once(" v") else {
             continue;
         };
-        if !SDK_FEATURES
+        let Some((_, expected_features)) = SDK_FEATURES
             .iter()
-            .any(|(dependency, _)| name == *dependency)
-        {
+            .find(|(dependency, _)| name == *dependency)
+        else {
             continue;
-        }
+        };
         if name == "tokio" && features.split(',').any(|feature| feature == "parking_lot") {
             return Err(io::Error::other("native ABI forbids tokio/parking_lot"));
         }
         let features = features.trim_end_matches(" (*)");
+        let expected_for_target = if windows && name == "tokio" {
+            format!("{expected_features},windows-sys")
+        } else {
+            (*expected_features).to_owned()
+        };
+        if features != expected_for_target {
+            return Err(io::Error::other(format!(
+                "native ABI dependency feature drift for `{name}`: resolved `{features}`, expected `{expected_for_target}` (update SDK_FEATURES and bump ABI version only for intentional ABI changes)"
+            )));
+        }
         let entry = format!("{version}:{features}");
         if fingerprint
             .insert(name, entry.clone())

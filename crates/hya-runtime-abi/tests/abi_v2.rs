@@ -1023,6 +1023,7 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
     // Documented host-only / non-ABI files excluded so edits to them do not
     // invalidate `abi_digest_v2()` or trigger rebuilds of native bundles.
     let non_abi_exclusions: std::collections::BTreeSet<(&str, &str)> = [
+        ("hya-proto", "abi_norm.rs"),
         ("hya-proto", "bench.rs"),
         ("hya-proto", "lib.rs"),
         ("hya-proto", "bundle/mod.rs"),
@@ -1114,4 +1115,46 @@ fn abi_identity_does_not_depend_on_the_hya_release_version() {
         hya_runtime_abi::abi_id_v2(),
         format!("v2-{}", &digest[..16])
     );
+    let contract = hya_runtime_abi::abi_contract_digest_v2_hex();
+    assert_eq!(contract.len(), 64);
+    assert!(
+        hya_runtime_abi::ABI_SEMVER.starts_with(&format!("{}.", hya_runtime_abi::ABI_VERSION_V2)),
+        "ABI_SEMVER `{}` must match major ABI version {}",
+        hya_runtime_abi::ABI_SEMVER,
+        hya_runtime_abi::ABI_VERSION_V2
+    );
+    assert!(
+        !digest_impl.contains("include_bytes!(\"scoped.rs\")"),
+        "host-only scoped.rs must not be hashed into the Native ABI digest"
+    );
+}
+
+#[test]
+fn provider_abi_digest_matches_canonical_proto_normalizer() -> Result<(), Box<dyn std::error::Error>>
+{
+    use sha2::{Digest as _, Sha256};
+
+    let provider_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("CARGO_MANIFEST_DIR has no parent")?
+        .join("hya-provider");
+    let mut hash = Sha256::new();
+    for rel in [
+        "src/lib.rs",
+        "src/kinds.rs",
+        "src/oauth.rs",
+        "src/catalog_discovery.rs",
+        "src/compat.rs",
+    ] {
+        let bytes = std::fs::read(provider_dir.join(rel))?;
+        hash.update(rel.as_bytes());
+        hash.update([0]);
+        hash.update(hya_runtime_abi::hya_proto::abi_norm::normalize_abi_source(
+            &bytes,
+        ));
+        hash.update([0xff]);
+    }
+    let expected: [u8; 32] = hash.finalize().into();
+    assert_eq!(hya_runtime_abi::hya_provider::NATIVE_ABI_DIGEST, expected);
+    Ok(())
 }

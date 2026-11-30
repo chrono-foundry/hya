@@ -251,12 +251,19 @@ also uses the internal-public plane.
 
 ### Host and prepared native metadata
 
-`hya abi info --json` returns this object. A release's
-`abi-manifest-<target>.json` uses the same fields.
+`hya abi info --json` returns `AbiInfo` (including the running host's
+`hya_version`). A release's `abi-manifest-<target>.json` and the manifest
+inside `hya-abi-sdk-<abi_id>-<target>.tar.gz` return `AbiManifest` (the same
+ABI fields without `hya_version`, keeping the SDK archive independent of host
+releases).
 
 ```text
 AbiInfo = { hya_version: string, target: string, rustc: string,
-            abi_version: u32, abi_digest: SHA256, abi_id: string }
+            abi_version: u32, abi_semver: string, abi_contract_digest: SHA256,
+            abi_digest: SHA256, abi_id: string }
+AbiManifest = { target: string, rustc: string, abi_version: u32,
+                abi_semver: string, abi_contract_digest: SHA256,
+                abi_digest: SHA256, abi_id: string }
 ```
 
 `abi_id` pairs `v2-` with the first 16 hex characters of `abi_digest`.

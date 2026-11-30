@@ -18,6 +18,7 @@ fn main() {
     for (key, env_name) in [
         ("version", "HYA_VERSION"),
         ("minimum_backend_version", "HYA_MINIMUM_BACKEND_VERSION"),
+        ("abi_version", "HYA_ABI_VERSION"),
     ] {
         let value = top_level_value(&source, key)
             .unwrap_or_else(|| panic!("versions.toml is missing `{key}`"));
