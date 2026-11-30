@@ -106,4 +106,7 @@ const workflows = await fetch(
 console.log("Workflows:", workflows)
 ```
 
+Configured HTTP MCP peer headers are sent only to the peer URL's origin.
+The backend rejects redirects and classic SSE endpoints on another origin.
+
 > **Remote Relay note:** If your custom client connects through a local `hya bridge --json`, pass the printed `token` on every HTTP/SSE request as `x-hya-bridge-token: <token>`, and make sure you send requests from a native/Node/Bun process rather than directly from a third-party browser `Origin` (browser `Origin`/`Sec-Fetch-*` headers are blocked over the relay to protect remote shells from malicious web pages).
