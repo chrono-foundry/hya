@@ -13,13 +13,15 @@ pub use protocol::GrokBuildProtocol;
 
 /// The provider kinds this bundle registers.
 #[must_use]
-pub fn provider_kinds() -> Vec<ProviderKindEntry> {
+pub fn provider_kinds(version: &str) -> Vec<ProviderKindEntry> {
     vec![ProviderKindEntry {
-        protocol: Arc::new(GrokBuildProtocol),
+        protocol: Arc::new(GrokBuildProtocol::new(version)),
         auth_flow: Some(Arc::new(GrokAuthFlow)),
     }]
 }
 
-hya_runtime_abi::export_native_bundle_v2!(|out| {
-    out.providers.extend(provider_kinds());
+hya_runtime_abi::export_native_bundle_v2!(|ctx, out| {
+    out.providers.extend(provider_kinds(
+        ctx.host_version().unwrap_or(env!("CARGO_PKG_VERSION")),
+    ));
 });

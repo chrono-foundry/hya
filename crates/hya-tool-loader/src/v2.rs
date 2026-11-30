@@ -1031,7 +1031,7 @@ fn invoke_register_v2(
     runtime: Arc<dyn HostRuntime>,
 ) -> Result<NativeRegistrations, AbiError> {
     let scoped = ScopedHostRuntime::for_bundle(identity, runtime);
-    let ctx = NativePluginContext::new(identity, scoped);
+    let ctx = NativePluginContext::new(identity, scoped).with_host_version(hya_version::VERSION);
     let mut regs = NativeRegistrations::new();
     let mut error_out: Option<String> = None;
     // SAFETY: `checked.register` was resolved from a library whose ABI v2 digest

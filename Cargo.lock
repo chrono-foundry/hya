@@ -1711,7 +1711,6 @@ dependencies = [
  "hya-proto",
  "hya-runtime-abi",
  "hya-tool",
- "hya-version",
  "libc",
  "serde",
  "serde_json",
@@ -2149,7 +2148,6 @@ dependencies = [
  "hya-provider-openai-core",
  "hya-provider-test-support",
  "hya-runtime-abi",
- "hya-version",
  "serde_json",
  "tokio",
 ]
@@ -2379,6 +2377,7 @@ dependencies = [
  "hya-provider-test-support",
  "hya-runtime-abi",
  "hya-tool",
+ "hya-version",
  "libc",
  "serde",
  "serde_json",

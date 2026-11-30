@@ -98,7 +98,7 @@ tokio = { version = "1", features = [
     "test-util",
     "time",
 ] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = "0.24"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
@@ -133,7 +133,8 @@ eventsource-stream = "0.2"
 httpdate = "1"
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive", "alloc", "rc"] }
-serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value"] }
+# Sigstore's canonical JSON also enables float_roundtrip in the host.
+serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
 # Unifies `indexmap/serde` (enabled by `agent-client-protocol-schema` in `hya-backend`)
 # so `serde_json` and `hya-proto` share a single build hash across `hya-backend`, `xtask`, and bundles.
 indexmap = { version = "2", features = ["serde"] }

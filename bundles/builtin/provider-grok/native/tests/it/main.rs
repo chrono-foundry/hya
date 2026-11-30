@@ -18,10 +18,12 @@ use hya_provider_test_support::{
 };
 use serde_json::{Value, json};
 
+const CLIENT_VERSION: &str = "1.2.3";
+
 fn grok(base_url: &str, token: Option<&str>, model: &str) -> HttpProvider {
     HttpProvider::new(
         "grok",
-        Arc::new(GrokBuildProtocol),
+        Arc::new(GrokBuildProtocol::new(CLIENT_VERSION)),
         base_url,
         token.and_then(|token| credential(token, None)),
         [model.to_string()],
@@ -32,7 +34,7 @@ fn grok(base_url: &str, token: Option<&str>, model: &str) -> HttpProvider {
 #[test]
 fn registers_kind_grok_build() {
     let mut kinds = hya_provider::ProviderKinds::core();
-    for entry in hya_provider_grok::provider_kinds() {
+    for entry in hya_provider_grok::provider_kinds(CLIENT_VERSION) {
         kinds.register("hya/provider-grok", entry).unwrap();
     }
     assert_eq!(kinds.protocol("grok-build").unwrap().kind(), "grok-build");
@@ -48,7 +50,7 @@ fn registers_kind_grok_build() {
 
 #[tokio::test]
 async fn catalog_requests_send_the_grok_client_headers() {
-    let version = format!("x-grok-client-version: {}", hya_version::BACKEND_VERSION);
+    let version = format!("x-grok-client-version: {}", CLIENT_VERSION);
     let cases = [
         (
             credential("GrokToken", None),
@@ -69,7 +71,7 @@ async fn catalog_requests_send_the_grok_client_headers() {
     for (auth, expected) in cases {
         discover_models(CatalogDiscoveryRequest::new(
             "test",
-            Arc::new(GrokBuildProtocol),
+            Arc::new(GrokBuildProtocol::new(CLIENT_VERSION)),
             &base_url,
             auth,
         ))
@@ -96,7 +98,9 @@ fn catalog_rows_deduplicate_keep_reasoning_and_skip_media() {
             {"name": "grok-name"},
         ]
     });
-    let models = hya_provider::parse_catalog_payload(&GrokBuildProtocol, &payload).unwrap();
+    let models =
+        hya_provider::parse_catalog_payload(&GrokBuildProtocol::new(CLIENT_VERSION), &payload)
+            .unwrap();
     let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -145,10 +149,7 @@ async fn completions_send_encrypted_reasoning_include_and_session_headers() {
         );
         assert!(lc.contains("authorization: bearer tok"));
         assert!(lc.contains("x-xai-token-auth: xai-grok-cli"));
-        assert!(lc.contains(&format!(
-            "x-grok-client-version: {}",
-            hya_version::BACKEND_VERSION
-        )));
+        assert!(lc.contains(&format!("x-grok-client-version: {}", CLIENT_VERSION)));
         assert!(lc.contains("x-grok-client-identifier: grok-cli"));
         assert!(lc.contains("x-grok-model-override: model"));
     }
@@ -202,7 +203,7 @@ async fn compaction_keeps_proxy_headers_and_body() {
             .raw
             .starts_with("POST /v1/responses/compact HTTP/1.1\r\n")
     );
-    let version = format!("x-grok-client-version: {}", hya_version::BACKEND_VERSION);
+    let version = format!("x-grok-client-version: {}", CLIENT_VERSION);
     for h in [
         "authorization: Bearer GrokToken",
         "x-xai-token-auth: xai-grok-cli",

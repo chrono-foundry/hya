@@ -18,6 +18,12 @@ use crate::{AbiError, HostError};
 /// Major version of the lockstep native runtime ABI.
 pub const ABI_VERSION_V2: u32 = 2;
 
+/// Full Cargo target triple of this build.
+pub const TARGET_TRIPLE: &str = env!("HYA_ABI_TARGET");
+
+/// Compiler identity reported by `rustc -V`.
+pub const RUSTC_VERSION: &str = env!("HYA_RUSTC");
+
 /// NUL-terminated C symbol name returning the 32-byte lockstep ABI v2 digest.
 pub const SYMBOL_ABI_V2: &[u8] = b"hya_native_abi_v2\0";
 
@@ -75,6 +81,7 @@ impl NativeAbiV2 {
 pub struct NativePluginContext {
     bundle_id: String,
     host_runtime: Arc<dyn HostRuntime>,
+    host_version: Option<String>,
 }
 
 impl NativePluginContext {
@@ -84,7 +91,21 @@ impl NativePluginContext {
         Self {
             bundle_id: bundle_id.into(),
             host_runtime,
+            host_version: None,
         }
+    }
+
+    /// Attach the running host's release version to this registration.
+    #[must_use]
+    pub fn with_host_version(mut self, version: impl Into<String>) -> Self {
+        self.host_version = Some(version.into());
+        self
+    }
+
+    /// Running host release version, when provided by the loader.
+    #[must_use]
+    pub fn host_version(&self) -> Option<&str> {
+        self.host_version.as_deref()
     }
 
     /// Stable bundle identity being registered (e.g. `hya/goal`).
@@ -197,7 +218,7 @@ pub use hya_proto::NATIVE_ABI_SOURCES as UPSTREAM_ABI_SOURCES;
 /// The digest covers:
 /// - the ABI v2 domain separator,
 /// - the compiler identity captured by the local build script,
-/// - `std::env::consts::OS` and `std::env::consts::ARCH`,
+/// - the full Cargo target triple and cross-boundary dependency versions and features,
 /// - sizes and alignments of every ABI-crossing context, registration, domain, and trait object type,
 /// - raw source bytes of every `hya-runtime-abi` ABI file (not `state.rs`: [`crate::StateEdit`]
 ///   edits a bundle's own reducer state and crosses no boundary), of every `hya-tool` file whose
@@ -210,9 +231,12 @@ pub fn abi_digest_v2() -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"hya.runtime.native-bundle-abi/v2");
     hash.update(ABI_VERSION_V2.to_be_bytes());
-    hash.update(env!("HYA_RUSTC").as_bytes());
-    hash.update(std::env::consts::OS.as_bytes());
-    hash.update(std::env::consts::ARCH.as_bytes());
+    hash.update(RUSTC_VERSION.as_bytes());
+    hash.update([0]);
+    hash.update(TARGET_TRIPLE.as_bytes());
+    hash.update([0]);
+    hash.update(env!("HYA_ABI_DEPENDENCIES").as_bytes());
+    hash.update([0]);
 
     record_layout::<NativePluginContext>(&mut hash);
     record_layout::<NativeRegistrations>(&mut hash);
@@ -256,6 +280,21 @@ pub fn abi_digest_v2() -> [u8; 32] {
     hash.update(hya_proto::NATIVE_ABI_DIGEST);
     hash.update(hya_provider::NATIVE_ABI_DIGEST);
     hash.finalize().into()
+}
+
+/// Full lockstep ABI v2 digest as lowercase hexadecimal.
+#[must_use]
+pub fn abi_digest_v2_hex() -> String {
+    format!(
+        "{:064x}",
+        sha2::digest::Output::<Sha256>::from(abi_digest_v2())
+    )
+}
+
+/// Short ABI v2 identifier for naming release artifacts.
+#[must_use]
+pub fn abi_id_v2() -> String {
+    format!("v2-{}", &abi_digest_v2_hex()[..16])
 }
 
 fn record_layout<T>(hash: &mut Sha256) {

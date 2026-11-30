@@ -1096,3 +1096,22 @@ fn upstream_abi_sources_exclude_non_abi_files_and_classify_all_rs_files()
 
     Ok(())
 }
+
+#[test]
+fn abi_identity_does_not_depend_on_the_hya_release_version() {
+    let manifest = include_str!("../Cargo.toml");
+    let build = include_str!("../build.rs");
+    let digest_impl = include_str!("../src/abi.rs");
+    for text in [manifest, build, digest_impl] {
+        assert!(!text.contains("hya-version"));
+        assert!(!text.contains("hya_version"));
+        assert!(!text.contains("versions.toml"));
+        assert!(!text.contains("CARGO_PKG_VERSION"));
+    }
+    let digest = hya_runtime_abi::abi_digest_v2_hex();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(
+        hya_runtime_abi::abi_id_v2(),
+        format!("v2-{}", &digest[..16])
+    );
+}

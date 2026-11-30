@@ -20,7 +20,6 @@ hya-proto = { workspace = true }
 hya-provider = { workspace = true }
 hya-provider-openai-core = { workspace = true }
 hya-runtime-abi = { workspace = true }
-hya-version = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 

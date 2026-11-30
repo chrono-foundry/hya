@@ -15,7 +15,19 @@ use serde_json::{Map, Value, json};
 
 /// Grok Build CLI chat proxy (`kind: grok-build`): the Responses wire with
 /// encrypted reasoning and Grok session headers.
-pub struct GrokBuildProtocol;
+pub struct GrokBuildProtocol {
+    version: String,
+}
+
+impl GrokBuildProtocol {
+    /// Construct the protocol using the version advertised to Grok.
+    #[must_use]
+    pub fn new(version: &str) -> Self {
+        Self {
+            version: version.to_owned(),
+        }
+    }
+}
 
 impl Protocol for GrokBuildProtocol {
     fn kind(&self) -> &str {
@@ -47,7 +59,7 @@ impl Protocol for GrokBuildProtocol {
         }
         headers.push(RequestHeader::new(
             "x-grok-client-version",
-            hya_version::BACKEND_VERSION,
+            self.version.as_str(),
             completion,
         ));
         headers.push(RequestHeader::new(
