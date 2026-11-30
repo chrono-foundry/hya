@@ -34,7 +34,8 @@ hya abi info --json
 - `install ID[@VERSION]` resolves dependencies and selects an artifact by
   target and, for native bundles, ABI version and digest. `--profile NAME`
   installs the profile's bundle specifications. `--registry NAME` or
-  `--registry file:///absolute/path` selects a source. `-y` accepts prompts.
+  `--registry URL` selects a source. A direct URL can use HTTPS, loopback HTTP
+  (for example `http://127.0.0.1:8080`), or a local `file://` path. `-y` accepts prompts.
 - `install --from-source` permits a pinned source build when no prebuilt
   archive matches. `--auto-toolchain` permits installing the exact Rust
   compiler through rustup. The resulting build has `local` trust.

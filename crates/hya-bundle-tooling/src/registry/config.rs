@@ -152,14 +152,20 @@ impl RegistryConfig {
         atomic_json(&config_path(), &self)
     }
 
-    /// Open one named registry, a direct file mirror, or all configured roots.
+    /// Open one named registry, a direct registry URL, or all configured roots.
     ///
     /// # Errors
     /// The selector or an effective registry URL is invalid.
     pub fn clients(&self, selector: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
-        if let Some(url) = selector.filter(|s| s.starts_with("file://")) {
+        if let Some(url) = selector.filter(|s| s.contains("://")) {
             return Ok(vec![RegistryClient::new(RegistryEntry {
-                name: "mirror".into(),
+                name: if url.trim_end_matches('/') == OFFICIAL_REGISTRY_URL {
+                    "official".into()
+                } else {
+                    let parsed = Url::parse(url)?;
+                    use sha2::{Digest as _, Sha256};
+                    format!("direct-{}", hex::encode(Sha256::digest(parsed.as_str())))
+                },
                 url: url.into(),
             })?]);
         }

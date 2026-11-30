@@ -215,28 +215,28 @@ rollback() {
   old=$stage/old
   while IFS= read -r name; do
     if [ ! -e "$pkg_dir/bin/$name" ]; then
-      rm -f "$prefix/bin/$name"
+      rm -f "$prefix/bin/$name" || return 1
     fi
     if [ -e "$old/bin/$name" ]; then
-      mv -f "$old/bin/$name" "$prefix/bin/$name"
+      mv -f "$old/bin/$name" "$prefix/bin/$name" || return 1
     fi
   done <"$stage/bin.list"
   while IFS= read -r name; do
     if [ ! -e "$pkg_dir/lib/hya/$name" ]; then
-      rm -rf "${prefix:?}/lib/hya/$name"
+      rm -rf "${prefix:?}/lib/hya/$name" || return 1
     fi
     if [ -e "$old/lib/$name" ]; then
-      mv "$old/lib/$name" "$prefix/lib/hya/$name"
+      mv "$old/lib/$name" "$prefix/lib/hya/$name" || return 1
     fi
   done <"$stage/lib.list"
   while IFS= read -r name; do
     if [ ! -e "$pkg_dir/bundles/$name" ]; then
-      rm -f "$prefix/bundles/$name"
+      rm -f "$prefix/bundles/$name" || return 1
     fi
   done <"$stage/bundles.list"
   for bundle in "$old"/bundles/hya-*.hyabundle; do
     [ -e "$bundle" ] || continue
-    mv -f "$bundle" "$prefix/bundles/"
+    mv -f "$bundle" "$prefix/bundles/" || return 1
   done
 }
 

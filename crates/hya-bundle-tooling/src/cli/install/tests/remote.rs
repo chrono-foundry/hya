@@ -222,6 +222,19 @@ async fn remote_registry_cli_lifecycle() {
             .await
             .is_err()
     );
+    cli(&["search", "--remote", "--registry", &url, ""])
+        .await
+        .unwrap();
+    assert!(
+        cli(&["search", "--remote", "--registry", "http://example.com", ""])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("registry URL must use HTTPS")
+    );
+    cli(&["install", "--profile", "default", "--registry", &url, "-y"])
+        .await
+        .unwrap();
     cli(&["registry", "remove", "official"]).await.unwrap();
     cli(&["registry", "add", "test", &url]).await.unwrap();
     cli(&["registry", "list", "--json"]).await.unwrap();
@@ -231,16 +244,6 @@ async fn remote_registry_cli_lifecycle() {
     cli(&["info", "acme/top", "--registry", "test"])
         .await
         .unwrap();
-    cli(&[
-        "install",
-        "--profile",
-        "default",
-        "--registry",
-        "test",
-        "-y",
-    ])
-    .await
-    .unwrap();
     cli(&["search", "top", "--remote", "--installed"])
         .await
         .unwrap();

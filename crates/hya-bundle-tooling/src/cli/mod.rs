@@ -93,7 +93,7 @@ pub enum BundleCommand {
         /// Install all bundles from a named registry profile.
         #[arg(long)]
         profile: Option<String>,
-        /// Registry name or direct file:// mirror URL.
+        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
         #[arg(long)]
         registry: Option<String>,
         /// Build native bundles from their pinned source when no prebuilt archive matches.
@@ -136,7 +136,7 @@ pub enum BundleCommand {
         /// Check every installed user bundle.
         #[arg(long)]
         all: bool,
-        /// Registry name or direct file:// mirror URL.
+        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
         #[arg(long)]
         registry: Option<String>,
         /// Install without asking for confirmation.
@@ -157,7 +157,7 @@ pub enum BundleCommand {
         /// Output directory.
         #[arg(long)]
         out: PathBuf,
-        /// Registry name or direct file:// mirror URL.
+        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
         #[arg(long)]
         registry: Option<String>,
     },
