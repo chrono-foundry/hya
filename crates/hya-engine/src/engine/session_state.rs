@@ -262,10 +262,6 @@ impl SessionEngine {
         self.create_with_id(None, spec).await
     }
 
-    /// Create a session under a resident actor claim (fenced append).
-    ///
-    /// # Errors
-    /// Returns claim validation or store failures.
     /// Create or re-open a session with an optional fixed id (idempotent if log non-empty).
     ///
     /// # Errors
@@ -274,6 +270,20 @@ impl SessionEngine {
         &self,
         id: Option<SessionId>,
         spec: CreateSession,
+    ) -> Result<SessionId, CoreError> {
+        self.create_with_options(id, spec, None, false).await
+    }
+
+    /// Create a session, recording optional root-session state in the creation batch.
+    ///
+    /// # Errors
+    /// Returns store, scope validation, or append failures.
+    pub async fn create_with_options(
+        &self,
+        id: Option<SessionId>,
+        spec: CreateSession,
+        initial_metadata: Option<serde_json::Value>,
+        ephemeral: bool,
     ) -> Result<SessionId, CoreError> {
         let id = id.unwrap_or_default();
         if !self.replay(id).await?.is_empty() {
@@ -305,19 +315,30 @@ impl SessionEngine {
             };
             self.validate_scope_trust(&workdir, &roots)?;
         }
-        self.emit(
-            id,
-            Event::SessionCreated {
-                session: id,
-                parent: spec.parent,
-                agent: spec.agent,
-                model: spec.model,
-                workdir: spec.workdir,
-                project,
-                kind,
-            },
-        )
-        .await?;
+        let mut initial_events = vec![Event::SessionCreated {
+            session: id,
+            parent: spec.parent,
+            agent: spec.agent,
+            model: spec.model,
+            workdir: spec.workdir,
+            project,
+            kind,
+        }];
+        if is_root {
+            if let Some(metadata) = initial_metadata {
+                initial_events.push(Event::SessionMetadataSet {
+                    session: id,
+                    metadata,
+                });
+            }
+            if ephemeral {
+                initial_events.push(Event::SessionEphemeralSet {
+                    session: id,
+                    ephemeral: true,
+                });
+            }
+        }
+        self.emit_batch_for_actor(None, id, initial_events).await?;
         if is_root {
             match self.bind_session_runtime(id, &workdir).await {
                 Ok(binding) => {

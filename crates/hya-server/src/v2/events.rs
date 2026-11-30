@@ -20,6 +20,7 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::ServerState;
+use crate::ephemeral::WatchGuard;
 use crate::pending::PendingEvent;
 use hya_api::v2 as pb;
 use hya_proto::SessionId;
@@ -80,11 +81,15 @@ async fn stream_session(
     let request: pb::StreamSessionEventsRequest =
         super::query_request(&[("session", id.as_str())], &query)?;
     let session = parse_session(&request.session)?;
+    let watching = st
+        .watchers
+        .try_watch(session)
+        .ok_or_else(|| V2Error::session_not_found(&request.session))?;
     if !st.engine.session_exists(session).await? {
         return Err(V2Error::session_not_found(&request.session));
     }
     let scope = StreamScope::session(session, request.include_descendants);
-    Ok(session_stream(st, scope, request.since_seq, false).into_response())
+    Ok(session_stream(st, scope, request.since_seq, false, Some(watching)).into_response())
 }
 
 async fn stream_global(
@@ -97,6 +102,7 @@ async fn stream_global(
         StreamScope::Global,
         request.since_seq,
         request.interactions_only,
+        None,
     )
     .into_response())
 }
@@ -417,9 +423,10 @@ fn session_stream(
     scope: StreamScope,
     since_seq: u64,
     interactions_only: bool,
+    watching: Option<WatchGuard>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let events =
-        frame_stream(st, scope, since_seq, interactions_only).map(|frame| Ok(frame.sse.clone()));
+    let events = frame_stream(st, scope, since_seq, interactions_only, watching)
+        .map(|frame| Ok(frame.sse.clone()));
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
@@ -432,9 +439,9 @@ pub(crate) fn frame_stream(
     scope: StreamScope,
     since_seq: u64,
     interactions_only: bool,
+    watching: Option<WatchGuard>,
 ) -> impl Stream<Item = Arc<SharedFrame>> {
     let closed = st.streams.closed();
-    let watching = scope.session_id().map(|session| st.watchers.watch(session));
     let shutdown = st.streams.clone();
     // Register under the same lock used to decide whether conversion has a
     // recipient, so an event after the snapshot cannot miss this subscriber.
@@ -755,7 +762,15 @@ mod fanout_tests {
             let app = state().await;
             let st = app.server_state();
             let mut streams = (0..subscribers)
-                .map(|_| Box::pin(frame_stream(st.clone(), StreamScope::Global, 0, false)))
+                .map(|_| {
+                    Box::pin(frame_stream(
+                        st.clone(),
+                        StreamScope::Global,
+                        0,
+                        false,
+                        None,
+                    ))
+                })
                 .collect::<Vec<_>>();
             st.engine.bus().publish(hya_proto::Envelope {
                 seq: hya_proto::EventSeq(0),
@@ -800,7 +815,13 @@ mod fanout_tests {
             let app = state().await;
             let router = crate::router(app.clone());
             let st = app.server_state();
-            let _existing = Box::pin(frame_stream(st.clone(), StreamScope::Global, 0, false));
+            let _existing = Box::pin(frame_stream(
+                st.clone(),
+                StreamScope::Global,
+                0,
+                false,
+                None,
+            ));
             let publish = |title: &str| {
                 st.engine.bus().publish(hya_proto::Envelope {
                     seq: hya_proto::EventSeq(0),
@@ -877,8 +898,20 @@ mod fanout_tests {
     async fn deltas_do_not_evict_catalog_notices_for_a_slow_subscriber() {
         let app = state().await;
         let st = app.server_state();
-        let mut slow = Box::pin(frame_stream(st.clone(), StreamScope::Global, 0, false));
-        let mut fast = Box::pin(frame_stream(st.clone(), StreamScope::Global, 0, false));
+        let mut slow = Box::pin(frame_stream(
+            st.clone(),
+            StreamScope::Global,
+            0,
+            false,
+            None,
+        ));
+        let mut fast = Box::pin(frame_stream(
+            st.clone(),
+            StreamScope::Global,
+            0,
+            false,
+            None,
+        ));
         st.catalog_updates
             .send(serde_json::json!({"properties":{"projectId":"keep-notice"}}))
             .unwrap();
@@ -923,7 +956,7 @@ mod fanout_tests {
     async fn interaction_only_subscribers_do_not_convert_text_deltas() {
         let app = state().await;
         let st = app.server_state();
-        let _stream = Box::pin(frame_stream(st.clone(), StreamScope::Global, 0, true));
+        let _stream = Box::pin(frame_stream(st.clone(), StreamScope::Global, 0, true, None));
         st.engine.bus().publish(hya_proto::Envelope {
             seq: hya_proto::EventSeq(0),
             ts_millis: 0,

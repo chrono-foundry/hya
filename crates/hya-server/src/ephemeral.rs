@@ -113,6 +113,7 @@ struct Check {
 #[derive(Default)]
 struct Watch {
     count: usize,
+    deleting: bool,
     /// Bumped each time `count` drops to zero; 0 until the first leave.
     generation: u64,
 }
@@ -161,6 +162,33 @@ impl Drop for WatchGuard {
     }
 }
 
+/// Excludes new watchers while a reaper deletes the session.
+struct ReapGuard {
+    watchers: SessionWatchers,
+    session: SessionId,
+    completed: bool,
+}
+
+impl ReapGuard {
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ReapGuard {
+    fn drop(&mut self) {
+        let mut watches = self.watchers.lock();
+        if self.completed {
+            watches.remove(&self.session);
+        } else if let Some(watch) = watches.get_mut(&self.session) {
+            watch.deleting = false;
+            if watch.generation == 0 && watch.count == 0 {
+                watches.remove(&self.session);
+            }
+        }
+    }
+}
+
 impl SessionWatchers {
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, Watch>> {
         self.inner
@@ -171,12 +199,30 @@ impl SessionWatchers {
 
     /// A stream on `session` opened; it watches the session until the guard
     /// drops.
-    pub(crate) fn watch(&self, session: SessionId) -> WatchGuard {
-        self.lock().entry(session).or_default().count += 1;
-        WatchGuard {
+    pub(crate) fn try_watch(&self, session: SessionId) -> Option<WatchGuard> {
+        let mut watches = self.lock();
+        let watch = watches.entry(session).or_default();
+        if watch.deleting {
+            return None;
+        }
+        watch.count += 1;
+        Some(WatchGuard {
             watchers: self.clone(),
             session,
+        })
+    }
+
+    fn begin_reap(&self, check: &Check) -> Option<ReapGuard> {
+        let mut watches = self.lock();
+        if !Self::matches_check(watches.get(&check.session), check) {
+            return None;
         }
+        watches.entry(check.session).or_default().deleting = true;
+        Some(ReapGuard {
+            watchers: self.clone(),
+            session: check.session,
+            completed: false,
+        })
     }
 
     /// How many open streams watch `session`.
@@ -221,9 +267,15 @@ impl SessionWatchers {
     /// Whether `check` still stands: nobody watches its session and no later
     /// leave scheduled a newer check.
     fn current(&self, check: &Check) -> bool {
-        match self.lock().get(&check.session) {
+        Self::matches_check(self.lock().get(&check.session), check)
+    }
+
+    fn matches_check(watch: Option<&Watch>, check: &Check) -> bool {
+        match watch {
             None => check.generation == 0,
-            Some(watch) => watch.count == 0 && watch.generation == check.generation,
+            Some(watch) => {
+                !watch.deleting && watch.count == 0 && watch.generation == check.generation
+            }
         }
     }
 
@@ -232,7 +284,7 @@ impl SessionWatchers {
         let mut watches = self.lock();
         if watches
             .get(&check.session)
-            .is_some_and(|watch| watch.count == 0 && watch.generation == check.generation)
+            .is_some_and(|watch| Self::matches_check(Some(watch), check))
         {
             watches.remove(&check.session);
         }
@@ -355,9 +407,12 @@ async fn drop_unused(state: &ServerState, check: Check) {
     let Ok(projection) = state.engine.read_projection_shared(session).await else {
         return;
     };
-    if !projection.session.ephemeral || !state.watchers.current(&check) {
+    if !projection.session.ephemeral {
         return;
     }
+    let Some(reaping) = state.watchers.begin_reap(&check) else {
+        return;
+    };
     match state
         .engine
         .store()
@@ -365,12 +420,15 @@ async fn drop_unused(state: &ServerState, check: Check) {
         .await
     {
         Ok(true) => {
-            state.watchers.forget(&check);
+            reaping.complete();
             tracing::info!(%session, "dropped an unused ephemeral session");
             dropped(state, session, &projection);
         }
         // Written since the read: check again (a use clears the mark).
-        Ok(false) => state.watchers.schedule(session, Wait::Unwatched),
+        Ok(false) => {
+            drop(reaping);
+            state.watchers.schedule(session, Wait::Unwatched);
+        }
         Err(error) => {
             tracing::warn!(%session, "could not drop an unused ephemeral session: {error}");
         }
@@ -384,15 +442,19 @@ async fn drop_temp_chat(state: &ServerState, check: Check) {
     let Ok(projection) = state.engine.read_projection_shared(session).await else {
         return;
     };
+    let Some(reaping) = state.watchers.begin_reap(&check) else {
+        return;
+    };
     match state.delete_session(session).await {
         Ok(deleted) => {
-            state.watchers.forget(&check);
+            reaping.complete();
             if deleted {
                 tracing::info!(%session, "dropped an unwatched temp chat");
                 dropped(state, session, &projection);
             }
         }
         Err(error) => {
+            drop(reaping);
             tracing::warn!(%session, "could not drop an unwatched temp chat: {}", error.message);
             state.watchers.schedule(session, Wait::Unwatched);
         }
@@ -425,8 +487,8 @@ mod tests {
         assert!(watchers.claim_receiver().is_none(), "one reaper");
         let session = SessionId::new();
 
-        let first = watchers.watch(session);
-        let second = watchers.watch(session);
+        let first = watchers.try_watch(session).unwrap();
+        let second = watchers.try_watch(session).unwrap();
         assert_eq!(watchers.watching(session), 2);
         drop(first);
         assert!(receiver.try_recv().is_err(), "still watched: nothing due");
@@ -436,14 +498,38 @@ mod tests {
         assert!(watchers.current(&due));
 
         // Back within the grace: the pending check no longer stands.
-        let back = watchers.watch(session);
-        assert!(!watchers.current(&due));
+        let back = watchers.try_watch(session).unwrap();
+        assert!(watchers.begin_reap(&due).is_none());
         drop(back);
         let newer = receiver.try_recv().unwrap();
         assert!(!watchers.current(&due), "an older check stays void");
         assert!(watchers.current(&newer));
         watchers.forget(&newer);
         assert_eq!(watchers.watching(session), 0);
+    }
+
+    #[test]
+    fn reaping_excludes_new_watches_until_it_finishes_or_aborts() {
+        let watchers = SessionWatchers::default();
+        let mut receiver = watchers.claim_receiver().unwrap();
+        let session = SessionId::new();
+        watchers.schedule(session, Wait::Unclaimed);
+        let due = receiver.try_recv().unwrap();
+
+        let reaping = watchers.begin_reap(&due).unwrap();
+        assert!(watchers.try_watch(session).is_none());
+        assert!(watchers.begin_reap(&due).is_none());
+        watchers.forget(&due);
+        assert!(watchers.try_watch(session).is_none());
+        drop(reaping);
+        assert!(!watchers.lock().contains_key(&session));
+
+        drop(watchers.try_watch(session).unwrap());
+        let due = receiver.try_recv().unwrap();
+        drop(watchers.begin_reap(&due).unwrap());
+        assert!(watchers.current(&due));
+        watchers.begin_reap(&due).unwrap().complete();
+        assert!(!watchers.lock().contains_key(&session));
     }
 
     #[test]
@@ -454,7 +540,7 @@ mod tests {
         watchers.schedule(session, Wait::Unclaimed);
         let due = receiver.try_recv().unwrap();
         assert!(watchers.current(&due));
-        let viewer = watchers.watch(session);
+        let viewer = watchers.try_watch(session).unwrap();
         assert!(!watchers.current(&due));
         drop(viewer);
     }

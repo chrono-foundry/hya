@@ -57,6 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - If the stream yields a **`resync`** frame (meaning your client read slower than the 8,192-event ring buffer) or reconnects after a network blip, re-fetch durable messages (`GET /v2/sessions/{id}/messages`) and session metadata (`GET /v2/sessions/{id}` to re-seed `SessionInfo.extensions`) or replay missed durable events from your last seen `seq > 0` watermark (`sinceSeq`).
 - If the stream yields **`serverStopping`**, check `reason`: on `"restart"`, wait for the new daemon URL in `<db>.server.json` and reconnect; on `"stop"`, show a disconnected indicator until the user reconnects.
 
+Root sessions record requested `tempChat` and `ephemeral` marks in their creation
+batch through `POST /v2/sessions`. The `ephemeral` mark applies to untitled roots.
+An open session event stream keeps a discardable
+session alive. Once the reaper begins deleting it, new session event streams
+receive `session_not_found` (HTTP 404 or gRPC `NOT_FOUND`).
+
 ---
 
 ## 2. Direct gRPC Clients (`hya-api` / `proto/hya/v2`)

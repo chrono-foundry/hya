@@ -813,6 +813,126 @@ async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
 }
 
 #[tokio::test]
+async fn temp_chat_watches_are_excluded_during_reaping() {
+    use hya_runtime_abi::{
+        HookPoint, HostError, NativeSessionCloseInput, NativeSessionLifecycleInput,
+    };
+
+    struct LifecycleHook {
+        store: SessionStore,
+        initial: Mutex<Option<(bool, bool)>>,
+        deleting: Notify,
+        finish: Notify,
+    }
+
+    #[async_trait]
+    impl hya_engine::NativeHook for LifecycleHook {
+        fn id(&self) -> &str {
+            "temp-chat-lifecycle"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::SessionStart, HookPoint::SessionClose]
+        }
+
+        async fn session_start(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
+            let projection = self
+                .store
+                .read_projection_shared(input.session)
+                .await
+                .unwrap();
+            let temp_chat = projection
+                .session
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("tempChat"))
+                == Some(&Value::Bool(true));
+            *self.initial.lock().unwrap() = Some((temp_chat, projection.session.ephemeral));
+            Ok(())
+        }
+
+        async fn session_close(&self, _: NativeSessionCloseInput) -> Result<(), HostError> {
+            self.deleting.notify_one();
+            self.finish.notified().await;
+            Ok(())
+        }
+    }
+
+    let store = SessionStore::connect_memory().await.unwrap();
+    let hook = Arc::new(LifecycleHook {
+        store: store.clone(),
+        initial: Mutex::default(),
+        deleting: Notify::new(),
+        finish: Notify::new(),
+    });
+    let (engine, _) = engine_on(store, TextProvider, PermissionRules::default());
+    let state = state_of(
+        Arc::new((*engine).clone().with_hooks(hook.clone())),
+        std::env::temp_dir(),
+    )
+    .with_ephemeral_grace(EphemeralGrace {
+        unwatched: Duration::from_millis(40),
+        unclaimed: Duration::from_millis(40),
+        startup: Duration::from_secs(60),
+    });
+    let app = router(state.clone());
+    let mut grpc = pb::events_client::EventsClient::new(grpc_channel(state).await);
+    let workdir = std::env::temp_dir();
+    let id = create_session_id(
+        &app,
+        json!({"workdir": workdir, "tempChat": true, "ephemeral": true}),
+    )
+    .await;
+    assert_eq!(*hook.initial.lock().unwrap(), Some((true, true)));
+
+    let watcher = watch_session(&app, &id).await;
+    let control = create_session_id(&app, json!({"workdir": workdir, "ephemeral": true})).await;
+    assert!(gone_within(&app, &control, Duration::from_secs(2)).await);
+    assert!(
+        session_exists(&app, &id).await,
+        "the open stream keeps the temp chat"
+    );
+    drop(watcher);
+
+    tokio::time::timeout(Duration::from_secs(2), hook.deleting.notified())
+        .await
+        .unwrap();
+    assert!(
+        session_exists(&app, &id).await,
+        "deletion is still in progress"
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v2/sessions/{id}/events/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "session_not_found"
+    );
+    let error = grpc
+        .stream_session_events(pb::StreamSessionEventsRequest {
+            session: id.clone(),
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), tonic::Code::NotFound);
+
+    hook.finish.notify_one();
+    assert!(gone_within(&app, &id, Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
 async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewatched() {
     let dir = support::tempdir("ephemeral-sweep");
     let db = dir.join("sessions.db").to_string_lossy().into_owned();

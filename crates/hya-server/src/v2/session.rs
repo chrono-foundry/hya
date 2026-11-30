@@ -67,9 +67,11 @@ pub(super) async fn create_session(
         explicit,
     )
     .await?;
+    let temp_chat = request.temp_chat && placement.parent.is_none();
+    let ephemeral = request.title.is_empty() && request.ephemeral && placement.parent.is_none();
     let session = st
         .engine
-        .create_with_id(
+        .create_with_options(
             Some(placement.session),
             CreateSession {
                 parent: placement.parent,
@@ -79,27 +81,16 @@ pub(super) async fn create_session(
                 project: placement.scope.project_id(),
                 kind: placement.kind,
             },
+            temp_chat.then(|| serde_json::json!({ crate::ephemeral::TEMP_CHAT: true })),
+            ephemeral,
         )
         .await?;
-    if request.temp_chat && placement.parent.is_none() {
-        // Dropped once nobody watches it, used or not (`crate::ephemeral`).
-        st.engine
-            .set_metadata(
-                session,
-                serde_json::json!({ crate::ephemeral::TEMP_CHAT: true }),
-            )
-            .await?;
+    if temp_chat || ephemeral {
         st.watchers
             .schedule(session, crate::ephemeral::Wait::Unclaimed);
     }
     if !request.title.is_empty() {
-        st.engine.set_title(session, request.title.clone()).await?;
-    } else if request.ephemeral && placement.parent.is_none() {
-        // Dropped while unused once nobody watches it; checked after the
-        // creation grace even if no client ever does (`crate::ephemeral`).
-        st.engine.set_session_ephemeral(session, true).await?;
-        st.watchers
-            .schedule(session, crate::ephemeral::Wait::Unclaimed);
+        st.engine.set_title(session, request.title).await?;
     }
     if placement.parent.is_none() && placement.scope.project_id().is_some() {
         st.notify_projects_updated();
