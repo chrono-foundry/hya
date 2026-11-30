@@ -17,6 +17,8 @@ Run `cargo run -p xtask -- --help` to list all available tasks:
 | `cargo run -p xtask -- boundary-check [--print-findings]` | **When touching crate dependencies or core identifiers.** Runs the core/bundle and ring boundary guard from `crates/xtask/boundary.toml` (also run by `cargo test -p xtask`): no core crate may depend on an outer ring or bundle crate, and core identifiers may not name a denied bundle domain word. The allowlist is empty, so any finding fails; fix the code instead of adding an entry. `--print-findings` prints current violations in TOML form. |
 | `cargo run -p xtask -- ring-report` | Prints production line counts across the architectural rings (`r0`, `r1`, `r2`, `entry`, `clients`, `bundle_tooling`, `repo_tooling`) defined in `crates/xtask/boundary.toml`. |
 | `cargo run -p xtask -- matrix-check` | **After editing `crates/hya-e2e` tests or `matrix.toml`.** Verifies 1:1 Track P scenario registration with zero orphan files or numbering holes. |
+| `cargo run -p xtask -- check-abi` | Checks `abi-contract.lock` against the Native ABI v2 contract, cross-boundary dependencies, and pinned Rust toolchain. CI runs this check. |
+| `cargo run -p xtask -- update-abi-lock` | Refreshes `abi-contract.lock` after an intentional ABI version bump. |
 | `cargo run -p xtask -- package-abi-sdk --out <dir>` | Writes the deterministic four-crate Native ABI v2 source SDK archive (`hya-abi-sdk-<abi_id>.tar.gz`) and `abi-manifest.json` matching the host's pinned `rustc` and `Cargo.lock`. |
 | `cargo run -p xtask -- package-bundle <src-dir> <out.hyabundle>` | Validates a `schema_version: 2` bundle source directory and writes a deterministic `.hyabundle` archive. |
 | `cargo run -p xtask -- package-native-tool-library <bundle-dir> <lib.so\|.dylib> <out.hyabundle>` | Packages a compiled Native ABI v2 dynamic library into its deterministic `.hyabundle` archive. |
@@ -35,7 +37,7 @@ GitHub Pages serves the static landing page from `public/` at the site root (`/`
 
 ### Preview locally
 
-Requires Node.js `22.23`+ (CI uses Node `24`) and `npm`:
+Requires Node.js `>=22.23.4` (CI uses Node `24`) and `npm`:
 
 ```sh
 cd docs/site

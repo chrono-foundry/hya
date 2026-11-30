@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .create_session(pb::CreateSessionRequest {
             agent: "hya-main".into(),
             model: "hya/offline".into(),
-            workdir: "/home/me/my-app".into(),
+            workdir: Some("/home/me/my-app".into()),
             ..Default::default()
         })
         .await?;
@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
-    // 5. Fold StreamFrames until the assistant message finishes
+    // 5. Fold StreamFrames until an assistant message finishes without requesting tools
     while let Some(frame) = stream.next().await {
         let frame = frame?;
         let needs_resync = mirror.apply(&frame);
@@ -81,7 +81,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(pb::stream_frame::Frame::Event(event)) = &frame.frame {
             match &event.payload {
-                Some(pb::stream_event::Payload::MessageFinished(_)) => break,
+                Some(pb::stream_event::Payload::MessageFinished(fin))
+                    if fin.finish != pb::FinishReason::ToolCalls as i32
+                        && mirror
+                            .message(&fin.message)
+                            .is_some_and(|m| m.role == pb::Role::Assistant as i32) =>
+                {
+                    break;
+                }
                 Some(pb::stream_event::Payload::ServerStopping(stop)) => {
                     eprintln!("Server stopping (reason={}); reconnect when ready", stop.reason);
                     break;
@@ -109,7 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Sdk::stream_session` opens a **single SSE attempt** without hidden retries or successor discovery, keeping client state deterministic:
 
-- When `mirror.apply(&frame)` returns **`true`** (caused by a `resync` frame when a slow consumer lagged behind the server's ring buffer, or by `sessionReverted` on `/undo` / `/redo`), re-fetch durable state with `sdk.get_session(&id)` and `sdk.list_messages(&id)` and re-seed `SessionMirror::from_session(&session, messages.messages)`, or replay missed durable events from `mirror.last_seq` via `sdk.list_events(&id, mirror.last_seq)`.
+- When `mirror.apply(&frame)` returns **`true`** (caused by a `resync` frame when a slow consumer lagged behind the server's ring buffer, or by `sessionReverted` on `/undo` / `/redo`), re-fetch durable state with `sdk.get_session(&id)` and `sdk.list_messages(&id)`, then re-seed with `SessionMirror::from_session(&session, messages.messages)`. By the time `apply` returns, `last_seq` has already advanced to the resync watermark or the revert event sequence. A revert can also hide or restore messages, so refresh the transcript together with the session.
 - On **`serverStopping`** (`reason == "restart"`), wait for the replacement daemon advertised in `<db>.server.json`, construct a new `Sdk`, and reconnect from `mirror.last_seq`. On `"stop"` or `"signal"`, treat the backend as stopped.
 - Ephemeral `seq == 0` streaming deltas can be lost across a restart and are never replayed; durable parts and transcript reads are always authoritative.
 
@@ -119,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 2.1 `Sdk` (Directory-Scoped Client)
 
-Scoped calls send `directory` as a query parameter on `GET`/`DELETE` or body field on mutations (the server rejects the removed `x-hya-directory` header).
+Scoped calls send `directory` as a query parameter on `GET`/`DELETE` or body field on mutations (the server rejects the removed `x-hya-directory` header). `Sdk::create_session` sends `request.workdir` as supplied. Set that field explicitly to choose a working directory, since the SDK does not fill it from `sdk.directory()`.
 
 #### Constructors & Accessors
 
@@ -196,9 +203,11 @@ let client = Client::with_http_client("http://127.0.0.1:41234", http);
 let projects = client.list_projects().await?;
 ```
 
-| Method group | Methods on `Client` (all return `Result<_, ClientError>`) |
+The request methods return `Result<_, ClientError>`.
+
+| Method group | Methods on `Client` |
 | --- | --- |
-| **Constructors** | `Client::new(base_url)`, `Client::with_http_client(base_url, reqwest::Client)` |
+| **Constructors** | `Client::new(base_url) -> Self`, `Client::with_http_client(base_url, reqwest::Client) -> Self` |
 | **Projects** | `list_projects()`, `get_project(id)`, `create_project(&CreateProjectRequest)`, `update_project(&UpdateProjectRequest)`, `delete_project(id)`, `resolve_project(path)`, `ensure_project_for_path(path)` |
 | **Sessions & Turns** | `create_session(&CreateSessionRequest)`, `list_sessions()`, `list_project_sessions(project)`, `create_turn_request(&CreateTurnRequest)`, `wait_turn_request(&WaitTurnRequest)`, `prompt_text(session, text)`, `list_events_request(&ListEventsRequest)` |
 | **Interactions** | `list_interactions(kind: Option<pb::InteractionType>)`, `respond_interaction(id, &RespondInteractionRequest)` |
@@ -219,7 +228,7 @@ let projects = client.list_projects().await?;
 | `apply(&mut self, frame: &pb::StreamFrame) -> bool` | Folds one `StreamFrame`. Returns `true` on `Resync` or `SessionReverted` (caller must re-read durable messages/session). Ignores durable frames with `seq <= self.last_seq`. |
 | `last_seq: u64` | Public field holding the highest applied durable sequence number. |
 | `message(&self, id: &str) -> Option<&pb::MessageInfo>` | Looks up one mirrored message by ID. |
-| `messages(&self) -> Vec<&pb::MessageInfo>` | Returns all mirrored messages in ID/append order. |
+| `messages(&self) -> Vec<&pb::MessageInfo>` | Returns all mirrored messages in `MessageId` order (the `BTreeMap` key order). |
 | `extensions(&self) -> &BTreeMap<String, Value>` | Returns all seeded bundle extension projections keyed by bundle ID. |
 | `extension(&self, bundle: &str) -> Option<&Value>` | Returns the seeded extension projection for one bundle ID (e.g. `"hya/workflow"`). |
 | `extension_events(&self) -> &[pb::ExtensionEvent]` | Returns all streamed `ExtensionEvent` frames in arrival order. |
@@ -239,7 +248,9 @@ let projects = client.list_projects().await?;
 | **`SdkError`** | `Http(reqwest::Error)`, `Api { code: String, message: String }`, `StreamDecode(serde_json::Error)`, `Stream(String)` |
 | **`ClientError`** | `Http(reqwest::Error)`, `Api { code: String, message: String }`, `Decode(serde_json::Error)` |
 
-Non-2xx responses carrying the standard v2 JSON error envelope (`{ "error": { "code": "...", "message": "..." } }`) decode into `Api { code, message }`; other error bodies fall back to `code = "<http-status>"`. See **[`hya.v2` Protocol Overview — Pagination & Error Codes](README.md#5-pagination--error-codes)** for the stable error code table.
+`stream_session` uses `error_for_status()` on the initial SSE response, mapping non-2xx handshake errors to `SdkError::Http`.
+
+For ordinary API requests, non-2xx responses carrying the standard v2 JSON error envelope (`{ "error": { "code": "...", "message": "..." } }`) decode into `Api { code, message }`; other error bodies fall back to `code = "<http-status>"`. See **[`hya.v2` Protocol Overview — Pagination & Error Codes](README.md#5-pagination--error-codes)** for the stable error code table.
 
 ---
 

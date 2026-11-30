@@ -17,7 +17,7 @@ Native ABI v2 solves two problems that limited ABI v1:
 
 ### Declaring a Native ABI v2 bundle (`bundle.yaml`)
 
-Declare `schema_version: 2`, `runtime.kind: native`, `runtime.abi_version: 2`, `crate_dir`, and the capability flags your native library registers:
+Declare `schema_version: 2`, `runtime.kind: native`, `runtime.abi_version: 2`, `crate_dir`, `library`, and the capability flags your native library registers:
 
 ```yaml
 kind: Bundle
@@ -31,6 +31,7 @@ runtime:
   kind: native
   abi_version: 2
   crate_dir: native
+  library: native/libacme_metrics_native.so  # .dylib on macOS
   capabilities:
     - tools
     - services
@@ -237,14 +238,17 @@ hya_runtime_abi::export_native_bundle_v2!(|ctx, out| {
 
 ### Building, inspecting symbols & packaging
 
+The commands use Linux library names. On macOS, use `.dylib` in the manifest and staging path.
+
 ```sh
 # 1. Build the cdylib
-cargo build --manifest-path native/Cargo.toml --release
+cargo build --manifest-path native/Cargo.toml --release --target-dir target
 
 # 2. Verify all four ABI v2 C symbols are exported (Linux example)
 nm -D --defined-only target/release/libacme_metrics_native.so | grep hya_native_
 
-# 3. Validate and pack into a deterministic .hyabundle archive
+# 3. Stage the library, then validate and pack the .hyabundle archive
+cp target/release/libacme_metrics_native.so native/
 hya bundle verify --strict .
 hya bundle pack . acme-metrics-pack.hyabundle
 ```

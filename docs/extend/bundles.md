@@ -164,19 +164,19 @@ resources:
 permission_modes:
   - id: careful
     title: Careful
-    description: Approve read-only shell commands; ask for everything else
+    description: Approve only git status, git diff, git log, and ls without arguments
 ```
 
 ```ts
 // approver.ts — standalone JSON-RPC 2.0 permission approver
 import { createInterface } from "node:readline"
 
-const READ_ONLY = /^(git (status|diff|log)|ls|cat) /
+const ALLOWED = new Set(["git status", "git diff", "git log", "ls"])
 
 function approve(params: { mode?: string; action?: string; resource?: { value?: string } }) {
   const { mode, action, resource } = params ?? {}
   if (mode !== "careful" || action !== "bash") return { outcome: "defer" }
-  return READ_ONLY.test(`${resource?.value ?? ""} `)
+  return ALLOWED.has((resource?.value ?? "").trim())
     ? { outcome: "allow_once" }
     : { outcome: "defer" }
 }
@@ -212,14 +212,15 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 Native bundles compile to a Rust `cdylib` (`.so` on Linux, `.dylib` on macOS) speaking **Lockstep Native ABI v2** (`crates/hya-runtime-abi`). They have zero private hooks into Hya core and must never link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; all host access flows through `Arc<dyn HostRuntime>`.
 
-Every Hya release publishes a deterministic four-crate **ABI SDK** (`hya-proto`, `hya-tool`, `hya-provider`, `hya-runtime-abi`, plus `rust-toolchain.toml`, `Cargo.lock.abi`, and `abi-manifest.json`) matching the host's exact compiler and cross-boundary dependency features.
+The deterministic four-crate **ABI SDK** (`hya-proto`, `hya-tool`, `hya-provider`, `hya-runtime-abi`, plus `rust-toolchain.toml`, `Cargo.lock.abi`, and `abi-manifest.json`) matches the host's exact compiler and cross-boundary dependency features. ABI-changing host releases and independent `abi-v<abi_version>` releases publish `hya-abi-sdk-<abi_id>-<target>.tar.gz` alongside `abi-manifest-<target>.json`. Host releases with an unchanged ABI still publish the manifest, and the existing SDK remains compatible.
 
 1. **Inspect your target Hya host ABI:**
    ```sh
    hya abi info --json
-   # -> { "hya_version", "target", "rustc", "abi_version": 2, "abi_digest", "abi_id" }
+   # Fields: "hya_version", "target", "rustc", "abi_version" (2),
+   #         "abi_semver", "abi_contract_digest", "abi_digest", "abi_id"
    ```
-2. **Download the matching ABI SDK** from the Hya GitHub Release (`hya-abi-sdk-<abi_id>-<target>.tar.gz` and `abi-manifest-<target>.json`), or generate one from a local Hya checkout:
+2. **Download the ABI SDK** from the release whose SDK archive matches the host's `abi_id` and target, or generate it from a matching local Hya checkout:
    ```sh
    cargo run --locked -p xtask -- package-abi-sdk --out dist-sdk
    ```
@@ -286,7 +287,7 @@ Hya v2 accepts **`schema_version: 2` only** (upgrade v1 manifests with `hya-migr
 | `default_agent` | Optional ID of a non-private `role: main` agent in this bundle that becomes the default primary agent when enabled. |
 | `tool_plane` | Optional (`internal_public` default, or `full`). `full` is granted only to bundles with verified `official` Sigstore provenance. |
 | `runtime` | Optional runtime declaration `{ kind: static \| js \| native, mode?, entry?, command?, timeout_ms?, abi_version?, crate_dir?, library?, capabilities? }`. |
-| `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` run in an isolated `0o700` copy with bounded output capture during `verify` and `install` (only *after* confirmation unless `-y` is passed). |
+| `check` | Optional `{ command: [...], timeout_secs?: 1..600 }`. `hya bundle verify <dir>` runs the command in that directory without confirmation. `hya bundle verify <archive.hyabundle>` runs it in an isolated `0o700` staged copy without confirmation. `hya bundle install` runs it in an isolated `0o700` staged copy after confirmation, or skips the prompt with `-y`. All three bound output capture. |
 | `resources` | Optional `{ tools: [...], skills: [...], commands: [...], mcp: [...], hooks: [...] }` (`{ id, path, aliases?, overrides? }`). See **[Descriptor Schemas](hyabundle-spec.md#4-standardized-descriptor-file-schemas)**. |
 | `assets` | Optional list of runtime data files (`[{ id, path }]`), including JSON schemas, TUI sources, Workflow sources (`workflows/<id>.hya.md`), and channel templates (`channels/<id>.yaml`). *(Legacy top-level `workflow:` and `channels:` keys are rejected.)* |
 | `agents` | Optional list of standalone Markdown agent references (`{ path: "agents/<id>.md" }`) or inline Agent definitions (`id`, `role: main \| subagent`, `description?`, `prompt?`, `model_policy?`, `resource_view?`, `advertise?`, `handoff?: model \| deterministic`, `private?`, `can_spawn?`, `hook_refs?`). |
@@ -423,7 +424,7 @@ hya bundle install --profile default --registry "file://$PWD/hya-mirror" -y
 
 ### 3.5 Importing Claude Code plugins (`--claude`)
 
-Convert and install a local Claude Code plugin folder (`plugin.json` or `.claude-plugin/plugin.json`) or marketplace entry directly as a native Hya bundle:
+Convert and install a local Claude Code plugin folder (`plugin.json` or `.claude-plugin/plugin.json`) or marketplace entry as a Hya JS bundle (`runtime.kind: js`, `mode: claude`):
 
 ```sh
 hya bundle install --claude ./my-claude-plugin
@@ -431,7 +432,7 @@ hya bundle install --claude './marketplace#code-review'
 hya bundle install --scope project --claude ./my-claude-plugin
 ```
 
-Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart`/`SessionEnd`, `SubagentStart` → `hya/multi-agent:spawn`). Unsupported Claude hook events fail import explicitly.
+Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks. It maps `PreToolUse` to `tool.execute.before`, `PostToolUse` to `tool.execute.after`, `PreCompact` to `compaction.before`, `SessionStart` to `session.start`, and `SessionEnd` to `session.end`. For other events, add an explicit top-level `hook_aliases` entry in `hooks/hooks.json`, such as `"hook_aliases": { "SubagentStart": "hya/multi-agent:spawn" }`. Import fails for events without a mapping.
 
 ### 3.6 Managing, upgrading & selecting installed bundles
 

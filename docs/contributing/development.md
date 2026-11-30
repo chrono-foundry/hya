@@ -39,6 +39,8 @@ cargo build-core
 ./target/debug/hya --bundles workflow,tui,provider-openai
 ```
 
+CI runs `cargo run -p xtask -- check-abi` to check the Native ABI v2 contract against `abi-contract.lock`. For an intentional contract change, advance the ABI version and run `cargo run -p xtask -- update-abi-lock`, then commit the refreshed lockfile. See the [release guide](release.md#1-where-versions-live).
+
 If your local branch changes the Native ABI v2 digest, generate a matching four-crate ABI SDK archive and build your native bundle against it in the bundle repository:
 
 ```sh
