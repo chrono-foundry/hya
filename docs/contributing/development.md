@@ -90,7 +90,7 @@ Hya ships 17 first-party native ABI v2 `cdylib` bundles plus 4 static/TUI-only b
 | Cargo alias `cargo build-core` | `cargo build -p hya-backend --bin hya` (defined in `.cargo/config.toml`; leaves `cargo build-hya` untouched). |
 | Script `./scripts/hya-build` | Python 3 stdlib executable: `[BUNDLES...] [--bare \| --all \| --bundles <SPEC>] [--release \| --profile <NAME>] [--dry-run] [--print-env] [--run -- <HYA_ARGS...>]`. Dynamically reads `bundles/builtin/*/bundle.yaml` and `native/Cargo.toml`. |
 | Global flag `--bundles <SPEC>` | Supported across all `hya` commands and daemon auto-start. Grammar, presets (`static`, `presets`, `tui`, `providers`), negation (`-<name>`), prerequisite closure, and precedence are specified in **[CLI Reference](../reference/cli.md#global-options)**. |
-| `HYA_BUILTIN_BUNDLES` | Same `<SPEC>` grammar as `--bundles`. Precedence: `--bare` / `--bundles` > `HYA_BUILTIN_BUNDLES` > `config.yaml` `bundles.builtin`. |
+| `HYA_BUILTIN_BUNDLES` | Same `<SPEC>` grammar as `--bundles`. Precedence: `--bare` / `--bundles` > `HYA_BUILTIN_BUNDLES` > `config.toml` `bundles.builtin`. |
 | `HYA_PREBUILT_BUNDLES_DIR` | `:`-separated directories searched after fresh local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and before staged `.hyabundle` packages. Subject to lockstep `abi_digest_v2()` verification. |
 | `HYA_DEV_SKIP_MISSING_BUNDLES` | `1` or `true` (non-installed Cargo dev layouts only; ignored in `<prefix>/bin/`). Skips `AbiError::DisabledOrMissing` per engine native bundle with a `WARN` log. |
 

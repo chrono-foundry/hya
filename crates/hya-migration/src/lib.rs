@@ -1,4 +1,4 @@
-//! Standalone v1-to-v2 migration library for `hya` (ADR-0039).
+//! Standalone offline migration library for `hya`.
 //!
 //! Covers offline inspection (`check`), atomic SHA-256-backed migration (`run`),
 //! and SHA-256-verified byte-exact restoration (`rollback`) for:
@@ -14,6 +14,7 @@ pub mod config_v1_to_v2;
 pub mod db_v1_to_v2;
 pub mod error;
 pub mod tui_v1_to_v2;
+mod v3;
 
 use std::path::{Path, PathBuf};
 
@@ -28,13 +29,13 @@ use crate::bundle_v1_to_v2::{
     plan_bundles_migration,
 };
 use crate::config_v1_to_v2::{
-    ConfigCheckReport, ConfigCheckStatus, ConfigMigrationReport, apply_config_plan, check_config,
+    ConfigCheckReport, ConfigCheckStatus, ConfigMigrationReport, check_config,
     plan_config_migration,
 };
 use crate::db_v1_to_v2::{DbCheckReport, DbCheckStatus, DbMigrationReport, check_db, migrate_db};
 use crate::error::Result;
 use crate::tui_v1_to_v2::{
-    TuiCheckReport, TuiMigrationReport, apply_tui_plan, check_tui, plan_tui_migration,
+    TuiCheckReport, TuiCheckStatus, TuiMigrationReport, check_tui, plan_tui_migration,
 };
 
 /// Paths inspected and migrated by `hya-migration`.
@@ -48,6 +49,14 @@ pub struct MigrationTargets {
     pub tui_toml: PathBuf,
     /// Path to `tui.json` (holds saved `paneLayout`, `extensionEnabled`, etc.).
     pub tui_json: PathBuf,
+    /// Directory containing legacy per-provider YAML credentials.
+    pub auth_dir: PathBuf,
+    /// Destination unified credential store.
+    pub auth_json: PathBuf,
+    /// Destination machine-written TUI state.
+    pub tui_state: PathBuf,
+    /// Legacy model cache database.
+    pub model_cache_db: PathBuf,
     /// Path to `registry.sqlite3`.
     pub registry: PathBuf,
     /// User/project bundle directories (e.g. `.hya/bundles/`).
@@ -91,6 +100,15 @@ impl MigrationTargets {
             config,
             tui_toml,
             tui_json,
+            auth_dir: config_dir.join("auth"),
+            auth_json: data_dir.join("auth.json"),
+            tui_state: std::env::var_os("HYA_TUI_STATE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("tui-state.json")),
+            model_cache_db: hya_paths::cache_dir()
+                .unwrap_or_else(|| PathBuf::from(".cache/hya"))
+                .join("model_cache.db"),
             registry,
             bundles_dirs,
         }
@@ -100,7 +118,7 @@ impl MigrationTargets {
 /// Combined read-only report produced by [`check_all`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReport {
-    /// Whether any inspected artifact still needs v1-to-v2 migration.
+    /// Whether any inspected artifact still needs migration.
     pub needs_migration: bool,
     /// `sessions.db` inspection.
     pub db: DbCheckReport,
@@ -110,6 +128,8 @@ pub struct CheckReport {
     pub tui: TuiCheckReport,
     /// `registry.sqlite3` and `.hya/bundles/` inspection.
     pub bundles: BundlesCheckReport,
+    /// Files the config v3 transition would write or remove.
+    pub v3_files: Vec<BackupTarget>,
 }
 
 /// Options controlling [`run_migration`].
@@ -142,19 +162,55 @@ pub struct RunReport {
     pub tui: TuiMigrationReport,
     /// `.hya/bundles/` and `registry.sqlite3` migration result.
     pub bundles: BundlesMigrationReport,
+    /// Files written or removed for config v3, or planned on dry-run.
+    pub v3_files: Vec<BackupTarget>,
 }
 
 /// Inspect all configured artifacts without modifying any file on disk.
 pub async fn check_all(targets: &MigrationTargets) -> Result<CheckReport> {
     let db = check_db(&targets.db).await?;
-    let config = check_config(&targets.config)?;
-    let tui = check_tui(&targets.tui_toml, &targets.tui_json)?;
+    let mut config = check_config(&targets.config)?;
+    let mut tui = check_tui(&targets.tui_toml, &targets.tui_json)?;
+    let plan = plan_v3(targets)?;
+    let v3_files = plan.backup_targets();
+    let config_toml = targets.config.with_file_name("config.toml");
+    if v3_files
+        .iter()
+        .any(|target| target.kind == ArtifactKind::ConfigToml)
+    {
+        config.status = ConfigCheckStatus::NeedsMigration;
+        config
+            .reasons
+            .push("move legacy configuration into config.toml (schema 3)".into());
+    } else if config_toml
+        .try_exists()
+        .map_err(|e| error::MigrationError::io(&config_toml, "inspect config.toml", e))?
+    {
+        hya_app::config::validate_base_config(&config_toml).map_err(|_| {
+            error::MigrationError::InvalidArtifact {
+                path: config_toml.clone(),
+                detail: "configuration does not match the v3 schema".into(),
+            }
+        })?;
+        config.path = config_toml;
+        config.status = ConfigCheckStatus::UpToDate;
+        config.schema_version = Some(3);
+    }
+    if v3_files
+        .iter()
+        .any(|target| target.kind == ArtifactKind::TuiJson)
+    {
+        tui.tui_json_status = TuiCheckStatus::NeedsMigration;
+        tui.tui_json_reasons
+            .push("split declarative preferences and machine-written TUI state".into());
+    }
     let bundles = check_bundles(&targets.registry, &targets.bundles_dirs).await?;
 
     let needs_migration = db.status == DbCheckStatus::NeedsMigration
         || config.status == ConfigCheckStatus::NeedsMigration
         || tui.needs_migration()
-        || bundles.needs_migration();
+        || bundles.needs_migration()
+        || !v3_files.is_empty();
 
     Ok(CheckReport {
         needs_migration,
@@ -162,18 +218,25 @@ pub async fn check_all(targets: &MigrationTargets) -> Result<CheckReport> {
         config,
         tui,
         bundles,
+        v3_files,
     })
 }
 
-/// Execute v1-to-v2 migration across all configured targets.
+fn plan_v3(targets: &MigrationTargets) -> Result<v3::Plan> {
+    let config = plan_config_migration(&targets.config)?;
+    let tui = plan_tui_migration(&targets.tui_toml, &targets.tui_json)?;
+    v3::Plan::build(targets, &config, &tui)
+}
+
+/// Execute offline migration across all configured targets.
 ///
 /// Before modifying any file (when `dry_run` is `false`), writes a complete
 /// SHA-256 backup snapshot and `manifest.json` so [`rollback`] can restore
 /// every byte-exact original.
 pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> Result<RunReport> {
     let db_check = check_db(&targets.db).await?;
-    let config_plan = plan_config_migration(&targets.config)?;
-    let tui_plan = plan_tui_migration(&targets.tui_toml, &targets.tui_json)?;
+    let plan = plan_v3(targets)?;
+    let v3_files = plan.backup_targets();
     let bundles_plan = plan_bundles_migration(&targets.registry, &targets.bundles_dirs).await?;
 
     let mut backup_targets = Vec::new();
@@ -183,8 +246,7 @@ pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> 
             kind: ArtifactKind::SqliteDb,
         });
     }
-    backup_targets.extend(config_plan.backup_targets());
-    backup_targets.extend(tui_plan.backup_targets());
+    backup_targets.extend(v3_files.iter().cloned());
     backup_targets.extend(bundles_plan.backup_targets());
 
     let (backup_dir, backup_manifest) = if !options.dry_run && !backup_targets.is_empty() {
@@ -198,10 +260,41 @@ pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> 
         (None, None)
     };
 
-    let db = migrate_db(&targets.db, options.dry_run).await?;
-    let config = apply_config_plan(&config_plan, options.dry_run)?;
-    let tui = apply_tui_plan(&tui_plan, options.dry_run)?;
-    let bundles = apply_bundles_plan(&bundles_plan, options.dry_run).await?;
+    let apply = async {
+        let db = migrate_db(&targets.db, options.dry_run).await?;
+        let bundles = apply_bundles_plan(&bundles_plan, options.dry_run).await?;
+        if !options.dry_run {
+            plan.apply()?;
+        }
+        Ok((db, bundles))
+    };
+    let (db, bundles) = match apply.await {
+        Ok(reports) => reports,
+        Err(apply) => {
+            if let Some(backup) = &backup_dir
+                && let Err(rollback) = rollback_from_backup(backup)
+            {
+                return Err(error::MigrationError::Recovery {
+                    backup: backup.clone(),
+                    apply: Box::new(apply),
+                    rollback: Box::new(rollback),
+                });
+            }
+            return Err(apply);
+        }
+    };
+    let applied = |kind| !options.dry_run && v3_files.iter().any(|file| file.kind == kind);
+    let config = ConfigMigrationReport {
+        path: targets.config.with_file_name("config.toml"),
+        migrated: applied(ArtifactKind::ConfigToml),
+        bundle_configs_written: Vec::new(),
+        notes: Vec::new(),
+    };
+    let tui = TuiMigrationReport {
+        tui_toml_migrated: applied(ArtifactKind::TuiToml),
+        tui_json_migrated: applied(ArtifactKind::TuiStateJson),
+        notes: Vec::new(),
+    };
 
     Ok(RunReport {
         dry_run: options.dry_run,
@@ -211,6 +304,7 @@ pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> 
         config,
         tui,
         bundles,
+        v3_files,
     })
 }
 
@@ -227,8 +321,7 @@ fn default_backup_dir(config_path: &Path) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(default_config_dir);
     let ts = hya_proto::now_millis();
-    base.join("migration-backups")
-        .join(format!("v1-to-v2-{ts}"))
+    base.join("migration-backups").join(format!("offline-{ts}"))
 }
 
 fn default_config_dir() -> PathBuf {

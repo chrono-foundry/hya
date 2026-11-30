@@ -55,7 +55,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-plugin-claude`** | Claude Code plugin importer (`--claude`) and runtime hook adapter (`adapter/`). |
 | **`hya-core`** | The three-primitive `kernel` loop (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, plus built-in `skill`), kernel prompt builder, and 80% `Rewrite` trigger. Loads and links no bundle (ADR-0040). |
 | **`hya-engine`** | Slimmed single-agent `SessionEngine` + extension host adapters (`TurnBinding`, `CatalogScope` overlays, one `HookChain` per point, `RuntimeRegistry`, `NativeService`/`NativeHook`/`ProjectionReducer` wiring, and one kernel harness for all profiles). Depends on no bundle crate; the `resource_view.deny` rule reads the known-bundle set `hya-app` hands it. |
-| **`hya-app`** | Runtime composition: `config.yaml` (`schema_version: 2`) & per-bundle `config.yml`, OAuth/provider loading, core `code_mode` adapter (`packages/hya-code-mode`), `HostRuntime` implementation, project bundle/plugin watchers, and `HyaRuntime` shutdown orchestration. |
+| **`hya-app`** | Runtime composition: Config v3 (`config.toml`, `models.toml`, profiles, and per-bundle TOML), OAuth/provider loading, core `code_mode` adapter (`packages/hya-code-mode`), `HostRuntime` implementation, project bundle/plugin watchers, and `HyaRuntime` shutdown orchestration. |
 | **`hya-server`** | Single-port `/v2` Axum HTTP/SSE/WS router + `V2Grpc` (`BundleApi` mounting native + JS handlers), Host allowlist guard, ephemeral session reaper, and `relay_host` connector. |
 | **`hya-sdk`** | Typed Rust `/v2` HTTP + SSE client (`Sdk`, `Client`) and `SessionMirror` transcript + `extensions` reducer. |
 | **`hya-migration`** | Standalone offline v1-to-v2 migration & SHA-256 rollback CLI (`bin/hya-migration`) for `sessions.db`, `config.yaml`, `tui.toml`, `tui.json`, `.hya/bundles/`, and `registry.sqlite3` (see **[Migrating v1 to v2](../guide/migration-v1-to-v2.md)**). |
@@ -115,7 +115,7 @@ flowchart BT
 | `hya bundle …` (pack, verify, install, remove, list), package writing, or what the server's bundle management routes do | `crates/hya-bundle-tooling` |
 | `*.hya.md` Workflow syntax or DAG compilation | `bundles/builtin/workflow/native/core` (`src/compile/`) |
 | Single-agent turn loops or extension host wiring | `crates/hya-engine` |
-| `config.yaml` v2 loading, per-bundle `config.yml`, OAuth, or Project catalog refresh | `crates/hya-app` |
+| Config v3 loading, per-bundle TOML, OAuth, or Project catalog refresh | `crates/hya-app` |
 | CLI flags (`--bare`, `--pure`), daemon start/stop, or bare `hya` process launch | `crates/hya-backend` |
 | TUI core shell, slash commands, keybindings, or `tui.toml` | `packages/hya-tui` (and built-in TUI bundles under `bundles/builtin/*/tui/`) |
 | Browser WebUI host or PTY test runner | `packages/hya-tui-web` |

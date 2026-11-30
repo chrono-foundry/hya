@@ -32,7 +32,7 @@ The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-a
 - **Deterministic handles:** Minted on the team-root log as `main/<type>-<operator>` (e.g. `main/hya-scout-suzuran`).
 - **Transactional epoch fencing (`bundle_claim` / `ActorClaim`):** Every durable write by a subagent checks its fenced lease in SQLite's generic `bundle_claim` table (via `HostBundleStorage`). A stale or superseded worker can never commit late tool results or consume mail meant for its replacement.
 - **Zero-cost sleep & Handoff revival:** On `report`, Hya checks that the subagent has no unread mail and no still-running children, summarizes its episode into a state-only **Handoff** (`model` summarizer or `deterministic` projection summary), refunds its concurrency/capacity lease, and archives it. Later downward mail on its `#DM` revives the same handle and session with `system prompt + handoff(n) + new DM` instead of replaying a huge stale transcript.
-- **Concurrency & runaway budgets:** Bounds concurrent streaming members (`max_concurrency`), live team members (`per_run_budget`), total team turns (`per_team_turn_budget`), and total mail events (`per_team_message_budget`), configured in `~/.config/hya/bundles/hya%2Fmulti-agent/config.yml`.
+- **Concurrency & runaway budgets:** Bounds concurrent streaming members (`max_concurrency`), live team members (`per_run_budget`), total team turns (`per_team_turn_budget`), and total mail events (`per_team_message_budget`), configured in `~/.config/hya/bundles/hya/multi-agent.toml`.
 
 ---
 

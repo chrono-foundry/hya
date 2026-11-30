@@ -226,9 +226,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 ```
 
-### User-owned Bundle configuration (`config.yml`)
+### User-owned Bundle configuration (`config.toml`)
 
-Never hardcode API keys inside a bundle! Users configure an installed bundle in `~/.config/hya/bundles/<percent-encoded-id>/config.yml` (or `.hya/bundles/<dir>/config.yml` for `--project` installs). Your bundle process and MCP servers receive that path automatically via `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` (or `${BUNDLE_CONFIG_FILE}` in argv).
+Never hardcode API keys inside a bundle! Users configure an installed bundle in `~/.config/hya/bundles/<namespace>/<name>.toml` (or `.hya/bundles/<dir>/config.toml` for `--project` installs). Your bundle process and MCP servers receive that path automatically via `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` (or `${BUNDLE_CONFIG_FILE}` in argv).
 
 ---
 

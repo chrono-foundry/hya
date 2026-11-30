@@ -47,47 +47,77 @@ Add `--browser` if you want Hya to open the login URL in your default browser au
 
 ---
 
-## Option 3: Configure `~/.config/hya/config.yaml`
+## Configure providers in `models.toml`
 
-Prefer keeping your setup in a config file you can back up in dotfiles? Edit `~/.config/hya/config.yaml`:
+Put provider declarations beside the active `config.toml`, or set a path
+through `models_file` or `HYA_MODELS_CONFIG`. For example, with Ollama running
+locally, save this as `models.toml` and run `hya models ollama`.
 
-```yaml
-default_model: anthropic/claude-sonnet-4-6
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/models.json
+schema_version = 1
 
-providers:
-  anthropic:
-    kind: anthropic
-    base_url: https://api.anthropic.com/v1
-    api_key: "{env:ANTHROPIC_API_KEY}"
-    models:
-      - claude-sonnet-4-6
-      - claude-opus-4-6
-
-  local:
-    kind: openai
-    base_url: http://127.0.0.1:11434/v1
-    models:
-      - id: qwen3-coder
-        limit:
-          context: 65536
-          output: 8192
+[providers.ollama]
 ```
 
-Notice `"{env:ANTHROPIC_API_KEY}"`—that tells Hya to read the key from your environment variable so you never commit secrets to Git. Even better, you can leave `api_key` out of `config.yaml` completely and save the key separately in `~/.local/share/hya/auth/<provider>.yaml` (`0600` permissions) by running:
+These provider IDs supply preset defaults. Set `kind`, `base_url` or
+`api_key` to override the corresponding defaults where applicable.
 
-```sh
-hya login anthropic "$ANTHROPIC_API_KEY"
+| Preset ID | Kind | Default base URL | Key environment fallback |
+| --- | --- | --- | --- |
+| `anthropic` | `anthropic` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
+| `openai` | `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `google` | `google` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY`, then `GOOGLE_API_KEY` |
+| `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `grok` | `openai` | `https://api.x.ai/v1` | `XAI_API_KEY` |
+| `ollama` | `openai` | `http://127.0.0.1:11434/v1` | — |
+| `lmstudio` | `openai` | `http://127.0.0.1:1234/v1` | — |
+
+Save a static token with `hya login <provider> <token>` or use `/key`.
+Saved API keys and OAuth credentials live in data-root `auth.json`
+(normally `$XDG_DATA_HOME/hya/auth.json`, mode `0600` on Unix) and take
+precedence over `api_key`. A configured key can be a literal,
+`"{env:VAR}"`, or `"{file:/path/to/key}"`.
+
+### How Hya builds the model catalog
+
+1. The embedded models.dev snapshot supplies baseline model metadata. With
+   `catalog.models_dev = true`, the remote registry refresh uses the
+   cache-root `models-registry.json` and `catalog.refresh_ttl_hours`.
+2. Provider discovery contributes model IDs and metadata. Hya caches it in
+   `models-discovered/<provider>.json` under the cache root. Set
+   `catalog.discover_local = false` to disable automatic local discovery.
+3. Explicit `models.toml` entries override fields on matching models and can
+   add IDs. Provider `include` and `exclude` globs filter the resulting list.
+   An explicit `cost` sets input, output, and optional cache pricing in USD
+   per million tokens.
+4. `[roles]` and `[categories]` in `config.toml` select ordered candidates
+   from the resulting routes.
+
+Opening `/model` without arguments refreshes the model list from the
+attached backend, which reloads the active model declarations and cached
+catalog. Edits to `models.toml` can appear without restarting `hya serve`.
+Use `hya models --refresh` to request fresh discovery.
+
+### Compatibility for Chat Completions gateways
+
+A provider `compat` table can adjust request fields for an OpenAI-compatible
+endpoint. For a gateway that requires DeepSeek-style reasoning replay, add
+the following to an existing `[providers.gateway]` declaration.
+
+```toml
+[providers.gateway.compat]
+reasoning_field = "reasoning_content"
+require_reasoning_replay = true
 ```
 
-Saved keys from `hya login` or `/key` always take priority over `api_key` in `config.yaml`.
-
-> **Note:** If Hya's background server is already running when you edit `config.yaml` by hand in a text editor, run `hya serve restart` (or open `/key` and press `r`) so the server picks up your changes.
-
----
+A model-level `compat` table can override provider defaults. See the
+[configuration reference](../reference/configuration.md#provider-and-model-declarations-modelstoml)
+for all fields.
 
 ## Where provider kinds come from
 
-Every `kind` a provider uses is registered when Hya starts. The core always registers `openai` (aliases `openai-compatible` and `openai-completion`). Every other kind, with its OAuth login and its model-list adapter, lives in a provider bundle under `bundles/builtin/`, a native library that Hya loads at startup when the built-in bundle selection (`bundles.builtin` in `config.yaml`) enables it:
+Every `kind` a provider uses is registered when Hya starts. The core always registers `openai` (aliases `openai-compatible` and `openai-completion`). Every other kind, with its OAuth login and its model-list adapter, lives in a provider bundle under `bundles/builtin/`, a native library that Hya loads at startup when the built-in bundle selection (`bundles.builtin` in `config.toml`) enables it:
 
 | Bundle id | Kinds | OAuth type |
 | --- | --- | --- |
@@ -96,20 +126,23 @@ Every `kind` a provider uses is registered when Hya starts. The core always regi
 | `hya/provider-openai` | `openai-response`, `openai-codex` | `openai-codex` |
 | `hya/provider-grok` | `grok-build` | `grok-build` |
 
-`profile: full` (the default) enables them all. `hya --bare` and `profile: bare` enable none, so only `openai` (and the offline `hya/offline` model) routes; list an id under `enable` to add its kinds back:
+`profile = "full"` (the default) enables them all. `hya --bare` and `profile = "bare"` enable none, so only `openai` (and the offline `hya/offline` model) routes; list an id under `enable` to add its kinds back:
 
-```yaml
-bundles:
-  builtin:
-    profile: bare
-    enable: [hya/provider-anthropic]
+```toml
+[bundles.builtin]
+profile = "bare"
+enable = ["hya/provider-anthropic"]
 ```
 
-`hya --bare` replaces the whole selection, `enable` included, so it never loads a provider bundle. `hya-migration run` keeps a 0.51 `profile: bare` config working: it adds the provider bundle of every moved kind the config's providers or models use to `enable`. A newly enabled provider bundle applies on the next start. Saved credentials (`auth/<id>.yaml`) are read as before; an OAuth credential refreshes through the flow of the bundle that registers its OAuth type.
+The `hya --bare` flag replaces the whole built-in selection, including
+`enable`. Changes to the enabled provider bundles apply on the next start.
+Saved OAuth credentials refresh through the bundle that registers their type.
 
 ### Unsupported providers
 
-A provider is unsupported when its `kind`, or the `kind` of one of its `models:` entries, is not registered, or when its saved OAuth credential has an OAuth type no registered kind provides. That happens when its provider bundle is disabled or its library is missing from the install. An unsupported provider gets no route and no models, but every other provider still works. Startup prints the reason on stderr and names the provider bundles that did not load, for example:
+A provider is unsupported when its `kind` is unregistered or its saved OAuth
+credential has an unsupported type. An unregistered per-model `kind` skips
+the affected model while other servable models can still route. That happens when its provider bundle is disabled or its library is missing from the install. An unsupported provider gets no route and no models, but every other provider still works. Startup prints the reason on stderr and names the provider bundles that did not load, for example:
 
 ```text
 hya: provider claude: kind `anthropic` is not provided by any enabled bundle (enabled kinds: openai, openai-compatible, openai-completion; provider bundles not loaded: hya/provider-anthropic (disabled), hya/provider-google (disabled), hya/provider-openai (disabled), hya/provider-grok (disabled))
@@ -136,20 +169,20 @@ You can also pass a one-time thinking suffix anywhere a model name is accepted, 
 
 ---
 
-## Automatic failover with Categories
+## Automatic failover with model roles
 
-If a provider hits a rate limit (`429`) or goes down (`5xx`), **Categories** let Hya fall back to a backup model automatically when starting a turn or helper agent. Define them in `config.yaml`:
+Define an ordered list of candidates in `config.toml` to let Hya select a
+working route and fall back when an eligible provider error occurs. For
+example, with both providers configured, pin the main agent to `@smart`.
 
-```yaml
-categories:
-  smart:
-    - anthropic/claude-opus-4-6
-    - openai/gpt-5
-  fast:
-    - anthropic/claude-haiku-4-5
-    - google/gemini-2.5-flash
+```toml
+[roles]
+smart = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
+
+[agents.hya-main]
+model = "@smart"
 ```
 
-Agents and Bundles can ask for the `fast` category instead of hardcoding a single vendor, and Hya picks the first working candidate on your list.
-
-For every provider and model field, see **[Configuration Reference](../reference/configuration.md)**.
+Existing `[categories]` entries also supply candidates. A role with the same
+name takes precedence. See the [configuration reference](../reference/configuration.md)
+for role aliases, model fields, and retry settings.

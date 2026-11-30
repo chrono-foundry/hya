@@ -13,10 +13,11 @@
 | **Headless runs** | `hya exec`, `hya -p` (`--prompt`), `hya loop` |
 | **Background server** | `hya serve`, `hya serve start\|status\|stop\|restart` |
 | **Remote relay** | `hya proxy`, `hya bridge`, `hya relay doctor`, `hya serve relay connect\|disconnect\|status\|link\|rotate` |
+| **Configuration** | `hya config schema\|validate\|show\|paths`, `hya profile list\|show` |
 | **Providers & auth** | `hya provider add\|list\|remove\|logout`, `hya login`, `hya oauth login\|status`, `hya models` |
 | **Sessions** | `hya sessions`, `hya sessions archive\|unarchive`, `hya tail-session` |
 | **Agents, Bundles & Workflows** | `hya agent list`, `hya bundle ...`, `hya workflow ...` |
-| **Offline v1 → v2 Migration** | `hya-migration check`, `hya-migration run [--dry-run] [--backup-dir <DIR>]`, `hya-migration rollback --backup <DIR>` |
+| **Offline Migration (v1/v2 → v3)** | `hya-migration check`, `hya-migration run [--dry-run] [--backup-dir <DIR>]`, `hya-migration rollback --backup <DIR>` |
 | **Self-update** | `hya update`, `hya update version` |
 
 ---
@@ -32,6 +33,7 @@ hya [OPTIONS] [COMMAND]
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--config <PATH>` | `HYA_CONFIG` or the resolved `config.toml` | Use this base backend configuration, including for bundle command discovery and when starting a daemon. |
+| `--profile <NAME>` | `HYA_PROFILE`, configured `profile`, or `default` | Select a standalone profile beside the active base config. |
 | `--model <MODEL>` | Config `default_model` | Override the model for this run (`provider/model` or `provider/model#effort`). |
 | `--effort <LEVEL>` | Model/agent default | Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Cannot be combined with a `#` suffix in `--model`. |
 | `-p, --prompt <GOAL>` | — | Run headless **Goal mode** instead of opening the UI. |
@@ -194,18 +196,44 @@ Uses `~/.local/state/hya/sessions.db` unless `--db <PATH>` is given:
 
 ---
 
+## Configuration and profiles
+
+| Command | Output and behavior |
+| --- | --- |
+| `hya config schema [config\|models\|profile\|tui] [-o\|--output PATH]` | Emit the named Draft 2020-12 JSON Schema with a trailing newline. Defaults to `config` and writes to stdout unless given an output path. |
+| `hya config validate [--profile NAME] [--dir PATH] [--json]` | Check the base, profile ancestors, applicable registered Project files, active models declarations, and optional TUI TOML. Model checks run offline. The TUI check parses TOML and requires version 2 when declared. `--dir` selects the directory for Project lookup. JSON is `{"ok":true}` or `{"ok":false,"error":"…"}`. Failure exits nonzero. |
+| `hya config show [--effective] [--profile NAME] [--json]` | Print merged configuration as pretty JSON before credential resolution. `--effective` adds per-key source annotations in text. JSON contains `effective` and a `provenance` array of `{key: string[], sources: string[]}`. Concatenated permission rules report their sources in ascending precedence. Secret-bearing values are masked as `<redacted>`. Literal `{env:VAR}` references may be shown. |
+| `hya config paths [--profile NAME] [--json]` | Print resolved paths and active profile. Unavailable values are `null` in JSON and omitted in text. |
+| `hya profile list` | List standalone profiles in name order, one per line with an optional tab-separated description. |
+| `hya profile show <name>` | Print the profile path, inheritance chain, optional description, and merged profile overrides as JSON. Use `hya config show` for redacted output. |
+
+`config paths --json` returns `hya_home`, `config_dir`, `data_dir`,
+`state_dir`, `cache_dir`, `config_file`, `models_file`, `profiles_dir`,
+`active_profile`, `active_profile_file`, `auth_file`, `tui_config_file`,
+`tui_state_file`, `models_registry_cache`, `models_discovered_dir`, `db_file`,
+`project_root`, `project_config_file`, and `project_local_config_file`.
+
+```sh
+hya profile list
+hya --profile review config validate --dir "$PWD" --json
+hya config show --profile review --effective
+```
+
+The global `--config` and `--profile` flags work before or after subcommands.
+See [Configuration](configuration.md) for schemas and layer precedence.
+
 ## Provider, Auth & Model commands
 
 | Command | Description |
 | --- | --- |
-| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY>] [-y]` | Interactive or scripted wizard to add a provider and fetch its models (`hya providers` is an alias). `--protocol` takes a registered `kind` label (`openai`, `anthropic`, `google`, `openai-response`, …); the prompt lists every registered kind with its description. |
+| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY>] [-y]` | Interactive or scripted wizard to add a provider and write its declaration to the active models file and fetch its models (`hya providers` is an alias). `--protocol` takes a registered `kind` label (`openai`, `anthropic`, `google`, `openai-response`, …); the prompt lists every registered kind with its description. |
 | `hya provider list [--refresh]` | List configured providers, auth sources, and resolved models. |
-| `hya provider logout <ID>` | Delete the saved credential file `~/.config/hya/auth/<id>.yaml`. |
-| `hya provider remove <ID> [-y]` | Remove the provider from `config.toml`, delete its saved key, and clear cached models. |
-| `hya login <PROVIDER> <TOKEN>` | Save a static API token to `~/.config/hya/auth/<provider>.yaml` (`0600`). `<PROVIDER>` must be a safe single-segment provider ID (no path separators, `..`, leading `.`, whitespace, or control characters). |
+| `hya provider logout <ID>` | Remove the provider’s saved entry from data-root `auth.json`. |
+| `hya provider remove <ID> [-y]` | Remove the provider from the active models file, delete its saved credential, and clear cached models. |
+| `hya login <PROVIDER> <TOKEN>` | Save a static API token in data-root `auth.json` (`0600`). `<PROVIDER>` must be a safe single-segment provider ID (no path separators, `..`, leading `.`, whitespace, or control characters). |
 | `hya oauth login --provider <ID> --type <TYPE> [--browser\|--no-browser] [--loopback]` | Sign in via subscription OAuth (honors global `--bare` and `--pure`). `--type` is the registered OAuth type (`openai-codex`, `grok-build`; passing an unknown type lists registered `--type` values and any unavailable provider bundles). Each flow picks its defaults: `openai-codex` runs a device-code flow that prints the URL, and `--loopback` switches it to a cancellable async `localhost:1455` PKCE callback that opens the browser; `grok-build` opens the browser and rejects `--loopback`. `--browser` / `--no-browser` override the browser default. |
 | `hya oauth status [<PROVIDER>]` | Show non-secret OAuth status and token expiry. |
-| `hya models [<PROVIDER>] [--verbose] [--refresh]` | List resolved `provider/model` entries (honors global `--bare` and `--pure`; `--refresh` updates the remote model cache locally when `--bare`/`--pure` are set, or through the running daemon otherwise; `--verbose` prints JSON metadata lines). |
+| `hya models [<PROVIDER>] [--verbose] [--refresh]` | List `provider/model` entries from the resolved catalog (honors global `--bare` and `--pure`; `--refresh` updates the remote model cache locally when `--bare`/`--pure` are set, or through the running daemon otherwise; `--verbose` prints JSON metadata lines). |
 | `hya agent list` | List built-in selectable agents and their roles. |
 
 ---
@@ -227,7 +255,7 @@ Uses `~/.local/state/hya/sessions.db` unless `--db <PATH>` is given:
 
 Contributed by the built-in ABI v2 native bundle `hya/workflow` (`bundles/builtin/workflow/`, `cli:` in its `bundle.yaml`); each subcommand calls one of the bundle's `cli_*` endpoints and prints its reply. Under `--bare`, or with `hya/workflow` disabled in `config.toml`, there is no `workflow` command: `hya` reports `unrecognized subcommand 'workflow'` and exits `2`.
 
-`list` and `info` (`database: read`) only read `--db`: they never take its lock or go through its server; an existing database is opened read-only to find the working directory's Project, and `hya` invokes `hya/workflow`'s handler directly without starting `SessionEngine`, native services, provider libraries, or the `code-mode` subprocess, while honoring `config.toml` `bundles.builtin`. User-tier workflows are discovered from `$HYA_CONFIG_HOME/workflows`, else `$XDG_CONFIG_HOME/hya/workflows`, else `~/.config/hya/workflows`. Installed bundles that cannot be read and project bundles that fail to load are printed as `warning: …` lines on stderr. `use`, `run`, and `state` (`database: true`) hold the database lock or go through the server that owns `--db`; a routed `run` forwards `--revision` to the server and exits `75` with `--pure` or `--yolo`.
+`list` and `info` (`database: read`) only read `--db`: they never take its lock or go through its server; an existing database is opened read-only to find the working directory's Project, and `hya` invokes `hya/workflow`'s handler directly without starting `SessionEngine`, native services, provider libraries, or the `code-mode` subprocess, while honoring `config.toml` `bundles.builtin`. User-tier Workflows use the resolved config root, including the Workflow-only fallback described in [Environment Variables & File Paths](env-and-paths.md). Installed bundles that cannot be read and project bundles that fail to load are printed as `warning: …` lines on stderr. `use`, `run`, and `state` (`database: true`) hold the database lock or go through the server that owns `--db`; a routed `run` forwards `--revision` to the server and exits `75` with `--pure` or `--yolo`.
 
 ```sh
 hya workflow list [--json]
@@ -271,10 +299,10 @@ Manage `.hyabundle` packages in `--user` scope (default, `~/.local/share/hya/bun
 
 ## Offline Migration (`hya-migration`)
 
-The standalone `hya-migration` binary (shipped alongside `bin/hya`) upgrades v1 SQLite databases (`sessions.db`), `config.toml`, `tui.toml`/`tui.json`, `.hya/bundles/`, and `registry.sqlite3` to Hya v2 with automatic SHA-256 backup snapshots and verified rollback. See **[Migrating from Hya v1 to v2](../guide/migration-v1-to-v2.md)** for full target flags, backup manifest format, and mapping tables.
+The standalone `hya-migration` binary (shipped alongside `bin/hya`) performs offline v1 → v2 and Config v2 → v3 upgrades (or a single-run v1 → v2 → v3 upgrade) with automatic SHA-256 backup snapshots and byte-exact verified rollback. It covers `sessions.db`, `config.yaml` + per-bundle `bundles/<percent-encoded>/config.yml` → `config.toml` (v3) + `models.toml` (v1), `auth/*.yaml` → `$XDG_DATA_HOME/hya/auth.json` (`0600`), `tui.toml`/`tui.json` → `tui.toml` (v2) + `$XDG_STATE_HOME/hya/tui-state.json`, legacy `model_cache.db` retirement, `.hya/bundles/`, and `registry.sqlite3`. See **[Migrating from Config v2 to v3](../guide/migration-v2-to-v3.md)** and **[Migrating from Hya v1 to v2](../guide/migration-v1-to-v2.md)** for full mapping tables and backup manifest details.
 
 ```sh
-hya-migration [--json] check [--db <PATH>] [--config <PATH>] [--tui-toml <PATH>] [--tui-json <PATH>] [--registry <PATH>] [--bundles-dir <DIR>]...
+hya-migration [--json] check [--db <PATH>] [--config <PATH>] [--auth-dir <DIR>] [--auth-json <PATH>] [--tui-toml <PATH>] [--tui-json <PATH>] [--tui-state <PATH>] [--model-cache-db <PATH>] [--registry <PATH>] [--bundles-dir <DIR>]...
 hya-migration [--json] run [--dry-run] [--backup-dir <DIR>] [TARGET_FLAGS...]
 hya-migration [--json] rollback --backup <DIR>
 ```

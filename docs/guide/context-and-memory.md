@@ -67,16 +67,16 @@ Finishing one task and moving on to a related one in the same session? You can f
 
 ### Optional tuning
 
-Most people never need to touch these settings. How many recent messages/steps `shake` keeps untouched before shelving older tool outputs lives in the compaction bundle's own file, `~/.config/hya/bundles/hya%2Fcompaction/config.yml` (env `HYA_COMPACTION_KEEP_RECENT` wins):
+Most people never need to touch these settings. How many recent messages/steps `shake` keeps untouched before shelving older tool outputs lives in the compaction bundle's own file, `~/.config/hya/bundles/hya/compaction.toml` (env `HYA_COMPACTION_KEEP_RECENT` wins):
 
-```yaml
-compaction:
-  keep_recent: 6           # Keep the last 6 recent messages/tool steps intact (default: 6)
+```toml
+[compaction]
+keep_recent = 6
 ```
 
-How Hya measures how full the window is belongs to the core, in `~/.config/hya/config.yaml` (env `HYA_TOKEN_ACCOUNTING` wins):
+How Hya measures how full the window is belongs to the core, in `~/.config/hya/config.toml` (env `HYA_TOKEN_ACCOUNTING` wins):
 
-```yaml
-context:
-  token_accounting: auto   # auto | provider | estimate
+```toml
+[context]
+token_accounting = "auto"   # auto | provider | estimate
 ```

@@ -59,26 +59,28 @@ Changed your mind about clicking **Always allow** earlier? Type **`/rules`** to 
 
 ---
 
-## Pre-configuring rules in `config.yaml`
+## Pre-configuring rules in `config.toml`
 
-If there are commands you *always* want allowed (like `git status` and `cargo check`) or *always* want blocked (like `rm -rf` or `git push --force`), add regex rules to `~/.config/hya/config.yaml`:
+If there are commands you *always* want allowed (like `git status` and `cargo check`) or *always* want blocked (like `rm -rf` or `git push --force`), add regex rules to `~/.config/hya/config.toml`:
 
-```yaml
-permission:
-  model: default   # default | allow | strict | danger
-  rules:
-    # Evaluated in order—under `default`, the last matching rule wins!
-    - target: command
-      selector: "^git (status|diff|log)\\b"
-      permission: allow
+```toml
+[permission]
+model = "default"
 
-    - target: command
-      selector: "\\b(rm\\s+-rf|git\\s+push\\s+--force)\\b"
-      permission: deny
+[[permission.rules]]
+target = "command"
+selector = '^git (status|diff|log)\b'
+permission = "allow"
 
-    - target: tool
-      selector: "^(edit|write|apply_patch)$"
-      permission: ask
+[[permission.rules]]
+target = "command"
+selector = '\b(rm\s+-rf|git\s+push\s+--force)\b'
+permission = "deny"
+
+[[permission.rules]]
+target = "tool"
+selector = '^(edit|write|apply_patch)$'
+permission = "ask"
 ```
 
-Each rule picks `target: tool | mcp | command`, a Rust regex `selector` (use `^` and `$` when you want an exact full match), and `permission: allow | ask | deny`. See **[Configuration Reference](../reference/configuration.md)** for full details.
+Each rule picks a `target` of `tool`, `mcp`, or `command`, a Rust regex `selector` (use `^` and `$` when you want an exact full match), and a `permission` of `allow`, `ask`, or `deny`. See **[Configuration Reference](../reference/configuration.md)** for full details.

@@ -1,30 +1,46 @@
 # Environment Variables & File Paths
 
-Hya follows standard XDG directories on Linux and macOS, so your config, chat database, and caches never litter your home folder.
+Hya resolves four per-user roots. A nonempty `HYA_HOME` sets all four.
+Otherwise each root uses its own XDG override, then its path under `HOME`.
+Empty root variables are treated as unset.
 
----
-
-## 1. Where Hya stores files on disk
-
-| What | Path (when `XDG_*` is unset) | XDG override | Notes |
+| Root | With `HYA_HOME` | XDG override | Home default |
 | --- | --- | --- | --- |
-| **Main config** | `~/.config/hya/config.toml` | `$XDG_CONFIG_HOME/hya/config.toml` | Base backend settings. Use `--config <path>` or `HYA_CONFIG` to override. |
-| **TUI layout** | `~/.config/hya/tui.toml` | `$XDG_CONFIG_HOME/hya/tui.toml` | Declarative UI preset & statusline (`$HYA_TUI_TOML` overrides). |
-| **TUI saved state** | `~/.config/hya/tui.json` | `$XDG_CONFIG_HOME/hya/tui.json` | Saved theme, Vim toggle, custom `/keybind` keys, pane layout (`$HYA_TUI_CONFIG` overrides). |
-| **Saved API keys & OAuth** | `~/.config/hya/auth/<provider>.yaml` | `$XDG_CONFIG_HOME/hya/auth/` | Written with `0600` (owner-only) permissions. |
-| **User bundle configs** | `~/.config/hya/bundles/<namespace>/<name>.toml` | `$XDG_CONFIG_HOME/hya/bundles/` | Paths use bundle identities, e.g. `bundles/hya/network.toml`. |
-| **User skills / commands / workflows** | `~/.config/hya/{skills,commands,workflows}/` | `$XDG_CONFIG_HOME/hya/...` | Shared across all projects on your machine. |
-| **Default session DB** | `~/.local/state/hya/sessions.db` | `$XDG_STATE_HOME/hya/sessions.db` | SQLite WAL event log, Projects, and saved permission rules. |
-| **Daemon discovery & lock** | `~/.local/state/hya/sessions.db.{server.json,runtime-owner.lock,server.log}` | Beside `--db` | Tracks the live daemon URL/PID and single-writer lock. |
-| **Relay identity** | `~/.local/state/hya/sessions.db.relay-identity.json` | Beside `--db` | Room Ed25519 key, Noise X25519 key, and link PSK (`0600`). |
-| **Launcher log** | `~/.local/state/hya/hya.log` | `$XDG_STATE_HOME/hya/hya.log` | Output from bare `hya` and `[webui]` (rotates at 4 MiB). |
-| **Installed user bundles** | `~/.local/share/hya/bundles/registry.sqlite3` | `$XDG_DATA_HOME/hya/bundles/` | User-scope `.hyabundle` registry. |
-| **Model list cache** | `~/.cache/hya/model_cache.db` | `$XDG_CACHE_HOME/hya/model_cache.db` | Remote provider model lists (`hya models --refresh` updates). |
-| **Temporary sessions** | `~/.cache/hya/scratch/<session_id>/` | `$XDG_CACHE_HOME/hya/scratch/` | Isolated working folders for `/new --temp` chats. |
+| Config | `$HYA_HOME/config` | `$XDG_CONFIG_HOME/hya` | `~/.config/hya` |
+| Data | `$HYA_HOME/data` | `$XDG_DATA_HOME/hya` | `~/.local/share/hya` |
+| State | `$HYA_HOME/state` | `$XDG_STATE_HOME/hya` | `~/.local/state/hya` |
+| Cache | `$HYA_HOME/cache` | `$XDG_CACHE_HOME/hya` | `~/.cache/hya` |
+
+Run `HYA_HOME=/srv/hya hya config paths --json` to inspect resolved locations
+for an isolated installation.
+
+| Root | Relative path | Purpose |
+| --- | --- | --- |
+| Config | `config.toml` | Backend config v3. `--config` wins over `HYA_CONFIG`. |
+| Config | `models.toml` | Model declarations v1. Defaults beside the active base config. |
+| Config | `profiles/*.toml` | Standalone profiles beside the active base config. |
+| Config | `bundles/<ns>/<name>.toml` | External bundle defaults beside the active base config. |
+| Config | `tui.toml` | Declarative TUI config v2. |
+| Config | `skills/`, `commands/`, `workflows/` | User skills, slash commands, and Workflows. |
+| Data | `auth.json` | API keys and OAuth credentials. On Unix Hya writes the file with mode `0600` and creates its directory with mode `0700` when missing. |
+| Data | `bundles/registry.sqlite3` | Installed user bundle registry under `bundles/`. |
+| State | `sessions.db` | SQLite event log, Projects, and saved permissions. |
+| State | `tui-state.json` | Interactive preferences and pane layout. |
+| State | `sessions.db.{server.json,runtime-owner.lock,server.log}` | Daemon discovery, single-writer lock, and log. These follow a custom `--db` path. |
+| State | `sessions.db.relay-identity.json` | Relay identity and link PSK (`0600`). Follows the database path. |
+| State | `hya.log` | Terminal launcher and WebUI log (rotates at 4 MiB). |
+| Cache | `models-registry.json` | Cached models.dev registry document. |
+| Cache | `models-discovered/<provider>.json` | Per-provider model discovery cache. |
+| Cache | `scratch/<session_id>/` | Working directory for temporary sessions. |
 
 ### Project-local folder (`<project-root>/.hya/`)
 
-Inside any repository registered as a Project root, Hya discovers:
+Hya reads shared `.hya/config.toml` and machine-local `.hya/config.local.toml`
+only under registered Project roots. See the
+[configuration reference](configuration.md#profiles-and-registered-projects)
+for the restrictions on these files.
+
+Project-local resources include the following.
 - `<root>/AGENTS.md` — Project instructions
 - `<root>/.hya/skills/<name>/SKILL.md` (and `<root>/.agents/skills/<name>/SKILL.md`) — Project skills
 - `<root>/.hya/commands/**/*.md` — Project slash commands
@@ -36,14 +52,30 @@ Inside any repository registered as a Project root, Hya discovers:
 
 ## 2. Environment variables
 
+### Directory and configuration overrides
+
+| Variable | Meaning |
+| --- | --- |
+| `HYA_HOME` | Common parent for the config, data, state, and cache roots. |
+| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | Individual parent directories, with `hya/` appended. |
+| `HOME` | Parent for the default roots when explicit overrides are absent. |
+| `HYA_CONFIG_HOME` | Deprecated Workflow-only fallback. Workflow looks here after `HYA_HOME/config` and `XDG_CONFIG_HOME/hya`, before `~/.config/hya`. |
+| `HYA_CONFIG` | Base TOML file, overridden by `--config`. |
+| `HYA_PROFILE` | Standalone profile name, overridden by `--profile`. |
+| `HYA_MODELS_CONFIG` | Models file path, overriding `models_file` and the sibling default. |
+| `HYA_DISABLE_MODELS_FETCH` | Set to `1` to skip remote models.dev registry sync. |
+| `HYA_DISABLE_LOCAL_DISCOVERY` | Set to `1` to disable automatic local provider discovery. |
+| `HYA_TUI_TOML` | Explicit declarative TUI path. Defaults to a sibling `tui.toml` of `HYA_TUI_CONFIG` if set, then the config root. |
+| `HYA_TUI_STATE` | Explicit saved TUI state path. Falls back to `HYA_TUI_CONFIG`, then state-root `tui-state.json`. |
+| `HYA_TUI_CONFIG` | Legacy TUI saved-state override. Also supplies the sibling TOML location when `HYA_TUI_TOML` is unset. |
+| `HYA_PLUGIN_CONFIG_JSON` | Set for a plugin child process with the JSON serialization of its configuration table. |
+
 ### Everyday runtime & model overrides
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `HYA_MODEL` | `config.toml` `default_model` | Default model when `--model` is not passed on the CLI. |
 | `HYA_RELAY_LINK` | — | Secret `hya://...` link read by `hya --connect` and `hya bridge` when `-` is not used (scrubbed from child environments after reading). |
-| `HYA_TUI_TOML` | `~/.config/hya/tui.toml` | Explicit path to `tui.toml`. |
-| `HYA_TUI_CONFIG` | `~/.config/hya/tui.json` | Explicit path to `tui.json`. |
 | `SSL_CERT_FILE` | System + WebPKI roots | Custom PEM CA bundle for outbound HTTPS provider calls behind corporate proxies. |
 | `VISUAL` / `EDITOR` | `vi` | External text editor opened by `/editor` and `/config edit`. |
 
@@ -53,11 +85,16 @@ Inside any repository registered as a Project root, Hya discovers:
 | --- | --- | --- |
 | `HYA_COMPACTION_KEEP_RECENT` | `6` | `compaction.keep_recent` in `hya/compaction`'s TOML settings (read by the bundle) |
 | `HYA_COMPACTION_SUMMARY_MAX_TOKENS` | `4096` | `compaction.summary_max_tokens` in `hya/compaction`'s TOML settings (the terminal handoff cap, read by `hya/multi-agent` at start) |
+| `HYA_PROVIDER_RETRY_MAX_ATTEMPTS`, `HYA_PROVIDER_RETRY_BACKOFF_BASE_MS`, `HYA_PROVIDER_RETRY_BACKOFF_MAX_MS` | Route retry settings | Override the effective retry fields. The backoff values are in milliseconds. |
 | `HYA_TOKEN_ACCOUNTING` | `auto` | `config.toml` `context.token_accounting` (`auto \| provider \| estimate`); an unknown value is ignored |
 | `HYA_SUBAGENT_MAX_CONCURRENCY` | `100` | `subagents.max_concurrency` |
 | `HYA_SUBAGENT_BUDGET` | `1024` | `subagents.per_run_budget` |
 | `HYA_SUBAGENT_TURN_BUDGET` | `1024` | `subagents.per_team_turn_budget` |
 | `HYA_SUBAGENT_MESSAGE_BUDGET` | `1024` | `subagents.per_team_message_budget` |
+
+Provider preset key variables are listed in [Models, Providers & Auth](../guide/models-and-providers.md#configure-providers-in-modelstoml).
+Built-in bundle selection and development overrides are listed in the
+[CLI reference](cli.md#runtime-environment-variables).
 
 ### Installer variables (`install.sh`)
 

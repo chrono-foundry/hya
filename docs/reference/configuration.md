@@ -7,11 +7,11 @@ flag first, then the environment variable, then `config.toml` in the
 [resolved config directory](env-and-paths.md). Bundle files resolve beside
 the selected file.
 
-First-run startup writes a starter config when the selected file is missing.
+First-run startup writes a starter config when the default file is missing.
 If the default file is missing and a sibling `config.yaml` exists, startup
-reports the legacy path and directs you to `hya-migration run`.
+reports the legacy path and stops. See [Migrating from Config v2 to v3](../guide/migration-v2-to-v3.md).
 
-## 1. Core Backend Configuration (`config.toml` v3)
+## Core Backend Configuration (`config.toml` v3)
 
 Set `schema_version = 3`. Unknown keys fail parsing except inside
 bundle-owned and plugin-owned settings tables. For example, save the
@@ -34,7 +34,8 @@ profile = "bare"
 | `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (optional `#effort` suffix) when no agent pin or `--model` flag applies. |
 | `default_agent` | `string` | The `default_agent` of the enabled bundle that declares one (`hya-main` from `hya/core-agents`), else `"hya-bare"` (for example under `--bare`) | Default root Agent ID (`hya-main`, `hya-plan`, or an installed bundle agent). |
 | `reasoning` | `string` | — | Global fallback thinking effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
-| `providers` | `map<id, Provider>` | `{}` | Model provider routes, base URLs, keys, retry budgets, and model definitions during this rollout. |
+| `profile` | `string` | `default` | Select a standalone profile. |
+| `models_file` | `string` | Sibling `models.toml` | Override the provider and model declarations file. |
 | `provider_retry` | `ProviderRetry` | Defaults | Default retry/replay budget for every provider route (overridden per provider or via `HYA_PROVIDER_RETRY_*`). |
 | `agents` | `map<id, AgentPref>` | `{}` | Per-agent pinned `model` and `reasoning` effort, by Agent id whatever bundle provides the Agent. |
 | `roles` | `map<name, string \| string[]>` | `{}` | Named model references, role aliases, and ordered failover candidates. |
@@ -63,7 +64,7 @@ disable = ["hya/network", "hya/hashline"]
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `bundles.builtin.profile` | `"full" \| "bare"` | `"full"` | Base built-in bundle profile. Passing `--bare` on the CLI overrides this to `bare` with empty `enable`. |
-| `bundles.builtin.enable` | `string[]` | `[]` | Built-in bundle IDs to enable selectively (for example `profile: bare` with `enable: [hya/loop]`). |
+| `bundles.builtin.enable` | `string[]` | `[]` | Built-in bundle IDs to enable selectively (for example `profile = "bare"` with `enable = ["hya/loop"]`). |
 | `bundles.builtin.disable` | `string[]` | `[]` | Built-in bundle IDs to disable selectively (for example `[hya/network]` for air-gapped environments or `[hya/hashline]` to use standard core file tools). |
 
 **Valid built-in bundle IDs (21):** `hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/compaction`, `hya/plan`, `hya/goal`, `hya/loop`, `hya/workflow`, `hya/workspace-files`, `hya/session-title`, `hya/direct-shell` (the TUI's `!` shell commands), `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, and the provider bundles `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`.
@@ -77,34 +78,10 @@ disable = ["hya/session-title"]
 
 ---
 
-### `providers.<id>`
-
-```toml
-[providers.anthropic]
-kind = "anthropic"
-base_url = "https://api.anthropic.com/v1"
-api_key = "{env:ANTHROPIC_API_KEY}"
-models = [
-    "claude-sonnet-4-6",
-    { id = "claude-opus-4-6", name = "Claude Opus 4.6", reasoning = true, limit = { context = 200000, output = 32000 } },
-]
-```
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `kind` | `string` | Required protocol: `openai` (alias `openai-compatible`, `openai-completion`) from the core, or a kind of an enabled provider bundle: `anthropic` (`hya/provider-anthropic`), `google` (`hya/provider-google`), `openai-response` or `openai-codex` (`hya/provider-openai`), `grok-build` (`hya/provider-grok`). A provider whose top-level `kind` (or saved OAuth credential's `oauth_type`) is not provided by any enabled bundle is marked unsupported; a per-model `kind` override targeting an unavailable bundle skips only that model while keeping the provider's other servable partitions online ([Where provider kinds come from](../guide/models-and-providers.md#where-provider-kinds-come-from)). Protocol-specific CLI/session headers (Grok `x-xai-*` / `x-grok-*` and Codex `chatgpt-account-id`) are scoped strictly to partitions matching the provider's own `kind` or saved OAuth credential type and are never leaked onto foreign mixed-protocol gateway partitions. |
-| `base_url` | `string` | Base HTTP(S) URL of the provider API. |
-| `api_key` | `string` | Optional inline key, `"{env:VAR_NAME}"`, or `"{file:/abs/path}"`. Overridden if a key is saved in `~/.config/hya/auth/<id>.yaml` via `hya login` or `/key`. Stored OAuth credentials verify their `oauth_type` on every refresh and refuse cross-issuer token transmission until routes reload. |
-| `models` | `list` | List of model ID strings or override objects (`{id, kind?, name?, limit?: {context?, output?}, reasoning?, modalities?: {input?: [...]}}`). If empty/omitted, Hya fetches `<base_url>/models` into the local model cache. |
-
----
-
 ### `agents.<id>`
 
 Each agent ID can have an optional `model` string and optional `reasoning`
-effort string. An agent ID applies across built-in and bundle agents. Hya
-writes saved model pins back to the base file while preserving its
-comments and formatting.
+effort string. An agent ID applies across built-in and bundle agents. Hya writes saved model pins back to the base file while preserving its comments and formatting.
 
 A model string may name `provider/model#effort` or `@role`. A role
 accepts one model string, one alias, or an array of candidates including
@@ -149,7 +126,18 @@ permission = "allow"
 
 ---
 
+The optional `[provider_retry]` table sets `max_attempts` (nonnegative integer)
+and `backoff_base_ms` and `backoff_max_ms` (positive integer milliseconds).
+Per-provider retry fields override it field by field, and the
+[retry environment variables](env-and-paths.md) take precedence.
+
 ### `mcp.<server>` & `tools.code`
+
+Each MCP entry accepts `command` (string array for stdio), `url` (string for a
+remote endpoint), `transport` (string), `env` (string map), `timeout_ms`
+(nonnegative integer), and `enabled` (boolean). Permission rules take
+`target` (`tool`, `mcp`, or `command`), a regex string `selector`,
+and `permission` (`allow`, `deny`, or `ask`).
 
 ```toml
 [mcp.local-stdio]
@@ -189,7 +177,7 @@ strict = true
 max_files = 500
 ```
 
-## 2. Per-bundle configuration
+## Per-bundle configuration
 
 Put bundle settings under `[bundles."<namespace>/<name>"]` in the base
 file. Hya also reads an external TOML table from
@@ -209,7 +197,7 @@ copy of the merged TOML when inline values or interpolation are applied.
 `HYA_BUNDLE_CONFIG_DIR` identifies the external file's directory.
 Use `{env:VAR}` or `{file:/path/to/secret}` as a whole string in bundle
 settings, MCP environment values, or provider keys. Relative file
-references resolve from the backend's working directory.
+references resolve from the backend's working directory. File contents are trimmed.
 
 | Built-in Bundle | Config Path | Keys & Defaults |
 | --- | --- | --- |
@@ -235,15 +223,39 @@ key = "{env:EXA_API_KEY}"
 
 ---
 
-## 3. TUI Structure Configuration (`tui.toml` v2 & `tui.json`)
+## TUI configuration and saved state
 
 `~/.config/hya/tui.toml` controls which UI panels and status bars the TUI draws (`version = 2`). Run `/config init` inside Hya to generate a commented template, and `/config reload` after editing.
 
-*(Runtime preferences like color theme, Vim mode, custom `/keybind` shortcuts, and saved n-ary `paneLayout` trees (`version: 4`) are stored in `~/.config/hya/tui.json`.)*
+The state file is `tui-state.json` in the [state directory](env-and-paths.md).
+Saved values override TOML field by field, with saved `keybindings` replacing
+the whole `[keys]` table. It stores optional `theme`, `vim`, `notifications`,
+`permissionMode`, and `keybindings` (which accepts `null` to disable a
+shortcut), a version-4 `paneLayout` tree, `seenNotices` (string array),
+`extensionEnabled` and `extensionTrusted` (bundle ID to boolean maps), and
+`extensionSandbox` (`required`, `best-effort`, or `disabled`).
+
+The TOML accepts `theme` (`auto`, `hya`, `light`, `contrast`, or `ember`),
+boolean `vim` and `notifications`, and a nonblank `permission_mode` string.
+Each `[keys]` entry maps a shortcut to a slash `command` and a `scope` of
+`workspace` or `conversation`. A `[panes."<bundle>#<pane>"]` table accepts
+boolean `enabled` and preserves additional pane settings. Named
+`[presets.<name>]` accept component and pane tables and can use `extends`
+with cycle detection and a depth limit of eight. Top-level pane fields win
+over inherited fields. Component tables include `startup`, `todos`,
+`subagents`, `statusline`, `composer`, `sidebar`, and `commands`.
 
 ```toml
+#:schema https://hya.ed-aisys.com/schema/v3/tui.json
 version = 2
-preset = "statusline"   # minimal | statusline | dock | workspace
+preset = "statusline"
+theme = "ember"
+vim = true
+notifications = false
+permission_mode = "manual"
+
+[keys]
+F6 = { command = "/layout focus left", scope = "workspace" }
 
 [startup]
 enabled = true
@@ -283,3 +295,119 @@ skill_commands = true   # Show /skill:<name> entries in the "/" completion menu
 ### Valid statusline segments
 
 `model`, `mode`, `ctx`, `connection`, `agent`, `cwd`, `git`, `tokens`, `session`. When the terminal window narrows, `session`, `tokens`, `git`, `cwd`, and `agent` drop first so `model`, `mode`, `ctx`, and `connection` always remain visible.
+
+## Profiles and registered Projects
+
+Profiles are TOML files in `profiles/` beside the active `config.toml`.
+Hya automatically selects `default`, whose file is optional. An explicitly
+selected non-default profile and its ancestors must exist. The highest
+precedence selection comes from `--profile`, then `HYA_PROFILE`, then
+`profile` from the highest applicable Project or user layer. Names use ASCII
+letters, digits, dots, underscores, or hyphens, excluding `.` and `..`.
+Profiles accept the base config keys except `schema_version` and `profile`,
+plus the optional string fields `description` and `extends`. Hya rejects
+inheritance cycles and chains longer than eight profiles.
+
+Save this as `profiles/review.toml` alongside a `profiles/default.toml`, then
+run `hya config show --profile review --effective`.
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/profile.json
+description = "Use the review role for the main agent"
+extends = "default"
+
+[agents.hya-main]
+model = "@review"
+```
+
+Hya loads `.hya/config.toml` and `.hya/config.local.toml` only from the
+roots of a registered Project. The layer order, from lowest to highest, is
+
+1. User `config.toml`.
+2. Selected profile chain, parent first.
+3. Shared Project config, primary root last.
+4. Local Project config, primary root last.
+5. Supported environment overrides and CLI flags, with flags taking precedence.
+
+Tables merge recursively. Scalars and arrays replace earlier values, except
+`permission.rules`, which concatenates arrays in that order. External bundle
+files supply defaults underneath the effective inline bundle table.
+
+Both Project files allow only `default_model`, `default_agent`, `reasoning`,
+`profile`, `roles`, `categories`, `agents`, `permission`, `mcp`, `tools`,
+`context`, `bundles`, and `plugins`. A Project-selected profile must exist
+in the user profile directory. Shared Project config rejects
+`permission.model = "danger"`. Under `bundles.builtin`, Project config can
+enable known first-party bundle IDs but cannot set the built-in `profile` or
+use a nonempty `disable` list. Other bundle entries must be tables keyed by
+bundle ID. Project plugin entries allow only `enabled` and `config` for IDs
+declared in user configuration or a Project plugin manifest.
+
+## Provider and model declarations (`models.toml`)
+
+The file beside the base config is the default. `HYA_MODELS_CONFIG` takes
+precedence over `models_file`. A relative `models_file` resolves beside the
+base or profile file that declared it.
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/models.json
+schema_version = 1
+
+[catalog]
+models_dev = true
+refresh_ttl_hours = 24
+discover_local = true
+
+[providers.anthropic]
+api_key = "{env:ANTHROPIC_API_KEY}"
+models = [
+  "claude-sonnet-4-6",
+  { id = "claude-opus-4-6", reasoning = true, limit = { context = 200000, output = 32000 } },
+]
+```
+
+`schema_version` must be `1`. Catalog flags are booleans and
+`refresh_ttl_hours` is an unsigned integer. The values above are the defaults.
+See the [provider guide](../guide/models-and-providers.md) for preset endpoints
+and catalog precedence.
+
+| Provider key | Contract |
+| --- | --- |
+| `kind`, `base_url`, `api_key` | Optional strings. Presets can supply kind and endpoint defaults. A saved credential takes priority over the configured key. |
+| `enabled` | Boolean, default `true`. |
+| `headers` | String-to-string table. |
+| `prompt_cache` | Boolean override of the route's prompt caching. |
+| `retry` | Optional integer fields `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. Omitted fields inherit `[provider_retry]` in the base configuration. |
+| `include`, `exclude` | Arrays of model ID globs using `*` and `?`. |
+| `compat` | Optional protocol compatibility table described below. |
+| `models` | Array of model ID strings or objects with an `id` string, or a table keyed by model ID. Quote table keys containing dots or slashes. |
+
+Detailed model entries accept `name` and `kind` strings, a `limit` table
+with positive integer `context` and `output` token counts, and `reasoning`
+as a boolean or a table with `default` (string) and `variants` (string array).
+`modalities.input` and `modalities.output` are string arrays. `tools` and
+`prompt_cache` are booleans. `cost` specifies numeric `input` and `output`
+prices and optional `cache_read` and `cache_write` prices, all in USD per
+million tokens. A model may declare its own `compat` table.
+
+The `compat` fields are `reasoning_field` (`reasoning_content`, `reasoning`,
+or `none`), `max_tokens_field` (`max_tokens` or `max_completion_tokens`),
+boolean `require_reasoning_replay`, `supports_stream_options`, and
+`supports_developer_role`, and a string map `headers`.
+
+## Schemas and validation
+
+The Draft 2020-12 schemas ship in `public/schema/v3/` with canonical IDs
+`https://hya.ed-aisys.com/schema/v3/{config,models,profile,tui}.json`. Use the
+matching `#:schema` comment in each TOML file for editor validation. Backend
+config and model declarations reject unknown fields in their defined tables.
+Bundle settings and plugin `config` are extension-owned tables.
+
+```sh
+hya config schema models --output models.schema.json
+hya config validate --profile review
+hya config show --effective --profile review
+```
+
+See the [CLI reference](cli.md#configuration-and-profiles) for command outputs
+and validation scope.
