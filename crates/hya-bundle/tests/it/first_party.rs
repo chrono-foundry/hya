@@ -573,7 +573,6 @@ fn docs_capture_authoring_sidecar_and_cli_contracts() {
         "`resource_view` and hooks outside `hook_refs` are neither advertised nor dispatched",
         "the complete packaged Skill set, independently of the agent's Skill selection",
         "`agents`",
-        "derived from its origin, not declared",
         "The clamp is not a sandbox.",
         "bun-disjoint",
         "two tools while two agents each select a different one",
@@ -608,6 +607,9 @@ fn docs_capture_authoring_sidecar_and_cli_contracts() {
             );
         }
     }
+
+    let bundle_guide = std::fs::read_to_string(&authoring_paths[0]).expect("read bundle guide");
+    assert!(bundle_guide.contains("verified official provenance"));
 
     // Sidecar protocol version distinction across authoring + runtime docs.
     for path in [

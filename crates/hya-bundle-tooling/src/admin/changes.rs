@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::project_install::{find_project_bundle, install_project_bundle, remove_project_bundle};
 use hya_app::bundle_registry::{
-    BundleInstallAction, BundleInstallOutcome, BundleRegistry, BundleRegistryError,
-    BundleUninstallOutcome, NamespaceInstallPolicy,
+    BundleInstallAction, BundleInstallOutcome, BundleInstallProvenance, BundleRegistry,
+    BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
 };
 use hya_server::{BUNDLE_IMMUTABLE, BundleControlError};
 
@@ -41,10 +41,29 @@ pub async fn install(
     policy: NamespaceInstallPolicy,
     target: InstallTarget<'_>,
 ) -> Result<Installed, BundleControlError> {
+    install_with_provenance(public, policy, target, None).await
+}
+
+/// Install an inspected, self-checked package with optional user-scope provenance.
+///
+/// # Errors
+/// The install conflicts, the proof is not valid for this target or package,
+/// or the registry/project write fails.
+pub async fn install_with_provenance(
+    public: PublicPackageInspection,
+    policy: NamespaceInstallPolicy,
+    target: InstallTarget<'_>,
+    provenance: Option<BundleInstallProvenance>,
+) -> Result<Installed, BundleControlError> {
     match target {
         InstallTarget::User(registry) => {
             let outcome = registry
-                .install(&reserved_agent_ids(), policy, install_candidate(&public))
+                .install_with_provenance(
+                    &reserved_agent_ids(),
+                    policy,
+                    install_candidate(&public),
+                    provenance,
+                )
                 .await
                 .map_err(store_error)?;
             let (action, generation) = match outcome {
@@ -68,6 +87,11 @@ pub async fn install(
             })
         }
         InstallTarget::Project(dir) => {
+            if provenance.is_some() {
+                return Err(super::invalid(
+                    "Sigstore provenance requires a user-scope install",
+                ));
+            }
             let plan = install_project_bundle(dir, public.files, &reserved_agent_ids(), policy)
                 .map_err(project_error)?;
             Ok(Installed {

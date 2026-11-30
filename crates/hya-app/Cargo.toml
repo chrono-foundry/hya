@@ -11,6 +11,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+hya-bundle-trust = { workspace = true }
 hya-bundle = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-version = { workspace = true }

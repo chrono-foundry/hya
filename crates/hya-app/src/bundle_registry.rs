@@ -4,7 +4,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog};
+use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, inspect_public_package};
+use hya_bundle_trust::{OfficialPolicy, TrustTier, TrustedRoot, verify_artifact_bundle};
+use sha2::{Digest, Sha256};
 
 pub use crate::bundle_install::{
     BundleInstallAction, BundleInstallPlan, InstallScope, NamespaceInstallPolicy,
@@ -21,7 +23,7 @@ pub enum BundleRegistryError {
     /// Underlying sqlx/SQLite I/O or query error.
     #[error("sqlite: {0}")]
     Sqlite(#[source] Arc<sqlx::Error>),
-    /// Migration runner failure while applying `migrations/`.
+    /// Migration runner failure while applying `bundle_migrations/`.
     #[error("migrate: {0}")]
     Migrate(#[source] Arc<sqlx::migrate::MigrateError>),
     /// Prepared-bundle / catalog validation failure from `hya-bundle`.
@@ -145,12 +147,101 @@ pub struct BundleRegistryRecord {
     pub publisher: String,
     /// Digest of the source package contents.
     pub source_digest: [u8; 32],
+    /// Claimed trust tier. Reverify before using it for authorization.
+    pub trust_tier: TrustTier,
+    /// SHA-256 of the exact archive authenticated by the sidecar, if signed.
+    pub archive_sha256: Option<[u8; 32]>,
+    /// Detached Sigstore bundle JSON, if supplied at install.
+    pub sigstore_bundle_json: Option<String>,
+    signed_archive: Option<Vec<u8>>,
     /// Hex digest of `prepared_bytes`.
     pub prepared_digest: String,
     /// Canonical prepared-catalog JSON for this bundle alone.
     pub prepared_bytes: Vec<u8>,
     /// Install timestamp (unix millis).
     pub installed_at: i64,
+}
+
+impl BundleRegistryRecord {
+    /// Authenticate the stored archive and bind its signed prepared payload to this row.
+    #[must_use]
+    pub fn verify_stored_trust(
+        &self,
+        trusted_root: &TrustedRoot,
+        policy: &OfficialPolicy,
+    ) -> TrustTier {
+        if self.trust_tier != TrustTier::Official {
+            return self.trust_tier;
+        }
+        let (Some(archive), Some(digest), Some(signature)) = (
+            self.signed_archive.as_deref(),
+            self.archive_sha256,
+            self.sigstore_bundle_json.as_deref(),
+        ) else {
+            return TrustTier::Local;
+        };
+        if archive.len() > hya_bundle::PUBLIC_PACKAGE_MAX_BYTES
+            || digest != self.source_digest
+            || digest != <[u8; 32]>::from(Sha256::digest(archive))
+            || verify_artifact_bundle(digest, signature, trusted_root, policy).is_err()
+            || !inspect_public_package(archive)
+                .is_ok_and(|prepared| prepared.bytes() == self.prepared_bytes)
+        {
+            return TrustTier::Local;
+        }
+        TrustTier::Official
+    }
+}
+
+/// Load the root used for offline install and registry verification.
+pub fn load_bundle_trusted_root() -> Result<TrustedRoot, hya_bundle_trust::TrustError> {
+    let cache = hya_store::user_cache_dir().map(|path| path.join("sigstore"));
+    hya_bundle_trust::load_trusted_root(cache.as_deref())
+}
+
+/// Exact archive bytes and proof verified under the official bundle policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleInstallProvenance {
+    archive: Vec<u8>,
+    archive_sha256: [u8; 32],
+    sigstore_bundle_json: String,
+    trust_tier: TrustTier,
+}
+
+impl BundleInstallProvenance {
+    /// Verify a detached proof against the exact archive, using the configured Sigstore root.
+    pub fn verify(archive: Vec<u8>, sigstore_bundle_json: String) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            archive.len() <= hya_bundle::PUBLIC_PACKAGE_MAX_BYTES,
+            "signed bundle exceeds the archive size limit"
+        );
+        let archive_sha256 = Sha256::digest(&archive).into();
+        let root = load_bundle_trusted_root()?;
+        let verified = verify_artifact_bundle(
+            archive_sha256,
+            &sigstore_bundle_json,
+            &root,
+            &OfficialPolicy::hya_official_bundles(),
+        )?;
+        Ok(Self {
+            archive,
+            archive_sha256,
+            sigstore_bundle_json,
+            trust_tier: verified.trust_tier,
+        })
+    }
+
+    /// Authenticated archive digest.
+    #[must_use]
+    pub fn archive_sha256(&self) -> [u8; 32] {
+        self.archive_sha256
+    }
+
+    /// Tier assigned by the official bundle policy.
+    #[must_use]
+    pub fn trust_tier(&self) -> TrustTier {
+        self.trust_tier
+    }
 }
 
 /// Point-in-time registry view with validated prepared catalogs.
@@ -169,6 +260,8 @@ pub struct LoadedBundleRegistrySnapshot {
 pub struct LoadedBundleRegistryRecord {
     /// The stored row metadata and bytes.
     pub record: BundleRegistryRecord,
+    /// Effective tier after offline re-verification.
+    pub trust_tier: TrustTier,
     /// Decoded single-bundle catalog that matches the stored row.
     pub prepared: PreparedCatalog,
 }
@@ -383,8 +476,24 @@ impl BundleRegistry {
         &self,
     ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
         let mut transaction = self.pool.begin().await?;
-        let snapshot = Self::snapshot_from_transaction(&mut transaction).await?;
+        let mut snapshot = Self::snapshot_from_transaction(&mut transaction).await?;
         transaction.commit().await?;
+        if snapshot
+            .bundles
+            .iter()
+            .any(|loaded| loaded.record.trust_tier == TrustTier::Official)
+        {
+            let root = load_bundle_trusted_root();
+            let policy = OfficialPolicy::hya_official_bundles();
+            for loaded in &mut snapshot.bundles {
+                if loaded.record.trust_tier == TrustTier::Official {
+                    loaded.trust_tier = root.as_ref().map_or(TrustTier::Local, |root| {
+                        loaded.record.verify_stored_trust(root, &policy)
+                    });
+                    loaded.prepared.set_verified_trust(loaded.trust_tier);
+                }
+            }
+        }
         Ok(snapshot)
     }
 
@@ -400,6 +509,22 @@ impl BundleRegistry {
         policy: NamespaceInstallPolicy,
         candidate: BundleInstallCandidate,
     ) -> Result<BundleInstallOutcome, BundleRegistryError> {
+        self.install_with_provenance(reserved_agent_ids, policy, candidate, None)
+            .await
+    }
+
+    /// Install a candidate with optional verified provenance for its exact archive.
+    ///
+    /// Reinstalling the same archive with new provenance updates the existing
+    /// row and advances the generation. An unsigned reinstall of identical
+    /// content preserves the existing provenance.
+    pub async fn install_with_provenance(
+        &self,
+        reserved_agent_ids: &[&str],
+        policy: NamespaceInstallPolicy,
+        candidate: BundleInstallCandidate,
+        provenance: Option<BundleInstallProvenance>,
+    ) -> Result<BundleInstallOutcome, BundleRegistryError> {
         let incoming = decode_candidate(reserved_agent_ids, &candidate)?;
         let BundleInstallCandidate {
             source_digest,
@@ -407,6 +532,14 @@ impl BundleRegistry {
             prepared_bytes,
             installed_at,
         } = candidate;
+        if let Some(proof) = &provenance
+            && (proof.archive_sha256 != source_digest
+                || inspect_public_package(&proof.archive)?.bytes() != prepared_bytes)
+        {
+            return Err(BundleRegistryError::BundleRegistryData(
+                "signed archive does not match the install candidate".to_string(),
+            ));
+        }
         let identity = incoming.identity();
         let bundle_id = identity.id.clone();
         let version = identity.version.clone();
@@ -440,56 +573,66 @@ impl BundleRegistry {
                 .await?;
         }
 
-        match plan.action {
-            BundleInstallAction::Unchanged => {
-                transaction.commit().await?;
-                Ok(BundleInstallOutcome::Unchanged {
-                    generation: snapshot.generation,
+        if plan.action == BundleInstallAction::Unchanged {
+            let unchanged = provenance.as_ref().is_none_or(|proof| {
+                snapshot.bundles.iter().any(|loaded| {
+                    let record = &loaded.record;
+                    record.bundle_id == bundle_id
+                        && record.trust_tier == proof.trust_tier
+                        && record.archive_sha256 == Some(proof.archive_sha256)
+                        && record.sigstore_bundle_json.as_ref() == Some(&proof.sigstore_bundle_json)
+                        && record.signed_archive.as_ref() == Some(&proof.archive)
+                        && record.prepared_bytes == prepared_bytes
                 })
-            }
-            BundleInstallAction::Replace { .. } => {
-                let replaced = sqlx::query(
-                    "UPDATE installed_bundle SET version = ?, publisher = ?, source_digest = ?, prepared_digest = ?,
-                     prepared_bytes = ?, installed_at = ? WHERE bundle_id = ?",
-                )
-                .bind(version)
-                .bind(publisher)
-                .bind(source_digest.to_vec())
-                .bind(prepared_digest)
-                .bind(prepared_bytes)
-                .bind(installed_at)
-                .bind(bundle_id)
-                .execute(&mut *transaction)
-                .await?;
-                if replaced.rows_affected() != 1 {
-                    return Err(BundleRegistryError::BundleRegistryData(
-                        "bundle registry replacement row is missing".to_string(),
-                    ));
-                }
-                let generation = advance_generation(&mut transaction, snapshot.generation).await?;
+            });
+            if unchanged {
                 transaction.commit().await?;
-                Ok(BundleInstallOutcome::Replaced { generation })
-            }
-            BundleInstallAction::Install => {
-                sqlx::query(
-                    "INSERT INTO installed_bundle
-                     (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(bundle_id)
-                .bind(version)
-                .bind(publisher)
-                .bind(source_digest.to_vec())
-                .bind(prepared_digest)
-                .bind(prepared_bytes)
-                .bind(installed_at)
-                .execute(&mut *transaction)
-                .await?;
-                let generation = advance_generation(&mut transaction, snapshot.generation).await?;
-                transaction.commit().await?;
-                Ok(BundleInstallOutcome::Installed { generation })
+                return Ok(BundleInstallOutcome::Unchanged {
+                    generation: snapshot.generation,
+                });
             }
         }
+        let (tier, archive_sha256, signature, archive) = match provenance {
+            Some(proof) => (
+                trust_tier_label(proof.trust_tier),
+                Some(proof.archive_sha256.to_vec()),
+                Some(proof.sigstore_bundle_json),
+                Some(proof.archive),
+            ),
+            None => ("local", None, None, None),
+        };
+        sqlx::query(
+            "INSERT INTO installed_bundle
+             (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes,
+              installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(bundle_id) DO UPDATE SET
+                version = excluded.version, publisher = excluded.publisher,
+                source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest,
+                prepared_bytes = excluded.prepared_bytes, installed_at = excluded.installed_at,
+                trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256,
+                sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive",
+        )
+        .bind(bundle_id)
+        .bind(version)
+        .bind(publisher)
+        .bind(source_digest.to_vec())
+        .bind(prepared_digest)
+        .bind(prepared_bytes)
+        .bind(installed_at)
+        .bind(tier)
+        .bind(archive_sha256)
+        .bind(signature)
+        .bind(archive)
+        .execute(&mut *transaction)
+        .await?;
+        let generation = advance_generation(&mut transaction, snapshot.generation).await?;
+        transaction.commit().await?;
+        Ok(if plan.action == BundleInstallAction::Install {
+            BundleInstallOutcome::Installed { generation }
+        } else {
+            BundleInstallOutcome::Replaced { generation }
+        })
     }
 
     /// Report what [`Self::install`] would do with `candidate` under `policy`,
@@ -584,7 +727,8 @@ impl BundleRegistry {
         let generation = decode_generation(generation)?;
 
         let rows = sqlx::query(
-            "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at
+            "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at,
+                    trust_tier, archive_sha256, sigstore_bundle_json, signed_archive
              FROM installed_bundle ORDER BY bundle_id COLLATE BINARY",
         )
         .fetch_all(&mut **transaction)
@@ -600,7 +744,18 @@ impl BundleRegistry {
                     digest.len()
                 ))
             })?;
+            let trust_tier = match row.try_get::<&str, _>("trust_tier")? {
+                "official" => TrustTier::Official,
+                "verified" => TrustTier::Verified,
+                _ => TrustTier::Local,
+            };
             let record = BundleRegistryRecord {
+                trust_tier,
+                archive_sha256: row
+                    .try_get::<Option<Vec<u8>>, _>("archive_sha256")?
+                    .and_then(|bytes| bytes.try_into().ok()),
+                sigstore_bundle_json: row.try_get("sigstore_bundle_json")?,
+                signed_archive: row.try_get("signed_archive")?,
                 version: row.try_get("version")?,
                 publisher: row.try_get("publisher")?,
                 prepared_digest: row.try_get("prepared_digest")?,
@@ -627,7 +782,15 @@ impl BundleRegistry {
                     Ok(prepared)
                 });
             match decoded {
-                Ok(prepared) => bundles.push(LoadedBundleRegistryRecord { record, prepared }),
+                Ok(prepared) => bundles.push(LoadedBundleRegistryRecord {
+                    trust_tier: if trust_tier == TrustTier::Official {
+                        TrustTier::Local
+                    } else {
+                        trust_tier
+                    },
+                    record,
+                    prepared,
+                }),
                 Err(error) => unreadable.push(UnreadableBundleRegistryRecord {
                     bundle_id: record.bundle_id,
                     version: record.version,
@@ -655,6 +818,16 @@ impl BundleRegistry {
             .await?;
         transaction.commit().await?;
         Ok(())
+    }
+}
+
+/// Stable spelling used for a trust tier in the registry and CLI.
+#[must_use]
+pub const fn trust_tier_label(tier: TrustTier) -> &'static str {
+    match tier {
+        TrustTier::Official => "official",
+        TrustTier::Verified => "verified",
+        TrustTier::Local => "local",
     }
 }
 

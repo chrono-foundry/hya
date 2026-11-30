@@ -60,6 +60,12 @@ pub fn grants_full_tool_plane(bundle: &Bundle) -> bool {
         && is_trusted_first_party(&bundle.identity().id)
 }
 
+/// Whether a bundle requests the full Harness plane and has verified provenance for it.
+#[must_use]
+pub fn grants_full_tool_plane_for_tier(bundle: &Bundle, tier: hya_bundle_trust::TrustTier) -> bool {
+    bundle.tool_plane() == crate::BundleToolPlane::Full && tier.allows_full_tool_plane()
+}
+
 /// First-party bundles that are immutable trusted presets: an installed or
 /// project bundle cannot take their id, and they cannot be removed or
 /// disabled through the bundle registry. Every other first-party bundle can be
@@ -173,7 +179,7 @@ pub fn load_first_party(
     source: &FirstPartySource,
     identity: &str,
 ) -> Result<PreparedCatalog, BundleError> {
-    let catalog = match source {
+    let mut catalog = match source {
         FirstPartySource::Directory(directory) => {
             prepare_source_via_hook(BundleSource::read_directory(directory)?)?
         }
@@ -208,7 +214,10 @@ pub fn load_first_party(
         }
     };
     match catalog.bundles() {
-        [bundle] if bundle.identity().id == identity => Ok(catalog),
+        [bundle] if bundle.identity().id == identity => {
+            catalog.full_tool_plane = grants_full_tool_plane(bundle);
+            Ok(catalog)
+        }
         bundles => Err(BundleError::FirstPartyBundle {
             identity: identity.to_string(),
             detail: format!(

@@ -12,6 +12,7 @@ const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identit
 #[derive(Debug)]
 pub struct BundleCatalog {
     bundles: Vec<Arc<Bundle>>,
+    full_tool_plane: BTreeSet<String>,
     agents: BTreeMap<String, (usize, usize)>,
     resources: BTreeMap<(ExportKind, String), (usize, usize)>,
     local_resources: BTreeMap<(String, ExportKind, String), String>,
@@ -31,6 +32,7 @@ impl BundleCatalog {
     fn from_shared(bundles: Vec<Arc<Bundle>>) -> Result<Self, BundleError> {
         let mut catalog = Self {
             bundles,
+            full_tool_plane: BTreeSet::new(),
             agents: BTreeMap::new(),
             resources: BTreeMap::new(),
             local_resources: BTreeMap::new(),
@@ -128,9 +130,20 @@ impl BundleCatalog {
             .map(|catalog| Arc::clone(&catalog.bundle))
             .collect::<Vec<_>>();
         let mut catalog = Self::from_shared(bundles)?;
+        catalog.full_tool_plane = catalogs
+            .iter()
+            .filter(|catalog| catalog.full_tool_plane)
+            .map(|catalog| catalog.bundle.identity().id.clone())
+            .collect();
         let records = encode_verified_catalog_records(catalogs)?;
         catalog.semantic_identity_v1 = Some(encode_semantic_identity_v1(&records)?);
         Ok(catalog)
+    }
+
+    /// Whether the host granted this bundle access to the full Harness plane.
+    #[must_use]
+    pub fn grants_full_tool_plane(&self, bundle_id: &str) -> bool {
+        self.full_tool_plane.contains(bundle_id)
     }
 
     /// Domain-separated semantic identity bytes when built from verified catalogs.
@@ -246,6 +259,7 @@ fn encode_verified_catalog_records(
             append_bytes(&mut record, bundle.identity().publisher.as_bytes())?;
             append_bytes(&mut record, bundle.digest().as_bytes())?;
         }
+        record.push(u8::from(catalog.full_tool_plane));
         records.push(record);
     }
     records.sort();

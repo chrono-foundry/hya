@@ -212,6 +212,7 @@ fn catalog_from_bundle(bundle: Bundle, bytes: Vec<u8>, digest: String) -> Prepar
     };
     let index = build_index(std::slice::from_ref(&bundle));
     PreparedCatalog {
+        full_tool_plane: false,
         bundle: std::sync::Arc::new(bundle),
         index,
         schemas,

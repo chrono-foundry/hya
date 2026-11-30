@@ -253,6 +253,7 @@ Manage `.hyabundle` packages in `--user` scope (default, `~/.local/share/hya/bun
 | Command | Description |
 | --- | --- |
 | `hya bundle install [--user\|--project] [-y] [--overwrite] <PACKAGE>` | Verify, self-check, and install a `.hyabundle` package. |
+| `hya bundle install [--user] [-y] [--overwrite] --sigstore <PATH> <PACKAGE>` | Verify detached official Sigstore provenance offline and install the package into the user registry. |
 | `hya bundle install [--user\|--project] [-y] [--overwrite] --claude <SOURCE>` | Convert and install a Claude Code plugin directory or `<marketplace>#<entry>`. |
 | `hya bundle remove [--user\|--project] [-y] <BUNDLE_ID>` | Uninstall a bundle (`uninstall` is an alias). |
 | `hya bundle enable <BUNDLE_ID>` / `disable <BUNDLE_ID>` | Enable or disable a bundle across scopes without uninstalling it. |
@@ -263,6 +264,31 @@ Manage `.hyabundle` packages in `--user` scope (default, `~/.local/share/hya/bun
 | `hya bundle info [--user\|--project] <BUNDLE_ID \| -f PACKAGE>` | Inspect bundle digests, agents, skills, tools, hooks, MCP servers, and APIs. |
 | `hya bundle search [--user\|--project] <QUERY>` | Case-insensitive search across bundle, agent, and skill IDs. |
 | `hya bundle schema [--user\|--project] <BUNDLE_ID \| PACKAGE>` | Show custom URI schemes (`schemas:`) declared by a bundle. |
+
+Use a detached Sigstore bundle to install an official release that requests
+`tool_plane: full`.
+
+```sh
+hya bundle install --sigstore plan.hyabundle.sigstore.json plan.hyabundle
+hya bundle info --user hya/plan
+```
+
+`--sigstore <PATH>` takes a Sigstore bundle JSON file authenticating the
+SHA-256 of the exact `.hyabundle` archive. It accepts user-scope package installs
+and checks the official release policy from ADR-0042 before confirmation,
+package self-checks, or registry writes. An unreadable, invalid, mismatched,
+or unofficial proof aborts installation. Unsigned installs and project bundles
+use the `local` tier and the `internal_public` tool plane. Reinstall the same
+archive with its proof to add provenance to an existing unsigned install.
+
+User-scope `bundle info` and install output report `trust_tier=<tier>`. The
+registry stores the claimed tier (`local`, `verified`, or `official`), archive
+SHA-256, detached JSON, and the signed archive for offline re-verification.
+Loading checks the signature and matches the signed prepared payload against
+the installed payload. Invalid stored official provenance yields `local`.
+Only a verified `official` install that declares `tool_plane: full` gets that
+plane. Bundles loaded from the trusted in-tree or release-prefix sources retain
+their existing full-plane eligibility during the distribution transition.
 
 > **Publication vs. activation:** Package publication validates the merged catalog after first-party shadowing, the complete installed `BundleCatalog`, and reserved core Agent ids before atomic generation publication. At runtime, each JavaScript activation materializes only the selected Agent's captured Tool/Hook/Skill capability closure and exact-path-matched JavaScript Extension entrypoints.
 

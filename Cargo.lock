@@ -1502,6 +1502,7 @@ dependencies = [
  "hya-api",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-bundle-trust",
  "hya-child-io",
  "hya-core",
  "hya-engine",
@@ -1538,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.52.0"
+version = "0.52.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1583,6 +1584,7 @@ name = "hya-bundle"
 version = "0.0.0"
 dependencies = [
  "hya-bundle-prepare",
+ "hya-bundle-trust",
  "hya-proto",
  "hya-version",
  "serde",
@@ -1638,12 +1640,15 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
+ "base64 0.22.1",
  "clap",
  "futures",
+ "hex",
  "hya-api",
  "hya-app",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-bundle-trust",
  "hya-engine",
  "hya-plugin-claude",
  "hya-proto",
@@ -1651,13 +1656,18 @@ dependencies = [
  "hya-server",
  "hya-tool",
  "hya-version",
+ "rcgen",
  "reqwest 0.12.28",
+ "ring",
  "semver",
  "serde_json",
+ "serde_json_canonicalizer",
  "sevenz-rust2",
  "sha2",
+ "sqlx",
  "tempfile",
  "tokio",
+ "x509-cert",
 ]
 
 [[package]]

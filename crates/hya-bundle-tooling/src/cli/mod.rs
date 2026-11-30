@@ -18,7 +18,7 @@ mod smoke;
 mod strict;
 mod verify;
 
-use install::{install_dispatch, remove};
+use install::{InstallInput, install_dispatch, remove};
 use inventory::{info, info_file, list, search};
 use schema::schema;
 use verify::{pack, verify};
@@ -88,6 +88,14 @@ pub enum BundleCommand {
         /// `<marketplace-root>#<entry>` translated into a standard bundle.
         #[arg(long, value_name = "SOURCE")]
         claude: Option<PathBuf>,
+        /// Detached Sigstore bundle JSON for a user-scope package install.
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "package",
+            conflicts_with = "claude"
+        )]
+        sigstore: Option<PathBuf>,
         /// Accept a namespace conflict (replacing the incumbent bundle) and
         /// same-bundle downgrades instead of failing.
         #[arg(long)]
@@ -260,13 +268,17 @@ async fn run_inner(
         BundleCommand::Install {
             package,
             claude,
+            sigstore,
             overwrite,
             scope,
             yes,
         } => {
             install_dispatch(
-                package,
-                claude,
+                InstallInput {
+                    package,
+                    claude,
+                    sigstore,
+                },
                 policy(overwrite),
                 scope.target(),
                 yes,

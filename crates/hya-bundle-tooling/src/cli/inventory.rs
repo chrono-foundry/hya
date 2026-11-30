@@ -30,6 +30,7 @@ fn format_info_file(package: &Path) -> anyhow::Result<String> {
     let _ = writeln!(out, "version: {}", identity.version);
     let _ = writeln!(out, "publisher: {}", identity.publisher);
     let _ = writeln!(out, "origin: package");
+    let _ = writeln!(out, "trust_tier: local");
     let _ = writeln!(out, "state: inspected");
     let _ = writeln!(out, "immutable: false");
     let _ = writeln!(
@@ -297,6 +298,10 @@ async fn info_installed(bundle_id: &str) -> anyhow::Result<bool> {
     println!("publisher={}", identity.publisher);
     println!("origin=installed");
     println!("scope=user");
+    println!(
+        "trust_tier={}",
+        hya_app::bundle_registry::trust_tier_label(loaded.trust_tier)
+    );
     println!("format=public-v1");
     println!("state={}", if enabled { "active" } else { "disabled" });
     println!("immutable=false");
@@ -323,6 +328,7 @@ fn info_project(bundle: &ProjectBundle) {
     println!("publisher={}", identity.publisher);
     println!("origin=project");
     println!("scope=project");
+    println!("trust_tier=local");
     println!("format=source");
     println!("path={}", bundle.dir().display());
     println!("state=active");

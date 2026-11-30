@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hya_app::bundle_registry::BundleInstallCandidate;
+use hya_app::bundle_registry::{BundleInstallCandidate, BundleInstallProvenance};
 use hya_bundle::{Bundle, BundleCatalog};
 use hya_server::{BUNDLE_IMMUTABLE, BundleControlError};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -325,6 +325,34 @@ pub async fn run_check(root: &Path, bundle: &Bundle) -> Result<SelfCheck, Bundle
 #[must_use]
 pub fn reserved_agent_ids() -> Vec<&'static str> {
     vec![hya_engine::BARE_AGENT_ID]
+}
+
+/// Verify a detached Sigstore proof against the exact archive that was inspected.
+pub fn verify_install_provenance(
+    package: &Path,
+    sidecar: &Path,
+    public: &PublicPackageInspection,
+) -> anyhow::Result<BundleInstallProvenance> {
+    use anyhow::Context as _;
+    use std::io::Read as _;
+
+    // The original path may have changed since staging. The staged digest
+    // binds this bounded read to the bytes that passed package inspection.
+    let mut archive = Vec::new();
+    std::fs::File::open(package)
+        .with_context(|| format!("open signed archive {}", package.display()))?
+        .take(hya_bundle::PUBLIC_PACKAGE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut archive)
+        .with_context(|| format!("read signed archive {}", package.display()))?;
+    let signature = std::fs::read_to_string(sidecar)
+        .with_context(|| format!("read Sigstore bundle {}", sidecar.display()))?;
+    let proof = BundleInstallProvenance::verify(archive, signature)
+        .with_context(|| format!("verify Sigstore bundle {}", sidecar.display()))?;
+    anyhow::ensure!(
+        proof.archive_sha256() == public.source_digest,
+        "signed archive changed after inspection"
+    );
+    Ok(proof)
 }
 
 /// The registry candidate of an inspected package.

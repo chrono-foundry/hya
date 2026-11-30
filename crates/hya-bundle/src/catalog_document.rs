@@ -20,6 +20,7 @@ pub struct PreparedBundleIndex {
 /// One decoded Bundle with derived runtime lookups and its canonical stored bytes.
 #[derive(Clone, Debug)]
 pub struct PreparedCatalog {
+    pub(crate) full_tool_plane: bool,
     pub(crate) bundle: std::sync::Arc<Bundle>,
     pub(crate) index: Vec<PreparedBundleIndex>,
     pub(crate) schemas: Vec<PreparedBundleSchemas>,
@@ -31,6 +32,11 @@ pub struct PreparedCatalog {
 }
 
 impl PreparedCatalog {
+    /// Apply the provenance independently verified by the host for these bytes.
+    pub fn set_verified_trust(&mut self, tier: hya_bundle_trust::TrustTier) {
+        self.full_tool_plane = crate::grants_full_tool_plane_for_tier(&self.bundle, tier);
+    }
+
     /// Prepared installable payloads in catalog order.
     #[must_use]
     pub fn bundles(&self) -> &[Bundle] {

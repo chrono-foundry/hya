@@ -24,8 +24,8 @@ pub use first_party::{
     FIRST_PARTY_PREREQUISITES, FIRST_PARTY_SOURCE_ROOT_ENV, FirstPartySource, PRESET_BUNDLES,
     first_party_bundle, first_party_bundle_optional, first_party_package_name, first_party_source,
     first_party_source_directory, first_party_source_root, grants_full_tool_plane,
-    is_trusted_first_party, load_first_party, resolve_first_party_bundles,
-    resolve_first_party_bundles_with,
+    grants_full_tool_plane_for_tier, is_trusted_first_party, load_first_party,
+    resolve_first_party_bundles, resolve_first_party_bundles_with,
 };
 pub use hook::{
     IdentityReaderFn, SourcePreparerFn, has_source_preparer, prepare_source_via_hook,

@@ -19,11 +19,12 @@ mod check;
 mod listings;
 
 pub use changes::{
-    InstallTarget, Installed, Removed, install, project_bundle, remove, set_enabled,
+    InstallTarget, Installed, Removed, install, install_with_provenance, project_bundle, remove,
+    set_enabled,
 };
 pub use check::{
     SelfCheck, inspect_installable, inspect_package, install_candidate, reserved_agent_ids,
-    run_check, run_self_check, validate_package_path,
+    run_check, run_self_check, validate_package_path, verify_install_provenance,
 };
 pub use listings::{BundleManager, listings, listings_for};
 
