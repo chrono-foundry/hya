@@ -78,7 +78,7 @@ See **[Developing, Installing & Publishing Bundles](../extend/bundles.md)**, **[
 | Surface | Contract |
 | --- | --- |
 | Cargo alias `cargo build-core` | `cargo build -p hya-backend --bin hya` (defined in `.cargo/config.toml`). |
-| Global flag `--bundles <SPEC>` | Supported across all `hya` commands and daemon auto-start. Profiles (`bare`, `full`), presets (`static`, `presets`, `tui`, `providers`), negation (`-<name>`), prerequisite closure, and precedence are specified in **[CLI Reference](../reference/cli.md#global-options)**. |
+| Global flag `--bundles <SPEC>` | Supported on runtime-composing `hya` commands whose `FlagCaps` allow bundle selection, and propagated to auto-started daemons. Install the official `default` profile, then select from installed bundles using names, presets (`static`/`presets`, `tui`, `providers`), and negation (`-<name>`). Use `--bare` for zero bundles. See the [CLI reference](../reference/cli.md#built-in-bundle-selection---bundles) for prerequisite closure and precedence. |
 | `HYA_BUILTIN_BUNDLES` | Same `<SPEC>` grammar as `--bundles`. Precedence: `--bare` / `--bundles` > `HYA_BUILTIN_BUNDLES` > `config.toml` `bundles.builtin`. |
 | `HYA_PREBUILT_BUNDLES_DIR` | `:`-separated directories searched after fresh local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and before staged `.hyabundle` packages. Subject to lockstep `abi_digest_v2()` verification. |
 | `HYA_DEV_SKIP_MISSING_BUNDLES` | `1` or `true` (non-installed Cargo dev layouts only; ignored in `<prefix>/bin/`). Skips `AbiError::DisabledOrMissing` per engine native bundle with a `WARN` log. |

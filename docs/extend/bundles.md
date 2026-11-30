@@ -264,7 +264,7 @@ The deterministic four-crate **ABI SDK** (`hya-proto`, `hya-tool`, `hya-provider
 
 #### Provider kinds (`capabilities: [providers]`)
 
-A native ABI v2 bundle can add model provider kinds by declaring `providers` in `runtime.capabilities` and pushing `hya_provider::ProviderKindEntry` entries in `export_native_bundle_v2!` (each providing a `Protocol` and an optional `ProviderAuthFlow` for `hya auth login --oauth <oauth_type>`). A bundle that registers providers without declaring `providers` fails to load. See the four official provider bundles in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) for complete implementations.
+A native ABI v2 bundle can add model provider kinds by declaring `providers` in `runtime.capabilities` and pushing `hya_provider::ProviderKindEntry` entries in `export_native_bundle_v2!` (each providing a `Protocol` and an optional `ProviderAuthFlow` for `hya auth login <provider> --oauth <oauth_type>`). A bundle that registers providers without declaring `providers` fails to load. See the four official provider bundles in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) for complete implementations.
 
 #### Adding TUI extensions (`tui:`) and CLI commands (`cli:`)
 
@@ -412,15 +412,17 @@ Before running Cargo, Hya prints the resolved Git commit, required `rustc -V`, a
 
 ### 3.4 Air-gapped / offline mirrors
 
-Export a self-contained static mirror (archives, manifests, ABI snapshots, and detached Sigstore proofs) on a connected host and install from it offline:
+`hya bundle mirror` exports a self-contained static mirror for offline installation. It includes prebuilt `.hyabundle` archives for the selected `--target` and `--abi-digest`, the bundle, profile, and index manifests, and any published advisories and detached Sigstore proofs.
 
 ```sh
-# On a connected machine (omit --abi-digest to use the current host's ABI)
+# On a connected machine (omit --abi-digest to use the running host's ABI digest)
 hya bundle mirror --profile default --target x86_64-unknown-linux-gnu --out ./hya-mirror
 
 # On the air-gapped machine
 hya bundle install --profile default --registry "file://$PWD/hya-mirror" -y
 ```
+
+For offline native source builds, supply the ABI SDK separately via `HYA_ABI_SDK_DIR` or `HYA_ABI_SDK_ARCHIVE` as described in [§3.3](#33-installing-native-bundles-from-source-or-git).
 
 ### 3.5 Importing Claude Code plugins (`--claude`)
 

@@ -76,6 +76,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if needs_resync {
             let refreshed = sdk.get_session(&session.id).await?;
             let messages = sdk.list_messages(&session.id).await?;
+            // Single-page transcript (at most 50 messages). For longer histories,
+            // follow page.next_cursor and collect every page before seeding the mirror.
             mirror = SessionMirror::from_session(&refreshed, messages.messages);
             continue;
         }
@@ -116,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Sdk::stream_session` opens a **single SSE attempt** without hidden retries or successor discovery, keeping client state deterministic:
 
-- When `mirror.apply(&frame)` returns **`true`** (caused by a `resync` frame when a slow consumer lagged behind the server's ring buffer, or by `sessionReverted` on `/undo` / `/redo`), re-fetch durable state with `sdk.get_session(&id)` and `sdk.list_messages(&id)`, then re-seed with `SessionMirror::from_session(&session, messages.messages)`. By the time `apply` returns, `last_seq` has already advanced to the resync watermark or the revert event sequence. A revert can also hide or restore messages, so refresh the transcript together with the session.
+- When `mirror.apply(&frame)` returns **`true`** (caused by a `resync` frame when a slow consumer lagged behind the server's ring buffer, or by `sessionReverted` on `/undo` / `/redo`), re-fetch the session with `sdk.get_session(&id)` and the first transcript page (up to 50 messages) with `sdk.list_messages(&id)`. While `page.has_more` is true, pass `page.next_cursor` to `GET /v2/sessions/{id}/messages?page.cursor=...` and append each page's messages in order. Once `page.has_more == false`, re-seed with `SessionMirror::from_session(&session, all_messages)`. Seeding with the first page alone advances the mirror to `session.last_seq` and leaves later pages missing. By the time `apply` returns, `last_seq` has already advanced to the resync watermark or the revert event sequence. A revert can also hide or restore messages, so refresh the transcript together with the session.
 - On **`serverStopping`** (`reason == "restart"`), wait for the replacement daemon advertised in `<db>.server.json`, construct a new `Sdk`, and reconnect from `mirror.last_seq`. On `"stop"` or `"signal"`, treat the backend as stopped.
 - Ephemeral `seq == 0` streaming deltas can be lost across a restart and are never replayed; durable parts and transcript reads are always authoritative.
 
@@ -146,7 +148,7 @@ Scoped calls send `directory` as a query parameter on `GET`/`DELETE` or body fie
 | `list_sessions` | `async fn(&self, page: Option<pb::PageRequest>) -> Result<pb::ListSessionsResponse, SdkError>` | `GET /v2/sessions` |
 | `list_project_sessions` | `async fn(&self, project: &str, page: Option<pb::PageRequest>) -> Result<pb::ListSessionsResponse, SdkError>` | `GET /v2/sessions?projectId=...` |
 | `update_session` | `async fn(&self, request: pb::UpdateSessionRequest) -> Result<pb::SessionInfo, SdkError>` | `PATCH /v2/sessions/{id}` |
-| `list_messages` | `async fn(&self, session: &str) -> Result<pb::ListMessagesResponse, SdkError>` | `GET /v2/sessions/{id}/messages` |
+| `list_messages` | `async fn(&self, session: &str) -> Result<pb::ListMessagesResponse, SdkError>` | `GET /v2/sessions/{id}/messages` returns the first page (up to 50 messages). Follow `page.next_cursor` with `GET /v2/sessions/{id}/messages?page.cursor=...` until `page.has_more == false`, then seed `SessionMirror::from_session(&session, all_messages)` with the complete transcript. |
 | `todo` | `async fn(&self, session: &str) -> Result<pb::TodoList, SdkError>` | `GET /v2/sessions/{id}/todo` |
 | `list_events` | `async fn(&self, session: &str, since_seq: u64) -> Result<pb::ListEventsResponse, SdkError>` | `GET /v2/sessions/{id}/events?sinceSeq=...` |
 | `list_raw_events` | `async fn(&self, session: &str, since_seq: u64) -> Result<pb::ListEventsResponse, SdkError>` | `GET /v2/sessions/{id}/events?sinceSeq=...&includeRaw=true` |
