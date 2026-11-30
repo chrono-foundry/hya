@@ -84,6 +84,8 @@ function harness(options: { directory?: string; remote?: boolean; sessions?: Ses
     get directory() { return directory },
     setDirectory(next: string) { directory = next; calls.push(["setDirectory", next]) },
     bootstrap: async () => ({ location: { version: minimumBackendVersion }, agents: [{ name: "hya-main" }], models: [{ id: "hya/echo", providerId: "hya", modelId: "echo" }] }),
+    resolveProject: async () => undefined,
+    getProjectTrust: async (path: string) => ({ canonicalPath: path, trust: "all", detectedArtifacts: [] }),
     ensureProjectForPath: async (path: string) => {
       calls.push(["ensureProjectForPath", path])
       return { project: work, created: false }

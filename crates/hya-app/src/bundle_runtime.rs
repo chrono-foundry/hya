@@ -30,7 +30,7 @@ pub(crate) struct CachedBundleSource {
 }
 
 /// One bundle's configuration location plus, for bundles that start a
-/// process or MCP server, the `config.yml` content digest read at refresh.
+/// process or MCP server, the `config.toml` content digest read at refresh.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct BundleRuntimeConfig {
     location: BundleConfigLocation,
@@ -426,6 +426,10 @@ pub(crate) async fn prepare_source(
     declaration.update(fingerprint);
     if process.is_some() || !bundle.mcp().is_empty() {
         let root = materialize(bundle)?;
+        let effective = bundle_config
+            .materialize(&root.0)
+            .map_err(|error| invalid("prepare bundle configuration", error))?;
+        let bundle_config = &effective;
         if let Some(process) = process {
             let mut command = argv(&process.command, &root.0, bundle_config);
             let kind = match process.kind {
@@ -464,6 +468,7 @@ pub(crate) async fn prepare_source(
                 command,
                 timeout_ms: process.timeout_ms,
                 env,
+                config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             };
@@ -671,7 +676,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("hya-bundle-config-{}", hya_proto::SessionId::new()));
         crate::bundle_config::bundle_config_location(
-            &root.join("hya/config.yaml"),
+            &root.join("hya/config.toml"),
             bundle_id,
             crate::bundle_config::BundleConfigScope::User,
         )
@@ -784,7 +789,7 @@ for line in sys.stdin:
             assert_eq!(absent.watched(), watched);
             let before = fingerprint(bundle, &absent).unwrap();
             std::fs::create_dir_all(loc.dir()).unwrap();
-            std::fs::write(loc.file(), "key: value\n").unwrap();
+            std::fs::write(loc.file(), "key = \"value\"\n").unwrap();
             let after = fingerprint(
                 bundle,
                 &BundleRuntimeConfig::capture(bundle, process, loc.clone()),

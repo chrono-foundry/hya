@@ -168,7 +168,7 @@ export function createProviderController({ store, client, refresh, pickModel }: 
     const model = form.model ?? ""
     const outcome = await run({ kind: "deleteModel", label: `Deleting the config entry of ${model}`, provider }, (signal) => client.removeProviderModel(provider, model, signal))
     if (!outcome.ok) return formFailed(form, outcome)
-    await succeeded({ tone: "ok", text: `Deleted the config.yaml entry of ${model}` })
+    await succeeded({ tone: "ok", text: `Deleted the models.toml entry of ${model}` })
   }
 
   async function saveModel(form: FormState, values: Record<string, string>): Promise<void> {
@@ -181,7 +181,7 @@ export function createProviderController({ store, client, refresh, pickModel }: 
     const modelId = body.modelId
     const outcome = await run({ kind: "model", label: `Saving ${modelId}`, provider }, (signal) => client.setProviderModel(provider, body, signal))
     if (!outcome.ok) return formFailed(form, outcome)
-    await succeeded({ tone: "ok", text: `Saved ${modelId} to config.yaml` }, (current) => ({ ...current, model: `${provider}/${modelId}` }))
+    await succeeded({ tone: "ok", text: `Saved ${modelId} to models.toml` }, (current) => ({ ...current, model: `${provider}/${modelId}` }))
   }
 
   async function command(next: ProviderCommand): Promise<void> {

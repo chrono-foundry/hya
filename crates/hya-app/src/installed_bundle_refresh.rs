@@ -9,11 +9,12 @@ use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
 use hya_engine::{
     CoreError, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
 };
-use sha2::Digest as _;
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::bundle_config::BundleConfigResolver;
 
+/// Active installed bundles after applying `selection`, registry `disabled`
+/// ids, and `requires` satisfaction.
 pub(crate) struct ActiveBundles {
     /// Enabled, satisfied installed catalogs in registry order.
     pub(crate) installed: Vec<PreparedCatalog>,
@@ -151,19 +152,13 @@ pub(crate) fn retain_satisfied(
     }
 }
 
-/// Default path of the installed Bundle registry SQLite file.
-///
-/// Uses `$XDG_DATA_HOME/hya/bundles/registry.sqlite3`, else
-/// `$HOME/.local/share/hya/bundles/registry.sqlite3`, else a cwd-relative fallback.
+/// Installed bundle registry under the Hya data root, with a cwd-relative
+/// fallback when the root cannot be resolved.
 #[must_use]
 pub fn bundle_registry_path() -> PathBuf {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(data_home).join("hya/bundles/registry.sqlite3");
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home).join(".local/share/hya/bundles/registry.sqlite3");
-    }
-    PathBuf::from(".local/share/hya/bundles/registry.sqlite3")
+    hya_paths::data_dir()
+        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+        .join("bundles/registry.sqlite3")
 }
 
 /// One runtime source cache key: the bundle id and its runtime fingerprint
@@ -285,12 +280,12 @@ pub(crate) struct BaseCatalogs {
 }
 
 /// One composed catalog tier: the Bundle catalog, every Bundle-kind runtime
-/// source keyed for the [`SourceCache`], and the `config.yml` files of the
+/// source keyed for the [`SourceCache`], and the `config.toml` files of the
 /// spawning bundles with the digest each source started with.
 pub(crate) struct Composition {
     pub(crate) bundles: Arc<BundleCatalog>,
     pub(crate) sources: BTreeMap<SourceKey, RuntimeSource>,
-    pub(crate) watched: Vec<(PathBuf, Option<[u8; 32]>)>,
+    pub(crate) watched: Vec<(crate::bundle_config::BundleConfigLocation, Option<[u8; 32]>)>,
 }
 
 impl Composition {
@@ -389,7 +384,7 @@ pub(crate) async fn compose(
         })?;
         let config = crate::bundle_runtime::BundleRuntimeConfig::capture(bundle, process, location);
         if config.watched() {
-            watched.push((config.location().file().to_path_buf(), config.digest()));
+            watched.push((config.location().clone(), config.digest()));
         }
         let fingerprint = crate::bundle_runtime::fingerprint(bundle, &config).map_err(attribute)?;
         let key = (id.clone(), fingerprint);
@@ -432,15 +427,15 @@ pub struct InstalledBundleRefresh {
     registry: OnceCell<BundleRegistry>,
     applied_generation: Mutex<u64>,
     config_file: PathBuf,
-    /// `config.yml` files of the spawning bundles last published, with the
+    /// `config.toml` files of the spawning bundles last published, with the
     /// content digest each runtime source was started with.
-    watched_configs: Mutex<Vec<(PathBuf, Option<[u8; 32]>)>>,
+    watched_configs: Mutex<Vec<(crate::bundle_config::BundleConfigLocation, Option<[u8; 32]>)>>,
     initialized: AtomicBool,
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     /// Read-only host services behind bundle process capabilities.
     host_reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
-    /// Active built-in bundle selection from `config.yaml`.
+    /// Active built-in bundle selection from `config.toml`.
     builtin_selection: hya_bundle::BuiltinBundleSelection,
 }
 
@@ -485,7 +480,7 @@ impl InstalledBundleRefresh {
         self
     }
 
-    /// Filter installed bundles according to `config.yaml` `bundles.builtin`.
+    /// Filter installed bundles according to `config.toml` `bundles.builtin`.
     #[must_use]
     pub fn with_builtin_selection(mut self, selection: hya_bundle::BuiltinBundleSelection) -> Self {
         self.builtin_selection = selection;
@@ -498,14 +493,14 @@ impl InstalledBundleRefresh {
     }
 
     /// Resolve user-scope bundle configuration beside `config_file` (the Hya
-    /// `config.yaml`, which need not exist) instead of the active one.
+    /// `config.toml`, which need not exist) instead of the active one.
     #[must_use]
     pub fn with_config_file(mut self, config_file: PathBuf) -> Self {
         self.config_file = config_file;
         self
     }
 
-    /// The Hya `config.yaml` user-scope bundle configuration resolves beside.
+    /// The Hya `config.toml` user-scope bundle configuration resolves beside.
     pub(crate) fn config_file(&self) -> &std::path::Path {
         &self.config_file
     }
@@ -589,12 +584,9 @@ impl InstalledBundleRefresh {
         let registry_changed = !self.initialized.load(Ordering::Acquire)
             || registry_generation.unwrap_or(0) != *applied_generation;
         let config_changed = inspect_configs
-            && watched_configs.iter().any(|(file, digest)| {
-                std::fs::read(file)
-                    .ok()
-                    .map(|bytes| <[u8; 32]>::from(sha2::Sha256::digest(bytes)))
-                    != *digest
-            });
+            && watched_configs
+                .iter()
+                .any(|(location, digest)| location.content_digest() != *digest);
         if !registry_changed && !config_changed {
             return Ok(false);
         }
@@ -651,7 +643,7 @@ impl InstalledBundleRefresh {
                     .map_err(|error| CoreError::Invalid(error.to_string()))?,
             );
             if config.watched() {
-                watched.push((config.location().file().to_path_buf(), config.digest()));
+                watched.push((config.location().clone(), config.digest()));
             }
             match compose(
                 &[],

@@ -59,20 +59,18 @@ Hya also includes handy built-in commands like **`/init`** (drafts an `AGENTS.md
 
 **MCP** lets Hya plug into local stdio tool servers or remote HTTP MCP servers—database inspectors, browser automation, issue trackers, documentation search, and more.
 
-Add MCP servers under `mcp:` in `~/.config/hya/config.yaml`:
+Add MCP servers in `[mcp.<name>]` tables in `~/.config/hya/config.toml`:
 
-```yaml
-mcp:
-  memory:
-    command: ["npx", "-y", "@modelcontextprotocol/server-memory"]
+```toml
+[mcp.memory]
+command = ["npx", "-y", "@modelcontextprotocol/server-memory"]
 
-  github:
-    command: ["npx", "-y", "@modelcontextprotocol/server-github"]
-    env:
-      GITHUB_PERSONAL_ACCESS_TOKEN: "{env:GITHUB_TOKEN}"
+[mcp.github]
+command = ["npx", "-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "{env:GITHUB_TOKEN}" }
 
-  docs-remote:
-    url: https://mcp.example.com/mcp
+[mcp.docs-remote]
+url = "https://mcp.example.com/mcp"
 ```
 
 Every tool from an MCP server appears to Hya as `mcp__<server>__<tool>` (for example `mcp__github__list_issues`) and goes through Hya's normal permission checks.
@@ -92,12 +90,11 @@ When Hya needs to inspect 20 files or run several tools back-to-back, calling on
 
 ### Usage & Configuration
 
-Enable it in `~/.config/hya/config.yaml` (then run `hya serve restart`):
+Enable it in `~/.config/hya/config.toml` (then run `hya server restart`):
 
-```yaml
-tools:
-  code:
-    mode: with_tools   # normal (off) | with_tools | only
+```toml
+[tools.code]
+mode = "with_tools"   # normal | with_tools | only
 ```
 
 - `normal` *(default)*: `code-mode__run` is not loaded.

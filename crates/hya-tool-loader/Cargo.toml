@@ -11,6 +11,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+hya-paths.workspace = true
 async-trait = { workspace = true }
 futures = { workspace = true }
 hya-bundle = { workspace = true }

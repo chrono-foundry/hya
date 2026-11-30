@@ -1479,6 +1479,7 @@ dependencies = [
  "hya-core",
  "hya-engine",
  "hya-mcp",
+ "hya-paths",
  "hya-plugin",
  "hya-proto",
  "hya-provider",
@@ -1493,16 +1494,20 @@ dependencies = [
  "libsqlite3-sys",
  "rand_core 0.9.5",
  "reqwest 0.12.28",
+ "schemars 1.2.3",
  "semver",
  "serde",
  "serde_json",
  "serde_norway",
  "sha2",
  "sqlx",
+ "tempfile",
  "thiserror 1.0.69",
  "time",
  "tokio",
  "tokio-util",
+ "toml",
+ "toml_edit",
  "tonic",
  "tower",
  "tracing",
@@ -1511,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.52.2"
+version = "0.53.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1527,6 +1532,7 @@ dependencies = [
  "hya-bundle-tooling",
  "hya-cli-driver-example",
  "hya-engine",
+ "hya-paths",
  "hya-proto",
  "hya-provider",
  "hya-relay",
@@ -1602,6 +1608,7 @@ dependencies = [
  "hya-bundle-prepare",
  "hya-bundle-trust",
  "hya-engine",
+ "hya-paths",
  "hya-plugin-claude",
  "hya-proto",
  "hya-runtime-abi",
@@ -1736,6 +1743,7 @@ dependencies = [
  "hya-bundle",
  "hya-bundle-prepare",
  "hya-core",
+ "hya-paths",
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
@@ -1784,6 +1792,7 @@ dependencies = [
  "hya-app",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-paths",
  "hya-proto",
  "hya-store",
  "hya-version",
@@ -1808,6 +1817,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "hya-paths"
+version = "0.0.0"
 
 [[package]]
 name = "hya-plugin"
@@ -1864,6 +1877,7 @@ dependencies = [
  "hya-provider-test-support",
  "reqwest 0.12.28",
  "secrecy",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
@@ -1978,6 +1992,7 @@ dependencies = [
  "hya-bundle-prepare",
  "hya-engine",
  "hya-mcp",
+ "hya-paths",
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
@@ -2013,6 +2028,7 @@ name = "hya-store"
 version = "0.0.0"
 dependencies = [
  "futures",
+ "hya-paths",
  "hya-proto",
  "libc",
  "libsqlite3-sys",
@@ -2048,6 +2064,7 @@ dependencies = [
  "futures",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-paths",
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
@@ -3831,8 +3848,21 @@ checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
  "ref-cast",
+ "schemars_derive",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -3916,6 +3946,17 @@ name = "serde_derive"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
 dependencies = [
  "proc-macro2",
  "quote",

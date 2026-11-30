@@ -200,7 +200,8 @@ export function loadConfig(path: string | undefined): ConfigResult {
     return { ok: false, error: `no config at ${path}` };
   }
   try {
-    return parseConfig(Bun.YAML.parse(text));
+    const parsed = path.endsWith(".yml") || path.endsWith(".yaml") ? Bun.YAML.parse(text) : Bun.TOML.parse(text);
+    return parseConfig(parsed);
   } catch (error) {
     return { ok: false, error: `${path}: ${error instanceof Error ? error.message : String(error)}` };
   }

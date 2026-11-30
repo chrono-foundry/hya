@@ -15,8 +15,8 @@ fn workflow_is_an_unknown_command_in_bare_or_when_bundle_disabled() -> TestResul
     let cfg = s.0.join("config/hya");
     fs::create_dir_all(&cfg)?;
     fs::write(
-        cfg.join("config.yaml"),
-        "schema_version: 2\nbundles:\n  builtin:\n    profile: full\n    disable:\n      - hya/workflow\n",
+        cfg.join("config.toml"),
+        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"full\"\ndisable = [\"hya/workflow\"]\n",
     )?;
     let disabled_out = s.hya().args(["workflow", "list"]).output()?;
     assert!(unknown(&disabled_out), "{}", combined_text(&disabled_out));

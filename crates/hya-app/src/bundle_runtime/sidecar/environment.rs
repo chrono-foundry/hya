@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -145,28 +144,17 @@ impl BoundSidecarFactory for BundleSidecarFactory {
                     .ok_or_else(|| CoreError::AgentDefinitionMissing {
                         agent_id: self.stable_agent_id.clone(),
                     })?;
-                let files = crate::agent_model_config::AgentModelConfigFiles::new(
-                    crate::config::active_config_path(),
-                );
-                let config_file = files
-                    .path_for_binding(&self.binding, definition.origin)
-                    .and_then(|path| std::path::absolute(path).map_err(Into::into))
-                    .map_err(|error| {
-                        CoreError::Invalid(format!("resolve bundle configuration path: {error}"))
-                    })?;
-                let config_dir = config_file.parent().ok_or_else(|| {
-                    CoreError::Invalid("bundle configuration path has no parent".to_string())
+                let bundle_id = definition.origin.bundle_id().ok_or_else(|| {
+                    CoreError::Invalid("activation has no owning bundle".to_string())
                 })?;
-                let environment = BTreeMap::from([
-                    (
-                        crate::bundle_config::HYA_BUNDLE_CONFIG_DIR.to_string(),
-                        config_dir.to_string_lossy().into_owned(),
-                    ),
-                    (
-                        crate::bundle_config::HYA_BUNDLE_CONFIG_FILE.to_string(),
-                        config_file.to_string_lossy().into_owned(),
-                    ),
-                ]);
+                let resolver = crate::bundle_config::BundleConfigResolver::new(
+                    crate::config::active_config_path(),
+                    self.binding.project_bundle_dirs().clone(),
+                );
+                let environment = resolver.location(bundle_id)
+                    .and_then(|location| location.materialize(activation_dir))
+                    .map_err(|error| CoreError::Invalid(format!("prepare bundle configuration: {error:#}")))?
+                    .env();
                 let lifecycle = match start.lifecycle {
                     SidecarLifecycle::Transient => ActivationLifecycle::Transient,
                     SidecarLifecycle::Persistent => ActivationLifecycle::Persistent,
@@ -177,6 +165,7 @@ impl BoundSidecarFactory for BundleSidecarFactory {
                     command,
                     timeout_ms: None,
                     env: environment,
+                    config: Default::default(),
                     plugin_dir: None,
                     launch: ProcessLaunch::Bundle {
                         root: activation_dir.to_path_buf(),

@@ -45,7 +45,7 @@ pub async fn cli_contributions(bare: bool, pure: bool) -> anyhow::Result<Vec<Cli
 /// [`cli_contributions`] with an explicit `--bundles <SPEC>` override.
 ///
 /// Precedence matches [`crate::builtin_selection_for`], except malformed
-/// `config.yaml` falls back to the default selection so `hya --help` and read-only
+/// `config.toml` falls back to the default selection so `hya --help` and read-only
 /// inspection keep working. Explicit `--bundles` or `HYA_BUILTIN_BUNDLES`
 /// syntax errors are still returned so typos surface immediately.
 ///
@@ -82,7 +82,7 @@ fn resolve_cli_selection(
             .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV));
     }
     // CLI subcommand discovery (`hya --help`, read-only `hya workflow info`)
-    // must keep working even when `config.yaml` is malformed; runtime and
+    // must keep working even when `config.toml` is malformed; runtime and
     // provider/OAuth commands surface `configured_builtin_bundles()` errors.
     Ok(crate::config::configured_builtin_bundles().unwrap_or_default())
 }
@@ -151,7 +151,7 @@ pub async fn invoke_read_only_bundle_api_for(
     pure: bool,
 ) -> anyhow::Result<Option<NativeBundleApiReply>> {
     // Read-only catalog inspection must remain usable even when runtime
-    // `config.yaml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
+    // `config.toml` is malformed, while explicit `--bundles`/`HYA_BUILTIN_BUNDLES`
     // errors still surface.
     let selection = resolve_cli_selection(bare, bundles)?;
     let active = resolve_active_bundles(&selection, pure)
@@ -236,12 +236,33 @@ fn build_read_only_scope_snapshot(
         .map(|(id, error)| format!("installed bundle {id}: {error}"))
         .collect();
 
+    let permissions =
+        crate::config::PermissionsStore::open(crate::config::active_permissions_path()?)?
+            .snapshot();
+    let trust = crate::config::permissions_file::runtime_roots_trust(&permissions, project_roots);
+    anyhow::ensure!(
+        !trust.has_blocked && !crate::config::permissions_file::path_is_blocked(&permissions, cwd)?,
+        "project trust is set to none in permissions.toml; run `hya trust <path> limited|all` to allow opening"
+    );
+    let workdir =
+        hya_engine::catalog_scope::trusted_workdir(cwd, project_roots, &trust.trusted_all_roots)
+            .then_some(cwd);
+    let trusted_dirs =
+        hya_engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
+
     let mut project_catalogs: Vec<PreparedCatalog> = Vec::new();
     if !pure {
         let mut seen_ids = BTreeSet::new();
         let mut seen_namespaces = BTreeSet::new();
-        for root in project_roots {
-            let bundles_dir = crate::project_bundles::root_bundles_dir(root);
+        for root in &trust.trusted_all_roots {
+            let bundles_dir = match crate::project_bundles::contained_bundle_root(root) {
+                Ok(Some(directory)) => directory,
+                Ok(None) => continue,
+                Err(error) => {
+                    diagnostics.push(format!("project bundle root {}: {error}", root.display()));
+                    continue;
+                }
+            };
             let entries = match std::fs::read_dir(&bundles_dir) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -256,7 +277,9 @@ fn build_read_only_scope_snapshot(
             let mut dirs = Vec::new();
             for entry in entries {
                 match entry {
-                    Ok(entry) if entry.path().is_dir() => dirs.push(entry.path()),
+                    Ok(entry) if entry.file_type().is_ok_and(|ty| ty.is_dir()) => {
+                        dirs.push(entry.path())
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         diagnostics.push(format!(
@@ -268,9 +291,13 @@ fn build_read_only_scope_snapshot(
             }
             dirs.sort();
             for dir in dirs {
-                let declared_id = hya_bundle::read_bundle_identity_via_hook(&dir)
-                    .ok()
-                    .map(|(id, _)| id);
+                let declared_id = if crate::project_bundles::bundle_manifests_are_local(&dir) {
+                    hya_bundle::read_bundle_identity_via_hook(&dir)
+                        .ok()
+                        .map(|(id, _)| id)
+                } else {
+                    None
+                };
                 if declared_id
                     .as_deref()
                     .is_some_and(|id| active.disabled.contains(id))
@@ -345,7 +372,7 @@ fn build_read_only_scope_snapshot(
         .context("build read-only scope bundle catalog")?;
     let mut hasher = Sha256::new();
     hasher.update(b"hya.read-only-cli-scope/v1\0");
-    for root in project_roots {
+    for root in &trusted_dirs {
         hasher.update(root.as_os_str().as_encoded_bytes());
         hasher.update(b"\0");
     }
@@ -369,7 +396,7 @@ fn build_read_only_scope_snapshot(
 
     Ok(ScopeCatalogSnapshot {
         workdir: cwd.to_path_buf(),
-        project_roots: project_roots.to_vec(),
+        project_roots: trusted_dirs.into_iter().map(Path::to_path_buf).collect(),
         bundles,
         runtime_fingerprint,
         diagnostics,
@@ -458,10 +485,12 @@ impl HostCatalogReader for ReadOnlyCliHostRuntime {
     }
 
     async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
-        Ok(crate::config::read_bundle_config_json(
-            &self.config_file,
-            bundle_id,
-        ))
+        crate::bundle_config::BundleConfigResolver::new(
+            self.config_file.clone(),
+            Default::default(),
+        )
+        .read(bundle_id)
+        .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
     }
 
     async fn global_config(&self) -> Result<Value, HostError> {
@@ -482,7 +511,7 @@ impl HostCatalogReader for ReadOnlyCliHostRuntime {
 mod tests {
     use super::*;
     use crate::installed_bundle_refresh::resolve_active_bundles_from;
-    use hya_bundle::{BundleSource, CliCommandKind, SourceFile};
+    use hya_bundle::{BundleSource, SourceFile};
 
     fn prepare(yaml: &str) -> PreparedCatalog {
         let mut files = vec![SourceFile::new("bundle.yaml", yaml.as_bytes().to_vec())];
@@ -499,22 +528,22 @@ mod tests {
     fn installed_bundle_cli_is_driven_by_its_manifest() {
         let selection = BuiltinBundleSelection::full();
 
-        // The installed manifest supplies the prompt claim.
+        // The installed manifest supplies the `goal` command.
         let replacement_goal = prepare(
-            "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [drivers] }\ncli:\n  - { kind: prompt, driver: custom-goal }\n",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\nruntime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [drivers] }\ncli:\n  - { name: goal, driver: custom-goal }\n",
         );
         let active =
             resolve_active_bundles_from(&selection, vec![replacement_goal], BTreeSet::new());
         let contribs = contributions_of(&active);
-        let prompts: Vec<_> = contribs
+        let goals: Vec<_> = contribs
             .iter()
-            .filter(|c| c.command.kind == CliCommandKind::Prompt)
+            .filter(|c| c.command.name == "goal" && c.command.parent.is_empty())
             .collect();
-        assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].bundle, "hya/goal");
-        assert_eq!(prompts[0].command.driver.as_deref(), Some("custom-goal"));
+        assert_eq!(goals.len(), 1);
+        assert_eq!(goals[0].bundle, "hya/goal");
+        assert_eq!(goals[0].command.driver.as_deref(), Some("custom-goal"));
 
-        // An installed bundle without a CLI declaration contributes no command.
+        // An installed bundle without a CLI declaration contributes no `goal` command.
         let silent_goal = prepare(
             "kind: Bundle\nschema_version: 2\nidentity: { id: hya/goal, version: 9.0.0, publisher: local }\nnamespace: goal\n",
         );
@@ -523,8 +552,8 @@ mod tests {
         assert!(
             contribs
                 .iter()
-                .all(|c| c.command.kind != CliCommandKind::Prompt),
-            "no bundle declares a prompt command: {contribs:?}"
+                .all(|c| !(c.command.name == "goal" && c.command.parent.is_empty())),
+            "no bundle declares a `goal` command: {contribs:?}"
         );
 
         // A third-party bundle can contribute a workflow command.
@@ -536,7 +565,7 @@ mod tests {
         let contribs = contributions_of(&active);
         let wf_cmds: Vec<_> = contribs
             .iter()
-            .filter(|c| c.command.name.as_deref() == Some("workflow"))
+            .filter(|c| c.command.name == "workflow")
             .collect();
         assert_eq!(wf_cmds.len(), 1);
         assert_eq!(wf_cmds[0].bundle, "acme/my-workflow");

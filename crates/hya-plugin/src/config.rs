@@ -8,12 +8,9 @@ use serde::Deserialize;
 use crate::manifest::Manifest;
 use crate::messages::{ActivationMetadata, PluginKindWire};
 
-fn default_true() -> bool {
-    true
-}
-
 /// One entry under the user config `plugins:` map (keyed by plugin id).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginEntry {
     /// Implementation kind (default `rust`).
     #[serde(default)]
@@ -21,19 +18,31 @@ pub struct PluginEntry {
     /// argv for the child process (`command[0]` is the program).
     #[serde(default)]
     pub command: Vec<String>,
-    /// When false, the entry is skipped by [`merge`].
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    /// Explicit enablement. Omission keeps the manifest value for an override
+    /// and defaults to true for a process declared in configuration.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     /// Optional per-call timeout override in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Extra environment variables for the child process.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Plugin-specific settings for the child process.
+    #[serde(default)]
+    pub config: BTreeMap<String, serde_json::Value>,
     /// Claude Code plugin source directory (required for `kind: claude`
     /// entries without an explicit command; ignored by other kinds).
     #[serde(default)]
     pub plugin_dir: Option<PathBuf>,
+}
+
+impl PluginEntry {
+    /// Whether this entry provides its own plugin launch definition.
+    #[must_use]
+    pub fn declares_process(&self) -> bool {
+        !self.command.is_empty() || self.plugin_dir.is_some() || self.kind == PluginKindWire::Bun
+    }
 }
 
 /// Launch policy retained by the connection owner for initial spawn and restart.
@@ -66,6 +75,8 @@ pub struct PluginSpec {
     pub timeout_ms: Option<u64>,
     /// Child environment additions (config only; manifests start empty).
     pub env: BTreeMap<String, String>,
+    /// Plugin-specific settings for the child process.
+    pub config: BTreeMap<String, serde_json::Value>,
     /// Claude Code plugin source directory (`kind: claude` only).
     pub plugin_dir: Option<PathBuf>,
     /// Directory, environment isolation and optional activation handshake.
@@ -113,16 +124,22 @@ impl PluginSpec {
 
 /// Merge config `plugins:` entries with directory-scanned manifests into host specs.
 ///
-/// Config wins for a given id: manifests with an id already present in `config`
-/// are skipped. Disabled entries/manifests are omitted.
+/// Launch declarations in config replace manifests of the same id.
+/// Entries without a launch declaration override the matching manifest's
+/// enablement and pass configuration through to its process.
 #[must_use]
 pub fn merge(config: BTreeMap<String, PluginEntry>, manifests: Vec<Manifest>) -> Vec<PluginSpec> {
     let mut specs = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut overrides = BTreeMap::new();
 
     for (id, entry) in config {
+        if !entry.declares_process() {
+            overrides.insert(id, entry);
+            continue;
+        }
         seen.insert(id.clone());
-        if !entry.enabled {
+        if entry.enabled == Some(false) {
             continue;
         }
         specs.push(PluginSpec {
@@ -131,21 +148,28 @@ pub fn merge(config: BTreeMap<String, PluginEntry>, manifests: Vec<Manifest>) ->
             command: entry.command,
             timeout_ms: entry.timeout_ms,
             env: entry.env,
+            config: entry.config,
             plugin_dir: entry.plugin_dir,
             launch: Default::default(),
         });
     }
 
     for manifest in manifests {
-        if seen.contains(&manifest.id) || !manifest.enabled {
+        let entry = overrides.remove(&manifest.id);
+        let enabled = entry
+            .as_ref()
+            .and_then(|entry| entry.enabled)
+            .unwrap_or(manifest.enabled);
+        if seen.contains(&manifest.id) || !enabled {
             continue;
         }
         specs.push(PluginSpec {
-            id: manifest.id.clone(),
+            id: manifest.id,
             kind: manifest.kind,
             command: manifest.command,
             timeout_ms: manifest.timeout_ms,
             env: BTreeMap::new(),
+            config: entry.map(|entry| entry.config).unwrap_or_default(),
             plugin_dir: None,
             launch: Default::default(),
         });

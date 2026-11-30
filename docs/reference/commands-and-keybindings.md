@@ -10,6 +10,7 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 | --- | --- | --- |
 | `Enter` | Composer | Send prompt (or queue it if a turn is already running) |
 | `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | Composer | Insert a newline without sending |
+| `Shift+Tab` | Composer | Cycle permission modes in the order below |
 | `Up` / `Down` | Composer (first/last line) | Cycle through your previously sent prompts |
 | `@<text>` then `Tab` / `Enter` | Composer | Search project files and insert a `@path` file reference |
 | `!<command>` then `Enter` | Composer | Run a shell command directly in the session without calling the model |
@@ -44,8 +45,18 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 | `/fork` | Copy the conversation into a new session at the latest message or before any chosen prompt. |
 | `/compact` / `/summarize` | Shrink earlier conversation turns right now to free context window space. |
 | `/project` (`/projects`) | Open the full-screen Projects manager (`Enter` switch, `n` new, `e` edit roots, `r` rename, `d` delete, `t` temp session). |
+| `/trust [all\|limited\|none]` | Show the active directory’s trust and detected artifacts, or save a level. `/trust none` saves a block and exits. |
 | `/exit` (`/quit`) | Quit Hya and archive the active session. |
 | `/to-background` | Terminal only: quit Hya while leaving the session running unarchived on the daemon. |
+
+The **Project Trust** modal blocks startup or a Project switch for an
+undecided directory. It shows the canonical path and detected checkout
+artifacts, starting with **Limited** highlighted alongside **Trust All**
+and **Do not trust**. Use `Up` or `Down` and `Enter` (or click) to choose,
+or press `Esc` to decline.
+Declining leaves trust undecided and exits at startup or cancels the switch.
+A saved `none` blocks opening immediately. For example, run `/trust limited`
+in the active Project to save limited trust and refresh its catalog.
 
 ### Models, Agents & Permissions
 
@@ -55,11 +66,18 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 | `/model [<provider/model>]` (`/models`) | Open the model picker or switch directly (remembers choice per agent unless pinned in config). |
 | `/effort [<level>]` (`/think`) | Pick or set reasoning effort (`default`, `none`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/agent [<id>]` | Open the **Agents View** (`Enter` switch, `m` set default model, `t` set default effort) or switch agent directly. |
-| `/permissions [<mode>]` | Switch session permission mode (`manual`, `yolo`, or `<bundle>/<mode>`). |
-| `/rules` | Open **Saved Rules** to inspect or delete (`d`) "Always allow" grants. |
+| `/permissions [<mode>]` | Open the mode picker or select a mode directly, for example `/permissions plan`. |
+| `/rules` | Open **Saved Rules** from `permissions.toml`. Filter by rule text, bucket, or scope. Press `d` then `Enter` to delete, or `r` to refresh. |
 | `/interactions` | List waiting permission or question prompts across sessions. |
 | `/pending` | Jump straight to the oldest waiting prompt in another session. |
 | `/approve <id>` / `/deny <id>` / `/answer <id> <text>` | Command-bar fallbacks for answering interaction prompts by ID. |
+
+`Shift+Tab` cycles through `default`, `accept_edits`, `plan`, `dont_ask`,
+and `bypass`, then available bundle modes (`<bundle-id>/<mode-id>`).
+The first switch to `bypass` requires confirmation. Older `manual` and
+`yolo` selections resolve to `default` and `bypass`. See the
+[permissions guide](../guide/projects-and-permissions.md#choose-a-permission-mode)
+for each mode's behavior.
 
 ### Subagents, Workflows, Skills & Extensions
 
@@ -103,7 +121,7 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 
 ## Customizing shortcuts (`/keybind`)
 
-You can bind any key (like `F6`, `Alt+G`, or `Ctrl+R`) to any full slash command—saved in `~/.config/hya/tui.json`:
+You can bind any key (like `F6`, `Alt+G`, or `Ctrl+R`) to any full slash command—saved in `~/.local/state/hya/tui-state.json`:
 
 ```text
 /keybind                           # Open the filterable shortcut browser

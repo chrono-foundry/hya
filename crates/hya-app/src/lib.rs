@@ -13,7 +13,7 @@ pub mod agent_model_control;
 /// Provider credential files under `~/.config/hya/auth/`.
 pub mod auth;
 mod bundle_cli;
-/// Per-bundle `config.yml` location, environment contract, and scope resolver.
+/// Per-bundle `config.toml` location, environment contract, and scope resolver.
 pub mod bundle_config;
 mod bundle_install;
 /// SQLite registry and install types for user bundles.
@@ -21,9 +21,8 @@ pub mod bundle_registry;
 mod bundle_runtime;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 pub mod code_mode;
-/// `config.yaml` load, first-run bootstrap, and Compat import.
+/// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
-mod config_edit;
 mod headless;
 mod headless_run;
 mod host_runtime;
@@ -35,6 +34,8 @@ mod native_bundles;
 pub mod oauth;
 /// Headless permission auto-reject responder for non-interactive runs.
 pub mod permission;
+/// Live provider management behind the v1 provider routes.
+mod permissions_control;
 /// Adapt plugin process handles to the engine runtime.
 pub mod plugin_adapter;
 /// Resolve plugin specs from config and per-root `.hya/plugins` manifests.
@@ -42,7 +43,6 @@ pub mod plugins;
 pub mod project_bundles;
 pub mod project_plugins;
 mod project_scope;
-/// Live provider management behind the v1 provider routes.
 pub mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;

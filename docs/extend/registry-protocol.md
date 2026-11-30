@@ -20,7 +20,7 @@ hya bundle registry list --json
 hya bundle registry add community https://packages.example.org/hya
 hya bundle registry refresh community
 hya bundle search --remote --registry official ''
-hya bundle info --remote hya/hashline
+hya bundle info --registry official hya/hashline
 hya bundle install --profile default --require-official -y
 hya bundle upgrade --all -y
 hya abi info --json
@@ -29,8 +29,12 @@ hya abi info --json
 - `registry add NAME URL` adds or replaces a named root. `registry remove
   NAME` removes it and can disable the implicit `official` root.
   `registry refresh [NAME]` fetches the index or revalidates its ETag.
-- `search --remote QUERY` searches configured indices. An empty query lists
-  a remote catalog. `info --remote ID` shows release metadata.
+- `search --remote QUERY` searches configured indices (optionally narrowed with
+  `--registry NAME|URL`, `--installed`, `--scope`, or `--json`). An empty query
+  lists a remote catalog. `info [--registry NAME|URL] ID` shows release
+  metadata; omitting `--registry` inspects local scopes first and falls back to
+  configured registries for qualified `publisher/name` IDs when `--scope` is not
+  narrowed.
 - `install ID[@VERSION]` resolves dependencies and selects an artifact by
   target and, for native bundles, ABI version and digest. `--profile NAME`
   installs the profile's bundle specifications. `--registry NAME` or
@@ -47,9 +51,11 @@ hya abi info --json
   is downloaded or extracted. The resulting build has `local` trust.
 - `upgrade ID` or `upgrade --all` selects newer compatible releases for
   installed user bundles. `hya update` checks installed native bundles when
-  the host ABI changes and can synchronize matching archives. Both commands
-  require a verified official replacement for any installed official bundle. Restart the
-  backend to activate native library or provider changes.
+  the host ABI changes and can synchronize matching archives (accepting
+  `--from-source` and `--auto-toolchain` when a pinned source rebuild is
+  needed). Both commands require a verified official replacement for any
+  installed official bundle. Run `hya server restart` to activate native
+  library or provider changes.
 - The release installer uses the `default` profile. Choose one with
   `scripts/hya-install.sh --profile NAME --registry URL`. Use
   `scripts/hya-install.sh --bare` to install Hya and its runtimes alone.
@@ -66,7 +72,7 @@ Copy the mirror and matching Hya release to the offline machine and run:
 
 ```sh
 hya bundle install --profile default --registry file:///srv/hya-mirror -y
-hya bundle info --user hya/hashline
+hya bundle info --scope user hya/hashline
 ```
 
 To host a community registry, serve the discovery, index, and bundle
@@ -170,17 +176,31 @@ slice. The packaged library must match its `library_sha256` metadata.
 the exact JSON bytes and serves the proof at `/v1/advisories.json.sigstore.json`.
 A matching bundle ID and archive digest identifies a yanked artifact.
 
-A registry selected as `official`, an install using `--require-official`,
-and any official Sigstore artifact require discovery to declare
-`advisories_url`. The feed and its detached signature must both be available.
-Hya verifies the signature against the official advisory workflow policy
-and saves the highest verified `generated_at` in
-`$XDG_CACHE_HOME/hya/registry/<registry-name>/advisories-state.json`
-(or under `~/.cache`). A feed older than that timestamp is rejected.
-For HTTPS registries, the feed can be at most 30 days old and at most
-10 minutes ahead of the local clock. Set `HYA_ADVISORY_MAX_AGE_DAYS` to a
-non-negative integer to adjust the age limit. Offline `file://` mirrors
-enforce RFC 3339 and the saved timestamp without a wall-clock expiry.
+Advisory signature and transport policy:
+
+- **Official registries and official artifacts:** A registry selected as
+  `official`, an install using `--require-official`, and any artifact declaring
+  `sigstore_bundle_url` or `trust_tier: official` require discovery to declare
+  `advisories_url`, and both `advisories.json` and its detached
+  `advisories.json.sigstore.json` must be available. Hya verifies the signature
+  against the official advisory workflow policy and saves the highest verified
+  `generated_at` in
+  `$XDG_CACHE_HOME/hya/registry/<registry-name>/advisories-state.json` (or under
+  `~/.cache`). A feed older than that timestamp is rejected.
+- **Third-party HTTPS and local mirrors:** Third-party HTTPS registries and
+  local `file://` or loopback HTTP registries permit an unsigned
+  `advisories.json` (or omitting `advisories_url` when no feed is hosted) unless
+  `--require-official` is requested or an official Sigstore artifact is being
+  installed. Unsigned advisory feeds still validate `schema_version`, RFC 3339
+  `generated_at`, and SHA-256 digests.
+- **No HTTPS downgrade:** HTTPS registries cannot downgrade to non-HTTPS URLs
+  in resolved manifest, artifact, SDK, or advisory URLs, nor across HTTP
+  redirects.
+- **Freshness:** For signed feeds on HTTPS registries, `generated_at` can be at
+  most 30 days old and at most 10 minutes ahead of the local clock. Set
+  `HYA_ADVISORY_MAX_AGE_DAYS` to a non-negative integer to adjust the age limit.
+  Offline `file://` mirrors enforce RFC 3339 and the saved timestamp without a
+  wall-clock expiry.
 
 ```text
 Advisories = { schema_version: 1, generated_at: RFC3339 string, advisories: Advisory[] }
@@ -190,9 +210,10 @@ Advisory = { bundle_id: string, version: string, sha256: SHA256,
 
 ### Client configuration
 
-`bundle-registries.json` lives alongside `config.yaml`. Both top-level
-fields are optional and default to the values shown below. Registry URLs
-accept HTTPS, loopback HTTP, and local `file://` paths. `HYA_REGISTRY_URL`
+`bundle-registries.json` lives alongside `config.toml` under the Hya config
+directory (see [Environment & File Paths](../reference/env-and-paths.md)). Both
+top-level fields are optional and default to the values shown below. Registry
+URLs accept HTTPS, loopback HTTP, and local `file://` paths. `HYA_REGISTRY_URL`
 overrides the implicit official URL.
 
 ```json

@@ -26,7 +26,7 @@ test.skipIf(!backendBin)("OpenTUI gRPC transport drives a real hya backend", asy
   let grpcPort = await freePort()
   while (grpcPort === httpPort) grpcPort = await freePort()
   const processHandle = Bun.spawn([
-    backendBin!, "serve", "--bind", `127.0.0.1:${httpPort}`, "--db", join(temp, "sessions.db"),
+    backendBin!, "server", "run", "--bind", `127.0.0.1:${httpPort}`, "--db", join(temp, "sessions.db"),
   ], {
     cwd: root,
     env: {

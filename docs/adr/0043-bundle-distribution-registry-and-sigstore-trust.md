@@ -1,4 +1,4 @@
-# ADR-0042: Bundle Distribution, Open Static Registry Protocol, Sigstore Keyless Trust, and 4-Crate ABI Boundary
+# ADR-0043: Bundle Distribution, Open Static Registry Protocol, Sigstore Keyless Trust, and 4-Crate ABI Boundary
 
 Date: 2026-11-29
 Status: Accepted
@@ -50,7 +50,7 @@ External native bundle authors depend on **one** facade crate (`hya-runtime-abi`
 ### 4. Open Static Registry Protocol v1 & Hybrid Prebuilt + Source Fallback
 
 - Registries serve static JSON documents (`/.well-known/hya-registry.json`, `/v1/index.json`, `/v1/bundles/<publisher>/<name>.json`, `/v1/profiles/<name>.json`, `/v1/abi/<abi_digest>.json`, `/v1/advisories.json`, optional `search_api_url`) over HTTPS (plus `http://localhost` and `file://` offline mirrors).
-- Multi-registry federation is configured via `[[bundles.registries]]` (defaulting temporarily to the official GitHub HTTPS registry URL `https://raw.githubusercontent.com/chrono-foundry/hya-registry/main`, replaceable with a custom domain at any time via config or `HYA_REGISTRY_URL`) and managed via `hya bundle registry add|list|remove|refresh`.
+- Multi-registry federation is configured via `bundle-registries.json` alongside `config.toml` (defaulting to the official GitHub HTTPS registry URL `https://raw.githubusercontent.com/chrono-foundry/hya-registry/main`, replaceable with a custom domain at any time via config or `HYA_REGISTRY_URL`) and managed via `hya bundle registry add|list|remove|refresh`.
 - Native bundles distribute compact per-target `.hyabundle` archives matched by `(target, abi_version, abi_digest)` first, with an explicit `--from-source` fallback that builds pinned commits against the cached `hya-abi-sdk-<abi_id>` and verifies `hya_native_abi_v2` parity.
 - `hya update` performs ABI pre-flight checks and atomic bundle staging/rollback whenever `abi_digest_v2` changes.
 
@@ -58,7 +58,7 @@ External native bundle authors depend on **one** facade crate (`hya-runtime-abi`
 
 - The official registry publishes `/v1/profiles/default.json` (the 21 core bundles).
 - `scripts/hya-install.sh` installs `hya` core and runs `hya bundle install --profile default -y` by default (supporting `--bare`, `--profile <name>`, and offline `HYA_REGISTRY_URL=file://...`).
-- Runtime enable/disable and per-bundle configuration remain orthogonal in user config (`~/.config/hya/config.toml` and `~/.config/hya/profiles/default.toml`, coordinating with ADR-0041).
+- Runtime enable/disable and per-bundle configuration remain orthogonal in user config (`~/.config/hya/config.toml` and `~/.config/hya/profiles/default.toml`, coordinating with [ADR-0041](0041-config-v3-toml-paths-profiles-and-catalog.md)).
 
 ## Consequences
 

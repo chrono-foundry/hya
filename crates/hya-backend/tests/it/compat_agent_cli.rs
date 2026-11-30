@@ -26,9 +26,9 @@ fn write_config_with_default_agent(scratch: &Scratch, agent_id: &str) -> TestRes
     let dir = scratch.0.join("config/hya");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(
-        dir.join("config.yaml"),
+        dir.join("config.toml"),
         format!(
-            "schema_version: 2\ndefault_model: hya/offline\nproviders: {{}}\nmcp: {{}}\nplugins: {{}}\npermission:\n  model: default\n  rules: []\ndefault_agent: {agent_id}\n"
+            "schema_version = 3\ndefault_model = \"hya/offline\"\nmcp = {{}}\nplugins = {{}}\ndefault_agent = \"{agent_id}\"\n"
         ),
     )?;
     Ok(())
@@ -43,18 +43,33 @@ fn non_runtime_commands_skip_config_and_models_bootstraps_default_config() -> Te
     assert_success("agent list", &agents);
     assert!(String::from_utf8(agents.stdout)?.contains("hya-bare ("));
 
-    let version = scratch.hya().args(["update", "version"]).output()?;
-    assert_success("update version", &version);
-    assert!(String::from_utf8(version.stdout)?.starts_with("hya update "));
+    let completions = scratch.hya().args(["completions", "bash"]).output()?;
+    assert_success("completions bash", &completions);
+    assert!(String::from_utf8(completions.stdout)?.contains("_hya_completions"));
+
+    let doctor = scratch.hya().args(["doctor", "--json"]).output()?;
+    assert_success("doctor --json", &doctor);
+    let report: Value = serde_json::from_slice(&doctor.stdout)?;
+    assert!(report["checks"].is_array(), "{report}");
     assert!(
         !cfg_dir.exists(),
         "non-runtime commands must not bootstrap config"
     );
 
-    let models = scratch.hya().arg("models").output()?;
-    assert_success("models", &models);
-    let config = std::fs::read_to_string(cfg_dir.join("config.yaml"))?;
-    assert!(config.contains("default_model: hya/offline") && config.contains("providers: {}"));
+    let models = scratch.hya().args(["model", "list"]).output()?;
+    assert_success("model list", &models);
+    let config = std::fs::read_to_string(cfg_dir.join("config.toml"))?;
+    assert!(
+        config.contains("default_model = \"hya/offline\"\n")
+            && config.contains("schema_version = 3\n")
+    );
+
+    let set_default = scratch
+        .hya()
+        .args(["model", "default", "hya/offline"])
+        .output()?;
+    assert_success("model default", &set_default);
+    assert!(String::from_utf8(set_default.stdout)?.contains("hya/offline"));
     Ok(())
 }
 
@@ -116,15 +131,12 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
     let b_id = session_created_field(&String::from_utf8(b_exec.stdout)?, "session")?
         .ok_or("missing b id")?;
 
-    // Subcommand --db overrides global --db for sessions and tail-session.
     let list_b = scratch
         .hya()
-        .arg("--db")
-        .arg(&db_a)
-        .args(["sessions", "--db"])
+        .args(["session", "list", "--db"])
         .arg(&db_b)
         .output()?;
-    assert_success("sessions override", &list_b);
+    assert_success("session list db_b", &list_b);
     let list_b_out = String::from_utf8(list_b.stdout)?;
     assert!(
         list_b_out.contains(&b_id) && !list_b_out.contains(&first_id),
@@ -133,14 +145,13 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
 
     let tail = scratch
         .hya()
-        .arg("--db")
-        .arg(&db_b)
-        .arg("tail-session")
+        .arg("session")
+        .arg("events")
         .arg(&second_id)
         .arg("--db")
         .arg(&db_a)
         .output()?;
-    assert_success("tail-session", &tail);
+    assert_success("session events", &tail);
     let tail_out = String::from_utf8(tail.stdout)?;
     let mut saw_created = false;
     for line in tail_out.lines().filter(|l| !l.trim().is_empty()) {
@@ -154,8 +165,33 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
     }
     assert!(
         saw_created,
-        "tail-session missed session_created:\n{tail_out}"
+        "session events missed session_created:\n{tail_out}"
     );
+
+    // `exec --continue` and `exec --session <id>` reuse the persisted session on `--db`.
+    let cont = scratch
+        .hya()
+        .arg("--db")
+        .arg(&db_a)
+        .args(["exec", "--continue", "--json", "continued turn"])
+        .output()?;
+    assert_success("exec --continue", &cont);
+    let cont_out = String::from_utf8(cont.stdout)?;
+    assert!(cont_out.contains("continued turn"), "{cont_out}");
+    assert_eq!(
+        session_created_field(&cont_out, "session")?.as_deref(),
+        Some(second_id.as_str()),
+        "exec --continue must reuse the latest session rather than creating a new one"
+    );
+
+    let by_id = scratch
+        .hya()
+        .arg("--db")
+        .arg(&db_a)
+        .args(["exec", "--session", &first_id, "--json", "targeted turn"])
+        .output()?;
+    assert_success("exec --session", &by_id);
+    assert!(String::from_utf8(by_id.stdout)?.contains("targeted turn"));
     Ok(())
 }
 
@@ -173,6 +209,10 @@ fn exec_resolves_project_bundle_default_agent_and_rejects_unselectable_agent() -
         "You are the project lead.\n",
     )?;
     write_config_with_default_agent(&scratch, "exec-project-lead")?;
+    assert_success(
+        "trust exec project",
+        &scratch.hya().args(["trust", "set", "all"]).output()?,
+    );
 
     let ok = scratch.hya().args(["exec", "--json", "hello"]).output()?;
     assert_success("exec project bundle agent", &ok);

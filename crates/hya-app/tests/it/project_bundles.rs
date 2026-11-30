@@ -143,15 +143,21 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(state: &Path) -> Self {
+    async fn new(state: &Path, roots: &[&Path]) -> Self {
         hya_bundle_prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             hya_app::builtin_agent_catalog().unwrap(),
         ));
-        let installed = Arc::new(hya_app::InstalledBundleRefresh::new(
-            state.join("registry.db"),
-        ));
+        let config = state.join("config.toml");
+        for root in roots {
+            hya_app::config::set_project_trust(&config, root, hya_app::config::ProjectTrust::All)
+                .unwrap();
+        }
+        let installed = Arc::new(
+            hya_app::InstalledBundleRefresh::new(state.join("registry.db"))
+                .with_config_file(config),
+        );
         let refresh = Arc::new(hya_app::ProjectScopeRefresh::new(installed));
         let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
         let engine = Arc::new(
@@ -276,7 +282,7 @@ async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
     )
     .await;
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
     let a = h.bind(&scope_a).await;
@@ -341,9 +347,13 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
     let empty_root = temp_path("cache-empty");
     write_project_bundle(&root_a, "live", "hya/live", "Version one");
     write_project_bundle(&root_b, "other", "hya/other", "Other");
-    std::fs::write(root_a.join(".hya/bundles/live/config.yml"), "agents: {}\n").unwrap();
+    std::fs::write(
+        root_a.join(".hya/bundles/live/config.toml"),
+        "label = \"fixture\"\n",
+    )
+    .unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b, &empty_root]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
     let scope_empty = project(&[&empty_root]);
@@ -367,7 +377,7 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
         for rel in [
             "bundle.hya.md",
             "resources/skills/live-skill.md",
-            "config.yml",
+            "config.toml",
         ] {
             let path = CString::new(
                 root_a
@@ -472,7 +482,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
         .await
         .unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
 
@@ -552,7 +562,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
         ),
     )
     .unwrap();
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&first, &second]).await;
     let scope = project(&[&first, &second]);
     assert_eq!(prompt_of(&h.bind(&scope).await, "winner-agent"), "FIRST");
     assert!(
@@ -570,7 +580,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
     let first2 = temp_path("new-shadow-first");
     let second2 = temp_path("new-shadow-second");
     write_project_process(&second2, "loser", "acme/shared");
-    let h2 = Harness::new(&state2).await;
+    let h2 = Harness::new(&state2, &[&first2, &second2]).await;
     let scope2 = project(&[&first2, &second2]);
     let b1 = h2.bind(&scope2).await;
     let pid = tool_pid(&b1, "shared__echo");
@@ -629,19 +639,19 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
 
     write_project_bundle(&bad, "kept", "acme/kept", "ORIGINAL");
     write_project_bundle(&good, "other", "acme/other", "BEFORE");
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&bad, &good]).await;
     let scope = project(&[&bad, &good]);
     let before = h.bind(&scope).await;
     assert_eq!(prompt_of(&before, "readable-agent"), "R");
     assert!(before.resolve_agent("old-agent").is_none());
 
-    // Invalid manifest + unreadable config.yml retain `kept` while updating `other`.
+    // Invalid manifest + unreadable config.toml retain `kept` while updating `other`.
     std::fs::write(
         bad.join(".hya/bundles/kept/bundle.hya.md"),
         "---\nkind: invalid\n---\n",
     )
     .unwrap();
-    std::fs::create_dir(bad.join(".hya/bundles/kept/config.yml")).unwrap();
+    std::fs::create_dir(bad.join(".hya/bundles/kept/config.toml")).unwrap();
     write_project_bundle(&good, "other", "acme/other", "AFTER-1");
     assert!(
         h.refresh
@@ -703,7 +713,7 @@ async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retr
     );
     std::fs::write(root.join(".hya/bundles/proc/runtime.py"), script).unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root]).await;
     let scope = project(&[&root]);
     let first = h.bind(&scope).await;
     let original = tool_pid(&first, "proj-proc__echo");
@@ -740,7 +750,7 @@ async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retr
 }
 
 #[tokio::test]
-async fn project_bundle_model_config_isolation_save_and_request_routing() {
+async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     let _env = crate::support::env_read_lock().await;
     struct Recording(std::sync::Mutex<Vec<CompletionRequest>>);
     #[async_trait::async_trait]
@@ -787,26 +797,18 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
     let root_b = temp_path("model-b");
     write_project_bundle(&root_a, "tools", "acme/tools", "Tools A.");
     write_project_bundle(&root_b, "tools", "acme/tools", "Tools B.");
-    let config_a = root_a.join(".hya/bundles/tools/config.yml");
+    let user_config = state.join("config-home/hya/config.toml");
+    std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();
     std::fs::write(
-        &config_a,
-        "agents:\n  tools-agent:\n    model: p/project-a\n    reasoning: high\n",
+        &user_config,
+        "schema_version = 3\n[agents.tools-agent]\nmodel = 'p/configured'\nreasoning = 'high'\n",
     )
     .unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
 
-    let a = h.bind(&scope_a).await;
-    let b = h.bind(&scope_b).await;
-    assert_eq!(
-        a.configured_agent_model("tools-agent"),
-        Some(&ModelRef::new("p/project-a"))
-    );
-    assert_eq!(b.configured_agent_model("tools-agent"), None);
-
-    // Project model & effort beat user-level defaults on actual provider requests.
     let provider = Arc::new(Recording(Default::default()));
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = hya_proto::OwnerRunId::new();
@@ -826,11 +828,28 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
         )
         .with_catalog_refresh(h.refresh.clone()),
     );
-    h.runtime
-        .publish_agent_effort_configuration(std::collections::BTreeMap::from([(
-            "tools-agent".into(),
-            ReasoningEffort::Low,
-        )]));
+    let control = hya_app::PersistentAgentModelControl::load(
+        store.clone(),
+        owner,
+        Arc::clone(&h.runtime),
+        engine.clone(),
+    )
+    .await
+    .unwrap()
+    .with_configuration(hya_app::agent_model_config::AgentModelConfigFiles::new(
+        user_config.clone(),
+    ))
+    .await
+    .unwrap();
+    let a = h.bind(&scope_a).await;
+    assert_eq!(
+        a.configured_agent_model("tools-agent"),
+        Some(&ModelRef::new("p/configured"))
+    );
+    assert_eq!(
+        h.bind(&scope_b).await.configured_agent_model("tools-agent"),
+        Some(&ModelRef::new("p/configured"))
+    );
     let registered = store
         .create_project("effort", &[root_a.display().to_string()])
         .await
@@ -860,22 +879,10 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
         .unwrap();
     {
         let captured = provider.0.lock().unwrap();
-        assert_eq!(captured[0].model.as_str(), "p/project-a");
+        assert_eq!(captured[0].model.as_str(), "p/configured");
         assert_eq!(captured[0].reasoning, Some(ReasoningEffort::High));
     }
 
-    // Saving through AgentModelControl writes only to Project A's config.yml, never user scope or Project B.
-    let user_config = state.join("config-home/hya/config.yaml");
-    let control =
-        hya_app::PersistentAgentModelControl::load(store, owner, Arc::clone(&h.runtime), engine)
-            .await
-            .unwrap()
-            .with_configuration(hya_app::agent_model_config::AgentModelConfigFiles::new(
-                user_config.clone(),
-            ))
-            .await
-            .unwrap();
-    let project_file = std::path::absolute(&config_a).unwrap();
     let row = control
         .save_configuration(
             a,
@@ -887,10 +894,10 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
         .unwrap();
     assert_eq!(
         row.configuration_path.as_deref(),
-        Some(project_file.to_string_lossy().as_ref())
+        Some(user_config.to_string_lossy().as_ref())
     );
     assert!(
-        std::fs::read_to_string(&project_file)
+        std::fs::read_to_string(&user_config)
             .unwrap()
             .contains("hya/offline")
     );
@@ -901,7 +908,7 @@ async fn project_bundle_model_config_isolation_save_and_request_routing() {
     );
     assert_eq!(
         h.bind(&scope_b).await.configured_agent_model("tools-agent"),
-        None
+        Some(&ModelRef::new("hya/offline"))
     );
 }
 

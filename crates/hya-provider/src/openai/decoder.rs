@@ -131,6 +131,7 @@ impl Decoder for OpenAiChatDecoder {
 
         if let Some(reasoning) = choice
             .pointer("/delta/reasoning_content")
+            .or_else(|| choice.pointer("/delta/reasoning"))
             .and_then(Value::as_str)
             && !reasoning.is_empty()
         {

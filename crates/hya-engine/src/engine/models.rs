@@ -158,8 +158,8 @@ impl SessionEngine {
         )
         .await?;
         let configured = binding
-            .and_then(|binding| binding.project_agent_effort(agent_id))
-            .unwrap_or_else(|| {
+            .and_then(|binding| binding.project_agent_effort(agent_id).flatten())
+            .or_else(|| {
                 self.runtime
                     .agent_effort_configuration()
                     .get(agent_id)
@@ -219,8 +219,8 @@ impl SessionEngine {
                 if let Some((effort, source)) = crate::agent_effort(
                     preferences.get(&agent.name).copied(),
                     binding
-                        .and_then(|binding| binding.project_agent_effort(&agent.name))
-                        .unwrap_or_else(|| configured.get(&agent.name).copied()),
+                        .and_then(|binding| binding.project_agent_effort(&agent.name).flatten())
+                        .or_else(|| configured.get(&agent.name).copied()),
                     authored,
                 ) {
                     agent.effort = Some(effort.as_str().to_string());

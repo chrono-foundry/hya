@@ -15,6 +15,7 @@ use crate::resource::{ResourceMap, load as load_resources};
 
 /// User/config entry for one named MCP server (from `mcp:` in hya config).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
     /// Argv to spawn (`command[0]` is the program); empty is invalid at connect.
     #[serde(default)]

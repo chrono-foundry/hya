@@ -1,0 +1,540 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "catalog": {
+      "$ref": "#/$defs/CatalogFile"
+    },
+    "providers": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ProviderConfig"
+      }
+    }
+  },
+  "required": [
+    "schema_version"
+  ],
+  "title": "ModelsFile",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "CatalogFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "models_dev": {
+          "type": "boolean",
+          "default": true
+        },
+        "refresh_ttl_hours": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 24
+        },
+        "discover_local": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "ProviderConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Kind label, resolved against the registered provider kinds."
+        },
+        "base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Literal, `{env:VAR}`, or `{file:path}`. Optional — a token saved via\n`hya login` (`~/.config/hya/auth/<id>.yaml`) takes precedence.",
+          "default": null
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "compat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Compat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "models": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Display name shown by pickers and the Provider View; overrides the\nremote list's name.",
+                        "default": null
+                      },
+                      "kind": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Protocol override for this model: one of the provider `kind` labels.\nKept as the raw label so validation can name the provider, model, and\nlabel in errors instead of failing the untagged `ModelConfig` match.",
+                        "default": null
+                      },
+                      "reasoning": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/ReasoningField2"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "`true`/`false` switch or a `{ default?, variants? }` mapping."
+                      },
+                      "limit": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/ModelLimitFile"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Optional explicit token limits and supported modalities."
+                      },
+                      "modalities": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/ModelModalitiesFile"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "tools": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "prompt_cache": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "cost": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/Cost"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "compat": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/Compat"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "compat": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Compat"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Display name shown by pickers and the Provider View; overrides the\nremote list's name.",
+                    "default": null
+                  },
+                  "kind": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Protocol override for this model: one of the provider `kind` labels.\nKept as the raw label so validation can name the provider, model, and\nlabel in errors instead of failing the untagged `ModelConfig` match.",
+                    "default": null
+                  },
+                  "reasoning": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/ReasoningField2"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "`true`/`false` switch or a `{ default?, variants? }` mapping."
+                  },
+                  "limit": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/ModelLimitFile"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional explicit token limits and supported modalities."
+                  },
+                  "modalities": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/ModelModalitiesFile"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "tools": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "prompt_cache": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "cost": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Cost"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderRetryFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-provider overrides on top of the global `provider_retry:` block.\nUnset fields inherit the global value."
+        },
+        "prompt_cache": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Optional per-route override; defaults to whether the kind supports it.",
+          "default": null
+        }
+      }
+    },
+    "Compat": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reasoning_field": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningField"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "require_reasoning_replay": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_tokens_field": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MaxTokensField"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "supports_stream_options": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supports_developer_role": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "headers": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ReasoningField": {
+      "type": "string",
+      "enum": [
+        "reasoning_content",
+        "reasoning",
+        "none"
+      ]
+    },
+    "MaxTokensField": {
+      "type": "string",
+      "enum": [
+        "max_tokens",
+        "max_completion_tokens"
+      ]
+    },
+    "ReasoningField2": {
+      "anyOf": [
+        {
+          "type": "boolean",
+          "description": "`reasoning: false` advertises no efforts; `true` keeps the remote or\nprovider-kind menu."
+        },
+        {
+          "$ref": "#/$defs/ModelReasoningConfig",
+          "description": "Explicit default and/or variant menu."
+        }
+      ],
+      "description": "A model entry's `reasoning:` value."
+    },
+    "ModelReasoningConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "variants": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        }
+      }
+    },
+    "ModelLimitFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "output": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        }
+      }
+    },
+    "ModelModalitiesFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "output": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Cost": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input": {
+          "type": "number",
+          "format": "double"
+        },
+        "output": {
+          "type": "number",
+          "format": "double"
+        },
+        "cache_read": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cache_write": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ]
+    },
+    "ProviderRetryFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_attempts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        },
+        "backoff_base_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "backoff_max_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "description": "File shape of a retry policy block (`provider_retry:` global default or a\nprovider's `retry:` override). Every field is optional; unset fields fall\nback to the enclosing layer and finally the engine defaults."
+    }
+  },
+  "$id": "https://hya.ed-aisys.com/schema/v3/models.json"
+}

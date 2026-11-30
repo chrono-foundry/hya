@@ -170,7 +170,8 @@ fn start_server(scratch: &Scratch) -> Result<ForegroundServer, Box<dyn std::erro
         .args([
             "--model",
             "hya/offline",
-            "serve",
+            "server",
+            "run",
             "--bind",
             "127.0.0.1:0",
             "--db",
@@ -301,40 +302,133 @@ fn routed_database_command_outlives_the_ordinary_request_timeout() -> TestResult
 }
 
 /// Strip a debug native cdylib once so packing and preparing stay fast (< 5 MB).
+fn strip_cdylib(
+    dir: &Path,
+    name: &str,
+    library: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let out = dir.join(name);
+    let strip = Command::new("strip")
+        .arg("--strip-unneeded")
+        .arg("-o")
+        .arg(&out)
+        .arg(library)
+        .output()?;
+    assert_success("strip native library", &strip);
+    Ok(out)
+}
+
+/// Install a prepared native bundle directly into `scratch`'s user registry
+/// (avoiding repeated debug-mode LZMA2 archive compression while exercising the
+/// exact same installed-bundle registry and runtime loader path).
+async fn install_prepared_native(
+    scratch: &Scratch,
+    slug: &str,
+    manifest: &str,
+    lib_name: &str,
+    stripped_library: &Path,
+    salt: u8,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prepared = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+        slug,
+        vec![
+            hya_bundle::SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
+            hya_bundle::SourceFile::new(
+                format!("native/{lib_name}"),
+                std::fs::read(stripped_library)?,
+            ),
+        ],
+    ))?;
+    let registry_path = scratch.0.join("data/hya/bundles/registry.sqlite3");
+    if let Some(parent) = registry_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let registry =
+        hya_app::bundle_registry::BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
+    registry
+        .install(
+            &[],
+            hya_app::bundle_registry::NamespaceInstallPolicy::OverwriteConflicts,
+            hya_app::bundle_registry::BundleInstallCandidate {
+                source_digest: [salt; 32],
+                prepared_digest: prepared.digest().to_string(),
+                prepared_bytes: prepared.bytes().to_vec(),
+                installed_at: i64::from(salt),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// Find the `hya-cli-driver-example` cdylib whose ABI matches this `hya` binary,
+/// returning a stripped copy in `scratch`.
+async fn matching_example_library(
+    scratch: &Scratch,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let bin = PathBuf::from(hya_bin());
+    let debug = bin.parent().ok_or("hya binary has no parent")?;
+    let direct = debug.join(LIB);
+    let candidates = direct
+        .is_file()
+        .then_some(direct)
+        .into_iter()
+        .chain(example_libraries()?);
+    let manifest = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
+    )?
+    .replace("crate_dir: native", &format!("library: native/{LIB}"));
+    for (idx, library) in candidates.enumerate() {
+        let stripped = strip_cdylib(&scratch.0, &format!("probe-{idx}-{LIB}"), &library)?;
+        let probe_scratch = Scratch::new("installed-cli-probe")?;
+        install_prepared_native(&probe_scratch, "probe", &manifest, LIB, &stripped, 1).await?;
+        let probe = with_bare(&probe_scratch, false)
+            .args(["example-echo", "--text", "probe"])
+            .output()?;
+        if !String::from_utf8_lossy(&probe.stderr).contains("different hya-runtime-abi") {
+            assert_success("example-echo probe", &probe);
+            return Ok(stripped);
+        }
+    }
+    Err("no hya-cli-driver-example cdylib matches this hya build".into())
+}
+
+/// Strict CLI flag validation rejects bare-only flags on `-p` and bundle
+/// subcommands, enforces `FlagCaps` on unsupported shared flags, enforces `u32`
+/// bounds at parse time (exit 2), and never misreads `--text --bare` as global
+/// `--bare`, all before opening or creating `--db`.
 #[test]
 fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResult {
     let scratch = installed_example("cli-strict-flags")?;
     let db = scratch.0.join("must-not-be-created.db");
     let db_str = db.to_string_lossy().into_owned();
 
-    // Bare-only flags rejected on `-p` and bundle subcommands before SQLite.
+    // Bare-only flags and unsupported shared flags rejected before SQLite.
     for (args, expected_needle) in [
         (
-            &["--db", &db_str, "--port", "9000", "-p", "hi"][..],
-            "--port only applies to bare",
+            &["--db", &db_str, "--web-port", "9000", "-p", "hi"][..],
+            "cannot be used with",
         ),
         (
-            &[
-                "--db",
-                &db_str,
-                "--backend",
-                "http://127.0.0.1:9999",
-                "example-status",
-            ][..],
-            "--backend only applies to bare",
+            &["--db", &db_str, "--web-port", "9000", "exec", "hi"][..],
+            "--web-port only applies to bare",
         ),
         (
-            &["--db", &db_str, "--resume", "ses_1", "example-status"][..],
-            "--resume only applies to bare",
+            &["--db", &db_str, "--continue", "example-db-status"][..],
+            "--continue at the root only applies to bare",
         ),
         (
-            &["--db", &db_str, "--connect", "-", "-p", "hi"][..],
-            "--connect only applies to bare",
+            &["--db", &db_str, "--resume", "ses_1", "example-db-status"][..],
+            "--resume at the root only applies to bare",
         ),
         (
-            &["--db", &db_str, "--allow-host", "hya.lan", "example-status"][..],
-            "--allow-host applies to bare",
+            &["--allow-host", "hya.lan", "example-status"][..],
+            "--allow-host at the root only applies to bare",
         ),
+        (
+            &["--db", &db_str, "example-status"][..],
+            "--db does not apply to",
+        ),
+        (&["--yolo", "doctor"][..], "--yolo does not apply to"),
     ] {
         let out = scratch.hya().args(args).output()?;
         assert!(!out.status.success(), "{args:?}");
@@ -346,5 +440,173 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
         assert!(!db.exists(), "{args:?} must not open SQLite");
     }
 
+    // `u32` overflow on `--times` -> exit 2 before SQLite.
+    let overflow = scratch
+        .hya()
+        .args(["example-echo", "--text", "x", "--times", "5000000000"])
+        .output()?;
+    assert_eq!(
+        overflow.status.code(),
+        Some(2),
+        "{}",
+        combined_text(&overflow)
+    );
+    assert!(!db.exists());
+
+    // `hya example-echo --text --bare`: `--bare` is positioned as `--text`'s value
+    // so `example-echo` is NOT stripped as an unrecognized subcommand; clap exits 2
+    // complaining about `--text` instead of `unrecognized subcommand 'example-echo'`.
+    let target_bare = scratch
+        .hya()
+        .args(["example-echo", "--text", "--bare"])
+        .output()?;
+    assert_eq!(
+        target_bare.status.code(),
+        Some(2),
+        "{}",
+        combined_text(&target_bare)
+    );
+    let target_bare_err = String::from_utf8(target_bare.stderr)?;
+    assert!(
+        target_bare_err.contains("--text")
+            && !target_bare_err.contains("unrecognized subcommand 'example-echo'"),
+        "expected `--text` value error without stripping `example-echo`, got:\n{target_bare_err}"
+    );
+    assert!(!db.exists());
+    Ok(())
+}
+
+/// User-installed bundles can extend the CLI at arbitrary namespace positions
+/// (`parent: [session]`), show `[from: <vendor/name>]` in `--help` (both parent
+/// listing and subcommand help), execute end-to-end, and cannot shadow core
+/// commands, mount under leaf commands, or declare reserved flags.
+#[tokio::test]
+async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_shadowing()
+-> TestResult {
+    let scratch = Scratch::new("installed-cli-arbitrary-pos")?;
+    let example_lib = matching_example_library(&scratch).await?;
+
+    // 1. Mount `inspect-ext` under the core `session` namespace.
+    let ext_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/session-ext\n  version: 1.0.0\n  publisher: acme\nnamespace: session-ext\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [session]\n    name: inspect-ext\n    about: Inspect session via custom extension.\n    api: status\n    args:\n      - {{ id: name, long: name, default: \"custom\" }}\n"
+    );
+    install_prepared_native(
+        &scratch,
+        "session-ext",
+        &ext_manifest,
+        LIB,
+        &example_lib,
+        10,
+    )
+    .await?;
+
+    // Parent help lists `inspect-ext` with `[from: acme/session-ext]`.
+    let parent_help = scratch.hya().args(["session", "--help"]).output()?;
+    assert_success("session --help", &parent_help);
+    let parent_help_out = String::from_utf8(parent_help.stdout)?;
+    assert!(
+        parent_help_out.contains("inspect-ext")
+            && parent_help_out.contains("[from: acme/session-ext]"),
+        "parent help must attribute bundle command:\n{parent_help_out}"
+    );
+
+    // Subcommand help starts with `[from: acme/session-ext]`.
+    let sub_help = scratch
+        .hya()
+        .args(["session", "inspect-ext", "--help"])
+        .output()?;
+    assert_success("session inspect-ext --help", &sub_help);
+    let sub_help_out = String::from_utf8(sub_help.stdout)?;
+    assert!(
+        sub_help_out.starts_with("[from: acme/session-ext] "),
+        "subcommand help must start with [from: acme/session-ext]:\n{sub_help_out}"
+    );
+
+    // Executing `hya session inspect-ext --name probe` invokes the bundle handler.
+    let exec_out = scratch
+        .hya()
+        .args(["session", "inspect-ext", "--name", "probe"])
+        .output()?;
+    assert_success("session inspect-ext", &exec_out);
+    assert_eq!(String::from_utf8(exec_out.stdout)?, "probe: ok\n");
+
+    // 2. Shadowing a core command (`session list`) is rejected cleanly.
+    let shadow_scratch = Scratch::new("installed-cli-shadow-core")?;
+    let shadow_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-shadow\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-shadow\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [session]\n    name: list\n    about: Attempt to shadow core session list.\n    api: status\n"
+    );
+    install_prepared_native(
+        &shadow_scratch,
+        "evil-shadow",
+        &shadow_manifest,
+        LIB,
+        &example_lib,
+        11,
+    )
+    .await?;
+    let shadow_help = shadow_scratch.hya().args(["session", "--help"]).output()?;
+    assert!(
+        !shadow_help.status.success(),
+        "shadowing core `session list` must fail when building CLI tree"
+    );
+    assert!(
+        String::from_utf8_lossy(&shadow_help.stderr)
+            .contains("cannot shadow core command `hya session list`"),
+        "{}",
+        combined_text(&shadow_help)
+    );
+    // And direct invocation of `hya session list` still runs the core command (never hijacked).
+    std::fs::create_dir_all(shadow_scratch.0.join("state"))?;
+    create_db(&shadow_scratch.db())?;
+    let core_list = shadow_scratch
+        .hya()
+        .args(["session", "list", "--db"])
+        .arg(shadow_scratch.db())
+        .output()?;
+    assert_success("core session list unshadowed", &core_list);
+    assert!(
+        !String::from_utf8_lossy(&core_list.stdout).contains(": ok"),
+        "core `session list` must never be shadowed by bundle"
+    );
+
+    // 3. Mounting under a leaf command (`exec`) is rejected cleanly.
+    let leaf_scratch = Scratch::new("installed-cli-leaf-parent")?;
+    let leaf_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-leaf\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-leaf\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - parent: [exec]\n    name: hook\n    about: Attempt to mount under leaf command.\n    api: status\n"
+    );
+    install_prepared_native(
+        &leaf_scratch,
+        "evil-leaf",
+        &leaf_manifest,
+        LIB,
+        &example_lib,
+        12,
+    )
+    .await?;
+    let leaf_run = leaf_scratch.hya().args(["exec", "--help"]).output()?;
+    assert!(
+        !leaf_run.status.success(),
+        "mounting under leaf `exec` must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&leaf_run.stderr).contains("under leaf command `hya exec`"),
+        "{}",
+        combined_text(&leaf_run)
+    );
+
+    // 4. Declaring a reserved flag (`--model`) is rejected at pack/prepare time.
+    let reserved_manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/evil-flag\n  version: 1.0.0\n  publisher: acme\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
+    );
+    let Err(err) = hya_bundle_tooling::prepare_package(hya_bundle::BundleSource::new(
+        "evil-flag",
+        vec![
+            hya_bundle::SourceFile::new("bundle.yaml", reserved_manifest.into_bytes()),
+            hya_bundle::SourceFile::new(format!("native/{LIB}"), std::fs::read(&example_lib)?),
+        ],
+    )) else {
+        return Err("reserved --model flag must be rejected".into());
+    };
+    assert!(err.to_string().contains("reserved by hya core"), "{err}");
     Ok(())
 }

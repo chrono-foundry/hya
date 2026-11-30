@@ -2465,20 +2465,23 @@ async fn session_catalog_scope_project_directory_child_and_skills() {
     assert!(bind.resolve_agent("scoped").is_some());
 
     // Directory lookups + root vs global binds.
-    assert_eq!(engine.catalog_scope_for_directory(Some(&b_src)).await, ab);
     assert_eq!(
-        engine.catalog_scope_for_directory(Some(&out)).await,
-        CatalogScope::Directory(out.clone())
-    );
-    assert_eq!(
-        engine.catalog_scope_for_directory(None).await,
-        CatalogScope::Global
+        engine
+            .catalog_scope_for_directory(Some(&b_src))
+            .await
+            .unwrap(),
+        ab
     );
     assert_eq!(
         engine
-            .catalog_scope_for_directory(Some(Path::new(".")))
-            .await,
-        CatalogScope::Directory(PathBuf::from("."))
+            .catalog_scope_for_directory(Some(&out))
+            .await
+            .unwrap(),
+        CatalogScope::Directory(out.canonicalize().unwrap())
+    );
+    assert_eq!(
+        engine.catalog_scope_for_directory(None).await.unwrap(),
+        CatalogScope::Global
     );
     assert_eq!(*engine.bind_root_runtime(&b_src).await.unwrap().scope(), ab);
     let global = engine.bind_global_runtime().await.unwrap();

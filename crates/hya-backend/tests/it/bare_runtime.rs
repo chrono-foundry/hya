@@ -98,25 +98,31 @@ fn write_fake_provider_config(
     base_url: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cfg_dir = scratch.0.join("config/hya");
-    let auth_dir = cfg_dir.join("auth");
-    fs::create_dir_all(&auth_dir)?;
-    let yaml = format!(
-        r#"schema_version: 2
-default_model: fake/model
-providers:
-  fake:
-    kind: openai-compatible
-    base_url: {base_url}
-    api_key: test-key
-    models:
-      - id: model
-permission:
-  model: allow
-  rules: []
+    fs::create_dir_all(&cfg_dir)?;
+    let config = r#"schema_version = 3
+default_model = "fake/model"
+
+"#;
+    let models = format!(
+        r#"schema_version = 1
+
+[providers.fake]
+kind = "openai-compatible"
+base_url = "{base_url}"
+api_key = "test-key"
+models = [{{ id = "model" }}]
 "#
     );
-    fs::write(cfg_dir.join("config.yaml"), yaml)?;
-    fs::write(auth_dir.join("fake.yaml"), "token: test-key\n")?;
+    fs::write(cfg_dir.join("config.toml"), config)?;
+    fs::write(cfg_dir.join("models.toml"), models)?;
+    let work = scratch.0.join("work");
+    fs::write(
+        cfg_dir.join("permissions.toml"),
+        format!(
+            "schema_version = 1\ndefault_mode = 'allow'\n[projects.{:?}]\ntrust = 'all'\n",
+            work
+        ),
+    )?;
     Ok(())
 }
 
@@ -273,11 +279,11 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let db = scratch.0.join("bare-serve.db");
     create_db(&db)?;
 
-    // 1. Foreground `hya serve --bare` with zero builtin bundles.
+    // 1. Foreground `hya server run --bare` with zero builtin bundles.
     let mut serve_cmd = scratch.hya();
     serve_cmd
         .current_dir(&work)
-        .args(["serve", "--bare", "--bind", "127.0.0.1:0", "--db"])
+        .args(["server", "run", "--bare", "--bind", "127.0.0.1:0", "--db"])
         .arg(&db);
     let disc = PathBuf::from(format!("{}.server.json", db.display()));
     let mut server = ForegroundServer::start(serve_cmd, "hya server listening on ", Some(&disc))?;
@@ -435,16 +441,16 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let status = server.terminate()?;
     assert!(status.success(), "bare serve SIGTERM exit: {status:?}");
 
-    // 2. Detached daemon `hya serve start --bare` / `status` / `stop` with zero builtin bundles.
+    // 2. Detached daemon `hya server start --bare` / `status` / `stop` with zero builtin bundles.
     let daemon_db = scratch.0.join("bare-daemon.db");
     create_db(&daemon_db)?;
     let mut daemons = Daemons(Vec::new());
     let started = scratch
         .hya()
-        .args(["serve", "start", "--bare", "--json", "--db"])
+        .args(["server", "start", "--bare", "--json", "--db"])
         .arg(&daemon_db)
         .output()?;
-    assert_success("hya serve start --bare", &started);
+    assert_success("hya server start --bare", &started);
     let info: Value = serde_json::from_slice(&started.stdout)?;
     let pid = i32::try_from(info["pid"].as_i64().ok_or("no pid")?)?;
     daemons.0.push(pid);
@@ -467,10 +473,10 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
 
     let stopped = scratch
         .hya()
-        .args(["serve", "stop", "--db"])
+        .args(["server", "stop", "--db"])
         .arg(&daemon_db)
         .output()?;
-    assert_success("hya serve stop", &stopped);
+    assert_success("hya server stop", &stopped);
     Ok(())
 }
 
@@ -480,26 +486,26 @@ fn bare_and_pure_propagate_to_oauth_and_models_and_login_validates_provider_id()
     let cfg_dir = scratch.0.join("config/hya");
     fs::create_dir_all(&cfg_dir)?;
     fs::write(
-        cfg_dir.join("config.yaml"),
-        r#"schema_version: 2
-default_model: gw/gpt-5
-providers:
-  gw:
-    kind: openai
-    base_url: https://gw.example.test/v1
-    models:
-      - gpt-5
-      - id: claude-sonnet
-        kind: anthropic
-  claude:
-    kind: anthropic
-    base_url: https://api.anthropic.com/v1
-    models:
-      - claude-opus
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\ndefault_model = \"gw/gpt-5\"\n",
+    )?;
+    fs::write(
+        cfg_dir.join("models.toml"),
+        r#"schema_version = 1
+
+[providers.gw]
+kind = "openai"
+base_url = "https://gw.example.test/v1"
+models = ["gpt-5", { id = "claude-sonnet", kind = "anthropic" }]
+
+[providers.claude]
+kind = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+models = ["claude-opus"]
 "#,
     )?;
 
-    // 1. `hya --bare --pure oauth login --provider p --type openai-codex` must
+    // 1. `hya --bare --pure auth login codex --oauth openai-codex` must
     //    respect `--bare` and fail before any network request because no OAuth
     //    provider bundle is loaded in the bare selection.
     let oauth_bare = scratch
@@ -507,17 +513,16 @@ providers:
         .args([
             "--bare",
             "--pure",
-            "oauth",
+            "auth",
             "login",
-            "--provider",
             "codex",
-            "--type",
+            "--oauth",
             "openai-codex",
         ])
         .output()?;
     assert!(
         !oauth_bare.status.success(),
-        "expected bare oauth login to fail without provider bundles: {}",
+        "expected bare auth login --oauth to fail without provider bundles: {}",
         combined_text(&oauth_bare)
     );
     let oauth_out = combined_text(&oauth_bare);
@@ -527,13 +532,13 @@ providers:
         "{oauth_out}"
     );
 
-    // 2. `hya --bare --pure models` must keep servable `gw/gpt-5` online while
+    // 2. `hya --bare --pure model list` must keep servable `gw/gpt-5` online while
     //    skipping `gw/claude-sonnet` and marking `claude` unsupported.
     let models_bare = scratch
         .hya()
-        .args(["--bare", "--pure", "models"])
+        .args(["--bare", "--pure", "model", "list"])
         .output()?;
-    assert_success("hya --bare --pure models", &models_bare);
+    assert_success("hya --bare --pure model list", &models_bare);
     let models_stdout = String::from_utf8_lossy(&models_bare.stdout);
     let models_stderr = String::from_utf8_lossy(&models_bare.stderr);
     assert!(
@@ -553,10 +558,10 @@ providers:
         "skipped model should be reported on stderr: {models_stderr}"
     );
 
-    // 3. `hya login` rejects unsafe provider IDs (path traversal).
+    // 3. `hya auth login` rejects unsafe provider IDs (path traversal).
     let bad_login = scratch
         .hya()
-        .args(["login", "../escape", "sk-secret"])
+        .args(["auth", "login", "../escape", "--api-key-stdin"])
         .output()?;
     assert!(
         !bad_login.status.success(),
@@ -569,28 +574,74 @@ providers:
         combined_text(&bad_login)
     );
 
-    // 4. Malformed `config.yaml` surfaces parse errors instead of silently
+    // 4. Malformed `config.toml` surfaces parse errors instead of silently
     //    falling back to default bundle selection.
     fs::write(
-        cfg_dir.join("config.yaml"),
-        "schema_version: 2\nbundles: [\n",
+        cfg_dir.join("config.toml"),
+        "schema_version = 3\nbundles = [\n",
     )?;
     let broken_oauth = scratch
         .hya()
-        .args([
-            "oauth",
-            "login",
-            "--provider",
-            "p",
-            "--type",
-            "openai-codex",
-        ])
+        .args(["auth", "login", "p", "--oauth", "openai-codex"])
         .output()?;
     assert!(!broken_oauth.status.success());
     let broken_out = combined_text(&broken_oauth);
     assert!(
-        broken_out.contains("parse hya config.yaml"),
+        broken_out.contains("parse hya config.toml"),
         "expected config parse error to surface: {broken_out}"
     );
+    Ok(())
+}
+
+#[test]
+fn config_flag_overrides_environment_and_legacy_default() -> TestResult {
+    let scratch = Scratch::new("hya-config-selection")?;
+    let root = &scratch.0;
+    let default_dir = root.join("config/hya");
+    fs::create_dir_all(&default_dir)?;
+    fs::write(default_dir.join("config.yaml"), "schema_version: 2\n")?;
+    let env_config = root.join("env.toml");
+    fs::write(&env_config, "schema_version = 2\n")?;
+
+    let legacy = scratch
+        .hya()
+        .env_remove("HYA_CONFIG")
+        .args(["--bare", "model", "list"])
+        .output()?;
+    let err = combined_text(&legacy);
+    assert!(
+        !legacy.status.success()
+            && err.contains("config.yaml")
+            && err.contains("hya-migration run"),
+        "{err}"
+    );
+    assert!(!default_dir.join("config.toml").exists());
+
+    let from_env = scratch
+        .hya()
+        .env("HYA_CONFIG", &env_config)
+        .args(["--bare", "model", "list"])
+        .output()?;
+    let err = combined_text(&from_env);
+    assert!(
+        !from_env.status.success()
+            && err.contains("env.toml")
+            && err.contains("schema_version = 3"),
+        "{err}"
+    );
+
+    let selected = root.join("selected.toml");
+    let cli = scratch
+        .hya()
+        .env("HYA_CONFIG", &env_config)
+        .args(["--bare", "model", "list", "--config"])
+        .arg(&selected)
+        .output()?;
+    assert!(cli.status.success(), "{}", combined_text(&cli));
+    let starter = fs::read_to_string(&selected)?;
+    assert!(starter.starts_with(
+        "#:schema https://hya.ed-aisys.com/schema/v3/config.json\nschema_version = 3\n"
+    ));
+    assert!(!default_dir.join("config.toml").exists());
     Ok(())
 }

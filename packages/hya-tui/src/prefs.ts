@@ -1,24 +1,7 @@
-/**
- * TUI preferences (docs/tui.md "Preferences file"): a small JSON object in
- * `$HYA_TUI_CONFIG`, else `$XDG_CONFIG_HOME/hya/tui.json`, else
- * `~/.config/hya/tui.json`. The TUI reads it at start and `/layout reload`, and writes it
- * when a preference changes (`/theme`, `/vim`, `/permissions`, `/keybind`).
- * It holds state that commands write; the structure the user writes lives in
- * `tui.toml` (config/tuiConfig.ts, ADR-0036), and the two share no keys.
- *
- * - Missing file: no preferences, no warning.
- * - Unreadable or corrupt file (not a JSON object): no preferences, and a
- *   warning naming the file; the next save replaces it.
- * - A known key with a value of the wrong type is ignored.
- * - Saving merges the changed keys into what is on disk (unknown keys,
- *   e.g. from a newer TUI, are kept) and writes a temporary file in the
- *   same directory, then renames it over the file (atomic).
- *
- * Add a preference by adding a field to `TuiPreferences` and a validator to
- * `validators`.
- */
+/** Atomic JSON storage for runtime state and interactive overrides. */
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
+import { hyaStateDir } from "./paths"
 import { parsePaneLayout, type PaneLayout } from "./state/panes"
 import { sandboxPolicies, type SandboxPolicy } from "./extensions/sandbox"
 import { validateCustomKeybindings, type CustomKeybindings } from "./keys/custom"
@@ -33,7 +16,7 @@ export interface TuiPreferences {
   vim?: boolean
   /** Desktop notifications when unfocused (`/notifications`; src/notify.ts); default on. */
   notifications?: boolean
-  /** Default permission mode for sessions this TUI creates; unset defaults to manual. */
+  /** Default permission mode for sessions this TUI creates; legacy manual and yolo are aliases for default and bypass. */
   permissionMode?: string
   /** Versioned whole-workspace split tree; exactly one conversation pane. */
   paneLayout?: PaneLayout
@@ -65,14 +48,13 @@ const validators: Validators = {
 }
 
 /** The environment variable that points the TUI at another preferences file (tests, several profiles). */
-export const preferencesEnv = "HYA_TUI_CONFIG"
+export const preferencesEnv = "HYA_TUI_STATE"
 
-/** `$HYA_TUI_CONFIG`, else `$XDG_CONFIG_HOME/hya/tui.json`, else `$HOME/.config/hya/tui.json`. */
+/** The explicit preferences override or `tui-state.json` under the Hya state root. */
 export function preferencesPath(env: Record<string, string | undefined>): string {
-  const override = env[preferencesEnv]
+  const override = env[preferencesEnv] || env.HYA_TUI_CONFIG
   if (override) return override
-  const base = env.XDG_CONFIG_HOME || join(env.HOME ?? ".", ".config")
-  return join(base, "hya", "tui.json")
+  return join(hyaStateDir(env) ?? ".local/state/hya", "tui-state.json")
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -138,7 +120,7 @@ export function savePreferences(path: string, patch: Partial<TuiPreferences>): v
   const current = readRaw(path) ?? {}
   const next = { ...current, ...patch }
   mkdirSync(dirname(path), { recursive: true })
-  const temp = join(dirname(path), `.tui.json.${process.pid}.${++writes}.tmp`)
+  const temp = join(dirname(path), `.${basename(path)}.${process.pid}.${++writes}.tmp`)
   try {
     writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`)
     renameSync(temp, path)

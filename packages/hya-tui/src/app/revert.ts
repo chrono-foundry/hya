@@ -35,7 +35,7 @@ export interface RevertControllerOptions {
   client: Pick<HyaClient, "revertSession" | "forkSession" | "listMessages">
   /** The mounted composer, if any. */
   composer(): RevertComposer | undefined
-  openSession(id: string): Promise<void>
+  openSession(id: string): Promise<boolean>
   /** Re-read the catalogs (the sidebar lists the new fork). */
   refresh(): Promise<void>
   openPicker(spec: PickerSpec): void

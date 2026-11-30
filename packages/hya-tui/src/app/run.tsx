@@ -53,8 +53,7 @@ import { loadPreferences, preferencesPath } from "../prefs"
 import { tuiConfigPath } from "../config/tuiConfig"
 import { editFile } from "../composer/editor"
 import { createStructureController } from "./structure"
-import { setCustomKeybindings } from "../keys/custom"
-import { autoThemeSetting, colors, setTerminalThemeMode, setThemeSetting, terminalModeFromEnv } from "../theme"
+import { colors, setTerminalThemeMode, terminalModeFromEnv } from "../theme"
 import { createAppStore, type BackendInfo } from "../state/store"
 import { TitleWriter, titleFromState } from "../title"
 import { createEffect, createRoot } from "solid-js"
@@ -93,7 +92,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   // The terminal title (src/title.ts): written straight to stdout like the notification sequences below.
   const title = new TitleWriter((sequence) => { process.stdout.write(sequence) })
   let stopping = false
-  const shutdown = async (code: number, mode: ExitMode): Promise<void> => {
+  const shutdown = async (code: number, mode: ExitMode, message?: string): Promise<void> => {
     // Once: `renderer.destroy()` re-enters here synchronously (its "destroy" event).
     if (stopping) return
     stopping = true
@@ -104,6 +103,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     }
     // After the renderer's own teardown, which clears the title: restore the one saved at start.
     title.stop()
+    if (message) process.stderr.write(`hya-tui: ${message}\n`)
     await extensionManager.stopAll().catch(() => undefined)
     await controller?.close(mode).catch(() => undefined)
     grpcClient?.close()
@@ -154,15 +154,9 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   // Preferences first, so the first frame already uses the saved theme.
   const prefsPath = preferencesPath(process.env)
   const loaded = loadPreferences(prefsPath)
-  setCustomKeybindings(loaded.preferences.keybindings ?? {})
-  const warnings = loaded.warning ? [loaded.warning] : []
-  // No saved theme means `auto`: follow the terminal background. COLORFGBG is the first guess;
-  // the renderer's OSC 11 answer (below) replaces it.
+  const warnings: string[] = []
+  // COLORFGBG is the first guess; the renderer's OSC 11 answer replaces it.
   setTerminalThemeMode(terminalModeFromEnv(process.env))
-  if (!setThemeSetting(loaded.preferences.theme ?? autoThemeSetting)) {
-    warnings.push(`Unknown theme ${loaded.preferences.theme} in ${prefsPath}; using auto`)
-    setThemeSetting(autoThemeSetting)
-  }
 
   // Remote: no directory scope until a Project is chosen (--dir is this machine's).
   if (options.grpc) {
@@ -175,11 +169,11 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   store.setBackend(backend)
   if (options.web) store.setWeb(options.web)
   if (options.webTab) store.setWebTab(true)
-  if (loaded.preferences.vim) store.setVim(true)
   // The structure (tui.toml, ADR-0036) before the first frame: it also picks the pane tree,
   // the saved `paneLayout` for the workspace preset or the chat column.
   const structure = createStructureController({
     store, path: tuiConfigPath(process.env), preferencesPath: prefsPath,
+    onPermissionMode: (mode) => controller?.modes.setPreferredMode(mode),
     editFile: (file) => editFile(file, { env: process.env, suspend: () => renderer?.suspend(), resume: () => renderer?.resume() }),
   })
   // Bundle TUI extensions of the backend scope (extensions/manager.ts); reloaded whenever the scope changes.
@@ -230,7 +224,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   const reload = db ? reloadTui : undefined
   controller = createController({
     client, store, directory: options.directory, remote: options.remote === true,
-    quit: (mode) => void shutdown(0, mode),
+    quit: (mode, message) => void shutdown(message ? 1 : 0, mode, message),
     startup: { continue: options.continue, ...(options.session ? { session: options.session } : {}), ...(options.resume ? { resume: options.resume } : {}) },
     connectionHint: db
       ? `the hya server daemon of ${db} did not answer · hya serve status`
@@ -285,7 +279,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     ...(reload ? { onRestarted: reload } : {}),
     preferencesPath: prefsPath,
     refreshExtensions,
-    preferredPermissionMode: loaded.preferences.permissionMode,
+    preferredPermissionMode: structure.preferredPermissionMode(),
     // The renderer exists once the first frame is due; these run on user actions after that.
     terminal: {
       copy: (text) => renderer?.copyToClipboardOSC52(text) ?? false,
@@ -342,6 +336,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   ), renderer)
   startupMark("tui_tree_mounted")
   await starting
+  if (stopping || !store.state.ready || (!store.state.remote && !store.state.activeProjectId)) return
   startupMark("tui_controller_ready", store.state.status)
   void refreshExtensions()
   if (launch.reloaded) warnings.unshift(reloadedNotice)

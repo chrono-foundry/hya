@@ -41,9 +41,43 @@ cargo build-core
 For a new ABI, generate the SDK with
 `cargo run --locked -p xtask -- package-abi-sdk --out dist-sdk` and build
 the bundle in its repository. See the [Native ABI guide](../extend/native-abi.md)
-and [registry protocol](../extend/registry-protocol.md). Use
-`cargo build --profile dev-full -p hya-backend --bin hya` for full debugger
-symbols.
+and [registry protocol](../extend/registry-protocol.md).
+
+- **Core binary only (`--bare`):**
+  ```sh
+  cargo build-core
+  ./target/debug/hya --bare --model hya/offline exec "hello"
+  ```
+- **Reuse prebuilt same-ABI libraries from another worktree or directory (`HYA_PREBUILT_BUNDLES_DIR`):**
+  ```sh
+  # Fresh local Cargo outputs in `target/debug/` still take priority;
+  # unbuilt bundles fall back to the `:`-separated directories below.
+  # Every loaded library still passes `hya_native_abi_v2` digest checks.
+  HYA_PREBUILT_BUNDLES_DIR=/path/to/prebuilt-bundles \
+    ./target/debug/hya --bundles full
+  ```
+- **Dev-only opt-in to skip missing native libraries (`HYA_DEV_SKIP_MISSING_BUNDLES=1`):**
+  Default startup is **strictly fail-closed** when an enabled native bundle library is missing. In non-installed Cargo dev layouts (never honored when running from `<prefix>/bin/hya`), setting `HYA_DEV_SKIP_MISSING_BUNDLES=1` logs a warning and skips missing native bundles individually while still failing hard on ABI mismatches or registration errors:
+  ```sh
+  HYA_DEV_SKIP_MISSING_BUNDLES=1 ./target/debug/hya --model hya/offline exec "hello"
+  ```
+- **Dev build profiles (`[profile.dev]` vs `--profile dev-full`):**
+  The workspace `[profile.dev]` uses slim debuginfo (`debug = "line-tables-only"`, `split-debuginfo = "unpacked"`, `debug = 0` for third-party dependencies and build-overrides) for fast links and small `target/` footprints while preserving full Rust backtraces. When you need full DWARF variable inspection in `gdb`/`lldb`, pass `--profile dev-full`:
+  ```sh
+  cargo build --profile dev-full -p hya-backend --bin hya
+  ```
+
+### Interface reference
+
+| Surface | Contract |
+| --- | --- |
+| Cargo alias `cargo build-core` | `cargo build -p hya-backend --bin hya` (defined in `.cargo/config.toml`). |
+| Global flag `--bundles <SPEC>` | Supported across all `hya` commands and daemon auto-start. Grammar, presets (`static`, `presets`, `tui`, `providers`), negation (`-<name>`), prerequisite closure, and precedence are specified in **[CLI Reference](../reference/cli.md#global-options)**. |
+| `HYA_BUILTIN_BUNDLES` | Same `<SPEC>` grammar as `--bundles`. Precedence: `--bare` / `--bundles` > `HYA_BUILTIN_BUNDLES` > `config.toml` `bundles.builtin`. |
+| `HYA_PREBUILT_BUNDLES_DIR` | `:`-separated directories searched after fresh local Cargo outputs (`deps/`, `<exe-dir>/`, `build/<pkg>/*/out/`) and before staged `.hyabundle` packages. Subject to lockstep `abi_digest_v2()` verification. |
+| `HYA_DEV_SKIP_MISSING_BUNDLES` | `1` or `true` (non-installed Cargo dev layouts only; ignored in `<prefix>/bin/`). Skips `AbiError::DisabledOrMissing` per engine native bundle with a `WARN` log. |
+
+---
 
 ## 2. Core codebase rules
 

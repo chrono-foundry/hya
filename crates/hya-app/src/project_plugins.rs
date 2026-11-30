@@ -3,7 +3,7 @@
 //! A Project's plugins come from `<root>/.hya/plugins/<name>/plugin.toml` of
 //! every Project root, in root order. The first root to declare a plugin id
 //! wins (later roots' manifests with that id are skipped with a warning), and
-//! a plugin declared in `config.yaml` beats every manifest with its id: the
+//! a plugin declared in `config.toml` beats every manifest with its id: the
 //! config plugin is process-wide, the manifest is skipped with a warning.
 //!
 //! Each plugin process starts in the root that holds its `.hya/plugins`
@@ -59,7 +59,7 @@ impl ProjectPluginSettings {
         }
     }
 
-    /// Plugin ids declared in `config.yaml` (enabled or not): a project
+    /// Plugin ids declared in `config.toml` (enabled or not): a project
     /// manifest with one of these ids is skipped.
     #[must_use]
     pub fn with_configured_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
@@ -92,6 +92,7 @@ impl ProjectPlugins {
         &mut self,
         roots: &[PathBuf],
         settings: &ProjectPluginSettings,
+        entries: BTreeMap<String, hya_plugin::config::PluginEntry>,
         retained: &[RuntimeSource],
         explicit: bool,
     ) -> (Vec<RuntimeSource>, Vec<String>, bool) {
@@ -101,13 +102,17 @@ impl ProjectPlugins {
         }
         let mut changed = false;
         let mut configured = settings.configured.clone();
-        configured.extend(crate::config::load_configured_plugin_ids());
+        configured.extend(
+            entries
+                .iter()
+                .filter_map(|(id, entry)| entry.declares_process().then_some(id.clone())),
+        );
         let mut present = BTreeSet::new();
         let mut seen = configured;
         let mut sources = Vec::new();
         let mut errors = Vec::new();
         for root in roots {
-            let inputs = match crate::plugins::project_plugin_inputs(root) {
+            let inputs = match crate::plugins::project_plugin_inputs(root, &entries) {
                 Ok(inputs) => inputs,
                 Err(error) => {
                     errors.push(format!("project plugins {}: {error}", root.display()));

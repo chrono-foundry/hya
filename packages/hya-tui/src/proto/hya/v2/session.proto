@@ -115,10 +115,9 @@ message SessionInfo {
   // Whether a run currently owns the session's admission slot (derived
   // from the process run registry, not the durable log).
   bool busy = 11;
-  // Effective permission mode of the session tree: `manual`, `yolo`, or
-  // `<bundle-id>/<mode-id>`. Recorded on the root session (children report
-  // the root's mode); the process default (`yolo` under `--yolo` or
-  // `permission.model: danger`, else `manual`) when none was set.
+  // Effective permission mode of the session tree. See ListPermissionModes.
+  // The mode is recorded on the root session and inherited by its children.
+  // Older sessions can report the compatibility IDs `manual` and `yolo`.
   string permission_mode = 12;
   // Per-bundle extension state folded from `Event::Extension` events,
   // keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`).
@@ -291,8 +290,8 @@ message UpdateSessionRequest {
   optional string agent = 4;
   // New background flag when set.
   optional bool background = 5;
-  // New permission mode for the whole session tree when set: `manual`,
-  // `yolo`, or a `<bundle-id>/<mode-id>` listed by `ListPermissionModes`.
+  // New permission mode for the whole session tree. Accepts the IDs from
+  // `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
   // Unknown or unavailable modes are rejected with `invalid_argument`.
   // Switching to `yolo` also allows (once) every pending permission ask of
   // the tree.

@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 hya-bundle-trust = { workspace = true }
+hya-paths.workspace = true
 hya-bundle = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-version = { workspace = true }
@@ -30,8 +31,11 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 axum = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml.workspace = true
+toml_edit.workspace = true
 serde_norway = { workspace = true }
 anyhow = { workspace = true }
 time = { workspace = true }
@@ -47,6 +51,7 @@ futures = { workspace = true }
 semver = "1"
 
 [dev-dependencies]
+tempfile = "3"
 hya-bundle-prepare = { workspace = true }
 uuid = { workspace = true }
 hya-api = { workspace = true }

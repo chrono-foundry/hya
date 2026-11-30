@@ -55,28 +55,18 @@ pub(super) async fn create_session(
 ) -> Result<Json<pb::CreateSessionResponse>, V2Error> {
     let placement = session_placement(&st, &request).await?;
     let workdir = std::path::Path::new(&placement.workdir);
-    let (agent, model) = if request.agent.trim().is_empty() || request.model.trim().is_empty() {
-        // An empty agent or model takes the server's default, resolved as
-        // for a headless root session (`hya exec`): config `default_agent`,
-        // else the built-in agent, on that agent's effective model.
-        let requested = Some(request.agent.trim()).filter(|agent| !agent.is_empty());
-        let explicit = Some(request.model.trim())
-            .filter(|model| !model.is_empty())
-            .map(hya_proto::ModelRef::new);
-        crate::support::bound_agent_metadata::resolve_new_session_agent_model(
-            &st, workdir, requested, explicit,
-        )
-        .await?
-    } else {
-        let agent = crate::support::bound_agent_metadata::resolve_session_agent(
-            &st,
-            workdir,
-            Some(request.agent.as_str()),
-        )
-        .await
-        .map_err(|error| V2Error::new(hya_api::error::Code::Internal, error.text().to_owned()))?;
-        (agent, hya_proto::ModelRef::new(request.model.clone()))
-    };
+    let requested = Some(request.agent.trim()).filter(|agent| !agent.is_empty());
+    let explicit = Some(request.model.trim())
+        .filter(|model| !model.is_empty())
+        .map(hya_proto::ModelRef::new);
+    let (agent, model) = crate::support::bound_agent_metadata::resolve_new_session_agent_model(
+        &st,
+        &placement.scope,
+        workdir,
+        requested,
+        explicit,
+    )
+    .await?;
     let session = st
         .engine
         .create_with_id(
@@ -86,7 +76,7 @@ pub(super) async fn create_session(
                 agent,
                 model,
                 workdir: placement.workdir,
-                project: placement.project,
+                project: placement.scope.project_id(),
                 kind: placement.kind,
             },
         )
@@ -100,7 +90,7 @@ pub(super) async fn create_session(
         st.watchers
             .schedule(session, crate::ephemeral::Wait::Unclaimed);
     }
-    if placement.parent.is_none() && placement.project.is_some() {
+    if placement.parent.is_none() && placement.scope.project_id().is_some() {
         st.notify_projects_updated();
     }
     let info = projection_info(&st, session).await?;
@@ -116,7 +106,7 @@ struct Placement {
     session: SessionId,
     parent: Option<SessionId>,
     workdir: String,
-    project: Option<hya_proto::ProjectId>,
+    scope: hya_engine::CatalogScope,
     kind: hya_proto::SessionKind,
 }
 
@@ -143,24 +133,23 @@ async fn session_placement(
                 "a child session joins its parent's project: leave projectId and kind unset",
             ));
         }
-        let workdir = match workdir {
-            Some(workdir) => hya_store::normalize_project_path(workdir)?,
-            None => st
-                .engine
-                .read_projection_shared(parent)
-                .await?
-                .session
-                .workdir
-                .clone()
-                .ok_or_else(|| V2Error::session_not_found(&parent.to_string()))?,
+        let projection = st.engine.read_projection_shared(parent).await?;
+        let workdir = workdir
+            .or(projection.session.workdir.as_deref())
+            .ok_or_else(|| V2Error::session_not_found(&parent.to_string()))?;
+        let workdir = super::project::canonical_workdir(workdir)?;
+        let project = match projection.session.project {
+            Some(id) => st.engine.store().get_project(id).await?,
+            None => None,
         };
+        let scope = checked_scope(st, &workdir, project)?;
         // The engine records the parent's Project and kind on the child.
         return Ok(Placement {
             session,
             parent: Some(parent),
             workdir,
-            project: None,
-            kind: hya_proto::SessionKind::Project,
+            scope,
+            kind: projection.session.kind,
         });
     }
     if kind == pb::SessionKind::Temporary {
@@ -173,40 +162,34 @@ async fn session_placement(
         return Ok(Placement {
             session,
             parent: None,
+            scope: hya_engine::CatalogScope::Directory(workdir.clone().into()),
             workdir,
-            project: None,
             kind: hya_proto::SessionKind::Temporary,
         });
     }
     if !project_id.is_empty() {
         let project =
             super::project::load_project(st, super::project::parse_project(project_id)?).await?;
-        let workdir = match workdir {
-            Some(workdir) => {
-                let workdir = hya_store::normalize_project_path(workdir)?;
-                let inside = project
-                    .roots
-                    .iter()
-                    .any(|root| std::path::Path::new(&workdir).starts_with(root));
-                if !inside {
-                    return Err(V2Error::invalid_argument(format!(
-                        "workdir {workdir} is outside the roots of project {}",
-                        project.id
-                    )));
-                }
-                workdir
-            }
-            None => project
-                .roots
-                .first()
-                .cloned()
-                .ok_or_else(|| V2Error::internal("project has no roots"))?,
-        };
+        let raw_workdir = workdir
+            .or_else(|| project.roots.first().map(String::as_str))
+            .ok_or_else(|| V2Error::internal("project has no roots"))?;
+        let workdir = super::project::canonical_workdir(raw_workdir)?;
+        let inside = project.roots.iter().any(|root| {
+            hya_engine::catalog_scope::canonical_project_path(std::path::Path::new(root))
+                .is_ok_and(|root| std::path::Path::new(&workdir).starts_with(root))
+        });
+        if !inside {
+            return Err(V2Error::invalid_argument(format!(
+                "workdir {workdir} is outside the roots of project {}",
+                project.id
+            )));
+        }
+        let scope = checked_scope(st, &workdir, Some(project))?;
         return Ok(Placement {
             session,
             parent: None,
             workdir,
-            project: Some(project.id),
+            scope,
             kind: hya_proto::SessionKind::Project,
         });
     }
@@ -215,14 +198,32 @@ async fn session_placement(
             "a session needs a projectId, a workdir, or kind SESSION_KIND_TEMPORARY",
         ));
     };
-    let workdir = hya_store::normalize_project_path(workdir)?;
+    let workdir = super::project::canonical_workdir(workdir)?;
     let (project, _created) = super::project::ensure_project_for_path(st, &workdir).await?;
     Ok(Placement {
         session,
         parent: None,
+        scope: hya_engine::CatalogScope::Project {
+            id: project.id,
+            roots: project.roots.into_iter().map(Into::into).collect(),
+        },
         workdir,
-        project: Some(project.id),
         kind: hya_proto::SessionKind::Project,
+    })
+}
+
+fn checked_scope(
+    st: &ServerState,
+    workdir: &str,
+    project: Option<hya_store::Project>,
+) -> Result<hya_engine::CatalogScope, V2Error> {
+    super::project::check_placement(st, workdir, project.as_ref().map_or(&[], |p| &p.roots))?;
+    Ok(match project {
+        Some(project) => hya_engine::CatalogScope::Project {
+            id: project.id,
+            roots: project.roots.into_iter().map(Into::into).collect(),
+        },
+        None => hya_engine::CatalogScope::Directory(workdir.into()),
     })
 }
 
@@ -235,6 +236,14 @@ fn create_scratch_dir(st: &ServerState, session: SessionId) -> Result<String, V2
         ));
     };
     let dir = root.join(session.to_string());
+    let spelling = dir.to_str().ok_or_else(|| {
+        V2Error::internal(format!(
+            "scratch directory {} is not valid UTF-8",
+            dir.display()
+        ))
+    })?;
+    let workdir = super::project::canonical_workdir(spelling)?;
+    super::project::check_trust(st, &workdir)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -248,12 +257,7 @@ fn create_scratch_dir(st: &ServerState, session: SessionId) -> Result<String, V2
             dir.display()
         ))
     })?;
-    dir.to_str().map(str::to_owned).ok_or_else(|| {
-        V2Error::internal(format!(
-            "scratch directory {} is not valid UTF-8",
-            dir.display()
-        ))
-    })
+    Ok(workdir)
 }
 
 /// Read one session's projection summary with store timestamps.
@@ -277,6 +281,7 @@ async fn projection_info_at(
 ) -> Result<pb::SessionInfo, V2Error> {
     let projection = st.engine.read_projection_shared(session).await?;
     let mut info = session_info(&projection, started, updated);
+    let mut permission_binding = None;
     if let Some(model) = projection.session.model.as_ref() {
         // Same resolver as the turn loop, including the session Agent's
         // runtime/configured effort. An authored bundle `model_policy`
@@ -292,6 +297,7 @@ async fn projection_info_at(
             .engine
             .effective_effort(model, agent, None, Some(&binding))
             .await?;
+        permission_binding = Some(binding);
         let (effort, source) = (resolved.effort, resolved.source);
         info.effective_effort = effort
             .map(|value| value.as_str().to_string())
@@ -306,7 +312,10 @@ async fn projection_info_at(
         } as i32;
     }
     info.busy = st.is_busy(session);
-    info.permission_mode = st.engine.permission_mode(session).await?;
+    info.permission_mode = st
+        .engine
+        .permission_mode_for_binding(session, permission_binding.as_ref())
+        .await?;
     Ok(info)
 }
 
@@ -448,11 +457,9 @@ async fn update_session(
                 hya_engine::CoreError::Invalid(message) => V2Error::invalid_argument(message),
                 other => V2Error::from(other),
             })?;
-        if mode == hya_engine::permission_mode::YOLO {
-            // The tree now bypasses every check: let the calls already
-            // waiting for an answer continue as if allowed once.
-            st.permission_requests.allow_tree_once(root).await;
-        }
+        st.permission_requests
+            .reevaluate_tree(&st.engine, root)
+            .await;
     }
     match request.archived {
         Some(true) => {
@@ -534,8 +541,17 @@ async fn fork_session(
     }
     let projection =
         hya_proto::Projection::from_events_with(&envs, &st.engine.store().projection_reducers());
-    // A fork taken from an unused ephemeral session keeps the source.
-    st.engine.set_session_ephemeral(source, false).await?;
+    let workdir = projection
+        .session
+        .workdir
+        .as_deref()
+        .ok_or_else(|| V2Error::session_not_found(&source.to_string()))?;
+    let workdir = super::project::canonical_workdir(workdir)?;
+    let project = match projection.session.project {
+        Some(id) => st.engine.store().get_project(id).await?,
+        None => None,
+    };
+    checked_scope(&st, &workdir, project)?;
     let at = if !request.message_id.is_empty() {
         hya_engine::ForkAt::Message(parse_message(&request.message_id)?)
     } else if request.until_seq > 0 {
@@ -559,6 +575,8 @@ async fn fork_session(
             .unwrap_or_default(),
         _ => String::new(),
     };
+    // A fork taken from an unused ephemeral session keeps the source.
+    st.engine.set_session_ephemeral(source, false).await?;
     let target = st
         .engine
         .create(CreateSession {
@@ -573,12 +591,7 @@ async fn fork_session(
                 .model
                 .clone()
                 .unwrap_or_else(|| st.agent.model.clone()),
-            // Every session records its workdir; the fork works there too.
-            workdir: projection
-                .session
-                .workdir
-                .clone()
-                .ok_or_else(|| V2Error::session_not_found(&source.to_string()))?,
+            workdir,
             // A fork stays in its source's Project and keeps its kind.
             project: projection.session.project,
             kind: projection.session.kind,

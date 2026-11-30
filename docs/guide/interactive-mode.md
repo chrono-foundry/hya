@@ -3,7 +3,7 @@
 When you run `hya` in a terminal, you get two interfaces connected to the same background server:
 
 - **The Terminal UI (TUI)** right where you ran the command.
-- **The Browser WebUI** at `http://127.0.0.1:3250` (change the port with `hya --port 8000`, or pick a free port with `hya --port 0`).
+- **The Browser WebUI** at `http://127.0.0.1:3250` (change the port with `hya --web-port 8000`, or pick a free port with `hya --web-port 0`).
 
 Both draw the exact same screen, share the same chats, and stay in sync live. Start typing in your terminal, switch to your browser, or close either window—nothing is lost.
 
@@ -50,7 +50,7 @@ To keep your favorite layout permanently, run `/config init` and set `preset = "
 
 ### Bare mode (`hya --bare`, zero TUI bundles)
 
-When running against a backend with no TUI bundles loaded (for example `hya --bare` with zero built-in bundles), the TUI settles immediately without waiting for `hya/basic-tui-components` and renders the clean single-column chat layout (`conversation` + `activity` + `composer` + bottom status line). Even if `~/.config/hya/tui.toml` selects `preset = "workspace"`, unavailable bundled sidebar panes (`projects`, `sessions`, `todos`, `context`, `jobs`, and dynamic `extension` panes) are hidden cleanly with no `"Loading…"` or missing-pane placeholders while preserving your saved `tui.json` layout. All core management overlays (`/key`, `/mcp`, `/skills`, `/bundles`, `/rules`, `/diff`) remain fully operational.
+When running against a backend with no TUI bundles loaded (for example `hya --bare` with zero built-in bundles), the TUI settles immediately without waiting for `hya/basic-tui-components` and renders the clean single-column chat layout (`conversation` + `activity` + `composer` + bottom status line). Even if `~/.config/hya/tui.toml` selects `preset = "workspace"`, unavailable bundled sidebar panes (`projects`, `sessions`, `todos`, `context`, `jobs`, and dynamic `extension` panes) are hidden cleanly with no `"Loading…"` or missing-pane placeholders while preserving your layout saved in `tui-state.json`. All core management overlays (`/key`, `/mcp`, `/skills`, `/bundles`, `/rules`, `/diff`) remain fully operational.
 
 ### Modular bundle panes & commands
 
@@ -61,7 +61,7 @@ In full mode, domain panes and slash commands are contributed dynamically by bui
 - **Workflows (`/workflow`, `/workflows`, `hya/workflow`):** Opens the dynamic Workflows pane (`hya/workflow#workflows`) and runs `/workflow select`, `/workflow run`, and `/workflow status`.
 - **Plan & Agent Channels (`hya/plan`, `hya/agent-channels`):** Add custom tool-call cards and live status badges (`PLAN (read-only)` and unread `Mail` counts).
 
-> **Upgrading from Hya v1:** Saved `tui.json` layouts use schema `version: 4` exclusively and `tui.toml` uses `version = 2`. Run `hya-migration run` (see **[Migrating from Hya v1 to v2](migration-v1-to-v2.md)**) to upgrade legacy v1 `tui.json` or `tui.toml` files; unmigrated legacy layouts are ignored and fall back to the default layout.
+> **Upgrading:** The TUI reads version-4 layouts from `tui-state.json` and declarative settings from `tui.toml` version 2. See [Migrating from Config v2 to v3](migration-v2-to-v3.md) to move saved state. Start with [Migrating from Hya v1 to v2](migration-v1-to-v2.md) if your layout predates version 4.
 
 ---
 
@@ -101,7 +101,7 @@ Instead of editing YAML files by hand, you can manage almost everything inside H
 | `/mcp` | **MCP Servers** | Check connected MCP servers, inspect their tools, connect/disconnect (`c` / `x`), or complete OAuth login (`a`) |
 | `/bundles` | **Bundles** | Install (`.hyabundle`), enable/disable (`e`), trust (`t`), or refresh (`r`) installed and project bundles |
 | `/skills` | **Skills** | Browse every discovered `SKILL.md` and press `u` to use it in the prompt |
-| `/rules` | **Saved Rules** | Review and delete (`d`) "Always allow" permission rules you saved earlier |
+| `/rules` | **Saved Rules** | Review user and Project rules from `permissions.toml`. Press `d` then `Enter` to delete a rule. |
 
 ---
 

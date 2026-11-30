@@ -12,6 +12,7 @@ on:
     paths:
       - Cargo.lock
       - "**/Cargo.toml"
+      - rust-toolchain.toml
       - .github/workflows/release.yml
   schedule:
     - cron: "17 3 * * *"
@@ -232,6 +233,18 @@ jobs:
           cp CHANGELOG.md RELEASE_NOTES.md
           printf "\n\nInstall or update this release with:\n\n\`\`\`sh\ncurl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version %s\n\`\`\`\n\nWithout \`--version\` the installer installs the latest stable release.\n" \
             "$version" >> RELEASE_NOTES.md
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+      - name: Sign ABI SDK archives with keyless Sigstore bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sdks=(dist/hya-abi-sdk-*.tar.gz)
+          test "${#sdks[@]}" -gt 0
+          for sdk in "${sdks[@]}"; do
+            cosign sign-blob --yes --new-bundle-format --bundle "${sdk}.sigstore.json" "$sdk"
+          done
       - name: Attest combined checksums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

@@ -85,20 +85,24 @@ function harness() {
   const globalEnds: Array<() => void> = []
   const globalStreams: Array<{ push: (frame: StreamFrame) => void | Promise<void>; open: () => void | Promise<void> }> = []
 
+  let scope = "/work/sub"
   const client = {
     get baseUrl() { return url },
     setBaseUrl() { /* the restart plan keeps one URL */ },
     get token() { return undefined },
-    get directory() { return "/work/sub" },
-    setDirectory() {},
+    get directory() { return scope },
+    setDirectory(directory: string) { scope = directory },
     bootstrap: async () => {
-      calls.push(["bootstrap"])
+      calls.push(["bootstrap", scope])
       return {
         location: { version: minimumBackendVersion, pid: restarted ? nextPid : oldPid },
         agents: [{ name: "hya-main" }],
         models: [{ id: "hya/echo", providerId: "hya", modelId: "echo" }],
       }
     },
+    resolveProject: async () => undefined,
+    getProject: async () => work,
+    getProjectTrust: async (path: string) => ({ canonicalPath: path, trust: "all", detectedArtifacts: [] }),
     ensureProjectForPath: async () => ({ project: work, created: false }),
     listProjects: async () => [work],
     listSessions: async () => sessions,
@@ -288,5 +292,8 @@ test("pending asks and the catalogs are re-read from the successor, and both str
   expect(h.store.state.interactions.map((row) => row.id)).toEqual(["perm_1"])
   expect(h.store.state.models.map((row) => row.id)).toEqual(["hya/next"])
   expect(h.calls.filter(([name]) => name === "streamGlobal").length).toBe(2)
-  expect(h.calls.filter(([name]) => name === "bootstrap").length).toBe(2)
+  expect(h.calls.filter(([name]) => name === "bootstrap")).toEqual([
+    ["bootstrap", ""], ["bootstrap", "/work/sub"],
+    ["bootstrap", ""], ["bootstrap", "/work/sub"],
+  ])
 })

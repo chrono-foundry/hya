@@ -19,7 +19,7 @@ export function inheritedBindingRows(): PickerRow[] {
   for (const [shortcut, entry] of byKey) rows.push({ id: `editor:${shortcut}`, shortcut, label: entry.action, tag: "conversation", detail: `Message editor: ${entry.action}. Inherited from OpenTUI or the composer override. App actions take precedence; custom commands override this behavior.` })
   const contexts = helpRows([]).filter((row) => !["App", "Views", "Commands", "Transcript", "Composer", "Turns"].includes(row.group))
   contexts.push(
-    { group: "Modes", keys: "Enter / Esc / Shift+Tab", description: "Yolo confirmation: confirm, cancel, or skip the target mode" },
+    { group: "Modes", keys: "Enter / Esc / Shift+Tab", description: "Bypass confirmation: confirm, cancel, or skip the target mode" },
     { group: "Views", keys: "n", description: "Project view: create a Project" },
     { group: "Views", keys: "t", description: "Project view: temporary session" },
     { group: "Views", keys: "r", description: "Project view: rename" },

@@ -473,8 +473,9 @@ async fn bundle_config_edit_restarts_process_on_explicit_refresh() {
         hya_app::bare_tool_registry(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
-    let config_file = root.join("config-home/hya/config.yaml");
-    let refresh = hya_app::InstalledBundleRefresh::new(registry_path).with_config_file(config_file);
+    let config_file = root.join("config-home/hya/config.toml");
+    let refresh =
+        hya_app::InstalledBundleRefresh::new(registry_path).with_config_file(config_file.clone());
     let script = r#"import json,os,sys
 path = os.environ.get('HYA_BUNDLE_CONFIG_FILE', '')
 content = open(path).read().strip() if path and os.path.exists(path) else 'absent'
@@ -514,11 +515,11 @@ for line in sys.stdin:
             .schema()
             .description
     };
-    let config_dir = root.join("config-home/hya/bundles/acme%2Fconfig-fixture");
+    let config_dir = root.join("config-home/hya/bundles/acme");
     let expected = |content: &str| {
         format!(
             "file={}|dir={}|content={content}",
-            config_dir.join("config.yml").display(),
+            config_dir.join("config-fixture.toml").display(),
             config_dir.display()
         )
     };
@@ -528,15 +529,31 @@ for line in sys.stdin:
     assert!(!refresh.refresh_if_changed(&runtime).await.unwrap());
 
     std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(config_dir.join("config.yml"), "mode: first\n").unwrap();
+    std::fs::write(config_dir.join("config-fixture.toml"), "mode = \"first\"\n").unwrap();
     assert!(!refresh.refresh_if_changed(&runtime).await.unwrap());
     assert_eq!(describe(), expected("absent"));
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
-    assert_eq!(describe(), expected("mode: first"));
+    assert_eq!(describe(), expected("mode = \"first\""));
 
-    std::fs::write(config_dir.join("config.yml"), "mode: second\n").unwrap();
+    std::fs::write(
+        config_dir.join("config-fixture.toml"),
+        "mode = \"second\"\n",
+    )
+    .unwrap();
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
-    assert_eq!(describe(), expected("mode: second"));
+    assert_eq!(describe(), expected("mode = \"second\""));
+    std::fs::write(
+        &config_file,
+        "schema_version = 3\n[bundles.'acme/config-fixture']\nmode = 'inline'\n",
+    )
+    .unwrap();
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    let merged = describe();
+    assert!(merged.contains("|content=mode = \"inline\""), "{merged}");
+    assert!(!merged.starts_with(&format!(
+        "file={}",
+        config_dir.join("config-fixture.toml").display()
+    )));
     drop(refresh);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -22,6 +22,7 @@
  */
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
+import { hyaStateDir } from "./paths"
 import { bridgeTokenHeaders, type SessionInfo } from "./client"
 import { newestTopLevelSession } from "./state/projects"
 
@@ -61,10 +62,9 @@ export function resolveHyaBinary({ flag, env, which = (name) => Bun.which(name),
   throw new BackendError("hya binary not found: pass --hya <path>, set HYA_BIN, or put hya on PATH (or connect to a running backend with --server <url>)")
 }
 
-/** `$XDG_STATE_HOME/hya/sessions.db`, else `$HOME/.local/state/hya/sessions.db` — the store `hya sessions` reads. */
+/** The default session database under the Hya state root. */
 export function defaultDatabase(env: Record<string, string | undefined>): string {
-  const base = env.XDG_STATE_HOME || (env.HOME ? join(env.HOME, ".local/state") : ".local/state")
-  return join(base, "hya", "sessions.db")
+  return join(hyaStateDir(env) ?? ".local/state/hya", "sessions.db")
 }
 
 /**
@@ -101,12 +101,12 @@ export interface DaemonInfo {
 
 const tailLimit = 8192
 
-/** Run `hya serve start --json --db <db>` in `directory`; resolves to the daemon it reports. */
+/** Run `hya server start --json --db <db>` in `directory`; resolves to the daemon it reports. */
 export async function startDaemon(options: DaemonOptions): Promise<DaemonInfo> {
   const { bin, directory, db } = options
   let child: Bun.Subprocess<"ignore", "pipe", "pipe">
   try {
-    child = Bun.spawn([bin, "serve", "start", "--json", "--db", db], {
+    child = Bun.spawn([bin, "server", "start", "--json", "--db", db], {
       cwd: directory,
       env: options.env ?? process.env,
       stdin: "ignore",
@@ -114,13 +114,13 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonInfo> {
       stderr: "pipe",
     })
   } catch (error) {
-    throw new BackendError(`could not run ${bin} serve start: ${error instanceof Error ? error.message : String(error)}`)
+    throw new BackendError(`could not run ${bin} server start: ${error instanceof Error ? error.message : String(error)}`)
   }
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   const detail = `${stderr}${stdout}`.slice(-tailLimit).trim()
-  if (code !== 0) throw new BackendError(`hya serve start exited with code ${code}`, detail, code)
+  if (code !== 0) throw new BackendError(`hya server start exited with code ${code}`, detail, code)
   const info = parseDaemonInfo(stdout.trim().split("\n").at(-1) ?? "")
-  if (!info) throw new BackendError("hya serve start printed unexpected output (is --hya an older hya?)", detail)
+  if (!info) throw new BackendError("hya server start printed unexpected output (is --hya an older hya?)", detail)
   return info
 }
 

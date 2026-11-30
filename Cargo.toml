@@ -11,12 +11,13 @@ members = [
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
-version = "0.52.2"
+version = "0.53.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+hya-paths = { path = "crates/hya-paths" }
 hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }
@@ -95,6 +96,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 eventsource-stream = "0.2"
 httpdate = "1"
 http-body-util = "0.1"
+schemars = "1"
 serde = { version = "1", features = ["derive", "alloc", "rc"] }
 # Sigstore's canonical JSON also enables float_roundtrip in the host.
 serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
@@ -113,6 +115,7 @@ time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"
 tracing = { version = "0.1", features = ["log"] }
 clap = { version = "4", features = ["derive", "env", "string"] }
 toml = "0.8"
+toml_edit = "0.22"
 sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", default-features = false, features = ["compress"] }
 # --- v2 dual-protocol contract (hya-api runtime + xtask codegen) ---
 prost = { version = "0.13", features = ["prost-derive"] }

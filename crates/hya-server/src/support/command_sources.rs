@@ -7,6 +7,7 @@
 //! first non-empty line of the body), `argument-hint`, `agent`, `model`, and
 //! `subtask`. Inline config-file command tables are not a source.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -35,17 +36,10 @@ pub(crate) struct CommandDiagnostic {
 /// The longest description taken from a command's first line.
 const FIRST_LINE_DESCRIPTION_CHARS: usize = 100;
 
-/// The user command roots, `~/.config/hya/command` and
-/// `~/.config/hya/commands`; none without `HOME`.
+/// The singular and plural command directories under the Hya config root.
 pub(super) fn user_command_roots() -> Vec<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| {
-            vec![
-                home.join(".config/hya/command"),
-                home.join(".config/hya/commands"),
-            ]
-        })
+    hya_paths::config_dir()
+        .map(|dir| vec![dir.join("command"), dir.join("commands")])
         .unwrap_or_default()
 }
 
@@ -55,8 +49,12 @@ pub(super) fn disk_commands(
     scope: &'static str,
     diagnostics: &mut Vec<CommandDiagnostic>,
 ) -> Vec<CommandInfo> {
-    root_commands(
+    let Ok(boundary) = workdir.canonicalize() else {
+        return Vec::new();
+    };
+    commands_within(
         &[workdir.join(".hya/command"), workdir.join(".hya/commands")],
+        Some(&boundary),
         scope,
         diagnostics,
     )
@@ -69,9 +67,18 @@ pub(super) fn root_commands(
     scope: &'static str,
     diagnostics: &mut Vec<CommandDiagnostic>,
 ) -> Vec<CommandInfo> {
+    commands_within(roots, None, scope, diagnostics)
+}
+
+fn commands_within(
+    roots: &[PathBuf],
+    boundary: Option<&Path>,
+    scope: &'static str,
+    diagnostics: &mut Vec<CommandDiagnostic>,
+) -> Vec<CommandInfo> {
     let mut files = Vec::new();
     for root in roots {
-        collect_markdown_files(root, root, &mut files);
+        collect_markdown_files(root, root, boundary, &mut HashSet::new(), &mut files);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
 
@@ -91,7 +98,7 @@ pub(super) fn root_commands(
             });
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&file.path) else {
+        let Ok(content) = std::fs::read_to_string(&file.source) else {
             continue;
         };
         let Some((frontmatter, template)) = parse_command_file(&content) else {
@@ -144,22 +151,44 @@ fn first_line_description(template: &str) -> Option<String> {
 struct CommandFile {
     name: String,
     path: PathBuf,
+    source: PathBuf,
 }
 
-fn collect_markdown_files(base: &Path, dir: &Path, files: &mut Vec<CommandFile>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn collect_markdown_files(
+    base: &Path,
+    dir: &Path,
+    boundary: Option<&Path>,
+    ancestors: &mut HashSet<PathBuf>,
+    files: &mut Vec<CommandFile>,
+) {
+    let Ok(resolved) = dir.canonicalize() else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_markdown_files(base, &path, files);
-        } else if path.extension().is_some_and(|extension| extension == "md")
-            && let Some(name) = command_name(base, &path)
-        {
-            files.push(CommandFile { name, path });
+    if boundary.is_some_and(|boundary| !resolved.starts_with(boundary))
+        || !ancestors.insert(resolved.clone())
+    {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&resolved) {
+        for entry in entries.flatten() {
+            let path = dir.join(entry.file_name());
+            let Ok(source) = entry.path().canonicalize() else {
+                continue;
+            };
+            if boundary.is_some_and(|boundary| !source.starts_with(boundary)) {
+                continue;
+            }
+            if source.is_dir() {
+                collect_markdown_files(base, &path, boundary, ancestors, files);
+            } else if source.is_file()
+                && path.extension().is_some_and(|extension| extension == "md")
+                && let Some(name) = command_name(base, &path)
+            {
+                files.push(CommandFile { name, path, source });
+            }
         }
     }
+    ancestors.remove(&resolved);
 }
 
 fn command_name(root: &Path, path: &Path) -> Option<String> {
@@ -195,4 +224,37 @@ fn split_frontmatter(content: &str) -> Option<(&str, &str)> {
             .or_else(|| body.strip_prefix('\n'))
             .unwrap_or(body),
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_commands_skip_symlinks_outside_the_trusted_directory() -> std::io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp =
+            std::env::temp_dir().join(format!("hya-command-links-{}", hya_proto::SessionId::new()));
+        let root = temp.join("project");
+        let outside = temp.join("outside");
+        let commands = root.join(".hya/commands");
+        std::fs::create_dir_all(&commands)?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(outside.join("external.md"), "outside")?;
+        std::fs::write(commands.join("local.md"), "inside")?;
+        symlink(&outside, root.join(".hya/command"))?;
+        symlink(&outside, commands.join("external-directory"))?;
+        symlink(
+            outside.join("external.md"),
+            commands.join("external-file.md"),
+        )?;
+        symlink(&commands, commands.join("cycle"))?;
+
+        let commands = disk_commands(&root, "project", &mut Vec::new());
+        std::fs::remove_dir_all(temp)?;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "local");
+        Ok(())
+    }
 }

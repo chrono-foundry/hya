@@ -251,6 +251,16 @@ fn build_migrated_tui_toml(path: &Path, notes: &mut Vec<String>) -> Result<Optio
         path: path.to_path_buf(),
         source,
     })?;
+    if table
+        .get("version")
+        .and_then(TomlValue::as_integer)
+        .is_some_and(|version| version > TUI_TOML_VERSION_V2)
+    {
+        return Err(MigrationError::InvalidArtifact {
+            path: path.into(),
+            detail: "unsupported TUI schema version".into(),
+        });
+    }
     let mut changes = Vec::new();
     if !transform_tui_toml_table(&mut table, &mut changes) {
         return Ok(None);

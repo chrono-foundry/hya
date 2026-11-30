@@ -163,6 +163,7 @@ async fn remote_registry_cli_lifecycle() {
             .env("RUST_MIN_STACK", "8388608")
             .env("HYA_BUILTIN_BUNDLES", "bare")
             .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env_remove("HYA_HOME")
             .env("XDG_DATA_HOME", temp.path().join("data"))
             .env("XDG_CACHE_HOME", temp.path().join("cache"))
             .env("HYA_SIGSTORE_TRUSTED_ROOT", temp.path().join("root.json"))
@@ -288,7 +289,7 @@ async fn remote_registry_cli_lifecycle() {
     cli(&["registry", "add", "secondary", secondary_url.as_str()])
         .await
         .unwrap();
-    cli(&["install", "acme/federated", "--project", "-y"])
+    cli(&["install", "acme/federated", "--scope", "project", "-y"])
         .await
         .unwrap();
     let project = cwd.join(".hya/bundles");
@@ -565,6 +566,7 @@ async fn native_registry_and_git_source_builds_use_the_released_sdk() {
             .env_remove("HYA_ABI_SDK_DIR")
             .env("HYA_NATIVE_BUILD_TARGET_DIR", scratch.path().join("target"))
             .env("HYA_BUILTIN_BUNDLES", "bare")
+            .env_remove("HYA_HOME")
             .env("XDG_CONFIG_HOME", scratch.path().join("config"))
             .env("XDG_DATA_HOME", scratch.path().join("data"))
             .env("XDG_CACHE_HOME", scratch.path().join("cache"))

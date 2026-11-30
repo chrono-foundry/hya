@@ -46,7 +46,7 @@ test("ruleLine and ruleHeaderLine fit the given width and show a fallback wildca
   expect(line).toContain("git *")
   expect(line).toContain("ago")
   expect(ruleLine(rules[1]!, 80)).toContain("—") // no timeCreated
-  expect(ruleHeaderLine(80)).toContain("EFFECT")
+  expect(ruleHeaderLine(80)).toContain("BUCKET")
   expect(Bun.stringWidth(ruleLine(rules[0]!, 20))).toBeLessThanOrEqual(20)
 })
 
@@ -70,7 +70,7 @@ test("ruleLine and ruleHeaderLine show the project column", () => {
   const scoped: SavedRule = { id: "r5", permission: "RULE_PERMISSION_ALLOW", tool: "externaldirectory", pattern: "/outside/*", projectId: "prj_1" }
   expect(ruleLine(scoped, 100, projects)).toContain("hya")
   expect(ruleLine({ ...scoped, projectId: "global" }, 100, projects)).toContain("global")
-  expect(ruleHeaderLine(100)).toContain("PROJECT")
+  expect(ruleHeaderLine(100)).toContain("SCOPE")
 })
 
 test("shownRules filters by tool, pattern, or effect", () => {

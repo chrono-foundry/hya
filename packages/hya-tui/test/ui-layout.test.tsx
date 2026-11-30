@@ -95,14 +95,14 @@ describe("presets, statusline, dock, and clean input", () => {
       const at = lines.findIndex((l) => l.includes("Message, !shell"))
       return at >= 0 ? lines[at + 2] ?? "" : ""
     }
-    expect(below()).toMatch(/model · manual · hya-main · workspace · ctx ━━─── 42% · 42\.3k tok\s+hysec_preset/)
+    expect(below()).toMatch(/model · default · hya-main · workspace · ctx ━━─── 42% · 42\.3k tok\s+hysec_preset/)
 
     await app.resize(80, 37)
     expect(below()).not.toContain("hysec_preset")
-    expect(below()).toMatch(/model · manual · .*ctx ━━─── 42%/)
+    expect(below()).toMatch(/model · default · .*ctx ━━─── 42%/)
 
     await app.resize(40, 37)
-    expect(below()).toMatch(/model · manual · ctx ━━─── 42%/)
+    expect(below()).toMatch(/model · default · ctx ━━─── 42%/)
     expect(below()).not.toContain("tok")
 
     // Layout editing in non-workspace preset refuses without dumping usage in transcript.
@@ -114,7 +114,7 @@ describe("presets, statusline, dock, and clean input", () => {
     app = await renderApp({ preset: "minimal", width: 120, height: 37 })
     const lines = app.lines()
     const inputRow = lines.findIndex((l) => l.includes("Message, !shell"))
-    expect(lines[inputRow - 1]).toMatch(/─ .+ · manual ─/)
+    expect(lines[inputRow - 1]).toMatch(/─ .+ · default ─/)
     expect((lines[inputRow + 2] ?? "").trim()).toBe("")
     await app.dispose()
 
@@ -160,7 +160,7 @@ describe("presets, statusline, dock, and clean input", () => {
     // Below 150 columns sidebars hide and statusline returns.
     await app.resize(120, 41)
     expect(app.frame()).not.toContain("─Sessions─")
-    expect(app.frame()).toMatch(/manual/)
+    expect(app.frame()).toMatch(/default/)
     await app.resize(80, 41)
     expect(app.frame()).not.toContain("─Sessions─")
     for (const line of app.lines()) expect(line.length).toBeLessThanOrEqual(80)

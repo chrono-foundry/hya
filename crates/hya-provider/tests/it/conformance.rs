@@ -929,3 +929,38 @@ fn decoders_record_invalid_tool_argument_json_and_replay_as_object() {
         input
     );
 }
+
+#[test]
+fn chat_compat_uses_declarative_wire_fields() {
+    use hya_provider::{MaxTokensField, ModelCompat, ReasoningField};
+
+    let mut request = assistant_tool_request(json!({"command": "pwd"}));
+    request.system = Some("instructions".into());
+    request.max_output_tokens = Some(256);
+    let body = OpenAiChatProtocol
+        .encode_with_compat(
+            &request,
+            None,
+            false,
+            &ModelCompat {
+                reasoning_field: Some(ReasoningField::Reasoning),
+                require_reasoning_replay: Some(true),
+                max_tokens_field: Some(MaxTokensField::MaxCompletionTokens),
+                supports_stream_options: Some(false),
+                supports_developer_role: Some(true),
+                ..ModelCompat::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(body["messages"][0]["role"], "developer");
+    assert!(
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["role"] == "assistant" && row["reasoning"] == "")
+    );
+    assert_eq!(body["max_completion_tokens"], 256);
+    assert!(body.get("max_tokens").is_none());
+    assert!(body.get("stream_options").is_none());
+}

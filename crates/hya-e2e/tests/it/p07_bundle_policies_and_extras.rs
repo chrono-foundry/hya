@@ -68,7 +68,7 @@ fn install_extra(env: &E2eEnv, tmp: &Path, name: &str) {
 fn uninstall_bundle(env: &E2eEnv, id: &str) {
     let out = env
         .backend
-        .bundle_cli(&["bundle", "uninstall", "-y", id])
+        .bundle_cli(&["bundle", "remove", "-y", id])
         .unwrap();
     assert!(
         out.status.success(),
@@ -267,15 +267,12 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
         .expect("e2e env");
 
     // --- Phase A: T2.27 hya-extra/jev-model-router ---
-    let jev_cfg_dir = env
-        .backend
-        .xdg_config_home
-        .join("hya/bundles/hya-extra%2Fjev-model-router");
+    let jev_cfg_dir = env.backend.xdg_config_home.join("hya/bundles/hya-extra");
     std::fs::create_dir_all(&jev_cfg_dir).unwrap();
     std::fs::write(
-        jev_cfg_dir.join("config.yml"),
+        jev_cfg_dir.join("jev-model-router.toml"),
         format!(
-            "jev:\n  endpoint: http://{jev}/v1/systemone\n  api_key: {JEV_KEY}\n  timeout_ms: 10000\nroute:\n  default_tier: easy\n  stickiness: chain\ntiers:\n  - name: easy\n    model: fake/tier-easy\n    criteria: Short questions\n  - name: hard\n    model: fake/tier-hard\n    criteria: Cross-cutting design\n"
+            "[jev]\nendpoint = \"http://{jev}/v1/systemone\"\napi_key = \"{JEV_KEY}\"\ntimeout_ms = 10000\n\n[route]\ndefault_tier = \"easy\"\nstickiness = \"chain\"\n\n[[tiers]]\nname = \"easy\"\nmodel = \"fake/tier-easy\"\ncriteria = \"Short questions\"\n\n[[tiers]]\nname = \"hard\"\nmodel = \"fake/tier-hard\"\ncriteria = \"Cross-cutting design\"\n"
         ),
     )
     .unwrap();
@@ -344,14 +341,11 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     uninstall_bundle(&env, "hya-extra/jev-model-router");
 
     // --- Phase B: T2.28 hya-extra/model-fallback ---
-    let fb_cfg_dir = env
-        .backend
-        .xdg_config_home
-        .join("hya/bundles/hya-extra%2Fmodel-fallback");
+    let fb_cfg_dir = env.backend.xdg_config_home.join("hya/bundles/hya-extra");
     std::fs::create_dir_all(&fb_cfg_dir).unwrap();
     std::fs::write(
-        fb_cfg_dir.join("config.yml"),
-        "chains:\n  ghost/unrouted: [fake/model]\ndefault: []\non: [retryable, unknown_model]\nmax_attempts: 3\n",
+        fb_cfg_dir.join("model-fallback.toml"),
+        "default = []\non = [\"retryable\", \"unknown_model\"]\nmax_attempts = 3\n\n[chains]\n\"ghost/unrouted\" = [\"fake/model\"]\n",
     )
     .unwrap();
     install_extra(&env, tmp.path(), "model-fallback");
@@ -477,7 +471,7 @@ async fn code_mode_only_with_tools_and_default() {
         .build()
         .await
         .expect("e2e env");
-    let config_path = env.backend.xdg_config_home.join("hya/config.yaml");
+    let config_path = env.backend.xdg_config_home.join("hya/config.toml");
 
     // 1. T2.50: `only` mode.
     let before = env.fake.requests().unwrap().len();
@@ -511,7 +505,11 @@ async fn code_mode_only_with_tools_and_default() {
 
     // 2. T2.51: `with_tools` mode via config edit + reopen.
     let cfg = std::fs::read_to_string(&config_path).unwrap();
-    std::fs::write(&config_path, cfg.replace("mode: only", "mode: with_tools")).unwrap();
+    std::fs::write(
+        &config_path,
+        cfg.replace("mode = \"only\"", "mode = \"with_tools\""),
+    )
+    .unwrap();
     env.reopen().expect("reopen with_tools");
     let before = env.fake.requests().unwrap().len();
     env.fake
@@ -546,7 +544,7 @@ async fn code_mode_only_with_tools_and_default() {
     let cfg = std::fs::read_to_string(&config_path).unwrap();
     std::fs::write(
         &config_path,
-        cfg.replace("tools:\n  code:\n    mode: with_tools\n", ""),
+        cfg.replace("[tools.code]\nmode = \"with_tools\"\n", ""),
     )
     .unwrap();
     env.reopen().expect("reopen normal");

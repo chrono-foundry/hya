@@ -46,7 +46,7 @@ impl WriterScratch {
     fn start_server(&self) -> Result<ForegroundServer, Box<dyn std::error::Error>> {
         create_db(&self.db())?;
         let mut cmd = self.hya();
-        cmd.args(["serve", "--bind", "127.0.0.1:0", "--db"])
+        cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
             .arg(self.db());
         let disc = PathBuf::from(format!("{}.server.json", self.db().display()));
         ForegroundServer::start(cmd, "hya server listening on ", Some(&disc))
@@ -77,7 +77,7 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
     let server = s.start_server()?;
 
     for (args, needle) in [
-        (&["--pure", "exec", "pure"][..], "hya serve stop"),
+        (&["--pure", "exec", "pure"][..], "hya server stop"),
         (
             &["exec", "--time-budget", "30", "clock"][..],
             "--time-budget cannot apply to a running server",
@@ -121,11 +121,15 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
                 .any(|l| l.to_string().contains("hello routed json"))
     );
 
-    let tail = s.run(&["tail-session", &first[0]])?;
+    let tail = s.run(&["session", "events", &first[0]])?;
     assert!(tail.status.success() && String::from_utf8(tail.stdout)?.contains("hello routed exec"));
-    let mem = s.hya().args(["exec", "in memory"]).output()?;
+    let mem = s
+        .hya()
+        .args(["exec", "--ephemeral", "in memory"])
+        .output()?;
     assert!(mem.status.success() && String::from_utf8(mem.stdout)?.contains("in memory"));
-    assert!(s.run(&["agent", "list"])?.status.success());
+    assert!(s.run(&["session", "list"])?.status.success());
+    assert!(s.hya().args(["agent", "list"]).output()?.status.success());
     assert_eq!(server_sessions(&server.url).await?.len(), 2);
     assert_eq!(
         std::fs::read_to_string(s.lock())?.trim(),
@@ -156,9 +160,13 @@ fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestR
     });
     std::fs::create_dir_all(s.0.0.join("config/hya"))?;
     std::fs::write(
-        s.0.0.join("config/hya/config.yaml"),
+        s.0.0.join("config/hya/config.toml"),
+        "schema_version = 3\ndefault_model = \"stall/m\"\n",
+    )?;
+    std::fs::write(
+        s.0.0.join("config/hya/models.toml"),
         format!(
-            "schema_version: 2\ndefault_model: stall/m\nproviders:\n  stall:\n    kind: openai-completion\n    base_url: {provider}\n    api_key: test\n    models: [m]\n"
+            "schema_version = 1\n\n[providers.stall]\nkind = \"openai-completion\"\nbase_url = \"{provider}\"\napi_key = \"test\"\nmodels = [\"m\"]\n"
         ),
     )?;
     let mut exec = s
@@ -175,13 +183,13 @@ fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestR
         let pid = exec.id().to_string();
         let srv = s
             .hya()
-            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
             .arg(s.db())
             .output()?;
         assert_eq!(srv.status.code(), Some(EXIT_DB_IN_USE));
         assert!(String::from_utf8(srv.stderr)?.contains(&pid));
         let sid = hya_proto::SessionId::new().to_string();
-        for args in [&["exec", "second"][..], &["sessions", "archive", &sid][..]] {
+        for args in [&["exec", "second"][..], &["session", "archive", &sid][..]] {
             let out = s.run(args)?;
             let err = String::from_utf8(out.stderr)?;
             assert!(

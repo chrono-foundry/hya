@@ -29,6 +29,8 @@ pub enum ConfigCheckStatus {
     NotFound,
     /// `config.yaml` is already valid v2 with no legacy sections or bundle IDs.
     AlreadyV2,
+    /// The unified migrator found a valid v3 config.toml.
+    UpToDate,
     /// `config.yaml` requires migration to v2.
     NeedsMigration,
 }
@@ -141,6 +143,13 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
         .get(Value::String("schema_version".to_owned()))
         .and_then(Value::as_u64);
 
+    if schema_version.is_some_and(|v| v > CONFIG_SCHEMA_VERSION_V2) {
+        return Err(MigrationError::InvalidArtifact {
+            path: config_path.into(),
+            detail: "unsupported legacy YAML schema version".into(),
+        });
+    }
+
     let mut reasons = Vec::new();
     let mut extracted_sections = Vec::new();
     let mut target_bundle_configs = Vec::new();
@@ -245,7 +254,7 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
             ConfigCheckStatus::AlreadyV2 => {
                 vec!["config.yaml is already v2; no changes needed".to_owned()]
             }
-            ConfigCheckStatus::NeedsMigration => Vec::new(),
+            ConfigCheckStatus::NeedsMigration | ConfigCheckStatus::UpToDate => Vec::new(),
         };
         return Ok(ConfigMigrationPlan {
             needs_migration: false,
@@ -673,10 +682,20 @@ fn parse_yaml_mapping(path: &Path, raw: &str) -> Result<Mapping> {
     if raw.trim().is_empty() {
         return Ok(Mapping::new());
     }
-    let val: Value = serde_norway::from_str(raw).map_err(|err| MigrationError::Yaml {
-        context: format!("parse {}", path.display()),
-        source: err,
-    })?;
+    let val: Value =
+        serde_norway::from_str(raw).map_err(|error| MigrationError::InvalidArtifact {
+            path: path.into(),
+            detail: error.location().map_or_else(
+                || "invalid YAML configuration".into(),
+                |loc| {
+                    format!(
+                        "invalid YAML configuration at line {}, column {}",
+                        loc.line(),
+                        loc.column()
+                    )
+                },
+            ),
+        })?;
     match val {
         Value::Mapping(map) => Ok(map),
         Value::Null => Ok(Mapping::new()),

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::handle::{ArtifactPlane, HandleRouter, UriSchemaPlane};
 use crate::interaction::InteractionPlane;
-use crate::permission::{Invocation, Mode, PermissionPlane};
+use crate::permission::{Action, Invocation, Mode, PermissionPlane, Resource};
 use crate::skill::SkillPlane;
 
 pub use hya_proto::tool_error::ToolError;
@@ -48,6 +48,7 @@ pub const NATIVE_ABI_SOURCES: &[&[u8]] = &[
     include_bytes!("deadline.rs"),
     include_bytes!("skill.rs"),
     include_bytes!("permission.rs"),
+    include_bytes!("permission/policy.rs"),
     include_bytes!("interaction.rs"),
     include_bytes!("nested.rs"),
 ];
@@ -730,18 +731,36 @@ impl ResolvedTool {
     /// Returns [`ToolError::Input`] when a command tool is missing a string `command`.
     pub fn invocation(&self, input: &Value) -> Result<Invocation, ToolError> {
         let name = self.tool.name();
-        match self.permission {
-            ToolPermission::ReadOnly | ToolPermission::Task => {
-                Ok(Invocation::tool(name, Mode::Allow))
+        let fallback = match self.permission {
+            ToolPermission::ReadOnly | ToolPermission::Task => Mode::Allow,
+            ToolPermission::Tool => Mode::Ask,
+            ToolPermission::Command => {
+                return input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(|command| Invocation::command(name, command))
+                    .ok_or_else(|| ToolError::Input("command must be a string".to_string()));
             }
-            ToolPermission::Tool => Ok(Invocation::tool(name, Mode::Ask)),
-            ToolPermission::Command => input
-                .get("command")
-                .and_then(Value::as_str)
-                .map(|command| Invocation::command(name, command))
-                .ok_or_else(|| ToolError::Input("command must be a string".to_string())),
-            ToolPermission::Mcp => Ok(Invocation::mcp(name)),
-        }
+            ToolPermission::Mcp => return Ok(Invocation::mcp(name)),
+        };
+        let invocation = Invocation::tool(name, fallback);
+        let (action, field, resource): (Action, &str, fn(String) -> Resource) = match name {
+            "read" => (Action::Read, "path", Resource::Path),
+            "grep" => (Action::Grep, "path", Resource::Path),
+            "edit" => (Action::Edit, "path", Resource::Path),
+            "write" => (Action::custom("write"), "path", Resource::Path),
+            "skill" => (Action::Skill, "name", Resource::Skill),
+            "webfetch" => (Action::WebFetch, "url", Resource::Url),
+            "websearch" => (Action::WebSearch, "query", Resource::WebSearch),
+            _ => return Ok(invocation),
+        };
+        Ok(
+            if let Some(value) = input.get(field).and_then(Value::as_str) {
+                invocation.with_resource(action, resource(value.to_owned()))
+            } else {
+                invocation
+            },
+        )
     }
 }
 

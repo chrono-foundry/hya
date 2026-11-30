@@ -88,6 +88,10 @@ impl Agent {
                 .data("cwd must be an existing absolute directory".to_owned()));
         }
         let dir = args.cwd.to_str().ok_or_else(Error::invalid_params)?;
+        if std::env::current_dir().is_ok_and(|cwd| cwd != args.cwd) {
+            crate::permissions_cmd::preflight(&args.cwd, None)
+                .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+        }
         let sdk = Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?;
         let model = self.model.clone().unwrap_or_default();
         let (id, peers) = if args.mcp_servers.is_empty() {
@@ -169,7 +173,7 @@ fn busy() -> Error {
 
 fn turn_error(code: String, message: String) -> Error {
     if code == "provider_auth" {
-        return Error::auth_required().data(serde_json::json!({"code":code,"message":message,"hint":"Configure the provider or run hya login in a terminal."}));
+        return Error::auth_required().data(serde_json::json!({"code":code,"message":message,"hint":"Configure the provider or run `hya auth login <provider>` in a terminal."}));
     }
     Error::new(-32011, message).data(serde_json::json!({"code":code}))
 }
@@ -225,7 +229,7 @@ pub(super) async fn run(
         .unwrap_or_default();
     anyhow::ensure!(
         semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 50, 0)),
-        "ACP requires hya backend 0.50.0 or newer (found {version}). Run hya serve restart for this database."
+        "ACP requires hya backend 0.50.0 or newer (found {version}). Run `hya server restart` for this database."
     );
     let agent = Arc::new(Agent {
         url,

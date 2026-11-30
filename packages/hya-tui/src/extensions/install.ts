@@ -11,6 +11,7 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { access, mkdir, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path"
+import { hyaCacheDir } from "../paths"
 import { extensionApiVersion, extensionPermissions, extensionSdkMajor, type ExtensionPermission } from "./wire"
 
 /** One verified catalog row (`TuiExtensionDescriptor`). */
@@ -92,9 +93,9 @@ export function sdkCompatible(required: string, installed: string): boolean {
   return major === extensionSdkMajor && hasMajor === extensionSdkMajor && Number.isInteger(minor) && minor <= hasMinor
 }
 
-/** `$XDG_CACHE_HOME/hya/tui-extensions`, else `$HOME/.cache/hya/tui-extensions`. */
+/** The TUI extension installation directory under the Hya cache root. */
 export function extensionCacheRoot(env: Record<string, string | undefined>): string {
-  return join(env.XDG_CACHE_HOME || join(env.HOME ?? ".", ".cache"), "hya", "tui-extensions")
+  return join(hyaCacheDir(env) ?? ".cache/hya", "tui-extensions")
 }
 
 /** Write the extension's files (once per digest) and return their directory. */

@@ -44,6 +44,8 @@ wire_codes! {
     SessionNotFound => "session_not_found",
     /// Caller is not authorized for the operation.
     PermissionDenied => "permission_denied",
+    /// A recorded Project trust decision refuses opening the directory.
+    ProjectUntrusted => "project_untrusted",
     /// Another run already owns the session's single admission slot.
     SessionBusy => "session_busy",
     /// The operation is refused in the resource's current state (for
@@ -80,7 +82,7 @@ impl Code {
             Self::InvalidArgument | Self::BundleApiBadRequest => 400,
             Self::NotFound | Self::SessionNotFound | Self::BundleApiNotFound => 404,
             Self::BundleApiMethodNotAllowed => 405,
-            Self::PermissionDenied => 403,
+            Self::PermissionDenied | Self::ProjectUntrusted => 403,
             Self::SessionBusy | Self::Conflict | Self::FailedPrecondition => 409,
             Self::Unavailable => 503,
             Self::Internal => 500,
@@ -97,7 +99,7 @@ impl Code {
                 tonic::Code::NotFound
             }
             Self::BundleApiMethodNotAllowed => tonic::Code::Unimplemented,
-            Self::PermissionDenied => tonic::Code::PermissionDenied,
+            Self::PermissionDenied | Self::ProjectUntrusted => tonic::Code::PermissionDenied,
             Self::SessionBusy | Self::Conflict | Self::FailedPrecondition => {
                 tonic::Code::FailedPrecondition
             }
@@ -124,6 +126,7 @@ mod tests {
             (Code::NotFound, "not_found"),
             (Code::SessionNotFound, "session_not_found"),
             (Code::PermissionDenied, "permission_denied"),
+            (Code::ProjectUntrusted, "project_untrusted"),
             (Code::SessionBusy, "session_busy"),
             (Code::FailedPrecondition, "failed_precondition"),
             (Code::Conflict, "conflict"),

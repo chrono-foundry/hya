@@ -103,7 +103,7 @@ impl Tool for Bash {
         }
 
         // Per ADR-0026, Bash is exempt from ProjectScope path boundaries;
-        // authorization runs through `Action::Bash` with the full command.
+        // authorization passes the original command to the `Action::Bash` policy.
         ctx.permission
             .assert(Action::Bash, Resource::Command(command.clone()))
             .await?;

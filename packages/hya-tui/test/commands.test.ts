@@ -22,10 +22,10 @@ function harness(client: Partial<HyaClient> = {}, copyWorks = true) {
     reviewPending: async () => { calls.push("pending") },
     refresh: async () => { calls.push("refresh") },
     refreshMessages: async () => { calls.push("refreshMessages") },
-    openSession: async (id) => { calls.push(`open ${id}`) },
+    openSession: async (id) => { calls.push(`open ${id}`); return true },
     newSession: async (agent, model) => { calls.push(`new ${agent ?? ""} ${model ?? ""}`.trim()) },
     newTemporarySession: async () => { calls.push("new temp") },
-    switchProject: async (id) => { calls.push(`project ${id}`) },
+    switchProject: async (id) => { calls.push(`project ${id}`); return true },
     refreshProjects: async () => { calls.push("projects") },
     openProviders: () => { calls.push("providers") },
     openDiff: () => { calls.push("diff") },
@@ -41,6 +41,7 @@ function harness(client: Partial<HyaClient> = {}, copyWorks = true) {
     quit: (mode) => { calls.push(`quit ${mode}`) },
     resume: async (id) => { calls.push(`resume ${id ?? ""}`.trim()) },
     openPicker: (picker) => { pickers.push(picker) },
+    projectTrust: async () => undefined,
     requestPermissionMode: async (mode) => { calls.push(`mode ${mode}`) },
     openHelp: () => { calls.push("help") },
     savePreferences: (patch) => { calls.push(`prefs ${JSON.stringify(patch)}`) },
@@ -410,6 +411,27 @@ test("/model with no argument opens a picker of the catalog, the session's curre
   expect(pickers.at(-1)?.rows).toEqual([{ id: "openai/gpt", label: "gpt", tag: "openai", detail: "", current: true }])
 })
 
+test("/model reloads the model catalog from the server before opening the picker", async () => {
+  let listModelsCalls = 0
+  const { store, pickers, run } = harness({
+    listModels: async () => {
+      listModelsCalls += 1
+      return [
+        { id: "openai/gpt", providerId: "openai", modelId: "gpt" },
+        { id: "company/r1", providerId: "company", modelId: "r1" },
+      ]
+    },
+  })
+  store.applyCatalog({
+    sessions: [], interactions: [], models: [{ id: "openai/gpt", providerId: "openai", modelId: "gpt" }],
+    agents: [{ name: "hya-main", description: "Default agent" }], providers: [], commands: [],
+  })
+  store.openSession({ id: "hysec_1", agent: "hya-main", workdir: "/w", model: { providerId: "openai", modelId: "gpt" } })
+  await run("/model")
+  expect(listModelsCalls).toBe(1)
+  expect(pickers.at(-1)?.rows.map((row) => row.id)).toEqual(["openai/gpt", "company/r1"])
+})
+
 test("/model and /agent <name> with no session remember the choice for the next session", async () => {
   const { store, calls, pickers, run } = harness()
   store.applyCatalog({
@@ -542,7 +564,7 @@ test("/status shows server, version, directory, session, agent, model, and mode"
   expect(text).toContain("Agent       hya-main")
   expect(text).toContain("Model       openai/gpt")
   expect(text).toContain("Thinking    default")
-  expect(text).toContain("Mode        yolo")
+  expect(text).toContain("Mode        bypass")
   expect(text).not.toContain("WebUI")
 })
 

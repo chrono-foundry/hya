@@ -210,7 +210,7 @@ cd hya
 Stop the background server first, then delete the installed files:
 
 ```sh
-hya serve stop
+hya server stop
 rm -f  ~/.local/bin/hya
 rm -rf ~/.local/lib/hya
 rm -f  ~/.local/bundles/hya-*.hyabundle

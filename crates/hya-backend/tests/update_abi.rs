@@ -53,7 +53,7 @@ fn release(root: &Path, version: &str, digest: &str, restart_fails: bool) {
     executable(
         &package.join("bin/hya"),
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'hya {version}';;\n'abi info --json')\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  printf '%s\\n' '{info}';;\n*' serve restart') {restart} ;;\n*) exit 1;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'hya {version}';;\n'abi info --json')\n  case \"$0\" in */.hya-update-stage.*/bin/hya) ;; *) exit 2;; esac\n  printf '%s\\n' '{info}';;\n*' server restart') {restart} ;;\n*) exit 1;;\nesac\n"
         ),
     );
     executable(&package.join("lib/hya/bin/bun"), "#!/bin/sh\nexit 0\n");
@@ -196,8 +196,10 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             .env("HYA_BUILTIN_BUNDLES", "bare")
             .env("HYA_TARGET", hya_runtime_abi::TARGET_TRIPLE)
             .env("HYA_RELEASES_URL", release_url.as_str())
+            .env_remove("HYA_HOME")
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
             .env("XDG_CACHE_HOME", root.join("cache"));
         cmd
     };
@@ -318,7 +320,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
 
     let daemon = || {
         let mut cmd = hya();
-        cmd.arg("serve");
+        cmd.arg("server");
         cmd
     };
     succeeded(daemon().arg("start").output().unwrap());

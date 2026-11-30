@@ -49,7 +49,7 @@ async function freePort(): Promise<number> {
 /** `tui()` arguments that run bare `hya --port <port>` in the workspace with its isolated environment. */
 function bareHya(workspace: Workspace, port: number, env: Record<string, string> = {}): [string[], { cwd: string; env: Record<string, string> }] {
   const { HYA_TUI_DIR: _tui, HYA_TUI_WEB_DIR: _web, ...inherited } = { ...workspace.env, ...env }
-  return [[hyaBin, "--port", String(port)], { cwd: workspace.dir, env: { ...inherited, ...checkoutPackageEnv, ...env } }]
+  return [[hyaBin, "--web-port", String(port)], { cwd: workspace.dir, env: { ...inherited, ...checkoutPackageEnv, ...env } }]
 }
 
 /** The backend's URL, read from `/status` in the terminal TUI. */
@@ -272,7 +272,7 @@ test.describe("bare hya", () => {
     const port = await freePort()
     const { HYA_TUI_DIR: _tui, HYA_TUI_WEB_DIR: _web, ...baseEnv } = workspace.env
     const env = { ...baseEnv, ...checkoutPackageEnv }
-    const term = await tui([hyaBin, "--port", String(port), "--backend", url], { cwd: workspace.dir, env })
+    const term = await tui([hyaBin, "attach", url, "--web-port", String(port)], { cwd: workspace.dir, env })
     await term.waitForText("Message, !shell, or @file · / commands", 60_000)
     await expectStatus(term, "Server", url)
     await expectStatus(term, "Backend", new RegExp(`daemon · pid ${pid} · via --backend/--server`))
@@ -282,8 +282,8 @@ test.describe("bare hya", () => {
     expect(await reachable(url)).toBe(true)
 
     const dead = `http://127.0.0.1:${await freePort()}`
-    const refused = await tui([hyaBin, "--port", String(await freePort()), "--backend", dead], { cwd: workspace.dir, env })
-    await refused.waitForText(`no hya server answers at --backend ${dead}`)
+    const refused = await tui([hyaBin, "attach", dead, "--web-port", String(await freePort())], { cwd: workspace.dir, env })
+    await refused.waitForText(`no hya server answers at ${dead}`)
     expect(await refused.waitForExit()).toBe(1)
   })
 

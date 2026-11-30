@@ -13,7 +13,7 @@ pub fn root_plugins_dir(root: &Path) -> PathBuf {
     root.join(".hya/plugins")
 }
 
-/// Resolve the config-file (`config.yaml` `plugins:`) entries into host specs.
+/// Resolve the config-file (`config.toml` `plugins:`) entries into host specs.
 ///
 /// Bun entries without a command are rewritten to the bundled Bun adapter and
 /// `claude` entries without a command to the bundled Claude adapter when Bun
@@ -31,7 +31,10 @@ pub(crate) struct ProjectPluginInput {
 }
 
 /// Include failed declarations so a bad edit can retain its previous source.
-pub(crate) fn project_plugin_inputs(root: &Path) -> std::io::Result<Vec<ProjectPluginInput>> {
+pub(crate) fn project_plugin_inputs(
+    root: &Path,
+    overrides_by_id: &BTreeMap<String, PluginEntry>,
+) -> std::io::Result<Vec<ProjectPluginInput>> {
     use sha2::{Digest as _, Sha256};
     let entries = match std::fs::read_dir(root_plugins_dir(root)) {
         Ok(entries) => entries,
@@ -56,25 +59,33 @@ pub(crate) fn project_plugin_inputs(root: &Path) -> std::io::Result<Vec<ProjectP
                 continue;
             }
         };
-        let spec = Manifest::parse(&text)
-            .map_err(|error| error.to_string())
-            .and_then(|manifest| {
-                if !manifest.enabled {
-                    return Ok(None);
-                }
-                let id = manifest.id.clone();
-                resolve_js_specs(
-                    hya_plugin::config::merge(BTreeMap::new(), vec![manifest]),
-                    find_bun,
-                )
+        let mut digest = Sha256::new();
+        digest.update(text.as_bytes());
+        let spec = Manifest::parse(&text).and_then(|manifest| {
+            let id = manifest.id.clone();
+            let mut overrides = BTreeMap::new();
+            if let Some(entry) = overrides_by_id
+                .get(&id)
+                .filter(|entry| !entry.declares_process())
+            {
+                digest.update([entry.enabled.map(u8::from).unwrap_or(2)]);
+                digest
+                    .update(serde_json::to_vec(&entry.config).map_err(|error| error.to_string())?);
+                overrides.insert(id.clone(), entry.clone());
+            }
+            let specs = hya_plugin::config::merge(overrides, vec![manifest]);
+            if specs.is_empty() {
+                return Ok(None);
+            }
+            resolve_js_specs(specs, find_bun)
                 .into_iter()
                 .next()
                 .map(Some)
                 .ok_or_else(|| format!("plugin {id}: adapter is unavailable"))
-            });
+        });
         inputs.push(ProjectPluginInput {
             path,
-            digest: Sha256::digest(text).into(),
+            digest: digest.finalize().into(),
             spec,
         });
     }
@@ -366,9 +377,10 @@ mod tests {
         PluginEntry {
             kind: PluginKindWire::Rust,
             command,
-            enabled,
+            enabled: Some(enabled),
             timeout_ms: None,
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
         }
     }
@@ -412,9 +424,10 @@ mod tests {
             PluginEntry {
                 kind: PluginKindWire::Bun,
                 command: Vec::new(),
-                enabled: true,
+                enabled: Some(true),
                 timeout_ms: Some(1000),
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
             },
         )]);
@@ -438,9 +451,10 @@ mod tests {
             PluginEntry {
                 kind: PluginKindWire::Bun,
                 command: vec!["custom-adapter".into(), "--stdio".into()],
-                enabled: true,
+                enabled: Some(true),
                 timeout_ms: None,
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
             },
         )]);
@@ -474,9 +488,10 @@ mod tests {
             PluginEntry {
                 kind: PluginKindWire::Claude,
                 command: vec!["custom-claude-adapter".into()],
-                enabled: true,
+                enabled: Some(true),
                 timeout_ms: None,
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
             },
         )]);
@@ -551,9 +566,10 @@ mod tests {
         PluginEntry {
             kind: PluginKindWire::Claude,
             command: Vec::new(),
-            enabled: true,
+            enabled: Some(true),
             timeout_ms: None,
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir,
         }
     }

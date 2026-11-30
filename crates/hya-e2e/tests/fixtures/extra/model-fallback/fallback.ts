@@ -84,10 +84,14 @@ export function parseConfig(text: string | undefined): FallbackConfig {
   }
   let raw: unknown
   try {
-    raw = Bun.YAML.parse(text)
-  } catch (error) {
-    logError(`invalid model-fallback config.yml (YAML parse error): ${describe(error)}`)
-    return DEFAULT_CONFIG
+    raw = Bun.TOML.parse(text)
+  } catch {
+    try {
+      raw = Bun.YAML.parse(text)
+    } catch (error) {
+      logError(`invalid model-fallback config (TOML/YAML parse error): ${describe(error)}`)
+      return DEFAULT_CONFIG
+    }
   }
   try {
     return validateConfig(raw)

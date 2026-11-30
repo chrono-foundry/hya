@@ -7,7 +7,7 @@
 import { startupInput } from "../app/startupInput"
 import { reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, type ReloadTarget } from "../state/reload"
 import { startupLines } from "../state/startup"
-import type { CommandContext, CommandSpec } from "./registry"
+import { matchValues, type CommandContext, type CommandSpec } from "./registry"
 
 function report({ store, registry }: CommandContext, summary: string, resources: boolean): void {
   const settings = store.state.structure.startup
@@ -22,7 +22,16 @@ function report({ store, registry }: CommandContext, summary: string, resources:
 export const reloadCommand: CommandSpec = {
   name: "/reload",
   description: "Reload tui.toml, keybindings, theme, bundles, TUI extensions, MCP, commands, skills, and the session's AGENTS.md context",
-  run: async (context) => {
+  argumentHint: "[target]",
+  complete: ({ words, head, current }) => words.length === 1 ? matchValues(head, current, [...reloadTargets]) : [],
+  run: async (context, parsed) => {
+    if (parsed.args.length) {
+      const target = reloadTargets.find((name) => name === parsed.args[0])
+      if (!target || parsed.args.length > 1) throw new Error(`Usage: /reload [${reloadTargets.join("|")}]`)
+      const command = reloadTargetCommands.find((entry) => entry.name === `/reload-${target}`)!
+      await command.run(context, parsed)
+      return
+    }
     context.store.setStatus("Reloading…")
     report(context, reloadSummary(await context.actions.reload(reloadAllTargets)), true)
   },

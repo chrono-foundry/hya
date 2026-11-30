@@ -82,11 +82,11 @@ fn install_upgrade_conflicts_namespace_takeover_and_config_preservation() {
         vec!["bundles".to_string()]
     );
 
-    // User config.yml is excluded from bundle fingerprint and preserved across upgrades.
+    // User config.toml is excluded from bundle fingerprint and preserved across upgrades.
     let (before_cat, before_fp) = load_project_bundles(&dir).unwrap();
-    let cfg = dir.join("acme__tools/config.yml");
-    std::fs::write(&cfg, "key: kept\n").unwrap();
-    std::fs::write(dir.join("acme__tools/.config.yml.lock"), "").unwrap();
+    let cfg = dir.join("acme__tools/config.toml");
+    std::fs::write(&cfg, "key = \"kept\"\n").unwrap();
+    std::fs::write(dir.join("acme__tools/.config.toml.lock"), "").unwrap();
     let (with_cfg, with_cfg_fp) = load_project_bundles(&dir).unwrap();
     assert_eq!(with_cfg_fp, before_fp);
     assert_eq!(with_cfg[0].digest(), before_cat[0].digest());
@@ -96,14 +96,14 @@ fn install_upgrade_conflicts_namespace_takeover_and_config_preservation() {
     );
 
     let mut v2 = bundle_files("acme/tools", "shared", "2.0.0", "Two.");
-    v2.push(SourceFile::new("config.yml", "shipped: ignored\n"));
+    v2.push(SourceFile::new("config.toml", "shipped = \"ignored\"\n"));
     assert_eq!(
         install_project_bundle(&dir, v2, &[], DENY).unwrap().action,
         BundleInstallAction::Replace {
             installed_version: "1.0.0".into(),
         }
     );
-    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "key: kept\n");
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "key = \"kept\"\n");
     assert_eq!(
         std::fs::read_to_string(dir.join("acme__tools/prompts/lead.md")).unwrap(),
         "Two.\n"
@@ -208,8 +208,10 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
         hya_tool::ToolRegistry::default(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
+    let config = root.join("config.toml");
+    hya_app::config::set_project_trust(&config, &root, hya_app::config::ProjectTrust::All).unwrap();
     let refresh = hya_app::ProjectScopeRefresh::new(Arc::new(
-        hya_app::InstalledBundleRefresh::new(root.join("registry.db")),
+        hya_app::InstalledBundleRefresh::new(root.join("registry.db")).with_config_file(config),
     ));
     let scope = hya_engine::CatalogScope::Project {
         id: hya_proto::ProjectId::new(),

@@ -24,7 +24,7 @@ pub fn prepare_driver(
         anyhow::anyhow!(
             "driver `{name}` is unavailable: its bundle `{bundle}` is not enabled (running \
              with `--bare`, or `{bundle}` is disabled under `bundles.builtin` in \
-             `config.yaml`)"
+             `config.toml`)"
         )
     })?;
     let runtime = ScopedHostRuntime::for_bundle(bundle, built.host_runtime());

@@ -119,6 +119,11 @@ impl RegistryClient {
             url.scheme() != "file" || self.root.scheme() == "file",
             "network registries cannot reference local files"
         );
+        anyhow::ensure!(
+            !self.is_https() || url.scheme() == "https",
+            "HTTPS registry {} cannot reference non-HTTPS URL: {url}",
+            self.name
+        );
         Ok(url)
     }
 
@@ -384,17 +389,7 @@ impl RegistryClient {
                     self.record_advisory_timestamp(generated_at)?;
                     list
                 } else {
-                    anyhow::ensure!(
-                        !require_signed && (url.scheme() == "file" || url.scheme() == "http"),
-                        "advisories at {url} require a Sigstore bundle"
-                    );
-                    let list: AdvisoryList = decode(&url, &bytes)?;
-                    version(list.schema_version)?;
-                    list.generated_at()?;
-                    for entry in &list.advisories {
-                        digest(&entry.sha256)?;
-                    }
-                    list
+                    decode_unsigned_advisories(&url, &bytes, require_signed)?
                 };
                 Ok(Some(Advisories {
                     bytes,
@@ -530,12 +525,38 @@ struct AdvisoryState {
 }
 
 pub(super) fn hya_cache_dir() -> anyhow::Result<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .map(|dir| dir.join("hya"))
-        .context("set XDG_CACHE_HOME or HOME to locate the hya cache")
+    hya_cache_dir_from(
+        std::env::var_os("HYA_HOME").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn hya_cache_dir_from(
+    hya_home: Option<&std::ffi::OsStr>,
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<PathBuf> {
+    hya_paths::cache_dir_from(hya_home, xdg_cache_home, home)
+        .context("set HYA_HOME, XDG_CACHE_HOME, or HOME to locate the hya cache")
+}
+
+fn decode_unsigned_advisories(
+    url: &Url,
+    bytes: &[u8],
+    require_signed: bool,
+) -> anyhow::Result<AdvisoryList> {
+    anyhow::ensure!(
+        !require_signed,
+        "advisories at {url} require a Sigstore bundle"
+    );
+    let list: AdvisoryList = decode(url, bytes)?;
+    version(list.schema_version)?;
+    list.generated_at()?;
+    for entry in &list.advisories {
+        digest(&entry.sha256)?;
+    }
+    Ok(list)
 }
 
 fn max_age() -> anyhow::Result<TimeDelta> {
@@ -621,5 +642,102 @@ mod tests {
                 None => result.unwrap(),
             }
         }
+    }
+
+    #[test]
+    fn https_registry_rejects_non_https_urls() {
+        let client = RegistryClient::new(RegistryEntry {
+            name: "community".into(),
+            url: "https://registry.example.com".into(),
+        })
+        .unwrap();
+        for forbidden in [
+            "http://127.0.0.1:8080/x",
+            "http://[::1]:8080/x",
+            "http://localhost:8080/x",
+            "file:///etc/passwd",
+        ] {
+            let err = client.url(forbidden).unwrap_err();
+            assert!(
+                err.to_string().contains("non-HTTPS") || err.to_string().contains("local files"),
+                "expected rejection for {forbidden}, got: {err}"
+            );
+        }
+        assert_eq!(
+            client.url("v1/index.json").unwrap().as_str(),
+            "https://registry.example.com/v1/index.json"
+        );
+        assert_eq!(
+            client
+                .url("https://cdn.example.com/a.hyabundle")
+                .unwrap()
+                .as_str(),
+            "https://cdn.example.com/a.hyabundle"
+        );
+    }
+
+    #[test]
+    fn third_party_https_registry_allows_unsigned_advisories_when_not_required() {
+        let url = Url::parse("https://community.example.com/v1/advisories.json").unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-11-30T00:00:00Z",
+            "advisories": [{
+                "bundle_id": "acme/demo",
+                "version": "1.0.0",
+                "sha256": "a".repeat(64),
+                "severity": "high",
+                "reason": "test yank"
+            }]
+        }))
+        .unwrap();
+        let list = decode_unsigned_advisories(&url, &bytes, false).unwrap();
+        assert_eq!(list.advisories.len(), 1);
+
+        let err = decode_unsigned_advisories(&url, &bytes, true).unwrap_err();
+        assert!(
+            err.to_string().contains("require a Sigstore bundle"),
+            "{err}"
+        );
+
+        let official = RegistryClient::new(RegistryEntry {
+            name: "official".into(),
+            url: "https://registry.example.com".into(),
+        })
+        .unwrap();
+        assert!(official.is_official());
+        let community = RegistryClient::new(RegistryEntry {
+            name: "community".into(),
+            url: "https://community.example.com".into(),
+        })
+        .unwrap();
+        assert!(!community.is_official());
+    }
+
+    #[test]
+    fn hya_cache_dir_honors_hya_home() {
+        use std::ffi::OsStr;
+
+        let dir = hya_cache_dir_from(
+            Some(OsStr::new("/tmp/custom-hya-home")),
+            Some(OsStr::new("/tmp/xdg-cache")),
+            Some(OsStr::new("/home/tester")),
+        )
+        .unwrap();
+        assert_eq!(dir, PathBuf::from("/tmp/custom-hya-home/cache"));
+
+        let fallback_xdg = hya_cache_dir_from(
+            Some(OsStr::new("")),
+            Some(OsStr::new("/tmp/xdg-cache")),
+            Some(OsStr::new("/home/tester")),
+        )
+        .unwrap();
+        assert_eq!(fallback_xdg, PathBuf::from("/tmp/xdg-cache/hya"));
+
+        let fallback_home =
+            hya_cache_dir_from(None, None, Some(OsStr::new("/home/tester"))).unwrap();
+        assert_eq!(fallback_home, PathBuf::from("/home/tester/.cache/hya"));
+
+        assert!(hya_cache_dir_from(None, None, None).is_err());
     }
 }

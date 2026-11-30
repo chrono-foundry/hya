@@ -32,6 +32,15 @@ test("maps a frontend request to the v2 gRPC operation and protobuf fields", () 
   })
 })
 
+test("resolves both trust routes to Project unary methods", () => {
+  expect(resolveGrpcOperation("GET", "/v2/projects/trust?path=%2Fwork%20repo", undefined, "")).toMatchObject({
+    service: "Project", method: "GetProjectTrust", request: { path: "/work repo" }, streaming: false,
+  })
+  expect(resolveGrpcOperation("PUT", "/v2/projects/trust", { path: "/work", trust: "limited" }, "")).toMatchObject({
+    service: "Project", method: "SetProjectTrust", request: { path: "/work", trust: "limited" }, streaming: false,
+  })
+})
+
 test("reads workspace files through the gRPC BundleApi envelope", async () => {
   const calls: unknown[] = []
   const client = new GrpcHyaClient("backend:8080", "/work", {
@@ -111,6 +120,20 @@ test("native gRPC bootstraps and applies a streamed part deletion before message
       callback(null, { location: { version: "grpc-test" }, agents: [], models: [] })
     },
   })
+  const rule = { id: "r1", permission: "RULE_PERMISSION_DENY", rule: "Read(.env)", bucket: "deny", projectPath: "/work" }
+  server.addService(definitions["hya.v2.Project"] as grpc.ServiceDefinition, {
+    GetProjectTrust(call: grpc.ServerUnaryCall<{ path: string }, unknown>, callback: grpc.sendUnaryData<unknown>) {
+      callback(null, { canonicalPath: call.request.path, detectedArtifacts: [".hya/config.toml"] })
+    },
+    SetProjectTrust(call: grpc.ServerUnaryCall<{ path: string; trust: string }, unknown>, callback: grpc.sendUnaryData<unknown>) {
+      callback(null, { canonicalPath: call.request.path, trust: call.request.trust })
+    },
+  })
+  server.addService(definitions["hya.v2.Interactions"] as grpc.ServiceDefinition, {
+    ListSavedRules(_call: grpc.ServerUnaryCall<unknown, unknown>, callback: grpc.sendUnaryData<unknown>) {
+      callback(null, { rules: [rule] })
+    },
+  })
   server.addService(definitions["hya.v2.Events"] as grpc.ServiceDefinition, {
     StreamSessionEvents(call: grpc.ServerWritableStream<Record<string, unknown>, unknown>) {
       requests.push(call.request)
@@ -132,6 +155,9 @@ test("native gRPC bootstraps and applies a streamed part deletion before message
   const client = new GrpcHyaClient(`127.0.0.1:${port}`, "/work")
   try {
     expect((await client.bootstrap()).location?.version).toBe("grpc-test")
+    expect(await client.getProjectTrust("/work")).toEqual({ canonicalPath: "/work", detectedArtifacts: [".hya/config.toml"] })
+    expect(await client.setProjectTrust("/work", "all")).toEqual({ canonicalPath: "/work", trust: "all" })
+    expect(await client.listSavedRules()).toEqual([rule])
     const overlay = new TranscriptOverlay("11")
     const snapshots: (MessagePart[] | undefined)[] = []
     let opened = false

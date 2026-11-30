@@ -18,9 +18,9 @@ Out of the box, Hya comes with five user-facing agent roles:
 | **`hya-scout`** | Helper | **Fast read-only researcher.** Searches and reads files quickly so your main chat doesn't fill up with raw search logs. |
 | **`hya-reviewer`** | Helper | **Code reviewer.** Reads diffs and runs check commands, but is blocked from editing files. |
 
-> **Tip:** Want `hya-scout` to run on a fast, cheap model while `hya-main` uses your strongest reasoning model? Open **`/agent`**, select `hya-scout`, and press **`m`** to give it its own model! You can also pin it in `config.yaml` under `agents.<id>.model`, which applies by Agent id whatever bundle provides the agent.
+> **Tip:** Want `hya-scout` to run on a fast, cheap model while `hya-main` uses your strongest reasoning model? Open **`/agent`**, select `hya-scout`, and press **`m`** to give it its own model! You can also pin it in `config.toml` under `agents.<id>.model`, which applies by Agent id whatever bundle provides the agent.
 
-New sessions run the default agent: the `default_agent` of the enabled bundle that declares one (`hya-main`, from `hya/core-agents`), unless `default_agent` in `config.yaml` picks another. With no such bundle enabled (for example `hya --bare`), the default is the core's minimal `hya-bare` agent.
+New sessions run the default agent: the `default_agent` of the enabled bundle that declares one (`hya-main`, from `hya/core-agents`), unless `default_agent` in `config.toml` picks another. With no such bundle enabled (for example `hya --bare`), the default is the core's minimal `hya-bare` agent.
 
 ---
 
@@ -60,16 +60,16 @@ To prevent a noisy free-for-all where ten helpers talk over each other, Hya keep
 
 ---
 
-## Tuning subagent limits (`bundles/hya%2Fmulti-agent/config.yml`)
+## Tuning subagent limits (`bundles/hya/multi-agent.toml`)
 
-Multi-agent orchestration (`task`, `list_agents`, `search_agent`, `archive`, `wait`, the `hya-task`/`hya-scout`/`hya-reviewer` agents, and the `/members`, `/archive`, `/steer` Bundle APIs) is provided by the built-in `hya/multi-agent` native bundle. You can disable it in `~/.config/hya/config.yaml` with `bundles.builtin.disable: [hya/multi-agent]` (or `--bare`), or adjust its concurrency and budget caps in `~/.config/hya/bundles/hya%2Fmulti-agent/config.yml`:
+Multi-agent orchestration (`task`, `list_agents`, `search_agent`, `archive`, `wait`, the `hya-task`/`hya-scout`/`hya-reviewer` agents, and the `/members`, `/archive`, `/steer` Bundle APIs) is provided by the built-in `hya/multi-agent` native bundle. You can disable it in `~/.config/hya/config.toml` with `bundles.builtin.disable = ["hya/multi-agent"]` (or `--bare`), or adjust its concurrency and budget caps in `~/.config/hya/bundles/hya/multi-agent.toml`:
 
-```yaml
-subagents:
-  max_concurrency: 100        # Max helpers streaming at the same time (1..=100)
-  per_run_budget: 1024        # Max live helpers under one team root at once
-  per_team_turn_budget: 1024  # Runaway safety cap on total helper turns
-  per_team_message_budget: 1024
+```toml
+[subagents]
+max_concurrency = 100        # Max helpers streaming at the same time (1..=100)
+per_run_budget = 1024        # Max live helpers under one team root at once
+per_team_turn_budget = 1024  # Runaway safety cap on total helper turns
+per_team_message_budget = 1024
 ```
 
 ### Programmatic control (`BundleApi`)

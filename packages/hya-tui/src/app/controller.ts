@@ -101,6 +101,7 @@ import type { Chip } from "../composer/chips"
 import { shellCommand } from "../composer/shell"
 import type { KeyLike } from "../keys/bindings"
 import { helpPickerHint, helpPickerRows } from "../commands"
+import { createProjectTrust } from "./projectTrust"
 import { createBackendLifecycle } from "./backendLifecycle"
 import { currentModel, modelReference } from "../state/format"
 import { editText } from "../composer/editor"
@@ -151,7 +152,7 @@ export interface ControllerOptions {
   remote?: boolean
   registry?: CommandRegistry
   /** Leave the TUI (destroys the renderer, which restores the terminal); `mode` is what happens to the open session (app/sessionKeeper.ts). */
-  quit?: (mode: "archive" | "background") => void
+  quit?: (mode: "archive" | "background", message?: string) => void
   /** Which session to open at start (`--continue`, `--session`, `--resume [id]`; src/launch.ts `initialSessionId`, app/resume.ts). Default: a new one. */
   startup?: { continue: boolean; session?: string; resume?: { id?: string } }
   /** Appended to the status line when the backend cannot be reached. */
@@ -251,12 +252,16 @@ export function createController({ client, store, directory, remote: startedRemo
   /** Status line text never carries the loopback bridge URL (a label replaces it) or a relay link's secret. */
   const status = (text: string): void => store.setStatus(redactRelayLinks(shownServerText(text)))
 
+  const trust = createProjectTrust({ client, openPicker, status, quit, refresh, onScopeChanged })
+
   const backend = createBackendLifecycle({
+    allowProject: trust.allow,
     client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, probe,
     startRemoteBridge, home, onScopeChanged, status, isClosing: () => subscriptions.closing, refresh, refreshVcs,
     subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((focused) => store.setFocused(focused)) },
     startGlobalStream: () => subscriptions.startGlobalStream(), startStream: (id) => subscriptions.startStream(id),
-    stopGlobalStream: () => subscriptions.stopGlobalStream(), leaveOpenSession,
+    stopGlobalStream: () => subscriptions.stopGlobalStream(),
+    stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession,
     activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel) => resumer.resume(id, onCancel),
   })
 
@@ -367,7 +372,8 @@ export function createController({ client, store, directory, remote: startedRemo
     store.setVcs(await client.getVcsStatus().catch(() => undefined))
   }
 
-  async function openSession(sessionId: string): Promise<void> {
+  async function openSession(sessionId: string, beforeOpen?: (session: SessionInfo) => Promise<SessionInfo>): Promise<boolean> {
+    if (trust.exiting || backend.projectOpeningBlocked) return false
     const listed = store.state.sessions.find((row) => row.id === sessionId)
     // A fresh read gives the current `lastSeq`, so the stream gap-fill stays small.
     const session = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sessionId)}`)
@@ -375,13 +381,28 @@ export function createController({ client, store, directory, remote: startedRemo
         if (listed) return listed
         throw error
       })
-    followSessionScope(session)
-    store.openSession(session)
+    const project = session.projectId
+      ? store.state.projects.find((row) => row.id === session.projectId) ?? await client.getProject(session.projectId)
+      : undefined
+    if (project) {
+      const scope = session.parent ? client.directory : projectScope(project, directory, backend.remote)
+      if (!await allowInteractiveProject([session.workdir, scope, ...project.roots])) return false
+    }
+    const opened = beforeOpen ? await beforeOpen(session) : session
+    if (!session.parent) {
+      if (project) activateProject(project)
+      else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) {
+        client.setDirectory(session.workdir)
+        void onScopeChanged?.()
+      }
+    }
+    store.openSession(opened)
     await refreshMessages()
     void refreshTodos()
     void refreshVcs()
     // Leaving `previous` closes its session stream: an unused ephemeral one is the daemon's to drop.
     startStream(session.id)
+    return true
   }
 
   /** Make `project` active and scope the client to it (`--dir` when inside, else the primary root). */
@@ -392,20 +413,10 @@ export function createController({ client, store, directory, remote: startedRemo
     void onScopeChanged?.()
   }
 
-  /**
-   * An opened root session carries its Project: a Project session makes its
-   * (listed) Project active; a temporary session scopes the client to its
-   * scratch workdir and leaves the active Project for the next `/new`.
-   * Subagent sessions change nothing.
-   */
-  function followSessionScope(session: SessionInfo): void {
-    if (session.parent) return
-    if (session.kind === "SESSION_KIND_TEMPORARY") {
-      if (session.workdir) { client.setDirectory(session.workdir); void onScopeChanged?.() }
-      return
-    }
-    const project = session.projectId ? store.state.projects.find((row) => row.id === session.projectId) : undefined
-    if (project) activateProject(project)
+  async function allowInteractiveProject(paths: readonly string[]): Promise<boolean> {
+    if (await trust.allow([...new Set(paths.filter(Boolean))], false)) return true
+    if (backend.remote && !store.state.activeProjectId) void openProjectOverlay()
+    return false
   }
 
   /**
@@ -413,20 +424,26 @@ export function createController({ client, store, directory, remote: startedRemo
    * recently updated root session, or create one there when it has none
    * (which restarts the session stream either way).
    */
-  async function switchProject(id: string): Promise<void> {
+  async function switchProject(id: string): Promise<boolean> {
+    if (trust.exiting || backend.projectOpeningBlocked) return false
     const project = store.state.projects.find((row) => row.id === id) ?? await client.getProject(id)
-    activateProject(project)
     const target = newestTopLevelSession(await client.listSessions({ projectId: project.id }), project.id)
-    if (target) await openSession(target.id)
-    else await newSession()
+    if (target) {
+      if (!await openSession(target.id)) return false
+    } else {
+      if (!await allowInteractiveProject([projectScope(project, directory, backend.remote), ...project.roots])) return false
+      activateProject(project)
+      await newSession()
+    }
     status(`Project ${project.name} · ${target ? "opened its latest session" : "new session"}`)
+    return true
   }
 
   /** Leave a subagent's read-only view: open its parent session. */
   async function returnToParent(): Promise<void> {
     const parent = store.state.selected?.parent
     if (!parent) return
-    await openSession(parent)
+    if (!await openSession(parent)) return
     status("Back to the parent session")
   }
 
@@ -436,6 +453,7 @@ export function createController({ client, store, directory, remote: startedRemo
    * `--remote` start refuses (status `noProjectStatus`, `NoProjectError`).
    */
   async function newSession(agentArg?: string, modelArg?: string, options: { temporary?: boolean } = {}): Promise<void> {
+    if (trust.exiting || backend.projectOpeningBlocked) return
     const placement = sessionPlacement({ project: activeProject(store.state), directory, remote: backend.remote, ...(options.temporary ? { temporary: true } : {}) })
     if (!placement) {
       status(noProjectStatus)
@@ -459,7 +477,7 @@ export function createController({ client, store, directory, remote: startedRemo
     // catalog refresh here (sessions, models, providers, and bundles); update
     // only the session index and let the normal live stream refresh catalogs.
     store.upsertSession(session)
-    await openSession(session.id)
+    if (!await openSession(session.id)) return
     status(`Created ${session.id}`)
     // A mode chosen before any session existed applies before the first prompt is admitted.
     await modes.applyPending()
@@ -467,6 +485,7 @@ export function createController({ client, store, directory, remote: startedRemo
 
   /** Open the modal picker; keys go to it (components/Composer.tsx) until a row is chosen, a row action commits, or Esc closes it. */
   function openPicker(spec: PickerSpec): void {
+    if (store.state.picker?.description) return
     store.setPicker({
       ...createPicker(spec),
       onSelect: spec.onSelect,
@@ -687,6 +706,9 @@ export function createController({ client, store, directory, remote: startedRemo
   /** Execute a v2 dynamic pane lifecycle command (`pane.open`, `pane.pin`, `pane.close`, `pane.focus`). */
   function paneCommand(command: PaneHostCommand, origin: CommandOrigin): JsonValue | undefined {
     const paneKey = command.pane.includes("#") ? command.pane : `${origin.extension}#${command.pane}`
+    if ((command.command === "pane.open" || command.command === "pane.pin") && !extensionManager.paneEnabled(paneKey)) {
+      throw new Error(`Pane ${paneKey} is disabled in tui.toml`)
+    }
     const descriptor = extensionManager.panes().find((pane) => pane.key === paneKey)
     switch (command.command) {
       case "pane.open": {
@@ -818,7 +840,7 @@ export function createController({ client, store, directory, remote: startedRemo
   }
 
   /**
-   * Merge `patch` into `tui.json`. Only the `workspace` structure owns
+   * Merge `patch` into `tui-state.json`. Only the `workspace` structure owns
    * `paneLayout` (ADR-0036 D10): the chat column of the other presets is
    * never written over the saved tree.
    */
@@ -842,6 +864,10 @@ export function createController({ client, store, directory, remote: startedRemo
     openMcp: () => mcp.open(),
     openBundles: () => bundles.open(),
     openRules: () => rules.open(),
+    projectTrust: (args) => trust.command(
+      activeProject(store.state)?.roots[0] ?? client.directory,
+      args,
+    ),
     openAgents: () => agentsView.open(),
     openSkills: (filter) => skills.open(filter),
     openProjectOverlay: () => openProjectOverlay(),
@@ -1020,7 +1046,7 @@ export function createController({ client, store, directory, remote: startedRemo
   /** Submit text from a named input surface. `auto` preserves programmatic callers. */
   async function submit(value: string, source: "auto" | "message" | "command" = "auto"): Promise<void> {
     const text = value.trim()
-    if (!text) return
+    if (!text || trust.exiting || store.state.picker?.description) return
     try {
       // A relay link is a credential: only `/connect-remote` takes it, nothing else sends it anywhere.
       if (containsRelayLink(text) && !(source !== "message" && /^\/connect-remote(\s|$)/.test(text))) {
@@ -1043,6 +1069,7 @@ export function createController({ client, store, directory, remote: startedRemo
       // A prompt typed before startup has opened its session belongs to that session; creating one
       // here as well would leave the prompt in a session startup then navigates away from.
       if (!store.state.selected) await backend.starting
+      if (trust.exiting || backend.projectOpeningBlocked) return
       if (store.state.selected?.parent) {
         status(readOnlyStatus)
         return
@@ -1248,7 +1275,7 @@ export function createController({ client, store, directory, remote: startedRemo
   }
 
   /** Open a session's top-level owner; used by mouse navigation in the session tab. */
-  function openRootSession(sessionId: string): Promise<void> {
+  function openRootSession(sessionId: string): Promise<boolean> {
     const byId = new Map(store.state.sessions.map((session) => [session.id, session]))
     let session = byId.get(sessionId)
     const seen = new Set<string>()

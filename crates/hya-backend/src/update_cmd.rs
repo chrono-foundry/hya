@@ -89,7 +89,7 @@ pub(crate) async fn run(args: &ReleaseInstallArgs, db: &str) -> anyhow::Result<(
 
 async fn restart(executable: &Path, db: &str) -> anyhow::Result<()> {
     let status = tokio::process::Command::new(executable)
-        .args(["--db", db, "serve", "restart"])
+        .args(["--db", db, "server", "restart"])
         .status()
         .await
         .with_context(|| format!("restart daemon with {}", executable.display()))?;
@@ -155,7 +155,7 @@ async fn prepare_native(
         target: &target,
         rustc: &info.rustc,
         yes: args.yes,
-        auto_toolchain: false,
+        auto_toolchain: args.auto_toolchain,
         abi_sdk_override: None,
     };
     let clients = RegistryConfig::load()?.clients(args.registry.as_deref())?;

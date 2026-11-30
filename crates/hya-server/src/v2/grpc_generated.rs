@@ -675,6 +675,25 @@ impl pb::project_server::Project for V2Grpc {
                 .await?,
         )
     }
+    async fn get_project_trust(
+        &self,
+        request: GrpcRequest<pb::GetProjectTrustRequest>,
+    ) -> Result<GrpcResponse<pb::GetProjectTrustResponse>, Status> {
+        let (ctx, inner) = split(request);
+        let path = "/v2/projects/trust";
+        into_response(
+            self.dispatch(&ctx, "GET", path, query_of(&inner), &inner)
+                .await?,
+        )
+    }
+    async fn set_project_trust(
+        &self,
+        request: GrpcRequest<pb::SetProjectTrustRequest>,
+    ) -> Result<GrpcResponse<pb::SetProjectTrustResponse>, Status> {
+        let (ctx, inner) = split(request);
+        let path = "/v2/projects/trust";
+        into_response(self.dispatch(&ctx, "PUT", path, Vec::new(), &inner).await?)
+    }
     async fn create_project(
         &self,
         request: GrpcRequest<pb::CreateProjectRequest>,

@@ -36,6 +36,7 @@ async fn configured_plugin_id_must_match_handshake_id() {
         command: mismatched_plugin_command(),
         timeout_ms: Some(1_000),
         env: BTreeMap::new(),
+        config: Default::default(),
         plugin_dir: None,
         launch: Default::default(),
     };

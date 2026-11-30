@@ -63,6 +63,8 @@ export type PickerMode = "list" | "rename" | "confirm"
 
 export interface PickerState {
   title: string
+  /** Context shown above fixed choices in place of the filter. */
+  description?: string
   rows: PickerRow[]
   /** Filter text typed so far. */
   query: string
@@ -109,9 +111,10 @@ function currentIndex(rows: PickerRow[]): number {
   return Math.max(0, rows.findIndex((row) => row.current))
 }
 
-export function createPicker(options: { title: string; rows: PickerRow[]; hint?: string; actions?: readonly PickerAction[]; maxRows?: number; detailPane?: boolean; columns?: PickerColumns; contextMenu?: { x: number; y: number } }): PickerState {
+export function createPicker(options: { title: string; description?: string; rows: PickerRow[]; hint?: string; actions?: readonly PickerAction[]; maxRows?: number; detailPane?: boolean; columns?: PickerColumns; contextMenu?: { x: number; y: number } }): PickerState {
   return {
     title: options.title,
+    ...(options.description ? { description: options.description } : {}),
     rows: options.rows,
     query: "",
     index: currentIndex(options.rows),
@@ -215,6 +218,7 @@ export function pickerKey(state: PickerState, key: KeyLike): PickerOutcome {
   }
   if (key.name === "up" || (key.name === "tab" && key.shift)) return move(-1)
   if (key.name === "down" || key.name === "tab") return move(1)
+  if (state.description) return { type: "none" }
   if (key.name === "backspace") return state.query ? { type: "update", state: withQuery(state, state.query.slice(0, -1)) } : { type: "none" }
   const text = key.sequence
   if (text.length === 1 && text >= " " && text !== "\x7f") return { type: "update", state: withQuery(state, state.query + text) }
@@ -231,6 +235,8 @@ export function pickerWindow(count: number, index: number, height: number): { st
 /** What a caller hands to `openPicker`: the title, rows, optional hint/actions, and what choosing a row (or committing an action) does. */
 export interface PickerSpec {
   title: string
+  /** Context shown above fixed choices in place of the filter. */
+  description?: string
   rows: PickerRow[]
   hint?: string
   actions?: readonly PickerAction[]

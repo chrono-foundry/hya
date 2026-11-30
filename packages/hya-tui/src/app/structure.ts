@@ -7,6 +7,9 @@
  * otherwise. The chat column is never saved.
  */
 import { batch } from "solid-js"
+import { extensionManager } from "../extensions/manager"
+import { setCustomKeybindings } from "../keys/custom"
+import { autoThemeSetting, setThemeSetting } from "../theme"
 import { homedir } from "node:os"
 import { builtinPresetNames, defaultPreset, presetDescriptions, statusSegments, switchableComponents, type TuiStructure } from "../config/presets"
 import {
@@ -26,6 +29,8 @@ export interface StructureControl {
   resolved(): ResolvedTuiConfig
   /** Read `tui.toml` again and apply it; the session layer stays. */
   reload(): ResolvedTuiConfig
+  reloadPreference(target: "theme" | "keybindings"): string | undefined
+  preferredPermissionMode(): string | undefined
   /** `/set preset <name>`: throws for an unknown name. */
   setPreset(name: string): void
   /** `/set <component> on|off`. */
@@ -44,13 +49,14 @@ export interface StructureOptions {
   store: AppStore
   /** `tui.toml` (config/tuiConfig.ts `tuiConfigPath`). */
   path: string
-  /** `tui.json`: the saved `paneLayout` and the one-time notice record. */
+  /** `tui-state.json`: the saved `paneLayout` and the one-time notice record. */
   preferencesPath?: string
+  onPermissionMode?(mode: string | undefined): void
   /** Run the external editor on a file (composer/editor.ts `editFile`). */
   editFile?(path: string): Promise<{ ok: true } | { ok: false; error: string }>
 }
 
-/** Id of the one-time notice that the default changed (recorded in `tui.json` `seenNotices`). */
+/** Id of the one-time notice that the default changed (recorded in `tui-state.json` `seenNotices`). */
 export const statuslineDefaultNotice = "statusline-default"
 export const statuslineDefaultText = `[Layout] The default layout is now ${defaultPreset}. For the sidebars, write preset = "workspace" in tui.toml (/config init writes a template), or run /set preset workspace for this session.`
 
@@ -61,16 +67,18 @@ const shortPath = (path: string): string => {
 
 const tomlValue = (value: unknown): string => Array.isArray(value) ? `[${value.map((item) => JSON.stringify(item)).join(", ")}]` : typeof value === "string" ? JSON.stringify(value) : String(value)
 
-export function createStructureController({ store, path, preferencesPath, editFile }: StructureOptions): StructureControl {
+export function createStructureController({ store, path, preferencesPath, onPermissionMode, editFile }: StructureOptions): StructureControl {
   const session: SessionOverrides = {}
   let loaded: LoadedTuiConfig = { path, exists: false, warnings: [] }
   let current = resolveTuiConfig(undefined)
   let layoutActive: boolean | undefined
   let upgradeNotice = false
+  let preferenceWarnings: string[] = []
+  let permissionMode: string | undefined
 
   const savedLayout = (): PaneLayout => (preferencesPath ? loadPreferences(preferencesPath).preferences.paneLayout : undefined) ?? defaultPaneLayout()
 
-  const warnings = (): string[] => [...loaded.warnings, ...current.warnings]
+  const warnings = (): string[] => [...loaded.warnings, ...current.warnings, ...preferenceWarnings]
 
   function notices(): string[] {
     const lines: string[] = []
@@ -80,17 +88,42 @@ export function createStructureController({ store, path, preferencesPath, editFi
     return lines
   }
 
-  function apply(): void {
+  function apply(reloadPreferences = false): void {
     current = resolveTuiConfig(loaded.raw, session)
+    if (reloadPreferences) preferenceWarnings = applyPreferences(current)
     const workspace = current.structure.sidebar.enabled
     batch(() => {
       store.setStructure(current.structure)
+      extensionManager.setPaneSettings(current.panes)
+      const overlay = store.state.extensionOverlay
+      if (overlay && !extensionManager.paneEnabled(overlay)) store.setExtensionOverlay(undefined)
       if (workspace !== layoutActive) {
         layoutActive = workspace
         store.setPaneLayout(workspace ? savedLayout() : chatPaneLayout())
       }
       store.setStartupNotices(notices())
     })
+  }
+
+  function applyPreferences(config: ResolvedTuiConfig, target?: "theme" | "keybindings"): string[] {
+    const saved = preferencesPath ? loadPreferences(preferencesPath) : { preferences: {} }
+    const effective = { ...config.preferences, ...saved.preferences }
+    const problems = saved.warning ? [saved.warning] : []
+    if (!target || target === "theme") {
+      const theme = effective.theme ?? autoThemeSetting
+      if (!setThemeSetting(theme)) {
+        setThemeSetting(config.preferences.theme ?? autoThemeSetting)
+        problems.push(`Unknown theme ${theme} in ${preferencesPath}; using the declarative or default theme`)
+      }
+    }
+    if (!target || target === "keybindings") setCustomKeybindings(effective.keybindings ?? {})
+    if (!target) {
+      store.setVim(effective.vim ?? false)
+      store.setNotifications(effective.notifications ?? true)
+      permissionMode = effective.permissionMode
+      onPermissionMode?.(permissionMode)
+    }
+    return problems
   }
 
   function read(): void {
@@ -105,7 +138,7 @@ export function createStructureController({ store, path, preferencesPath, editFi
         try { savePreferences(preferencesPath, { seenNotices: [...seen, statuslineDefaultNotice] }) } catch { /* shown again next time */ }
       }
     }
-    apply()
+    apply(true)
   }
 
   read()
@@ -115,8 +148,15 @@ export function createStructureController({ store, path, preferencesPath, editFi
     resolved: () => current,
     reload() {
       read()
-      return current
+      return { ...current, warnings: warnings() }
     },
+    reloadPreference(target) {
+      const file = loadTuiConfig(path)
+      const config = resolveTuiConfig(file.raw, session)
+      const problems = applyPreferences(config, target)
+      return [...file.warnings, ...config.warnings.filter((warning) => warning.startsWith(target === "theme" ? "theme:" : "keys")), ...problems].join(" · ") || undefined
+    },
+    preferredPermissionMode: () => permissionMode,
     setPreset(name) {
       if (!presetNames(loaded.raw).includes(name)) throw new Error(`Unknown preset ${name} · presets: ${presetNames(loaded.raw).join(", ")}`)
       session.preset = name

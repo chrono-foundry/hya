@@ -5,7 +5,7 @@
 // the terminal after it was submitted.
 
 import { spawn, type ChildProcess } from "node:child_process"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Tui } from "./harness"
@@ -37,15 +37,30 @@ const test = launchTest.extend<{ remote: Remote }>({
     const root = await mkdtemp(join(tmpdir(), "hya-tui-remote-"))
     const env: Record<string, string> = {}
     for (const name of ["home", "config", "data", "state", "cache", "work"]) await mkdir((env[name] = join(root, name)), { recursive: true })
-    const isolated = { HOME: env.home!, XDG_CONFIG_HOME: env.config!, XDG_DATA_HOME: env.data!, XDG_STATE_HOME: env.state!, XDG_CACHE_HOME: env.cache! }
+    const remoteCfgDir = join(env.config!, "hya")
+    const realWork = await realpath(env.work!)
+    await mkdir(remoteCfgDir, { recursive: true })
+    await writeFile(
+      join(remoteCfgDir, "permissions.toml"),
+      `schema_version = 1\n\n[projects.${JSON.stringify(realWork)}]\ntrust = "all"\n`,
+    )
+    const isolated = {
+      HOME: env.home!,
+      XDG_CONFIG_HOME: env.config!,
+      XDG_DATA_HOME: env.data!,
+      XDG_STATE_HOME: env.state!,
+      XDG_CACHE_HOME: env.cache!,
+      HYA_DISABLE_LOCAL_DISCOVERY: "1",
+      HYA_DISABLE_MODELS_FETCH: "1",
+    }
     const children: ChildProcess[] = []
     try {
       await installBundleFixture(root, "basic-tui-components", basicTuiComponents(), isolated)
       await installBundleFixture(root, "workspace-files", workspaceFilesFixture, isolated)
-      const proxy = await spawnUntil(["proxy", "--host", "127.0.0.1", "--port", "0"], /hya proxy listening on (http:\/\/\S+)/, isolated, children)
+      const proxy = await spawnUntil(["relay", "proxy", "--bind", "127.0.0.1:0"], /hya proxy listening on (http:\/\/\S+)/, isolated, children)
       const relay = proxy[1]!
       const served = await spawnUntil(
-        ["serve", "--bind", "127.0.0.1:0", "--db", join(root, "remote.db"), "--relay", relay, "--relay-ephemeral"],
+        ["server", "run", "--bind", "127.0.0.1:0", "--db", join(root, "remote.db"), "--relay", relay, "--relay-ephemeral"],
         /hya relay link: (\S+)/,
         isolated,
         children,

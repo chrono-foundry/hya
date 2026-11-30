@@ -69,6 +69,8 @@ function harness(options: { home?: boolean; bridgeError?: string; remote?: boole
     get directory() { return directory },
     setDirectory(next: string) { directory = next },
     bootstrap: async () => { record("bootstrap"); return { location: { version: minimumBackendVersion }, agents: [{ name: "hya-main" }], models: [{ id: "hya/echo", providerId: "hya", modelId: "echo" }] } },
+    resolveProject: async () => undefined,
+    getProjectTrust: async (path: string) => ({ canonicalPath: path, trust: "all", detectedArtifacts: [] }),
     ensureProjectForPath: async (path: string) => { record("ensureProjectForPath", path); return { project: work, created: false } },
     listProjects: async () => projectsOf(),
     getProject: async (id: string) => projectsOf().find((row) => row.id === id)!,

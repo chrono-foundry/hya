@@ -158,8 +158,9 @@ impl HeadlessRuntime {
         let explicit_model = model.is_some();
         let selection = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
         let kinds = std::sync::Arc::new(hya_provider::ProviderKinds::core());
-        let mut runtime =
-            hya_app::offline_runtime(model, false, kinds).with_flags(hya_app::RuntimeFlags {
+        let mut runtime = hya_app::offline_runtime(model, false, kinds)
+            .with_active_permissions()?
+            .with_flags(hya_app::RuntimeFlags {
                 bare,
                 bundles,
                 pure,
@@ -210,10 +211,31 @@ impl HeadlessRuntime {
                 projection.session.id.is_some(),
                 "{command} Session `{session}` was not found"
             );
+            let (scope, workdir) = engine.catalog_place_for_session(session).await?;
+            engine.validate_scope_trust(&workdir, scope.roots())?;
             session
         } else {
             let agent = &mut self.agent;
-            let project = crate::ensure_project_for_workdir(engine.store(), &agent.workdir).await?;
+            agent.workdir = hya_engine::catalog_scope::canonical_project_path(&agent.workdir)?;
+            engine.validate_scope_trust(&agent.workdir, &[])?;
+            let store = engine.store();
+            // Ensure before resolving agent/model so new Projects get their catalog.
+            let project =
+                match hya_engine::catalog_scope::resolve_project(store, &agent.workdir).await? {
+                    Some(project) => project,
+                    None => {
+                        store
+                            .ensure_project_for_path(&agent.workdir.to_string_lossy())
+                            .await?
+                            .0
+                    }
+                };
+            let roots = project
+                .roots
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<_>>();
+            engine.validate_scope_trust(&agent.workdir, &roots)?;
             agent.name = hya_app::resolve_headless_agent_name(
                 &engine,
                 &agent.workdir,
@@ -235,7 +257,7 @@ impl HeadlessRuntime {
                     agent: agent.name.clone(),
                     model,
                     workdir: agent.workdir.to_string_lossy().into_owned(),
-                    project: Some(project),
+                    project: Some(project.id),
                     kind: hya_proto::SessionKind::Project,
                 })
                 .await
@@ -344,6 +366,19 @@ async fn shutdown(built: &mut BuiltSessionEngine) -> anyhow::Result<()> {
     built.shutdown().await.context("shutdown headless runtime")
 }
 
+pub(crate) fn apply_trust_override(cli: &crate::Cli) -> hya_app::config::ProjectTrustStatus {
+    let trust = cli
+        .trust
+        .as_deref()
+        .and_then(hya_app::config::ProjectTrust::parse);
+    hya_app::config::set_cli_trust_override(trust);
+    trust
+}
+
+pub(crate) fn preflight_project_trust(cli: &crate::Cli) -> anyhow::Result<()> {
+    crate::permissions_cmd::preflight(&std::env::current_dir()?, apply_trust_override(cli))
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -361,9 +396,12 @@ mod tests {
                 ])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env(
+                    "HYA_PREBUILT_BUNDLES_DIR",
+                    std::env::var_os("HYA_PREBUILT_BUNDLES_DIR").unwrap_or_default(),
+                )
                 .env("HOME", &root)
-                .env("XDG_CONFIG_HOME", root.join("config"))
-                .env("HYA_CONFIG_HOME", root.join("hya"))
+                .env("HYA_HOME", root.join("hya"))
                 .env("HYA_TEST_SHUTDOWN_CHILD", "1")
                 .current_dir(&root)
                 .output()?;

@@ -46,6 +46,7 @@ export default defineConfig({
           { label: 'Skills, Commands & MCP', slug: 'guide/skills-commands-and-mcp' },
           { label: 'Background Server & Remote Relay', slug: 'guide/daemon-and-relay' },
           { label: 'Migrating from v1 to v2', slug: 'guide/migration-v1-to-v2' },
+          { label: 'Migrating from v2 to v3', slug: 'guide/migration-v2-to-v3' },
         ],
       },
       {

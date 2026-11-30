@@ -284,7 +284,7 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
         .get_json(&format!("/v2/sessions/{yolo_session}"))
         .await
         .unwrap();
-    assert_eq!(info["permissionMode"], json!("manual"));
+    assert_eq!(info["permissionMode"], json!("default"));
     env.fake
         .push_scripts([
             tool_step(

@@ -30,6 +30,9 @@ pub struct ReleaseInstallArgs {
     /// Allow pinned source builds when a matching native archive is unavailable.
     #[arg(long)]
     pub from_source: bool,
+    /// Install and select the pinned Rust toolchain for native source builds.
+    #[arg(long, requires = "from_source")]
+    pub auto_toolchain: bool,
     /// Confirm building source without a prompt.
     #[arg(short = 'y', long, requires = "from_source")]
     pub yes: bool,
@@ -115,8 +118,8 @@ impl Drop for StagedRelease {
     }
 }
 
-struct TreeSwap {
-    tree: &'static str,
+struct PathSwap {
+    relative: PathBuf,
     backed_up: bool,
     activated: bool,
 }
@@ -124,7 +127,7 @@ struct TreeSwap {
 /// An activated release with its original prefix trees retained.
 pub struct ActivatedRelease {
     staged: StagedRelease,
-    swaps: Vec<TreeSwap>,
+    swaps: Vec<PathSwap>,
 }
 
 impl ActivatedRelease {
@@ -152,10 +155,11 @@ impl ActivatedRelease {
     }
 
     fn swap(&mut self) -> Result<(), String> {
-        let stage = &self.staged.dir;
-        let prefix = &self.staged.prefix;
-        // Keep unrelated entries in shared prefixes (for example ~/.local/bin).
-        for tree in ["bin", "lib/hya", "bundles"] {
+        self.swap_bin()?;
+        let stage = self.staged.dir.clone();
+        let prefix = self.staged.prefix.clone();
+        // Keep unrelated entries in shared prefixes (for example ~/.local).
+        for tree in ["lib/hya", "bundles"] {
             let live = prefix.join(tree);
             let incoming = stage.join(tree);
             let has_live = match fs::symlink_metadata(&live) {
@@ -178,8 +182,74 @@ impl ActivatedRelease {
             if let Some(parent) = backup.parent() {
                 create_dir_all(parent)?;
             }
-            self.swaps.push(TreeSwap {
-                tree,
+            self.swaps.push(PathSwap {
+                relative: PathBuf::from(tree),
+                backed_up: false,
+                activated: false,
+            });
+            let Some(swap) = self.swaps.last_mut() else {
+                unreachable!()
+            };
+            if has_live {
+                rename(&live, &backup)?;
+                swap.backed_up = true;
+            }
+            rename(&incoming, &live)?;
+            swap.activated = true;
+        }
+        Ok(())
+    }
+
+    /// Swap only the incoming Hya-owned binaries inside `<prefix>/bin/` individually so
+    /// unrelated executables in shared bin directories (such as `~/.local/bin`) are never
+    /// moved, copied, or disrupted.
+    fn swap_bin(&mut self) -> Result<(), String> {
+        let stage = self.staged.dir.clone();
+        let prefix = self.staged.prefix.clone();
+        let live_bin = prefix.join("bin");
+        match fs::symlink_metadata(&live_bin) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(format!("expected a directory at {}", live_bin.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                create_dir_all(&live_bin)?;
+            }
+            Err(error) => return Err(format!("inspect {}: {error}", live_bin.display())),
+        }
+
+        let incoming_bin = stage.join("bin");
+        let entries = fs::read_dir(&incoming_bin)
+            .map_err(|error| format!("read {}: {error}", incoming_bin.display()))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("read {}: {error}", incoming_bin.display()))?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+            if metadata.is_dir() {
+                return Err(format!(
+                    "unexpected directory in staged bin: {}",
+                    path.display()
+                ));
+            }
+            names.push(entry.file_name());
+        }
+        names.sort();
+
+        create_dir_all(&stage.join("previous/bin"))?;
+        for name in names {
+            let relative = PathBuf::from("bin").join(&name);
+            let live = prefix.join(&relative);
+            let incoming = stage.join(&relative);
+            let backup = stage.join("previous").join(&relative);
+            let has_live = match fs::symlink_metadata(&live) {
+                Ok(metadata) if !metadata.is_dir() => true,
+                Ok(_) => return Err(format!("expected a file at {}", live.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(format!("inspect {}: {error}", live.display())),
+            };
+            self.swaps.push(PathSwap {
+                relative,
                 backed_up: false,
                 activated: false,
             });
@@ -200,15 +270,15 @@ impl ActivatedRelease {
         let dir = &self.staged.dir;
         let mut errors = Vec::new();
         for swap in self.swaps.drain(..).rev() {
-            let live = self.staged.prefix.join(swap.tree);
+            let live = self.staged.prefix.join(&swap.relative);
             if swap.activated
-                && let Err(error) = rename(&live, &dir.join(swap.tree))
+                && let Err(error) = rename(&live, &dir.join(&swap.relative))
             {
                 errors.push(error);
                 continue;
             }
             if swap.backed_up
-                && let Err(error) = rename(&dir.join("previous").join(swap.tree), &live)
+                && let Err(error) = rename(&dir.join("previous").join(&swap.relative), &live)
             {
                 errors.push(error);
             }
@@ -425,5 +495,199 @@ mod tests {
         let link = scratch.0.join("home/bin/hya");
         std::os::unix::fs::symlink(&exe, &link).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(resolve_install_prefix(&link), Ok(scratch.0.join("opt/hya")));
+    }
+
+    #[test]
+    fn default_release_install_args_disables_auto_toolchain() {
+        let args = super::ReleaseInstallArgs::default();
+        assert!(!args.auto_toolchain);
+        assert!(!args.from_source);
+        assert!(!args.yes);
+    }
+
+    fn write_text(path: &std::path::Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap_or_else(|error| panic!("create dir: {error}"));
+        }
+        fs::write(path, content).unwrap_or_else(|error| panic!("write file: {error}"));
+    }
+
+    fn staged_release(prefix: &std::path::Path, stage: &std::path::Path) -> super::StagedRelease {
+        fs::create_dir_all(prefix).unwrap_or_else(|error| panic!("create prefix: {error}"));
+        fs::create_dir_all(stage).unwrap_or_else(|error| panic!("create stage: {error}"));
+        let lock = super::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(prefix.join(".hya-update.lock"))
+            .unwrap_or_else(|error| panic!("open lock: {error}"));
+        super::StagedRelease {
+            prefix: prefix.to_path_buf(),
+            dir: stage.to_path_buf(),
+            _lock: lock,
+            clean_up: true,
+        }
+    }
+
+    #[test]
+    fn bin_swap_replaces_only_incoming_binaries_and_leaves_foreign_entries_untouched() {
+        let scratch = Scratch::new("bin-swap-commit");
+        let prefix = scratch.0.join("prefix");
+        let stage = prefix.join(".hya-update-stage.test");
+        write_text(&prefix.join("bin/hya"), "v1-hya");
+        write_text(&prefix.join("bin/other-tool"), "foreign-tool");
+        write_text(&prefix.join("lib/hya/version"), "v1");
+        write_text(&prefix.join("bundles/hya-old.hyabundle"), "v1");
+
+        write_text(&stage.join("bin/hya"), "v2-hya");
+        write_text(&stage.join("bin/hya-migration"), "v2-migration");
+        write_text(&stage.join("lib/hya/version"), "v2");
+        write_text(&stage.join("bundles/hya-new.hyabundle"), "v2");
+
+        #[cfg(unix)]
+        let (bin_dir_ino, foreign_ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                fs::metadata(prefix.join("bin"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+                fs::metadata(prefix.join("bin/other-tool"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+            )
+        };
+
+        let activated = staged_release(&prefix, &stage)
+            .activate()
+            .unwrap_or_else(|error| panic!("activate: {error}"));
+        activated
+            .commit()
+            .unwrap_or_else(|error| panic!("commit: {error}"));
+
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/hya")).unwrap_or_else(|error| panic!("{error}")),
+            "v2-hya"
+        );
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/hya-migration"))
+                .unwrap_or_else(|error| panic!("{error}")),
+            "v2-migration"
+        );
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/other-tool"))
+                .unwrap_or_else(|error| panic!("{error}")),
+            "foreign-tool"
+        );
+        assert_eq!(
+            fs::read_to_string(prefix.join("lib/hya/version"))
+                .unwrap_or_else(|error| panic!("{error}")),
+            "v2"
+        );
+        assert!(!prefix.join("bundles/hya-old.hyabundle").exists());
+        assert_eq!(
+            fs::read_to_string(prefix.join("bundles/hya-new.hyabundle"))
+                .unwrap_or_else(|error| panic!("{error}")),
+            "v2"
+        );
+        assert!(!stage.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                fs::metadata(prefix.join("bin"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+                bin_dir_ino
+            );
+            assert_eq!(
+                fs::metadata(prefix.join("bin/other-tool"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+                foreign_ino
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_restores_previous_binaries_and_removes_newly_added_ones() {
+        let scratch = Scratch::new("bin-swap-rollback");
+        let prefix = scratch.0.join("prefix");
+        let stage = prefix.join(".hya-update-stage.test");
+        write_text(&prefix.join("bin/hya"), "v1-hya");
+        write_text(&prefix.join("bin/other-tool"), "foreign-tool");
+        write_text(&prefix.join("lib/hya/version"), "v1");
+        write_text(&prefix.join("bundles/hya-old.hyabundle"), "v1");
+
+        write_text(&stage.join("bin/hya"), "v2-hya");
+        write_text(&stage.join("bin/hya-migration"), "v2-migration");
+        write_text(&stage.join("lib/hya/version"), "v2");
+        write_text(&stage.join("bundles/hya-new.hyabundle"), "v2");
+
+        #[cfg(unix)]
+        let (orig_hya_ino, foreign_ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                fs::metadata(prefix.join("bin/hya"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+                fs::metadata(prefix.join("bin/other-tool"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+            )
+        };
+
+        let activated = staged_release(&prefix, &stage)
+            .activate()
+            .unwrap_or_else(|error| panic!("activate: {error}"));
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/hya")).unwrap_or_else(|error| panic!("{error}")),
+            "v2-hya"
+        );
+        assert!(prefix.join("bin/hya-migration").is_file());
+
+        activated
+            .rollback()
+            .unwrap_or_else(|error| panic!("rollback: {error}"));
+
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/hya")).unwrap_or_else(|error| panic!("{error}")),
+            "v1-hya"
+        );
+        assert!(!prefix.join("bin/hya-migration").exists());
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/other-tool"))
+                .unwrap_or_else(|error| panic!("{error}")),
+            "foreign-tool"
+        );
+        assert_eq!(
+            fs::read_to_string(prefix.join("lib/hya/version"))
+                .unwrap_or_else(|error| panic!("{error}")),
+            "v1"
+        );
+        assert_eq!(
+            fs::read_to_string(prefix.join("bundles/hya-old.hyabundle"))
+                .unwrap_or_else(|error| panic!("{error}")),
+            "v1"
+        );
+        assert!(!prefix.join("bundles/hya-new.hyabundle").exists());
+        assert!(!stage.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                fs::metadata(prefix.join("bin/hya"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+                orig_hya_ino
+            );
+            assert_eq!(
+                fs::metadata(prefix.join("bin/other-tool"))
+                    .unwrap_or_else(|error| panic!("{error}"))
+                    .ino(),
+                foreign_ino
+            );
+        }
     }
 }

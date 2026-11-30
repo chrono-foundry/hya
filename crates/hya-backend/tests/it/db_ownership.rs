@@ -35,7 +35,7 @@ fn run(s: &Scratch, db: &Path, args: &[&str]) -> Result<Output, Box<dyn std::err
 fn spawn_serve(s: &Scratch, db: &Path) -> Result<Process, std::io::Error> {
     Ok(Process(
         hya_db(s, db)
-            .args(["serve", "--bind", "127.0.0.1:0"])
+            .args(["server", "run", "--bind", "127.0.0.1:0"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?,
@@ -74,7 +74,7 @@ fn stale_live_pid_is_never_signalled_and_readonly_never_creates_missing_db() -> 
     let s = Scratch::new("hya-own-stale")?;
     let db = s.0.join("sessions.db");
     let sid = hya_proto::SessionId::new().to_string();
-    for args in [&["sessions"][..], &["tail-session", &sid][..]] {
+    for args in [&["session", "list"][..], &["session", "events", &sid][..]] {
         let res = run(&s, &db, args)?;
         assert!(
             !res.status.success() && !db.exists() && !sidecar(&s, "runtime-owner.lock").exists()
@@ -87,7 +87,7 @@ fn stale_live_pid_is_never_signalled_and_readonly_never_creates_missing_db() -> 
         format!("{}\n", unrelated.0.id()),
     )?;
     assert!(
-        run(&s, &db, &["serve", "stop", "--timeout", "1"])?
+        run(&s, &db, &["server", "stop", "--timeout", "1"])?
             .status
             .success()
     );
@@ -113,7 +113,7 @@ fn an_unreaped_killed_owner_does_not_block_stop() -> TestResult {
     wait_until("lock released", T10, || {
         owner_pid(&sidecar(&s, "runtime-owner.lock")).is_none()
     })?;
-    let stopped = run(&s, &db, &["serve", "stop", "--force", "--timeout", "1"])?;
+    let stopped = run(&s, &db, &["server", "stop", "--force", "--timeout", "1"])?;
     assert!(
         stopped.status.success()
             && String::from_utf8_lossy(&stopped.stdout).contains("no hya server is running")
@@ -191,7 +191,7 @@ fn dangling_and_existing_symlinks_have_one_discoverable_owner() -> TestResult {
             "existing={existing}"
         );
         for path in [&alias, &db] {
-            let st = run(&s, path, &["serve", "status", "--json"])?;
+            let st = run(&s, path, &["server", "status", "--json"])?;
             assert!(
                 st.status.success()
                     && serde_json::from_slice::<serde_json::Value>(&st.stdout)?["pid"]
@@ -204,12 +204,12 @@ fn dangling_and_existing_symlinks_have_one_discoverable_owner() -> TestResult {
             );
         }
         assert_eq!(
-            run(&s, &db, &["serve", "--bind", "127.0.0.1:0"])?
+            run(&s, &db, &["server", "run", "--bind", "127.0.0.1:0"])?
                 .status
                 .code(),
             Some(75)
         );
-        assert!(run(&s, &alias, &["serve", "stop"])?.status.success());
+        assert!(run(&s, &alias, &["server", "stop"])?.status.success());
         wait_until("server exit", T10, || {
             srv.0.try_wait().is_ok_and(|st| st.is_some())
         })?;

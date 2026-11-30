@@ -18,6 +18,10 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+/// Embedded and synced model catalog metadata.
+pub mod registry;
+pub use registry::{MaxTokensField, ModelCompat, ModelCost, ReasoningField};
+
 /// Immutable startup model catalog and provider resolution metadata.
 pub mod catalog;
 /// Bounded model-list endpoint discovery and typed provider outcomes.
@@ -79,7 +83,7 @@ pub use secrecy::{ExposeSecret, SecretString};
 pub use wire::invalid_tool_arguments;
 
 /// SHA-256 of the source files that define the provider types crossing the
-/// Native ABI (`lib.rs`, `kinds.rs`, `oauth.rs`, `catalog_discovery.rs`),
+/// Native ABI (`lib.rs`, `kinds.rs`, `oauth.rs`, `catalog_discovery.rs`, `registry.rs`),
 /// computed at build time; a contract change changes the ABI digest.
 pub const NATIVE_ABI_DIGEST: [u8; 32] = include!(concat!(env!("OUT_DIR"), "/native_abi_digest.rs"));
 
@@ -218,7 +222,7 @@ impl ProviderError {
 }
 
 /// Fixed capability flags and context budget advertised when a route claims a model.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Capabilities {
     /// Route may stream tool-call assembly mid-turn.
     pub streaming_tool_calls: bool,
@@ -236,10 +240,16 @@ pub struct Capabilities {
     pub image_input: Option<bool>,
     /// Whether the route supports Anthropic-style prompt cache breakpoints.
     pub prompt_caching: bool,
+    /// Published pricing for this model.
+    pub cost: Option<ModelCost>,
+    /// Published input modalities.
+    pub modalities_input: Option<Vec<String>>,
+    /// Published output modalities.
+    pub modalities_output: Option<Vec<String>>,
 }
 
 /// One model entry published into the aggregated catalog for UI / API listing.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProviderModel {
     /// Configured provider id (route id / auth stem).
     pub provider_id: String,
@@ -705,6 +715,20 @@ pub trait Protocol: Send + Sync {
     /// route's prompt-cache default.
     fn supports_prompt_cache(&self) -> bool {
         false
+    }
+
+    /// Encode a completion with route-selected compatibility metadata.
+    ///
+    /// # Errors
+    /// Returns the same encoding failures as [Self::encode_for_model].
+    fn encode_with_compat(
+        &self,
+        request: &CompletionRequest,
+        output_limit: Option<u32>,
+        images: bool,
+        _compat: &ModelCompat,
+    ) -> Result<serde_json::Value, ProviderError> {
+        self.encode_for_model(request, output_limit, images)
     }
 
     /// Apply protocol-specific changes to an encoded completion and its request headers.

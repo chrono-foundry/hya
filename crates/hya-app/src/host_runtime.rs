@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_engine::{
-    AgentSpec, BundleApiCall, BundleApiError, CatalogScope, CategoryRegistry, CoreError,
-    CreateSession, DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
+    AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CoreError, CreateSession,
+    DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
     ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine,
     SidecarEnvironment as _, StoreHostAdapter, TurnBinding, apply_agent_model_preference,
     resolve_configured_agent_model,
@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
 
 /// [`HostRuntime`] backed by `hya-app`'s [`SessionStore`], [`ProviderRouter`],
-/// active `config.yaml` path, and late-attached [`SessionEngine`] + native drivers.
+/// active `config.toml` path, and late-attached [`SessionEngine`] + native drivers.
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
@@ -1580,10 +1580,30 @@ impl HostCatalogReader for AppHostRuntime {
     }
 
     async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
-        Ok(crate::config::read_bundle_config_json(
-            &self.config_file,
-            bundle_id,
-        ))
+        self.on_host(async move {
+            let project = if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
+                let workdir = &self.default_agent.workdir;
+                let scope = engine
+                    .catalog_scope_for_directory(Some(workdir))
+                    .await
+                    .map_err(map_core_error)?;
+                engine
+                    .validate_scope_trust(workdir, scope.roots())
+                    .map_err(map_core_error)?;
+                engine
+                    .runtime_registry()
+                    .scope_overlay(&scope.key())
+                    .map_or_else(Default::default, |overlay| {
+                        overlay.project_bundle_dirs.clone()
+                    })
+            } else {
+                Default::default()
+            };
+            crate::bundle_config::BundleConfigResolver::new(self.config_file.clone(), project)
+                .read(bundle_id)
+                .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
+        })
+        .await
     }
 
     async fn global_config(&self) -> Result<Value, HostError> {
@@ -1601,7 +1621,7 @@ impl HostCatalogReader for AppHostRuntime {
             if yaml.trim().is_empty() {
                 return Ok(Value::Null);
             }
-            Ok(serde_norway::from_str::<serde_norway::Value>(&yaml)
+            Ok(toml::from_str::<toml::Table>(&yaml)
                 .ok()
                 .and_then(|value| serde_json::to_value(value).ok())
                 .unwrap_or(Value::Null))
@@ -1638,11 +1658,19 @@ impl HostCatalogReader for AppHostRuntime {
                     (PathBuf::new(), binding)
                 }
             };
-            let project_roots = match binding.scope() {
-                CatalogScope::Project { roots, .. } => roots.clone(),
-                CatalogScope::Directory(dir) => vec![dir.clone()],
-                CatalogScope::Global => Vec::new(),
-            };
+            // Only these directories can contribute repository catalog assets.
+            let roots = binding.trusted_skill_roots().unwrap_or_default();
+            let trusted_workdir = hya_engine::catalog_scope::trusted_workdir(
+                &workdir,
+                binding.scope().roots(),
+                roots,
+            )
+            .then_some(workdir.as_path());
+            let project_roots =
+                hya_engine::catalog_scope::inert_catalog_dirs(trusted_workdir, roots)
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .collect();
             let bundles = binding
                 .bundle_catalog()
                 .bundles()
@@ -1769,8 +1797,24 @@ impl HostCatalogReader for AppHostRuntime {
                 hya_tool::Mode::Ask
             };
             let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
-            engine
-                .permission_plane()
+            let binding = match &resource {
+                hya_tool::Resource::Path(path) => Some(
+                    engine
+                        .bind_root_runtime(Path::new(path))
+                        .await
+                        .map_err(|error| HostError::PermissionDenied(error.to_string()))?,
+                ),
+                _ => None,
+            };
+            let plane = binding
+                .as_ref()
+                .and_then(|binding| binding.scoped_permission())
+                .unwrap_or_else(|| engine.permission_plane());
+            let plane = match &binding {
+                Some(binding) => plane.with_permission_workdir(binding.workdir().to_path_buf()),
+                None => plane.clone(),
+            };
+            plane
                 .check_non_interactive(action, &resource, invocation.as_ref())
                 .await
                 .map_err(|error| HostError::PermissionDenied(error.to_string()))
@@ -1918,13 +1962,13 @@ mod tests {
     use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
     #[tokio::test]
-    async fn global_config_reads_yaml_and_suppresses_ambient_config_in_pure_mode() {
+    async fn global_config_reads_toml_and_suppresses_ambient_config_in_pure_mode() {
         let dir = std::env::temp_dir().join(format!("hya-app-host-runtime-{}", SessionId::new()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let config_file = dir.join("config.yaml");
+        let config_file = dir.join("config.toml");
         tokio::fs::write(
             &config_file,
-            "schema_version: 2\nreferences:\n  docs:\n    path: ./docs\n",
+            "schema_version = 3\n[references.docs]\npath = \"./docs\"\n",
         )
         .await
         .unwrap();

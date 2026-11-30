@@ -119,7 +119,7 @@ service Catalog {
   rpc ListTools(ListToolsRequest) returns (ListToolsResponse);
 
   // Session permission modes accepted by `UpdateSession.permission_mode`:
-  // the built-in `manual` and `yolo`, then every bundle's
+  // `default`, `accept_edits`, `plan`, `dont_ask`, and `bypass`, then every bundle's
   // `permission_modes:` as `<bundle-id>/<mode-id>` in the request's catalog
   // scope: a session's own scope, else the directory's (its Project's
   // bundles when it lies inside one), else the global view (installed and
@@ -694,8 +694,7 @@ message ListPermissionModesRequest {
 
 // One selectable session permission mode.
 message PermissionModeSummary {
-  // Mode id for `UpdateSession.permission_mode` (`manual`, `yolo`, or
-  // `<bundle-id>/<mode-id>`).
+  // Built-in mode id or `<bundle-id>/<mode-id>` for `UpdateSession.permission_mode`.
   string id = 1;
   // Short human-readable name.
   string title = 2;

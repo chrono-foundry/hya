@@ -1,7 +1,7 @@
 // Shared isolated backend setup for browser and direct-PTY TUI tests.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, realpath, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { FakeModel, Protocol } from "./fake-model"
@@ -26,7 +26,7 @@ export const fakeModelRef = "fake/model"
 /** hya provider kind that speaks each fake-model protocol. */
 const providerKinds: Record<Protocol, string> = { chat: "openai-compatible", responses: "openai-response" }
 
-/** `permission.model` written to the backend config when a fake model is used. */
+/** `default_mode` written to `permissions.toml` for the isolated backend. */
 export type PermissionModel = "default" | "allow" | "danger"
 
 /** Files of one bundle source directory, by path relative to it (`bundle.yaml`, …). */
@@ -93,7 +93,8 @@ export async function installBundleFixture(root: string, name: string, files: Bu
   const source = join(root, name)
   const archive = join(root, `${name}.hyabundle`)
   await writeBundleFiles(source, files)
-  const env = { ...process.env, ...isolated }
+  const { HYA_HOME: _hyaHome, ...inherited } = process.env
+  const env = { ...inherited, ...isolated }
   execFileSync(hyaBin, ["bundle", "pack", source, archive], { env })
   execFileSync(hyaBin, ["bundle", "install", "-y", archive], { env })
 }
@@ -114,6 +115,8 @@ export type BackendSetup = {
   mcpServers?: Record<string, McpServerOption>
   /** Pass `--bare` to `hya serve` (zero built-in bundles, `hya-bare` agent). */
   bare?: boolean
+  /** Pre-trust the isolated workspace directory in `permissions.toml` (default `true`). Set `false` to exercise untrusted startup. */
+  trustProject?: boolean
 }
 
 /** One stdio MCP server of the backend config's `mcp:` map (docs/configuration.md). */
@@ -127,18 +130,18 @@ export function mcpToolsServer(count: number): string[] {
   return ["bun", fileURLToPath(new URL("./fixtures/mcp-tools-server.ts", import.meta.url)), String(count)]
 }
 
-/** The backend config's `agents:` map of pinned models; empty when no agent is pinned. */
-function agentsYaml(models: Record<string, string> | undefined): string {
+/** The backend config's `[agents.*]` map of pinned models; empty when no agent is pinned. */
+function agentsToml(models: Record<string, string> | undefined): string {
   const entries = Object.entries(models ?? {})
   if (entries.length === 0) return ""
-  return "agents:\n" + entries.map(([agent, model]) => `  ${JSON.stringify(agent)}:\n    model: ${JSON.stringify(model)}\n`).join("")
+  return "\n" + entries.map(([agent, model]) => `[agents.${JSON.stringify(agent)}]\nmodel = ${JSON.stringify(model)}\n`).join("\n")
 }
 
-/** The backend config's `mcp:` map; JSON arrays and strings are valid YAML flow values. */
-function mcpYaml(servers: Record<string, McpServerOption> | undefined): string {
+/** The backend config's `[mcp.*]` map; JSON arrays and strings are valid TOML basic strings/arrays. */
+function mcpToml(servers: Record<string, McpServerOption> | undefined): string {
   const entries = Object.entries(servers ?? {})
-  if (entries.length === 0) return "mcp: {}\n"
-  return "mcp:\n" + entries.map(([name, server]) => `  ${JSON.stringify(name)}:\n    command: ${JSON.stringify(server.command)}\n`).join("")
+  if (entries.length === 0) return "\n[mcp]\n"
+  return "\n" + entries.map(([name, server]) => `[mcp.${JSON.stringify(name)}]\ncommand = ${JSON.stringify(server.command)}\n`).join("\n")
 }
 
 /**
@@ -147,7 +150,7 @@ function mcpYaml(servers: Record<string, McpServerOption> | undefined): string {
  * the environment a `hya` process needs to use them.
  */
 export async function prepareBackend(root: string, setup: BackendSetup): Promise<{ dir: string; env: Record<string, string> }> {
-  const { fakeModel, protocol, permission, bundles, modelIds = ["model"], contextLimit, modelModalities, agentModels, mcpServers } = setup
+  const { fakeModel, protocol, permission, bundles, modelIds = ["model"], contextLimit, modelModalities, agentModels, mcpServers, trustProject = true } = setup
   const dir = join(root, "work")
   const env: Record<string, string> = {}
   for (const name of ["home", "config", "data", "state", "cache"]) {
@@ -155,43 +158,59 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
     await mkdir(env[name]!, { recursive: true })
   }
   await mkdir(dir, { recursive: true })
+  const realDir = await realpath(dir)
+  const hyaCfgDir = join(env.config!, "hya")
+  await mkdir(hyaCfgDir, { recursive: true })
+  const trustToml = trustProject ? `\n[projects.${JSON.stringify(realDir)}]\ntrust = "all"\n` : ""
+  await writeFile(
+    join(hyaCfgDir, "permissions.toml"),
+    `schema_version = 1\ndefault_mode = ${JSON.stringify(permission)}\n${trustToml}`,
+  )
   for (const [name, files] of Object.entries(bundles ?? {})) {
     await writeBundleFiles(join(dir, ".hya/bundles", name), files)
   }
   if (fakeModel) {
-    const hyaCfgDir = join(env.config!, "hya")
-    await mkdir(join(hyaCfgDir, "auth"), { recursive: true })
-    const limit = contextLimit ? `        limit: { context: ${contextLimit} }\n` : ""
-    const modelsYaml = modelIds.map((id) => {
+    const hyaDataDir = join(env.data!, "hya")
+    await mkdir(hyaDataDir, { recursive: true })
+    const limit = contextLimit ? `limit = { context = ${contextLimit} }\n` : ""
+    const modelsToml = modelIds.map((id) => {
       const modalities = modelModalities?.[id]
-      const modalitiesYaml = modalities ? `        modalities: { input: [${modalities.join(", ")}] }\n` : ""
-      return `      - id: ${id}\n${limit}${modalitiesYaml}`
+      const modalitiesToml = modalities ? `modalities = { input = ${JSON.stringify(modalities)} }\n` : ""
+      return `\n[[providers.fake.models]]\nid = ${JSON.stringify(id)}\n${limit}${modalitiesToml}`
     }).join("")
     await writeFile(
-      join(hyaCfgDir, "config.yaml"),
-      `schema_version: 2\ndefault_model: ${fakeModelRef}\n` +
-        agentsYaml(agentModels) +
-        "providers:\n" +
-        "  fake:\n" +
-        `    kind: ${providerKinds[protocol]}\n` +
-        `    base_url: ${fakeModel.baseUrl}\n` +
-        "    api_key: e2e-test-key\n" +
-        "    models:\n" +
-        modelsYaml +
-        mcpYaml(mcpServers) +
-        "plugins: {}\n" +
-        "permission:\n" +
-        `  model: ${permission}\n` +
-        "  rules: []\n",
+      join(hyaCfgDir, "config.toml"),
+      `schema_version = 3\ndefault_model = ${JSON.stringify(fakeModelRef)}\n` +
+        agentsToml(agentModels) +
+        mcpToml(mcpServers) +
+        "\n[plugins]\n",
     )
-    await writeFile(join(hyaCfgDir, "auth", "fake.yaml"), "token: e2e-test-key\n")
+    await writeFile(
+      join(hyaCfgDir, "models.toml"),
+      "schema_version = 1\n\n" +
+        "[providers.fake]\n" +
+        `kind = ${JSON.stringify(providerKinds[protocol])}\n` +
+        `base_url = ${JSON.stringify(fakeModel.baseUrl)}\n` +
+        `api_key = "e2e-test-key"\n` +
+        modelsToml,
+    )
+    await writeFile(
+      join(hyaDataDir, "auth.json"),
+      JSON.stringify({ fake: { type: "api", token: "e2e-test-key" } }) + "\n",
+    )
   } else if (mcpServers) {
     // No fake model: the offline echo model, plus the MCP servers.
-    const hyaCfgDir = join(env.config!, "hya")
-    await mkdir(hyaCfgDir, { recursive: true })
-    await writeFile(join(hyaCfgDir, "config.yaml"), `schema_version: 2\n${mcpYaml(mcpServers)}`)
+    await writeFile(join(hyaCfgDir, "config.toml"), `schema_version = 3\n${mcpToml(mcpServers)}`)
   }
-  const isolated = { HOME: env.home!, XDG_CONFIG_HOME: env.config!, XDG_DATA_HOME: env.data!, XDG_STATE_HOME: env.state!, XDG_CACHE_HOME: env.cache! }
+  const isolated = {
+    HOME: env.home!,
+    XDG_CONFIG_HOME: env.config!,
+    XDG_DATA_HOME: env.data!,
+    XDG_STATE_HOME: env.state!,
+    XDG_CACHE_HOME: env.cache!,
+    HYA_DISABLE_LOCAL_DISCOVERY: "1",
+    HYA_DISABLE_MODELS_FETCH: "1",
+  }
   for (const [name, files] of Object.entries(setup.userBundles ?? {})) {
     await installBundleFixture(root, name, files, isolated)
   }
@@ -200,8 +219,8 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
 
 export async function startBackend(root: string, setup: BackendSetup): Promise<{ child: ChildProcess; backend: Backend }> {
   const { dir, env } = await prepareBackend(root, setup)
-  const { HYA_MODEL: _model, ...inherited } = process.env
-  const args = ["serve", "--bind", "127.0.0.1:0", "--db", join(root, "hya.db"), ...(setup.bare ? ["--bare"] : [])]
+  const { HYA_MODEL: _model, HYA_HOME: _hyaHome, ...inherited } = process.env
+  const args = ["server", "run", "--bind", "127.0.0.1:0", "--db", join(root, "hya.db"), ...(setup.bare ? ["--bare"] : [])]
   const child = spawn(hyaBin, args, {
     cwd: dir,
     env: { ...inherited, ...env },

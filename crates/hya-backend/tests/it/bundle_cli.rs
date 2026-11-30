@@ -18,9 +18,13 @@ const BUNDLE_ID: &str = "hya/valid-public";
 
 fn bundle_cmd(root: &Path) -> Command {
     let mut cmd = Command::new(hya_bin());
-    cmd.env("XDG_DATA_HOME", root)
+    cmd.env_remove("HYA_HOME")
+        .env("XDG_DATA_HOME", root)
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1")
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
         .env("HOME", root)
         .current_dir(root);
     cmd
@@ -112,9 +116,9 @@ impl BundleDaemon {
         create_db(&db)?;
         let db = db.to_string_lossy().into_owned();
         let out = bundle_cmd(root)
-            .args(["serve", "start", "--json", "--db", &db])
+            .args(["server", "start", "--json", "--db", &db])
             .output()?;
-        assert_success("serve start", &out);
+        assert_success("server start", &out);
         let disc: serde_json::Value = serde_json::from_slice(&out.stdout)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -135,7 +139,7 @@ impl BundleDaemon {
 impl Drop for BundleDaemon {
     fn drop(&mut self) {
         let _ = bundle_cmd(&self.root)
-            .args(["serve", "stop", "--db", &self.db])
+            .args(["server", "stop", "--db", &self.db])
             .output();
     }
 }
@@ -167,10 +171,10 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
     );
     let list = ok("list", root, &["list"])?;
     assert_eq!(list.trim_end(), LIST_HEADER.trim_end());
-    let missing = run(root, &["info", "--user", "hya/workflow"])?;
+    let missing = run(root, &["info", "--scope", "user", "hya/workflow"])?;
     assert!(!missing.status.success() && !reg.exists());
 
-    // User-scope install -> info -> search -> schema -> uninstall.
+    // User-scope install -> info -> search -> schema -> remove.
     let inst = ok("install user", root, &["install", "-y", pkg_s])?;
     assert!(
         inst.contains("hya/schema-cli")
@@ -194,47 +198,46 @@ fn bundle_user_and_project_lifecycle_verify_install_list_info_search_schema_remo
         ok("schema", root, &["schema", "hya/schema-cli"])?,
         "SCHEME TOOL WRITABLE\ndb query false\n"
     );
-    assert!(
-        ok(
-            "uninstall user",
-            root,
-            &["uninstall", "-y", "hya/schema-cli"]
-        )?
-        .contains("generation=2")
-    );
+    assert!(ok("remove user", root, &["remove", "-y", "hya/schema-cli"])?.contains("generation=2"));
     let gone = run(root, &["schema", "hya/schema-cli"])?;
     assert!(
         !gone.status.success()
             && String::from_utf8_lossy(&gone.stderr).contains("BUNDLE_NOT_FOUND")
     );
 
-    // Project-scope install -> list --project -> info -> remove --project.
+    // Project-scope install -> list --scope project -> info -> remove --scope project.
     assert!(
         ok(
             "install project",
             root,
-            &["install", "--project", "-y", pkg_s]
+            &["install", "--scope", "project", "-y", pkg_s]
         )?
         .contains("scope=project")
     );
     let bundle_dir = root.join(".hya/bundles/hya__schema-cli");
     assert!(bundle_dir.join("bundle.yaml").is_file());
-    let p_list = ok("list project", root, &["list", "--project"])?;
+    let p_list = ok("list project", root, &["list", "--scope", "project"])?;
     assert!(
         p_list.lines().count() == 2
             && p_list.contains("hya/schema-cli")
             && p_list.contains(" project")
     );
+    let p_list_json: serde_json::Value = serde_json::from_str(&ok(
+        "list json",
+        root,
+        &["list", "--scope", "project", "--json"],
+    )?)?;
+    assert_eq!(p_list_json[0]["name"], "hya/schema-cli");
     assert!(ok("info project", root, &["info", "hya/schema-cli"])?.contains("scope=project"));
     assert!(
-        !run(root, &["info", "--user", "hya/schema-cli"])?
+        !run(root, &["info", "--scope", "user", "hya/schema-cli"])?
             .status
             .success()
     );
     ok(
         "remove project",
         root,
-        &["remove", "--project", "-y", "hya/schema-cli"],
+        &["remove", "--scope", "project", "-y", "hya/schema-cli"],
     )?;
     assert!(!bundle_dir.exists());
     Ok(())
@@ -269,13 +272,13 @@ fn bundle_install_and_remove_confirmation_prompt_wiring() -> TestResult {
     let silent = with_stdin(
         root,
         &[
-            OsStr::new("uninstall"),
+            OsStr::new("remove"),
             OsStr::new("-y"),
             OsStr::new(BUNDLE_ID),
         ],
         None,
     )?;
-    assert_success("uninstall -y", &silent);
+    assert_success("remove -y", &silent);
     assert!(!String::from_utf8(silent.stderr)?.contains("[y/N]"));
     Ok(())
 }
@@ -335,9 +338,9 @@ fn a_former_preset_is_installable_and_mutable_with_local_trust() -> TestResult {
     let info = ok("disabled", root, &["info", "hya/session-title"])?;
     assert!(info.contains("state=disabled"), "{info}");
     ok("enable", root, &["enable", "hya/session-title"])?;
-    ok("uninstall", root, &["uninstall", "-y", "hya/session-title"])?;
+    ok("remove", root, &["remove", "-y", "hya/session-title"])?;
     assert!(
-        !run(root, &["info", "--user", "hya/session-title"])?
+        !run(root, &["info", "--scope", "user", "hya/session-title"])?
             .status
             .success()
     );
@@ -426,8 +429,8 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
     assert_success("reinstall disabled unreadable", &reinstall);
     assert!(String::from_utf8(reinstall.stdout)?.contains("installed, disabled"));
     assert_success(
-        "uninstall disabled",
-        &daemon.cmd(&["uninstall", "-y", BUNDLE_ID])?,
+        "remove disabled",
+        &daemon.cmd(&["remove", "-y", BUNDLE_ID])?,
     );
 
     // Dead-process bundle fails activation with attribution while a healthy bundle still activates.

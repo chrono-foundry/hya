@@ -11,7 +11,8 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use crate::state::ServerHandlers;
 
 use super::PendingEvent;
-use super::saved_permission::{SavedPermissions, action_name, install, uninstall};
+use super::saved_permission::{SavedPermissions, action_name, install, saved_row, uninstall};
+use crate::v2::V2Error;
 
 #[derive(Clone)]
 pub(crate) struct PermissionRequests {
@@ -79,6 +80,7 @@ impl PermissionRequests {
     pub(crate) fn spawn(
         mut rx: mpsc::UnboundedReceiver<AskRequest>,
         store: SessionStore,
+        engine: Option<Arc<hya_engine::SessionEngine>>,
         handlers: &ServerHandlers,
     ) -> Self {
         let requests = Self::new(store.clone());
@@ -104,17 +106,16 @@ impl PermissionRequests {
                     reply: req.reply,
                 };
                 let request_id = req.id.to_string();
-                // Decide under the pending lock: `allow_tree_once` runs after
-                // the mode event is durable and takes the same lock, so an ask
-                // racing a switch to `yolo` is either swept or allowed here.
+                // An ask racing a mode switch is either inserted before the
+                // sweep or evaluated here against the already updated mode.
                 #[cfg(test)]
                 bridge_waiting.notify_one();
                 let mut pending = inner.lock().await;
-                if let Some(session) = entry.session
-                    && tree_is_yolo(&store, session).await
+                if let Some(engine) = &engine
+                    && let Some(decision) = reevaluate(engine, &entry).await
                 {
                     drop(pending);
-                    let _sent = entry.reply.send(Decision::AllowOnce);
+                    let _sent = entry.reply.send(decision);
                     continue;
                 }
                 let asked = PendingEvent::PermissionRequested(permission_view(&request_id, &entry));
@@ -171,8 +172,9 @@ impl PermissionRequests {
         id: &str,
         reply: PermissionReply,
         message: Option<String>,
-    ) -> Result<bool, StoreError> {
-        let (entry, related) = {
+        control: Option<&dyn crate::PermissionsControl>,
+    ) -> Result<bool, V2Error> {
+        let pending_grant = {
             let mut pending = self.inner.lock().await;
             let Some(entry) = pending.get(id) else {
                 return Ok(false);
@@ -180,56 +182,123 @@ impl PermissionRequests {
             if entry.session != Some(session) {
                 return Ok(false);
             }
-            let action = entry.action.clone();
-            let remember = entry.remember.clone();
-            let entry = pending.remove(id);
-            let related = take_related_for_reply(&mut pending, session, reply, &remember, action);
-            (entry, related)
+            if entry.reply.is_closed() {
+                pending.remove(id);
+                return Ok(false);
+            }
+            if matches!(reply, PermissionReply::Always)
+                && control.is_some()
+                && let Some((project, pattern)) = saved_row(&entry.remember)
+            {
+                validate_savable_grant(&entry.action, &pattern)?;
+                let root = if project == super::saved_permission::GLOBAL_PROJECT {
+                    None
+                } else {
+                    let id = project
+                        .parse::<hya_proto::ProjectId>()
+                        .map_err(|_| V2Error::internal("invalid permission grant project ID"))?;
+                    let project = self.store.get_project(id).await?.ok_or_else(|| {
+                        V2Error::not_found("permission grant project no longer exists")
+                    })?;
+                    let projection = self
+                        .store
+                        .with_projection(session, |p| p.session.workdir.clone())
+                        .await?;
+                    let workdir = projection.as_deref().and_then(|dir| {
+                        hya_engine::catalog_scope::canonical_project_path(std::path::Path::new(dir))
+                            .ok()
+                    });
+                    let root = project
+                        .roots
+                        .iter()
+                        .filter_map(|root| {
+                            let canonical = hya_engine::catalog_scope::canonical_project_path(
+                                std::path::Path::new(root),
+                            )
+                            .ok()?;
+                            workdir.as_ref().filter(|dir| dir.starts_with(&canonical))?;
+                            Some((canonical.components().count(), root))
+                        })
+                        .max_by_key(|(depth, _)| *depth)
+                        .map(|(_, root)| root)
+                        .or_else(|| project.roots.first())
+                        .ok_or_else(|| V2Error::internal("project has no roots"))?;
+                    Some(std::path::PathBuf::from(root))
+                };
+                Some((root, entry.action.clone(), pattern))
+            } else {
+                None
+            }
+        };
+        if let Some((root, action, pattern)) = pending_grant
+            && let Some(control) = control
+        {
+            control
+                .add_grant(root.as_deref(), action, &pattern)
+                .await
+                .map_err(|error| {
+                    V2Error::invalid_argument(format!("could not save grant: {error}"))
+                })?;
+        }
+        let entry = {
+            let mut pending = self.inner.lock().await;
+            if pending
+                .get(id)
+                .is_none_or(|entry| entry.session != Some(session))
+            {
+                return Ok(false);
+            }
+            pending.remove(id)
         };
         let Some(entry) = entry else {
             return Ok(false);
         };
-        let save_action = entry.action;
-        let save_remember = entry.remember.clone();
-        let ok = entry.reply.send(decision(reply, message)).is_ok();
-        if ok && matches!(reply, PermissionReply::Always) {
-            self.saved.remember(id, save_action, &save_remember).await?;
+        let applied = if control.is_some() && matches!(reply, PermissionReply::Always) {
+            PermissionReply::Once
+        } else {
+            reply
+        };
+        if entry.reply.send(decision(applied, message)).is_err() {
+            return Ok(false);
         }
+        self.publish_resolved(Some(session), id);
+        if control.is_none() && matches!(reply, PermissionReply::Always) {
+            self.saved
+                .remember(id, entry.action.clone(), &entry.remember)
+                .await?;
+        }
+        let mut pending = self.inner.lock().await;
+        let related =
+            take_related_for_reply(&mut pending, session, reply, &entry.remember, entry.action);
         for item in related {
-            let _sent = item.reply.send(related_decision(reply));
+            let _sent = item.reply.send(related_decision(applied));
         }
-        if ok {
-            self.publish_resolved(Some(session), id);
-        }
-        Ok(ok)
+        Ok(true)
     }
 
-    /// Allow once every pending ask whose session belongs to the tree rooted
-    /// at `root` (its lineage root is `root`), publishing the usual replied
-    /// notifications. Called after the tree switched to the `yolo` mode.
-    pub(crate) async fn allow_tree_once(&self, root: SessionId) -> usize {
-        let taken = {
-            let mut pending = self.inner.lock().await;
-            let mut ids = Vec::new();
-            for (id, entry) in pending.iter() {
-                if let Some(session) = entry.session
-                    && lineage_root(&self.store, session).await == Some(root)
-                {
-                    ids.push(id.clone());
-                }
+    /// Resolve asks in the updated tree only when the new policy decides them.
+    pub(crate) async fn reevaluate_tree(
+        &self,
+        engine: &hya_engine::SessionEngine,
+        root: SessionId,
+    ) {
+        let mut pending = self.inner.lock().await;
+        let mut decided = Vec::new();
+        for (id, entry) in pending.iter() {
+            if let Some(session) = entry.session
+                && lineage_root(&self.store, session).await == Some(root)
+                && let Some(decision) = reevaluate(engine, entry).await
+            {
+                decided.push((id.clone(), decision));
             }
-            ids.into_iter()
-                .filter_map(|id| pending.remove(&id).map(|entry| (id, entry)))
-                .collect::<Vec<_>>()
-        };
-        let mut allowed = 0;
-        for (id, entry) in taken {
-            if entry.reply.send(Decision::AllowOnce).is_ok() {
-                allowed += 1;
+        }
+        for (id, decision) in decided {
+            if let Some(entry) = pending.remove(&id)
+                && entry.reply.send(decision).is_ok()
+            {
                 self.publish_resolved(entry.session, &id);
             }
         }
-        allowed
     }
 
     pub(crate) async fn list_saved(
@@ -286,17 +355,26 @@ async fn lineage_root(store: &SessionStore, session: SessionId) -> Option<Sessio
     Some(current)
 }
 
-/// Whether `session`'s tree records the `yolo` permission mode.
-async fn tree_is_yolo(store: &SessionStore, session: SessionId) -> bool {
-    let Some(root) = lineage_root(store, session).await else {
-        return false;
-    };
-    store
-        .with_projection(root, |projection| {
-            projection.session.permission_mode.as_deref() == Some(hya_engine::permission_mode::YOLO)
-        })
+async fn reevaluate(
+    engine: &hya_engine::SessionEngine,
+    entry: &PendingPermission,
+) -> Option<Decision> {
+    let session = entry.session?;
+    match engine
+        .reevaluate_permission_ask(
+            session,
+            entry.action.clone(),
+            &entry.resource,
+            entry.tool.as_ref().map(|tool| tool.name.as_str()),
+        )
         .await
-        .unwrap_or(false)
+    {
+        Ok(decision) => decision,
+        Err(error) => {
+            tracing::warn!(%session, %error, "could not reevaluate pending permission request");
+            None
+        }
+    }
 }
 
 fn take_related_for_reply(
@@ -474,6 +552,31 @@ fn input_mentions_resource(input: &Value, resource: &str) -> bool {
     }
 }
 
+fn validate_savable_grant(action: &Action, pattern: &str) -> Result<(), V2Error> {
+    let subject = if *action == Action::ExternalDirectory {
+        pattern.strip_suffix("/*").unwrap_or(pattern)
+    } else {
+        pattern
+    };
+    if (subject.is_empty() && *action != Action::ExternalDirectory)
+        || subject.contains('*')
+        || subject.trim() != subject
+        || (*action == Action::Bash && subject.starts_with("re:"))
+        || (*action == Action::WebFetch && subject.starts_with("domain:"))
+    {
+        return Err(V2Error::invalid_argument(
+            "this subject cannot be saved as an exact permission rule; choose Allow Once",
+        ));
+    }
+    let rule = hya_tool::format_rule_for_grant(action.clone(), pattern);
+    hya_tool::ParsedRule::parse(&rule).map_err(|error| {
+        V2Error::invalid_argument(format!(
+            "this subject cannot be saved as a permission rule; choose Allow Once ({error})"
+        ))
+    })?;
+    Ok(())
+}
+
 fn decision(reply: PermissionReply, message: Option<String>) -> Decision {
     match reply {
         PermissionReply::Once => Decision::AllowOnce,
@@ -600,14 +703,173 @@ mod tests {
 
         assert!(
             requests
-                .reply(session, "selected", PermissionReply::Reject, None)
-                .await?
+                .reply(session, "selected", PermissionReply::Reject, None, None)
+                .await
+                .map_err(|error| error.text().to_owned())?
         );
         assert!(matches!(selected_rx.await?, Decision::Reject { .. }));
         assert!(matches!(same_rx.await?, Decision::Reject { .. }));
         let pending = requests.inner.lock().await;
         assert!(pending.contains_key("other"));
         assert!(pending.contains_key("legacy"));
+        Ok(())
+    }
+
+    struct StubPermissionsControl {
+        fail_save: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::PermissionsControl for StubPermissionsControl {
+        fn get_project_trust(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<crate::ProjectTrustView, String> {
+            Err("unused".into())
+        }
+
+        async fn set_project_trust(
+            &self,
+            _path: &std::path::Path,
+            _trust: hya_tool::ProjectTrust,
+        ) -> Result<std::path::PathBuf, String> {
+            Err("unused".into())
+        }
+
+        fn list_rules(&self) -> Result<Vec<crate::StoredRuleView>, String> {
+            Ok(Vec::new())
+        }
+
+        async fn add_grant(
+            &self,
+            _project_root: Option<&std::path::Path>,
+            _action: Action,
+            _pattern: &str,
+        ) -> Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_save {
+                Err("disk full".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn delete_rule(&self, _id: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn always_allow_validates_and_saves_grant_before_resolving_ask()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SessionStore::connect_memory().await?;
+        let requests = PermissionRequests::new(store);
+        let session = SessionId::new();
+
+        // 1. Literal `*` (unsavable) must reject with 400 WITHOUT resolving or removing the ask.
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        requests.inner.lock().await.insert(
+            "wild".to_string(),
+            PendingPermission {
+                session: Some(session),
+                message_id: None,
+                call_id: None,
+                tool: None,
+                action: Action::Bash,
+                resource: Resource::Command("*".to_string()),
+                remember: RememberScope::LegacyAction,
+                reply: reply_tx,
+            },
+        );
+        let ok_control = StubPermissionsControl {
+            fail_save: false,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let Err(err) = requests
+            .reply(
+                session,
+                "wild",
+                PermissionReply::Always,
+                None,
+                Some(&ok_control),
+            )
+            .await
+        else {
+            panic!("unsavable wildcard grant must fail");
+        };
+        assert!(err.text().contains("cannot be saved"));
+        assert_eq!(
+            ok_control.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(requests.count().await, 1);
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // 2. Failing `add_grant` must also leave the ask pending so the caller can retry with Once.
+        let (reply_tx2, mut reply_rx2) = oneshot::channel();
+        requests.inner.lock().await.insert(
+            "exact".to_string(),
+            PendingPermission {
+                session: Some(session),
+                message_id: None,
+                call_id: None,
+                tool: None,
+                action: Action::Bash,
+                resource: Resource::Command("git status".to_string()),
+                remember: RememberScope::Exact(ExactSubject::new(
+                    PermissionTarget::Command,
+                    "git status",
+                )),
+                reply: reply_tx2,
+            },
+        );
+        let failing_control = StubPermissionsControl {
+            fail_save: true,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let Err(err) = requests
+            .reply(
+                session,
+                "exact",
+                PermissionReply::Always,
+                None,
+                Some(&failing_control),
+            )
+            .await
+        else {
+            panic!("failing add_grant must fail");
+        };
+        assert!(err.text().contains("disk full"));
+        assert_eq!(
+            failing_control
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(requests.inner.lock().await.contains_key("exact"));
+        assert!(matches!(
+            reply_rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Following up with AllowOnce resolves the still-pending ask cleanly.
+        assert!(
+            requests
+                .reply(
+                    session,
+                    "exact",
+                    PermissionReply::Once,
+                    None,
+                    Some(&failing_control),
+                )
+                .await
+                .map_err(|error| error.text().to_owned())?
+        );
+        assert!(matches!(reply_rx2.await?, Decision::AllowOnce));
         Ok(())
     }
 }

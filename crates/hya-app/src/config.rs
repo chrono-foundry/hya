@@ -1,13 +1,9 @@
-//! Build a provider router from hya's own config (`~/.config/hya/config.yaml`).
+//! Resolve standalone `models.toml` declarations into live provider routes.
 //!
-//! Reads YAML: each entry under `providers.<id>` maps to one `HttpProvider`
-//! whose protocol is the registered provider kind named by `kind`, and the
-//! union of `models` becomes the set hya can address. [`parse`] reads the file;
-//! [`resolve`] resolves it against the registered kinds. API keys come from
-//! `~/.config/hya/auth/<id>.yaml` (via `hya login`) or an inline `api_key` in
-//! the provider block; the kind's protocol decides which headers carry them.
-//! OAuth credentials live under `~/.config/hya/auth/` and are auto-refreshed
-//! when near expiry. No resolved live model rows → offline.
+//! [`parse`] reads the base configuration and its selected models file.
+//! [`resolve`] combines explicit model metadata with discovery and registry
+//! metadata, then routes models through registered protocols. Saved API keys
+//! and renewable OAuth credentials come from `auth.json` in the Hya data root.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,12 +11,28 @@ use std::sync::Arc;
 use hya_mcp::McpServerConfig;
 use hya_plugin::config::PluginEntry;
 use hya_provider::{ProviderCatalogSnapshot, ProviderRouter};
-use hya_tool::InvocationPolicy;
+use hya_tool::PermissionPolicy;
 
 mod catalog;
-mod edit;
+pub(crate) mod edit;
 mod file;
+mod layers;
+mod models_file;
+mod profile;
+
+pub mod permissions_file;
+pub use permissions_file::*;
 mod provider;
+pub mod schema;
+pub use models_file::{models_path_from_report, validate_models_file};
+pub use profile::profile_path;
+pub use schema::validate_tui_file;
+
+/// Validate the base file in isolation to preserve source locations in diagnostics.
+pub fn validate_base_config(path: &std::path::Path) -> anyhow::Result<()> {
+    file::validate_base_config_shape(path)?;
+    Ok(())
+}
 
 pub use catalog::{
     DiscoverMode, DiscoveryResult, ParsedConfig, PendingCatalogDiscovery, ProviderRebuild, parse,
@@ -28,17 +40,24 @@ pub use catalog::{
     unknown_kind,
 };
 pub use edit::{
-    ConfigEditError, ModelEntryOverride, ProviderDeclaration, provider_declarations,
-    provider_model_references, remove_model_entry, remove_provider_entry, set_model_entry,
-    upsert_oauth_provider, upsert_provider_entry,
+    ConfigEditError, ModelEntryOverride, ProviderDeclaration, active_models_path,
+    provider_declarations, provider_model_references, remove_model_entry, remove_provider_entry,
+    set_default_model, set_model_entry, upsert_oauth_provider, upsert_provider_entry,
 };
 pub use file::{
     BundlesConfig, CONFIG_SCHEMA_VERSION, CodeMode, CreatedConfig, EngineSettings,
-    active_config_path, configured_builtin_bundles, configured_code_mode, ensure_config_file,
-    ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
-    load_configured_plugin_ids, resolve_event_bus_capacity,
+    active_config_path, clear_cli_config_path, configured_builtin_bundles, configured_code_mode,
+    ensure_config_file, ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
+    load_configured_plugin_ids, resolve_event_bus_capacity, selected_config_path,
+    set_cli_config_path,
 };
-pub(crate) use file::{parse_plugin_config, read_bundle_config_json};
+pub(crate) use file::{format_toml_error, parse_plugin_config};
+pub use layers::{ConfigSource, EffectiveConfigReport, LayerProvenance, load_effective_config};
+pub(crate) use layers::{load_existing_layers, load_layers};
+pub use profile::{
+    ProfileConfig, ProfileDetail, ProfileSummary, clear_cli_profile, cli_profile, list_profiles,
+    set_cli_profile, show_profile,
+};
 pub use provider::validate_base_url;
 pub(crate) use provider::{resolve_secret, unavailable_bundles as unavailable_provider_bundles};
 
@@ -57,8 +76,8 @@ pub struct ResolvedConfig {
     pub plugins: BTreeMap<String, PluginEntry>,
     /// Preferred primary agent id when workdir does not select one.
     pub default_agent: Option<String>,
-    /// Compiled tool permission policy (`permission:` block).
-    pub permission: InvocationPolicy,
+    /// Compiled user-wide permission policy.
+    pub permission: PermissionPolicy,
     /// Providers that still need background discovery refresh after startup.
     pub pending_discovery: Vec<PendingCatalogDiscovery>,
     /// Parsed startup settings passed unchanged to the engine builder.

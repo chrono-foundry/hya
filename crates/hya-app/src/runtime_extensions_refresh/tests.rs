@@ -26,7 +26,10 @@ impl RefreshHarness {
         let root =
             std::env::temp_dir().join(format!("hya-refresh-{}", hya_proto::SessionId::new()));
         std::fs::create_dir_all(&root)?;
-        std::fs::write(root.join("config.yaml"), "schema_version: 2\nplugins: {}\n")?;
+        std::fs::write(
+            root.join("config.toml"),
+            "schema_version = 3\nplugins = {}\n",
+        )?;
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             crate::runtime::builtin_agent_catalog()?,
@@ -37,8 +40,8 @@ impl RefreshHarness {
                 crate::InstalledBundleRefresh::new(root.join("registry.db")),
             )),
             reconciler: reconciler.clone(),
-            config_file: root.join("config.yaml"),
-            applied: tokio::sync::Mutex::new(Some("schema_version: 2\nplugins: {}\n".into())),
+            config_file: root.join("config.toml"),
+            applied: tokio::sync::Mutex::new(Some("schema_version = 3\nplugins = {}\n".into())),
             core_plugins: Vec::new(),
             pure: false,
         });
@@ -70,8 +73,8 @@ impl RefreshHarness {
             })
             .collect();
         std::fs::write(
-            self.root.join("config.yaml"),
-            serde_json::to_string(&json!({"schema_version": 2, "plugins": plugins}))?,
+            self.root.join("config.toml"),
+            toml::to_string(&json!({"schema_version": 3, "plugins": plugins}))?,
         )?;
         Ok(())
     }
@@ -138,14 +141,14 @@ async fn failed_config_does_not_repeat_on_bind_and_explicit_refresh_retries() ->
     assert_eq!(h.starts("bad"), 1);
 
     // Malformed config keeps prior good plugin alive; fixing bad + explicit refresh retries it.
-    std::fs::write(h.root.join("config.yaml"), "plugins: [invalid")?;
+    std::fs::write(h.root.join("config.toml"), "plugins = [invalid")?;
     assert!(h.bind().await?.resolve_tool("good__echo").is_some());
 
     // Repair config & script; explicit refresh retries previously failed plugin even without config edit.
     h.config(&["bad", "good"])?;
-    *h.refresh.applied.lock().await = super::read_plugin_config(&h.root.join("config.yaml"))?;
+    *h.refresh.applied.lock().await = super::read_plugin_config(&h.root.join("config.toml"))?;
     let specs =
-        crate::config::parse_plugin_config(&std::fs::read_to_string(h.root.join("config.yaml"))?)?;
+        crate::config::parse_plugin_config(&std::fs::read_to_string(h.root.join("config.toml"))?)?;
     let _ = h
         .reconciler
         .reconcile_plan(
@@ -255,10 +258,13 @@ for line in sys.stdin:
         )
         .await
         .map_err(anyhow::Error::msg)?;
-    std::fs::write(h.root.join("config.yaml"), "plugins: {}\n# comment\n")?;
+    std::fs::write(
+        h.root.join("config.toml"),
+        "schema_version = 3\nplugins = {}\n# comment\n",
+    )?;
     h.bind().await?;
     assert_eq!(std::fs::read_to_string(&log)?.lines().count(), 1);
-    std::fs::write(h.root.join("config.yaml"), "plugins: [invalid")?;
+    std::fs::write(h.root.join("config.toml"), "plugins = [invalid")?;
     let refreshed = h
         .engine
         .refresh_bundles(

@@ -26,30 +26,15 @@ pub(crate) struct BoundAgentRow {
     pub(crate) model: Option<String>,
 }
 
-/// Capture one workdir `TurnBinding` and exact-resolve a root-session agent id.
-///
-/// When `requested` is present, that id is used. When omitted, the root default
-/// is chosen in order: `ServerState.default_agent`, then `st.agent.name`. The
-/// candidate is exact-resolved in that binding — no `general` fallback and no
-/// role gate. Unknown ids surface as `BundleError::UnknownAgentId` via
-/// `CoreError`/`ApiError`.
-pub(crate) async fn resolve_session_agent(
-    st: &ServerState,
-    workdir: &Path,
-    requested: Option<&str>,
-) -> Result<AgentName, ApiError> {
-    let binding = st.engine.bind_root_runtime(workdir).await?;
-    resolve_agent_from_binding(st, &binding, requested)
-}
-
 /// Resolve a new root Session's Agent and model from one immutable binding.
 pub(crate) async fn resolve_new_session_agent_model(
     st: &ServerState,
+    scope: &hya_engine::CatalogScope,
     workdir: &Path,
     requested_agent: Option<&str>,
     explicit_model: Option<ModelRef>,
 ) -> Result<(AgentName, ModelRef), ApiError> {
-    let binding = st.engine.bind_root_runtime(workdir).await?;
+    let binding = st.engine.bind_scope_runtime(scope, workdir).await?;
     let agent = resolve_agent_from_binding(st, &binding, requested_agent)?;
     let model = resolve_session_model(st, binding, &agent, explicit_model).await?;
     Ok((agent, model))

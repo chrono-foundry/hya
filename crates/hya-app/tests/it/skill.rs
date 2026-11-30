@@ -208,6 +208,8 @@ async fn skill_catalog_directory_order_uses_first_match() {
     let home = tempdir();
     let workdir = tempdir();
     let mut env = EnvVarGuard::new();
+    env.remove("HYA_HOME");
+    env.remove("XDG_CONFIG_HOME");
     env.set("HOME", &home);
 
     let dirs = skill_dirs_for_workdir(&workdir);

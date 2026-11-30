@@ -850,6 +850,7 @@ mod tests {
                 command: vec![revision_marker.to_string()],
                 timeout_ms: None,
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             },

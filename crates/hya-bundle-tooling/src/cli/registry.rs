@@ -8,7 +8,9 @@ use hya_app::bundle_registry::{BundleRegistryRecord, NamespaceInstallPolicy};
 use hya_bundle_trust::TrustTier;
 use semver::Version;
 
-use super::{FindBackend, Scope, bundle_admin, install::install_inspected, project_dir};
+use super::{
+    FindBackend, Scope, ScopeFilter, bundle_admin, install::install_inspected, project_dir,
+};
 use crate::registry::{
     ArtifactTarget, BundleSpec, RegistryConfig, RegistryEntry, RegistryError, ResolvedBundle,
     find_bundle, find_profile, resolve, resolve_selected, select,
@@ -85,13 +87,14 @@ pub(super) async fn search(
     query: &str,
     registry: Option<&str>,
     installed: bool,
-    scope: Option<Scope>,
+    scope: Option<ScopeFilter>,
+    json: bool,
 ) -> anyhow::Result<()> {
     let mut installed_ids = BTreeSet::new();
-    if scope != Some(Scope::Project) {
+    if matches!(scope, None | Some(ScopeFilter::User)) {
         installed_ids.extend(user_records().await?.into_keys());
     }
-    if scope != Some(Scope::User) {
+    if matches!(scope, None | Some(ScopeFilter::Project)) {
         let project = project_dir()?;
         for entry in crate::project_install::try_project_bundles(&project)?
             .into_iter()
@@ -102,7 +105,7 @@ pub(super) async fn search(
     }
     let clients = RegistryConfig::load()?.clients(registry)?;
     let query = query.trim().to_lowercase();
-    println!("NAME VERSION RUNTIME TRUST INSTALLED REGISTRY");
+    let mut rows = Vec::new();
     for client in clients {
         for entry in client.index().await?.bundles {
             let present = installed_ids.contains(&entry.id);
@@ -115,16 +118,37 @@ pub(super) async fn search(
                     .into_iter()
                     .any(|value| value.to_lowercase().contains(&query))
             {
-                println!(
-                    "{} {} {} {} {} {}",
-                    entry.id,
-                    entry.latest_version,
-                    entry.runtime_kind,
-                    entry.trust_tier,
-                    if present { "yes" } else { "no" },
-                    client.name()
-                );
+                rows.push((entry, present, client.name().to_owned()));
             }
+        }
+    }
+    if json {
+        let payload: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(entry, present, registry_name)| {
+                serde_json::json!({
+                    "name": entry.id,
+                    "version": entry.latest_version,
+                    "runtime": entry.runtime_kind,
+                    "trust": entry.trust_tier,
+                    "installed": present,
+                    "registry": registry_name,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("NAME VERSION RUNTIME TRUST INSTALLED REGISTRY");
+        for (entry, present, registry_name) in rows {
+            println!(
+                "{} {} {} {} {} {}",
+                entry.id,
+                entry.latest_version,
+                entry.runtime_kind,
+                entry.trust_tier,
+                if present { "yes" } else { "no" },
+                registry_name
+            );
         }
     }
     Ok(())
@@ -239,12 +263,13 @@ pub(super) async fn install(
             }
             error
         })?;
-    let require_official =
-        require_official || bundles.iter().any(|bundle| bundle.registry.is_official());
     let mut inspected = Vec::new();
     for bundle in bundles {
-        let strict =
-            require_official || requires_official_replacement(&installed, &bundle.manifest.id);
+        let strict = bundle_requires_official(
+            require_official,
+            &bundle.registry,
+            installed_trust_tier(&installed, &bundle.manifest.id),
+        );
         let package = if bundle.artifact.is_some() {
             inspect_resolved(bundle.into_prebuilt()?, &installed, strict).await?
         } else {
@@ -324,11 +349,13 @@ pub(super) async fn upgrade(
         return Ok(());
     }
     let bundles = resolve(&clients, &roots, &target).await?;
-    let require_official = bundles.iter().any(|bundle| bundle.registry.is_official());
     let mut inspected = Vec::new();
     for bundle in bundles {
-        let strict =
-            require_official || requires_official_replacement(&installed, &bundle.manifest.id);
+        let strict = bundle_requires_official(
+            options.require_official,
+            &bundle.registry,
+            installed_trust_tier(&installed, &bundle.manifest.id),
+        );
         inspected.extend(inspect_resolved(bundle, &installed, strict).await?);
     }
     for (public, provenance) in inspected {
@@ -337,13 +364,19 @@ pub(super) async fn upgrade(
     Ok(())
 }
 
-fn requires_official_replacement(
+fn bundle_requires_official(
+    require_official: bool,
+    registry: &crate::registry::RegistryClient,
+    installed_trust: Option<TrustTier>,
+) -> bool {
+    require_official || registry.is_official() || installed_trust == Some(TrustTier::Official)
+}
+
+fn installed_trust_tier(
     installed: &BTreeMap<String, BundleRegistryRecord>,
     id: &str,
-) -> bool {
-    installed
-        .get(id)
-        .is_some_and(|record| record.trust_tier == TrustTier::Official)
+) -> Option<TrustTier> {
+    installed.get(id).map(|record| record.trust_tier)
 }
 
 async fn inspect_resolved(
@@ -397,4 +430,51 @@ async fn install_package(
         options.find_backend,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::registry::RegistryClient;
+
+    #[test]
+    fn per_bundle_strictness_does_not_force_community_bundle_to_official() {
+        let official = RegistryClient::new(RegistryEntry {
+            name: "official".into(),
+            url: "https://registry.example.com/official".into(),
+        })
+        .unwrap();
+        let community = RegistryClient::new(RegistryEntry {
+            name: "community".into(),
+            url: "https://registry.example.com/community".into(),
+        })
+        .unwrap();
+
+        // Mixed closure: official dependency + community root, without --require-official.
+        assert!(bundle_requires_official(false, &official, None));
+        assert!(!bundle_requires_official(false, &community, None));
+        assert!(!bundle_requires_official(
+            false,
+            &community,
+            Some(TrustTier::Local)
+        ));
+        assert!(!bundle_requires_official(
+            false,
+            &community,
+            Some(TrustTier::Verified)
+        ));
+
+        // Explicit --require-official enforces strictness for every bundle in the closure.
+        assert!(bundle_requires_official(true, &official, None));
+        assert!(bundle_requires_official(true, &community, None));
+
+        // Replacing an installed official bundle always enforces official provenance.
+        assert!(bundle_requires_official(
+            false,
+            &community,
+            Some(TrustTier::Official)
+        ));
+    }
 }

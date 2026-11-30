@@ -12,8 +12,8 @@ export const reloadAllTargets: readonly ReloadTarget[] = ["config", "keybindings
 /** One line per `/reload-<target>` (the command menu's description). */
 export const reloadTargetDescriptions: Record<ReloadTarget, string> = {
   config: "Reload tui.toml (the same as /config reload)",
-  keybindings: "Reload the custom keybindings from tui.json",
-  theme: "Reload the theme from tui.json (auto follows the terminal background)",
+  keybindings: "Reload the custom keybindings from tui.toml and tui-state.json",
+  theme: "Reload the theme from tui.toml and tui-state.json (auto follows the terminal background)",
   extensions: "Reload every bundle TUI extension of the scope",
   bundles: "Refresh bundles, plugins, MCP declarations, and the Project's bundles on the backend (RefreshBundles)",
   mcp: "Refresh the MCP declarations and show each server's state",

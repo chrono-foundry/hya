@@ -60,9 +60,10 @@ test("--web-url and --web-error carry the WebUI state from bare hya", () => {
   for (const flag of ["--web-url", "--web-error"]) expect(usage).toContain(flag)
 })
 
-test("usage names the preferences file and its HYA_TUI_CONFIG override", () => {
-  expect(usage).toContain("HYA_TUI_CONFIG")
-  expect(usage).toContain("hya/tui.json")
+test("usage documents declarative TUI config and runtime state paths", () => {
+  for (const item of ["HYA_HOME", "HYA_TUI_TOML", "HYA_TUI_STATE", "HYA_TUI_CONFIG", "tui-state.json", "tui.toml version 2", "$XDG_STATE_HOME/hya", "$XDG_CONFIG_HOME/hya"]) {
+    expect(usage).toContain(item)
+  }
 })
 
 test("--attached-pid is gone: the backend is a daemon nobody owns", () => {

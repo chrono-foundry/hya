@@ -1,11 +1,10 @@
 /**
- * `tui.toml` (ADR-0036, docs/tui-config.md): the declarative structure file.
+ * `tui.toml` (ADR-0036, docs/tui-config.md): the declarative preferences and structure file.
  * The TUI only reads it; `/config init` is the one writer, and only when the
  * file does not exist.
  *
  * Location, first that applies: `$HYA_TUI_TOML`; `tui.toml` next to
- * `$HYA_TUI_CONFIG` (tests and profiles that move `tui.json` move this file
- * with it); `$XDG_CONFIG_HOME/hya/tui.toml`; `~/.config/hya/tui.toml`.
+ * `$HYA_TUI_CONFIG` (legacy override); `tui.toml` under the Hya config root.
  *
  * Precedence, later wins: built-in preset, the named preset chain
  * (`[presets.<name>]`, `extends`), the top-level component tables, then the
@@ -20,6 +19,11 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { validateCustomKeybindings } from "../keys/custom"
+import type { TuiPreferences } from "../prefs"
+import { extensionPanelKey } from "../state/panes"
+import { autoThemeSetting, findTheme } from "../theme"
+import { hyaConfigDir } from "../paths"
 import {
   availablePresets, builtinPreset, builtinPresetNames, defaultPreset, isBuiltinPreset, presetDescriptions,
   startupSections, statusSegments, switchableComponents, type BuiltinPreset, type ComponentName, type TuiStructure,
@@ -28,16 +32,15 @@ import {
 /** Points the TUI at another `tui.toml`. */
 export const tuiTomlEnv = "HYA_TUI_TOML"
 /** The schema version this TUI writes and understands. */
-export const tuiConfigVersion = 1
+export const tuiConfigVersion = 2
 /** At most this many named presets in one `extends` chain. */
 export const maxPresetDepth = 8
 
-/** `$HYA_TUI_TOML`, else next to `$HYA_TUI_CONFIG`, else `$XDG_CONFIG_HOME/hya/tui.toml`, else `~/.config/hya/tui.toml`. */
+/** The explicit TOML override, a sibling of the preferences override, or `tui.toml` under the Hya config root. */
 export function tuiConfigPath(env: Record<string, string | undefined>): string {
   if (env[tuiTomlEnv]) return env[tuiTomlEnv]!
   if (env.HYA_TUI_CONFIG) return join(dirname(env.HYA_TUI_CONFIG), "tui.toml")
-  const base = env.XDG_CONFIG_HOME || join(env.HOME ?? ".", ".config")
-  return join(base, "hya", "tui.toml")
+  return join(hyaConfigDir(env) ?? ".config/hya", "tui.toml")
 }
 
 export interface LoadedTuiConfig {
@@ -99,7 +102,12 @@ export interface SessionOverrides {
   enabled?: Partial<Record<typeof switchableComponents[number], boolean>>
 }
 
+export type DeclarativePreferences = Pick<TuiPreferences, "theme" | "vim" | "notifications" | "permissionMode" | "keybindings">
+export type PaneSettings = Record<string, Record<string, unknown> & { enabled?: boolean }>
+
 export interface ResolvedTuiConfig {
+  preferences: DeclarativePreferences
+  panes: PaneSettings
   /** The preset in effect (a built-in or a `[presets.*]` name). */
   preset: string
   /** Where `preset` came from. */
@@ -168,8 +176,7 @@ const laterKeys: Record<ComponentName, readonly string[]> = {
 }
 /** Component tables a later version reads (startup list, dock rows, layout tree). */
 const laterComponents = ["layout", "transcript"] as const
-/** Reserved tables (ADR-0036 D9). */
-const reservedTables = ["theme", "keys"] as const
+const preferenceKeys = ["theme", "vim", "notifications", "permission_mode", "keys"]
 const componentNames = Object.keys(rules) as ComponentName[]
 
 const notSupported = (key: string): string => `${key} is not supported in this version; ignored`
@@ -197,7 +204,7 @@ function applyTable(
   for (const [key, value] of Object.entries(table)) {
     const name = `${prefix}.${key}`
     const rule = tableRules[key]
-    if (!rule) {
+    if (!Object.hasOwn(tableRules, key) || !rule) {
       warnings.push(later.includes(key) ? notSupported(name) : `Unknown key ${name}; ignored`)
       continue
     }
@@ -280,11 +287,12 @@ function presetChain(name: string, presets: Map<string, Record<string, unknown>>
 }
 
 /** Apply a user preset's component tables; other keys are warned. */
-function applyPresetLayer(structure: TuiStructure, sources: Record<string, string>, warnings: string[], layer: PresetLayer): void {
+function applyPresetLayer(structure: TuiStructure, panes: PaneSettings, sources: Record<string, string>, warnings: string[], layer: PresetLayer): void {
   for (const [key, value] of Object.entries(layer.table)) {
     if (key === "extends") continue
     const prefix = `presets.${layer.name}.`
     if ((componentNames as string[]).includes(key)) applyComponent(structure, sources, warnings, key as ComponentName, value, `preset ${layer.name}`, prefix)
+    else if (key === "panes") applyPanes(panes, value, warnings, prefix)
     else if ((laterComponents as readonly string[]).includes(key)) warnings.push(notSupported(`${prefix}${key}`))
     else warnings.push(`Unknown key ${prefix}${key}; ignored`)
   }
@@ -314,6 +322,58 @@ export function presetNames(raw: Record<string, unknown> | undefined): string[] 
   return [...availablePresets, ...(raw ? userPresets(raw, []).keys() : [])]
 }
 
+function readDeclarativePreferences(file: Record<string, unknown>, warnings: string[]): DeclarativePreferences {
+  const preferences: DeclarativePreferences = {}
+  const { theme, permission_mode: permissionMode, keys } = file
+  if (theme !== undefined) {
+    if (typeof theme === "string" && (theme === autoThemeSetting || findTheme(theme))) preferences.theme = theme
+    else warnings.push("theme: expected auto or a known theme name; ignored")
+  }
+  for (const key of ["vim", "notifications"] as const) {
+    const value = file[key]
+    if (typeof value === "boolean") preferences[key] = value
+    else if (value !== undefined) warnings.push(`${key}: expected true or false; ignored`)
+  }
+  if (permissionMode !== undefined) {
+    if (typeof permissionMode === "string" && permissionMode.trim()) preferences.permissionMode = permissionMode
+    else warnings.push("permission_mode: expected a non-empty string; ignored")
+  }
+  if (keys !== undefined) {
+    if (!isTable(keys)) warnings.push("keys must be a table; ignored")
+    else {
+      let accepted: Record<string, unknown> = {}
+      let bindings = {}
+      for (const [key, binding] of Object.entries(keys)) {
+        try {
+          const next = { ...accepted, [key]: binding }
+          bindings = validateCustomKeybindings(next)
+          accepted = next
+        }
+        catch (error) { warnings.push(`keys.${key}: ${(error as Error).message}; ignored`) }
+      }
+      preferences.keybindings = bindings
+    }
+  }
+  return preferences
+}
+
+function applyPanes(panes: PaneSettings, value: unknown, warnings: string[], prefix: string): void {
+  if (!isTable(value)) {
+    warnings.push(`${prefix}panes must be a table; ignored`)
+    return
+  }
+  for (const [key, settings] of Object.entries(value)) {
+    const name = `${prefix}panes.${key}`
+    if (!extensionPanelKey.test(key) || !isTable(settings)) {
+      warnings.push(`${name}: expected a "<bundle>#<pane>" table; ignored`)
+      continue
+    }
+    const { enabled, ...rest } = settings
+    if (enabled !== undefined && typeof enabled !== "boolean") warnings.push(`${name}.enabled: expected true or false; ignored`)
+    panes[key] = { ...panes[key], ...rest, ...(typeof enabled === "boolean" ? { enabled } : {}) }
+  }
+}
+
 /** Resolve the structure from the parsed file (or none) and the session layer; never throws. */
 export function resolveTuiConfig(raw: Record<string, unknown> | undefined, session: SessionOverrides = {}): ResolvedTuiConfig {
   const warnings: string[] = []
@@ -324,9 +384,9 @@ export function resolveTuiConfig(raw: Record<string, unknown> | undefined, sessi
       else if ((value as number) > tuiConfigVersion) warnings.push(`version ${String(value)} is newer than this TUI (${tuiConfigVersion}); reading the keys it knows`)
     } else if (key === "preset") {
       if (typeof value !== "string") warnings.push(`preset must be a preset name; using ${defaultPreset}`)
-    } else if (key === "presets" || (componentNames as string[]).includes(key)) {
+    } else if (key === "presets" || key === "panes" || preferenceKeys.includes(key) || (componentNames as string[]).includes(key)) {
       // Read below.
-    } else if ((laterComponents as readonly string[]).includes(key) || (reservedTables as readonly string[]).includes(key)) {
+    } else if ((laterComponents as readonly string[]).includes(key)) {
       warnings.push(notSupported(`[${key}]`))
     } else {
       warnings.push(`Unknown key ${key}; ignored`)
@@ -343,7 +403,8 @@ export function resolveTuiConfig(raw: Record<string, unknown> | undefined, sessi
     chain = { base: defaultPreset, layers: [] }
   }
   const { structure, sources } = seed(chain.base)
-  for (const layer of chain.layers) applyPresetLayer(structure, sources, warnings, layer)
+  const panes: PaneSettings = {}
+  for (const layer of chain.layers) applyPresetLayer(structure, panes, sources, warnings, layer)
   for (const component of componentNames) {
     if (file[component] !== undefined) applyComponent(structure, sources, warnings, component, file[component], "tui.toml", "")
   }
@@ -352,14 +413,23 @@ export function resolveTuiConfig(raw: Record<string, unknown> | undefined, sessi
     structure[component as typeof switchableComponents[number]].enabled = enabled
     sources[`${component}.enabled`] = "this session"
   }
-  return { preset, presetSource, chain: [...chain.layers.map((layer) => layer.name).reverse(), chain.base], structure, sources, warnings }
+  if (file.panes !== undefined) applyPanes(panes, file.panes, warnings, "")
+  const preferences = readDeclarativePreferences(file, warnings)
+  return { preferences, panes, preset, presetSource, chain: [...chain.layers.map((layer) => layer.name).reverse(), chain.base], structure, sources, warnings }
 }
 
-/** The commented template `/config init` writes: every preset and every v1 field with its default. */
+/** The commented template `/config init` writes: every preset and every component field with its default. */
 export function tuiConfigTemplate(): string {
   const presets = builtinPresetNames.map((name) => `#   ${name.padEnd(10)} ${presetDescriptions[name]}`).join("\n")
-  return `# hya TUI structure (docs/tui-config.md). The TUI only reads this file.
+  return `#:schema https://hya.ed-aisys.com/schema/v3/tui.json
+# hya TUI preferences and structure.
 version = ${tuiConfigVersion}
+
+# Interactive overrides in tui-state.json take precedence.
+# theme = "hya"
+# vim = false
+# notifications = true
+# permission_mode = "default"
 
 # Built-in presets:
 ${presets}
@@ -369,6 +439,12 @@ ${presets}
 # [presets.focus]
 # extends = "minimal"
 # statusline = { enabled = true, segments = ["model", "mode", "ctx"] }
+
+# [keys]
+# F6 = { command = "/layout focus left", scope = "workspace" }
+
+# [panes."hya/multi-agent#subagents"]
+# enabled = true
 
 # Top-level tables override the preset in effect.
 [startup]

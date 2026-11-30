@@ -14,7 +14,7 @@ Hya discovers Workflows automatically from three places (top wins when names mat
 2. **Your User folder:** `~/.config/hya/workflows/*.hya.md`
 3. **Installed & built-in Bundles:** such as the built-in `plan-impl-review` workflow shipped in `hya/workflow` or any `.hyabundle` you install.
 
-> Install `hya/workflow` with `hya bundle install hya/workflow -y` or install the official `default` profile. The bundle provides workflow discovery, DAG execution, durable replay, the `workflow` tool, `hya workflow`, and the TUI `/workflow` command. It exposes `GET /v2/bundles/hya%2Fworkflow/api/workflows`, `GET /v2/sessions/{id}/bundles/hya%2Fworkflow/state`, and `POST /v2/sessions/{id}/bundles/hya%2Fworkflow/command`.
+> **Official bundle (`hya/workflow`):** Install `hya/workflow` with `hya bundle install hya/workflow -y` or install the official `default` profile. Workflow discovery, DAG execution, durable event replay, the `workflow` tool, the v2 Bundle API endpoints (`GET /v2/bundles/hya%2Fworkflow/api/workflows`, `GET /v2/sessions/{id}/bundles/hya%2Fworkflow/state`, `POST /v2/sessions/{id}/bundles/hya%2Fworkflow/command`), the `hya workflow` command, and the TUI `/workflow` command are provided by the official ABI v2 native bundle `hya/workflow`. In `--bare` mode or when `hya/workflow` is disabled under `bundles.builtin.disable` in `config.toml`, none of these exist (`hya workflow` is an unknown command, exit `2`); core sessions are unaffected.
 
 ---
 

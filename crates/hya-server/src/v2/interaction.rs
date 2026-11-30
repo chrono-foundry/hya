@@ -98,9 +98,15 @@ async fn respond_interaction(
             };
             let applied = st
                 .permission_requests
-                .reply(session, &id, reply, None)
-                .await
-                .map_err(V2Error::from)?;
+                .reply(session, &id, reply, None, st.permissions_control.as_deref())
+                .await?;
+            if applied
+                && permission.allowed
+                && permission.persist
+                && st.permissions_control.is_some()
+            {
+                st.notify_catalog_updated();
+            }
             Ok(Json(pb::RespondInteractionResponse { applied }))
         }
         Some(Response::Question(question)) => {

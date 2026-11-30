@@ -193,6 +193,14 @@ export const modelCommands: CommandSpec[] = [
         await actions.refresh()
         return
       }
+      if (typeof client.listModels === "function") {
+        try {
+          const models = await client.listModels()
+          store.setProviderCatalog(store.state.providers, models)
+        } catch {
+          // Keep the cached catalog when offline or when a test stub fails.
+        }
+      }
       openModelPicker({ store, client, actions })
     },
   },

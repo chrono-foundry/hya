@@ -18,7 +18,7 @@ pub mod error;
 mod file_blob;
 mod handoff;
 mod materialize;
-mod paths;
+pub mod paths;
 mod permission;
 mod preferences;
 mod project;

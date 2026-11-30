@@ -5,6 +5,10 @@
 //! invocation to the bundle's driver or BundleApi endpoint. An api route with
 //! `database: true` runs against `--db`, through the server that owns it when
 //! one does; one with `database: read` only reads `--db`, without claiming it.
+//!
+//! Commands may mount at the top level (`parent: []`, the default) or under any
+//! existing namespace command (`parent: [session]`, `parent: [workflow]`, …)
+//! without shadowing built-in or other bundle commands or reserved flags.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,13 +16,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CliCommand {
-    /// `command` adds `hya <name>`; `prompt` claims `hya -p/--prompt` and adds
-    /// its arguments as top-level flags.
-    #[serde(default, skip_serializing_if = "CliCommandKind::is_command")]
-    pub kind: CliCommandKind,
-    /// Subcommand name (`kind: command` only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    /// Subcommand name (`[a-z][a-z0-9-]*`, max 64 chars, never `help`).
+    pub name: String,
+    /// Optional parent namespace path where this command mounts (e.g.
+    /// `["session"]` adds `hya session <name>`; empty mounts at `hya <name>`).
+    /// Only valid on top-level `cli:` entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent: Vec<String>,
     /// One-line help text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub about: String,
@@ -28,7 +32,7 @@ pub struct CliCommand {
     /// Route: this bundle's BundleApi endpoint of that id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
-    /// Arguments, in help order.
+    /// Arguments, in help order (leaf commands only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<CliArg>,
     /// How the `api` route uses `--db` (default: not at all, an in-memory
@@ -39,7 +43,8 @@ pub struct CliCommand {
     /// owning server, checked in order; the first set one exits 75.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routed_refuse: Vec<CliRoutedRefusal>,
-    /// Nested subcommands; a command with subcommands has no route itself.
+    /// Nested subcommands; a command with subcommands has no route or args of
+    /// its own (pure namespace).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subcommands: Vec<CliCommand>,
 }
@@ -95,23 +100,6 @@ impl From<CliDatabase> for DatabaseRepr {
             CliDatabase::Write => Self::Flag(true),
             CliDatabase::Read => Self::Mode(DatabaseMode::Read),
         }
-    }
-}
-
-/// What a [`CliCommand`] adds to the command line.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CliCommandKind {
-    /// `hya <name> …`.
-    #[default]
-    Command,
-    /// `hya -p <PROMPT> …`.
-    Prompt,
-}
-
-impl CliCommandKind {
-    fn is_command(&self) -> bool {
-        *self == Self::Command
     }
 }
 

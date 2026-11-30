@@ -8,6 +8,7 @@ mod config_minimal_edit;
 mod host_turns;
 mod installed_bundle_refresh;
 mod plugin_adapter;
+mod profiles;
 mod project_bundles;
 mod project_plugins;
 mod provider_control;

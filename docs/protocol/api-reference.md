@@ -286,7 +286,7 @@ Tool registry entries including hidden aliases.
 ### `Catalog.ListPermissionModes`
 
 Session permission modes accepted by `UpdateSession.permission_mode`:
-the built-in `manual` and `yolo`, then every bundle's
+`default`, `accept_edits`, `plan`, `dont_ask`, and `bypass`, then every bundle's
 `permission_modes:` as `<bundle-id>/<mode-id>` in the request's catalog
 scope: a session's own scope, else the directory's (its Project's
 bundles when it lies inside one), else the global view (installed and
@@ -522,6 +522,8 @@ first root is the primary root. Sessions belong to at most one Project.
 | `GetCurrentProject` | `GET /v2/projects/current` | `hya.v2.Project.GetCurrentProject` | `GetCurrentProjectRequest` | `ProjectInfo` |
 | `ResolveProject` | `GET /v2/projects/resolve` | `hya.v2.Project.ResolveProject` | `ResolveProjectRequest` | `ResolveProjectResponse` |
 | `EnsureProjectForPath` | `POST /v2/projects/ensure` | `hya.v2.Project.EnsureProjectForPath` | `EnsureProjectForPathRequest` | `EnsureProjectForPathResponse` |
+| `GetProjectTrust` | `GET /v2/projects/trust` | `hya.v2.Project.GetProjectTrust` | `GetProjectTrustRequest` | `GetProjectTrustResponse` |
+| `SetProjectTrust` | `PUT /v2/projects/trust` | `hya.v2.Project.SetProjectTrust` | `SetProjectTrustRequest` | `SetProjectTrustResponse` |
 | `CreateProject` | `POST /v2/projects` | `hya.v2.Project.CreateProject` | `CreateProjectRequest` | `ProjectInfo` |
 | `GetProject` | `GET /v2/projects/{project}` | `hya.v2.Project.GetProject` | `GetProjectRequest` | `ProjectInfo` |
 | `UpdateProject` | `PATCH /v2/projects/{project}` | `hya.v2.Project.UpdateProject` | `UpdateProjectRequest` | `ProjectInfo` |
@@ -558,7 +560,18 @@ component.
 The Project for a local working directory: the Project that contains
 `path` (as `ResolveProject`), else a new Project named after the last
 component of `path` whose only root is `path`. `created` tells which.
-`invalid_argument` as for `ResolveProject`.
+`invalid_argument` as for `ResolveProject`. A blocked path or Project
+root returns `project_untrusted` (403 / gRPC PermissionDenied).
+
+
+### `Project.GetProjectTrust`
+
+Inspect a directory's recorded trust and detected repository artifacts.
+
+
+### `Project.SetProjectTrust`
+
+Record a trust decision for a canonical directory.
 
 
 ### `Project.CreateProject`
@@ -1528,7 +1541,7 @@ One selectable session permission mode.
 
 | Field | Type | Description |
 |---|---|---|
-| `id` (1) | `string` | Mode id for `UpdateSession.permission_mode` (`manual`, `yolo`, or `<bundle-id>/<mode-id>`). |
+| `id` (1) | `string` | Built-in mode id or `<bundle-id>/<mode-id>` for `UpdateSession.permission_mode`. |
 | `title` (2) | `string` | Short human-readable name. |
 | `description` (3) | `string` | Longer description; empty when the bundle declares none. |
 | `source` (4) | `string` | `builtin` or the id of the bundle that declares the mode. |
@@ -2004,27 +2017,26 @@ Response to a question request.
 
 ### `SavedRule`
 
-A persisted permission decision: an "allow always" reply. Most saved rules
-are global (shared by every session and project) and reload into the
-permission plane when the server starts; an `ExternalDirectory` grant
-(ADR-0026) is scoped to one Project instead. Deleting a rule revokes it
-live.
+A persisted permission rule. Deleting it revokes it live.
 
 | Field | Type | Description |
 |---|---|---|
 | `id` (1) | `string` | Rule identifier. |
-| `permission` (2) | `RulePermission` | Effect of the rule; always RULE_PERMISSION_ALLOW for saved grants. |
+| `permission` (2) | `RulePermission` | Effect of the rule. |
 | `tool` (3) | `string` | Tool the rule matches: the exact tool or MCP tool name for a tool grant, `bash` for a command grant, or the action name (`read`, `edit`, `webfetch`, ...) for an action-wide grant. |
 | `pattern` (4) | `string` | Pattern the rule matches: the exact command for a `bash` grant, `*` for an action-wide grant, empty for an exact tool grant. |
 | `time_created` (5) | `google.protobuf.Timestamp` | When the rule was saved; absent for rules saved before creation times were recorded. |
-| `project_id` (6) | `string` | Project the rule is scoped to, or the literal `"global"` for a rule that applies to every session and project (ADR-0026's `GLOBAL_PROJECT`; every pre-ADR-0026 row is global). |
+| `project_id` (6) | `string` | Legacy Project ID for a SQLite grant, or `"global"` for a global rule. Project-scoped TOML rules use project_path. |
+| `rule` (7) | `optional string` | Exact Claude Code rule text in permissions.toml. |
+| `bucket` (8) | `optional string` | One of allow, ask, or deny. |
+| `project_path` (9) | `optional string` | Canonical directory for a project-scoped rule, absent for global rules. |
 
 ### `ListSavedRulesRequest`
 
 
 | Field | Type | Description |
 |---|---|---|
-| `directory` (1) | `string` | Accepted for symmetry and ignored: this lists rules of every Project (and global rules) regardless of directory; see `SavedRule.project_id`. |
+| `directory` (1) | `string` | Accepted for symmetry and ignored. Rules from every scope are listed. |
 | `page` (2) | `PageRequest` | Standard pagination controls. |
 
 ### `ListSavedRulesResponse`
@@ -2040,7 +2052,7 @@ live.
 
 | Field | Type | Description |
 |---|---|---|
-| `directory` (1) | `string` | Accepted for symmetry and ignored: a rule id is unique across every Project (and global rules); see `SavedRule.project_id`. |
+| `directory` (1) | `string` | Accepted for symmetry and ignored: a rule id is unique across every Project and the global scope. |
 | `rule` (2) | `string` | Rule identifier to delete. |
 
 ### `IngestLogRequest`
@@ -2630,6 +2642,38 @@ One changed file.
 | `applied` (1) | `bool` | Whether the patch applied cleanly. |
 | `summary` (2) | `string` | Human-readable summary of the applied hunks. |
 
+### `GetProjectTrustRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `string` | Absolute directory on the backend. |
+
+### `GetProjectTrustResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `canonical_path` (1) | `string` |  |
+| `trust` (2) | `string` | Empty when undecided (omitted in JSON). Otherwise none, limited, or all. |
+| `detected_artifacts` (3) | `repeated string` |  |
+
+### `SetProjectTrustRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `string` |  |
+| `trust` (2) | `string` | One of none, limited, or all. |
+
+### `SetProjectTrustResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `canonical_path` (1) | `string` |  |
+| `trust` (2) | `string` |  |
+
 ### `PtySession`
 
 State snapshot of one PTY session.
@@ -2839,7 +2883,7 @@ Projection summary of one session.
 | `time_updated` (9) | `google.protobuf.Timestamp` | When the session projection last changed. |
 | `last_seq` (10) | `uint64` | Highest event sequence number recorded for this session. |
 | `busy` (11) | `bool` | Whether a run currently owns the session's admission slot (derived from the process run registry, not the durable log). |
-| `permission_mode` (12) | `string` | Effective permission mode of the session tree: `manual`, `yolo`, or `<bundle-id>/<mode-id>`. Recorded on the root session (children report the root's mode); the process default (`yolo` under `--yolo` or `permission.model: danger`, else `manual`) when none was set. |
+| `permission_mode` (12) | `string` | Effective permission mode of the session tree. See ListPermissionModes. The mode is recorded on the root session and inherited by its children. Older sessions can report the compatibility IDs `manual` and `yolo`. |
 | `extensions` (13) | `google.protobuf.Struct` | Per-bundle extension state folded from `Event::Extension` events, keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`). |
 | `usage` (14) | `TokenUsage` | Billed usage of the session: every provider call made for it (turn rounds plus title/summarizer side calls), summed. Never decreases (compaction, revert, and deletion keep billed usage). Unset when none. |
 | `forked_from` (15) | `ForkSource` | Source of a forked session; unset for sessions that are not forks. |
@@ -2947,7 +2991,7 @@ components.
 | `model` (3) | `optional string` | New model reference string when set. |
 | `agent` (4) | `optional string` | New agent name when set. |
 | `background` (5) | `optional bool` | New background flag when set. |
-| `permission_mode` (6) | `optional string` | New permission mode for the whole session tree when set: `manual`, `yolo`, or a `<bundle-id>/<mode-id>` listed by `ListPermissionModes`. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `yolo` also allows (once) every pending permission ask of the tree. |
+| `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the compatibility IDs `manual` and `yolo`. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `yolo` also allows (once) every pending permission ask of the tree. |
 | `archived` (7) | `optional bool` | Archive (`true`) or unarchive (`false`) a root session when set. Idempotent: archiving an archived session keeps its first `archived_at`. Archiving a subagent child session is `invalid_argument`; unarchiving one is a no-op. Archiving does not cancel a running turn. A new prompt, command, or shell turn unarchives the session implicitly. |
 
 ### `DeleteSessionRequest`

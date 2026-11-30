@@ -8,10 +8,12 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub(crate) enum AgentCommand {
-    /// List the catalog's selectable agents (compiled-in and installed bundle
-    /// agents). On-disk `.hya/`/`.claude/` agent files and config-declared
-    /// agents are not part of that catalog.
-    List,
+    /// List selectable agents from the active catalog.
+    List {
+        /// Emit agent list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub(crate) async fn run(
@@ -21,11 +23,38 @@ pub(crate) async fn run(
     pure: bool,
 ) -> anyhow::Result<()> {
     match command {
-        AgentCommand::List => list(bare, bundles, pure).await,
+        AgentCommand::List { json } => list(bare, bundles, pure, json).await,
     }
 }
 
-async fn list(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Result<()> {
+async fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Result<()> {
+    if json {
+        let catalog =
+            hya_app::installed_agent_catalog(&hya_app::builtin_selection_for(bare, bundles)?, pure)
+                .await?;
+        let mut ordinary = catalog.selectable();
+        if pure {
+            ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+        }
+        ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
+        let rows: Vec<serde_json::Value> = ordinary
+            .iter()
+            .map(|agent| {
+                serde_json::json!({
+                    "id": agent.stable_id,
+                    "mode": agent.selector_mode(),
+                    "origin": match agent.origin {
+                        hya_engine::AgentOrigin::Builtin => "builtin",
+                        hya_engine::AgentOrigin::Bundle { .. } => "bundle",
+                    },
+                    "description": agent.description,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
     let text = list_text(bare, bundles, pure).await?;
     let mut out = std::io::stdout().lock();
     if let Err(error) = out.write_all(text.as_bytes()) {
@@ -45,8 +74,10 @@ async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Res
         hya_app::installed_agent_catalog(&hya_app::builtin_selection_for(bare, bundles)?, pure)
             .await?;
     let mut ordinary = catalog.selectable();
+    if pure {
+        ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+    }
     ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
-
     let mut text = String::new();
     for agent in ordinary {
         text.push_str(agent.stable_id);
@@ -71,7 +102,6 @@ async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Res
 mod tests {
     use super::*;
 
-    /// Parse top-level agent name lines (`name (mode)`), ignoring indented body.
     fn listed_agent_names(text: &str) -> Vec<String> {
         text.lines()
             .filter(|line| !line.starts_with(char::is_whitespace))

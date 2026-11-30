@@ -61,7 +61,7 @@ export interface ReconnectorOptions {
   /** Only find the database's running server, never start one (src/launch.ts `findRunningServer`). */
   find?(): Promise<ServerSwitch | undefined>
   /** Move the client to `next` and reload what it shows. */
-  switchTo(next: ServerSwitch): Promise<void>
+  switchTo(next: ServerSwitch): Promise<boolean | void>
   status(text: string): void
   /** The TUI entered (`true`) or left (`false`) the stopped state. */
   onStopped?(stopped: boolean): void
@@ -107,6 +107,7 @@ export function createReconnector({
   let restartingGeneration: string | undefined
   /** Stopped on purpose: never start a server until `/reconnect`. */
   let stopped = false
+  let attachmentRejected = false
   /** `/reconnect` interrupts a restart wait. */
   let interrupted = false
 
@@ -124,12 +125,24 @@ export function createReconnector({
     return true
   }
 
+  function sameServer(next: ServerSwitch, currentUrl: string): boolean {
+    const currentGeneration = generation?.()
+    return !attachmentRejected && !next.started && bare(next.url) === bare(currentUrl)
+      && (!currentGeneration || !next.generation || next.generation === currentGeneration)
+  }
+
+  async function switchBackend(next: ServerSwitch): Promise<boolean> {
+    attachmentRejected = await switchTo(next) === false
+    return !attachmentRejected
+  }
+
   /** Attach to a server found without starting one. */
-  async function attach(next: ServerSwitch): Promise<void> {
-    await switchTo(next)
+  async function attach(next: ServerSwitch): Promise<boolean> {
+    if (!await switchBackend(next)) return false
     told = undefined
     setStopped(false)
     status(switchNotice({ ...next, started: false }))
+    return true
   }
 
   /** `restart`: wait for a different generation; stopped when none comes. */
@@ -139,8 +152,7 @@ export function createReconnector({
     while (!interrupted) {
       const next = await find?.().catch(() => undefined)
       if (next && (!oldGeneration || (next.generation !== undefined && next.generation !== oldGeneration))) {
-        await attach(next)
-        onRestarted?.(next)
+        if (await attach(next)) onRestarted?.(next)
         return
       }
       if (now() >= deadline) break
@@ -180,14 +192,13 @@ export function createReconnector({
       return
     }
     // The same server answered after all (slow, not gone): its streams recover by themselves.
-    if (bare(next.url) === bare(lost) && !next.started) return
-    await switchTo(next)
+    if (sameServer(next, lost)) return
+    if (!await switchBackend(next)) return
     status(switchNotice(next))
   }
 
   /** `/reconnect`: find or start the database's server now. */
   async function runNow(): Promise<void> {
-    const wasStopped = stopped
     status("Reconnecting…")
     let next: ServerSwitch
     try {
@@ -198,11 +209,11 @@ export function createReconnector({
       return
     }
     told = undefined
-    if (!wasStopped && !next.started && bare(next.url) === bare(url())) {
+    if (!stopped && sameServer(next, url())) {
       status(`Connected · pid ${next.pid}`)
       return
     }
-    await switchTo(next)
+    if (!await switchBackend(next)) return
     setStopped(false)
     status(switchNotice(next))
   }
@@ -235,6 +246,7 @@ export function createReconnector({
     /** Forget a stop reason and leave the stopped state (the TUI moved to another server by itself: `/disconnect-remote`). */
     reset(): void {
       told = undefined
+      attachmentRejected = false
       setStopped(false)
     },
     /** A check or switch is in progress. */

@@ -11,6 +11,7 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+hya-paths.workspace = true
 hya-bundle = { workspace = true }
 hya-core = { workspace = true }
 hya-proto = { workspace = true }

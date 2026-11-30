@@ -403,6 +403,6 @@ IFS=$old_ifs
 if [ "$on_path" -eq 0 ]; then
   say "Add $prefix/bin to PATH, for example: export PATH=\"$prefix/bin:\$PATH\""
 fi
-if "$prefix/bin/hya" serve status >/dev/null 2>&1; then
-  say "The running hya backend keeps its old version until you run: hya serve restart"
+if "$prefix/bin/hya" server status >/dev/null 2>&1; then
+  say "The running hya backend keeps its old version until you run: hya server restart"
 fi

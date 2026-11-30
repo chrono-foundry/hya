@@ -4,10 +4,10 @@
  * sets. The switch is `UpdateSession` with `{permissionMode}`; the reply's
  * `permissionMode` becomes the shown mode, a muted notice is added to the
  * transcript, and the pending interactions are re-listed at once (switching
- * to `yolo` makes the backend allow the tree's waiting asks, so their prompts
+ * to `bypass` makes the backend allow the tree's waiting asks, so their prompts
  * close without waiting for the `interactionResolved` frames).
  *
- * Switching to `yolo` shows a one-line confirmation the first time in this
+ * Switching to `bypass` shows a one-line confirmation the first time in this
  * TUI process (state/modes.ts `requestMode`). With no session open, the
  * choice is remembered (`pendingMode`) and applied right after the next
  * session is created (`applyPending`, called by the controller's
@@ -15,7 +15,7 @@
  */
 import type { HyaClient } from "../client"
 import type { KeyLike } from "../keys/bindings"
-import { confirmKey, effectiveMode, manualMode, modeCycle, modeDisplay, nextMode, requestMode } from "../state/modes"
+import { canonicalMode, confirmKey, effectiveMode, defaultMode, modeCycle, modeDisplay, nextMode, requestMode } from "../state/modes"
 import type { AppStore } from "../state/store"
 
 export interface ModeSwitcherOptions {
@@ -28,8 +28,8 @@ export interface ModeSwitcherOptions {
 }
 
 export function createModeSwitcher({ store, client, preferredMode, saveMode }: ModeSwitcherOptions) {
-  /** The user confirmed yolo once in this process: later switches to it do not ask again. */
-  let yoloConfirmed = false
+  /** The user confirmed bypass once in this process: later switches to it do not ask again. */
+  let bypassConfirmed = false
   let pending: Promise<void> = Promise.resolve()
   let rememberedMode = preferredMode
   if (rememberedMode && !store.state.selected) store.setPendingMode(rememberedMode)
@@ -45,7 +45,7 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: M
     return undefined
   }
 
-  /** The mode in effect for the open session, else the one chosen for the next session, else manual. */
+  /** The mode in effect for the open session, else the one chosen for the next session, else default. */
   function current(): string {
     return effectiveMode(store.state)
   }
@@ -70,17 +70,17 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: M
       store.setStatus(saveError
         ? `Permission mode → ${label(applied)} · default could not be saved: ${saveError}`
         : `Permission mode → ${label(applied)} · /permissions lists`)
-      // Asks the switch resolved (yolo allows them once) close now, not at the next frame.
+      // Asks the switch resolved (bypass allows them once) close now, not at the next frame.
       store.setInteractions(await client.listInteractions())
     } catch (error) {
       store.setStatus(`Permission mode failed: ${String(error)}`)
     }
   }
 
-  /** Switch to `mode`; yolo asks first unless it was confirmed before (or `confirmed`). */
+  /** Switch to `mode`; bypass asks first unless it was confirmed before (or `confirmed`). */
   function request(mode: string, options: { confirmed?: boolean } = {}): Promise<void> {
-    if (options.confirmed) yoloConfirmed = true
-    const decision = requestMode(mode, current(), yoloConfirmed)
+    if (options.confirmed) bypassConfirmed = true
+    const decision = requestMode(mode, current(), bypassConfirmed)
     store.setModeConfirm(undefined)
     if (decision.type === "same") {
       const saveError = store.state.selected ? remember(mode) : undefined
@@ -97,13 +97,13 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: M
     return pending
   }
 
-  /** Shift+Tab: the next mode of manual → yolo → bundle modes → manual. */
+  /** Shift+Tab: cycle through the advertised modes. */
   function cycle(): void {
     void request(nextMode(current(), modeCycle(store.state.permissionModes)))
   }
 
   /**
-   * A key while the yolo confirmation shows. Returns true when the key was
+   * A key while the bypass confirmation shows. Returns true when the key was
    * used (Enter, Esc, Shift+Tab); any other key cancels the confirmation and
    * returns false so it reaches the input.
    */
@@ -114,7 +114,7 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: M
     store.setModeConfirm(undefined)
     switch (outcome.type) {
       case "confirm":
-        yoloConfirmed = true
+        bypassConfirmed = true
         pending = apply(confirm.target)
         return true
       case "advance":
@@ -134,7 +134,7 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: M
     const mode = store.state.pendingMode ?? rememberedMode
     if (!mode || !store.state.selected) return
     store.setPendingMode(undefined)
-    if (mode === (store.state.selected.permissionMode || manualMode)) {
+    if (canonicalMode(mode) === canonicalMode(store.state.selected.permissionMode || defaultMode)) {
       const saveError = remember(mode)
       if (saveError) store.setStatus(`Permission mode ${label(mode)} · default could not be saved: ${saveError}`)
       return
@@ -143,6 +143,10 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: M
   }
 
   return {
+    setPreferredMode(mode: string | undefined) {
+      rememberedMode = mode
+      if (!store.state.selected) store.setPendingMode(mode)
+    },
     current,
     cycle,
     request,

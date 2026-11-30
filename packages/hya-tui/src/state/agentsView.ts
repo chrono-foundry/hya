@@ -53,7 +53,7 @@ export interface AgentsViewKeyRow {
 export const agentsViewKeyRows: readonly AgentsViewKeyRow[] = [
   { keys: "Up / Down", description: "Move the highlight over agents (divider rules are skipped)", hint: "↑↓ move" },
   { keys: "Enter", description: "Select this primary agent for the session", hint: "Enter select" },
-  { keys: "m", description: "Pick the agent's default model (saved to config.yaml for a pinned agent)", hint: "m model" },
+  { keys: "m", description: "Pick the agent's default model (saved to config.toml for a pinned agent)", hint: "m model" },
   { keys: "t", description: "Pick the agent's default thinking effort (default clears it)", hint: "t effort" },
   { keys: "c", description: "Clear the agent's remembered model", hint: "c clear" },
   { keys: "r", description: "Refresh the list", hint: "r refresh" },

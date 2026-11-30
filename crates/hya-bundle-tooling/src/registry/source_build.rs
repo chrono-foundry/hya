@@ -651,31 +651,14 @@ impl<'a> SdkSource<'a> {
                         return Err(error).with_context(|| format!("read {}", cached.display()));
                     }
                 };
-                let sha = check_sdk_digest(&bytes, archive_sha, "archive")?;
-                if registry.is_official()
-                    && registry.is_https()
-                    && archive_sha.is_none()
-                    && lock_sha.is_none()
-                {
-                    let proof_url = super::client::sigstore_sidecar(&url);
-                    let proof = registry
-                        .bytes(&proof_url, 8 * 1024 * 1024)
-                        .await?
-                        .with_context(|| {
-                            format!(
-                                "official ABI SDK requires a checksum or signature at {proof_url}"
-                            )
-                        })?;
-                    verify_artifact_bundle(
-                        sha,
-                        std::str::from_utf8(&proof)?,
-                        &load_bundle_trusted_root()?,
-                        &OfficialPolicy::new(
-                            ["https://github.com/chrono-foundry/hya"],
-                            "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
-                        ),
-                    )?;
-                }
+                verify_registry_sdk(
+                    registry,
+                    &url,
+                    &bytes,
+                    archive_sha,
+                    |proof_url| async move { registry.bytes(&proof_url, 8 * 1024 * 1024).await },
+                )
+                .await?;
                 fs::create_dir(&sdk)?;
                 extract_sdk(&bytes, &sdk)?;
                 validate_sdk(&sdk, options)?;
@@ -712,11 +695,91 @@ fn check_sdk_digest(
     Ok(actual)
 }
 
+const MAX_SDK_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SDK_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SDK_ENTRIES: usize = 10_000;
+
+async fn verify_registry_sdk<F, Fut>(
+    registry: &RegistryClient,
+    url: &Url,
+    bytes: &[u8],
+    archive_sha: Option<[u8; 32]>,
+    fetch_proof: F,
+) -> anyhow::Result<[u8; 32]>
+where
+    F: FnOnce(Url) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>>,
+{
+    let sha = check_sdk_digest(bytes, archive_sha, "archive")?;
+    if registry.is_official() && registry.is_https() {
+        let proof_url = super::client::sigstore_sidecar(url);
+        let proof = fetch_proof(proof_url.clone()).await?.with_context(|| {
+            format!("official ABI SDK requires a Sigstore signature at {proof_url}")
+        })?;
+        verify_artifact_bundle(
+            sha,
+            std::str::from_utf8(&proof)?,
+            &load_bundle_trusted_root()?,
+            &OfficialPolicy::new(
+                ["https://github.com/chrono-foundry/hya"],
+                "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
+            ),
+        )?;
+    }
+    Ok(sha)
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::other(
+                "decompressed ABI SDK exceeds size limit",
+            ));
+        }
+        Ok(n)
+    }
+}
+
 fn extract_sdk(bytes: &[u8], to: &Path) -> anyhow::Result<()> {
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(bytes)));
+    extract_sdk_with_limits(
+        bytes,
+        to,
+        MAX_SDK_DECOMPRESSED_BYTES,
+        MAX_SDK_EXTRACTED_BYTES,
+        MAX_SDK_ENTRIES,
+    )
+}
+
+fn extract_sdk_with_limits(
+    bytes: &[u8],
+    to: &Path,
+    max_decompressed_bytes: u64,
+    max_extracted_bytes: u64,
+    max_entries: usize,
+) -> anyhow::Result<()> {
+    let reader = BoundedReader {
+        inner: flate2::read::GzDecoder::new(Cursor::new(bytes)),
+        read: 0,
+        limit: max_decompressed_bytes,
+    };
+    let mut archive = tar::Archive::new(reader);
     let mut size = 0u64;
+    let mut entries = 0usize;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        entries = entries.saturating_add(1);
+        ensure!(
+            entries <= max_entries,
+            "ABI SDK archive exceeds maximum entry count ({max_entries})"
+        );
         ensure!(
             entry
                 .path()?
@@ -731,7 +794,7 @@ fn extract_sdk(bytes: &[u8], to: &Path) -> anyhow::Result<()> {
         );
         size = size.saturating_add(entry.size());
         ensure!(
-            size <= 256 * 1024 * 1024,
+            size <= max_extracted_bytes,
             "extracted ABI SDK exceeds size limit"
         );
         ensure!(
@@ -862,5 +925,104 @@ mod tests {
                     .contains(&format!("ABI SDK {name} checksum mismatch"))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn official_https_sdk_requires_sigstore_even_with_unsigned_checksum() {
+        let official = RegistryClient::new(RegistryEntry {
+            name: "official".into(),
+            url: "https://example.org/official".into(),
+        })
+        .unwrap();
+        let community = RegistryClient::new(RegistryEntry {
+            name: "community".into(),
+            url: "https://example.org/community".into(),
+        })
+        .unwrap();
+        let url = Url::parse("https://example.org/hya-abi-sdk-test.tar.gz").unwrap();
+        let bytes = b"sdk-archive-bytes";
+        let sha: [u8; 32] = Sha256::digest(bytes).into();
+
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(None::<Url>));
+        let requested_clone = std::sync::Arc::clone(&requested);
+        let err = verify_registry_sdk(&official, &url, bytes, Some(sha), move |proof_url| {
+            *requested_clone.lock().unwrap() = Some(proof_url);
+            async { Ok(None) }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("official ABI SDK requires a Sigstore signature"),
+            "{err}"
+        );
+        assert_eq!(
+            requested.lock().unwrap().as_ref().map(Url::as_str),
+            Some("https://example.org/hya-abi-sdk-test.tar.gz.sigstore.json")
+        );
+
+        let verified = verify_registry_sdk(&community, &url, bytes, Some(sha), |_| async {
+            panic!("community registry should not fetch official Sigstore proof")
+        })
+        .await
+        .unwrap();
+        assert_eq!(verified, sha);
+    }
+
+    #[test]
+    fn extract_sdk_rejects_excessive_entries_and_decompressed_size() {
+        fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            for (name, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, *name, Cursor::new(*data))
+                    .unwrap();
+            }
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap()
+        }
+
+        let valid = build_tar_gz(&[("ok.txt", b"hello")]);
+        let ok_dir = tempfile::tempdir().unwrap();
+        extract_sdk(&valid, ok_dir.path()).unwrap();
+        assert_eq!(fs::read(ok_dir.path().join("ok.txt")).unwrap(), b"hello");
+
+        let too_many_dir = tempfile::tempdir().unwrap();
+        let entry_names: Vec<String> = (0..=MAX_SDK_ENTRIES).map(|i| format!("f{i}.txt")).collect();
+        let many_refs: Vec<(&str, &[u8])> = entry_names
+            .iter()
+            .map(|name| (name.as_str(), b"".as_slice()))
+            .collect();
+        let many_archive = build_tar_gz(&many_refs);
+        let err = extract_sdk(&many_archive, too_many_dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum entry count"),
+            "expected entry cap rejection, got: {err}"
+        );
+
+        let large_payload = vec![0u8; 8192];
+        let large_archive = build_tar_gz(&[("big.bin", &large_payload)]);
+        let decomp_dir = tempfile::tempdir().unwrap();
+        let err = extract_sdk_with_limits(&large_archive, decomp_dir.path(), 4096, 65536, 100)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("decompressed ABI SDK exceeds size limit"),
+            "expected decompressed cap rejection, got: {err:#}"
+        );
+
+        let extracted_dir = tempfile::tempdir().unwrap();
+        let err = extract_sdk_with_limits(&large_archive, extracted_dir.path(), 65536, 4096, 100)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("extracted ABI SDK exceeds size limit"),
+            "expected extracted cap rejection, got: {err}"
+        );
     }
 }

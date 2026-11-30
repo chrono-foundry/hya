@@ -28,7 +28,7 @@ For a quick authoring walkthrough, see **[Creating Bundles (`.hyabundle`)](bundl
 ### 1.2 Core Invariants
 
 1. **Declaration separated from implementation:** Regardless of runtime (`js`, `native`, or `static`), every exported tool, hook, MCP server, agent, skill, and slash command is declared via standardized descriptor files. Hya can statically validate schemas, index catalogs, display permission postures, register MCP endpoints, and clamp agent tool views without spawning a process or loading a dynamic library.
-2. **Minimal `hya --bare` bootability:** `hya --bare`, `hya serve --bare`, and `hya exec --bare` run without installed or project bundles and must always boot and run with the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`). Installed bundles add their capabilities on top of that set (`bundles.builtin` in `config.yaml`; prerequisites in `requires:`).
+2. **Minimal `hya --bare` bootability:** `hya --bare`, `hya server run --bare`, and `hya exec --bare` run without installed or project bundles and must always boot and run with the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`). Installed bundles add their capabilities on top of that set, and any subset works (`bundles.builtin` in `config.toml`; prerequisites in `requires:`).
 3. **Packaged artifact separated from source tree:** Source directories may hold tests (`*.test.ts`), Rust source trees (`native/src/`), and READMEs. Packaging into `.hyabundle` includes only the declared closure and target runtime artifacts (JS entrypoints or compiled platform dynamic libraries), ensuring compact, deterministic, and optionally closed-source distribution.
 4. **Portable, independent CI:** Bundle verification does not depend on Hya's main workspace test suite, `hya-e2e`, or TUI suites. The official extras and examples are packaged from the [Hya bundles repository](https://github.com/chrono-foundry/hya-bundles).
 
@@ -45,7 +45,10 @@ lists the profile's features.
 
 Publish each bundle with its own SemVer identity. Users install packages
 from a registry or a local archive. The [registry protocol](registry-protocol.md)
-defines artifact selection and trust verification.
+and [ADR-0043](../adr/0043-bundle-distribution-registry-and-sigstore-trust.md)
+define artifact selection and Sigstore trust verification.
+
+---
 
 ## 3. Source Directory Layout & Manifest Schema
 
@@ -57,7 +60,7 @@ All subdirectories are optional; include only the capabilities your bundle provi
 <bundle-name>/
 ├── bundle.yaml                 # Required manifest (or bundle.hya.md for single-agent bundles; mutually exclusive)
 ├── README.md                   # Optional human documentation (not required in runtime closure)
-├── config.example.yml          # Optional user config.yml template (never embed secrets)
+├── config.example.yml          # Optional example settings in YAML (never embed secrets)
 ├── tools/                      # Tool descriptor files (*.json / *.yaml)
 │   └── <tool-id>.json
 ├── hooks/                      # Hook descriptor files (*.json / *.yaml)
@@ -192,7 +195,7 @@ Hya v2 accepts **`schema_version: 2` manifests exclusively** ([ADR-0039](../adr/
 
 #### CLI commands (`cli:`)
 
-A bundle can add commands to the `hya` command line ([ADR-0040](../adr/0040-context-kernel-is-the-only-core.md)). When the bundle is enabled, `hya --help` lists them and `hya <name> …` runs them; when it is disabled (or with `--bare` for built-in bundles, or `--pure` for user-installed bundles) they do not exist. An enabled user-installed bundle with the same ID as a non-preset first-party bundle (or declaring `overrides:` / the same namespace) shadows that first-party bundle across CLI, runtime, and providers—even if the replacement omits `cli:`, the shadowed first-party CLI entry is suppressed. Each command routes to one of the bundle's own extension points:
+A bundle can add commands to the `hya` command line at **arbitrary positions** — either at the top level or mounted under any existing namespace command via `parent: [...]` ([ADR-0040](../adr/0040-context-kernel-is-the-only-core.md)). When the bundle is enabled, `hya --help` (or the parent namespace's `--help`) lists them prefixed with **`[from: <vendor/name>]`**, and `hya [parent...] <name> …` runs them; when it is disabled (or with `--bare` for built-in bundles, or `--pure` for user-installed bundles) they do not exist. An enabled user-installed bundle with the same ID as a non-preset first-party bundle (or declaring `overrides:` / the same namespace) shadows that first-party bundle across CLI, runtime, and providers—even if the replacement omits `cli:`, the shadowed first-party CLI entry is suppressed. Each command routes to one of the bundle's own extension points:
 
 - `driver: <name>` runs the bundle's native driver `<bundle-id>:<name>` in a headless in-memory session. The driver receives the parsed arguments as `DriverRequest::args` and returns a `DriverReport` (`stdout`, `stderr`, `exit_code`), which `hya` prints and exits with. Only `runtime.kind: native` bundles have drivers.
 - `api: <endpoint-id>` calls one of the bundle's BundleApi endpoints with the JSON body `{"args": {…}, "cwd": "<absolute working directory of the caller>"}`; the reply body must be `{"stdout": …, "stderr": …, "exit_code": …}`, which `hya` prints (stdout, then stderr) and exits with when `exit_code` is nonzero. A failure the bundle detects is such a reply (for example `stderr: "Error: <message>\n"`, `exit_code: 1`); a missing endpoint, a non-2xx status, or a body of another shape is reported by `hya` itself (`Error: …`, exit 1). A Session-scope endpoint runs for a new session in the caller's directory; a Global endpoint gets no session. This works for JS (`apis:`) and native (`NativeBundleApiHandler`) bundles alike.
@@ -202,9 +205,9 @@ By default an `api` route runs on a headless in-memory store. With `database: tr
 - When no live server holds the database, `hya` claims it, runs the call in process, and drains the store on exit. A command with a `value: session` argument given claims strictly; without one, an open timeout or storage fault falls back to an in-memory store, as `hya exec` does.
 - When a server owns the database, the call goes to it over `/v2` (`/v2/sessions/{session}/bundles/{bundle}/…` or `/v2/bundles/{bundle}/api/…`) with no client request timeout, so a long call is not cut off; permission asks and questions of the call's session tree are rejected while it runs. A Session-scope endpoint without a session argument gets a new session on the server (with `--model`/`--effort`).
 - A `value: session` argument names an existing Session: a Session-scope endpoint runs for it instead of a new one (``Error: <command> Session `<id>` was not found`` when it does not exist). It stays in `args` as the typed string.
-- `routed_refuse` lists what the owning server cannot take, in order. When the call would be routed and an entry's `arg` is given (a flag set, a string or integer present, a list non-empty) or its global `flag` (`pure`, `yolo`) is set, `hya` prints ``hya <command>: database <db> is in use by hya server pid <pid> at <url>, and <reason>; stop it (`hya serve stop --db <db>`) or pass another --db`` and exits 75 before creating any session. In process the entries do not apply.
+- `routed_refuse` lists what the owning server cannot take, in order. When the call would be routed and an entry's `arg` is given (a flag set, a string or integer present, a list non-empty) or its global `flag` (`pure`, `yolo`) is set, `hya` prints ``hya <command>: database <db> is in use by hya server pid <pid> at <url>, and <reason>; stop it (`hya server stop --db <db>`) or pass another --db`` and exits 75 before creating any session. In process the entries do not apply.
 
-With `database: read` the route only reads `--db`: `hya` never claims it or goes through its server, so the command works while either holds it. When `--db` names an existing file, `hya` opens it read-only to find the Project of the working directory (defaulting to the working directory alone). For native ABI v2 bundles, `hya` invokes the bundle's Global `NativeBundleApiHandler` directly with a lightweight read-only `HostCatalogReader`—starting zero `SessionEngine`, `NativeService`, provider `cdylib`, or `code-mode` subprocesses—while honoring `config.yaml` `bundles.builtin` and writing no config file. A Global endpoint sees the Project's roots through `resolve_scope_catalog(None, Some(cwd))`, whose `diagnostics` list the installed bundles that could not be read (`installed bundle <id>: <error>`) and the project bundles that failed to load (`project bundle <dir>: <error>`). `hya workflow list|info` (`hya/workflow`) prints them as `warning:` lines.
+With `database: read` the route only reads `--db`: `hya` never claims it or goes through its server, so the command works while either holds it. When `--db` names an existing file, `hya` opens it read-only to find the Project of the working directory (defaulting to the working directory alone). For native ABI v2 bundles, `hya` invokes the bundle's Global `NativeBundleApiHandler` directly with a lightweight read-only `HostCatalogReader`—starting zero `SessionEngine`, `NativeService`, provider `cdylib`, or `code-mode` subprocesses—while honoring `config.toml` `bundles.builtin` and writing no config file. A Global endpoint sees the Project's roots through `resolve_scope_catalog(None, Some(cwd))`, whose `diagnostics` list the installed bundles that could not be read (`installed bundle <id>: <error>`) and the project bundles that failed to load (`project bundle <dir>: <error>`). `hya workflow list|info` (`hya/workflow`) prints them as `warning:` lines.
 
 ```yaml
 cli:
@@ -219,13 +222,18 @@ cli:
         routed_refuse:
           - { arg: revision, reason: "`notes show --revision` cannot be sent to it" }
           - { flag: yolo, reason: "--yolo cannot apply to it" }
+  - parent: [session]           # mounts `hya session summarize` under core `session` namespace
+    name: summarize
+    about: Summarize a persisted session.
+    api: summarize
+    database: read
 ```
 
-`kind: prompt` instead claims `hya -p/--prompt <PROMPT>` and adds its arguments as top-level flags that require `-p/--prompt`; the driver receives the prompt as `args.prompt`. At most one enabled bundle may claim `-p`; without one (or under `--bare --pure`), `hya -p` runs one headless turn.
+Every bundle CLI command displays **`[from: <vendor/name>]`** at the beginning of its `--help` description (both in its parent command's subcommand listing and in its own `--help` header), so users can always distinguish bundle-provided commands from core `hya` commands.
 
 ```yaml
 cli:
-  - name: echo                  # hya echo …   ([a-z][a-z0-9-]*, not a core command)
+  - name: echo                  # hya echo …   ([a-z][a-z0-9-]*, never shadows core commands)
     about: Print text through the bundle's driver.
     driver: echo                # or `api: <endpoint-id>`
     args:
@@ -240,27 +248,31 @@ cli:
       - { id: loud, long: loud, value: flag, conflicts_with: [quiet] }
       - { id: quiet, long: quiet, value: flag }
       - { id: tag, long: tag, value: list, aliases: [label], value_name: TAG }
-  - name: group                 # a command with subcommands has no route itself
+  - name: group                 # a pure namespace command has no route or `args`
     subcommands:
       - { name: list, api: list }
-  - kind: prompt                # claims `hya -p`
-    driver: goal
-    args:
-      - { id: max_iterations, long: max-iterations, value: integer, default: "6" }
+  - parent: [session]           # arbitrary-position mounting under an existing namespace
+    name: export-md
+    about: Export a session transcript to Markdown.
+    api: export_md
+    database: read
 ```
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `kind` | `command` (default) \| `prompt` | Adds `hya <name>`, or claims `hya -p`. |
-| `name` | string | Subcommand name (`kind: command` only). |
-| `about` | string | Help text. |
+| `parent` | list of string (optional, top-level only) | Existing namespace command path to mount under (e.g. `[session]` mounts `hya session <name>`, `[group]` mounts under another bundle's namespace). Omit or leave empty to mount at the top level (`hya <name>`). |
+| `name` | string (required) | Subcommand name (`[a-z][a-z0-9-]*`, never `help`). |
+| `about` | string | Help text (automatically prefixed with `[from: <vendor/name>]` at runtime). |
 | `driver` / `api` | string | The route of a leaf command (exactly one). |
 | `database` | `false` (default) \| `true` \| `read` | `true`: run the `api` route against `--db` (in process or through the owning server) instead of an in-memory store; `read`: read `--db` without claiming it (see above). |
 | `routed_refuse[]` | list | `database: true` only: `{arg: <argument id>, reason}` or `{flag: pure\|yolo, reason}`; the first set entry exits 75 when the call would be routed. |
-| `args[]` | list | `id`, `long`, `short`, `value` (`string`, `integer` (`u32`), `flag`, `list`, `session`), `required`, `default`, `help`, `value_name`, `aliases`, `conflicts_with` (argument ids). Missing optional values are `null` in the JSON arguments; a flag is `true`/`false`; a list is an array; a `session` is the typed Session id string (at most one, `database: true` only). |
-| `subcommands[]` | list | Nested commands with the same shape (no `kind: prompt`). |
+| `args[]` | list | `id`, `long`, `short`, `value` (`string`, `integer` (`u32`), `flag`, `list`, `session`), `required`, `default`, `help`, `value_name`, `aliases`, `conflicts_with` (argument ids). Missing optional values are `null` in the JSON arguments; a flag is `true`/`false`; a list is an array; a `session` is the typed Session id string (at most one, `database: true` only). Forbidden on namespace commands (commands with `subcommands`). |
+| `subcommands[]` | list | Nested commands with the same shape (`parent` is only permitted on top-level `cli:` entries). |
 
-Preparation rejects an invalid name, a leaf without exactly one route, a `driver` route on a non-native bundle, an `api` route to an undeclared endpoint of a JS bundle, duplicate names or flags, `conflicts_with` naming an unknown argument, `database` on a driver route or on `kind: prompt`, `value: session` or `routed_refuse` without `database: true`, more than one `value: session` argument, and a `routed_refuse` entry without exactly one known `arg` or `flag` and a `reason`. At startup `hya` rejects a command that shadows a core command or that two enabled bundles both contribute.
+**Anti-shadowing & anti-masking guarantees:**
+
+- **Manifest preparation** rejects an invalid name or `parent` segment (including `help`), `parent` on nested `subcommands`, `args` on a namespace command, a leaf without exactly one route, a `driver` route on a non-native bundle, an `api` route to an undeclared endpoint of a JS bundle, duplicate `(parent, name)` entries or flags, reserved core flags (`--help`, `--version`, `--model`, `--effort`, `--yolo`, `--bare`, `--bundles`, `--pure`, `--db`, `-h`, `-V`, `-m`), `conflicts_with` naming an unknown argument, `database` on a driver route, `value: session` or `routed_refuse` without `database: true`, more than one `value: session` argument, and malformed `routed_refuse` entries.
+- **CLI assembly at startup** mounts contributions shallowest-`parent`-first and rejects: (1) any command colliding with a core command or alias at its mount point, (2) any command colliding with another enabled bundle's command at the same path, (3) any `parent` path that does not exist, and (4) any attempt to mount under a leaf action command (only pure namespace commands that accept subcommands may be extended).
 
 A user-installed native bundle (`runtime.library`) contributes commands the same way, when enabled by the runtime selection; [`bundles/examples/cli-driver-example`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/cli-driver-example) routes one command to a driver, one to a native Global BundleApi endpoint, and two `database: true` commands to a Global and a Session-scope endpoint.
 
@@ -466,7 +478,7 @@ You are a read-only codebase scout. Return concise findings with `path:line` evi
 ### 5.1 JS Bundle: stdio NDJSON JSON-RPC 2.0 (Plugin Protocol v1)
 
 - **Framing:** One UTF-8 JSON object per line (max 1 MiB per frame). `stdin` and `stdout` carry protocol frames exclusively; diagnostic logs must write to `stderr`.
-- **Environment injection:** The host injects `HYA_BUNDLE_ROOT` (materialized bundle directory), `HYA_BUNDLE_CONFIG_FILE` (user `config.yml`), and `HYA_BUNDLE_CONFIG_DIR`.
+- **Environment injection:** The host injects `HYA_BUNDLE_ROOT` (materialized bundle directory), `HYA_BUNDLE_CONFIG_FILE` (resolved user bundle settings in TOML), and `HYA_BUNDLE_CONFIG_DIR`.
 - **Host → Plugin methods:**
   - `initialize` *(5 s timeout)* — negotiates `protocol_version: 1`, receives plugin metadata, and verifies that declared `tools`, `hooks`, and `apis` match the manifest descriptors;
   - `shutdown` — requests clean process termination (exit `0`);
@@ -571,8 +583,8 @@ verified `TrustTier::Official` can activate `tool_plane: full`. See the
 ### 7.3 Config Injection & Runtime Materialization
 
 - **User configuration:**
-  - Global installs: `~/.config/hya/bundles/<percent-encoded-id>/config.yml`
-  - Project installs: `<root>/.hya/bundles/<dir>/config.yml`
+  - Global installs: `~/.config/hya/bundles/<namespace>/<name>.toml`
+  - Project installs: `<root>/.hya/bundles/<dir>/config.toml`
 - **Fingerprinting & hot refresh:** Hya injects `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` on launch and hashes config contents into the bundle's runtime fingerprint so `hya bundle refresh` restarts only affected bundle processes.
 - **Materialization & cleanup:** Bundles with executable processes or local MCP servers materialize into `0o700` temporary directories; when a generation retires or the server shuts down, `BundleOwner::shutdown()` sends JSON-RPC `shutdown`, stops child MCP processes, and removes the temp directory.
 

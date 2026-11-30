@@ -197,6 +197,8 @@ function signal(): [Accessor<number>, () => void] {
 }
 
 export class ExtensionManager {
+  private paneSettings: Readonly<Record<string, { enabled?: boolean }>> = {}
+
   private options: ManagerOptions
   private readonly running = new Map<string, Running>()
   private context: ExtensionContext = emptyContext
@@ -341,6 +343,7 @@ export class ExtensionManager {
     return {
       hasSurface: (kind) => this.hasSurface(kind),
       hasExtensionPanel: (panelKey) => {
+        if (!this.paneEnabled(panelKey)) return false
         if (!this.loaded) return true
         if (this.running.size === 0) return false
         const [extension, id] = splitKey(panelKey)
@@ -354,6 +357,15 @@ export class ExtensionManager {
         )
       },
     }
+  }
+
+  setPaneSettings(settings: Readonly<Record<string, { enabled?: boolean }>>): void {
+    this.paneSettings = settings
+    this.bumpList()
+  }
+
+  paneEnabled(key: string): boolean {
+    return this.paneSettings[key]?.enabled !== false
   }
 
   configure(options: Partial<ManagerOptions>): void {
@@ -475,6 +487,7 @@ export class ExtensionManager {
     await this.stopAll()
     this.loaded = false
     this.catalogError = undefined
+    this.paneSettings = {}
     this.settledWaiters = []
     this.context = emptyContext
     this.formatCache.clear()
@@ -533,7 +546,10 @@ export class ExtensionManager {
     const out: PanelEntry[] = []
     for (const entry of this.running.values()) {
       if (entry.state !== "running") continue
-      for (const panel of entry.contributions?.panels ?? []) out.push({ ...panel, key: `${entry.catalog.bundleId}#${panel.id}`, extension: entry.catalog.bundleId })
+      for (const panel of entry.contributions?.panels ?? []) {
+        const key = `${entry.catalog.bundleId}#${panel.id}`
+        if (this.paneEnabled(key)) out.push({ ...panel, key, extension: entry.catalog.bundleId })
+      }
     }
     return out
   }
@@ -544,7 +560,10 @@ export class ExtensionManager {
     const out: PaneEntry[] = []
     for (const entry of this.running.values()) {
       if (entry.state !== "running") continue
-      for (const pane of entry.contributions?.panes ?? []) out.push({ ...pane, key: `${entry.catalog.bundleId}#${pane.id}`, extension: entry.catalog.bundleId })
+      for (const pane of entry.contributions?.panes ?? []) {
+        const key = `${entry.catalog.bundleId}#${pane.id}`
+        if (this.paneEnabled(key)) out.push({ ...pane, key, extension: entry.catalog.bundleId })
+      }
     }
     return out
   }

@@ -218,8 +218,16 @@ fn daemon_dir(home: Option<std::ffi::OsString>) -> PathBuf {
 fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -> Command {
     let mut command = Command::new(&spec.exe);
     command
-        .args(["serve", "--bind", "127.0.0.1:0", "--db", &spec.db])
+        .args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
         .current_dir(dir);
+    if let Some(path) = hya_app::config::selected_config_path() {
+        command
+            .arg("--config")
+            .arg(std::path::absolute(&path).unwrap_or(path));
+    }
+    if let Some(profile) = hya_app::config::cli_profile() {
+        command.args(["--profile", &profile]);
+    }
     if let Some(model) = &spec.model {
         command.args(["--model", model]);
     }
@@ -541,7 +549,7 @@ mod tests {
         let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(
             args.join(" "),
-            "serve --bind 127.0.0.1:0 --db /state/hya/sessions.db --model hya/echo --yolo --bare --pure --allow-host hya.example.lan"
+            "server run --bind 127.0.0.1:0 --db /state/hya/sessions.db --model hya/echo --yolo --bare --pure --allow-host hya.example.lan"
         );
         let removed: Vec<_> = cmd
             .get_envs()
@@ -570,7 +578,7 @@ mod tests {
         let sargs: Vec<&str> = scmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(
             sargs.join(" "),
-            "serve --bind 127.0.0.1:0 --db /state/hya/sessions.db --bundles workflow,tui"
+            "server run --bind 127.0.0.1:0 --db /state/hya/sessions.db --bundles workflow,tui"
         );
 
         let plain = DaemonSpec {
@@ -594,7 +602,7 @@ mod tests {
         let rargs: Vec<&str> = rcmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(
             rargs.join(" "),
-            "serve --bind 127.0.0.1:0 --db /state/hya/sessions.db --relay https://relay.example.com/hya --relay-transport ws --relay-ca /etc/relay-ca.pem --relay-ephemeral --relay-quiet-link --relay-heartbeat 20"
+            "server run --bind 127.0.0.1:0 --db /state/hya/sessions.db --relay https://relay.example.com/hya --relay-transport ws --relay-ca /etc/relay-ca.pem --relay-ephemeral --relay-quiet-link --relay-heartbeat 20"
         );
     }
 

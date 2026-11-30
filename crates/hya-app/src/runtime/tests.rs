@@ -545,6 +545,7 @@ for line in sys.stdin:
             command: vec!["python3".into(), "-c".into(), script],
             timeout_ms: None,
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: ProcessLaunch::Bundle {
                 root: std::env::temp_dir(),
@@ -597,6 +598,7 @@ async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_bind
             command: with_pid(plugin_fixture("owned"), &plugin_pid),
             timeout_ms: Some(1000),
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: Default::default(),
         }],
@@ -832,7 +834,7 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
 async fn resolve_runtime_config_permission_and_reasoning() {
     let dir = tempdir();
     let _env = EnvGuard::with_home(&dir, &dir);
-    let config_path = dir.join("hya/config.yaml");
+    let config_path = dir.join("hya/config.toml");
 
     // 1. Missing config -> offline fallback + offline notice data.
     let missing = resolve_runtime(None, RuntimeFlags::default())
@@ -840,14 +842,16 @@ async fn resolve_runtime_config_permission_and_reasoning() {
         .unwrap();
     assert_eq!(missing.model, "hya/offline");
     let notice = missing.offline_notice.expect("offline notice");
-    assert!(notice.config_path.ends_with("hya/config.yaml"));
+    assert!(notice.config_path.ends_with("hya/config.toml"));
     assert!(notice.render().contains("OFFLINE"));
 
-    // 2. Startup snapshot frozen across later config edits; permission + yolo; invalid rule falls back to Strict.
+    // 2. Startup snapshot frozen across later config edits; permission + yolo; invalid rules fail startup.
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, "schema_version = 3\nreasoning = \"high\"\n").unwrap();
+    let permissions_path = config_path.with_file_name("permissions.toml");
     std::fs::write(
-        &config_path,
-        "schema_version: 2\nreasoning: high\npermission:\n  model: allow\n",
+        &permissions_path,
+        "schema_version = 1\ndefault_mode = 'allow'\n",
     )
     .unwrap();
     let rt = resolve_runtime(None, RuntimeFlags::default())
@@ -861,9 +865,9 @@ async fn resolve_runtime_config_permission_and_reasoning() {
             .with_yolo(true)
             .permission
             .model(),
-        PermissionModel::Danger
+        PermissionModel::Bypass
     );
-    std::fs::write(&config_path, "schema_version: 2\nreasoning: low\n").unwrap();
+    std::fs::write(&config_path, "schema_version = 3\nreasoning = \"low\"\n").unwrap();
     let agent = agent_base_with_model(&rt.model, None);
     let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
@@ -887,23 +891,26 @@ async fn resolve_runtime_config_permission_and_reasoning() {
     built.shutdown().await.unwrap();
 
     std::fs::write(
-        &config_path,
-        "schema_version: 2\npermission:\n  rules:\n    - target: tool\n      selector: '('\n      permission: allow\n",
+        &permissions_path,
+        "schema_version = 1\nallow = ['Bash(re:()']\n",
     )
     .unwrap();
-    assert_eq!(
+    assert!(
         resolve_runtime(None, RuntimeFlags::default())
             .await
-            .unwrap()
-            .permission
-            .model(),
-        PermissionModel::Strict
+            .is_err()
     );
+    std::fs::remove_file(&permissions_path).unwrap();
 
-    // 4. Selected model reasoning default stays in catalog, not baked into root Agent.
+    // 3. Selected model reasoning default stays in catalog, not baked into root Agent.
     std::fs::write(
         &config_path,
-        "schema_version: 2\ndefault_model: gateway/gpt-5.6-sol\nproviders:\n  gateway:\n    kind: openai\n    base_url: https://example.test/v1\n    api_key: test\n    models:\n      - id: gpt-5.6-sol\n        reasoning:\n          default: medium\n          variants: [low, medium]\n",
+        "schema_version = 3\ndefault_model = \"gateway/gpt-5.6-sol\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config_path.with_file_name("models.toml"),
+        "schema_version = 1\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"https://example.test/v1\"\napi_key = \"test\"\nmodels = [{ id = \"gpt-5.6-sol\", reasoning = { default = \"medium\", variants = [\"low\", \"medium\"] } }]\n",
     )
     .unwrap();
     let reasoning_rt = resolve_runtime(None, RuntimeFlags::default())
@@ -966,8 +973,13 @@ async fn pure_and_bare_flags_shape_the_resolved_runtime() {
     let _env = EnvGuard::with_home(&home, &home);
     std::fs::create_dir_all(home.join("hya")).unwrap();
     std::fs::write(
-        home.join("hya/config.yaml"),
-        "schema_version: 2\ndefault_agent: hya-main\nmcp:\n  external: { command: [echo] }\nproviders:\n  claude:\n    kind: anthropic\n    base_url: https://anthropic.example.test/v1\n    api_key: test\n    models: [sonnet]\n  local:\n    kind: openai\n    base_url: https://local.example.test/v1\n    api_key: test\n    models: [qwen]\n",
+        home.join("hya/config.toml"),
+        "schema_version = 3\ndefault_agent = \"hya-main\"\n\n[mcp.external]\ncommand = [\"echo\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("hya/models.toml"),
+        "schema_version = 1\n\n[providers.claude]\nkind = \"anthropic\"\nbase_url = \"https://anthropic.example.test/v1\"\napi_key = \"test\"\nmodels = [\"sonnet\"]\n\n[providers.local]\nkind = \"openai\"\nbase_url = \"https://local.example.test/v1\"\napi_key = \"test\"\nmodels = [\"qwen\"]\n",
     )
     .unwrap();
 
@@ -1215,6 +1227,7 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
                 command: hook_cmd,
                 timeout_ms: Some(1_000),
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             },
@@ -1231,6 +1244,7 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
                 ],
                 timeout_ms: Some(1_000),
                 env: BTreeMap::new(),
+                config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             },
@@ -1309,6 +1323,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
             command: plugin_fixture("mixed-plugin"),
             timeout_ms: Some(1_000),
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: Default::default(),
         }],
@@ -2041,6 +2056,7 @@ for line in sys.stdin:
             command: vec!["python3".into(), "-c".into(), script],
             timeout_ms: None,
             env: BTreeMap::new(),
+            config: Default::default(),
             plugin_dir: None,
             launch: ProcessLaunch::Bundle {
                 root: std::env::temp_dir(),
@@ -2168,7 +2184,7 @@ for line in sys.stdin:
     let bundle = &prepared.bundles()[0];
     let process_extension = prepared.bundle_process("test/disjoint-turns");
     let cfg = crate::bundle_config::bundle_config_location(
-        &root.join("config.yaml"),
+        &root.join("config.toml"),
         "test/disjoint-turns",
         crate::bundle_config::BundleConfigScope::User,
     )
@@ -2669,6 +2685,13 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
         "Skill body.",
     );
 
+    config::set_project_trust(
+        &config::active_config_path(),
+        &workdir,
+        config::ProjectTrust::All,
+    )
+    .unwrap();
+
     let bare_settings = || {
         let mut settings = config::EngineSettings::default();
         settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
@@ -2719,7 +2742,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
     .await
     .unwrap();
 
-    let binding = built.engine().bind_runtime(&workdir).unwrap();
+    let binding = built.engine().bind_root_runtime(&workdir).await.unwrap();
     let registry_names: std::collections::BTreeSet<String> = binding
         .tool_schemas()
         .into_iter()
@@ -2920,16 +2943,16 @@ async fn builtin_selection_precedence_and_bundles_flag() {
     env.remove(hya_bundle::BUILTIN_BUNDLES_ENV);
     std::fs::create_dir_all(home.join("hya")).unwrap();
     std::fs::write(
-        home.join("hya/config.yaml"),
-        "schema_version: 2\ndefault_agent: hya-main\nbundles:\n  builtin:\n    profile: bare\n    enable: [hya/network]\n",
+        home.join("hya/config.toml"),
+        "schema_version = 3\ndefault_agent = \"hya-main\"\n\n[bundles.builtin]\nprofile = \"bare\"\nenable = [\"hya/network\"]\n",
     )
     .unwrap();
 
-    // 1. config.yaml applies when neither CLI flag nor env var is set.
+    // 1. config.toml applies when neither CLI flag nor env var is set.
     let from_cfg = builtin_selection_for(false, None).unwrap();
     assert_eq!(from_cfg.enable, vec!["hya/network"]);
 
-    // 2. HYA_BUILTIN_BUNDLES overrides config.yaml.
+    // 2. HYA_BUILTIN_BUNDLES overrides config.toml.
     env.set(hya_bundle::BUILTIN_BUNDLES_ENV, "workflow,tui");
     let from_env = builtin_selection_for(false, None).unwrap();
     assert_eq!(
@@ -2983,4 +3006,166 @@ async fn builtin_selection_precedence_and_bundles_flag() {
     .await
     .unwrap();
     assert_eq!(wf_tui.default_agent.as_deref(), Some("hya-main"));
+}
+
+#[tokio::test]
+async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> anyhow::Result<()> {
+    use config::{ProjectTrust, RuleBucket, add_permission_rule, set_project_trust};
+    use hya_engine::{CatalogScope, CoreError};
+    use hya_server::PermissionsControl as _;
+    use hya_tool::{Action, Invocation};
+
+    let home = tempdir();
+    let first = tempdir();
+    let second = tempdir();
+    let _env = EnvGuard::with_home(&home, &first);
+    let config_path = config::active_config_path();
+    let global = config_path.parent().unwrap().join("skills/global");
+    write_skill(&global, "global", "Global skill", "global");
+    write_skill(
+        &first.join(".hya/skills/first"),
+        "first",
+        "First skill",
+        "first",
+    );
+    write_skill(
+        &second.join(".agents/skills/second"),
+        "second",
+        "Second skill",
+        "second",
+    );
+    std::fs::create_dir_all(second.join(".hya"))?;
+    std::fs::write(second.join(".hya/config.toml"), "invalid [[!")?;
+    set_project_trust(&config_path, &first, ProjectTrust::All)?;
+    set_project_trust(&config_path, &second, ProjectTrust::Limited)?;
+    let runtime = resolve_runtime(
+        None,
+        RuntimeFlags {
+            bare: true,
+            ..RuntimeFlags::default()
+        },
+    )
+    .await?;
+    let agent = agent_base_for_runtime(&runtime, None)?;
+    let mut built = build_session_engine(
+        SessionStore::connect_memory().await?,
+        runtime.router,
+        &agent,
+        runtime.mcp,
+        runtime.plugins,
+        (runtime.permission, runtime.settings),
+    )
+    .await?;
+    let engine = built.engine();
+    let project = engine
+        .store()
+        .create_project(
+            "trust fixture",
+            &[
+                first.to_string_lossy().into_owned(),
+                second.to_string_lossy().into_owned(),
+            ],
+        )
+        .await?;
+    let scope = CatalogScope::Project {
+        id: project.id,
+        roots: vec![first.clone(), second.clone()],
+    };
+    let manager = crate::permissions_control::PermissionsManager::new(
+        engine.clone(),
+        built.catalog_refresh.clone(),
+    );
+    let binding = engine.bind_scope_runtime(&scope, &second).await?;
+    let names: Vec<_> = binding
+        .skills()
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert!(names.contains(&"global"), "{names:?}");
+    assert!(names.contains(&"first"), "{names:?}");
+    assert!(!names.contains(&"second"), "{names:?}");
+    let registry = engine.runtime_registry();
+    let slot = registry
+        .scope_overlay(&scope.key())
+        .unwrap()
+        .permission
+        .clone()
+        .unwrap();
+    let command = Invocation::command("bash", "git status");
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Ask);
+    assert!(
+        manager
+            .add_grant(Some(&second), Action::Bash, "git *")
+            .await
+            .is_err()
+    );
+    manager
+        .add_grant(Some(&second), Action::Bash, "git status")
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Allow);
+    let rules = manager.list_rules().map_err(anyhow::Error::msg)?;
+    assert_eq!(rules[0].rule, "Bash(git status)");
+    assert!(
+        manager
+            .delete_rule(&rules[0].id)
+            .await
+            .map_err(anyhow::Error::msg)?
+    );
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Ask);
+    add_permission_rule(
+        &config_path,
+        Some(&second),
+        RuleBucket::Deny,
+        "Bash(git status)",
+    )?;
+    engine.bind_scope_runtime(&scope, &second).await?;
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Deny);
+    assert_eq!(
+        engine.permission_plane().evaluate_invocation(&command).mode,
+        Mode::Ask
+    );
+
+    let permissions_path = config::active_permissions_path()?;
+    let nested = first.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    set_project_trust(&config_path, &nested, ProjectTrust::None)?;
+    assert!(matches!(
+        engine.bind_scope_runtime(&scope, &nested).await,
+        Err(CoreError::Invalid(message)) if message.contains("project trust is set to none")
+    ));
+    assert!(registry.scope_overlay(&scope.key()).is_none());
+    engine.bind_scope_runtime(&scope, &first).await?;
+    let valid = std::fs::read_to_string(&permissions_path)?;
+    std::fs::write(&permissions_path, "invalid [[!")?;
+    assert_eq!(
+        manager
+            .get_project_trust(&nested)
+            .map_err(anyhow::Error::msg)?
+            .trust,
+        Some(ProjectTrust::None)
+    );
+    engine.bind_scope_runtime(&scope, &second).await?;
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Deny);
+    std::fs::write(&permissions_path, valid)?;
+    manager
+        .set_project_trust(&first, ProjectTrust::Limited)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(registry.scope_overlay(&scope.key()).is_none());
+    let limited = engine.bind_scope_runtime(&scope, &second).await?;
+    assert!(
+        limited
+            .skills()
+            .iter()
+            .all(|skill| skill.name != "first" && skill.name != "second")
+    );
+    set_project_trust(&config_path, &second, ProjectTrust::None)?;
+    assert!(matches!(
+        engine.bind_scope_runtime(&scope, &first).await,
+        Err(CoreError::Invalid(message)) if message.contains("project trust is set to none")
+    ));
+    assert!(registry.scope_overlay(&scope.key()).is_none());
+    built.shutdown().await?;
+    Ok(())
 }

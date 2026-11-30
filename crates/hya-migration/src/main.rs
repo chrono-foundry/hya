@@ -1,4 +1,4 @@
-//! `hya-migration`: standalone v1-to-v2 migration and SHA-256 rollback CLI.
+//! `hya-migration`: standalone offline migration and SHA-256 rollback CLI.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +16,7 @@ use hya_migration::{
 #[command(
     name = "hya-migration",
     version = hya_version::VERSION,
-    about = "Standalone v1-to-v2 offline migration and SHA-256 rollback tool for hya"
+    about = "Standalone offline migration and SHA-256 rollback tool for hya"
 )]
 struct Cli {
     /// Emit machine-readable JSON output instead of human-readable text.
@@ -29,9 +29,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Inspect sessions.db, config.yaml, tui.toml, tui.json, registry.sqlite3, and .hya/bundles/ without writing.
+    /// Inspect legacy configuration, credentials, TUI, cache, sessions, and bundles without writing.
     Check(TargetArgs),
-    /// Migrate v1 artifacts to v2 atomically after writing a SHA-256 backup manifest.
+    /// Upgrade legacy data and migrate configuration to v3 using a SHA-256 backup.
     Run {
         #[command(flatten)]
         targets: TargetArgs,
@@ -64,6 +64,18 @@ struct TargetArgs {
     /// Path to `tui.json`.
     #[arg(long = "tui-json", value_name = "PATH")]
     tui_json: Option<PathBuf>,
+    /// Legacy directory containing per-provider YAML credentials (defaults beside config.yaml).
+    #[arg(long, value_name = "DIR")]
+    auth_dir: Option<PathBuf>,
+    /// Unified auth.json destination (defaults under the Hya data root).
+    #[arg(long, value_name = "PATH")]
+    auth_json: Option<PathBuf>,
+    /// TUI state destination (defaults under the Hya state root).
+    #[arg(long, value_name = "PATH")]
+    tui_state: Option<PathBuf>,
+    /// Legacy model cache (defaults under the Hya cache root).
+    #[arg(long, value_name = "PATH")]
+    model_cache_db: Option<PathBuf>,
     /// Path to `registry.sqlite3`.
     #[arg(long, value_name = "PATH")]
     registry: Option<PathBuf>,
@@ -80,6 +92,7 @@ impl TargetArgs {
         }
         if let Some(config) = self.config {
             let parent = config.parent().map(std::path::Path::to_path_buf);
+            defaults.auth_dir = config.with_file_name("auth");
             defaults.config = config;
             if self.tui_toml.is_none()
                 && let Some(dir) = &parent
@@ -104,6 +117,10 @@ impl TargetArgs {
         if !self.bundles_dirs.is_empty() {
             defaults.bundles_dirs = self.bundles_dirs;
         }
+        defaults.auth_dir = self.auth_dir.unwrap_or(defaults.auth_dir);
+        defaults.auth_json = self.auth_json.unwrap_or(defaults.auth_json);
+        defaults.tui_state = self.tui_state.unwrap_or(defaults.tui_state);
+        defaults.model_cache_db = self.model_cache_db.unwrap_or(defaults.model_cache_db);
         defaults
     }
 }
@@ -185,7 +202,7 @@ fn print_check_report(report: &CheckReport) {
         }
     }
     println!(
-        "  config.yaml ({}): {:?}",
+        "  config     ({}): {:?}",
         report.config.path.display(),
         report.config.status
     );
@@ -247,10 +264,13 @@ fn print_check_report(report: &CheckReport) {
             println!("    - [{tag}] {}: {}", diag.target, diag.message);
         }
     }
+    for file in &report.v3_files {
+        println!("  {:?} ({})", file.kind, file.path.display());
+    }
     if report.needs_migration {
-        println!("Result: v1 artifacts detected; run `hya-migration run` to migrate.");
+        println!("Result: legacy artifacts detected; run `hya-migration run` to migrate.");
     } else {
-        println!("Result: all inspected artifacts are ready for hya v2.");
+        println!("Result: all inspected artifacts are up to date.");
     }
 }
 
@@ -276,11 +296,7 @@ fn print_run_report(report: &RunReport) {
     for note in &report.db.notes {
         println!("    - {note}");
     }
-    println!(
-        "  config.yaml: migrated={}, bundle_configs={}",
-        report.config.migrated,
-        report.config.bundle_configs_written.len()
-    );
+    println!("  config.toml: migrated={}", report.config.migrated);
     for note in &report.config.notes {
         println!("    - {note}");
     }
@@ -288,6 +304,9 @@ fn print_run_report(report: &RunReport) {
         "  tui:         tui_toml_migrated={}, tui_json_migrated={}",
         report.tui.tui_toml_migrated, report.tui.tui_json_migrated
     );
+    for file in &report.v3_files {
+        println!("  {:?} ({})", file.kind, file.path.display());
+    }
     for note in &report.tui.notes {
         println!("    - {note}");
     }

@@ -22,30 +22,30 @@ pub async fn load(
     Ok(Arc::new(kinds))
 }
 
-/// [`load`] for the active `config.yaml`'s bundle selection (or
+/// [`load`] for the active `config.toml`'s bundle selection (or
 /// `HYA_BUILTIN_BUNDLES`), with installed bundles.
 ///
 /// # Errors
-/// Same as [`load`], or `config.yaml` / `HYA_BUILTIN_BUNDLES` cannot be read or
+/// Same as [`load`], or `config.toml` / `HYA_BUILTIN_BUNDLES` cannot be read or
 /// parsed.
 pub async fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
     load_for_selection(false, None, false).await
 }
 
 /// [`load`] honoring global `--bare` and `--pure` flags: `--bare` forces the
-/// empty built-in selection without reading `config.yaml`, else uses
-/// `HYA_BUILTIN_BUNDLES` or the active `config.yaml` `bundles.builtin`;
+/// empty built-in selection without reading `config.toml`, else uses
+/// `HYA_BUILTIN_BUNDLES` or the active `config.toml` `bundles.builtin`;
 /// `--bare` and `--pure` exclude installed bundles.
 ///
 /// # Errors
-/// Same as [`load`], or `config.yaml` / `HYA_BUILTIN_BUNDLES` cannot be read or
+/// Same as [`load`], or `config.toml` / `HYA_BUILTIN_BUNDLES` cannot be read or
 /// parsed when `!bare`.
 pub async fn load_for_flags(bare: bool, pure: bool) -> anyhow::Result<Arc<ProviderKinds>> {
     load_for_selection(bare, None, pure).await
 }
 
 /// [`load`] honoring global `--bare`, `--bundles`, `HYA_BUILTIN_BUNDLES`,
-/// `config.yaml` `bundles.builtin`, and `--pure`.
+/// `config.toml` `bundles.builtin`, and `--pure`.
 ///
 /// # Errors
 /// Same as [`load`], or the bundle selection cannot be resolved or parsed.
