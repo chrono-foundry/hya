@@ -292,8 +292,14 @@ impl ClassicSseTransport {
         }
         let pending: Pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let (endpoint_tx, endpoint_rx) = oneshot::channel();
-        let reader_task =
-            io_tasks::spawn(run_sse_stream(response, base, pending.clone(), endpoint_tx));
+        let response_url = response.url().clone();
+        let reader_task = io_tasks::spawn(run_sse_stream(
+            response,
+            base,
+            response_url,
+            pending.clone(),
+            endpoint_tx,
+        ));
         let mut transport = Self {
             http,
             post_url: String::new(),
@@ -398,6 +404,7 @@ impl ClassicSseTransport {
 async fn run_sse_stream(
     response: reqwest::Response,
     base: reqwest::Url,
+    response_url: reqwest::Url,
     pending: Pending,
     endpoint_tx: oneshot::Sender<Result<String, McpError>>,
 ) {
@@ -413,7 +420,7 @@ async fn run_sse_stream(
         }
         if event.event == "endpoint" {
             if let Some(tx) = endpoint_tx.take() {
-                let endpoint = base
+                let endpoint = response_url
                     .join(&data)
                     .map_err(|e| McpError::Io(format!("invalid SSE endpoint: {e}")))
                     .and_then(|joined| {

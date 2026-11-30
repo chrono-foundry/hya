@@ -300,17 +300,25 @@ async fn read_http_head(socket: &mut tokio::net::TcpStream) -> String {
 }
 
 #[tokio::test]
-async fn classic_sse_sends_authorization_to_relative_endpoint() {
+async fn classic_sse_uses_the_redirected_url_for_relative_endpoints() {
     use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/sse/events", listener.local_addr().unwrap());
+    let url = format!("http://{}/old", listener.local_addr().unwrap());
     let server = async {
+        let (mut redirect, _) = listener.accept().await.unwrap();
+        assert!(read_http_head(&mut redirect).await.starts_with("GET /old "));
+        redirect
+            .write_all(b"HTTP/1.1 302 Found\r\nLocation: /sub/stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(redirect);
+
         let (mut events, _) = listener.accept().await.unwrap();
         assert!(
             read_http_head(&mut events)
                 .await
-                .starts_with("GET /sse/events ")
+                .starts_with("GET /sub/stream ")
         );
         events
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: endpoint\ndata: messages\n\n")
@@ -319,7 +327,7 @@ async fn classic_sse_sends_authorization_to_relative_endpoint() {
 
         let (mut messages, _) = listener.accept().await.unwrap();
         let head = read_http_head(&mut messages).await;
-        assert!(head.starts_with("POST /sse/messages "));
+        assert!(head.starts_with("POST /sub/messages "));
         assert!(
             head.lines()
                 .any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture"))
