@@ -223,6 +223,10 @@ impl SessionEngine {
                 .refresh_scope_explicit(self.runtime.as_ref(), scope)
                 .await
             {
+                if matches!(error, CoreError::Invalid(_)) {
+                    self.release_scope_session_hooks(&scope.key());
+                    return Err(error);
+                }
                 errors.push(error);
             }
         }
@@ -250,6 +254,10 @@ impl SessionEngine {
                 tracing::warn!(%error, "runtime catalog refresh failed; retaining published sources");
             }
             if let Err(error) = refresh.refresh_scope(self.runtime.as_ref(), scope).await {
+                if matches!(error, CoreError::Invalid(_)) {
+                    self.release_scope_session_hooks(&scope.key());
+                    return Err(error);
+                }
                 tracing::warn!(scope = %scope.key(), %error, "scope refresh failed; retaining published sources");
             }
         }
@@ -318,14 +326,9 @@ impl SessionEngine {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, CoreError> {
-        let directory = (!workdir.as_os_str().is_empty()).then_some(workdir);
         let binding = self
             .runtime
-            .bind_scoped_with_skills(scope, workdir, || {
-                self.runtime
-                    .discover_skills(directory, scope.project_roots())
-                    .skills
-            })
+            .bind_scoped(scope, workdir)
             .map_err(CoreError::runtime_refresh)?;
         self.touch_catalog_scope(scope.key());
         Ok(binding)
@@ -469,7 +472,7 @@ impl SessionEngine {
     /// Semantic fingerprint for a bound turn (tools + permissions + sources).
     #[must_use]
     pub fn runtime_semantic_fingerprint_v1(&self, binding: &TurnBinding) -> Option<[u8; 32]> {
-        binding.semantic_fingerprint_v1(&self.permission)
+        binding.semantic_fingerprint_v1(binding.scoped_permission().unwrap_or(&self.permission))
     }
 
     /// Bind a turn against the current registry without refreshing catalogs.

@@ -18,6 +18,7 @@ use crate::ServerState;
 pub(crate) struct CatalogPlace {
     scope: CatalogScope,
     workdir: Option<PathBuf>,
+    trusted_roots: Option<Vec<PathBuf>>,
 }
 
 impl CatalogPlace {
@@ -26,6 +27,7 @@ impl CatalogPlace {
         Self {
             scope: CatalogScope::Global,
             workdir: None,
+            trusted_roots: None,
         }
     }
 
@@ -41,6 +43,7 @@ impl CatalogPlace {
             scope => Self {
                 scope,
                 workdir: directory,
+                trusted_roots: None,
             },
         }
     }
@@ -51,10 +54,13 @@ impl CatalogPlace {
         session: SessionId,
     ) -> Result<Self, CoreError> {
         let (scope, workdir) = st.engine.catalog_place_for_session(session).await?;
-        Ok(Self {
+        Self {
             scope,
             workdir: Some(workdir),
-        })
+            trusted_roots: None,
+        }
+        .with_trust(st)
+        .await
     }
 
     /// A plain directory (no Project), for unit tests.
@@ -63,6 +69,7 @@ impl CatalogPlace {
         Self {
             scope: CatalogScope::Directory(PathBuf::from(dir)),
             workdir: Some(PathBuf::from(dir)),
+            trusted_roots: None,
         }
     }
 
@@ -80,10 +87,31 @@ impl CatalogPlace {
         self.scope.project_roots()
     }
 
-    /// The directories of the inert disk tiers in precedence order: the
-    /// workdir, then each root; each directory once.
+    /// Refresh authorization before any catalog tier reads repository files.
+    pub(crate) async fn with_trust(mut self, st: &ServerState) -> Result<Self, CoreError> {
+        if self.workdir.is_some() {
+            let binding = self.bind(st).await?;
+            self.trusted_roots = binding.trusted_skill_roots().map(<[PathBuf]>::to_vec);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn inert_workdir_and_roots(&self) -> (Option<&Path>, &[PathBuf]) {
+        match &self.trusted_roots {
+            Some(roots) => (
+                self.workdir().filter(|dir| {
+                    hya_engine::catalog_scope::trusted_workdir(dir, &self.scope, roots)
+                }),
+                roots,
+            ),
+            None => (self.workdir(), self.roots()),
+        }
+    }
+
+    /// The authorized directories of the inert disk tiers in precedence order.
     pub(crate) fn dirs(&self) -> Vec<&Path> {
-        hya_engine::catalog_scope::inert_catalog_dirs(self.workdir(), self.roots())
+        let (workdir, roots) = self.inert_workdir_and_roots();
+        hya_engine::catalog_scope::inert_catalog_dirs(workdir, roots)
     }
 
     /// Refresh the bundle catalogs of this place now and bind the result,
@@ -118,6 +146,7 @@ mod tests {
                 roots: vec![PathBuf::from("/a"), PathBuf::from("/b")],
             },
             workdir: Some(PathBuf::from("/b")),
+            trusted_roots: None,
         };
         assert_eq!(place.dirs(), vec![Path::new("/b"), Path::new("/a")]);
         assert!(CatalogPlace::global().dirs().is_empty());

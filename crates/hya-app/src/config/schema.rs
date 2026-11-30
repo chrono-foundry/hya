@@ -136,23 +136,6 @@ enum PluginKind {
 
 #[derive(JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Permission {
-    Allow,
-    Default,
-    Strict,
-    Danger,
-}
-
-#[derive(JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Target {
-    Tool,
-    Mcp,
-    Command,
-}
-
-#[derive(JsonSchema)]
-#[serde(rename_all = "lowercase")]
 pub(super) enum Accounting {
     Auto,
     Provider,

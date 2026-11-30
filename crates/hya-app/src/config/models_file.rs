@@ -42,26 +42,14 @@ pub fn models_path_from_report(
     config_path: &Path,
     report: &super::EffectiveConfigReport,
 ) -> PathBuf {
-    if let Some(path) = std::env::var_os("HYA_MODELS_CONFIG").filter(|path| !path.is_empty()) {
-        return path.into();
-    }
-    let Some(configured) = report.settings.file.models_file.as_deref() else {
-        return config_path.with_file_name("models.toml");
-    };
-    let anchor = report
-        .provenance
-        .get(&vec!["models_file".to_owned()])
-        .and_then(|sources| sources.last())
-        .and_then(|source| match source {
-            super::ConfigSource::Profile { path, .. } | super::ConfigSource::BaseConfig(path) => {
-                Some(path.as_path())
-            }
-            _ => None,
-        })
-        .unwrap_or(config_path);
-    anchor
-        .parent()
-        .map_or_else(|| PathBuf::from(configured), |dir| dir.join(configured))
+    super::layers::user_file_path(
+        config_path,
+        report,
+        "HYA_MODELS_CONFIG",
+        "models_file",
+        report.settings.file.models_file.as_deref(),
+        "models.toml",
+    )
 }
 
 pub(super) fn parse_models(raw: &str) -> anyhow::Result<ModelsFile> {

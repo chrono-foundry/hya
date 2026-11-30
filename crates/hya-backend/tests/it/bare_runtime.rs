@@ -108,9 +108,6 @@ fn write_fake_provider_config(
     let config = r#"schema_version = 3
 default_model = "fake/model"
 
-[permission]
-model = "allow"
-rules = []
 "#;
     let models = format!(
         r#"schema_version = 1
@@ -124,6 +121,14 @@ models = [{{ id = "model" }}]
     );
     fs::write(cfg_dir.join("config.toml"), config)?;
     fs::write(cfg_dir.join("models.toml"), models)?;
+    let work = scratch.0.join("work");
+    fs::write(
+        cfg_dir.join("permissions.toml"),
+        format!(
+            "schema_version = 1\ndefault_mode = 'allow'\n[projects.{:?}]\ntrust = 'all'\n",
+            work
+        ),
+    )?;
     Ok(())
 }
 

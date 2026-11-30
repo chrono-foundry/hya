@@ -138,12 +138,13 @@ impl SessionEngine {
     ) -> Result<PermissionPlane, CoreError> {
         use crate::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
         let (root, recorded) = self.recorded_permission_mode(session).await?;
-        let mode = match recorded {
-            Some(recorded) => {
-                SessionPermissionMode::parse(&recorded).unwrap_or(SessionPermissionMode::Manual)
-            }
-            None => self.default_permission_mode(),
+        let scoped = binding.scoped_permission();
+        let plane = scoped.unwrap_or(&self.permission);
+        let plane = plane.with_permission_workdir(binding.workdir().to_path_buf());
+        let Some(recorded) = recorded else {
+            return Ok(plane);
         };
+        let mode = SessionPermissionMode::parse(&recorded).unwrap_or(SessionPermissionMode::Manual);
         let approver = match &mode {
             SessionPermissionMode::Bundle { bundle, mode } => {
                 binding.permission_mode_hooks(bundle, mode).map(|hooks| {
@@ -158,6 +159,14 @@ impl SessionEngine {
             }
             SessionPermissionMode::Manual | SessionPermissionMode::Yolo => None,
         };
-        Ok(derive_plane(&self.permission, &mode, approver))
+        let plane = if (scoped.is_some()
+            || plane.invocation_model() == Some(hya_tool::PermissionModel::Bypass))
+            && mode == SessionPermissionMode::Yolo
+        {
+            plane.with_invocation_model(hya_tool::PermissionModel::Bypass)
+        } else {
+            derive_plane(&plane, &mode, approver)
+        };
+        Ok(plane)
     }
 }

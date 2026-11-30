@@ -80,11 +80,14 @@ impl SessionPermissionMode {
     }
 
     /// Mode used when the root projection records none: `yolo` when the
-    /// process invocation model is `danger` (config or `--yolo`), else
+    /// process invocation model bypasses prompts, else
     /// `manual`.
     #[must_use]
     pub fn process_default(process_model: Option<PermissionModel>) -> Self {
-        if process_model == Some(PermissionModel::Danger) {
+        if matches!(
+            process_model,
+            Some(PermissionModel::Danger | PermissionModel::Bypass)
+        ) {
             Self::Yolo
         } else {
             Self::Manual
@@ -141,7 +144,7 @@ pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
 /// Derive one tool call's plane from the process plane and the mode.
 ///
 /// `yolo` → the `danger` invocation model on this plane only. `manual` and
-/// bundle modes → the process policy with a process-level `danger` lowered
+/// bundle modes → the process policy with a process-level bypass lowered
 /// to `default`, so asks really reach the user (or approver). `approver`
 /// (bundle modes only) is appended after the existing interceptors. The
 /// process plane itself is never mutated: rules, grants, and the ask channel
@@ -155,7 +158,10 @@ pub(crate) fn derive_plane(
     match mode {
         SessionPermissionMode::Yolo => process.with_invocation_model(PermissionModel::Danger),
         SessionPermissionMode::Manual | SessionPermissionMode::Bundle { .. } => {
-            let plane = if process.invocation_model() == Some(PermissionModel::Danger) {
+            let plane = if matches!(
+                process.invocation_model(),
+                Some(PermissionModel::Danger | PermissionModel::Bypass)
+            ) {
                 process.with_invocation_model(PermissionModel::Default)
             } else {
                 process.clone()

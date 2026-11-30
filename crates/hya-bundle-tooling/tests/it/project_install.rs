@@ -208,8 +208,10 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
         hya_tool::ToolRegistry::default(),
         hya_app::builtin_agent_catalog().unwrap(),
     ));
+    let config = root.join("config.toml");
+    hya_app::config::set_project_trust(&config, &root, hya_app::config::ProjectTrust::All).unwrap();
     let refresh = hya_app::ProjectScopeRefresh::new(Arc::new(
-        hya_app::InstalledBundleRefresh::new(root.join("registry.db")),
+        hya_app::InstalledBundleRefresh::new(root.join("registry.db")).with_config_file(config),
     ));
     let scope = hya_engine::CatalogScope::Project {
         id: hya_proto::ProjectId::new(),

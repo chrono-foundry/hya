@@ -143,15 +143,21 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(state: &Path) -> Self {
+    async fn new(state: &Path, roots: &[&Path]) -> Self {
         hya_bundle_prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             hya_app::builtin_agent_catalog().unwrap(),
         ));
-        let installed = Arc::new(hya_app::InstalledBundleRefresh::new(
-            state.join("registry.db"),
-        ));
+        let config = state.join("config.toml");
+        for root in roots {
+            hya_app::config::set_project_trust(&config, root, hya_app::config::ProjectTrust::All)
+                .unwrap();
+        }
+        let installed = Arc::new(
+            hya_app::InstalledBundleRefresh::new(state.join("registry.db"))
+                .with_config_file(config),
+        );
         let refresh = Arc::new(hya_app::ProjectScopeRefresh::new(installed));
         let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
         let engine = Arc::new(
@@ -276,7 +282,7 @@ async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
     )
     .await;
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
     let a = h.bind(&scope_a).await;
@@ -347,7 +353,7 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
     )
     .unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b, &empty_root]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
     let scope_empty = project(&[&empty_root]);
@@ -476,7 +482,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
         .await
         .unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
 
@@ -556,7 +562,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
         ),
     )
     .unwrap();
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&first, &second]).await;
     let scope = project(&[&first, &second]);
     assert_eq!(prompt_of(&h.bind(&scope).await, "winner-agent"), "FIRST");
     assert!(
@@ -574,7 +580,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
     let first2 = temp_path("new-shadow-first");
     let second2 = temp_path("new-shadow-second");
     write_project_process(&second2, "loser", "acme/shared");
-    let h2 = Harness::new(&state2).await;
+    let h2 = Harness::new(&state2, &[&first2, &second2]).await;
     let scope2 = project(&[&first2, &second2]);
     let b1 = h2.bind(&scope2).await;
     let pid = tool_pid(&b1, "shared__echo");
@@ -633,7 +639,7 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
 
     write_project_bundle(&bad, "kept", "acme/kept", "ORIGINAL");
     write_project_bundle(&good, "other", "acme/other", "BEFORE");
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&bad, &good]).await;
     let scope = project(&[&bad, &good]);
     let before = h.bind(&scope).await;
     assert_eq!(prompt_of(&before, "readable-agent"), "R");
@@ -707,7 +713,7 @@ async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retr
     );
     std::fs::write(root.join(".hya/bundles/proc/runtime.py"), script).unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root]).await;
     let scope = project(&[&root]);
     let first = h.bind(&scope).await;
     let original = tool_pid(&first, "proj-proc__echo");
@@ -799,7 +805,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     )
     .unwrap();
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root_a, &root_b]).await;
     let scope_a = project(&[&root_a]);
     let scope_b = project(&[&root_b]);
 

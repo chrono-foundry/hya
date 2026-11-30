@@ -22,8 +22,7 @@ use crate::runtime_registry::RuntimeSource;
 pub enum CatalogScope {
     /// No directory: the base snapshot (user skills only).
     Global,
-    /// A directory that belongs to no registered Project: the base snapshot
-    /// with that directory's inert tiers (skills keyed by the workdir).
+    /// A directory outside any registered Project, with its own trust and inert tiers.
     Directory(PathBuf),
     /// A registered Project: the base snapshot plus the Project's overlay.
     Project {
@@ -88,6 +87,24 @@ pub fn inert_catalog_dirs<'a>(workdir: Option<&'a Path>, roots: &'a [PathBuf]) -
         .collect()
 }
 
+/// Whether the workdir belongs to a trusted root, preferring the most specific root.
+#[must_use]
+pub fn trusted_workdir(workdir: &Path, scope: &CatalogScope, trusted_roots: &[PathBuf]) -> bool {
+    if trusted_roots.is_empty() {
+        return false;
+    }
+    let Some(workdir) = workdir.canonicalize().ok() else {
+        return false;
+    };
+    scope
+        .roots()
+        .iter()
+        .filter_map(|root| Some((root, root.canonicalize().ok()?)))
+        .filter(|(_, root)| workdir.starts_with(root))
+        .max_by_key(|(_, root)| root.components().count())
+        .is_some_and(|(root, _)| trusted_roots.contains(root))
+}
+
 /// Identity of one scope overlay in the registry.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ScopeKey {
@@ -139,6 +156,10 @@ pub struct ScopeOverlay {
     /// compare it with [`crate::RuntimeRegistry::scope_overlay`] to skip a
     /// rebuild. The registry never interprets it.
     pub fingerprint: [u8; 32],
+    /// Trusted roots for repository skill discovery. Absent preserves the host's default.
+    pub trusted_skill_roots: Option<Vec<PathBuf>>,
+    /// Isolated Project permission slot shared with existing turn bindings.
+    pub permission: Option<hya_tool::PermissionPlane>,
 }
 
 impl ScopeOverlay {
@@ -153,6 +174,8 @@ impl ScopeOverlay {
             bundle_efforts: BTreeMap::new(),
             project_bundle_dirs: BTreeMap::new(),
             fingerprint: [0; 32],
+            trusted_skill_roots: None,
+            permission: None,
         }
     }
 }

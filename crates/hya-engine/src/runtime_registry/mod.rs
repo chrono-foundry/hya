@@ -412,10 +412,7 @@ impl RuntimeRegistry {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        let directory = (!workdir.as_os_str().is_empty()).then_some(workdir);
-        self.bind_scoped_with_skills(scope, workdir, || {
-            self.discover_skills(directory, &[]).skills
-        })
+        self.bind_scoped_inner(scope, workdir, None::<fn() -> Vec<SkillCatalogEntry>>)
     }
 
     /// [`Self::bind_scoped`] with caller-supplied skill discovery for
@@ -431,15 +428,63 @@ impl RuntimeRegistry {
         workdir: &Path,
         discover: impl FnOnce() -> Vec<SkillCatalogEntry>,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        let discovered = if self.pure_skills {
-            (self.builtin_skills)()
+        self.bind_scoped_inner(scope, workdir, Some(discover))
+    }
+
+    fn bind_scoped_inner(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        discover: Option<impl FnOnce() -> Vec<SkillCatalogEntry>>,
+    ) -> Result<TurnBinding, RuntimeRefreshError> {
+        let supplied = if self.pure_skills {
+            Some((self.builtin_skills)())
         } else {
-            discover()
+            discover.map(|discover| discover())
         };
-        let mut last_generation = self
-            .publication
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = scope.key();
+        let (mut last_generation, overlay, discovered) = loop {
+            let before = self.scope_overlay(&key);
+            let discovered = supplied.is_none().then(|| {
+                let directory = (!workdir.as_os_str().is_empty()).then_some(workdir);
+                let (directory, roots) = match before
+                    .as_ref()
+                    .and_then(|overlay| overlay.trusted_skill_roots.as_deref())
+                {
+                    Some(roots) => (
+                        directory
+                            .filter(|dir| crate::catalog_scope::trusted_workdir(dir, scope, roots))
+                            .or_else(|| roots.first().map(PathBuf::as_path)),
+                        roots,
+                    ),
+                    None => (directory, scope.project_roots()),
+                };
+                self.discover_skills(directory, roots).skills
+            });
+            let generation = self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.scope_overlay(&key);
+            let before_roots = before
+                .as_ref()
+                .and_then(|overlay| overlay.trusted_skill_roots.as_deref());
+            let current_roots = current
+                .as_ref()
+                .and_then(|overlay| overlay.trusted_skill_roots.as_deref());
+            if before_roots.is_some() && current_roots.is_none() {
+                return Err(RuntimeRefreshError::InvalidCandidate(format!(
+                    "catalog scope {key} was invalidated during binding"
+                )));
+            }
+            if supplied.is_some() || before_roots == current_roots {
+                break (
+                    generation,
+                    current,
+                    supplied.or(discovered).unwrap_or_default(),
+                );
+            }
+        };
         let mut base = self.active();
         let agent_model_preferences = self.agent_model_preferences.borrow().clone();
         let mut agent_model_configuration = self.agent_model_configuration.borrow().clone();
@@ -454,7 +499,6 @@ impl RuntimeRegistry {
             base = self.publish_candidate(&mut last_generation, &base, candidate, &mut retired)?;
         }
 
-        let key = scope.key();
         let mut scopes = self
             .scopes
             .lock()
@@ -497,6 +541,11 @@ impl RuntimeRegistry {
             session_agent_models: Arc::new(BTreeMap::new()),
             place: Arc::new(BindingPlace {
                 workdir: workdir.to_path_buf(),
+                permission: overlay
+                    .as_ref()
+                    .and_then(|overlay| overlay.permission.clone()),
+                trusted_skill_roots: overlay
+                    .and_then(|overlay| overlay.trusted_skill_roots.clone()),
                 scope: scope.clone(),
                 project_bundle_dirs,
                 bundle_efforts,

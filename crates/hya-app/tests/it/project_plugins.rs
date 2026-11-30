@@ -137,16 +137,22 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(state: &Path) -> Self {
+    async fn new(state: &Path, roots: &[&Path]) -> Self {
         hya_bundle_prepare::install_source_preparer();
         let runtime = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             hya_app::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())
                 .unwrap(),
         ));
-        let installed = Arc::new(hya_app::InstalledBundleRefresh::new(
-            state.join("registry.db"),
-        ));
+        let config = state.join("config.toml");
+        for root in roots {
+            hya_app::config::set_project_trust(&config, root, hya_app::config::ProjectTrust::All)
+                .unwrap();
+        }
+        let installed = Arc::new(
+            hya_app::InstalledBundleRefresh::new(state.join("registry.db"))
+                .with_config_file(config),
+        );
         let refresh = Arc::new(hya_app::ProjectScopeRefresh::new(installed));
         let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
         let engine = Arc::new(
@@ -199,7 +205,8 @@ async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decisio
 
 #[tokio::test]
 async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
-    let _env = crate::support::env_read_lock().await;
+    let _lock = crate::support::env_lock().await;
+    let mut env = crate::support::EnvVarGuard::new();
     let state = temp_path("iso-state");
     let first = temp_path("iso-first");
     let second = temp_path("iso-second");
@@ -218,7 +225,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     .unwrap();
 
     // 1. Lazy start, scope isolation, hooks, and first-root wins by plugin ID.
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&first, &second]).await;
     let dir = h.bind(&CatalogScope::Directory(first.clone())).await;
     let global = h.engine.bind_global_runtime().await.unwrap();
     assert!(dir.resolve_tool("shared__echo").is_none());
@@ -249,6 +256,10 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     // 2. Process-wide config.toml plugin wins over same-ID project manifest and chains hooks.
     let cfg_root = temp_path("cfg-root");
     let other_root = temp_path("cfg-other");
+    let config = state.join("config.toml");
+    env.set("HYA_CONFIG", &config);
+    hya_app::config::set_project_trust(&config, &cfg_root, hya_app::config::ProjectTrust::All)
+        .unwrap();
     write_plugin(&cfg_root, "alpha", "alpha", "project");
     write_plugin(&cfg_root, "configured", "configured", "project");
     let alpha_py = cfg_root.join(".hya/plugins/alpha/plugin.py");
@@ -400,7 +411,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
     write_manifest(&root, "watcher", "watcher", "");
     write_plugin(&root_evict, "beta", "beta", "b");
 
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root, &root_evict]).await;
     let project_id = h
         .engine
         .store()
@@ -490,7 +501,7 @@ async fn hot_reload_failed_project_plugin_keeps_source_and_explicit_refresh_retr
     let root = temp_path("failed-plugin");
     write_plugin(&root, "alpha", "alpha", "original");
     write_plugin(&root, "beta", "beta", "original");
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&root]).await;
     let scope = project(&[&root]);
     let first = h.bind(&scope).await;
     let original = echo(&first, "alpha__echo").pid;
@@ -531,7 +542,7 @@ async fn project_plugin_config_override_keeps_manifest_command_and_applies_enabl
     let config = state.join("config.toml");
     env.set("HYA_CONFIG", &config);
     write_plugin(&workdir, "analyzer", "analyzer", "manifest");
-    let h = Harness::new(&state).await;
+    let h = Harness::new(&state, &[&workdir]).await;
     let project = project(&[&workdir]);
     assert_eq!(
         echo(&h.bind(&project).await, "analyzer__echo").origin,

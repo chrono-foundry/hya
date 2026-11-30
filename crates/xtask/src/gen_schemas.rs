@@ -201,8 +201,8 @@ cost = { input = 0.55, output = 2.19 }
 extends = "default"
 models_file = "catalog/review.toml"
 reasoning = "high"
-[permission]
-rules = [{ target = "tool", selector = "write", permission = "deny" }]
+permissions_file = "permissions/review.toml"
+permission_preset = "review"
 [plugins.analyzer.config]
 strict = true
 [bundles."hya/network"]

@@ -36,12 +36,13 @@ profile = "bare"
 | `reasoning` | `string` | — | Global fallback thinking effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `profile` | `string` | `default` | Select a standalone profile. |
 | `models_file` | `string` | Sibling `models.toml` | Override the provider and model declarations file. |
+| `permissions_file` | `string` | Sibling `permissions.toml` | Select a user-local permission and trust file. |
+| `permission_preset` | `string` | — | Select a named preset from the permissions file. |
 | `provider_retry` | `ProviderRetry` | Defaults | Default retry/replay budget for every provider route (overridden per provider or via `HYA_PROVIDER_RETRY_*`). |
 | `agents` | `map<id, AgentPref>` | `{}` | Per-agent pinned `model` and `reasoning` effort, by Agent id whatever bundle provides the Agent. |
 | `roles` | `map<name, string \| string[]>` | `{}` | Named model references, role aliases, and ordered failover candidates. |
 | `categories` | `map<name, string \| string[]>` | `{}` | Compatibility entries. A role with the same name takes precedence. |
 | `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Controls which of the 21 built-in bundles under `bundles/builtin/` load at startup, provider bundles included. |
-| `permission` | `PermissionConfig` | `{model: default, rules: []}` | Default permission posture and ordered regex rules. |
 | `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
 | `tools` | `{code?: {mode: normal \| with_tools \| only}}` | `{code: {mode: normal}}` | Core Code Mode (`packages/hya-code-mode`) mode setting. |
@@ -105,26 +106,52 @@ reasoning = "low"
 
 ---
 
-### `permission`
+### User-local permissions and Project trust
+
+Set permission rules and Project trust in `permissions.toml` beside the user
+`config.toml`. In the base config or a user profile, set `permissions_file` to
+choose a different file. Relative paths resolve beside the file that declares
+them. A nonempty `HYA_PERMISSIONS_CONFIG` takes precedence. Use
+`permission_preset = "review"` in the base config or the active profile to
+apply the preset in this example.
 
 ```toml
-[permission]
-model = "default"
+schema_version = 1
+default_mode = "default"
+deny = ["Read(.env)"]
 
-[[permission.rules]]
-target = "command"
-selector = '^cargo (check|test)\b'
-permission = "allow"
+[presets.review]
+default_mode = "plan"
+allow = ["Bash(git status)", "Bash(git diff *)"]
+
+[projects."/home/alex/src/app"]
+trust = "all"
+ask = ["Bash(git push *)"]
 ```
 
-| `permission.model` | Behavior |
-| --- | --- |
-| `default` | Evaluates `rules` in order (last match wins). Unmatched read-only & `task` tools are allowed; edits, MCP calls, web fetches, and `bash` commands ask. |
-| `allow` | Any matching `deny` rule blocks; everything else runs without asking (including outside directories). |
-| `strict` | Any matching `deny` rule blocks; everything else asks unless previously saved with *Always allow*. |
-| `danger` | Allows everything immediately, bypassing even `deny` rules (same as `--yolo`). |
+The file requires integer `schema_version = 1`. The optional root keys
+`default_mode` (string) and `bypass_ignores_deny` (boolean) default to
+`"default"` and `false`. The `deny`, `ask`, and `allow` arrays contain
+Claude Code-style rule strings and apply in that order. The
+`additional_directories` array contains absolute directory strings. Missing
+directories are skipped with a warning.
 
----
+The `[presets.<name>]` and `[projects."<canonical-path>"]` tables accept the
+same policy keys. Rule and directory arrays extend the global lists. Scalar
+overrides apply from the global file to the preset to the Project. Among
+multiple Project modes the strictest applies. The CLI's `--yolo` mode
+override takes precedence and selects `bypass`, which still enforces denials
+unless `bypass_ignores_deny` is enabled. The supported mode labels and rule
+patterns are defined in [ADR-0042](../adr/0042-permissions-toml-and-project-trust.md).
+
+Project entries may also specify `trust` as `"none"`, `"limited"`, or
+`"all"`, and `updated_at` as an RFC 3339 string. An explicit `none` on any
+root blocks the binding. An undecided root uses limited behavior for runtime
+bindings. Limited roots contribute no repository configuration, bundles,
+plugins, skills, or command templates. User skill directories remain
+available. Each root marked `all` can contribute its own repository files.
+The runtime checks for changes at binding and retains its last valid
+permissions when a file edit is invalid.
 
 The optional `[provider_retry]` table sets `max_attempts` (nonnegative integer)
 and `backoff_base_ms` and `backoff_max_ms` (positive integer milliseconds).
@@ -135,9 +162,7 @@ Per-provider retry fields override it field by field, and the
 
 Each MCP entry accepts `command` (string array for stdio), `url` (string for a
 remote endpoint), `transport` (string), `env` (string map), `timeout_ms`
-(nonnegative integer), and `enabled` (boolean). Permission rules take
-`target` (`tool`, `mcp`, or `command`), a regex string `selector`,
-and `permission` (`allow`, `deny`, or `ask`).
+(nonnegative integer), and `enabled` (boolean).
 
 ```toml
 [mcp.local-stdio]
@@ -329,15 +354,14 @@ roots of a registered Project. The layer order, from lowest to highest, is
 4. Local Project config, primary root last.
 5. Supported environment overrides and CLI flags, with flags taking precedence.
 
-Tables merge recursively. Scalars and arrays replace earlier values, except
-`permission.rules`, which concatenates arrays in that order. External bundle
+Tables merge recursively. Scalars and arrays replace earlier values. External bundle
 files supply defaults underneath the effective inline bundle table.
 
 Both Project files allow only `default_model`, `default_agent`, `reasoning`,
-`profile`, `roles`, `categories`, `agents`, `permission`, `mcp`, `tools`,
+`profile`, `roles`, `categories`, `agents`, `mcp`, `tools`,
 `context`, `bundles`, and `plugins`. A Project-selected profile must exist
-in the user profile directory. Shared Project config rejects
-`permission.model = "danger"`. Under `bundles.builtin`, Project config can
+in the user profile directory. Shared Project config cannot select a profile
+with a preset that switches to bypass. Under `bundles.builtin`, Project config can
 enable known first-party bundle IDs but cannot set the built-in `profile` or
 use a nonempty `disable` list. Other bundle entries must be tables keyed by
 bundle ID. Project plugin entries allow only `enabled` and `config` for IDs

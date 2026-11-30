@@ -42,10 +42,6 @@ command = ["check"]
 base = true
 [bundles."acme/addon"]
 base = true
-[[permission.rules]]
-target = "tool"
-selector = "one"
-permission = "allow"
 "#,
     )?;
     let parent = write(
@@ -56,10 +52,6 @@ default_agent = "parent"
 models_file = "alternate.toml"
 [bundles."acme/addon"]
 list = [1, 2]
-[[permission.rules]]
-target = "tool"
-selector = "two"
-permission = "ask"
 "#,
     )?;
     write(
@@ -95,10 +87,6 @@ profile = "review"
 enabled = false
 [plugins.check.config]
 local = true
-[[permission.rules]]
-target = "tool"
-selector = "three"
-permission = "deny"
 "#,
     )?;
 
@@ -120,10 +108,6 @@ permission = "deny"
     assert_eq!(
         scoped.table["plugins"]["check"]["config"]["local"].as_bool(),
         Some(true)
-    );
-    assert_eq!(
-        scoped.table["permission"]["rules"].as_array().map(Vec::len),
-        Some(3)
     );
     assert_eq!(
         scoped.settings.bundle_config_json("acme/addon"),
@@ -161,7 +145,14 @@ fn rejects_forbidden_project_values_and_invalid_profile_chains() -> anyhow::Resu
     for (contents, error) in [
         ("models_file = 'mine.toml'", "models_file"),
         ("[providers.bad]\napi_key = 'bad'", "providers"),
-        ("[permission]\nmodel = 'danger'", "permission.model"),
+        (
+            "[permission]\nmodel = 'danger'",
+            "permissions and trust are user-local only",
+        ),
+        (
+            "permissions_file = 'repo.toml'",
+            "permissions and trust are user-local only",
+        ),
         ("[plugins.bad]\ncommand = ['bad']", "plugins.bad.command"),
         ("[plugins.bad]\nenabled = false", "plugins.bad"),
         ("[bundles.builtin]\nprofile = 'bare'", "bundles.builtin"),
@@ -202,11 +193,16 @@ fn rejects_forbidden_project_values_and_invalid_profile_chains() -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("expected depth error"))?;
     assert!(format!("{depth:#}").contains("depth 8"));
 
-    // Shared project config cannot escalate via a profile that sets permission.model = "danger".
+    // A repository cannot select a profile whose preset switches to bypass.
+    write(
+        root,
+        "permissions.toml",
+        "schema_version = 1\n[presets.unsafe]\ndefault_mode = 'danger'\n",
+    )?;
     write(
         root,
         "profiles/danger-prof.toml",
-        "[permission]\nmodel = 'danger'\n",
+        "permission_preset = 'unsafe'\n",
     )?;
     write(&project, ".hya/config.toml", "profile = 'danger-prof'\n")?;
     let escalated = load_effective_config(&config, std::slice::from_ref(&project))

@@ -734,7 +734,10 @@ async fn list_commands(
             )
         }
         None => {
-            let place = catalog_scope(&st, &request.directory).await?;
+            let place = catalog_scope(&st, &request.directory)
+                .await?
+                .with_trust(&st)
+                .await?;
             crate::support::command_catalog::listing(&st, &place)
         }
     };
@@ -792,7 +795,10 @@ async fn list_skills(
             crate::support::skill_catalog::session_listing(&st, session, &place).await
         }
         None => {
-            let place = catalog_scope(&st, &request.directory).await?;
+            let place = catalog_scope(&st, &request.directory)
+                .await?
+                .with_trust(&st)
+                .await?;
             crate::support::skill_catalog::listing(&st, &place)
         }
     };

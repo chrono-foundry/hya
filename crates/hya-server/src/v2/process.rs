@@ -128,7 +128,10 @@ async fn bootstrap(
 ) -> Result<Json<pb::Bootstrap>, V2Error> {
     let request: pb::GetBootstrapRequest = super::query_request(&[], &query)?;
     // Without a scope the catalog rows are the global (project-less) view.
-    let place = catalog_scope(&st, &request.directory).await?;
+    let place = catalog_scope(&st, &request.directory)
+        .await?
+        .with_trust(&st)
+        .await?;
 
     let agents = super::catalog::agent_rows(&st, &place).await?;
     let snapshot = st.engine.provider_catalog_snapshot();

@@ -24,6 +24,8 @@ pub struct TurnBinding {
 /// Where a [`TurnBinding`] was bound: one `Arc` keeps the binding small.
 pub(super) struct BindingPlace {
     pub(super) workdir: PathBuf,
+    pub(super) permission: Option<PermissionPlane>,
+    pub(super) trusted_skill_roots: Option<Vec<PathBuf>>,
     pub(super) scope: CatalogScope,
     pub(super) project_bundle_dirs: Arc<BTreeMap<String, PathBuf>>,
     pub(super) bundle_efforts: Arc<BTreeMap<String, BTreeMap<String, ReasoningEffort>>>,
@@ -40,6 +42,8 @@ impl BindingPlace {
     fn new(workdir: PathBuf, scope: CatalogScope) -> Arc<Self> {
         Arc::new(Self {
             workdir,
+            permission: None,
+            trusted_skill_roots: None,
             scope,
             project_bundle_dirs: Arc::new(BTreeMap::new()),
             bundle_efforts: Arc::new(BTreeMap::new()),
@@ -51,6 +55,17 @@ impl BindingPlace {
 }
 
 impl TurnBinding {
+    /// Roots authorized for discovery of repository skills and prompt templates.
+    /// Absent when the runtime host did not configure Project trust.
+    #[must_use]
+    pub fn trusted_skill_roots(&self) -> Option<&[PathBuf]> {
+        self.place.trusted_skill_roots.as_deref()
+    }
+
+    pub(crate) fn scoped_permission(&self) -> Option<&PermissionPlane> {
+        self.place.permission.as_ref()
+    }
+
     #[must_use]
     /// Config generation of the retained snapshot.
     pub fn generation(&self) -> ConfigGeneration {

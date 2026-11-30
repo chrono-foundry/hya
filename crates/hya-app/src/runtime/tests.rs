@@ -1236,11 +1236,13 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
     assert!(notice.config_path.ends_with("hya/config.toml"));
     assert!(notice.render().contains("OFFLINE"));
 
-    // 2. Startup snapshot frozen across later config edits; permission + yolo; invalid rule falls back to Strict.
+    // 2. Startup snapshot frozen across later config edits; permission + yolo; invalid rules fail startup.
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, "schema_version = 3\nreasoning = \"high\"\n").unwrap();
+    let permissions_path = config_path.with_file_name("permissions.toml");
     std::fs::write(
-        &config_path,
-        "schema_version = 3\nreasoning = \"high\"\n\n[permission]\nmodel = \"allow\"\n",
+        &permissions_path,
+        "schema_version = 1\ndefault_mode = 'allow'\n",
     )
     .unwrap();
     let rt = resolve_runtime(None, RuntimeFlags::default())
@@ -1254,7 +1256,7 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
             .with_yolo(true)
             .permission
             .model(),
-        PermissionModel::Danger
+        PermissionModel::Bypass
     );
     std::fs::write(&config_path, "schema_version = 3\nreasoning = \"low\"\n").unwrap();
     let agent = agent_base_with_model(&rt.model, None);
@@ -1280,18 +1282,16 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
     built.shutdown().await.unwrap();
 
     std::fs::write(
-        &config_path,
-        "schema_version = 3\n\n[permission]\nrules = [{ target = \"tool\", selector = \"(\", permission = \"allow\" }]\n",
+        &permissions_path,
+        "schema_version = 1\nallow = ['Bash(re:()']\n",
     )
     .unwrap();
-    assert_eq!(
+    assert!(
         resolve_runtime(None, RuntimeFlags::default())
             .await
-            .unwrap()
-            .permission
-            .model(),
-        PermissionModel::Strict
+            .is_err()
     );
+    std::fs::remove_file(&permissions_path).unwrap();
 
     // 3. Websearch + webfetch independent exposure via per-bundle `hya/network` config.toml.
     std::fs::write(&config_path, "schema_version = 3\n").unwrap();
@@ -3165,6 +3165,13 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
         "Skill body.",
     );
 
+    config::set_project_trust(
+        &config::active_config_path(),
+        &workdir,
+        config::ProjectTrust::All,
+    )
+    .unwrap();
+
     let bare_settings = || {
         let mut settings = config::EngineSettings::default();
         settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
@@ -3215,7 +3222,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
     .await
     .unwrap();
 
-    let binding = built.engine().bind_runtime(&workdir).unwrap();
+    let binding = built.engine().bind_root_runtime(&workdir).await.unwrap();
     let registry_names: std::collections::BTreeSet<String> = binding
         .tool_schemas()
         .into_iter()
@@ -3639,4 +3646,111 @@ async fn builtin_selection_precedence_and_bundles_flag() {
     .await
     .unwrap();
     assert_eq!(wf_tui.default_agent.as_deref(), Some("hya-main"));
+}
+
+#[tokio::test]
+async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> anyhow::Result<()> {
+    use config::{ProjectTrust, RuleBucket, add_permission_rule, set_project_trust};
+    use hya_engine::{CatalogScope, CoreError};
+    use hya_tool::Invocation;
+
+    let home = tempdir();
+    let first = tempdir();
+    let second = tempdir();
+    let _env = EnvGuard::with_home(&home, &first);
+    let config_path = config::active_config_path();
+    let global = config_path.parent().unwrap().join("skills/global");
+    write_skill(&global, "global", "Global skill", "global");
+    write_skill(
+        &first.join(".hya/skills/first"),
+        "first",
+        "First skill",
+        "first",
+    );
+    write_skill(
+        &second.join(".agents/skills/second"),
+        "second",
+        "Second skill",
+        "second",
+    );
+    std::fs::create_dir_all(second.join(".hya"))?;
+    std::fs::write(second.join(".hya/config.toml"), "invalid [[!")?;
+    set_project_trust(&config_path, &first, ProjectTrust::All)?;
+    set_project_trust(&config_path, &second, ProjectTrust::Limited)?;
+    let runtime = resolve_runtime(
+        None,
+        RuntimeFlags {
+            bare: true,
+            ..RuntimeFlags::default()
+        },
+    )
+    .await?;
+    let agent = agent_base_for_runtime(&runtime, None)?;
+    let mut built = build_session_engine(
+        SessionStore::connect_memory().await?,
+        runtime.router,
+        &agent,
+        runtime.mcp,
+        runtime.plugins,
+        (runtime.permission, runtime.settings),
+    )
+    .await?;
+    let engine = built.engine();
+    let scope = CatalogScope::Project {
+        id: hya_proto::ProjectId::new(),
+        roots: vec![first.clone(), second.clone()],
+    };
+    let binding = engine.bind_scope_runtime(&scope, &second).await?;
+    let names: Vec<_> = binding
+        .skills()
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert!(names.contains(&"global"), "{names:?}");
+    assert!(names.contains(&"first"), "{names:?}");
+    assert!(!names.contains(&"second"), "{names:?}");
+    let registry = engine.runtime_registry();
+    let slot = registry
+        .scope_overlay(&scope.key())
+        .unwrap()
+        .permission
+        .clone()
+        .unwrap();
+    let command = Invocation::command("bash", "git status");
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Ask);
+    add_permission_rule(
+        &config_path,
+        Some(&second),
+        RuleBucket::Deny,
+        "Bash(git status)",
+    )?;
+    engine.bind_scope_runtime(&scope, &second).await?;
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Deny);
+    assert_eq!(
+        engine.permission_plane().evaluate_invocation(&command).mode,
+        Mode::Ask
+    );
+
+    let permissions_path = config::active_permissions_path()?;
+    let valid = std::fs::read_to_string(&permissions_path)?;
+    std::fs::write(&permissions_path, "invalid [[!")?;
+    engine.bind_scope_runtime(&scope, &second).await?;
+    assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Deny);
+    std::fs::write(&permissions_path, valid)?;
+    set_project_trust(&config_path, &first, ProjectTrust::Limited)?;
+    let limited = engine.bind_scope_runtime(&scope, &second).await?;
+    assert!(
+        limited
+            .skills()
+            .iter()
+            .all(|skill| skill.name != "first" && skill.name != "second")
+    );
+    set_project_trust(&config_path, &second, ProjectTrust::None)?;
+    assert!(matches!(
+        engine.bind_scope_runtime(&scope, &first).await,
+        Err(CoreError::Invalid(message)) if message.contains("project trust is set to none")
+    ));
+    assert!(registry.scope_overlay(&scope.key()).is_none());
+    built.shutdown().await?;
+    Ok(())
 }

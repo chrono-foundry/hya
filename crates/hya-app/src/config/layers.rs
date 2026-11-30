@@ -104,15 +104,6 @@ fn merge_at(
         path.push(key.clone());
         let existing = table.get_mut(&key);
         match (existing, value) {
-            (Some(toml::Value::Array(base)), toml::Value::Array(higher))
-                if path.as_slice() == ["permission", "rules"] =>
-            {
-                base.extend(higher);
-                provenance
-                    .entry(path.clone())
-                    .or_default()
-                    .push(source.clone());
-            }
             (existing, toml::Value::Table(higher)) if !higher.is_empty() => {
                 if !matches!(existing, Some(toml::Value::Table(_))) {
                     provenance.retain(|key, _| !key.starts_with(path));
@@ -160,8 +151,15 @@ fn declared_project_plugins(roots: &[PathBuf]) -> anyhow::Result<BTreeSet<String
     Ok(declared)
 }
 
-fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::Result<()> {
+fn validate_project(config: &Path, table: &toml::Table) -> anyhow::Result<()> {
     for key in table.keys() {
+        ensure!(
+            !matches!(
+                key.as_str(),
+                "permission" | "permissions" | "permissions_file" | "permission_preset"
+            ),
+            "permissions and trust are user-local only; configure them in permissions.toml"
+        );
         ensure!(
             matches!(
                 key.as_str(),
@@ -172,7 +170,6 @@ fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::
                     | "roles"
                     | "categories"
                     | "agents"
-                    | "permission"
                     | "mcp"
                     | "tools"
                     | "context"
@@ -189,16 +186,6 @@ fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::
             profile.is_file(),
             "project profile {name:?} must exist at {}",
             profile.display()
-        );
-    }
-    if !local {
-        ensure!(
-            table
-                .get("permission")
-                .and_then(|value| value.get("model"))
-                .and_then(toml::Value::as_str)
-                != Some("danger"),
-            "shared project configuration cannot set permission.model = \"danger\""
         );
     }
     if let Some(plugins) = table.get("plugins") {
@@ -251,6 +238,12 @@ pub fn load_effective_config(
     registered_roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
     let mut report = load_layers(config_file, registered_roots)?;
+    if report.shared_project_preset().is_some() {
+        let user = load_existing_layers(config_file, &[])?;
+        let path = super::permissions_path_from_report(config_file, &user);
+        report
+            .validate_project_permission_preset(&super::PermissionsStore::open(path)?.snapshot())?;
+    }
     add_external_bundles(config_file, &mut report)?;
     apply_environment(&mut report)?;
     report.settings.file = parse_config(&toml::to_string(&report.table)?)
@@ -291,7 +284,7 @@ pub(crate) fn load_existing_layers(
                 continue;
             }
             if let Some(project) = read_table(&path)? {
-                validate_project(config_file, &project, local)
+                validate_project(config_file, &project)
                     .with_context(|| format!("load {}", path.display()))?;
                 let source = if local {
                     ConfigSource::ProjectLocal(path)
@@ -318,23 +311,10 @@ pub(crate) fn load_existing_layers(
         }
     }
     let (name, source) = profile_override().unwrap_or(active);
-    let selected_by_shared_project = matches!(source, ConfigSource::ProjectShared(_));
     if let Some(base) = base {
         merge_layer(&mut table, base, &mut provenance, &base_source);
     }
     for (profile, layer) in profile_chain(config_file, &name, true)? {
-        if selected_by_shared_project
-            && layer
-                .get("permission")
-                .and_then(|value| value.get("model"))
-                .and_then(toml::Value::as_str)
-                == Some("danger")
-        {
-            anyhow::bail!(
-                "shared project configuration cannot select profile {:?} because it sets permission.model = \"danger\"",
-                profile.name
-            );
-        }
         merge_layer(
             &mut table,
             layer,
@@ -381,6 +361,7 @@ pub(crate) fn load_existing_layers(
         settings: EngineSettings {
             file,
             config_file: Some(config_file.to_owned()),
+            ..EngineSettings::default()
         },
         table,
         provenance,
@@ -535,11 +516,46 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
 }
 
 impl EffectiveConfigReport {
+    fn shared_project_preset(&self) -> Option<&str> {
+        self.settings.file.permission_preset.as_deref().filter(|_| {
+            matches!(
+                self.provenance
+                    .get(&vec!["profile".into()])
+                    .and_then(|sources| sources.last()),
+                Some(ConfigSource::ProjectShared(_))
+            )
+        })
+    }
+
+    pub(crate) fn validate_project_permission_preset(
+        &self,
+        file: &super::PermissionsFile,
+    ) -> anyhow::Result<()> {
+        if let Some(name) = self.shared_project_preset() {
+            let preset = file
+                .presets
+                .get(name)
+                .with_context(|| format!("unknown permission preset {name:?}"))?;
+            ensure!(
+                !matches!(
+                    preset.default_mode,
+                    Some(hya_tool::PermissionModel::Bypass | hya_tool::PermissionModel::Danger)
+                ),
+                "shared project configuration cannot select profile {:?} with a bypass permission preset",
+                self.settings.active_profile()
+            );
+        }
+        Ok(())
+    }
+
     /// Check effective permission rules and MCP declarations without starting services.
     pub fn validate(&self, config_file: &Path) -> anyhow::Result<()> {
-        super::file::resolve_permission(&self.settings.file)
-            .and_then(|_| super::file::resolve_mcp(&self.settings.file))
-            .with_context(|| format!("validate effective config for {}", config_file.display()))?;
+        super::PermissionsStore::with_preset(
+            super::permissions_path_from_report(config_file, self),
+            self.settings.file.permission_preset.clone(),
+        )
+        .and_then(|_| super::file::resolve_mcp(&self.settings.file))
+        .with_context(|| format!("validate effective config for {}", config_file.display()))?;
         Ok(())
     }
 
@@ -566,7 +582,10 @@ impl EffectiveConfigReport {
             );
         }
         if yolo {
-            add("--yolo", toml::from_str("[permission]\nmodel = 'danger'")?);
+            add(
+                "--yolo",
+                toml::Table::from_iter([("permission_mode".into(), "bypass".into())]),
+            );
         }
         if bare || bundles.is_some() {
             let selection = crate::builtin_selection_for(bare, bundles)?;
@@ -589,4 +608,34 @@ impl EffectiveConfigReport {
         }
         Ok(())
     }
+}
+
+pub(super) fn user_file_path(
+    config_path: &Path,
+    report: &EffectiveConfigReport,
+    env: &str,
+    key: &str,
+    configured: Option<&str>,
+    default_name: &str,
+) -> PathBuf {
+    if let Some(path) = std::env::var_os(env).filter(|path| !path.is_empty()) {
+        return path.into();
+    }
+    let Some(configured) = configured else {
+        return config_path.with_file_name(default_name);
+    };
+    let anchor = report
+        .provenance
+        .get(&vec![key.to_owned()])
+        .and_then(|sources| sources.last())
+        .and_then(|source| match source {
+            super::ConfigSource::Profile { path, .. } | super::ConfigSource::BaseConfig(path) => {
+                Some(path.as_path())
+            }
+            _ => None,
+        })
+        .unwrap_or(config_path);
+    anchor
+        .parent()
+        .map_or_else(|| PathBuf::from(configured), |dir| dir.join(configured))
 }
