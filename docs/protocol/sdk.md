@@ -51,6 +51,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Session lifecycle, transcript, and catalogs
+
+Use these methods to manage sessions and fetch the data an editor needs to
+resume a session. In the signatures below, `pb` is `hya_api::v2`.
+
+| `Sdk` method | HTTP route |
+| --- | --- |
+| `pub async fn delete_session(&self, session: &str) -> Result<(), SdkError>` | `DELETE /v2/sessions/{session}` |
+| `pub async fn fork_session(&self, session: &str) -> Result<pb::SessionInfo, SdkError>` | `POST /v2/sessions/{session}/fork` |
+| `pub async fn list_messages_page(&self, session: &str, page: &pb::PageRequest) -> Result<pb::ListMessagesResponse, SdkError>` | `GET /v2/sessions/{session}/messages` |
+| `pub async fn list_models(&self, page: &pb::PageRequest) -> Result<pb::ListModelsResponse, SdkError>` | `GET /v2/models` |
+| `pub async fn list_session_commands(&self, session: &str, page: &pb::PageRequest) -> Result<pb::ListCommandsResponse, SdkError>` | `GET /v2/commands?session={session}` |
+| `pub async fn list_session_permission_modes(&self, session: &str) -> Result<pb::ListPermissionModesResponse, SdkError>` | `GET /v2/permission-modes?session={session}` |
+
+`fork_session` copies the transcript at the session's current head.
+`delete_session` deletes the session and its descendant sessions. Paged reads
+pass `page.cursor` and `page.limit` as query parameters. For example, to read the
+first 50 messages in a fork:
+
+```rust,ignore
+use hya_api::v2 as pb;
+
+let fork = sdk.fork_session(&session.id).await?;
+let transcript = sdk
+    .list_messages_page(&fork.id, &pb::PageRequest { limit: 50, cursor: String::new() })
+    .await?;
+```
+
 ### Handling reconnects and `resync`
 
 `stream_session` opens a single SSE connection without hidden background retries, keeping your UI state predictable:

@@ -513,7 +513,7 @@ at launch instead of fanning out over every list rpc.
 
 ## Service `Project`
 
-Project and VCS surface. A Project (ADR-0024) is a named, ordered,
+Project and VCS surface. A Project is a named, ordered,
 non-empty list of absolute root directories on the backend machine; the
 first root is the primary root. Sessions belong to at most one Project.
 
