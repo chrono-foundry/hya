@@ -4,12 +4,12 @@
 //    interceptors, click/key events, and `/extensions`.
 // 2. `.hyabundle` install/disable/enable/trust/uninstall lifecycle through
 //    `/bundles` against a real `hya serve`.
-// 3. `xtask package-bundle plugins/disk-inspector` real package install,
+// 3. `xtask package-bundle` real package install of a JS process + TUI bundle,
 //    bundle HTTP route `/api/info`, and opt-in extension pane split/resize/close.
 
 import { execFileSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -117,7 +117,7 @@ test.describe("project bundle TUI extension sidecar", () => {
   })
 })
 
-test.describe(".hyabundle package install and disk-inspector", () => {
+test.describe(".hyabundle package install and opt-in API pane", () => {
   test.use({ projectBundles: { "basic-tui-components": basicTuiComponents() } })
 
   async function openBundles(term: Tui): Promise<void> {
@@ -164,11 +164,87 @@ test.describe(".hyabundle package install and disk-inspector", () => {
     await term.waitForText("Uninstalled e2e/bundle-panel")
   })
 
-  test("packages and installs standalone plugins/disk-inspector and opens its opt-in pane", async ({ tui, backend }) => {
-    const directory = await mkdtemp(join(tmpdir(), "disk-inspector-package-"))
+  test("packages and installs a JS process + TUI bundle and opens its opt-in pane", async ({ tui, backend }) => {
+    const directory = await mkdtemp(join(tmpdir(), "api-pane-package-"))
     try {
-      const archive = join(directory, "disk-inspector.hyabundle")
-      execFileSync(locateXtask(), ["package-bundle", join(repo, "plugins/disk-inspector"), archive])
+      const srcDir = join(directory, "src")
+      await mkdir(join(srcDir, "backend"), { recursive: true })
+      await mkdir(join(srcDir, "tui"), { recursive: true })
+      await mkdir(join(srcDir, "schemas"), { recursive: true })
+      await writeFile(join(srcDir, "bundle.yaml"), [
+        "kind: Bundle",
+        "schema_version: 2",
+        "identity:",
+        "  id: e2e/api-pane",
+        "  version: 0.1.0",
+        "  publisher: e2e",
+        "runtime:",
+        "  kind: js",
+        "  mode: process",
+        "  entry: backend/main.ts",
+        "  command: [bun, run, '${BUNDLE_ROOT}/backend/main.ts']",
+        "assets:",
+        "  - { id: backend-main, path: backend/main.ts }",
+        "  - { id: tui-main, path: tui/main.ts }",
+        "  - { id: info-schema, path: schemas/info.json }",
+        "tui:",
+        "  api_version: 2",
+        "  entry: tui/main.ts",
+        "  sdk: \"2.0.0\"",
+        "  permissions: [tui.panel]",
+        "apis:",
+        "  - id: info",
+        "    method: GET",
+        "    scope: global",
+        "    path: /info",
+        "    description: E2E API pane identity",
+        "    response_schema: schemas/info.json",
+        "",
+      ].join("\n"))
+      await writeFile(join(srcDir, "schemas/info.json"), JSON.stringify({
+        type: "object",
+        required: ["ok"],
+        properties: { ok: { const: true } },
+      }))
+      await writeFile(join(srcDir, "backend/main.ts"), [
+        'import { createInterface } from "node:readline"',
+        'const reply = (id: unknown, result: unknown) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\\n`)',
+        'for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {',
+        '  const msg = JSON.parse(line)',
+        '  if (msg.id === undefined) continue',
+        '  if (msg.method === "initialize") {',
+        '    reply(msg.id, { protocol_version: 1, plugin: { id: "api-pane", version: "0.1.0", kind: "bun" }, tools: [], hooks: [], apis: [{ name: "info", description: "info" }] })',
+        '  } else if (msg.method === "api/request") {',
+        '    if (msg.params?.api === "info" && msg.params?.method === "GET" && msg.params?.path === "/info") {',
+        '      reply(msg.id, { status: 200, body: { ok: true } })',
+        '    } else {',
+        '      reply(msg.id, { status: 404, body: { error: { code: "endpoint_not_found", message: "unexpected api/request" } } })',
+        '    }',
+        '  } else if (msg.method === "shutdown") {',
+        '    reply(msg.id, {}); break',
+        '  } else {',
+        '    reply(msg.id, {})',
+        '  }',
+        '}',
+        "",
+      ].join("\n"))
+      await writeFile(join(srcDir, "tui/main.ts"), [
+        'import { defineTuiExtension } from "@hya/tui-sdk"',
+        'export default defineTuiExtension({',
+        '  activate(api) {',
+        '    api.registerPanel({',
+        '      id: "pane",',
+        '      title: "API pane",',
+        '      placement: "pane",',
+        '      render: () => ({ kind: "text", text: "API_PANE_READY" }),',
+        '    })',
+        '  },',
+        '})',
+        "",
+      ].join("\n"))
+
+      const archive = join(directory, "api-pane.hyabundle")
+      execFileSync(locateXtask(), ["package-bundle", srcDir, archive])
       const install = await fetch(`${backend.url}/v2/bundles:install`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -178,28 +254,28 @@ test.describe(".hyabundle package install and disk-inspector", () => {
       expect(install.ok, installed).toBe(true)
       const change = JSON.parse(installed)
       expect(change.refresh?.errors ?? [], installed).toEqual([])
-      expect(change.refresh?.bundles?.map((bundle: { id: string }) => bundle.id), installed).toContain("hya-extra/disk-inspector")
+      expect(change.refresh?.bundles?.map((bundle: { id: string }) => bundle.id), installed).toContain("e2e/api-pane")
 
-      const info = await fetch(`${backend.url}/v2/bundles/hya-extra%2Fdisk-inspector/api/info`)
+      const info = await fetch(`${backend.url}/v2/bundles/e2e%2Fapi-pane/api/info`)
       expect(info.ok).toBe(true)
-      expect(await info.json()).toMatchObject({ contractVersion: 1, capabilities: { scans: false, volumes: false, cancel: false } })
+      expect(await info.json()).toEqual({ ok: true })
 
       const term = await tui(hyaTui(backend), { viewport: { width: 1100, height: 640 }, env: { XDG_CACHE_HOME: join(directory, "cache") } })
       await term.waitForText("Message, !shell, or @file")
-      expect(await term.find("Disk inspector is not connected.")).toBeNull()
+      expect(await term.find("API_PANE_READY")).toBeNull()
       for (const pane of ["projects", "sessions", "todos", "context"]) {
         await term.type(`/layout close ${pane}`)
         await term.press("Enter")
       }
-      await term.type("/layout split left extension hya-extra/disk-inspector#disk")
+      await term.type("/layout split left extension e2e/api-pane#pane")
       await term.press("Enter")
-      await term.waitForText("Disk inspector is not connected.", 20_000)
+      await term.waitForText("API_PANE_READY", 20_000)
       await term.resize(690, 640)
-      await term.waitForText("Disk inspector")
+      await term.waitForText("API pane")
       await term.resize(1100, 640)
       await term.type("/layout close extension")
       await term.press("Enter")
-      await expect.poll(() => term.find("Disk inspector is not connected.")).toBeNull()
+      await expect.poll(() => term.find("API_PANE_READY")).toBeNull()
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
