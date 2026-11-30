@@ -371,7 +371,9 @@ if [ "$bare" -eq 0 ] && [ "${HYA_INSTALL_SKIP_PROFILE:-0}" != 1 ]; then
     printf 'Retry when the registry is reachable:\n  %s bundle install --profile %s' \
       "$(shell_quote "$prefix/bin/hya")" "$(shell_quote "$profile")" >&2
     if [ -n "$registry_url" ]; then
-      printf ' --registry %s' "$(shell_quote "$registry_url")" >&2
+      printf ' -y --registry %s' "$(shell_quote "$registry_url")" >&2
+    else
+      printf ' --require-official -y'
     fi
     printf '\nOr re-run the installer with --force --bare or with --force and HYA_REGISTRY_URL=file:///path/to/mirror.\n' >&2
     exit 1
