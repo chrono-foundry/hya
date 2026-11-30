@@ -232,13 +232,6 @@ impl PreparedSource {
         self
     }
 
-    /// Attach external URI-scheme claims to this prepared runtime source.
-    #[must_use]
-    pub(crate) fn with_schemas(mut self, schemas: Vec<SourceSchema>) -> Self {
-        self.schemas = schemas;
-        self
-    }
-
     /// Consume this validated candidate into the immutable runtime source shape.
     pub(crate) fn into_runtime_source(self) -> RuntimeSource {
         let exports = self
@@ -904,7 +897,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
+            crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
 
@@ -1021,7 +1014,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
+            crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
         let workdir = std::env::temp_dir().join("hya-reconcile-test");
@@ -1154,7 +1147,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
+            crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = RuntimeReconciler::new(registry.clone());
         let mcp = SourceId::mcp("mixed-mcp");

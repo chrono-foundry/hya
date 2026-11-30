@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use hya_context::rewrite::{Pressure, RewriteCtx, Rewriter, ToolError};
-use hya_context::tokens::{TokenAccounting, TokenAccountingMode};
 use hya_proto::context::{COMPACT_CONTEXT_MARKER, marker_criteria};
+use hya_proto::context_tokens::{TokenAccounting, TokenAccountingMode};
 use hya_proto::{
     CompactionStrategy, Event, MessageId, Projection, Role, SessionId, StepCut, TodoItem,
 };
+use hya_tool::rewrite::{Pressure, RewriteCtx, Rewriter, ToolError};
 
 use super::request::{collect_text, compacted_messages, is_marker};
 use super::round::system_message_events;
@@ -417,14 +417,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use hya_context::rewrite::{
-        CompactionHooks, ModelWindow, RewriteCtx, Rewriter, SessionLog, Transcript,
-    };
-    use hya_context::tokens::TokenAccountingMode;
     use hya_proto::context::{COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy};
+    use hya_proto::context_tokens::TokenAccountingMode;
     use hya_proto::{
         AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, PartId,
         Projection, Role, SessionId, TokenUsage, UsagePurpose,
+    };
+    use hya_tool::rewrite::{
+        CompactionHooks, ModelWindow, RewriteCtx, Rewriter, SessionLog, Transcript,
     };
 
     use super::{before_round, rewrite_now};
@@ -460,7 +460,7 @@ mod tests {
         async fn projection(
             &self,
             _session: SessionId,
-        ) -> Result<Arc<Projection>, hya_context::rewrite::ToolError> {
+        ) -> Result<Arc<Projection>, hya_tool::rewrite::ToolError> {
             Ok(self.snapshot())
         }
 
@@ -468,7 +468,7 @@ mod tests {
             &self,
             _session: SessionId,
             events: Vec<Event>,
-        ) -> Result<(), hya_context::rewrite::ToolError> {
+        ) -> Result<(), hya_tool::rewrite::ToolError> {
             let mut proj = self.projection.lock().unwrap();
             for event in events {
                 let seq = EventSeq(proj.last_seq + 1);
@@ -489,7 +489,7 @@ mod tests {
         async fn messages(
             &self,
             projection: &Projection,
-        ) -> Result<Vec<Message>, hya_context::rewrite::ToolError> {
+        ) -> Result<Vec<Message>, hya_tool::rewrite::ToolError> {
             Ok(projection_to_messages(
                 &AgentName::new("hya-bare"),
                 projection,
@@ -719,7 +719,7 @@ mod tests {
         async fn before_round(
             &self,
             cx: RewriteCtx<'_>,
-        ) -> Result<bool, hya_context::rewrite::ToolError> {
+        ) -> Result<bool, hya_tool::rewrite::ToolError> {
             assert!(
                 cx.hooks.is_none(),
                 "kernel owns compaction.before/after; extensions receive hooks: None"
@@ -766,7 +766,7 @@ mod tests {
         async fn rewrite_now(
             &self,
             cx: RewriteCtx<'_>,
-        ) -> Result<bool, hya_context::rewrite::ToolError> {
+        ) -> Result<bool, hya_tool::rewrite::ToolError> {
             assert!(cx.hooks.is_none());
             if !self.handle_now {
                 return Ok(false);

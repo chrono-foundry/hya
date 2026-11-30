@@ -2,9 +2,9 @@
 
 ## 1. Introduction
 
-**Lockstep Native ABI v2** (`crates/hya-runtime-abi`) is the unified Rust dynamic-library (`cdylib`) contract between the `hya` host binary and first-party or compiled native bundles (`runtime: { kind: native, abi_version: 2 }`).
+**Lockstep Native ABI v2** (`crates/hya-runtime-abi`) is the unified Rust dynamic-library (`cdylib`) contract between the `hya` host binary and compiled native bundles (`runtime: { kind: native, abi_version: 2 }`).
 
-Under Hya v2 ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), core crates (`hya-core`, `hya-engine`, `hya-server`, `hya-store`, `hya-proto`) stay slim and single-agent focused while domain capabilities—hashline editing, LSP/formatters, context compaction, network fetch/search, plan mode, goal/loop drivers, multi-agent supervision, vertical channels, and workflows—live in modular native bundles under `bundles/builtin/`.
+Under Hya v2 ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), core crates (`hya-core`, `hya-engine`, `hya-server`, `hya-store`, `hya-proto`) stay slim and single-agent focused while domain capabilities—hashline editing, LSP/formatters, context compaction, network fetch/search, plan mode, goal/loop drivers, multi-agent supervision, vertical channels, and workflows—live in modular native bundles under the official bundle repository.
 
 Native ABI v2 solves two problems that limited ABI v1:
 
@@ -48,8 +48,8 @@ A native tool registers under its own `Tool::name()`, whatever the publisher. Wh
 
 Every native bundle crate MUST respect the **zero-linkage red line** (enforced in CI and crate boundaries):
 
-- **Allowed host/contract crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, `hya-tool-error`, `hya-context`, `hya-bundle`, `hya-provider`, `hya-version`.
-- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and `ApiMethod`/`ApiScope` from `hya-bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents) does exactly that: its `task` tool and child session replace `hya/multi-agent`'s under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
+- **ABI boundary crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, and `hya-provider`.
+- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and the bundle types from `hya_proto::bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) does exactly that: its `task` tool and child session run with `hya --bundles example/mini-agents` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
 - **Forbidden host-internal crates:** `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, `tonic`.
 
 > **Tip (rlib core + thin `cdylib` wrapper):** If a workspace test or another crate needs to import your bundle's Rust types directly alongside other native bundles, put the domain logic in a pure library crate (`crate-type = ["rlib"]`) and keep `export_native_bundle_v2!` inside a thin `cdylib`-only wrapper crate so two linked crates never export colliding `#[no_mangle]` ABI v2 C symbols.
@@ -250,7 +250,10 @@ hya bundle pack . acme-metrics-pack.hyabundle
 
 ### Host loading (`crates/hya-tool-loader`)
 
-Every native bundle, first-party or installed, loads through one path in `hya-tool-loader` (`load_native_bundle`): the library comes from beside the executable for a first-party bundle (`load_v2`) or from the installed package (`load_v2_from_path`), and the tools it exports are registered from the bundle's own `resources.tools` descriptors (permission, aliases, prompt hint, view, `overrides`, protected, `file_operations_rule`). No bundle id selects a different branch. Loading runs in four strict steps:
+Installed native bundles load their packaged libraries through
+`hya-tool-loader`. The loader registers tools from the bundle's own
+`resources.tools` descriptors and binds registration to its bundle ID.
+Loading runs in four steps:
 
 1. `dlopen(RTLD_NOW | RTLD_LOCAL)` the verified dynamic library (cached by `(canonical_path, content_digest)`, staging fresh bytes if a path is replaced in place so stale code is never served).
 2. Call `hya_native_abi_v2` and compare its 32-byte digest against `hya_runtime_abi::abi_digest_v2()` (mismatches abort immediately with `AbiError::DigestMismatch` before any Rust object crosses FFI).
@@ -279,7 +282,15 @@ The block may return `()` or `Result<(), E>` (where `E: Display`, via `IntoRegis
 | `SYMBOL_SHARE_DEADLINE_V2` (`hya_native_share_deadline_v2`) | `unsafe extern "C" fn(cell: *const c_void)` (`ShareDeadlineFn`) | Adopts the host's process-lifetime deadline cell (`deadline_cell_v2()`) inside the bundle's `hya-tool` copy. |
 | `SYMBOL_REGISTER_V2` (`hya_native_register_v2`) | `unsafe extern "C" fn(ctx: *const NativePluginContext, out: *mut NativeRegistrations, error_out: *mut Option<String>) -> i32` (`RegisterV2Fn`) | Populates `NativeRegistrations`. Returns `0` on success, `-1` on null pointer, or `1` with `error_out` populated on registration failure. |
 
-**Lockstep digest coverage (`abi_digest_v2()`):** Covers the domain separator (`"hya.runtime.native-bundle-abi/v2"`), `ABI_VERSION_V2`, `hya_version::VERSION`, `hya_version::BACKEND_VERSION`, `hya_version::RUSTC`, `std::env::consts::{OS, ARCH}`, `size_of`/`align_of` of every ABI-crossing struct and trait object (`NativePluginContext`, `NativeRegistrations`, `HostError`, `AbiError`, `Arc<dyn HostRuntime>`, `Arc<dyn Tool>`, `Arc<dyn Rewriter>`, `Arc<dyn NativeService>`, `Arc<dyn NativeHook>`, `Arc<dyn NativeBundleApiHandler>`, `Arc<dyn ProjectionReducer>`, `Arc<dyn UriSchemaHandler>`, `Arc<dyn NativeDriver>`, `ProviderKindEntry`, `Arc<dyn PostWriteNormalizer>`, `PostWritePlane`, `Arc<dyn Protocol>`, `&dyn CompactWire`, `Arc<dyn ProviderAuthFlow>`, `ToolCtx`, `ToolError`, `Event`, `Envelope`, `Projection`, `Bundle`, `PreparedAgent`, `tokio::runtime::Handle`, `Option<String>`), plus raw source bytes of every `hya-runtime-abi` (including `scoped.rs`), `hya-tool-error`, and `hya-context` ABI file and of the `hya-tool` sources whose types cross the boundary (`hya_tool::tool::NATIVE_ABI_SOURCES`: `tool.rs`, `agents.rs`, `handle/plane.rs`, `handle/router.rs`, `handle/mod.rs`, `handle/reference.rs`, `deadline.rs`, `skill.rs`, `permission.rs`, `interaction.rs`, `nested.rs`, and `hya_tool::post_write::NATIVE_ABI_SOURCE`: `post_write.rs`), the build-time SHA-256 of the curated `hya-proto` (`context.rs`, `event.rs`, `ids.rs`, `message.rs`, `model.rs`, `project.rs`, `projection/mod.rs`, `projection/session.rs`, `revert.rs`, `todo.rs`, `tokens.rs`, `usage.rs`) and `hya-bundle` (`api.rs`, `cli.rs`, `model.rs`) ABI boundary sources (`build.rs`, deliberately excluding host-only files such as `bench.rs`, `title.rs`, `workspace.rs`, `projection/tests.rs`, `first_party.rs`, `package.rs`, `prepared.rs`, `catalog.rs`, `source.rs`, `hook.rs`, `error.rs`, and `prerequisites.rs` so host-only edits do not trigger digest invalidation), and the build-time SHA-256 of the `hya-provider` ABI files (`hya_provider::NATIVE_ABI_DIGEST`). Any change to one of these files changes the digest, so the host refuses a library built from other sources. `hya-tool` and `hya-runtime-abi` also keep image decoding (`image`/`moxcms`) out of their dependency graph (image decoding lives only in `hya-core` and `hya/hashline`).
+**Lockstep digest coverage (`abi_digest_v2()`):** The digest includes the ABI
+domain separator and major version, `rustc -V`, the full Cargo target triple,
+and the resolved versions and features of `tokio`, `tokio-util`,
+`serde_json`, `indexmap`, and `uuid`. It includes sizes and alignments for
+the ABI-crossing types and curated source bytes from the four boundary crates.
+`tokio/parking_lot` is forbidden because its process-local parking table
+cannot coordinate between two copies of Tokio. The build uses Cargo's
+resolved graph in the source workspace and the SDK. Cargo's isolated package
+verification uses the packaged lockfile and the SDK feature contract.
 
 **One Tokio feature set, without `parking_lot`:** the host and every bundle library link their own copy of `tokio`, and tokio objects cross the boundary (`HostEventBus::subscribe` receivers, `subscribe_transient_state` watch channels, `CancellationToken`s). With tokio's `parking_lot` feature a thread parks in a table global to its `parking_lot` copy, so one copy cannot wake a thread the other parked, and a contended channel hangs. The workspace therefore enables tokio's `full` set minus `parking_lot` (root `Cargo.toml`); a bundle built in the same Cargo invocation inherits that set and must not add `parking_lot`.
 
@@ -510,3 +521,36 @@ pub struct ExtensionPlanes {
 | --- | --- |
 | **`HostError`** (`#[serde(tag = "type", content = "detail", rename_all = "snake_case")]`) | `NotFound(String)`, `Conflict(String)`, `StaleClaim(String)`, `InvalidInput(String)`, `PermissionDenied(String)`, `Unavailable(String)`, `Cancelled`, `Storage(String)`, `Internal(String)`. Converts bidirectionally with `hya_tool_error::ToolError`. |
 | **`AbiError`** | `InvalidBundleIdentity(String)`, `DisabledOrMissing { bundle, detail }`, `LoadFailed { bundle, detail }`, `MissingSymbol { bundle, symbol }`, `DigestMismatch { bundle }`, `RegistrationFailed { bundle, detail }`, `RuntimeBridge(String)`. |
+
+## ABI identity and source SDK
+
+The ABI digest covers the pinned compiler, full Cargo target triple, resolved
+versions and features of the cross-boundary dependencies, and the Rust source
+and layouts of the boundary. The Hya release version can advance independently.
+Native bundle registration can read the running release through
+`NativePluginContext::host_version() -> Option<&str>`. The loader supplies it
+at registration time.
+
+Run `hya abi info` for key-value lines or `hya abi info --json` for an object
+with string fields `hya_version`, `target`, `rustc`, `abi_digest` and
+`abi_id`, plus the integer `abi_version`. The digest is 64 lowercase hex
+characters. The ID is `v2-` followed by the first 16 characters of the digest.
+Use the full digest for compatibility checks.
+
+```sh
+hya abi info --json
+cargo run --locked -p xtask -- package-abi-sdk --out dist
+```
+
+The SDK command writes `hya-abi-sdk-<abi_id>.tar.gz` and
+`abi-manifest.json`. The manifest uses the same fields as the CLI. It is also
+included in the archive. The release publishes the SDK as
+`hya-abi-sdk-<abi_id>-<target>.tar.gz` and its stand-alone manifest as
+`abi-manifest-<target>.json`. The archive contains a Cargo workspace with
+`hya-proto`, `hya-tool`, `hya-provider`, and `hya-runtime-abi`. Extract the
+SDK, copy `Cargo.lock.abi` to `Cargo.lock`, and add your bundle crate as a
+workspace member with `hya-runtime-abi = { workspace = true }`
+in the bundle manifest. Preserve the SDK's
+cross-boundary dependency features and use the compiler pinned in
+`rust-toolchain.toml` and the target in the ABI manifest.
+Build the library and package it with a `hya` reporting the same full ABI digest.

@@ -119,12 +119,6 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
-      # When Rust tests are selected, build `hya`, `hya-migration`, `xtask`, all
-      # lockstep native bundle cdylibs, the installable example bundle's
-      # cdylib, and every workspace test binary in ONE Cargo invocation, stage
-      # those `.so` files into the fixed
-      # build-unit layout expected by `hya-tool-loader` on Cargo >= 1.100, and
-      # archive them for zero-compile `test` and `e2e` jobs.
       - name: build workspace binaries and test archive
         id: build-archive
         if: ${{ needs.changes.outputs.rust == 'true' }}
@@ -132,29 +126,32 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --no-run --workspace
-          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow hya_workspace_files hya_session_title hya_provider_anthropic hya_provider_google hya_provider_openai hya_provider_grok hya_direct_shell hya_cli_driver_example; do
-            pkg="${stem//_/-}"
-            if [[ -f "target/debug/deps/lib${stem}.so" ]]; then
-              lib="target/debug/deps/lib${stem}.so"
-            else
-              lib="$(find "target/debug/build/${pkg}" -name "lib${stem}.so" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
-            fi
-            test -n "$lib"
-            mkdir -p "target/debug/build/${pkg}/ci-archive/out"
-            cp "$lib" "target/debug/build/${pkg}/ci-archive/out/lib${stem}.so"
+          for fixture in hya-cli-driver-example hya-mini-agents-example; do
+            library="lib${fixture//-/_}.so"
+            input=$(find "target/debug/build/$fixture" -name "$library" ! -path '*/ci-archive/*' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')
+            test -n "$input"
+            mkdir -p "target/debug/build/$fixture/ci-archive/out"
+            cp "$input" "target/debug/build/$fixture/ci-archive/out/$library"
           done
           cargo nextest archive --locked --profile ci --workspace \
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst"
-          rm -rf target/debug/build/*/ci-archive
           test -x target/debug/hya
           test -x target/debug/hya-migration
           test -x target/debug/xtask
-      # Pure frontend PRs skip Rust tests and only need `hya` + `xtask` for `tui`;
-      # the example cdylib is built too because the stage step ships one file set.
+      # Frontend-only changes still need the core binaries for the PTY gate.
       - name: build hya and xtask binaries
         id: build-only
         if: ${{ needs.changes.outputs.rust != 'true' }}
-        run: cargo build-hya --locked -p hya-migration --bin hya-migration -p xtask --bin xtask -p hya-mini-agents-example
+        run: |
+          cargo build --locked -p hya-backend -p hya-migration -p xtask --bins
+          cargo build --locked -p hya-cli-driver-example -p hya-mini-agents-example --lib
+      - name: verify pinned source builds and ABI SDK packaging offline
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          cargo test --locked -p xtask --bin xtask sdk_is_deterministic_and_matches_manifest
+          cargo test --locked -p hya-bundle-tooling --lib native_registry_and_git_source_builds_use_the_released_sdk
       - name: generated v2 API drift check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
         run: |
@@ -166,26 +163,18 @@ jobs:
       - name: matrix registry check
         if: ${{ !cancelled() && (steps.build-archive.outcome == 'success' || steps.build-only.outcome == 'success') }}
         run: target/debug/xtask matrix-check
-      # `hya` loads its lockstep first-party native bundles from
-      # `<exe-dir>/deps/libhya_*.so`, so ship them alongside `hya`, `hya-migration`, and `xtask`.
-      # T2.61 packs the `mini-agents` example's cdylib from the same `deps/`.
       - name: stage prebuilt binaries
         shell: bash
         run: |
           set -euo pipefail
           stage="${RUNNER_TEMP}/ci-bins"
-          rm -rf "$stage"
           mkdir -p "$stage/deps"
           cp target/debug/hya target/debug/hya-migration target/debug/xtask "$stage/"
-          for stem in hya_hashline hya_coding_extras hya_multi_agent hya_agent_channels hya_network hya_compaction hya_plan hya_goal hya_loop hya_workflow hya_workspace_files hya_session_title hya_provider_anthropic hya_provider_google hya_provider_openai hya_provider_grok hya_direct_shell hya_mini_agents_example; do
-            pkg="${stem//_/-}"
-            if [[ -f "target/debug/deps/lib${stem}.so" ]]; then
-              cp "target/debug/deps/lib${stem}.so" "$stage/deps/"
-            else
-              lib="$(find "target/debug/build/${pkg}" -name "lib${stem}.so" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
-              test -n "$lib"
-              cp "$lib" "$stage/deps/"
-            fi
+          for fixture in hya-cli-driver-example hya-mini-agents-example; do
+            library="lib${fixture//-/_}.so"
+            input=$(find "target/debug/build/$fixture" -name "$library" ! -path '*/ci-archive/*' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')
+            test -n "$input"
+            cp "$input" "$stage/deps/$library"
           done
       - name: upload prebuilt binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -211,6 +200,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Ensure the pinned rust-toolchain.toml channel is installed once before
+      # xtask tests invoke rustc/cargo in parallel.
+      - name: install pinned Rust toolchain
+        run: rustc -V && cargo -V
       # hya-app runs executable Bundle sidecars under Bun; without it those
       # tests fail with "Bun must be available".
       - uses: ./.github/actions/setup-bun
@@ -230,7 +223,7 @@ jobs:
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst" \
             --workspace-remap . \
             --profile ci \
-            -E 'not package(hya-e2e)'
+            -E 'not package(hya-e2e) and not test(native_registry_and_git_source_builds_use_the_released_sdk) and not test(sdk_is_deterministic_and_matches_manifest)'
 
   e2e:
     needs: [changes, build-bin]
@@ -244,7 +237,7 @@ jobs:
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
           tool: nextest
-      # Keep prebuilt `hya` and its lockstep `deps/libhya_*.so` outside
+      # Keep the prebuilt binaries and test fixtures outside
       # `target/debug` so archive extraction cannot interfere with them.
       - name: download prebuilt binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -252,13 +245,13 @@ jobs:
           name: ci-bins
           path: ${{ runner.temp }}/ci-bins
       - name: make prebuilt binaries executable
-        run: chmod +x "${RUNNER_TEMP}/ci-bins/hya" "${RUNNER_TEMP}/ci-bins/hya-migration" "${RUNNER_TEMP}/ci-bins/xtask" "${RUNNER_TEMP}/ci-bins/deps/"libhya_*.so
+        run: chmod +x "${RUNNER_TEMP}/ci-bins/hya" "${RUNNER_TEMP}/ci-bins/hya-migration" "${RUNNER_TEMP}/ci-bins/xtask"
       - name: download nextest archive
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ci-nextest-archive
           path: ${{ runner.temp }}
-      - name: agent process e2e (Track P, including the bundle composition matrix and hya-migration)
+      - name: agent process e2e (Track P, including installed bundle fixtures and hya-migration)
         env:
           HYA_E2E_BACKEND_BIN: ${{ runner.temp }}/ci-bins/hya
           HYA_E2E_MIGRATION_BIN: ${{ runner.temp }}/ci-bins/hya-migration
@@ -308,11 +301,6 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: packages/hya-code-mode
         run: bun test
-      # Bundle TUI extensions run in the `@hya/tui-sdk` host installed above.
-      - name: bundle TUI extension tests
-        if: ${{ !cancelled() }}
-        run: bun test bundles/builtin/ bundles/examples/mini-agents/tui/
-
   tui:
     needs: [changes, build-bin]
     if: ${{ needs.changes.outputs.tui == 'true' }}
@@ -327,7 +315,7 @@ jobs:
           name: ci-bins
           path: target/debug
       - name: make prebuilt binaries executable
-        run: chmod +x target/debug/hya target/debug/xtask target/debug/deps/libhya_*.so
+        run: chmod +x target/debug/hya target/debug/xtask
       - name: install
         run: |
           for package in packages/hya-tui packages/hya-tui-web packages/hya-tui-sdk crates/hya-plugin-bun/adapter crates/hya-plugin-claude/adapter; do

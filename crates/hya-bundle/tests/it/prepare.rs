@@ -847,29 +847,6 @@ fn removed_channels_key_is_rejected_and_templates_are_assets() {
         "{stale:?}"
     );
     assert!(stale.to_string().contains("reinstall"), "{stale}");
-
-    // The first-party agent-channels bundle ships its two templates as assets.
-    let preset = prepare_package(
-        BundleSource::read_directory(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../bundles/builtin/agent-channels"),
-        )
-        .expect("read preset"),
-    )
-    .expect("prepare preset");
-    let templates: Vec<&str> = preset.bundles()[0]
-        .extensions()
-        .iter()
-        .map(|asset| asset.source_path.as_str())
-        .filter(|path| path.starts_with("channels/"))
-        .collect();
-    assert_eq!(
-        templates,
-        [
-            "channels/parent-dm-default.yaml",
-            "channels/unit-default.yaml"
-        ]
-    );
 }
 
 #[test]

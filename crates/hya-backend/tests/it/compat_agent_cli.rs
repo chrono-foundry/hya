@@ -41,7 +41,7 @@ fn non_runtime_commands_skip_config_and_models_bootstraps_default_config() -> Te
 
     let agents = scratch.hya().args(["agent", "list"]).output()?;
     assert_success("agent list", &agents);
-    assert!(String::from_utf8(agents.stdout)?.contains("hya-main ("));
+    assert!(String::from_utf8(agents.stdout)?.contains("hya-bare ("));
 
     let completions = scratch.hya().args(["completions", "bash"]).output()?;
     assert_success("completions bash", &completions);

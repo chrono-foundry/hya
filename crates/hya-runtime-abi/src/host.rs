@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
+use hya_proto::bundle::{ApiMethod, Bundle, BundleIdentity, PreparedAgent};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     OwnerRunId, ProjectChanges, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName,

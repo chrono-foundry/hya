@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use hya_tool_error::ToolError;
+use hya_proto::tool_error::ToolError;
 use serde::{Deserialize, Serialize};
 
 /// Typed errors returned by [`crate::HostRuntime`] services and native

@@ -11,9 +11,7 @@ use names::*;
 /// Which Harness-owned resources a bound agent may see.
 ///
 /// **Derived from trusted bundle policy, never blindly from an untrusted
-/// manifest.** Only trusted first-party bundles declaring `tool_plane: full`
-/// run on [`Self::Full`]; third-party bundles are always clamped to
-/// [`Self::InternalPublic`].
+/// manifest.** Bundles declaring `tool_plane: full` also need a host grant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentToolPlane {
     /// Built-in agents: the live tool snapshot, Harness skills, and Harness MCP.
@@ -24,22 +22,6 @@ pub enum AgentToolPlane {
 }
 
 impl AgentToolPlane {
-    /// Plane for an agent owned by `bundle` (`None` for the compiled-in
-    /// `hya-bare` agent).
-    ///
-    /// The compiled-in `hya-bare` and trusted first-party bundles declaring
-    /// `tool_plane: full` run on the full Harness plane, so they see project
-    /// skills, Harness MCP, and plugin tools. All other bundle agents stay
-    /// clamped to [`Self::InternalPublic`].
-    #[must_use]
-    pub fn for_bundle(bundle: Option<&hya_bundle::Bundle>) -> Self {
-        match bundle {
-            None => Self::Full,
-            Some(bundle) if hya_bundle::grants_full_tool_plane(bundle) => Self::Full,
-            Some(_) => Self::InternalPublic,
-        }
-    }
-
     /// Short label used in diagnostics and plane-violation errors.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -164,8 +146,13 @@ impl TurnBinding {
         let definition = self.snapshot.catalog.require(stable_id)?;
         let bundle_id = definition.origin.bundle_id().map(str::to_string);
         // `hya-bare` owns no bundle: the default view, no hooks, no advertising.
-        let (owner_bundle, resource_view, hook_refs, advertise) = match bundle_id.as_deref() {
-            None => (None, ResourceView::default(), Vec::new(), Vec::new()),
+        let (plane, resource_view, hook_refs, advertise) = match bundle_id.as_deref() {
+            None => (
+                AgentToolPlane::Full,
+                ResourceView::default(),
+                Vec::new(),
+                Vec::new(),
+            ),
             Some(id) => {
                 let (bundle_id_ref, agent) = self
                     .snapshot
@@ -175,23 +162,24 @@ impl TurnBinding {
                     .ok_or_else(|| BundleError::UnknownAgentId {
                         agent_id: format!("{id}/{stable_id}"),
                     })?;
-                let bundle = self
+                let plane = if self
                     .snapshot
                     .catalog
                     .bundles()
-                    .bundles()
-                    .iter()
-                    .find(|b| b.identity().id == bundle_id_ref)
-                    .map(Arc::as_ref);
+                    .grants_full_tool_plane(bundle_id_ref)
+                {
+                    AgentToolPlane::Full
+                } else {
+                    AgentToolPlane::InternalPublic
+                };
                 (
-                    bundle,
+                    plane,
                     agent.resource_view.clone(),
                     agent.hook_refs.clone(),
                     agent.advertise.clone(),
                 )
             }
         };
-        let plane = AgentToolPlane::for_bundle(owner_bundle);
         // Spawn rights are the effective (installed) spawn set: a built-in with
         // the ordinary scope, or a bundle `can_spawn` naming an installed agent.
         let spawn_rights = self
@@ -251,7 +239,7 @@ impl TurnBinding {
     /// Test-only: compile the policy for `stable_id` on an explicit plane.
     ///
     /// Production **always** derives the plane from the agent's origin through
-    /// [`AgentToolPlane::for_origin`]. The resource-view compiler itself is
+    /// the catalog. The resource-view compiler itself is
     /// plane-agnostic, so its unit tests pin a plane directly rather than
     /// resurrect an author-facing knob. Not reachable outside `cfg(test)`.
     #[cfg(test)]

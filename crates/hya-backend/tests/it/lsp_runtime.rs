@@ -91,24 +91,6 @@ async fn stop(mut backend: tokio::process::Child) -> TestResult {
 }
 
 #[tokio::test]
-async fn configured_language_server_exposes_workspace_symbols() -> TestResult {
-    let scratch = Scratch::new("hya-lsp-runtime")?;
-    let (backend, response) = symbols_response(&scratch, "schema_version = 3\n").await?;
-    let symbols: Value = response.error_for_status()?.json().await?;
-    assert_eq!(
-        symbols,
-        json!({ "symbols": [{
-            "path": "main.ts",
-            "name": "qaSymbol",
-            "kind": "SYMBOL_KIND_FUNCTION",
-            "lineNumber": 1
-        }]}),
-        "configured LSP result missing"
-    );
-    stop(backend).await
-}
-
-#[tokio::test]
 async fn disabled_coding_extras_has_no_symbols_route() -> TestResult {
     let scratch = Scratch::new("hya-lsp-runtime-disabled")?;
     let (backend, response) = symbols_response(

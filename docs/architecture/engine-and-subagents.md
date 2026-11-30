@@ -16,7 +16,7 @@ When a prompt, slash command, or shell turn enters `SessionEngine`:
 
 ## 2. Episodic Resident Subagents (`hya/multi-agent`)
 
-Since `0.41.0` ([ADR-0015](../adr/0015-unified-resident-subagent-lifecycle.md)), Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), packaged in `bundles/builtin/multi-agent` over Lockstep Native ABI v2. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
+Since `0.41.0` ([ADR-0015](../adr/0015-unified-resident-subagent-lifecycle.md)), Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), provided by the official `hya/multi-agent` bundle over Lockstep Native ABI v2. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
 
 ```mermaid
 stateDiagram-v2
@@ -25,7 +25,7 @@ stateDiagram-v2
     Archived --> ActiveEpisode: Parent sends mail on #DM<br/>agent_restarted(epoch+1) with system prompt + prior Handoff + DM
 ```
 
-The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](../../bundles/examples/mini-agents), built only against `hya-runtime-abi` and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
+The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents), built only against `hya-runtime-abi` and `@hya/tui-sdk`, replaces it with a blocking `task` and a child session (`authorize_agent_run` then `spawn_session_and_run`) under `hya --bare` (Track P T2.61).
 
 ### Key invariants
 

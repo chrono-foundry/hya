@@ -19,7 +19,7 @@ Models vary wildly on the wire—OpenAI Chat Completions, OpenAI Responses (`/re
 
 ## 2. Native Bundle Tools & Lockstep ABI (`hya-tool`, `hya-tool-loader`)
 
-The core keeps the five standard tools (`read`, `write`, `edit`, `bash`, `grep`) plus `todo`, `rewrite`, and `skill`. Every other built-in tool lives outside the core in a native dynamic-library bundle under `bundles/builtin/{hashline,coding-extras,multi-agent,network,agent-channels,plan,workflow}/native`:
+The core keeps the five standard tools (`read`, `write`, `edit`, `bash`, `grep`) plus `todo`, `rewrite`, and `skill`. The official [`default` profile](../extend/registry-protocol.md) supplies the native bundles for the other tools.
 
 - **One load path:** `hya-tool-loader` loads every native bundle the same way, first-party or installed (`load_native_bundle`): the library comes from beside the executable (`load_v2`) or from the installed package (`load_v2_from_path`), and its exported tools are registered from the bundle's own `resources.tools` descriptors (`schema_version: 2`): visibility, default permission posture (`read_only`, `task`, `tool`, `command`, `mcp`), aliases, prompt hint, view, protected, file-operations rule, and `overrides:`. A tool registers under its own name; when two enabled bundles export one name, exactly one of them must declare `overrides:` (`hya/hashline`'s file tools declare `overrides: hya/bare`), or the load fails. No bundle id selects a branch.
 - **Core tests load no first-party library:** tests of `hya-core`, `hya-tool`, `hya-tool-loader`, and `hya-engine` use `standard_registry()`, in-test tools, or in-crate fixtures; a bundle's behaviour is tested in its own crate or in Track P (see [Testing](../contributing/testing.md)).

@@ -264,13 +264,6 @@ fn parse_tool_descriptor_header(rel: &str, bytes: &[u8]) -> anyhow::Result<ToolD
     }
 }
 
-/// Package one bundle source directory at `output`.
-pub(crate) fn package_directory(source: &Path, output: &Path) -> anyhow::Result<()> {
-    let bundle = BundleSource::read_directory(source)
-        .with_context(|| format!("read bundle source directory {}", source.display()))?;
-    write_package(bundle, output.to_path_buf())
-}
-
 fn write_package(source: BundleSource, output: PathBuf) -> anyhow::Result<()> {
     let parent = output
         .parent()
@@ -305,6 +298,31 @@ mod native_tests {
 
     use super::*;
 
+    fn library_fixture() -> Vec<u8> {
+        if cfg!(target_os = "macos") {
+            let cpu = if cfg!(target_arch = "aarch64") {
+                0x0100_000cu32
+            } else {
+                0x0100_0007
+            };
+            let mut bytes = vec![0; 32];
+            bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
+            bytes[12..16].copy_from_slice(&6u32.to_le_bytes());
+            bytes
+        } else {
+            let mut bytes = vec![0; 64];
+            bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            bytes[16] = 3;
+            bytes[18] = if cfg!(target_arch = "aarch64") {
+                0xb7
+            } else {
+                0x3e
+            };
+            bytes
+        }
+    }
+
     #[test]
     fn native_tool_library_package_has_no_process_and_keeps_binary_bytes() {
         let root = std::env::temp_dir().join(format!(
@@ -320,8 +338,8 @@ mod native_tests {
             "libhya_multi_agent{}",
             std::env::consts::DLL_SUFFIX
         ));
-        let bytes = [0xcf, 0xfa, 0xed, 0xfe, 0, 0xff];
-        std::fs::write(&library, bytes).unwrap();
+        let bytes = library_fixture();
+        std::fs::write(&library, &bytes).unwrap();
         let package = root.join("multi-agent.hyabundle");
         run_native_library(vec![
             source.to_string_lossy().into_owned(),
@@ -372,8 +390,8 @@ mod native_tests {
         std::fs::write(source.join("native/src/lib.rs"), "pub fn register() {}\n").unwrap();
 
         let library = root.join(format!("libacme_net{}", std::env::consts::DLL_SUFFIX));
-        let bytes = [0x7f, b'E', b'L', b'F', 2, 1];
-        std::fs::write(&library, bytes).unwrap();
+        let bytes = library_fixture();
+        std::fs::write(&library, &bytes).unwrap();
         let package = root.join("net.hyabundle");
 
         package_native_library(&source, &library, &package).unwrap();
@@ -424,7 +442,7 @@ mod native_tests {
         )
         .unwrap();
         let library = root.join(format!("libhya_hybrid{}", std::env::consts::DLL_SUFFIX));
-        std::fs::write(&library, [1, 2, 3, 4]).unwrap();
+        std::fs::write(&library, library_fixture()).unwrap();
         let package = root.join("hybrid.hyabundle");
 
         assert!(package_native_library(&source, &library, &package).is_err());

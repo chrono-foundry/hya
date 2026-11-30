@@ -1,0 +1,18 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/network
+  version: 1.0.0
+  publisher: fixture
+namespace: network
+resources:
+  tools:
+  - id: webfetch
+    path: tools/webfetch.json
+    aliases:
+    - fetch
+  - id: websearch
+    path: tools/websearch.json
+    aliases:
+    - search
+runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }

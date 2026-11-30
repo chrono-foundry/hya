@@ -41,7 +41,7 @@ hya exec --json "List all public endpoints" | jq -r 'select(.event.type == "mess
 
 ### Bare mode (`hya --bare`)
 
-Want a lean runtime with **zero** built-in bundles (`bundles/builtin/`), the minimal `hya-bare` agent, and only the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`)? Pass the global `--bare` flag on `hya exec`, `hya server run`, or interactive `hya`:
+Want a lean runtime that skips installed and project bundles and uses only the minimal `hya-bare` agent, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), and built-in `code-mode` (without `agent()`)? Pass the global `--bare` flag on `hya exec`, `hya server run`, or interactive `hya`:
 
 ```sh
 # Headless bare run (keeps AGENTS.md, disk skills, MCP, and user/project plugins)
@@ -124,7 +124,7 @@ hya loop \
 
 ### Modular `hya/loop` bundle (`hya/loop:loop` driver)
 
-Loop mode is supplied by the built-in native ABI v2 bundle **`hya/loop`** (`bundles/builtin/loop/`), which registers its `hya/loop:loop` driver, lifecycle `LoopService`, and verifier/planner prompt skills (`loop-verifier-prompt`, `loop-planner-prompt`) through `HostRuntime`.
+Loop mode is supplied by the official native ABI v2 bundle **`hya/loop`**, which registers its `hya/loop:loop` driver, lifecycle `LoopService`, and verifier/planner prompt skills (`loop-verifier-prompt`, `loop-planner-prompt`) through `HostRuntime`.
 
 - **Full mode (default):** `hya/loop` is enabled automatically and `hya loop` runs the `hya/loop:loop` driver.
 - **`--bare` or disabled:** with `--bare`, or with `hya/loop` in `bundles.builtin.disable`, the bundle is not loaded and `hya loop` is not a command; enable `hya/loop` in `config.toml`:

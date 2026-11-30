@@ -1,10 +1,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use hya_bundle::{
-    AgentRole, BuiltinBundleProfile, BuiltinBundleSelection, BuiltinBundleStatus, BundleCatalog,
-    BundleError, BundleSource, ExportKind, FIRST_PARTY_BUNDLES, PreparedCatalog,
+    AgentRole, BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog,
     PreparedJsRuntimeMode, PreparedNativeCapability, PreparedProcessKind, PreparedRuntimeKind,
-    SourceFile, resolve_first_party_bundles_with,
+    SourceFile,
 };
 
 use crate::{package_closure, prepare_package};
@@ -781,88 +780,6 @@ resources:
         prepare_package(non_tool),
         Err(BundleError::InvalidOverride { .. })
     ));
-    Ok(())
-}
-
-#[test]
-fn builtin_bundle_profile_and_selective_resolution_never_panics() -> Result<(), BundleError> {
-    let bare = BuiltinBundleSelection {
-        profile: BuiltinBundleProfile::Bare,
-        enable: vec![
-            "hya/coding-extras".to_string(),
-            "hya/core-skills".to_string(),
-            "unknown/missing".to_string(),
-        ],
-        disable: vec!["hya/core-skills".to_string()],
-    };
-    assert!(bare.is_enabled("hya/coding-extras"));
-    assert!(!bare.is_enabled("hya/core-skills")); // disable overrides enable
-    assert!(!bare.is_enabled("hya/network"));
-    assert_eq!(bare.enabled_identities(), vec!["hya/coding-extras"]);
-    assert_eq!(bare.unknown_identities(), vec!["unknown/missing"]);
-
-    // Full profile with one override bundle and one disabled bundle and one missing bundle.
-    let project_override = prepare_package(BundleSource::new(
-        "project-override",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            br#"kind: Bundle
-schema_version: 2
-identity: { id: acme/custom-skills, version: 1.0.0, publisher: acme }
-overrides: hya/core-skills
-"#
-            .as_slice(),
-        )],
-    ))?;
-    let sample_catalog = prepare_package(BundleSource::new(
-        "sample-coding-extras",
-        vec![SourceFile::new(
-            "bundle.yaml",
-            br#"kind: Bundle
-schema_version: 2
-identity: { id: hya/coding-extras, version: 1.0.0, publisher: hya }
-"#
-            .as_slice(),
-        )],
-    ))?;
-    let full = BuiltinBundleSelection {
-        profile: BuiltinBundleProfile::Full,
-        enable: Vec::new(),
-        disable: vec!["hya/network".to_string()],
-    };
-    let report =
-        resolve_first_party_bundles_with(&full, &[&project_override.bundles()[0]], |id| match id {
-            "hya/coding-extras" => Ok(Some(sample_catalog.clone())),
-            "hya/multi-agent" => Err(BundleError::InvalidManifest {
-                source_name: id.to_string(),
-                detail: "corrupt".to_string(),
-            }),
-            _ => Ok(None),
-        });
-    assert_eq!(report.entries.len(), FIRST_PARTY_BUNDLES.len());
-    assert_eq!(
-        report.status("hya/coding-extras"),
-        Some(&BuiltinBundleStatus::Loaded)
-    );
-    assert_eq!(
-        report.status("hya/network"),
-        Some(&BuiltinBundleStatus::Disabled)
-    );
-    assert_eq!(
-        report.status("hya/core-skills"),
-        Some(&BuiltinBundleStatus::Overridden {
-            by: "acme/custom-skills".to_string()
-        })
-    );
-    assert!(matches!(
-        report.status("hya/multi-agent"),
-        Some(BuiltinBundleStatus::Failed { .. })
-    ));
-    assert!(matches!(
-        report.status("hya/agent-channels"),
-        Some(BuiltinBundleStatus::Missing { .. })
-    ));
-    assert_eq!(report.loaded.len(), 1);
     Ok(())
 }
 

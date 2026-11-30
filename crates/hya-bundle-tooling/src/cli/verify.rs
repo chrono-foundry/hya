@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use hya_app::bundle_registry::NamespaceInstallPolicy;
-use hya_bundle::{BundleSource, inspect_public_package};
+use hya_bundle::{Bundle, BundleSource, inspect_public_package};
 use hya_bundle_prepare::prepare_package;
+use hya_runtime_abi::{ABI_VERSION_V2, TARGET_TRIPLE, abi_digest_v2_hex};
 
 use super::install::{action_label, preview_install, report_self_check};
 use super::smoke::run_protocol_smoke;
@@ -74,10 +75,11 @@ pub(super) async fn verify(
         return verify_directory(package, policy, scope, strict, protocol_smoke, json).await;
     }
     let public = bundle_admin::inspect_installable(package)?;
-    report_self_check(bundle_admin::run_self_check(&public).await?);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");
     };
+    verify_native_artifact(bundle)?;
+    report_self_check(bundle_admin::run_self_check(&public).await?);
     if strict {
         verify_strict_bundle(bundle, None, &public.files)?;
     }
@@ -147,16 +149,9 @@ async fn verify_directory(
     let [bundle] = prepared.bundles() else {
         anyhow::bail!("bundle source must contain exactly one bundle");
     };
-    report_self_check(bundle_admin::run_check(dir, bundle).await?);
-
     let archive_a = write_public_package(&source)
         .with_context(|| format!("pack bundle source directory {}", dir.display()))?;
-    let round_trip = inspect_public_package(&archive_a)
-        .with_context(|| format!("verify packed archive for {}", dir.display()))?;
-    anyhow::ensure!(
-        round_trip.digest() == prepared.digest(),
-        "packed archive prepared digest differs from directory source"
-    );
+    report_self_check(bundle_admin::run_check(dir, bundle).await?);
     if strict {
         let archive_b = write_public_package(&source)
             .with_context(|| format!("re-pack bundle source directory {}", dir.display()))?;
@@ -174,29 +169,16 @@ async fn verify_directory(
     };
 
     let identity = bundle.identity();
-    let is_preset = hya_app::trusted_preset_inventory()
-        .context("decode trusted presets")?
-        .iter()
-        .any(|preset| preset.id == identity.id);
-
-    let (target, action, removes) = if is_preset {
-        (None, "builtin-source".to_string(), Vec::new())
-    } else {
-        let staged = tempfile::tempdir().context("create temp dir for directory verify preview")?;
-        let pkg_path = staged.path().join("verify.hyabundle");
-        fs::write(&pkg_path, &archive_a).context("write temp package for preview")?;
-        let public = bundle_admin::inspect_package(&pkg_path)?;
-        let registry = match scope {
-            Scope::User => bundle_admin::existing_registry().await?,
-            Scope::Project => None,
-        };
-        let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
-        (
-            Some(preview.target),
-            action_label(&preview.action).to_string(),
-            preview.displaced,
-        )
+    let staged = tempfile::tempdir().context("create temp dir for directory verify preview")?;
+    let pkg_path = staged.path().join("verify.hyabundle");
+    fs::write(&pkg_path, &archive_a).context("write temp package for preview")?;
+    let public = bundle_admin::inspect_package(&pkg_path)?;
+    let registry = match scope {
+        Scope::User => bundle_admin::existing_registry().await?,
+        Scope::Project => None,
     };
+    let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
+    let action = action_label(&preview.action);
     if json {
         println!(
             "{}",
@@ -207,9 +189,9 @@ async fn verify_directory(
                 "kind": bundle.kind().as_str(),
                 "prepared_digest": prepared.digest(),
                 "scope": scope.as_str(),
-                "target": target,
+                "target": preview.target,
                 "action": action,
-                "removes": removes,
+                "removes": preview.displaced,
                 "strict": strict.then_some("passed"),
                 "protocol_smoke": smoke_status,
             }))?
@@ -221,11 +203,9 @@ async fn verify_directory(
     println!("kind={}", bundle.kind().as_str());
     println!("prepared_digest={}", prepared.digest());
     println!("scope={}", scope.as_str());
-    if let Some(target) = target {
-        println!("target={target}");
-    }
+    println!("target={}", preview.target);
     println!("action={action}");
-    for displaced in removes {
+    for displaced in preview.displaced {
         println!("removes={displaced}");
     }
     if strict {
@@ -234,6 +214,32 @@ async fn verify_directory(
     if let Some(status) = smoke_status {
         println!("protocol_smoke={status}");
     }
+    Ok(())
+}
+
+fn verify_native_artifact(bundle: &Bundle) -> anyhow::Result<()> {
+    let Some(artifact) = bundle
+        .runtime()
+        .and_then(|runtime| runtime.native_artifact.as_ref())
+    else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        artifact.target == TARGET_TRIPLE,
+        "native artifact target mismatch: package {}, host {TARGET_TRIPLE}",
+        artifact.target,
+    );
+    anyhow::ensure!(
+        artifact.abi_version == ABI_VERSION_V2,
+        "native artifact ABI version mismatch: package {}, host {ABI_VERSION_V2}",
+        artifact.abi_version,
+    );
+    let digest = abi_digest_v2_hex();
+    anyhow::ensure!(
+        artifact.abi_digest == digest,
+        "native artifact ABI digest mismatch: package {}, host {digest}",
+        artifact.abi_digest,
+    );
     Ok(())
 }
 

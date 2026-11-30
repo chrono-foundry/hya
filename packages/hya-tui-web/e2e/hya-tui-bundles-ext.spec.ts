@@ -14,7 +14,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Tui } from "./harness"
-import { expect, hyaBin, hyaTui, test, textStep, wideViewport } from "./hya"
+import { basicTuiComponents, expect, hyaBin, hyaTui, test, textStep, wideViewport } from "./hya"
 
 test.use({ preset: "workspace" })
 
@@ -72,7 +72,10 @@ export default defineTuiExtension({
 
 test.describe("project bundle TUI extension sidecar", () => {
   test.use({
-    projectBundles: { "tui-panel": { "bundle.yaml": projectBundleYaml, "tui/main.ts": projectBundleMain } },
+    projectBundles: {
+      "basic-tui-components": basicTuiComponents(),
+      "tui-panel": { "bundle.yaml": projectBundleYaml, "tui/main.ts": projectBundleMain },
+    },
     model: { steps: [textStep("E2E_REPLY")] },
   })
 
@@ -107,19 +110,20 @@ test.describe("project bundle TUI extension sidecar", () => {
     await term.type("abc")
     await term.waitForText("KEYS 3")
 
-    // `/extensions` reports third-party VM tier and first-party JIT tier.
+    // `/extensions` reports the project extension's VM tier.
     await term.type("/extensions")
     await term.press("Enter")
     await term.waitForText(/e2e\/tui-panel 1\.0\.0 · running · VM /)
-    await term.waitForText(/running · JIT \(trusted\) /)
   })
 })
 
 test.describe(".hyabundle package install and disk-inspector", () => {
+  test.use({ projectBundles: { "basic-tui-components": basicTuiComponents() } })
+
   async function openBundles(term: Tui): Promise<void> {
     await term.type("/bundles")
     await term.press("Enter")
-    await term.waitForText(/\d+ bundles · \d+ enabled/)
+    await term.waitForText(/\d+ bundles? · \d+ enabled/)
   }
 
   async function selectFixture(term: Tui): Promise<void> {
@@ -133,7 +137,7 @@ test.describe(".hyabundle package install and disk-inspector", () => {
     const term = await tui(hyaTui(backend), { viewport: wideViewport, env: { XDG_CACHE_HOME: join(dirname(backend.dir), "cache") } })
     await term.waitForText("Message, !shell, or @file")
     await openBundles(term)
-    await term.waitForText(/hya\/basic-tui-components\s+\S+\s+first-party\s+active\s+JIT running/)
+    await term.waitForText(/hya\/basic-tui-components\s+1\.0\.0\s+project\s+active\s+VM running/)
 
     await term.press("i")
     await term.waitForText("Package (.hyabundle) path:")

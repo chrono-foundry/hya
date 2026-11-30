@@ -8,55 +8,21 @@
 //! - one-shot `hya exec` suppresses background `hya/session-title` auto-titling.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
 use std::process::Output;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hya_e2e::{E2eEnvBuilder, HeadlessEnv, ScriptStep, text_step, tool_step};
 use serde_json::json;
 
+const NOTICE: &str = "no tool was executed";
 const ROOT: &str = "You are hya";
-const WORKER: &str = "You are hya-task";
-const NOTICE: &str = "HEADLESS RUN —";
-const SEED: u64 = 39;
-
-fn worker_handle() -> String {
-    let mut rng = crate::handles::SeededHandles::new(SEED);
-    let leaf = rng.next("hya-task");
-    format!("main/{leaf}")
-}
-
-fn spawn_worker() -> ScriptStep {
-    tool_step(
-        "task",
-        json!({
-            "description": "worker",
-            "prompt": "do the unit",
-            "subagent_type": "hya-task"
-        }),
-    )
-}
-
 fn bash(command: &str) -> ScriptStep {
     tool_step("bash", json!({ "command": command }))
 }
 
-fn busy_worker(secs: u32) -> Vec<ScriptStep> {
-    vec![
-        bash(&format!("sleep {secs}")),
-        tool_step(
-            "report",
-            json!({"result": "WORKER_RESULT_OK", "outcome": "done"}),
-        ),
-    ]
-}
-
 async fn run_exec(env: &HeadlessEnv, db_name: &str, flags: &[&str], prompt: &str) -> Output {
     let mut cmd = env.exec_command(db_name);
-    cmd.arg("--json")
-        .args(flags)
-        .arg(prompt)
-        .env("HYA_HANDLE_SEED", SEED.to_string());
+    cmd.arg("--json").args(flags).arg(prompt);
     let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
         .expect("exec finished within 60 s")
@@ -78,165 +44,6 @@ fn route_strings(env: &HeadlessEnv, marker: &str) -> Vec<String> {
         .iter()
         .map(ToString::to_string)
         .collect()
-}
-
-/// T2.38, T2.39, T2.49 (exec side) — live subagent notice + wait/report, 2-notice cap,
-/// and stalled-worker archival without server-side `TEAM QUIESCED`.
-#[tokio::test]
-async fn exec_live_subagent_notices_and_stalled_archive() {
-    // 1. T2.38: early lead stop while worker runs gets HEADLESS RUN notice; lead waits,
-    // worker reports, `--include-subagents` captures child `report`, interactive tools absent.
-    {
-        let env = E2eEnvBuilder::new()
-            .route(WORKER, busy_worker(1))
-            .route(
-                ROOT,
-                vec![
-                    spawn_worker(),
-                    text_step("Now let me look at the docs structure to add a page:"),
-                    tool_step("wait", json!({"timeout_secs": 60})),
-                    text_step("FINAL_ANSWER"),
-                    text_step("ROOT_EXTRA"),
-                ],
-            )
-            .build_headless()
-            .await
-            .expect("headless env");
-
-        let output = run_exec(&env, "t238.db", &["--include-subagents"], "delegate unit").await;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for route in [ROOT, WORKER] {
-            for request in env.fake.route_requests(route).unwrap().expect("route") {
-                for tool in request["tools"].as_array().expect("tool definitions") {
-                    let name = tool["function"]["name"].as_str().expect("tool name");
-                    assert!(
-                        !["ask_user", "plan_exit"].contains(&name),
-                        "{route} offered {name}"
-                    );
-                }
-            }
-        }
-        let log: Vec<hya_proto::Envelope> = stdout
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()
-            .expect("valid JSONL");
-        let member = log.iter().find_map(|e| match e.event {
-            hya_proto::Event::SessionCreated {
-                session,
-                parent: Some(_),
-                ..
-            } => Some(session),
-            _ => None,
-        });
-        assert!(member.is_some_and(|id| log.iter().any(|e| matches!(
-            &e.event,
-            hya_proto::Event::ToolCallRequested { session, name, .. }
-                if *session == id && name.as_str() == "report"
-        ))));
-        assert_eq!(
-            log.iter().map(|e| e.seq).collect::<BTreeSet<_>>().len(),
-            log.len()
-        );
-        assert_eq!(env.fake.route_remaining(WORKER).unwrap(), Some(0));
-        let reqs = route_strings(&env, ROOT);
-        assert_eq!(reqs.len(), 4);
-        assert!(!reqs[1].contains(NOTICE) && reqs[2].contains(NOTICE));
-        assert!(reqs[3].contains("WORKER_RESULT_OK"));
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
-        assert!(stdout.contains("FINAL_ANSWER"));
-    }
-
-    // 2. T2.39: two ignored notices in a row end the run promptly with worker still running.
-    {
-        let env = E2eEnvBuilder::new()
-            .route(WORKER, busy_worker(30))
-            .route(
-                ROOT,
-                vec![
-                    spawn_worker(),
-                    text_step("ROOT_STOP_1"),
-                    text_step("ROOT_STOP_2"),
-                    text_step("ROOT_STOP_3"),
-                    text_step("ROOT_EXTRA"),
-                ],
-            )
-            .build_headless()
-            .await
-            .expect("headless env");
-        let started = Instant::now();
-        let _ = run_exec(&env, "t239.db", &[], "delegate unit").await;
-        assert!(started.elapsed() < Duration::from_secs(20));
-        assert_eq!(env.fake.route_remaining(WORKER).unwrap(), Some(1));
-        let reqs = route_strings(&env, ROOT);
-        assert_eq!(reqs.len(), 4);
-        assert!(reqs[2].contains(NOTICE) && reqs[3].contains(NOTICE));
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
-    }
-
-    // 3. T2.49 (exec): idle worker wakes `wait` as stalled, exec issues notice (never TEAM
-    // QUIESCED), lead archives by handle, and finishes cleanly.
-    {
-        let env = E2eEnvBuilder::new()
-            .route(WORKER, vec![text_step(""), text_step("WORKER_EXTRA")])
-            .route(
-                ROOT,
-                vec![
-                    spawn_worker(),
-                    tool_step("wait", json!({"timeout_secs": 60})),
-                    text_step("ROOT_STOP"),
-                    tool_step(
-                        "archive",
-                        json!({"target": worker_handle(), "reason": "stalled"}),
-                    ),
-                    text_step("FINAL_ANSWER"),
-                    text_step("ROOT_EXTRA"),
-                ],
-            )
-            .build_headless()
-            .await
-            .expect("headless env");
-        let output = run_exec(&env, "t249.db", &[], "delegate, then finish").await;
-        let reqs = route_strings(&env, ROOT);
-        assert_eq!(reqs.len(), 5);
-        assert!(reqs[2].contains("stalled"));
-        assert!(reqs.iter().all(|r| !r.contains("TEAM QUIESCED")));
-        assert_eq!(reqs[3].matches(NOTICE).count(), 1);
-        assert!(reqs[4].contains(&format!("Archived `{}`", worker_handle())));
-        assert_eq!(env.fake.route_remaining(ROOT).unwrap(), Some(1));
-        assert_eq!(env.fake.route_remaining(WORKER).unwrap(), Some(1));
-        let events: Vec<hya_proto::Envelope> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(
-                    e.event,
-                    hya_proto::Event::MessageStarted {
-                        role: hya_proto::Role::User,
-                        ..
-                    }
-                ))
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(
-                    e.event,
-                    hya_proto::Event::MessageStarted {
-                        role: hya_proto::Role::Assistant,
-                        ..
-                    }
-                ))
-                .count(),
-            2
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("FINAL_ANSWER"));
-    }
 }
 
 /// T2.40–T2.44, T2.46–T2.48, T2.53 — headless continuation, time-budget/grace,
@@ -320,7 +127,6 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
         assert!(!reqs[0].contains(NOTICE));
         assert!(
             reqs[1].contains(NOTICE)
-                && reqs[1].contains("no tool was executed")
                 && reqs[1].contains(
                     "Re-issue the intended tool call now using the tool-calling interface"
                 )

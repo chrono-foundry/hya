@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use hya_tool::ToolRegistry;
 
 use super::sidecar::{
     bind_bundle_sidecar_tools, materialize_bundle_sidecar_resources, validate_bundle_sidecar_hooks,
@@ -35,7 +36,7 @@ use hya_tool::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio_util::sync::CancellationToken;
@@ -43,8 +44,7 @@ use tokio_util::sync::CancellationToken;
 /// Every enabled first-party bundle's tools plus the bare tools, through the
 /// production composition path.
 fn full_tools() -> ToolRegistry {
-    compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-        .expect("first-party tool registry")
+    bare_tool_registry()
 }
 
 fn to_agent_catalog(bundles: BundleCatalog) -> AgentCatalog {
@@ -53,68 +53,6 @@ fn to_agent_catalog(bundles: BundleCatalog) -> AgentCatalog {
 
 fn agent_bundles(bundles: impl IntoIterator<Item = Bundle>) -> Vec<Bundle> {
     bundles.into_iter().collect()
-}
-
-struct CountingDevProvider {
-    calls: Arc<AtomicUsize>,
-    inner: DevProvider,
-    gate: Option<Arc<ProviderGate>>,
-}
-
-struct ProviderGate {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
-#[async_trait]
-impl Provider for CountingDevProvider {
-    fn id(&self) -> &str {
-        self.inner.id()
-    }
-
-    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
-        if model.as_str() == "dev" {
-            return self.inner.capabilities(&ModelRef::new("hya/offline"));
-        }
-        self.inner.capabilities(model)
-    }
-
-    async fn stream(
-        &self,
-        request: CompletionRequest,
-        session: SessionId,
-        message: hya_proto::MessageId,
-    ) -> Result<EventStream, ProviderError> {
-        if let Some(gate) = &self.gate {
-            gate.entered.notify_one();
-            gate.release.notified().await;
-        }
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.stream(request, session, message).await
-    }
-}
-
-struct SessionRecordingProvider {
-    sessions: Arc<std::sync::Mutex<Vec<SessionId>>>,
-}
-
-#[async_trait]
-impl Provider for SessionRecordingProvider {
-    fn id(&self) -> &str {
-        "hya"
-    }
-    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
-        DevProvider::new().capabilities(model)
-    }
-    async fn stream(
-        &self,
-        request: CompletionRequest,
-        session: SessionId,
-        message: MessageId,
-    ) -> Result<EventStream, ProviderError> {
-        self.sessions.lock().unwrap().push(session);
-        DevProvider::new().stream(request, session, message).await
-    }
 }
 
 struct RuntimeMarker(&'static str);
@@ -236,38 +174,6 @@ for line in sys.stdin:
 "#
         ),
     ]
-}
-
-async fn review_runtime() -> (BuiltSessionEngine, AgentSpec, SessionId) {
-    let (router, model) = offline_router(None);
-    let mut agent = agent_with_model(&model, None);
-    agent.workdir = tempdir();
-    let built = build_session_engine_pure(
-        SessionStore::connect_memory().await.unwrap(),
-        router,
-        &agent,
-        BTreeMap::new(),
-        Vec::new(),
-        (
-            InvocationPolicy::default(),
-            config::EngineSettings::default(),
-        ),
-    )
-    .await
-    .unwrap();
-    let root = built
-        .engine()
-        .create(CreateSession {
-            parent: None,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: agent.workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_proto::SessionKind::Project,
-        })
-        .await
-        .unwrap();
-    (built, agent, root)
 }
 
 async fn engine_with_catalog(catalog: Arc<AgentCatalog>) -> SessionEngine {
@@ -658,154 +564,6 @@ for line in sys.stdin:
     (host, plugin)
 }
 
-#[tokio::test]
-async fn workflow_control_cold_run_and_shutdown_invariants() {
-    let _env = StableEnvGuard::new();
-    let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let router = ProviderRouter::new().with(Arc::new(SessionRecordingProvider {
-        sessions: sessions.clone(),
-    }));
-    let mut agent = agent_with_model("hya/offline", None);
-    agent.workdir = tempdir();
-    let directory = agent.workdir.join(".hya/workflows");
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(
-        directory.join("cold.hya.md"),
-        "---\nkind: Workflow\nname: cold\ndescription: Two stages on a cold root.\nnodes:\n  first:\n    agent: hya-scout\n    directive: First.\n  second:\n    agent: hya-scout\n    directive: Second.\n---\nflowchart TD\n  first --> second\n",
-    )
-    .unwrap();
-    let config_path = tempdir().join("config.toml");
-    config::set_project_trust(&config_path, &agent.workdir, config::ProjectTrust::All).unwrap();
-    let settings = config::EngineSettings::load_at(&config_path).unwrap();
-    let mut built = build_session_engine_pure(
-        SessionStore::connect_memory().await.unwrap(),
-        router,
-        &agent,
-        BTreeMap::new(),
-        Vec::new(),
-        (InvocationPolicy::default(), settings),
-    )
-    .await
-    .unwrap();
-    let engine = built.engine();
-    assert!(
-        engine
-            .tool_schemas()
-            .iter()
-            .any(|s| s.name.as_str() == "bash")
-    );
-    let root = engine
-        .create(CreateSession {
-            parent: None,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: agent.workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_proto::SessionKind::Project,
-        })
-        .await
-        .unwrap();
-    let outcome = engine
-        .invoke_bundle_api(hya_engine::BundleApiCall {
-            bundle: "hya/workflow".to_owned(),
-            method: hya_engine::ApiMethod::Post,
-            session: Some(root),
-            path: "/command".to_owned(),
-            query: BTreeMap::new(),
-            body: serde_json::json!({
-                "run": {
-                    "name": "cold",
-                    "delivery": "finished"
-                }
-            }),
-        })
-        .await
-        .unwrap();
-    assert_eq!(outcome.status, 200, "{}", outcome.body);
-    assert!(outcome.body.get("started").is_some(), "{}", outcome.body);
-
-    built.shutdown().await.unwrap();
-    assert!(built.lifecycle.tasks.is_empty());
-    // Idempotent second shutdown.
-    built.shutdown().await.unwrap();
-
-    {
-        let recorded = sessions.lock().unwrap();
-        assert_eq!(recorded.iter().filter(|s| **s == root).count(), 0);
-        assert_eq!(recorded.len(), 2);
-    }
-
-    // Operations after shutdown fail cleanly with 503 unavailable.
-    let late_cmd = engine
-        .invoke_bundle_api(hya_engine::BundleApiCall {
-            bundle: "hya/workflow".to_owned(),
-            method: hya_engine::ApiMethod::Post,
-            session: Some(root),
-            path: "/command".to_owned(),
-            query: BTreeMap::new(),
-            body: serde_json::json!({ "list": {} }),
-        })
-        .await
-        .unwrap();
-    assert_eq!(late_cmd.status, 503, "{}", late_cmd.body);
-    assert_eq!(late_cmd.body["error"]["code"], "unavailable");
-    let late_list = engine
-        .invoke_bundle_api(hya_engine::BundleApiCall {
-            bundle: "hya/workflow".to_owned(),
-            method: hya_engine::ApiMethod::Get,
-            session: None,
-            path: "/workflows".to_owned(),
-            query: BTreeMap::new(),
-            body: serde_json::Value::Null,
-        })
-        .await
-        .unwrap();
-    assert_eq!(late_list.status, 503, "{}", late_list.body);
-    assert_eq!(late_list.body["error"]["code"], "unavailable");
-    assert!(built.lifecycle.tasks.is_empty());
-}
-
-#[test]
-fn review_workflow_catalog_does_not_block_runtime_worker() {
-    let _env = StableEnvGuard::new();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let (mut built, _agent, root) = review_runtime().await;
-        let engine = built.engine();
-        let (release, held) = std::sync::mpsc::channel();
-        let (entered, ready) = tokio::sync::oneshot::channel();
-        let blocker = tokio::task::spawn_blocking(move || {
-            entered.send(()).unwrap();
-            held.recv().unwrap();
-        });
-        ready.await.unwrap();
-        // Even with the host's single blocking thread saturated, hya/workflow
-        // runs catalog discovery off the host's async worker without blocking.
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
-            engine.invoke_bundle_api(hya_engine::BundleApiCall {
-                bundle: "hya/workflow".to_owned(),
-                method: hya_engine::ApiMethod::Post,
-                session: Some(root),
-                path: "/command".to_owned(),
-                query: BTreeMap::new(),
-                body: serde_json::json!({ "list": {} }),
-            }),
-        )
-        .await
-        .expect("workflow catalog must not block on saturated host worker")
-        .unwrap();
-        assert_eq!(outcome.status, 200, "{}", outcome.body);
-        release.send(()).unwrap();
-        blocker.await.unwrap();
-        built.shutdown().await.unwrap();
-    });
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_binding() {
@@ -966,115 +724,6 @@ async fn built_shutdown_cancels_and_joins_deferred_mcp_preparation() {
 }
 
 #[tokio::test]
-async fn built_shutdown_cancels_started_workflow_while_reads_stay_unblocked() {
-    let _env = StableEnvGuard::new();
-    let workdir = tempdir();
-    let workflow_dir = workdir.join(".hya/workflows");
-    std::fs::create_dir_all(&workflow_dir).unwrap();
-    std::fs::write(
-        workflow_dir.join("hold.hya.md"),
-        "---\nkind: Workflow\nname: hold\ndescription: Hold until shutdown.\nnodes:\n  hold:\n    agent: hya-scout\n    directive: WAIT FOR SHUTDOWN\n---\nflowchart TD\n  hold\n",
-    )
-    .unwrap();
-    let gate = Arc::new(ProviderGate {
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-    });
-    let router = ProviderRouter::new().with(Arc::new(CountingDevProvider {
-        calls: Arc::new(AtomicUsize::new(0)),
-        inner: DevProvider::new(),
-        gate: Some(gate.clone()),
-    }));
-    let mut agent = agent_with_model("hya/offline", None);
-    agent.workdir = workdir.clone();
-    let config_path = tempdir().join("config.toml");
-    config::set_project_trust(&config_path, &workdir, config::ProjectTrust::All).unwrap();
-    let settings = config::EngineSettings::load_at(&config_path).unwrap();
-    let mut built = build_session_engine_with_mcp_defer(
-        SessionStore::connect_memory().await.unwrap(),
-        router,
-        &agent,
-        BTreeMap::new(),
-        Vec::new(),
-        (
-            InvocationPolicy::compile(PermissionModel::Danger, Vec::new()).unwrap(),
-            settings,
-        ),
-        EngineBuildOptions {
-            defer_mcp: false,
-            pure: true,
-            project_plugins: true,
-        },
-    )
-    .await
-    .unwrap();
-    let engine = built.engine();
-    let lead = engine
-        .create(CreateSession {
-            parent: None,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_proto::SessionKind::Project,
-        })
-        .await
-        .unwrap();
-    let started = engine
-        .invoke_bundle_api(hya_engine::BundleApiCall {
-            bundle: "hya/workflow".to_owned(),
-            method: hya_engine::ApiMethod::Post,
-            session: Some(lead),
-            path: "/command".to_owned(),
-            query: BTreeMap::new(),
-            body: serde_json::json!({
-                "run": {
-                    "name": "hold",
-                    "delivery": "started"
-                }
-            }),
-        })
-        .await
-        .unwrap();
-    assert_eq!(started.status, 200, "{}", started.body);
-    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
-        .await
-        .unwrap();
-    // List/State reads must not block behind a running workflow.
-    for body in [
-        serde_json::json!({ "list": {} }),
-        serde_json::json!({ "state": {} }),
-    ] {
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(250),
-            engine.invoke_bundle_api(hya_engine::BundleApiCall {
-                bundle: "hya/workflow".to_owned(),
-                method: hya_engine::ApiMethod::Post,
-                session: Some(lead),
-                path: "/command".to_owned(),
-                query: BTreeMap::new(),
-                body,
-            }),
-        )
-        .await
-        .expect("read command must not block")
-        .unwrap();
-        assert_eq!(outcome.status, 200, "{}", outcome.body);
-    }
-    tokio::time::timeout(Duration::from_secs(2), built.shutdown())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(built.lifecycle.tasks.is_empty());
-    assert!(!engine.has_active_service_work(lead));
-    let state = engine.read_projection(lead).await.unwrap();
-    assert_eq!(
-        state.extensions["hya/workflow"]["run"]["status"],
-        "cancelled"
-    );
-}
-
-#[tokio::test]
 async fn runtime_store_ownership_contention_and_startup_recovery() {
     let _env = StableEnvGuard::new();
     let dir = tempdir();
@@ -1168,35 +817,6 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
         Some(hya_store::StoreError::RuntimeOwnerBusy)
     ));
 
-    // Seed a workflow run owned by `first_owner`, shut down, and rebuild.
-    let wf_session = SessionId::new();
-    store
-        .append_event(
-            wf_session,
-            &Event::Extension {
-                session: wf_session,
-                bundle: "hya/workflow".into(),
-                kind: "workflow_run_started".into(),
-                payload: json!({
-                    "run": uuid::Uuid::now_v7(),
-                    "workflow": {
-                        "source": "test:rebuild",
-                        "name": "rebuild",
-                        "revision": "01".repeat(32),
-                    },
-                    "request_hash": "inputs",
-                    "owner": first_owner,
-                    "stages": [{
-                        "id": "stage",
-                        "agent": "general",
-                        "mode": "once",
-                        "level": 0,
-                    }],
-                }),
-            },
-        )
-        .await
-        .unwrap();
     first.shutdown().await.unwrap();
     let mut next = build().await.unwrap();
     // Repeated shutdown on old owner must not release `next`'s ownership claim.
@@ -1206,26 +826,12 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
         Err(hya_store::StoreError::RuntimeOwnerBusy)
     ));
     assert_ne!(next.engine().runtime_owner(), first_owner);
-    let finished = store
-        .replay(wf_session)
-        .await
-        .unwrap()
-        .into_iter()
-        .find_map(|envelope| match envelope.event {
-            Event::Extension { kind, payload, .. } if kind == "workflow_run_finished" => {
-                Some(payload)
-            }
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(finished["status"], "interrupted");
-    assert_eq!(finished["error"], "backend startup recovery");
     next.shutdown().await.unwrap();
     store.claim_runtime_owner(OwnerRunId::new()).unwrap();
 }
 
 #[tokio::test]
-async fn resolve_runtime_config_permission_and_tool_exposure() {
+async fn resolve_runtime_config_permission_and_reasoning() {
     let dir = tempdir();
     let _env = EnvGuard::with_home(&dir, &dir);
     let config_path = dir.join("hya/config.toml");
@@ -1296,94 +902,7 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
     );
     std::fs::remove_file(&permissions_path).unwrap();
 
-    // 3. Websearch + webfetch independent exposure via per-bundle `hya/network` config.toml.
-    std::fs::write(&config_path, "schema_version = 3\n").unwrap();
-    let net_loc = crate::bundle_config::bundle_config_location(
-        &config_path,
-        "hya/network",
-        crate::bundle_config::BundleConfigScope::User,
-    )
-    .unwrap();
-    std::fs::create_dir_all(net_loc.dir()).unwrap();
-    std::fs::write(
-        net_loc.file(),
-        "[webfetch]\nenabled = false\n\n[websearch]\nprovider = \"parallel\"\nendpoint = \"https://search.example.test/mcp\"\nkey = \"secret\"\nenabled = false\n",
-    )
-    .unwrap();
-    let ws_rt = resolve_runtime(None, RuntimeFlags::default())
-        .await
-        .unwrap();
-    let ws_agent = agent_with_model(&ws_rt.model, None);
-    let mut ws_built = build_session_engine(
-        SessionStore::connect_memory().await.unwrap(),
-        ws_rt.router,
-        &ws_agent,
-        ws_rt.mcp,
-        ws_rt.plugins,
-        (ws_rt.permission, ws_rt.settings),
-    )
-    .await
-    .unwrap();
-    // Disabled network tools stay registered but hya/network's own
-    // `tool.visibility` hook hides them from every turn.
-    let outcome = ws_built
-        .engine()
-        .process_hooks()
-        .tool_visibility(hya_runtime_abi::ToolVisibilityInput {
-            session: hya_proto::SessionId::new(),
-            agent: None,
-            candidate_tools: vec!["webfetch".into(), "websearch".into(), "read".into()],
-            interactive: true,
-            depth: 0,
-        })
-        .await;
-    assert_eq!(
-        outcome,
-        hya_runtime_abi::ToolVisibilityOutcome::Hide {
-            tools: vec!["webfetch".into(), "websearch".into()]
-        }
-    );
-    ws_built.shutdown().await.unwrap();
-
-    // 3b. Air-gapped mode: disabling `hya/network` removes all internet tools and aliases.
-    std::fs::write(
-        &config_path,
-        "schema_version = 3\n\n[bundles.builtin]\nprofile = \"full\"\ndisable = [\"hya/network\"]\n",
-    )
-    .unwrap();
-    std::fs::write(
-        net_loc.file(),
-        "[webfetch]\nenabled = true\n\n[websearch]\nenabled = true\n",
-    )
-    .unwrap();
-    let airgap_rt = resolve_runtime(None, RuntimeFlags::default())
-        .await
-        .unwrap();
-    let airgap_agent = agent_with_model(&airgap_rt.model, None);
-    let mut airgap_built = build_session_engine(
-        SessionStore::connect_memory().await.unwrap(),
-        airgap_rt.router,
-        &airgap_agent,
-        airgap_rt.mcp,
-        airgap_rt.plugins,
-        (airgap_rt.permission, airgap_rt.settings),
-    )
-    .await
-    .unwrap();
-    let airgap_names: Vec<String> = airgap_built
-        .engine()
-        .tool_schemas()
-        .into_iter()
-        .map(|s| s.name.to_string())
-        .collect();
-    assert!(!airgap_names.iter().any(|n| n == "websearch"));
-    assert!(!airgap_names.iter().any(|n| n == "webfetch"));
-    assert!(!airgap_names.iter().any(|n| n == "search"));
-    assert!(!airgap_names.iter().any(|n| n == "fetch"));
-    assert!(airgap_names.iter().any(|n| n == "read"));
-    airgap_built.shutdown().await.unwrap();
-
-    // 4. Selected model reasoning default stays in catalog, not baked into root Agent.
+    // 3. Selected model reasoning default stays in catalog, not baked into root Agent.
     std::fs::write(
         &config_path,
         "schema_version = 3\ndefault_model = \"gateway/gpt-5.6-sol\"\n",
@@ -1410,8 +929,7 @@ fn agent_spec_catalog_and_pure_runtime_invariants() {
     let workdir = tempdir();
     let _env = EnvGuard::with_home(&home, &workdir);
 
-    let catalog = builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())
-        .expect("builtin agent catalog");
+    let catalog = builtin_agent_catalog().expect("builtin agent catalog");
     assert!(
         catalog
             .semantic_identity_v1()
@@ -1469,12 +987,8 @@ async fn pure_and_bare_flags_shape_the_resolved_runtime() {
         .await
         .unwrap();
     assert!(!full.pure && full.mcp.contains_key("external"));
-    assert!(full.kinds.protocol("anthropic").is_some());
-    assert!(
-        full.router
-            .resolve(&ModelRef::new("claude/sonnet"))
-            .is_some()
-    );
+    assert!(full.kinds.protocol("anthropic").is_none());
+    assert!(full.router.resolve(&ModelRef::new("local/qwen")).is_some());
 
     let pure = resolve_runtime(
         None,
@@ -1609,7 +1123,7 @@ async fn engine_snapshot_rejects_builder_bypass_and_publishes_deferred_set_atomi
         Arc::new(router),
         Arc::new(RuntimeRegistry::from_snapshot(
             builder.snapshot(),
-            builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
+            builtin_agent_catalog().unwrap(),
         )),
         permission,
         EventBus::default(),
@@ -1755,7 +1269,12 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
     );
     let binding = built.engine().runtime_registry().bind_turn(&root).unwrap();
     assert!(binding.resolve_tool("source-hooks__plugin_ping").is_some());
-    assert_eq!(binding.bundle_hooks_for_agent(agent.name.as_str()).len(), 1);
+    assert_eq!(
+        binding
+            .bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID)
+            .len(),
+        1
+    );
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1821,7 +1340,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
     let manifest = engine.runtime_registry().effective_manifest();
     assert_eq!(
         manifest.generation.get(),
-        hya_proto::ConfigGeneration::INITIAL.get() + 3
+        hya_proto::ConfigGeneration::INITIAL.get() + 2
     );
     assert!(manifest.sources.contains_key(&SourceId::mcp("mixed")));
     assert!(
@@ -3102,7 +2621,7 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
     let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
     let runtime = Arc::new(RuntimeRegistry::new(
         full_tools(),
-        builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
+        builtin_agent_catalog().unwrap(),
     ));
     let engine = Arc::new(
         SessionEngine::new(
@@ -3126,9 +2645,7 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
     runtime
         .publish_scope(
             scope.key(),
-            hya_engine::ScopeOverlay::new(
-                builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full()).unwrap(),
-            ),
+            hya_engine::ScopeOverlay::new(builtin_agent_catalog().unwrap()),
         )
         .unwrap();
     drop(binding);
@@ -3332,166 +2849,6 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
     assert!(!pure_sys.contains("unit-skill"), "{pure_sys}");
 }
 
-/// What a runtime built with `selection` exposes of `hya/agent-channels`:
-/// started native service ids, its tools, steer hooks, and the tool result a
-/// model `read channel://…` gets.
-struct ChannelsSurface {
-    services: Vec<String>,
-    tools: Vec<String>,
-    steer_hooks: usize,
-    channel_read: String,
-}
-
-async fn channels_surface(mut selection: hya_bundle::BuiltinBundleSelection) -> ChannelsSurface {
-    // A title call would take the scripted turns.
-    selection.disable.push("hya/session-title".into());
-    let workdir = tempdir();
-    let agent_id = builtin_agent_catalog_for(&selection)
-        .unwrap()
-        .default_agent_id()
-        .to_string();
-    let mut settings = config::EngineSettings::default();
-    settings.set_builtin_bundles(selection);
-    let agent = AgentSpec {
-        name: AgentName::new(agent_id),
-        model: ModelRef::new("fake/model"),
-        system_prompt: String::new(),
-        workdir: workdir.clone(),
-        reasoning: None,
-    };
-    let provider = FakeProvider::scripted_turns(vec![
-        vec![
-            FakeStep::ToolCall {
-                name: "read".into(),
-                input: json!({ "path": "channel://DM-12345678" }),
-            },
-            FakeStep::Finish(FinishReason::ToolCalls),
-        ],
-        vec![
-            FakeStep::Text("done".into()),
-            FakeStep::Finish(FinishReason::Stop),
-        ],
-    ]);
-    let mut built = build_session_engine(
-        SessionStore::connect_memory().await.unwrap(),
-        ProviderRouter::new().with(Arc::new(provider)),
-        &agent,
-        BTreeMap::new(),
-        Vec::new(),
-        (InvocationPolicy::default(), settings),
-    )
-    .await
-    .unwrap();
-    let engine = built.engine();
-    let session = engine
-        .create(CreateSession {
-            parent: None,
-            agent: agent.name.clone(),
-            model: agent.model.clone(),
-            workdir: workdir.to_string_lossy().into_owned(),
-            project: None,
-            kind: hya_proto::SessionKind::Project,
-        })
-        .await
-        .unwrap();
-    engine
-        .admit_user_prompt(session, "read the channel".into())
-        .await
-        .unwrap();
-    engine
-        .run_turn(session, &agent, CancellationToken::new())
-        .await
-        .unwrap();
-    let channel_read = engine
-        .replay(session)
-        .await
-        .unwrap()
-        .into_iter()
-        .find_map(|envelope| match envelope.event {
-            Event::ToolResult { output, .. } => Some(output.to_string()),
-            Event::ToolError { message_text, .. } => Some(message_text),
-            _ => None,
-        })
-        .expect("read tool result");
-    let surface = ChannelsSurface {
-        services: built
-            .native_services
-            .iter()
-            .map(|service| service.id().to_string())
-            .collect(),
-        tools: engine
-            .tool_schemas()
-            .into_iter()
-            .map(|schema| schema.name.to_string())
-            .filter(|name| name == "send" || name == "list_channel")
-            .collect(),
-        steer_hooks: engine
-            .process_hooks()
-            .entries()
-            .iter()
-            .filter(|entry| entry.hook().id() == "unread-mail-steer")
-            .count(),
-        channel_read,
-    };
-    built.shutdown().await.unwrap();
-    surface
-}
-
-#[tokio::test]
-async fn channels_disabled_runtime_has_no_channels_service_tool_scheme_or_hook() {
-    let home = tempdir();
-    let _env = EnvGuard::with_home(&home, &home);
-    let disabled = hya_bundle::BuiltinBundleSelection {
-        disable: vec!["hya/agent-channels".into()],
-        ..hya_bundle::BuiltinBundleSelection::full()
-    };
-    for selection in [hya_bundle::BuiltinBundleSelection::bare(), disabled] {
-        let surface = channels_surface(selection.clone()).await;
-        assert!(
-            !surface.services.iter().any(|id| id == "agent-channels"),
-            "{selection:?}: {:?}",
-            surface.services
-        );
-        assert!(
-            surface.tools.is_empty(),
-            "{selection:?}: {:?}",
-            surface.tools
-        );
-        assert_eq!(surface.steer_hooks, 0, "{selection:?}");
-        assert!(
-            surface
-                .channel_read
-                .contains("unknown handle scheme: channel://"),
-            "{selection:?}: {}",
-            surface.channel_read
-        );
-    }
-}
-
-#[tokio::test]
-async fn channels_enabled_registers_exactly_one_channels_service_hook_and_scheme() {
-    let home = tempdir();
-    let _env = EnvGuard::with_home(&home, &home);
-    let surface = channels_surface(hya_bundle::BuiltinBundleSelection::full()).await;
-    assert_eq!(
-        surface
-            .services
-            .iter()
-            .filter(|id| *id == "agent-channels")
-            .count(),
-        1,
-        "{:?}",
-        surface.services
-    );
-    assert_eq!(surface.tools.len(), 2, "{:?}", surface.tools);
-    assert_eq!(surface.steer_hooks, 1);
-    assert!(
-        !surface.channel_read.contains("unknown handle scheme"),
-        "{}",
-        surface.channel_read
-    );
-}
-
 #[tokio::test]
 async fn installed_bundle_missing_a_prerequisite_is_left_out_of_the_catalog() {
     let home = tempdir();
@@ -3593,29 +2950,29 @@ async fn builtin_selection_precedence_and_bundles_flag() {
 
     // 1. config.toml applies when neither CLI flag nor env var is set.
     let from_cfg = builtin_selection_for(false, None).unwrap();
-    assert_eq!(from_cfg.enabled_identities(), vec!["hya/network"]);
+    assert_eq!(from_cfg.enable, vec!["hya/network"]);
 
     // 2. HYA_BUILTIN_BUNDLES overrides config.toml.
     env.set(hya_bundle::BUILTIN_BUNDLES_ENV, "workflow,tui");
     let from_env = builtin_selection_for(false, None).unwrap();
     assert_eq!(
-        from_env.enabled_identities(),
+        from_env.enable,
         vec![
-            "hya/core-skills",
-            "hya/core-commands",
-            "hya/core-agents",
             "hya/workflow",
             "hya/basic-tui-components",
+            "hya/core-agents",
+            "hya/core-skills",
+            "hya/core-commands",
         ]
     );
 
     // 3. Explicit `--bundles` overrides HYA_BUILTIN_BUNDLES.
     let from_flag = builtin_selection_for(false, Some("workflow")).unwrap();
-    assert_eq!(from_flag.enabled_identities(), vec!["hya/workflow"]);
+    assert_eq!(from_flag.enable, vec!["hya/workflow"]);
 
     // 4. `--bare` overrides HYA_BUILTIN_BUNDLES.
     let from_bare = builtin_selection_for(true, None).unwrap();
-    assert!(from_bare.enabled_identities().is_empty());
+    assert!(from_bare.enable.is_empty());
 
     // 5. `--bare` + `--bundles` is rejected.
     assert!(builtin_selection_for(true, Some("workflow")).is_err());
@@ -3633,7 +2990,7 @@ async fn builtin_selection_precedence_and_bundles_flag() {
     .await
     .unwrap();
     assert_eq!(
-        wf_only.settings.builtin_bundles().enabled_identities(),
+        wf_only.settings.builtin_bundles().enable,
         vec!["hya/workflow"]
     );
     assert_eq!(wf_only.default_agent, None);

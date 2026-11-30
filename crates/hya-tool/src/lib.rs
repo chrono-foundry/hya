@@ -23,29 +23,23 @@
 mod agents;
 /// Wall-clock budget and staged notices for a headless run.
 pub mod deadline;
-/// Shared Git subprocess helpers for VCS operations and bundles.
-pub mod git;
 /// Internal resource URLs (`artifact://`, `skill://`, `local://`) for
 /// agent-owned payloads. Ordinary filesystem paths are unaffected.
 pub mod handle;
 /// Human interaction channel for structured questions and free-text asks.
 pub mod interaction;
-pub mod literal_span;
-pub mod media;
 /// Namespaced tool names (`namespace__local`) and namespaced registration.
 pub mod namespace;
 /// Nested tool calls from inside a tool call.
 pub mod nested;
-mod output_cap;
 pub mod path;
 /// Allow/ask/deny permission plane: invocation policy, resource rules, and asks.
 pub mod permission;
 /// Generic in-lock post-write file normalization plane.
 pub mod post_write;
-#[cfg(unix)]
-pub mod process_group;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).
 pub mod project_scope;
+pub mod rewrite;
 mod skill;
 /// Tool trait, registry, and permission class metadata.
 pub mod tool;
@@ -57,11 +51,6 @@ pub use interaction::{
 };
 pub use namespace::{InvalidNamespacedName, NAMESPACE_SEPARATOR, namespace_of, namespaced_name};
 pub use nested::{NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools};
-pub use output_cap::{
-    MAX_CODING_ATTACHMENT_BYTES, MAX_CODING_OUTPUT_PATH_BYTES, MAX_TOOL_OUTPUT_CHARS,
-    cap_tool_output, cap_tool_output_spilling, cap_tool_output_with_policy, json_char_len,
-    serialized_string_len,
-};
 pub use permission::{
     Action, AskRequest, Decision, ExactSubject, GrantScope, Invocation, InvocationDecision,
     InvocationPolicy, InvocationRule, Mode, ParsedRule, PermissionError, PermissionInterceptor,
@@ -82,3 +71,6 @@ pub use tool::{
     ToolOperation, ToolPermission, ToolRegistry, ToolRegistrySnapshot, ToolResultPolicy,
     ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
 };
+
+/// Serialized byte budget for coding tool attachments.
+pub const MAX_CODING_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;

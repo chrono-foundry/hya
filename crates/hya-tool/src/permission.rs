@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-pub use hya_tool_error::{Action, PermissionError, Resource};
+pub use hya_proto::tool_error::{Action, PermissionError, Resource};
 
 mod policy;
 pub use policy::{

@@ -1,0 +1,20 @@
+identity:
+  id: hya/workflow
+assets:
+  - { id: tui-main, path: tui/main.ts }
+  - { id: tui-workflows, path: tui/workflows.ts }
+  - { id: tui-commands, path: tui/commands.ts }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.render
+    - tui.transcript.read
+    - tui.panel
+    - tui.action
+    - tui.keys
+    - tui.session.read
+    - tui.workspace.read
+    - tui.bundle_api
+    - tui.extension_state.read

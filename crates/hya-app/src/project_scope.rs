@@ -314,8 +314,11 @@ impl ProjectScopeRefresh {
             (0, Some(error)) if !roots.is_empty() => return Err(error),
             (_, error) => error,
         };
+        let bundles_enabled = !self.installed.builtin_selection().is_bare();
         let scan_bundles = explicit || state.bundle_inputs.is_none() || state.roots != roots;
-        let cached_bundles = if scan_bundles {
+        let cached_bundles = if !bundles_enabled {
+            Some([0; 32])
+        } else if scan_bundles {
             None
         } else {
             state.bundle_inputs
@@ -403,7 +406,9 @@ impl ProjectScopeRefresh {
         }
         let base_end = errors.len();
         changed |= plugins_changed;
-        let dirs = if scan_bundles {
+        let dirs = if !bundles_enabled {
+            Vec::new()
+        } else if scan_bundles {
             project_bundle_dirs(roots, &state.bundles, &mut errors)
         } else {
             roots
@@ -546,7 +551,7 @@ impl ProjectScopeRefresh {
             )
         } else {
             // Select catalogs using the same first-root/id/namespace precedence as
-            // project loading, then installed bundles, then first-party bundles.
+            // project loading, then installed bundles.
             let (bundles, project_catalogs, unsatisfied) = compose_scope_catalog(
                 dirs.iter().filter_map(|dir| {
                     state.bundles[dir]
@@ -556,7 +561,6 @@ impl ProjectScopeRefresh {
                         .map(|bundle| &bundle.catalog)
                 }),
                 base.installed.iter().map(Arc::as_ref),
-                base.first_party.iter().map(Arc::as_ref),
                 &base.disabled,
                 self.installed.builtin_selection(),
             )?;
@@ -682,7 +686,6 @@ impl ProjectScopeRefresh {
             compose(
                 &[&published.catalog],
                 &[],
-                &[],
                 &BTreeSet::new(),
                 &resolver,
                 self.installed.source_cache(),
@@ -746,7 +749,6 @@ fn claim_bundle(
 fn compose_scope_catalog<'a>(
     project: impl Iterator<Item = &'a PreparedCatalog>,
     installed: impl Iterator<Item = &'a PreparedCatalog>,
-    first_party: impl Iterator<Item = &'a PreparedCatalog>,
     disabled: &BTreeSet<String>,
     selection: &BuiltinBundleSelection,
 ) -> Result<(BundleCatalog, Vec<&'a PreparedCatalog>, Unsatisfied), CoreError> {
@@ -754,18 +756,23 @@ fn compose_scope_catalog<'a>(
         |catalog: &&PreparedCatalog| !disabled.contains(&catalog.bundles()[0].identity().id);
     // Installed prerequisites resolve at the process-wide tier, which reports
     // its own drops; project bundles only add to that set.
-    let (installed, _) = retain_satisfied(selection, installed.filter(enabled).collect())
-        .map_err(CoreError::bundle)?;
-    let project = project.filter(enabled).collect::<Vec<_>>();
+    let (installed, _) = retain_satisfied(
+        installed
+            .filter(enabled)
+            .filter(|catalog| selection.is_enabled(&catalog.bundles()[0].identity().id))
+            .collect(),
+    );
+    let project = project
+        .filter(enabled)
+        .filter(|_| !selection.is_bare())
+        .collect::<Vec<_>>();
     let (kept, unsatisfied) = retain_satisfied(
-        selection,
         project
             .iter()
             .copied()
             .chain(installed.iter().copied())
             .collect(),
-    )
-    .map_err(CoreError::bundle)?;
+    );
     let is_kept =
         |catalog: &&PreparedCatalog| kept.iter().any(|kept| std::ptr::eq(*kept, *catalog));
     let mut ids = BTreeSet::new();
@@ -783,7 +790,6 @@ fn compose_scope_catalog<'a>(
         .collect::<Vec<_>>();
     let project_catalogs = catalogs.clone();
     catalogs.extend(installed.into_iter().filter(is_kept).filter(&mut select));
-    catalogs.extend(first_party.filter(select));
     Ok((
         BundleCatalog::from_verified_catalogs(&catalogs).map_err(CoreError::bundle)?,
         project_catalogs,
@@ -1011,9 +1017,8 @@ mod tests {
         let (bundles, project, unsatisfied) = compose_scope_catalog(
             [&satisfied, &missing].into_iter(),
             [&installed, &needs_project].into_iter(),
-            std::iter::empty(),
             &BTreeSet::new(),
-            &BuiltinBundleSelection::bare(),
+            &BuiltinBundleSelection::full(),
         )
         .unwrap();
         let ids = bundles

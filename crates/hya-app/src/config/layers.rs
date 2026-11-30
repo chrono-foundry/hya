@@ -211,10 +211,9 @@ fn validate_project(config: &Path, table: &toml::Table) -> anyhow::Result<()> {
                     "project bundles.builtin cannot change the built-in profile or disable built-in bundles"
                 );
                 for enabled in &selection.enable {
-                    ensure!(
-                        hya_bundle::FIRST_PARTY_BUNDLES.contains(&enabled.as_str()),
-                        "invalid project bundles.builtin.enable identity {enabled:?}"
-                    );
+                    crate::bundle_config::split_bundle_id(enabled).with_context(|| {
+                        format!("invalid project bundles.builtin.enable identity {enabled:?}")
+                    })?;
                 }
             } else {
                 crate::bundle_config::split_bundle_id(id)?;

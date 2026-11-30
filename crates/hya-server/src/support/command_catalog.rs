@@ -99,24 +99,6 @@ pub fn commands_from_bundles<'a>(
     Ok(out)
 }
 
-/// Prompt-template commands discovered generically from available first-party
-/// bundles declaring a `commands` asset, loaded once per process.
-pub(crate) fn default_bundle_commands() -> &'static [BundleCommandTemplate] {
-    static COMMANDS: std::sync::OnceLock<Vec<BundleCommandTemplate>> = std::sync::OnceLock::new();
-    COMMANDS.get_or_init(|| {
-        let bundles = hya_bundle::FIRST_PARTY_BUNDLES
-            .iter()
-            .filter_map(|identity| {
-                hya_bundle::first_party_bundle_optional(identity)
-                    .ok()
-                    .flatten()
-            })
-            .flat_map(|catalog| catalog.bundles().iter());
-        commands_from_bundles(bundles)
-            .unwrap_or_else(|error| panic!("load bundle command templates: {error}"))
-    })
-}
-
 #[derive(Serialize)]
 pub(crate) struct CommandInfo {
     pub(crate) name: String,
@@ -176,7 +158,7 @@ pub(crate) fn listing_with_skills(
     place: &CatalogPlace,
     skills: Vec<crate::support::skill_catalog::SkillInfo>,
 ) -> CommandListing {
-    listing_with_skills_and_templates(place, skills, default_bundle_commands())
+    listing_with_skills_and_templates(place, skills, &[])
 }
 
 /// [`listing`] with caller-supplied `skills` and active bundle prompt-template
@@ -665,28 +647,27 @@ mod tests {
     use super::expand_template;
 
     #[test]
-    fn init_and_review_templates_come_from_the_core_commands_bundle() {
-        hya_bundle_prepare::install_source_preparer();
-        let catalog = hya_bundle::first_party_bundle("hya/core-commands")
+    fn command_templates_come_from_installed_bundle_assets() {
+        use hya_bundle::{BundleSource, SourceFile};
+        let catalog = hya_bundle_prepare::prepare_package(BundleSource::new(
+            "commands",
+            vec![
+                SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/commands, version: 1.0.0, publisher: acme }\nassets: [{ id: commands, path: commands.yaml }, { id: review, path: review.md }]"),
+                SourceFile::new("commands.yaml", "schema_version: 1\ncommands: [{ name: review, description: Review files, template: review, subtask: true }]\n"),
+                SourceFile::new("review.md", "Review files in ${path}"),
+            ],
+        )).unwrap_or_else(|error| panic!("{error}"));
+        let templates = super::commands_from_bundles(catalog.bundles())
             .unwrap_or_else(|error| panic!("{error}"));
-        let asset = |id: &str| {
-            catalog.bundles()[0]
-                .extensions()
-                .iter()
-                .find(|asset| asset.local_id == id)
-                .map(|asset| asset.content.replace("${path}", "/work"))
-                .unwrap_or_else(|| panic!("missing {id} asset"))
-        };
         let place = super::CatalogPlace::directory_for_tests("/work");
-        let commands = super::listing_with_skills(&place, Vec::new()).commands;
-        for (name, id, subtask) in [("init", "init", None), ("review", "review", Some(true))] {
-            let command = commands
-                .iter()
-                .find(|command| command.name == name)
-                .unwrap_or_else(|| panic!("missing /{name}"));
-            assert_eq!(command.template, asset(id), "/{name}");
-            assert_eq!(command.subtask, subtask, "/{name}");
-        }
+        let listing = super::listing_with_skills_and_templates(&place, Vec::new(), &templates);
+        let review = listing
+            .commands
+            .iter()
+            .find(|command| command.name == "review")
+            .unwrap_or_else(|| panic!("missing /review"));
+        assert_eq!(review.template, "Review files in /work");
+        assert_eq!(review.subtask, Some(true));
     }
 
     #[test]
@@ -771,16 +752,16 @@ mod tests {
             )
         );
         assert_eq!(expand("greet", "bob").as_deref(), Some("COMMAND bob"));
-        // A built-in skill expands without a reference line.
-        let builtin = expand("skill:secure-self-update", "")
-            .unwrap_or_else(|| panic!("missing built-in skill"));
-        assert!(
-            builtin.starts_with(
-                "<skill name=\"secure-self-update\" location=\"embedded:hya/core-skills/skill/secure-self-update/SKILL.md\">\n"
-            ),
-            "{builtin}"
+        // A bundle skill without a source directory has no reference line.
+        let bundle_skill = super::skill_block(
+            "bundled-skill",
+            "bundle:fixture/skills/resources/skill.md",
+            None,
+            "Bundle skill content.",
+            "",
         );
-        assert!(!builtin.contains("References are relative to"), "{builtin}");
+        assert!(bundle_skill.contains("Bundle skill content."));
+        assert!(!bundle_skill.contains("References are relative to"));
         // Client-side rows never expand.
         assert_eq!(expand("clear", ""), None);
         let _ = std::fs::remove_dir_all(&dir);

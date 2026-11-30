@@ -1,0 +1,18 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/jev-model-router
+  version: 1.0.0
+  publisher: hya-extra
+# An explicit `runtime` with `mode: process` is spawned with its argv as-is (no Bun
+# adapter is injected), so router.ts speaks the hya plugin protocol v1
+# (newline-delimited JSON-RPC 2.0 over stdio) itself.
+runtime:
+  kind: js
+  mode: process
+  entry: router.ts
+  command: [bun, run, '${BUNDLE_ROOT}/router.ts']
+resources:
+  hooks:
+    - id: chat.params
+      path: router.ts

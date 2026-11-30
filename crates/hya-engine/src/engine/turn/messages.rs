@@ -270,12 +270,12 @@ mod tests {
                 ),
             )],
         ))?;
-        let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent")?;
+        let multi_agent = crate::test_support::first_party_catalog("hya/multi-agent");
         let catalog = AgentCatalog::new(std::sync::Arc::new(
             BundleCatalog::from_verified_catalogs(&[
                 &prepared,
                 multi_agent,
-                hya_bundle::first_party_bundle("hya/core-agents")?,
+                crate::test_support::first_party_catalog("hya/core-agents"),
             ])?,
         ))?;
         let tools = crate::test_support::stand_in_registry();

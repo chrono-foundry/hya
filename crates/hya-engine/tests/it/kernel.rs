@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_context::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, SessionLog, Transcript};
 use hya_core::CoreError;
 use hya_core::kernel::{self, View, request::AttachmentData};
 use hya_engine::{AgentSpec, SessionEngine};
@@ -28,6 +27,7 @@ use hya_provider::{
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
 use hya_tool::deadline::{self, Stage};
+use hya_tool::rewrite::{ModelWindow, Pressure, RewriteCtx, Rewriter, SessionLog, Transcript};
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -2556,7 +2556,7 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
 
 #[tokio::test]
 async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
-    use hya_tool::process_group::{BudgetGroup, GroupOutcome};
+    use hya_core::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
     use tokio::{process::Command, time::sleep};
 
     // Budgeted case runs in-process on its own ScopedDeadline.
@@ -2625,7 +2625,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
 
 #[tokio::test]
 async fn bash_unbudgeted_shutdown_child() {
-    use hya_tool::process_group::{BudgetGroup, GroupOutcome};
+    use hya_core::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
     use tokio::{process::Command, time::sleep};
 
     if std::env::var_os("HYA_BASH_UNBUDGETED_SHUTDOWN").is_none() {
@@ -3049,7 +3049,7 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
             fold,
             seen: Default::default(),
         });
-        let rewriter: Arc<dyn hya_context::rewrite::Rewriter> = probe.clone();
+        let rewriter: Arc<dyn hya_tool::rewrite::Rewriter> = probe.clone();
         let changed = kernel::before_round(
             RewriteCtx {
                 session: fx.session,
@@ -3065,7 +3065,7 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
                 overhead_tokens: 0,
                 pressure: None,
                 workdir: &fx.dir,
-                token_accounting: hya_context::tokens::TokenAccountingMode::Auto,
+                token_accounting: hya_proto::context_tokens::TokenAccountingMode::Auto,
                 log: &log,
                 transcript: &transcript,
                 models: None,
@@ -4401,10 +4401,14 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
 #[tokio::test]
 async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() {
     for (label, mode, expect_rewrite) in [
-        ("auto", hya_context::tokens::TokenAccountingMode::Auto, true),
+        (
+            "auto",
+            hya_proto::context_tokens::TokenAccountingMode::Auto,
+            true,
+        ),
         (
             "estimate",
-            hya_context::tokens::TokenAccountingMode::Estimate,
+            hya_proto::context_tokens::TokenAccountingMode::Estimate,
             false,
         ),
     ] {
@@ -4458,7 +4462,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             perm,
             hya_core::kernel::tools::standard_registry(),
         )
-        .with_token_accounting(hya_context::tokens::TokenAccounting::new(mode));
+        .with_token_accounting(hya_proto::context_tokens::TokenAccounting::new(mode));
         let agent = AgentSpec {
             name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model,

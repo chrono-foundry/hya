@@ -123,7 +123,7 @@ for all fields.
 
 ## Where provider kinds come from
 
-Every `kind` a provider uses is registered when Hya starts. The core always registers `openai` (aliases `openai-compatible` and `openai-completion`). Every other kind, with its OAuth login and its model-list adapter, lives in a provider bundle under `bundles/builtin/`, a native library that Hya loads at startup when the built-in bundle selection (`bundles.builtin` in `config.toml`) enables it:
+Hya registers provider kinds at startup. The core always registers `openai` (aliases `openai-compatible` and `openai-completion`). Every other kind, with its OAuth login and its model-list adapter, lives in an official provider bundle from the `providers` and `default` registry profiles (run `hya bundle install --profile providers -y` to install them) and loads when `bundles.builtin` in `config.toml` enables it:
 
 | Bundle id | Kinds | OAuth type |
 | --- | --- | --- |
@@ -132,7 +132,7 @@ Every `kind` a provider uses is registered when Hya starts. The core always regi
 | `hya/provider-openai` | `openai-response`, `openai-codex` | `openai-codex` |
 | `hya/provider-grok` | `grok-build` | `grok-build` |
 
-`profile = "full"` (the default) enables them all. `hya --bare` and `profile = "bare"` enable none, so only `openai` (and the offline `hya/offline` model) routes; list an id under `enable` to add its kinds back:
+`profile = "full"` (the default) enables every installed provider bundle. `hya --bare` and `profile = "bare"` enable none, so only `openai` (and the offline `hya/offline` model) routes; list an id under `enable` to add its kinds back:
 
 ```toml
 [bundles.builtin]

@@ -47,7 +47,7 @@ impl ParsedConfig {
         )
     }
 
-    /// The file's built-in bundle selection (`bundles.builtin`).
+    /// The file's installed bundle selection (`bundles.builtin`).
     #[must_use]
     pub fn builtin_bundles(&self) -> &hya_bundle::BuiltinBundleSelection {
         &self.file.bundles.builtin

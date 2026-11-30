@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use crate::project_install::{ProjectBundle, find_project_bundle};
-use anyhow::Context as _;
 use hya_app::bundle_registry::BundleRegistryError;
 use hya_bundle::Bundle;
 use hya_server::BundleListing;
@@ -57,6 +56,7 @@ fn format_info_file(package: &Path) -> anyhow::Result<String> {
     let _ = writeln!(out, "version: {}", identity.version);
     let _ = writeln!(out, "publisher: {}", identity.publisher);
     let _ = writeln!(out, "origin: package");
+    let _ = writeln!(out, "trust_tier: local");
     let _ = writeln!(out, "state: inspected");
     let _ = writeln!(out, "immutable: false");
     let _ = writeln!(
@@ -78,7 +78,9 @@ fn format_info_file(package: &Path) -> anyhow::Result<String> {
 }
 
 /// Every bundle across scopes as a `bundle list` row plus its search
-/// metadata ([`bundle_admin::listings`]).
+/// metadata ([`bundle_admin::listings`]: project bundles shadow
+/// user-installed ones by id or namespace). Shared by `list` and `search`
+/// so both always cover the same bundles.
 async fn catalog_entries(
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     pure: bool,
@@ -128,8 +130,7 @@ pub(super) async fn list(
     Ok(())
 }
 
-/// Scope label for the bundles shipped with hya (trusted presets and
-/// first-party bundles).
+/// Scope label retained for legacy inventory rows.
 const BUILTIN_SCOPE: &str = "builtin";
 
 fn search_entry(listing: BundleListing) -> SearchEntry {
@@ -246,10 +247,14 @@ pub(super) async fn search(
     query: &str,
     filter: Option<ScopeFilter>,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    installed: bool,
     pure: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter, selection, pure).await?;
+    let mut entries = scoped_entries(filter, selection, pure).await?;
+    if installed {
+        entries.retain(|entry| entry.row.scope != BUILTIN_SCOPE);
+    }
     let (rows, fallback) = filter_search_entries(&entries, query)?;
     if json {
         let json_rows: Vec<serde_json::Value> = rows.iter().map(|row| row.to_json()).collect();
@@ -282,12 +287,7 @@ pub(super) async fn info(
         .into()
     };
     match filter {
-        Some(ScopeFilter::Builtin) => {
-            if info_preset(bundle_id, json)? {
-                return Ok(());
-            }
-            return info_first_party(bundle_id, json);
-        }
+        Some(ScopeFilter::Builtin) => return Err(not_found()),
         Some(ScopeFilter::User) => {
             return if info_installed(bundle_id, json).await? {
                 Ok(())
@@ -302,9 +302,6 @@ pub(super) async fn info(
         }
         None => {}
     }
-    if info_preset(bundle_id, json)? {
-        return Ok(());
-    }
     if let Ok(bundle) = find_project_bundle(&project_dir()?, bundle_id) {
         info_project(&bundle, json)?;
         return Ok(());
@@ -312,64 +309,7 @@ pub(super) async fn info(
     if info_installed(bundle_id, json).await? {
         return Ok(());
     }
-    if hya_app::first_party_catalogs()
-        .context("load first-party bundles")?
-        .iter()
-        .any(|catalog| {
-            catalog
-                .bundles()
-                .iter()
-                .any(|bundle| bundle.identity().id == bundle_id)
-        })
-    {
-        return info_first_party(bundle_id, json);
-    }
     Err(not_found())
-}
-
-fn info_preset(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
-    let Some(preset) = hya_app::trusted_preset_inventory()
-        .context("decode trusted presets")?
-        .into_iter()
-        .find(|preset| preset.id == bundle_id)
-    else {
-        return Ok(false);
-    };
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "name": preset.id,
-                "version": preset.version,
-                "origin": "preset",
-                "scope": BUILTIN_SCOPE,
-                "state": "active",
-                "immutable": preset.immutable,
-                "installable": preset.installable,
-                "prepared_digest": preset.digest,
-                "kind": preset.kind,
-                "agents": preset.agent_ids,
-                "resources": preset.resource_ids,
-            }))?
-        );
-        return Ok(true);
-    }
-    println!("name={}", preset.id);
-    println!("version={}", preset.version);
-    println!("origin=preset");
-    println!("scope={BUILTIN_SCOPE}");
-    println!("state=active");
-    println!("immutable={}", preset.immutable);
-    println!("installable={}", preset.installable);
-    println!("prepared_digest={}", preset.digest);
-    println!("kind={}", preset.kind);
-    for agent in preset.agent_ids {
-        println!("agent={agent}");
-    }
-    for resource in preset.resource_ids {
-        println!("resource={resource}");
-    }
-    Ok(true)
 }
 
 async fn info_installed(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
@@ -405,6 +345,10 @@ async fn info_installed(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
     println!("publisher={}", identity.publisher);
     println!("origin=installed");
     println!("scope=user");
+    println!(
+        "trust_tier={}",
+        hya_app::bundle_registry::trust_tier_label(loaded.trust_tier)
+    );
     println!("format=public-v1");
     println!("state={state}");
     println!("immutable=false");
@@ -449,6 +393,7 @@ fn info_project(bundle: &ProjectBundle, json: bool) -> anyhow::Result<()> {
     println!("publisher={}", identity.publisher);
     println!("origin=project");
     println!("scope=project");
+    println!("trust_tier=local");
     println!("format=source");
     println!("path={}", bundle.dir().display());
     println!("state=active");
@@ -463,60 +408,6 @@ fn info_project(bundle: &ProjectBundle, json: bool) -> anyhow::Result<()> {
         prepared.bundle_permission_modes(&identity.id),
     );
     Ok(())
-}
-
-fn info_first_party(bundle_id: &str, json: bool) -> anyhow::Result<()> {
-    let catalogs = hya_app::first_party_catalogs().context("load first-party bundles")?;
-    for prepared in &catalogs {
-        let [bundle] = prepared.bundles() else {
-            anyhow::bail!("first-party catalog must contain exactly one bundle")
-        };
-        if bundle.identity().id != bundle_id {
-            continue;
-        }
-        let identity = bundle.identity();
-        if json {
-            let value = bundle_info_json(
-                bundle,
-                "first-party",
-                Some(BUILTIN_SCOPE),
-                &format!("prepared-v{}", bundle.format_version),
-                "active",
-                true,
-                None,
-                None,
-                prepared.digest(),
-                prepared.bundle_schemas(&identity.id),
-                prepared.bundle_process(&identity.id),
-                prepared.bundle_apis(&identity.id),
-                prepared.bundle_permission_modes(&identity.id),
-            );
-            println!("{}", serde_json::to_string_pretty(&value)?);
-            return Ok(());
-        }
-        println!("name={}", identity.id);
-        println!("version={}", identity.version);
-        println!("publisher={}", identity.publisher);
-        println!("origin=first-party");
-        println!("scope={BUILTIN_SCOPE}");
-        println!("format=prepared-v{}", bundle.format_version);
-        println!("state=active");
-        println!("immutable=true");
-        println!("prepared_digest={}", prepared.digest());
-        print_static_info(
-            bundle,
-            "=",
-            prepared.bundle_schemas(&identity.id),
-            prepared.bundle_process(&identity.id),
-            prepared.bundle_apis(&identity.id),
-            prepared.bundle_permission_modes(&identity.id),
-        );
-        return Ok(());
-    }
-    Err(BundleRegistryError::BundleNotFound {
-        bundle_id: bundle_id.to_string(),
-    }
-    .into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -572,6 +463,9 @@ fn bundle_info_json(
     })
 }
 
+/// Print the static metadata of one prepared bundle, including its declared
+/// schemas, optional `extensions.process` declaration, API endpoints, and
+/// mcp entries. The declaration lines print only when non-empty.
 fn print_static_info(
     bundle: &Bundle,
     separator: &str,

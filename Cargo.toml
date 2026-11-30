@@ -5,33 +5,8 @@ resolver = "3"
 default-members = ["crates/hya-backend"]
 members = [
     "crates/*",
-    "bundles/shared/file-diff",
-    "bundles/shared/iteration-driver",
-    "bundles/shared/team-contract",
-    "bundles/builtin/hashline/native",
-    "bundles/builtin/coding-extras/native/core",
-    "bundles/builtin/coding-extras/native",
-    "bundles/builtin/multi-agent/native/core",
-    "bundles/builtin/multi-agent/native",
-    "bundles/builtin/agent-channels/native/core",
-    "bundles/builtin/agent-channels/native",
-    "bundles/builtin/network/native",
-    "bundles/builtin/compaction/native",
-    "bundles/builtin/plan/native",
-    "bundles/builtin/goal/native",
-    "bundles/builtin/loop/native",
-    "bundles/builtin/workflow/native/core",
-    "bundles/builtin/workflow/native",
-    "bundles/builtin/workspace-files/native",
-    "bundles/builtin/session-title/native",
-    "bundles/builtin/provider-anthropic/native",
-    "bundles/builtin/provider-google/native",
-    "bundles/builtin/provider-openai/native/core",
-    "bundles/builtin/provider-openai/native",
-    "bundles/builtin/provider-grok/native",
-    "bundles/builtin/direct-shell/native",
-    "bundles/examples/cli-driver-example/native",
-    "bundles/examples/mini-agents/native",
+    "crates/hya-backend/tests/fixtures/cli-driver-example/native",
+    "crates/hya-e2e/tests/fixtures/mini-agents/native",
 ]
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 
@@ -49,26 +24,13 @@ hya-api = { path = "crates/hya-api" }
 hya-bundle = { path = "crates/hya-bundle" }
 hya-bundle-prepare = { path = "crates/hya-bundle-prepare" }
 hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
-hya-proto = { path = "crates/hya-proto" }
-hya-provider = { path = "crates/hya-provider" }
+hya-bundle-trust = { path = "crates/hya-bundle-trust" }
+hya-proto = { path = "crates/hya-proto", version = "=0.0.0" }
+hya-provider = { path = "crates/hya-provider", version = "=0.0.0", default-features = false }
 hya-provider-test-support = { path = "crates/hya-provider-test-support" }
-hya-tool = { path = "crates/hya-tool" }
+hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
 hya-runtime-abi = { path = "crates/hya-runtime-abi" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
-hya-context = { path = "crates/hya-context" }
-hya-tool-error = { path = "crates/hya-tool-error" }
-hya-bundle-file-diff = { path = "bundles/shared/file-diff" }
-hya-bundle-iteration-driver = { path = "bundles/shared/iteration-driver" }
-hya-bundle-team-contract = { path = "bundles/shared/team-contract" }
-hya-hashline = { path = "bundles/builtin/hashline/native" }
-hya-coding-extras-core = { path = "bundles/builtin/coding-extras/native/core" }
-hya-coding-extras = { path = "bundles/builtin/coding-extras/native" }
-hya-multi-agent-core = { path = "bundles/builtin/multi-agent/native/core" }
-hya-agent-channels-core = { path = "bundles/builtin/agent-channels/native/core" }
-hya-agent-channels = { path = "bundles/builtin/agent-channels/native" }
-hya-workflow-core = { path = "bundles/builtin/workflow/native/core" }
-hya-provider-openai-core = { path = "bundles/builtin/provider-openai/native/core" }
-hya-workflow = { path = "bundles/builtin/workflow/native" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
 hya-engine = { path = "crates/hya-engine" }
@@ -100,7 +62,7 @@ tokio = { version = "1", features = [
     "test-util",
     "time",
 ] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = "0.24"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
@@ -136,16 +98,14 @@ httpdate = "1"
 http-body-util = "0.1"
 schemars = "1"
 serde = { version = "1", features = ["derive", "alloc", "rc"] }
-serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value"] }
+# Sigstore's canonical JSON also enables float_roundtrip in the host.
+serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
 # Unifies `indexmap/serde` (enabled by `agent-client-protocol-schema` in `hya-backend`)
 # so `serde_json` and `hya-proto` share a single build hash across `hya-backend`, `xtask`, and bundles.
 indexmap = { version = "2", features = ["serde"] }
 serde_norway = "0.9" # maintained serde_yaml fork — YAML config parsing
 regex = "1"
 rand_core = { version = "0.9", features = ["os_rng"] }
-similar = "2"
-xxhash-rust = { version = "0.8", features = ["xxh32"] }
-mime_guess = "2.0.5"
 libc = "0.2"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "json", "uuid", "time", "macros", "migrate"] }
 thiserror = "1"

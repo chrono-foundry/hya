@@ -32,7 +32,7 @@ impl RefreshHarness {
         )?;
         let registry = Arc::new(RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
-            crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
+            crate::runtime::builtin_agent_catalog()?,
         ));
         let reconciler = Arc::new(RuntimeReconciler::new(registry.clone()));
         let refresh = Arc::new(super::RuntimeExtensionsRefresh {

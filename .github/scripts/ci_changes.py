@@ -73,8 +73,6 @@ IGNORED_EXACT_FILES = {
     ".gitattributes",
     ".gitignore",
     ".github/PULL_REQUEST_TEMPLATE.md",
-    ".github/workflows/builtin-bundles.yml",
-    ".github/workflows/bundles.yml",
     ".github/workflows/install-smoke.yml",
     ".github/workflows/nightly.yml",
     ".github/workflows/release.yml",
@@ -87,13 +85,11 @@ IGNORED_EXACT_FILES = {
 }
 
 # Directories that never affect the main `ci.yml` gate (meta-docs or covered by
-# independent bundle workflows such as `.github/workflows/bundles.yml`).
+# independent bundle verification).
 IGNORED_PREFIXES = (
     ".agent-docs/",
     ".agents/",
     ".planning/",
-    "bundles/examples/",
-    "bundles/extra/",
     "scripts/bundle-ci/",
 )
 
@@ -105,11 +101,6 @@ GENERATED_PROTOCOL_DOCS = {
 
 # Cross-boundary Rust crates / plugin adapters where backend & frontend meet.
 CONTRACT_PREFIXES = (
-    "bundles/builtin/agent-channels/tui/",
-    "bundles/builtin/basic-tui-components/",
-    "bundles/builtin/multi-agent/tui/",
-    "bundles/builtin/plan/tui/",
-    "bundles/builtin/workflow/tui/",
     "crates/hya-api/",
     "crates/hya-backend/",
     "crates/hya-plugin/",
@@ -135,7 +126,6 @@ CONTRACT_EXACT_FILES = {
 # `tui` via `rust=True` so implicit backend <-> TUI regressions are caught).
 RUST_ONLY_PREFIXES = (
     ".config/",
-    "bundles/builtin/",
     "crates/",
     "plugins/",
     "proto/",

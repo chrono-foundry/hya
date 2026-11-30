@@ -53,9 +53,7 @@ pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> Skill
 /// isolated test processes (e.g. `cargo-nextest`).
 pub fn first_party_bundle(identity: &str) -> &'static hya_bundle::PreparedCatalog {
     hya_bundle_prepare::install_source_preparer();
-    hya_bundle::first_party_bundle(identity).unwrap_or_else(|error| {
-        panic!("first-party `{identity}`: {error}");
-    })
+    stand_ins::fixture_catalog(identity)
 }
 
 /// The first-party `hya/core-agents` package (`hya-main`, `hya-title`).
@@ -140,14 +138,13 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
         .collect::<Vec<_>>();
     let fixture_ids: std::collections::BTreeSet<&str> =
         agents.iter().map(|(id, _, _)| *id).collect();
-    if let Ok(multi_agent) = hya_bundle::first_party_bundle("hya/multi-agent")
-        && multi_agent.bundles().iter().all(|bundle| {
-            bundle
-                .agents()
-                .iter()
-                .all(|agent| !fixture_ids.contains(agent.id.as_str()))
-        })
-    {
+    let multi_agent = stand_ins::fixture_catalog("hya/multi-agent");
+    if multi_agent.bundles().iter().all(|bundle| {
+        bundle
+            .agents()
+            .iter()
+            .all(|agent| !fixture_ids.contains(agent.id.as_str()))
+    }) {
         bundles.extend(multi_agent.bundles().iter().cloned());
     }
     bundles.extend(core_agents().bundles().iter().cloned());
@@ -171,7 +168,7 @@ pub fn builtin_only_catalog() -> Arc<AgentCatalog> {
 
 fn multi_agent_catalog() -> Arc<AgentCatalog> {
     hya_bundle_prepare::install_source_preparer();
-    let multi_agent = hya_bundle::first_party_bundle("hya/multi-agent").expect("hya/multi-agent");
+    let multi_agent = stand_ins::fixture_catalog("hya/multi-agent");
     let bundles = BundleCatalog::from_verified_catalogs(&[core_agents(), multi_agent])
         .expect("multi-agent catalog");
     Arc::new(AgentCatalog::new(Arc::new(bundles)).expect("multi-agent agent catalog"))
@@ -202,10 +199,8 @@ pub fn test_runtime_with_catalog(
     catalog: Arc<AgentCatalog>,
 ) -> Arc<RuntimeRegistry> {
     Arc::new(
-        RuntimeRegistry::from_snapshot(tools.snapshot(), catalog).with_skill_discovery(
-            discover_local_skills,
-            hya_engine::skill_catalog::builtin_skills,
-        ),
+        RuntimeRegistry::from_snapshot(tools.snapshot(), catalog)
+            .with_skill_discovery(discover_local_skills, Vec::new),
     )
 }
 

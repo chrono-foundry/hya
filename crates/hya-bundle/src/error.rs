@@ -293,14 +293,6 @@ pub enum BundleError {
         /// Second declaring bundle id.
         second: String,
     },
-    /// A trusted first-party bundle is unknown, missing, or has another identity.
-    #[error("first-party bundle `{identity}`: {detail}")]
-    FirstPartyBundle {
-        /// Requested first-party identity.
-        identity: String,
-        /// Why it could not be loaded.
-        detail: String,
-    },
     /// A `--bundles` / `HYA_BUILTIN_BUNDLES` selection specification is invalid.
     #[error("invalid built-in bundle selection `{spec}`: {detail}")]
     InvalidBuiltinSelection {

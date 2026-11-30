@@ -1,0 +1,23 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/hashline
+  version: 1.0.0
+  publisher: fixture
+namespace: hashline
+overrides: hya/bare
+resources:
+  tools:
+  - id: read
+    path: tools/read.json
+    overrides: hya/bare
+  - id: write
+    path: tools/write.json
+    overrides: hya/bare
+  - id: edit
+    path: tools/edit.json
+    overrides: hya/bare
+  - id: grep
+    path: tools/grep.json
+    overrides: hya/bare
+runtime: { kind: native, abi_version: 2, crate_dir: native, capabilities: [tools] }

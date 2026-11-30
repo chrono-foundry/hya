@@ -46,8 +46,7 @@ fn pack_example(scratch: &Scratch, library: &Path) -> Result<PathBuf, Box<dyn st
     let src = scratch.0.join("src");
     std::fs::create_dir_all(src.join("native"))?;
     let manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/examples/cli-driver-example/bundle.yaml"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
     )?
     .replace("crate_dir: native", &format!("library: native/{LIB}"));
     std::fs::write(src.join("bundle.yaml"), manifest)?;
@@ -106,23 +105,21 @@ fn installed_example(prefix: &str) -> Result<Scratch, Box<dyn std::error::Error>
 #[test]
 fn installed_native_bundle_commands_route_to_its_driver_and_api() -> TestResult {
     let scratch = installed_example("installed-cli")?;
-    for bare in [false, true] {
-        let echo = with_bare(&scratch, bare)
-            .args(["example-echo", "--text", "hi", "--times", "2", "--loud"])
-            .output()?;
-        assert_success("example-echo", &echo);
-        assert_eq!(String::from_utf8(echo.stdout)?, "HI\nHI\n", "bare={bare}");
+    let echo = with_bare(&scratch, false)
+        .args(["example-echo", "--text", "hi", "--times", "2", "--loud"])
+        .output()?;
+    assert_success("example-echo", &echo);
+    assert_eq!(String::from_utf8(echo.stdout)?, "HI\nHI\n");
+    let status = with_bare(&scratch, false)
+        .args(["example-status", "--name", "probe"])
+        .output()?;
+    assert_success("example-status", &status);
+    assert_eq!(String::from_utf8(status.stdout)?, "probe: ok\n");
+    let bare = with_bare(&scratch, true)
+        .args(["example-status", "--name", "probe"])
+        .output()?;
+    assert_eq!(bare.status.code(), Some(2));
 
-        let status = with_bare(&scratch, bare)
-            .args(["example-status", "--name", "probe"])
-            .output()?;
-        assert_success("example-status", &status);
-        assert_eq!(
-            String::from_utf8(status.stdout)?,
-            "probe: ok\n",
-            "bare={bare}"
-        );
-    }
     Ok(())
 }
 
@@ -321,30 +318,6 @@ fn strip_cdylib(
     Ok(out)
 }
 
-/// Package a custom `bundle.yaml` with an already-stripped `library` as `native/<lib_name>`.
-fn pack_custom_native(
-    scratch: &Scratch,
-    slug: &str,
-    manifest: &str,
-    lib_name: &str,
-    stripped_library: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let src = scratch.0.join(format!("src-{slug}"));
-    std::fs::create_dir_all(src.join("native"))?;
-    std::fs::write(src.join("bundle.yaml"), manifest)?;
-    std::fs::copy(stripped_library, src.join("native").join(lib_name))?;
-    let pkg = scratch.0.join(format!("{slug}.hyabundle"));
-    let pack = scratch
-        .hya()
-        .arg("bundle")
-        .arg("pack")
-        .arg(&src)
-        .arg(&pkg)
-        .output()?;
-    assert_success("bundle pack", &pack);
-    Ok(pkg)
-}
-
 /// Install a prepared native bundle directly into `scratch`'s user registry
 /// (avoiding repeated debug-mode LZMA2 archive compression while exercising the
 /// exact same installed-bundle registry and runtime loader path).
@@ -401,8 +374,7 @@ async fn matching_example_library(
         .into_iter()
         .chain(example_libraries()?);
     let manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/examples/cli-driver-example/bundle.yaml"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-driver-example/bundle.yaml"),
     )?
     .replace("crate_dir: native", &format!("library: native/{LIB}"));
     for (idx, library) in candidates.enumerate() {
@@ -420,159 +392,13 @@ async fn matching_example_library(
     Err("no hya-cli-driver-example cdylib matches this hya build".into())
 }
 
-/// Find the built `libhya_provider_anthropic.so` beside `hya` or in Cargo's
-/// build-unit output directory (`target/debug/build/hya-provider-anthropic/*/out`).
-fn anthropic_provider_library() -> Option<PathBuf> {
-    const PROVIDER_LIB: &str = "libhya_provider_anthropic.so";
-    let bin = PathBuf::from(hya_bin());
-    let debug = bin.parent()?;
-    if let Some(direct) = [
-        debug.join(PROVIDER_LIB),
-        debug.join("deps").join(PROVIDER_LIB),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-    {
-        return Some(direct);
-    }
-    let mut units = std::fs::read_dir(debug.join("build/hya-provider-anthropic"))
-        .into_iter()
-        .flatten()
-        .filter_map(|unit| {
-            let lib = unit.ok()?.path().join("out").join(PROVIDER_LIB);
-            Some((lib.metadata().ok()?.modified().ok()?, lib))
-        })
-        .collect::<Vec<_>>();
-    units.sort_by(|left, right| right.cmp(left));
-    units.into_iter().map(|(_, lib)| lib).next()
-}
-
-/// Installing same-ID replacements for `hya/goal` (claiming `-p`), `hya/workflow`
-/// (contributing `hya workflow`), and `hya/provider-anthropic` without
-/// disabling builtins in `config.toml` produces zero duplicate-claim or
-/// provider collisions: each replacement runs, its builtin counterpart does
-/// not, and `--pure` isolates CLI discovery & execution from installed bundles.
-#[tokio::test]
-async fn same_id_replacements_shadow_goal_workflow_and_provider_without_disabling_builtins()
--> TestResult {
-    let scratch = Scratch::new("installed-same-id-shadow")?;
-    let example_lib = matching_example_library(&scratch).await?;
-
-    // 1. Install same-ID replacement for `hya/goal` contributing `hya goal` -> `echo` driver
-    //    via the full `hya bundle pack` + `hya bundle install` CLI path.
-    let goal_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/goal\n  version: 9.0.0\n  publisher: local\nnamespace: goal\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [drivers]\ncli:\n  - name: goal\n    about: Replacement goal driver.\n    driver: echo\n    args:\n      - {{ id: prompt, required: false }}\n      - {{ id: text, long: text, default: \"REPLACED_GOAL_RAN\" }}\n"
-    );
-    let goal_pkg = pack_custom_native(&scratch, "goal-repl", &goal_manifest, LIB, &example_lib)?;
-    assert_success(
-        "install hya/goal replacement",
-        &scratch
-            .hya()
-            .args(["bundle", "install", "-y"])
-            .arg(&goal_pkg)
-            .output()?,
-    );
-
-    // 2. Install same-ID replacement for `hya/workflow` contributing `hya workflow list`.
-    let wf_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/workflow\n  version: 9.0.0\n  publisher: local\nnamespace: workflow\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{LIB}\n  capabilities: [apis]\ncli:\n  - name: workflow\n    about: Replacement workflow command.\n    subcommands:\n      - name: list\n        api: status\n        database: read\n        args:\n          - {{ id: name, long: name, default: \"REPLACED_WORKFLOW\" }}\n"
-    );
-    install_prepared_native(&scratch, "wf-repl", &wf_manifest, LIB, &example_lib, 2).await?;
-
-    // 3. Install same-ID replacement for `hya/provider-anthropic` without disabling
-    //    `hya/provider-anthropic` in `config.toml`.
-    let provider_lib = anthropic_provider_library()
-        .ok_or("libhya_provider_anthropic.so not found beside hya; run `cargo build-hya` first")?;
-    let provider_lib_name = "libhya_provider_anthropic.so";
-    let stripped_provider = strip_cdylib(&scratch.0, provider_lib_name, &provider_lib)?;
-    let provider_manifest = format!(
-        "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/provider-anthropic\n  version: 9.0.0\n  publisher: local\nruntime:\n  kind: native\n  abi_version: 2\n  library: native/{provider_lib_name}\n  capabilities: [providers]\n"
-    );
-    install_prepared_native(
-        &scratch,
-        "provider-repl",
-        &provider_manifest,
-        provider_lib_name,
-        &stripped_provider,
-        3,
-    )
-    .await?;
-
-    // `hya goal` runs the replacement `hya/goal` driver (zero duplicate `goal` error,
-    // zero provider collision error).
-    let goal_out = with_bare(&scratch, false)
-        .args(["goal", "ship it"])
-        .output()?;
-    assert_success("replacement hya goal", &goal_out);
-    assert_eq!(String::from_utf8(goal_out.stdout)?, "REPLACED_GOAL_RAN\n");
-
-    // `hya workflow list` runs the replacement `hya/workflow` handler (zero duplicate
-    // `workflow` command error, builtin `plan-impl-review` does NOT appear).
-    let wf_out = scratch.hya().args(["workflow", "list"]).output()?;
-    assert_success("replacement hya workflow list", &wf_out);
-    assert_eq!(String::from_utf8(wf_out.stdout)?, "REPLACED_WORKFLOW: ok\n");
-
-    // `hya -p "hello"` ALWAYS runs one headless turn (never hijacked by bundles).
-    let print_out = scratch
-        .hya()
-        .args(["--model", "hya/offline", "-p", "hello"])
-        .output()?;
-    assert_success("hya -p", &print_out);
-    let print_stdout = String::from_utf8(print_out.stdout)?;
-    assert!(
-        !print_stdout.contains("REPLACED_GOAL_RAN") && !print_stdout.is_empty(),
-        "expected one headless turn for -p, got:\n{print_stdout}"
-    );
-
-    // `hya --pure workflow list` ignores the installed `hya/workflow` replacement
-    // and runs the built-in `hya/workflow`.
-    let pure_wf = scratch
-        .hya()
-        .args(["--pure", "workflow", "list"])
-        .output()?;
-    assert_success("pure workflow list", &pure_wf);
-    let pure_wf_stdout = String::from_utf8(pure_wf.stdout)?;
-    assert!(
-        pure_wf_stdout.contains("plan-impl-review")
-            && !pure_wf_stdout.contains("REPLACED_WORKFLOW"),
-        "expected builtin workflow under --pure, got:\n{pure_wf_stdout}"
-    );
-
-    // `--pure` also hides standalone installed commands (exit 2).
-    let example_manifest = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bundles/examples/cli-driver-example/bundle.yaml"),
-    )?
-    .replace("crate_dir: native", &format!("library: native/{LIB}"));
-    install_prepared_native(
-        &scratch,
-        "example-standalone",
-        &example_manifest,
-        LIB,
-        &example_lib,
-        4,
-    )
-    .await?;
-    let pure_installed = scratch
-        .hya()
-        .args(["--pure", "example-echo", "--text", "hi"])
-        .output()?;
-    assert_eq!(
-        pure_installed.status.code(),
-        Some(2),
-        "{}",
-        combined_text(&pure_installed)
-    );
-    Ok(())
-}
-
 /// Strict CLI flag validation rejects bare-only flags on `-p` and bundle
 /// subcommands, enforces `FlagCaps` on unsupported shared flags, enforces `u32`
-/// bounds at parse time (exit 2), and never misreads `--until --bare` as global
+/// bounds at parse time (exit 2), and never misreads `--text --bare` as global
 /// `--bare`, all before opening or creating `--db`.
 #[test]
 fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResult {
-    let scratch = Scratch::new("cli-strict-flags")?;
+    let scratch = installed_example("cli-strict-flags")?;
     let db = scratch.0.join("must-not-be-created.db");
     let db_str = db.to_string_lossy().into_owned();
 
@@ -587,19 +413,19 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
             "--web-port only applies to bare",
         ),
         (
-            &["--db", &db_str, "--continue", "workflow", "list"][..],
+            &["--db", &db_str, "--continue", "example-db-status"][..],
             "--continue at the root only applies to bare",
         ),
         (
-            &["--db", &db_str, "--resume", "ses_1", "workflow", "list"][..],
+            &["--db", &db_str, "--resume", "ses_1", "example-db-status"][..],
             "--resume at the root only applies to bare",
         ),
         (
-            &["--allow-host", "hya.lan", "loop", "x"][..],
+            &["--allow-host", "hya.lan", "example-status"][..],
             "--allow-host at the root only applies to bare",
         ),
         (
-            &["--db", &db_str, "loop", "x"][..],
+            &["--db", &db_str, "example-status"][..],
             "--db does not apply to",
         ),
         (&["--yolo", "doctor"][..], "--yolo does not apply to"),
@@ -614,10 +440,10 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
         assert!(!db.exists(), "{args:?} must not open SQLite");
     }
 
-    // `u32` overflow on `--max-iterations` -> exit 2 before SQLite.
+    // `u32` overflow on `--times` -> exit 2 before SQLite.
     let overflow = scratch
         .hya()
-        .args(["loop", "x", "--max-iterations", "5000000000"])
+        .args(["example-echo", "--text", "x", "--times", "5000000000"])
         .output()?;
     assert_eq!(
         overflow.status.code(),
@@ -627,12 +453,12 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
     );
     assert!(!db.exists());
 
-    // `hya loop x --until --bare`: `--bare` is positioned as `--until`'s value
-    // so `loop` is NOT stripped as an unrecognized subcommand; clap exits 2
-    // complaining about `--until` instead of `unrecognized subcommand 'loop'`.
+    // `hya example-echo --text --bare`: `--bare` is positioned as `--text`'s value
+    // so `example-echo` is NOT stripped as an unrecognized subcommand; clap exits 2
+    // complaining about `--text` instead of `unrecognized subcommand 'example-echo'`.
     let target_bare = scratch
         .hya()
-        .args(["loop", "x", "--until", "--bare"])
+        .args(["example-echo", "--text", "--bare"])
         .output()?;
     assert_eq!(
         target_bare.status.code(),
@@ -642,9 +468,9 @@ fn strict_cli_flag_validation_rejects_invalid_flags_before_sqlite() -> TestResul
     );
     let target_bare_err = String::from_utf8(target_bare.stderr)?;
     assert!(
-        target_bare_err.contains("--until")
-            && !target_bare_err.contains("unrecognized subcommand 'loop'"),
-        "expected `--until` value error without stripping `loop`, got:\n{target_bare_err}"
+        target_bare_err.contains("--text")
+            && !target_bare_err.contains("unrecognized subcommand 'example-echo'"),
+        "expected `--text` value error without stripping `example-echo`, got:\n{target_bare_err}"
     );
     assert!(!db.exists());
     Ok(())

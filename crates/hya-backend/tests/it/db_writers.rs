@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::common::{
-    ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success,
-    combined_text, create_db,
+    ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success, create_db,
 };
 
 const EXIT_DB_IN_USE: i32 = 75;
@@ -43,11 +42,7 @@ impl WriterScratch {
     fn run(&self, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
         Ok(self.hya().arg("--db").arg(self.db()).args(args).output()?)
     }
-    fn run_json(&self, label: &str, args: &[&str]) -> Result<Value, Box<dyn std::error::Error>> {
-        let out = self.run(args)?;
-        assert_success(label, &out);
-        Ok(serde_json::from_slice(&out.stdout)?)
-    }
+
     fn start_server(&self) -> Result<ForegroundServer, Box<dyn std::error::Error>> {
         create_db(&self.db())?;
         let mut cmd = self.hya();
@@ -133,139 +128,13 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
         .args(["exec", "--ephemeral", "in memory"])
         .output()?;
     assert!(mem.status.success() && String::from_utf8(mem.stdout)?.contains("in memory"));
-    assert!(s.run(&["workflow", "list"])?.status.success());
+    assert!(s.run(&["session", "list"])?.status.success());
+    assert!(s.hya().args(["agent", "list"]).output()?.status.success());
     assert_eq!(server_sessions(&server.url).await?.len(), 2);
     assert_eq!(
         std::fs::read_to_string(s.lock())?.trim(),
         server.child.id().to_string()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn workflow_use_run_state_and_sessions_archive_route_through_server() -> TestResult {
-    let s = WriterScratch::new("hya-writers-wf")?;
-    assert_success(
-        "trust work",
-        &s.hya().args(["trust", "set", "all"]).output()?,
-    );
-    let server = s.start_server()?;
-
-    let run = s.run(&["workflow", "run", "echo-input", "--input", "v=routed"])?;
-    assert!(
-        run.status.success()
-            && String::from_utf8(run.stdout)?.contains("workflow echo-input: completed")
-    );
-    let sessions = server_sessions(&server.url).await?;
-    assert_eq!(sessions.len(), 1);
-    let session = &sessions[0];
-
-    assert_eq!(
-        s.run_json(
-            "use",
-            &[
-                "workflow",
-                "use",
-                "echo-input",
-                "--session",
-                session,
-                "--json"
-            ]
-        )?["state"]["selection"]["name"],
-        "echo-input"
-    );
-    assert_eq!(
-        s.run_json(
-            "run2",
-            &[
-                "workflow",
-                "run",
-                "--session",
-                session,
-                "--input",
-                "v=again",
-                "--json"
-            ]
-        )?["result"]["run"]["status"],
-        "completed"
-    );
-    assert_eq!(
-        s.run_json(
-            "state",
-            &["workflow", "state", "--session", session, "--json"]
-        )?["state"]["run"]["status"],
-        "completed"
-    );
-
-    for (action, archived) in [("archive", true), ("unarchive", false)] {
-        assert!(s.run(&["session", action, session])?.status.success());
-        assert_eq!(
-            hya_sdk::Sdk::new(&server.url, "")
-                .get_session(session)
-                .await?
-                .archived,
-            archived
-        );
-    }
-    assert_eq!(
-        std::fs::read_to_string(s.lock())?.trim(),
-        server.child.id().to_string()
-    );
-
-    // `--yolo` is still refused with exit 75 before creating any session.
-    let bad = s.run(&["--yolo", "workflow", "run", "echo-input", "--input", "v=x"])?;
-    assert_eq!(
-        bad.status.code(),
-        Some(EXIT_DB_IN_USE),
-        "{}",
-        combined_text(&bad)
-    );
-    assert_eq!(server_sessions(&server.url).await?.len(), 1);
-
-    // `--revision` is now routed to the server's `/cli/run` endpoint instead of
-    // being refused with exit 75: a mismatched revision fails with stale revision.
-    let stale = s.run(&[
-        "workflow",
-        "run",
-        "echo-input",
-        "--input",
-        "v=x",
-        "--revision",
-        &"0".repeat(64),
-    ])?;
-    assert_eq!(stale.status.code(), Some(1), "{}", combined_text(&stale));
-    assert!(
-        combined_text(&stale).contains("WORKFLOW_STALE_REVISION")
-            || combined_text(&stale).contains("revision changed"),
-        "{}",
-        combined_text(&stale)
-    );
-    Ok(())
-}
-
-#[test]
-fn goal_and_loop_leave_no_temporary_databases_on_success_or_error() -> TestResult {
-    let s = WriterScratch::new("hya-writers-mem")?;
-    let tmp = s.0.0.join("tmp");
-    std::fs::create_dir(&tmp)?;
-    for (args, ok) in [
-        (&["goal", "one goal", "--max-iterations", "1"][..], true),
-        (&["--model", "missing/model", "goal", "fail"][..], false),
-        (&["loop", "done", "--until", "true"][..], true),
-        (&["loop", "broken", "--until", "exit 2"][..], false),
-    ] {
-        let out = s.hya().env("TMPDIR", &tmp).args(args).output()?;
-        assert_eq!(
-            out.status.success(),
-            ok,
-            "{args:?}: {}",
-            combined_text(&out)
-        );
-        assert!(
-            !s.db().exists() && std::fs::read_dir(&tmp)?.next().is_none(),
-            "{args:?} leaked files"
-        );
-    }
     Ok(())
 }
 
@@ -320,11 +189,7 @@ fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestR
         assert_eq!(srv.status.code(), Some(EXIT_DB_IN_USE));
         assert!(String::from_utf8(srv.stderr)?.contains(&pid));
         let sid = hya_proto::SessionId::new().to_string();
-        for args in [
-            &["exec", "second"][..],
-            &["workflow", "run", "echo-input", "--input", "v=x"][..],
-            &["session", "archive", &sid][..],
-        ] {
+        for args in [&["exec", "second"][..], &["session", "archive", &sid][..]] {
             let out = s.run(args)?;
             let err = String::from_utf8(out.stderr)?;
             assert!(

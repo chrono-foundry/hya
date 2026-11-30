@@ -203,152 +203,7 @@ pub fn merge_skills(
 /// name remains the effective entry and the builtin is not duplicated.
 #[must_use]
 pub fn merge_skill_catalog(native: Vec<SkillCatalogEntry>) -> Vec<SkillCatalogEntry> {
-    merge_skills(native, builtin_skills())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CoreSkillFrontmatter {
-    name: String,
-    description: String,
-}
-
-/// One builtin Skill row: owning bundle id, name, description, and body.
-type CoreSkillRow = (String, String, String, String);
-
-fn is_static_skill_bundle(bundle: &hya_bundle::Bundle) -> bool {
-    bundle.agents().is_empty()
-        && bundle.tools().is_empty()
-        && bundle.mcp().is_empty()
-        && bundle.hooks().is_empty()
-        && bundle.runtime().is_none()
-        && bundle.process.is_none()
-        && bundle.tui().is_none()
-        && bundle.cli().is_empty()
-        && !bundle.skills().is_empty()
-}
-
-fn first_party_static_skill_catalogs() -> Vec<&'static hya_bundle::PreparedCatalog> {
-    hya_bundle::FIRST_PARTY_BUNDLES
-        .iter()
-        .filter_map(|identity| {
-            hya_bundle::first_party_bundle_optional(identity)
-                .ok()
-                .flatten()
-        })
-        .filter(|catalog| catalog.bundles().iter().any(is_static_skill_bundle))
-        .collect()
-}
-
-/// Extract embedded [`SkillCatalogEntry`] items from any prepared bundles that
-/// declare `resources.skills`.
-///
-/// # Panics
-///
-/// Panics if a declared skill resource has invalid frontmatter.
-#[must_use]
-pub fn skills_from_bundles<'a>(
-    bundles: impl IntoIterator<Item = &'a hya_bundle::Bundle>,
-) -> Vec<SkillCatalogEntry> {
-    let mut entries = Vec::new();
-    for bundle in bundles {
-        let bundle_id = &bundle.identity().id;
-        for resource in bundle.skills() {
-            let (name, description, content) =
-                parse_core_skill(&resource.local_id, &resource.content).unwrap_or_else(|error| {
-                    panic!("{bundle_id} Skill `{}`: {error}", resource.local_id)
-                });
-            entries.push(SkillCatalogEntry {
-                path: PathBuf::from(format!("embedded:{bundle_id}/skill/{name}/SKILL.md")),
-                name,
-                description,
-                content,
-                allowed_tools: Vec::new(),
-                model: None,
-                dir: PathBuf::new(),
-                origin: SkillCatalogOrigin::Embedded,
-                disable_model_invocation: false,
-            });
-        }
-    }
-    entries
-}
-
-fn core_skill_rows() -> &'static [CoreSkillRow] {
-    static ROWS: std::sync::OnceLock<Vec<CoreSkillRow>> = std::sync::OnceLock::new();
-    ROWS.get_or_init(|| {
-        let mut rows = Vec::new();
-        for catalog in first_party_static_skill_catalogs() {
-            for bundle in catalog
-                .bundles()
-                .iter()
-                .filter(|b| is_static_skill_bundle(b))
-            {
-                let bundle_id = bundle.identity().id.clone();
-                for resource in bundle.skills() {
-                    let (name, description, body) =
-                        parse_core_skill(&resource.local_id, &resource.content).unwrap_or_else(
-                            |error| panic!("{bundle_id} Skill `{}`: {error}", resource.local_id),
-                        );
-                    rows.push((bundle_id.clone(), name, description, body));
-                }
-            }
-        }
-        rows
-    })
-}
-
-fn parse_core_skill(local_id: &str, content: &str) -> Result<(String, String, String), String> {
-    let (frontmatter, body) = content
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .ok_or("missing frontmatter")?;
-    let parsed: CoreSkillFrontmatter =
-        serde_norway::from_str(frontmatter).map_err(|error| error.to_string())?;
-    if parsed.name != local_id || parsed.description.trim().is_empty() {
-        return Err("name must match the resource id and description must be set".to_string());
-    }
-    Ok((parsed.name, parsed.description, body.to_string()))
-}
-
-/// Exact prepared bytes of the first-party static skill preset bundle.
-///
-/// # Panics
-///
-/// Panics when no trusted static skill bundle is available.
-#[must_use]
-pub fn core_skills_preset_bytes() -> &'static [u8] {
-    first_party_static_skill_catalogs()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no trusted static skill bundle available"))
-        .bytes()
-}
-
-/// Return the authoritative builtin Skill entries discovered from trusted
-/// static skill bundles.
-///
-/// # Panics
-///
-/// Panics when a trusted static skill bundle contains an invalid Skill.
-#[must_use]
-pub fn builtin_skills() -> Vec<SkillCatalogEntry> {
-    core_skill_rows()
-        .iter()
-        .map(
-            |(bundle_id, name, description, content)| SkillCatalogEntry {
-                name: name.clone(),
-                description: description.clone(),
-                content: content.clone(),
-                allowed_tools: Vec::new(),
-                model: None,
-                path: PathBuf::from(format!("embedded:{bundle_id}/skill/{name}/SKILL.md")),
-                dir: PathBuf::new(),
-                origin: SkillCatalogOrigin::Embedded,
-                disable_model_invocation: false,
-            },
-        )
-        .collect()
+    merge_skills(native, Vec::new())
 }
 
 /// Discover unique skills from explicit directory roots (first name wins).
@@ -598,10 +453,21 @@ mod tests {
 
         let manual = parse_skill("---\nname: manual\ndescription: run by hand\ndisable-model-invocation: true\n---\nbody").unwrap();
         assert!(manual.disable_model_invocation);
-        let mut hidden = builtin_skills().remove(0);
+        let sample_skill = || SkillCatalogEntry {
+            name: "visible".to_owned(),
+            description: "a visible skill".to_owned(),
+            content: "skill body".to_owned(),
+            path: PathBuf::new(),
+            dir: PathBuf::new(),
+            allowed_tools: Vec::new(),
+            model: None,
+            origin: SkillCatalogOrigin::Embedded,
+            disable_model_invocation: false,
+        };
+        let mut hidden = sample_skill();
         hidden.name = "manual".to_owned();
         hidden.disable_model_invocation = true;
-        let shown = builtin_skills().remove(0);
+        let shown = sample_skill();
         let section = skills_section(&[hidden.clone(), shown.clone()]).unwrap();
         assert!(section.contains(&shown.name) && !section.contains("manual"));
         assert_eq!(skills_section(&[hidden]), None);

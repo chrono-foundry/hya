@@ -6,11 +6,8 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
 
-use crate::first_party_release::{self, StageOptions, StagedBundle};
-
 pub(crate) const BUN_VERSION: &str = "1.4.2";
 pub(crate) const PACKAGED_BUN: &str = "lib/hya/bin/bun";
-pub(crate) const ARGUS_PACKAGE: &str = "examples/hya-argus-example.hyabundle";
 
 /// One Bun program the archive ships under `lib/hya` with production dependencies.
 pub(crate) struct BunRuntime {
@@ -100,13 +97,12 @@ pub(crate) fn release_bun() -> Result<PathBuf> {
 }
 
 /// Stage the package tree consumed by both the release workflow and rehearsal.
-pub(crate) fn stage(root: &Path, options: &StageOptions, bun: &Path) -> Result<Vec<StagedBundle>> {
-    let package = &options.package_root;
+pub(crate) fn stage(root: &Path, binaries: &Path, package: &Path, bun: &Path) -> Result<()> {
     let backend = package.join("bin/hya");
-    copy_file(&options.library_dir.join("hya"), &backend)?;
+    copy_file(&binaries.join("hya"), &backend)?;
     set_executable(&backend)?;
     let migration = package.join("bin/hya-migration");
-    copy_file(&options.library_dir.join("hya-migration"), &migration)?;
+    copy_file(&binaries.join("hya-migration"), &migration)?;
     set_executable(&migration)?;
     for file in ["README.md", "THIRD_PARTY_NOTICES"] {
         copy_file(&root.join(file), &package.join(file))?;
@@ -124,11 +120,7 @@ pub(crate) fn stage(root: &Path, options: &StageOptions, bun: &Path) -> Result<V
     )?;
     run_bun(&packaged_bun, &tui, &["run", "build"])?;
 
-    crate::package_bundle::package_directory(
-        &root.join("bundles/examples/argus-example"),
-        &package.join(ARGUS_PACKAGE),
-    )?;
-    first_party_release::stage(options)
+    Ok(())
 }
 
 /// Stage the Bun programs in an isolated package tree for the source installer.
@@ -168,15 +160,24 @@ fn run_bun(bun: &Path, directory: &Path, args: &[&str]) -> Result<()> {
 }
 
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
-    let usage = "usage: cargo run -p xtask -- stage-release --library-dir <dir> \
-                 --package-root <dir> [--version <semver>] [--target <triple> --assets <dir>]";
-    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
-        println!("{usage}");
-        return Ok(());
+    let usage = "usage: cargo run -p xtask -- stage-release --bin-dir <dir> --package-root <dir>";
+    match args.as_slice() {
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{usage}");
+            Ok(())
+        }
+        [bin_flag, binaries, root_flag, package]
+            if bin_flag == "--bin-dir" && root_flag == "--package-root" =>
+        {
+            stage(
+                &repo_root()?,
+                Path::new(binaries),
+                Path::new(package),
+                &release_bun()?,
+            )
+        }
+        _ => bail!("{usage}"),
     }
-    let options = first_party_release::parse_options(args, usage)?;
-    stage(&repo_root()?, &options, &release_bun()?)?;
-    Ok(())
 }
 
 pub(crate) fn run_bun_programs(args: Vec<String>) -> Result<()> {

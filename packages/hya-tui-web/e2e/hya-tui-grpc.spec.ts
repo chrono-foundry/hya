@@ -1,9 +1,10 @@
 // A direct gRPC frontend uses the same Project, session, and live turn flow as HTTP.
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { workspaceFilesFixture } from "./backend"
 import { expect, expectStatus, test, textStep, tuiMain } from "./hya"
 
-test.use({ model: { steps: [textStep("reply over grpc")] } })
+test.use({ model: { steps: [textStep("reply over grpc")] }, userBundles: { "workspace-files": workspaceFilesFixture } })
 
 test("--grpc opens a session and renders a live reply", async ({ backend, tui }, testInfo) => {
   await writeFile(join(backend.dir, "workspace-file.txt"), "gRPC lookup probe\n")

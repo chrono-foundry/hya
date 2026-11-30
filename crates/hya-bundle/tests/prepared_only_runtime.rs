@@ -8,8 +8,8 @@
 use std::io::Cursor;
 
 use hya_bundle::{
-    BundleError, BundleSource, FirstPartySource, PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES,
-    SourceFile, has_source_preparer, load_first_party, read_public_package,
+    BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile, has_source_preparer,
+    read_public_package,
 };
 use hya_bundle_prepare::package_closure_with_prepared;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
@@ -180,28 +180,5 @@ agents:
         read_public_package(&copy_archive(&md_tampered)),
         Err(BundleError::PreparedContentDigestMismatch { ref source_path, .. })
             if source_path == "agents/md-agent.md"
-    ));
-}
-
-#[test]
-fn load_first_party_package_enforces_size_limit_before_reading_into_memory() {
-    assert!(!has_source_preparer());
-    let dir = std::env::temp_dir().join(format!("hya-bundle-oversize-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let oversize = dir.join("hya-core-skills.hyabundle");
-    let file = std::fs::File::create(&oversize).expect("create sparse file");
-    file.set_len((PUBLIC_PACKAGE_MAX_BYTES as u64) + 1)
-        .expect("set sparse length");
-    drop(file);
-
-    let result = load_first_party(
-        &FirstPartySource::Package(oversize.clone()),
-        "hya/core-skills",
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-
-    assert!(matches!(
-        result,
-        Err(BundleError::PackageLimitExceeded { limit }) if limit == "archive bytes"
     ));
 }

@@ -13,6 +13,7 @@ pub mod admin;
 pub mod cli;
 mod package;
 pub mod project_install;
+pub mod registry;
 
 pub use hya_bundle_prepare::{
     install_source_preparer, package_closure, package_closure_with_prepared, prepare_package,

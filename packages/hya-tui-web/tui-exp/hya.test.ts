@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { ChildProcess } from "node:child_process"
-import { api, hyaTui, startBackend } from "../e2e/backend"
+import { api, basicTuiComponents, hyaTui, startBackend } from "../e2e/backend"
 import { startFakeModel, textStep, type FakeModel, type Step } from "../e2e/fake-model"
 import { PtyTerminal } from "./terminal"
 
@@ -35,7 +35,8 @@ async function withHya(name: string, body: (terminal: PtyTerminal) => Promise<vo
   let passed = false
   try {
     if (steps) fake = await startFakeModel(steps)
-    const startedBackend = await startBackend(root, { fakeModel: fake, protocol: "chat", permission: "default", bundles: undefined })
+    const bundles = preset === "workspace" ? { "basic-tui-components": basicTuiComponents() } : undefined
+    const startedBackend = await startBackend(root, { fakeModel: fake, protocol: "chat", permission: "default", bundles })
     child = startedBackend.child
     const backend = startedBackend.backend
     timings.backendSetupMs = performance.now() - started

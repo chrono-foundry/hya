@@ -946,26 +946,77 @@ mod tests {
         assert!(build_command(&dup).is_err());
     }
 
-    fn first_party(ids: &[&str]) -> Vec<CliContribution> {
-        hya_bundle_tooling::install_source_preparer();
+    fn fixture_commands(ids: &[&str]) -> Vec<CliContribution> {
+        const GOAL_CLI: &str = r#"
+- name: goal
+  about: >-
+    Headless goal mode: iterate the agent until an independent evaluator
+    reports the goal met, or the iteration cap trips.
+  driver: goal
+  args:
+    - id: prompt
+      required: true
+      value_name: GOAL
+      help: Goal description to pursue and verify.
+    - id: max_iterations
+      long: max-iterations
+      value: integer
+      default: "6"
+      help: Iteration cap for goal mode.
+    - id: evaluator_model
+      long: evaluator-model
+      value_name: PROVIDER/MODEL
+      help: Evaluator model for goal mode as `provider/model`.
+"#;
+        const LOOP_CLI: &str = r#"
+- name: loop
+  about: >-
+    Loop mode: iterate the agent toward `<TARGET>` until the deterministic
+    `--while`/`--until` condition, a `hya/loop:should_stop` hook, or the
+    independent verifier stops the run.
+  driver: loop
+  args:
+    - id: target
+      required: true
+      value_name: TARGET
+      help: 'The loop target: what "done" means, judged independently.'
+    - id: max_iterations
+      long: max-iterations
+      value: integer
+      help: Iteration budget (clamped to 1..=100 by the loop's hard ceiling).
+    - id: while
+      long: while
+      value_name: CMD
+      conflicts_with: [until]
+      help: Keep looping while this shell command exits 0.
+    - id: until
+      long: until
+      value_name: CMD
+      help: Stop when this shell command exits 0.
+    - id: evaluator_model
+      long: evaluator-model
+      value_name: PROVIDER/MODEL
+      help: Verifier/planner model as `provider/model`.
+"#;
         ids.iter()
             .flat_map(|id| {
-                let catalog = hya_bundle::first_party_bundle(id).unwrap();
-                catalog.bundles()[0]
-                    .cli()
-                    .iter()
-                    .map(|command| CliContribution {
-                        bundle: (*id).to_string(),
-                        command: command.clone(),
-                    })
-                    .collect::<Vec<_>>()
+                let yaml = match *id {
+                    "hya/goal" => GOAL_CLI,
+                    "hya/loop" => LOOP_CLI,
+                    "hya/workflow" => include_str!("../tests/fixtures/workflow-cli.yaml"),
+                    _ => panic!("no fixture for {id}"),
+                };
+                contributions(yaml).into_iter().map(|mut contribution| {
+                    contribution.bundle = (*id).to_string();
+                    contribution
+                })
             })
             .collect()
     }
 
     #[test]
     fn goal_and_loop_are_explicit_bundle_commands_with_positional_targets() {
-        let contributions = first_party(&["hya/goal", "hya/loop"]);
+        let contributions = fixture_commands(&["hya/goal", "hya/loop"]);
         let Parsed::Bundle {
             route, args, label, ..
         } = parse_with(
@@ -1023,9 +1074,10 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn scan_global_flags_ignores_flag_values_and_post_double_dash_tokens() {
-        let contributions = first_party(&["hya/goal", "hya/loop", "hya/workflow"]);
+        let contributions = fixture_commands(&["hya/goal", "hya/loop", "hya/workflow"]);
         let (full, _) = build_command(&contributions).unwrap();
 
         // Flag value `--bare` for `-p` is NOT global `--bare`.

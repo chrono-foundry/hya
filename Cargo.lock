@@ -306,6 +306,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base16ct"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
+
+[[package]]
 name = "base64"
 version = "0.21.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -529,6 +535,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
+name = "cms"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b77c319abfd5219629c45c34c89ba945ed3c5e49fcde9d16b6c3885f118a730"
+dependencies = [
+ "const-oid",
+ "der",
+ "spki",
+ "x509-cert",
+]
+
+[[package]]
 name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -539,6 +557,16 @@ name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
+
+[[package]]
+name = "combine"
+version = "4.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
+dependencies = [
+ "bytes",
+ "memchr",
+]
 
 [[package]]
 name = "concurrent-queue"
@@ -638,6 +666,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crypto-bigint"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76"
+dependencies = [
+ "generic-array",
+ "rand_core 0.6.4",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -657,10 +697,24 @@ dependencies = [
  "cpufeatures 0.2.17",
  "curve25519-dalek-derive",
  "digest",
- "fiat-crypto",
+ "fiat-crypto 0.2.9",
  "rustc_version",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "curve25519-dalek-derive",
+ "fiat-crypto 0.3.0",
+ "rustc_version",
+ "subtle",
 ]
 
 [[package]]
@@ -721,8 +775,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid",
+ "der_derive",
+ "flagset",
  "pem-rfc7468",
  "zeroize",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -770,6 +837,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "directories"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16f5094c54661b38d03bd7e50df373292118db60b585c08a411c6d840017fe7d"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
+name = "dirs-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab"
+dependencies = [
+ "libc",
+ "option-ext",
+ "redox_users",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -793,6 +881,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "ecdsa"
+version = "0.16.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee27f32b5c5292967d2d4a9d7f1e0b0aed2c15daded5a60300e4abb9d8020bca"
+dependencies = [
+ "der",
+ "digest",
+ "elliptic-curve",
+ "rfc6979",
+ "signature",
+]
+
+[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -808,7 +909,7 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
- "curve25519-dalek",
+ "curve25519-dalek 4.1.3",
  "ed25519",
  "serde",
  "sha2",
@@ -823,6 +924,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "elliptic-curve"
+version = "0.13.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5e6043086bf7973472e0c7dff2142ea0b680d30e18d9cc40f267efbf222bd47"
+dependencies = [
+ "base16ct",
+ "crypto-bigint",
+ "digest",
+ "ff",
+ "generic-array",
+ "group",
+ "rand_core 0.6.4",
+ "sec1",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -899,10 +1018,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ff"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0b50bfb653653f9ca9095b427bed08ab8d75a137839d9ad64eb11810d5b6393"
+dependencies = [
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "fiat-crypto"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
+name = "filetime"
+version = "0.2.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35c0522e981e68cbfa8c3f978441a5f34b30b96e146b33cd3359176b50fe8586"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "libredox",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -915,6 +1062,12 @@ name = "fixedbitset"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flate2"
@@ -1092,6 +1245,7 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+ "zeroize",
 ]
 
 [[package]]
@@ -1141,6 +1295,23 @@ checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
 dependencies = [
  "color_quant",
  "weezl",
+]
+
+[[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
+name = "group"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
+dependencies = [
+ "ff",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]
@@ -1279,34 +1450,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
-name = "hya-agent-channels"
-version = "0.0.0"
-dependencies = [
- "hya-agent-channels-core",
- "hya-runtime-abi",
-]
-
-[[package]]
-name = "hya-agent-channels-core"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-bundle-team-contract",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "rand_core 0.9.5",
- "serde",
- "serde_json",
- "serde_norway",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "hya-api"
 version = "0.0.0"
 dependencies = [
@@ -1331,6 +1474,7 @@ dependencies = [
  "hya-api",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-bundle-trust",
  "hya-child-io",
  "hya-core",
  "hya-engine",
@@ -1349,7 +1493,7 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "rand_core 0.9.5",
- "reqwest",
+ "reqwest 0.12.28",
  "schemars 1.2.3",
  "semver",
  "serde",
@@ -1386,6 +1530,7 @@ dependencies = [
  "hya-app",
  "hya-bundle",
  "hya-bundle-tooling",
+ "hya-cli-driver-example",
  "hya-engine",
  "hya-paths",
  "hya-proto",
@@ -1401,11 +1546,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "reqwest",
+ "reqwest 0.12.28",
  "semver",
  "serde",
  "serde_json",
  "serde_norway",
+ "sevenz-rust2",
+ "sqlx",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -1417,8 +1564,8 @@ dependencies = [
 name = "hya-bundle"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
  "hya-bundle-prepare",
+ "hya-bundle-trust",
  "hya-proto",
  "hya-version",
  "serde",
@@ -1427,24 +1574,6 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "hya-bundle-file-diff"
-version = "0.0.0"
-dependencies = [
- "hya-tool",
- "similar",
-]
-
-[[package]]
-name = "hya-bundle-iteration-driver"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-proto",
- "hya-runtime-abi",
- "tokio-util",
 ]
 
 [[package]]
@@ -1462,37 +1591,74 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-bundle-team-contract"
-version = "0.0.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "hya-bundle-tooling"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
+ "base64 0.22.1",
+ "chrono",
  "clap",
+ "flate2",
  "futures",
+ "hex",
  "hya-api",
  "hya-app",
  "hya-bundle",
  "hya-bundle-prepare",
+ "hya-bundle-trust",
  "hya-engine",
+ "hya-paths",
  "hya-plugin-claude",
  "hya-proto",
+ "hya-runtime-abi",
  "hya-server",
  "hya-tool",
  "hya-version",
- "reqwest",
+ "libc",
+ "rcgen",
+ "reqwest 0.12.28",
+ "ring",
  "semver",
+ "serde",
  "serde_json",
+ "serde_json_canonicalizer",
+ "serde_norway",
  "sevenz-rust2",
  "sha2",
+ "sqlx",
+ "tar",
  "tempfile",
+ "thiserror 1.0.69",
  "tokio",
+ "toml",
+ "x509-cert",
+]
+
+[[package]]
+name = "hya-bundle-trust"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "ed25519-dalek",
+ "hex",
+ "p256",
+ "p384",
+ "rcgen",
+ "ring",
+ "rsa",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "sigstore-trust-root",
+ "sigstore-types",
+ "sigstore-verify",
+ "tempfile",
+ "thiserror 1.0.69",
+ "x509-cert",
 ]
 
 [[package]]
@@ -1517,75 +1683,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-coding-extras"
-version = "0.0.0"
-dependencies = [
- "hya-coding-extras-core",
- "hya-runtime-abi",
-]
-
-[[package]]
-name = "hya-coding-extras-core"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-bundle",
- "hya-bundle-file-diff",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "hya-version",
- "libc",
- "serde",
- "serde_json",
- "serde_norway",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "hya-compaction"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "futures",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-context",
- "hya-engine",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-runtime-abi",
- "hya-store",
- "hya-tool",
- "hya-tool-loader",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "hya-context"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-proto",
- "hya-tool-error",
- "serde_json",
-]
-
-[[package]]
 name = "hya-core"
 version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
- "hya-context",
  "hya-proto",
  "hya-provider",
  "hya-runtime-abi",
@@ -1606,18 +1709,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-direct-shell"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-proto",
- "hya-runtime-abi",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "hya-e2e"
 version = "0.0.0"
 dependencies = [
@@ -1632,7 +1723,7 @@ dependencies = [
  "hya-store",
  "libc",
  "rcgen",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sqlx",
@@ -1651,7 +1742,6 @@ dependencies = [
  "futures",
  "hya-bundle",
  "hya-bundle-prepare",
- "hya-context",
  "hya-core",
  "hya-paths",
  "hya-proto",
@@ -1674,67 +1764,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-goal"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-bundle",
- "hya-bundle-iteration-driver",
- "hya-bundle-prepare",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "hya-hashline"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "hya-bundle-file-diff",
- "hya-bundle-prepare",
- "hya-engine",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "hya-tool-loader",
- "image",
- "libc",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tokio",
- "tokio-util",
- "xxhash-rust",
-]
-
-[[package]]
-name = "hya-loop"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-bundle",
- "hya-bundle-iteration-driver",
- "hya-bundle-prepare",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "hya-mcp"
 version = "0.0.0"
 dependencies = [
@@ -1745,7 +1774,7 @@ dependencies = [
  "hya-proto",
  "hya-tool",
  "hya-version",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -1790,100 +1819,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-multi-agent"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "axum 0.7.9",
- "futures",
- "http-body-util",
- "hya-agent-channels",
- "hya-api",
- "hya-app",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-coding-extras",
- "hya-engine",
- "hya-hashline",
- "hya-multi-agent-core",
- "hya-plugin",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-runtime-abi",
- "hya-server",
- "hya-store",
- "hya-tool",
- "hya-workflow",
- "serde_json",
- "sqlx",
- "tokio",
- "tokio-util",
- "tonic",
- "tower",
-]
-
-[[package]]
-name = "hya-multi-agent-core"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "futures",
- "hya-bundle",
- "hya-bundle-team-contract",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "hya-network"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "hya-bundle",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "reqwest",
- "serde",
- "serde_json",
- "time",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "hya-paths"
 version = "0.0.0"
-
-[[package]]
-name = "hya-plan"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-engine",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-runtime-abi",
- "hya-store",
- "hya-tool",
- "hya-tool-loader",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
 
 [[package]]
 name = "hya-plugin"
@@ -1916,10 +1853,13 @@ dependencies = [
 name = "hya-proto"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "indexmap 2.14.2",
  "rand_core 0.9.5",
  "serde",
  "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
  "time",
  "uuid",
 ]
@@ -1935,7 +1875,7 @@ dependencies = [
  "httpdate",
  "hya-proto",
  "hya-provider-test-support",
- "reqwest",
+ "reqwest 0.12.28",
  "secrecy",
  "serde",
  "serde_json",
@@ -1944,80 +1884,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
-]
-
-[[package]]
-name = "hya-provider-anthropic"
-version = "0.0.0"
-dependencies = [
- "futures",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-runtime-abi",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "hya-provider-google"
-version = "0.0.0"
-dependencies = [
- "futures",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-runtime-abi",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "hya-provider-grok"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "futures",
- "hya-proto",
- "hya-provider",
- "hya-provider-openai-core",
- "hya-provider-test-support",
- "hya-runtime-abi",
- "hya-version",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "hya-provider-openai"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "futures",
- "hya-proto",
- "hya-provider",
- "hya-provider-openai-core",
- "hya-provider-test-support",
- "hya-runtime-abi",
- "rand_core 0.9.5",
- "serde_json",
- "sha2",
- "tokio",
-]
-
-[[package]]
-name = "hya-provider-openai-core"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "hya-proto",
- "hya-provider",
- "serde_json",
- "time",
- "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2071,13 +1938,9 @@ name = "hya-runtime-abi"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "hya-bundle",
- "hya-context",
  "hya-proto",
  "hya-provider",
  "hya-tool",
- "hya-tool-error",
- "hya-version",
  "libc",
  "serde",
  "serde_json",
@@ -2106,7 +1969,7 @@ dependencies = [
  "hya-store",
  "hya-tool",
  "pbjson-types",
- "reqwest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -2161,21 +2024,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-session-title"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-bundle",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "hya-store"
 version = "0.0.0"
 dependencies = [
@@ -2198,8 +2046,6 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "hya-proto",
- "hya-tool-error",
- "hya-version",
  "libc",
  "regex",
  "serde",
@@ -2211,15 +2057,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-tool-error"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "hya-tool-loader"
 version = "0.0.0"
 dependencies = [
@@ -2227,14 +2064,13 @@ dependencies = [
  "futures",
  "hya-bundle",
  "hya-bundle-prepare",
- "hya-context",
  "hya-paths",
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
  "hya-runtime-abi",
  "hya-tool",
- "hya-tool-error",
+ "hya-version",
  "libc",
  "serde",
  "serde_json",
@@ -2250,64 +2086,11 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "hya-version",
- "sha2",
 ]
 
 [[package]]
 name = "hya-version"
 version = "0.0.0"
-
-[[package]]
-name = "hya-workflow"
-version = "0.0.0"
-dependencies = [
- "hya-runtime-abi",
- "hya-workflow-core",
-]
-
-[[package]]
-name = "hya-workflow-core"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "futures",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-paths",
- "hya-proto",
- "hya-runtime-abi",
- "hya-tool",
- "serde",
- "serde_ignored",
- "serde_json",
- "serde_norway",
- "sha2",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "hya-workspace-files"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "hya-bundle",
- "hya-paths",
- "hya-runtime-abi",
- "mime_guess",
- "pbjson-types",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
-]
 
 [[package]]
 name = "hyper"
@@ -2739,6 +2522,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "jni"
+version = "0.22.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498"
+dependencies = [
+ "cfg-if",
+ "combine",
+ "jni-macros",
+ "jni-sys",
+ "log",
+ "simd_cesu8",
+ "thiserror 2.0.20",
+ "walkdir",
+ "windows-link",
+]
+
+[[package]]
+name = "jni-macros"
+version = "0.22.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "simd_cesu8",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "jni-sys"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6377a88cb3910bee9b0fa88d4f42e1d2da8e79915598f65fb0c7ee14c878af2"
+dependencies = [
+ "jni-sys-macros",
+]
+
+[[package]]
+name = "jni-sys-macros"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2885,16 +2717,6 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
-
-[[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
 
 [[package]]
 name = "minimal-lexical"
@@ -3083,6 +2905,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
+name = "option-ext"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
+name = "p256"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "primeorder",
+ "sha2",
+]
+
+[[package]]
+name = "p384"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe42f1670a52a47d448f14b6a5c61dd78fce51856e68edaa38f7ae3a46b8d6b6"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "primeorder",
+ "sha2",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3155,6 +3007,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
  "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
  "serde_core",
 ]
 
@@ -3324,6 +3186,15 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "primeorder"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
+dependencies = [
+ "elliptic-curve",
 ]
 
 [[package]]
@@ -3611,7 +3482,7 @@ version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
 dependencies = [
- "pem",
+ "pem 3.0.6",
  "ring",
  "rustls-pki-types",
  "time",
@@ -3634,6 +3505,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "737970939a87c6fa31e7acad13307bccbb017a073b695b6089a2c484f929e20e"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "redox_users"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
+dependencies = [
+ "libredox",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -3725,6 +3606,53 @@ dependencies = [
  "wasm-streams",
  "web-sys",
  "webpki-roots",
+]
+
+[[package]]
+name = "reqwest"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "rfc6979"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8dd2a808d456c4a54e300a23e9f5a67e122c3024119acbfd73e3bf664491cb2"
+dependencies = [
+ "hmac",
+ "subtle",
 ]
 
 [[package]]
@@ -3827,6 +3755,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-platform-verifier"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
+dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
+ "jni",
+ "log",
+ "once_cell",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier-android",
+ "rustls-webpki",
+ "security-framework",
+ "security-framework-sys",
+ "webpki-root-certs",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustls-platform-verifier-android"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
+
+[[package]]
 name = "rustls-webpki"
 version = "0.103.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3848,6 +3803,12 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
 
 [[package]]
 name = "same-file"
@@ -3909,6 +3870,19 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sec1"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
+dependencies = [
+ "base16ct",
+ "der",
+ "generic-array",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "secrecy"
@@ -3990,16 +3964,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_ignored"
-version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
-dependencies = [
- "serde",
- "serde_core",
-]
-
-[[package]]
 name = "serde_json"
 version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4011,6 +3975,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_json_canonicalizer"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87f7bb64f8c7e9f783fdfe883b5fe93a90bee1597c63705baa91842c5f698620"
+dependencies = [
+ "ryu-js",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4157,16 +4132,183 @@ dependencies = [
 ]
 
 [[package]]
+name = "sigstore-bundle"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ecfbb7645777e68567ddfc81a07d57071c36246ff57cd52613224e34ed82e65"
+dependencies = [
+ "jiff 0.2.46",
+ "sigstore-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "sigstore-crypto"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b3876f3dcd98b7ce983e017e3c2dea6392fefdc2f076d61df4a045e38f53054"
+dependencies = [
+ "const-oid",
+ "curve25519-dalek 5.1.0",
+ "der",
+ "futures-io",
+ "jiff 0.2.46",
+ "rustls-pki-types",
+ "sigstore-types",
+ "spki",
+ "thiserror 2.0.20",
+ "x509-cert",
+]
+
+[[package]]
+name = "sigstore-merkle"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "966b4f6e66a447826e8afef42fccd645032aee1a152c4751f2651335221d091d"
+dependencies = [
+ "sigstore-crypto",
+ "sigstore-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "sigstore-rekor"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "662380aad93d9e4b1571c4ea263ad9d50e9509ff342a10d1672dd560af32ee6d"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "jiff 0.2.46",
+ "serde",
+ "serde_json",
+ "sigstore-merkle",
+ "sigstore-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "sigstore-trust-root"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2be7d164a8d5137fce8915e76d2b5d67d1db0e2308ad4555f0a9921bc5479b67"
+dependencies = [
+ "directories",
+ "jiff 0.2.46",
+ "serde",
+ "serde_json",
+ "sigstore-crypto",
+ "sigstore-tuf",
+ "sigstore-types",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
+name = "sigstore-tsa"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071266fa194f8ebc5fecbfac40fd6bed4373f8af229b55bf79253f1789869544"
+dependencies = [
+ "cms",
+ "const-oid",
+ "der",
+ "hex",
+ "jiff 0.2.46",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "sigstore-crypto",
+ "sigstore-types",
+ "thiserror 2.0.20",
+ "tracing",
+ "x509-cert",
+]
+
+[[package]]
+name = "sigstore-tuf"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55fcdb90054c5ab76f4122d72406127780dbb595adab417382efb7721ebf5990"
+dependencies = [
+ "glob",
+ "hex",
+ "jiff 0.2.46",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sigstore-crypto",
+ "sigstore-types",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "sigstore-types"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b7f9226a4d3c1c187ccdc874536a0e581e009427837659519148f57869bb9be"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "jiff 0.2.46",
+ "pem 4.0.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "sigstore-verify"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62796f3096793c477dc44d468c1ba8b226b98be6877a3063317e0741d3c0f475"
+dependencies = [
+ "base64 0.23.1",
+ "const-oid",
+ "futures-io",
+ "hex",
+ "jiff 0.2.46",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sigstore-bundle",
+ "sigstore-crypto",
+ "sigstore-merkle",
+ "sigstore-rekor",
+ "sigstore-trust-root",
+ "sigstore-tsa",
+ "sigstore-types",
+ "thiserror 2.0.20",
+ "tls_codec",
+ "tracing",
+ "x509-cert",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
-name = "similar"
-version = "2.7.0"
+name = "simd_cesu8"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
+dependencies = [
+ "rustc_version",
+ "simdutf8",
+]
+
+[[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "slab"
@@ -4191,7 +4333,7 @@ checksum = "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82"
 dependencies = [
  "blake2",
  "chacha20poly1305",
- "curve25519-dalek",
+ "curve25519-dalek 4.1.3",
  "getrandom 0.3.4",
  "rustc_version",
  "subtle",
@@ -4525,6 +4667,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4622,6 +4774,27 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "tokio"
@@ -4896,12 +5069,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "unicase"
-version = "2.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbc4bc3a9f746d862c45cb89d705aa10f187bb96c76001afab07a0d35ce60142"
-
-[[package]]
 name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5146,6 +5313,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpki-root-certs"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "webpki-roots"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5252,6 +5428,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]
@@ -5408,11 +5593,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "x509-cert"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
+dependencies = [
+ "const-oid",
+ "der",
+ "spki",
+ "tls_codec",
+]
+
+[[package]]
 name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "flate2",
  "futures",
  "hya-app",
  "hya-bundle",
@@ -5421,6 +5619,7 @@ dependencies = [
  "hya-proto",
  "hya-provider",
  "hya-provider-test-support",
+ "hya-runtime-abi",
  "hya-store",
  "hya-tool",
  "hya-version",
@@ -5433,18 +5632,13 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "syn 2.0.119",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",
  "toml",
  "tonic-build",
 ]
-
-[[package]]
-name = "xxhash-rust"
-version = "0.8.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aee1b19627c7c60102ab80d3a9cbe18de90bfe03bfa6c3715447681f0e8c8af6"
 
 [[package]]
 name = "yasna"
@@ -5524,6 +5718,20 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"

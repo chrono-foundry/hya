@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::project_install::plan_project_install;
 use anyhow::Context as _;
 use hya_app::bundle_registry::{
-    BundleInstallAction, BundleInstallPlan, BundleRegistry, BundleRegistryError,
-    NamespaceInstallPolicy,
+    BundleInstallAction, BundleInstallPlan, BundleInstallProvenance, BundleRegistry,
+    BundleRegistryError, NamespaceInstallPolicy, trust_tier_label,
 };
 
 use super::claude::stage_claude_source;
@@ -16,21 +16,46 @@ use super::{FindBackend, Scope, project_dir, refresh_daemon, report_refresh_erro
 use crate::PublicPackageInspection;
 use crate::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
 
+pub(super) struct InstallInput {
+    pub(super) package: Option<PathBuf>,
+    pub(super) claude: Option<PathBuf>,
+    pub(super) sigstore: Option<PathBuf>,
+}
+
 /// Route `bundle install` to the package or Claude plugin source path.
 pub(super) async fn install_dispatch(
-    package: Option<PathBuf>,
-    claude: Option<PathBuf>,
+    input: InstallInput,
     policy: NamespaceInstallPolicy,
     scope: Scope,
     yes: bool,
     db: &str,
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
+    let InstallInput {
+        package,
+        claude,
+        sigstore,
+    } = input;
+    anyhow::ensure!(
+        sigstore.is_none() || (scope == Scope::User && package.is_some() && claude.is_none()),
+        "--sigstore requires a user-scope .hyabundle install"
+    );
     match (package, claude) {
-        (Some(package), None) => install(&package, policy, scope, yes, db, find_backend).await,
+        (Some(package), None) => {
+            install(
+                &package,
+                sigstore.as_deref(),
+                policy,
+                scope,
+                yes,
+                db,
+                find_backend,
+            )
+            .await
+        }
         (None, Some(source)) => {
             let staged = stage_claude_source(&source).await?;
-            let result = install(&staged, policy, scope, yes, db, find_backend).await;
+            let result = install(&staged, None, policy, scope, yes, db, find_backend).await;
             if let Err(error) = fs::remove_file(&staged) {
                 eprintln!(
                     "hya: could not remove staged claude package {} ({error})",
@@ -217,7 +242,7 @@ pub(super) fn action_label(action: &BundleInstallAction) -> String {
 
 /// Ask `question` on stderr and read one answer line from stdin. Only `y` or
 /// `yes` (any case) proceeds; anything else, including closed stdin, cancels.
-fn confirm(summary: &str, verb: &str, yes: bool) -> anyhow::Result<()> {
+pub(crate) fn confirm(summary: &str, verb: &str, yes: bool) -> anyhow::Result<()> {
     confirm_from(
         summary,
         verb,
@@ -265,6 +290,7 @@ async fn confirm_and_run_self_check(
 
 async fn install(
     package: &Path,
+    sigstore: Option<&Path>,
     policy: NamespaceInstallPolicy,
     scope: Scope,
     yes: bool,
@@ -272,6 +298,27 @@ async fn install(
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
     let public = bundle_admin::inspect_installable(package)?;
+    let provenance = sigstore
+        .map(|sidecar| bundle_admin::verify_install_provenance(package, sidecar, &public))
+        .transpose()?;
+    install_inspected(public, provenance, policy, scope, yes, db, find_backend).await
+}
+
+pub(super) async fn install_inspected(
+    public: PublicPackageInspection,
+    provenance: Option<BundleInstallProvenance>,
+    policy: NamespaceInstallPolicy,
+    scope: Scope,
+    yes: bool,
+    db: &str,
+    find_backend: &FindBackend,
+) -> anyhow::Result<()> {
+    let tier = provenance
+        .as_ref()
+        .map_or(hya_bundle_trust::TrustTier::Local, |proof| {
+            proof.trust_tier()
+        });
+    let trust_tier = trust_tier_label(tier);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");
     };
@@ -284,23 +331,37 @@ async fn install(
         Scope::Project => None,
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
-    if preview.action == BundleInstallAction::Unchanged {
+    if preview.action == BundleInstallAction::Unchanged && provenance.is_none() {
+        let trust_tier = match &registry {
+            Some(registry) => registry
+                .snapshot_with_catalogs()
+                .await?
+                .bundles
+                .into_iter()
+                .find(|loaded| loaded.record.bundle_id == identity.id)
+                .map_or("local", |loaded| trust_tier_label(loaded.trust_tier)),
+            None => "local",
+        };
         println!(
-            "unchanged {} {} scope={}",
+            "unchanged {} {} scope={} trust_tier={trust_tier}",
             identity.id,
             identity.version,
             scope.as_str()
         );
         return prove_activation(db, scope, &identity.id, &digest, find_backend).await;
     }
+    let action = if preview.action == BundleInstallAction::Unchanged {
+        "verify and record provenance".to_string()
+    } else {
+        action_label(&preview.action)
+    };
     let mut summary = format!(
-        "Install {} {} ({}) into {} scope\n  target: {}\n  action: {}\n",
+        "Install {} {} ({}) into {} scope\n  target: {}\n  action: {action}\n  trust_tier: {trust_tier}\n",
         identity.id,
         identity.version,
         bundle.kind().as_str(),
         scope.as_str(),
         preview.target,
-        action_label(&preview.action),
     );
     let agents = bundle
         .agents()
@@ -341,7 +402,8 @@ async fn install(
         (None, Some(dir)) => InstallTarget::Project(dir),
         (None, None) => anyhow::bail!("user registry handle missing"),
     };
-    let installed = bundle_admin::install(public, policy, target).await?;
+    let installed =
+        bundle_admin::install_with_provenance(public, policy, target, provenance).await?;
     let action = match installed.action {
         BundleInstallAction::Install => "installed",
         BundleInstallAction::Replace { .. } => "replaced",
@@ -349,11 +411,11 @@ async fn install(
     };
     match (installed.generation, installed.path) {
         (Some(generation), _) => println!(
-            "{action} {} {} scope=user generation={generation}",
+            "{action} {} {} scope=user generation={generation} trust_tier={trust_tier}",
             identity.id, identity.version
         ),
         (None, Some(path)) => println!(
-            "{action} {} {} scope=project path={}",
+            "{action} {} {} scope=project path={} trust_tier={trust_tier}",
             identity.id,
             identity.version,
             path.display()
@@ -381,7 +443,7 @@ pub(super) async fn remove(
                 .into_iter()
                 .find(|record| record.id == bundle_id && record.scope == bundle_admin::SCOPE_USER);
             let Some(record) = installed else {
-                // Not installed: the shared removal names why (preset, first-party, or not found).
+                // Missing user bundle: let the removal path report the error.
                 bundle_admin::remove(bundle_id, None).await?;
                 anyhow::bail!("bundle `{bundle_id}` is not installed");
             };

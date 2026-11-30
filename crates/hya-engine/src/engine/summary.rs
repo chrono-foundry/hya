@@ -1,7 +1,7 @@
-use hya_context::rewrite::RewriteCtx;
 use hya_proto::{
     AgentName, Message, MessageId, ModelRef, PartProjection, Projection, Role, SessionId,
 };
+use hya_tool::rewrite::RewriteCtx;
 
 use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
 use super::{SessionEngine, projection_workdir};

@@ -1,5 +1,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, dead_code)]
 
+#[path = "../../../../../tests/fixtures/catalogs.rs"]
+pub(crate) mod fixture_catalogs;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -89,10 +92,7 @@ pub fn runtime_with_catalog(
         .collect::<Vec<_>>();
     let runtime = Arc::new(
         RuntimeRegistry::from_snapshot(tools.snapshot(), agent_catalog_of(&bundles))
-            .with_skill_discovery(
-                hya_engine::skill_catalog::discover,
-                hya_engine::skill_catalog::builtin_skills,
-            ),
+            .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new),
     );
     if !sources.is_empty() {
         runtime
@@ -182,8 +182,7 @@ pub fn test_agents() -> Vec<AgentFixture> {
 /// `hya/multi-agent`.
 fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
     hya_bundle_prepare::install_source_preparer();
-    let core_agents =
-        hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
+    let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let is_core_agent = |id: &str| {
         core_agents.bundles()[0]
             .agents()
@@ -265,14 +264,13 @@ fn prepared_bundles(agents: &[AgentFixture]) -> Vec<Bundle> {
         .collect();
     let fixture_ids: std::collections::BTreeSet<&str> =
         agents.iter().map(|agent| agent.stable_id).collect();
-    if let Ok(multi_agent) = hya_bundle::first_party_bundle("hya/multi-agent")
-        && multi_agent.bundles().iter().all(|bundle| {
-            bundle
-                .agents()
-                .iter()
-                .all(|agent| !fixture_ids.contains(agent.id.as_str()))
-        })
-    {
+    let multi_agent = fixture_catalogs::catalog("hya/multi-agent");
+    if multi_agent.bundles().iter().all(|bundle| {
+        bundle
+            .agents()
+            .iter()
+            .all(|agent| !fixture_ids.contains(agent.id.as_str()))
+    }) {
         out.extend(multi_agent.bundles().iter().cloned());
     }
     out.extend(core_agents.bundles().iter().cloned());
@@ -335,18 +333,9 @@ pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
     runtime_with_catalog(tools, &test_agents())
 }
 
-/// `hya/hashline`'s `read`/`write`/`edit`/`grep`, loaded through the production
-/// native path, for fixtures whose scripted turns call those tools.
+/// Standard file tools for fixtures whose scripted turns exercise file access.
 pub fn hashline_tools() -> Arc<ToolRegistry> {
-    hya_bundle_prepare::install_source_preparer();
-    let tools = ToolRegistry::default();
-    hya_tool_loader::load_native_bundles(
-        &tools,
-        &["hya/hashline"],
-        hya_tool_loader::noop_host_runtime(),
-    )
-    .unwrap();
-    Arc::new(tools)
+    Arc::new(hya_engine::kernel::tools::standard_registry())
 }
 
 pub fn tempdir(label: &str) -> PathBuf {

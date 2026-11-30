@@ -364,6 +364,13 @@ pub fn read_public_package(
         if has_source_preparer() {
             let reprepared =
                 prepare_source_via_hook(BundleSource::new("public-package", source_files.clone()))?;
+            let reprepared = match prepared.bundles()[0]
+                .runtime()
+                .and_then(|runtime| runtime.native_artifact.clone())
+            {
+                Some(artifact) => reprepared.with_native_artifact(artifact)?,
+                None => reprepared,
+            };
             if reprepared.digest() != prepared.digest() || reprepared.bytes() != prepared.bytes() {
                 return Err(BundleError::PreparedDigestMismatch {
                     expected: reprepared.digest().to_string(),

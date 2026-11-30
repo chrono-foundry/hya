@@ -99,8 +99,11 @@ async fn hot_reload_cli_reports_refresh_response_errors() {
 async fn install_dispatch_rejects_missing_or_conflicting_sources() {
     let p = hya_app::bundle_registry::NamespaceInstallPolicy::DenyConflicts;
     let both = super::install::install_dispatch(
-        Some("a.hyabundle".into()),
-        Some("plugin".into()),
+        super::install::InstallInput {
+            package: Some("a.hyabundle".into()),
+            claude: Some("plugin".into()),
+            sigstore: None,
+        },
         p,
         super::Scope::User,
         true,
@@ -110,10 +113,20 @@ async fn install_dispatch_rejects_missing_or_conflicting_sources() {
     .await
     .unwrap_err()
     .to_string();
-    let neither =
-        super::install::install_dispatch(None, None, p, super::Scope::User, true, "", &no_backend)
-            .await
-            .unwrap_err()
-            .to_string();
+    let neither = super::install::install_dispatch(
+        super::install::InstallInput {
+            package: None,
+            claude: None,
+            sigstore: None,
+        },
+        p,
+        super::Scope::User,
+        true,
+        "",
+        &no_backend,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(both.contains("not both") && neither.contains("requires a bundle package"));
 }

@@ -5,6 +5,9 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "../../../../tests/fixtures/catalogs.rs"]
+mod fixture_catalogs;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -67,9 +70,8 @@ impl Tool for StandIn {
 pub fn standard_with_stand_ins(ids: &[&'static str]) -> ToolRegistry {
     hya_bundle_prepare::install_source_preparer();
     let registry = hya_core::kernel::tools::standard_registry();
-    for id in ids {
-        let catalog = hya_bundle::first_party_bundle(id)
-            .unwrap_or_else(|error| panic!("first-party {id}: {error}"));
+    for id in ids.iter().filter(|id| fixture_catalogs::IDS.contains(id)) {
+        let catalog = fixture_catalogs::catalog(id);
         for resource in catalog.bundles().iter().flat_map(|bundle| bundle.tools()) {
             let descriptor: Descriptor = serde_json::from_str(&resource.content)
                 .unwrap_or_else(|error| panic!("{id} tool {}: {error}", resource.local_id));
@@ -102,5 +104,9 @@ pub fn standard_with_stand_ins(ids: &[&'static str]) -> ToolRegistry {
 
 /// [`standard_with_stand_ins`] over every first-party bundle.
 pub fn stand_in_registry() -> ToolRegistry {
-    standard_with_stand_ins(hya_bundle::FIRST_PARTY_BUNDLES)
+    standard_with_stand_ins(fixture_catalogs::IDS)
+}
+
+pub fn fixture_catalog(id: &str) -> &'static hya_bundle::PreparedCatalog {
+    fixture_catalogs::catalog(id)
 }

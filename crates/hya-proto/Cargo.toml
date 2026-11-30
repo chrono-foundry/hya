@@ -11,9 +11,14 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 indexmap = { workspace = true }
 rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+sha2 = { workspace = true }

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hya_app::{
-    BuiltSessionEngine, InvocationPolicy, agent_with_model, build_session_engine_pure,
+    BuiltSessionEngine, InvocationPolicy, agent_with_model_pure, build_session_engine_pure,
     config::EngineSettings, open_store,
 };
 use hya_engine::CreateSession;
@@ -28,7 +28,8 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     hya_bundle_prepare::install_source_preparer();
-    let mut agent = agent_with_model("hya/offline", None);
+    let mut agent = agent_with_model_pure("hya/offline", None);
+    agent.name = AgentName::new(hya_engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
     let built = build_session_engine_pure(
         open_store("").await.unwrap(),
@@ -196,54 +197,16 @@ async fn model_catalog_reports_default_model_and_servable_entries() {
 }
 
 #[tokio::test]
-async fn shell_command_runs_without_asking_and_refuses_a_busy_session() {
-    let mut fx = fixture().await;
-    let file = std::env::temp_dir().join(format!("hya-own-call-{}.txt", fx.root));
-    let command = format!("printf own > '{}'", file.display());
-    let mut agent = agent_with_model("hya/offline", None);
-    agent.workdir = std::env::temp_dir();
-
-    // The default policy asks for `bash`; an inbound `!cmd` shell turn does not.
-    let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        fx.built.engine().run_shell(
-            fx.root,
-            &agent,
-            command,
-            tokio_util::sync::CancellationToken::new(),
-        ),
-    )
-    .await
-    .expect("an inbound shell turn never waits on an ask")
-    .unwrap();
-    assert_eq!(outcome.finish, hya_proto::FinishReason::Stop);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "own");
-    std::fs::remove_file(&file).unwrap();
-
-    let _active = fx.built.engine().try_begin_turn(fx.root).unwrap();
-    let refused = fx
-        .built
-        .engine()
-        .run_shell(
-            fx.root,
-            &agent,
-            "true".into(),
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-    assert!(
-        matches!(
-            refused,
-            Err(hya_engine::CoreError::TurnAlreadyActive { .. })
-        ),
-        "{refused:?}"
-    );
-    fx.built.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     let mut fx = fixture().await;
+    let prepared = super::support::fixture_catalogs::catalog("hya/multi-agent");
+    let bundles = hya_bundle::BundleCatalog::from_verified_catalogs(&[prepared]).unwrap();
+    let fixture = hya_engine::AgentCatalog::new(Arc::new(bundles)).unwrap();
+    fx.built
+        .engine()
+        .runtime_registry()
+        .publish_catalog(Arc::new(fixture))
+        .unwrap();
     let catalog = fx.host.catalog_reader();
     let scout = catalog
         .get_agent(&AgentName::new("hya-scout"), Some(fx.child))
@@ -371,7 +334,8 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     // 1. HostExtensionRegistry::invoke_tool cannot execute `bash` directly, and
     // a bundle-driven HostTurnRunner::run_turn calling `bash` MUST hit the
     // permission Ask channel (never `approving_own_call()`).
-    let mut agent = agent_with_model("fake/model", None);
+    let mut agent = agent_with_model_pure("fake/model", None);
+    agent.name = AgentName::new(hya_engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
     let provider = hya_provider_test_support::FakeProvider::scripted_turns(vec![
         vec![

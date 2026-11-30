@@ -98,10 +98,8 @@ fn reg_with(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegistry 
         .collect();
     // `hya/agent-channels` registers `channel://` together with its tools.
     let channels = tools.get("list_channel").is_some();
-    let reg = RuntimeRegistry::new(tools, catalog).with_skill_discovery(
-        crate::skill_catalog::discover,
-        crate::skill_catalog::builtin_skills,
-    );
+    let reg = RuntimeRegistry::new(tools, catalog)
+        .with_skill_discovery(crate::skill_catalog::discover, Vec::new);
     if !sources.is_empty() {
         reg.refresh(|c| c.replace_sources_of_kind(RuntimeSourceKind::Bundle, sources))
             .unwrap();
@@ -505,7 +503,7 @@ fn skill_discovery_is_unlocked_and_pure_mode_excludes_filesystem_skills() {
             .any(|n| n == "external-skill")
     );
     let pure_names = names(&pure.bind_turn(dir.path()).unwrap());
-    assert!(!pure_names.iter().any(|n| n == "external-skill") && !pure_names.is_empty());
+    assert!(pure_names.is_empty());
 }
 
 #[test]
@@ -536,7 +534,10 @@ fn turn_binding_and_clones_pin_tools_and_masks_across_refresh() {
     );
 
     // Part B: Cloned bindings reuse masked winners after source removal; fresh bindings drop them.
-    let mask_reg = reg_for(&[]);
+    let mask_reg = reg_with(
+        crate::test_support::stand_in_registry(),
+        verified_catalog(&[]),
+    );
     let sid = RuntimeSourceId::plugin("mask-src");
     mask_reg
         .refresh(|c| {

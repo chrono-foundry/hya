@@ -1,0 +1,36 @@
+[package]
+name = "hya-bundle-trust"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
+ed25519-dalek.workspace = true
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+rsa = { version = "0.9", default-features = false, features = ["std"] }
+thiserror.workspace = true
+rustls.workspace = true
+sigstore-types = { version = "0.17", default-features = false }
+sigstore-verify = { version = "0.17", default-features = false }
+sigstore-trust-root = { version = "0.17", default-features = false, features = ["tuf", "rustls-no-provider"] }
+tempfile = "3"
+x509-cert = "0.2"
+
+[dev-dependencies]
+hex = "0.4"
+rcgen.workspace = true
+base64.workspace = true
+ring = "0.17"
+serde_json_canonicalizer = "0.4"

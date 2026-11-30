@@ -15,10 +15,9 @@ hya-paths.workspace = true
 hya-bundle = { workspace = true }
 hya-core = { workspace = true }
 hya-proto = { workspace = true }
-hya-provider = { workspace = true }
+hya-provider = { workspace = true, features = ["http-client"] }
 hya-tool = { workspace = true }
 hya-runtime-abi = { workspace = true }
-hya-context = { workspace = true }
 hya-store = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

@@ -2,6 +2,7 @@
 
 mod catalog;
 mod conformance;
+#[cfg(feature = "http-client")]
 mod http_headers;
 mod kinds;
 mod tool_result_images;

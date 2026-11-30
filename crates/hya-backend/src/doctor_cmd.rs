@@ -114,19 +114,16 @@ pub(crate) async fn run(
     // 3. Bundles selection & CLI contributions
     let bundle_check = match hya_app::builtin_selection_for(bare, bundles) {
         Ok(selection) => {
-            let enabled_count = hya_bundle::FIRST_PARTY_BUNDLES
-                .iter()
-                .filter(|id| selection.is_enabled(id))
-                .count();
+            let mode = if bare || selection.is_bare() {
+                "bare"
+            } else {
+                "installed"
+            };
             match hya_app::cli_contributions_for(bare, bundles, pure).await {
                 Ok(contribs) => DoctorCheck {
                     name: "bundles",
                     ok: true,
-                    detail: format!(
-                        "{enabled_count}/{} built-in bundle(s) enabled, {} CLI contribution(s)",
-                        hya_bundle::FIRST_PARTY_BUNDLES.len(),
-                        contribs.len()
-                    ),
+                    detail: format!("{mode} bundle mode, {} CLI contribution(s)", contribs.len()),
                     hint: None,
                 },
                 Err(error) => DoctorCheck {

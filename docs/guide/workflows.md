@@ -14,7 +14,7 @@ Hya discovers Workflows automatically from three places (top wins when names mat
 2. **Your User folder:** `~/.config/hya/workflows/*.hya.md`
 3. **Installed & built-in Bundles:** such as the built-in `plan-impl-review` workflow shipped in `hya/workflow` or any `.hyabundle` you install.
 
-> **Built-in bundle (`hya/workflow`):** Workflow discovery, DAG execution, durable event replay, the `workflow` tool, and the v2 Bundle API endpoints (`GET /v2/bundles/hya%2Fworkflow/api/workflows`, `GET /v2/sessions/{id}/bundles/hya%2Fworkflow/state`, `POST /v2/sessions/{id}/bundles/hya%2Fworkflow/command`) are provided by the first-party ABI v2 native bundle `hya/workflow` (`bundles/builtin/workflow/`), which also contributes the `hya workflow` command and the TUI `/workflow` command. In `--bare` mode or when `hya/workflow` is disabled under `bundles.builtin.disable` in `config.toml`, none of these exist (`hya workflow` is an unknown command, exit `2`); core sessions are unaffected.
+> **Official bundle (`hya/workflow`):** Install `hya/workflow` with `hya bundle install hya/workflow -y` or install the official `default` profile. Workflow discovery, DAG execution, durable event replay, the `workflow` tool, the v2 Bundle API endpoints (`GET /v2/bundles/hya%2Fworkflow/api/workflows`, `GET /v2/sessions/{id}/bundles/hya%2Fworkflow/state`, `POST /v2/sessions/{id}/bundles/hya%2Fworkflow/command`), the `hya workflow` command, and the TUI `/workflow` command are provided by the official ABI v2 native bundle `hya/workflow`. In `--bare` mode or when `hya/workflow` is disabled under `bundles.builtin.disable` in `config.toml`, none of these exist (`hya workflow` is an unknown command, exit `2`); core sessions are unaffected.
 
 ---
 
@@ -89,10 +89,10 @@ Add `--json` to `hya workflow run` if you want structured JSON results for a scr
 
 ## Try the full Argus example
 
-Prebuilt releases include a rich multi-stage example bundle called **Argus** (`examples/hya-argus-example.hyabundle` inside your install folder, e.g. `~/.local/examples/hya-argus-example.hyabundle`) that demonstrates parallel investigation, implementation, dual architecture/quality review, and verification:
+The official registry publishes **Argus**, a multi-stage example that demonstrates parallel investigation, implementation, dual architecture/quality review, and verification:
 
 ```sh
-hya bundle install ~/.local/examples/hya-argus-example.hyabundle
+hya bundle install hya/argus-example -y
 hya bundle info hya/argus-example
 hya workflow run argus --input request="Add retry backoff to the webhook client"
 ```

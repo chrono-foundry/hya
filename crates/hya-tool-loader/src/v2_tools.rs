@@ -394,7 +394,7 @@ pub fn load_native_bundle(
     Ok(regs)
 }
 
-/// Load an installed (not first-party) native ABI v2 bundle, which must carry
+/// Load an installed native ABI v2 bundle, which must carry
 /// its library, through [`load_native_bundle`].
 ///
 /// # Errors

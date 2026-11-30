@@ -2,14 +2,15 @@
 //! `cargo run -p xtask -- --help` to list the available tasks.
 
 mod boundary;
-mod first_party_release;
 mod gen_api;
 mod gen_plugin;
 mod gen_relay;
 mod gen_schemas;
 mod lifecycle_bench;
 mod matrix_check;
+mod package_abi_sdk;
 mod package_bundle;
+mod profiles;
 mod release_rehearsal;
 mod release_staging;
 mod rings;
@@ -23,12 +24,13 @@ const TASKS: &[(&str, Task)] = &[
     ("startup-bench", startup_bench::run),
     ("lifecycle-bench", lifecycle_bench::run),
     ("matrix-check", matrix_check::run),
+    ("package-abi-sdk", package_abi_sdk::run),
     ("package-bundle", package_bundle::run),
+    ("generate-profiles", profiles::run),
     (
         "package-native-tool-library",
         package_bundle::run_native_library,
     ),
-    ("stage-first-party-bundles", first_party_release::run),
     ("stage-release", release_staging::run),
     ("stage-bun-programs", release_staging::run_bun_programs),
     ("release-rehearsal", release_rehearsal::run),

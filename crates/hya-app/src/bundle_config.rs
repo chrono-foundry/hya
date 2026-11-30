@@ -18,7 +18,7 @@ pub const USER_BUNDLE_CONFIG_DIR_NAME: &str = "bundles";
 /// Where one bundle's configuration is resolved from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleConfigScope<'a> {
-    /// User/global installs and first-party bundles.
+    /// User-installed bundles.
     User,
     /// A project bundle rooted at its source directory under `.hya/bundles`.
     Project(&'a Path),

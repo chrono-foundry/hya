@@ -7,11 +7,11 @@
 
 use std::collections::BTreeSet;
 
-use hya_proto::AgentName;
+use hya_proto::{AgentName, bundle::PreparedNativeArtifact};
 use sha2::{Digest, Sha256};
 
 use crate::error::BundleError;
-use crate::model::{
+use crate::{
     AgentRole, Bundle, PreparedAgent, PreparedApi, PreparedBundleApis, PreparedBundleIndex,
     PreparedBundlePermissionModes, PreparedBundleProcess, PreparedBundleSchemas, PreparedCatalog,
     PreparedJsRuntimeMode, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
@@ -52,6 +52,29 @@ const MAX_PERMISSION_MODES_PER_BUNDLE: usize = 16;
 const RESERVED_PERMISSION_MODE_IDS: [&str; 2] = ["manual", "yolo"];
 
 impl PreparedCatalog {
+    /// Bind archive-only build metadata to the prepared native library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no native library with the supplied checksum
+    /// or the updated catalog cannot be encoded.
+    pub fn with_native_artifact(
+        &self,
+        artifact: PreparedNativeArtifact,
+    ) -> Result<Self, BundleError> {
+        let mut bundle = self.bundle.as_ref().clone();
+        let runtime = bundle
+            .runtime
+            .as_mut()
+            .ok_or(BundleError::NonCanonicalPreparedCatalog)?;
+        runtime.native_artifact = Some(artifact);
+        set_bundle_digest(&mut bundle)?;
+        let bytes = serde_json::to_vec(&bundle).map_err(|error| BundleError::PreparedEncode {
+            detail: error.to_string(),
+        })?;
+        Self::decode(&bytes, &digest_bytes(&bytes))
+    }
+
     /// Decode canonical prepared bytes and verify catalog, payload, content,
     /// closure, and index integrity before publication.
     ///
@@ -189,6 +212,7 @@ fn catalog_from_bundle(bundle: Bundle, bytes: Vec<u8>, digest: String) -> Prepar
     };
     let index = build_index(std::slice::from_ref(&bundle));
     PreparedCatalog {
+        trust_tier: hya_bundle_trust::TrustTier::Local,
         bundle: std::sync::Arc::new(bundle),
         index,
         schemas,
@@ -878,8 +902,7 @@ pub fn validate_apis(
     }
     let mut seen = BTreeSet::new();
     let mut prepared = Vec::with_capacity(apis.len());
-    let mut templates: Vec<(&PreparedApi, crate::api::ApiPathTemplate)> =
-        Vec::with_capacity(apis.len());
+    let mut templates: Vec<(&PreparedApi, crate::ApiPathTemplate)> = Vec::with_capacity(apis.len());
     for api in apis {
         if !is_valid_api_id(&api.id) {
             return Err(invalid(format!(
@@ -903,7 +926,7 @@ pub fn validate_apis(
                 api.id
             )));
         }
-        let template = crate::api::ApiPathTemplate::parse(&api.path).map_err(|reason| {
+        let template = crate::ApiPathTemplate::parse(&api.path).map_err(|reason| {
             invalid(format!(
                 "apis: path `{}` of `{}` {reason}",
                 api.path, api.id
@@ -1254,6 +1277,17 @@ fn validate_prepared_runtime(bundle: &Bundle) -> bool {
     let Some(runtime) = bundle.runtime() else {
         return true;
     };
+    if let Some(artifact) = &runtime.native_artifact {
+        let library_matches = runtime.kind == PreparedRuntimeKind::Native
+            && runtime.library.as_ref().is_some_and(|library| {
+                bundle.extensions().iter().any(|resource| {
+                    resource.source_path == *library && resource.digest == artifact.library_sha256
+                })
+            });
+        if !library_matches {
+            return false;
+        }
+    }
     match runtime.kind {
         PreparedRuntimeKind::Static => {
             runtime.mode.is_none()

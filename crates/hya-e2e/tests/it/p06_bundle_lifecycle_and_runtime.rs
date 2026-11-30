@@ -6,7 +6,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use hya_bundle::{BundleSource, SourceFile};
 use hya_bundle_tooling::write_public_package;
@@ -634,7 +633,7 @@ for line in sys.stdin:
     assert!(
         reqs[before + 1]
             .to_string()
-            .contains("LINEAGE agent=hya-main root_is_self=True")
+            .contains("LINEAGE agent=hya-bare root_is_self=True")
     );
     uninstall(&env, "acme/lineage");
     uninstall(&env, "acme/team");
@@ -762,6 +761,7 @@ for line in sys.stdin:
 /// `/v2/bundle-apis` schema discovery, and stable `bundle_api_*` host error codes.
 #[tokio::test]
 async fn bundle_apis_session_usage_and_global_state() {
+    const CHILD_PROMPT: &str = "do the child work for the usage API";
     const PROMPT: u64 = 100;
     const COMPLETION: u64 = 20;
     const REASONING: u64 = 5;
@@ -877,26 +877,9 @@ apis:
             "You are hya",
             vec![
                 tool_step("usage-apis__usage_probe", json!({})),
-                tool_step(
-                    "task",
-                    json!({
-                        "description": "apis child",
-                        "prompt": "do the child work",
-                        "subagent_type": "hya-task",
-                        "inline_agent": {
-                            "description": "",
-                            "category": "",
-                            "model": "",
-                            "name": "",
-                            "prompt": "MARKER_APIS_CHILD do the child work",
-                            "resident": false
-                        }
-                    }),
-                ),
-                text_step("PARENT_AFTER_TASK"),
+                text_step("PARENT_PROBE_DONE"),
             ],
         )
-        .route("MARKER_APIS_CHILD", vec![text_step("CHILD_APIS_OK")])
         .build()
         .await
         .expect("e2e env");
@@ -904,12 +887,17 @@ apis:
     write_and_install(&env, tmp.path(), "usage-apis.hyabundle", &source);
 
     let session = env.create_session().await.unwrap();
-    env.prompt(session, "probe usage then spawn child")
-        .await
-        .unwrap();
+    env.prompt(session, "probe usage").await.unwrap();
 
     let followup = fake_requests_from(&env.fake.requests().unwrap(), 1);
     assert!(followup.contains("USAGE_PROBE_OK") && followup.contains("tool_call"));
+
+    env.fake
+        .route_session(CHILD_PROMPT, [text_step("CHILD_APIS_OK")])
+        .unwrap();
+    let child = env.create_child_session(session, &env.agent).await.unwrap();
+    let child_turn = env.prompt(child, CHILD_PROMPT).await.unwrap();
+    assert_eq!(child_turn.state, hya_api::v2::TurnState::Finished as i32);
 
     let (status, listed) = call(&env, reqwest::Method::GET, "/v2/bundle-apis", None).await;
     assert_eq!(status, 200);
@@ -925,24 +913,8 @@ apis:
     }));
 
     let usage_path = format!("/v2/sessions/{session}/bundles/{BUNDLE_SEGMENT}/usage");
-    let mut report = Value::Null;
-    for _ in 0..300 {
-        let (status, body) = call(&env, reqwest::Method::GET, &usage_path, None).await;
-        assert_eq!(status, 200, "{body}");
-        report = body;
-        let rows = report["sessions"].as_array().map_or(0, Vec::len);
-        let rounds = report["total"]["total"]["rounds"].as_u64().unwrap_or(0);
-        let calls = env.fake.requests().unwrap().len() as u64;
-        let child_done = env
-            .fake
-            .route_remaining("MARKER_APIS_CHILD")
-            .unwrap()
-            .is_some_and(|left| left == 0);
-        if rows == 2 && child_done && rounds == calls {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let (status, report) = call(&env, reqwest::Method::GET, &usage_path, None).await;
+    assert_eq!(status, 200, "{report}");
     let calls = env.fake.requests().unwrap().len() as u64;
     assert_eq!(report["scope"], "tree");
     let rows = report["sessions"].as_array().unwrap();
@@ -1089,14 +1061,14 @@ fn mini_agents_libraries() -> Vec<PathBuf> {
     .collect::<Vec<_>>();
     assert!(
         !libraries.is_empty(),
-        "hya-mini-agents-example cdylib not built; run `cargo build-hya -p hya-mini-agents-example`"
+        "hya-mini-agents-example cdylib not built; run `cargo build --locked -p hya-backend -p hya-mini-agents-example`"
     );
     libraries
 }
 
-/// Package `bundles/examples/mini-agents` with `library` as `runtime.library`.
+/// Package the test fixture with `library` as `runtime.library`.
 fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundles/examples/mini-agents");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini-agents");
     let src = dir.join("src");
     for sub in ["native", "tools", "tui"] {
         std::fs::create_dir_all(src.join(sub)).unwrap();
@@ -1161,7 +1133,7 @@ async fn example_mini_agents_replaces_builtin_task() {
     for (index, library) in mini_agents_libraries().into_iter().enumerate() {
         let package = pack_mini_agents(&tmp.path().join(index.to_string()), &library);
         let built = E2eEnvBuilder::new()
-            .bare(true)
+            .builtin_bundles(&["example/mini-agents"])
             .agent("hya-bare")
             .preinstall_bundle(package)
             .scripts(vec![
@@ -1186,7 +1158,7 @@ async fn example_mini_agents_replaces_builtin_task() {
     }
     let env = env.expect(
         "no hya-mini-agents-example cdylib matches this hya build; build both in one Cargo \
-         invocation (`cargo build-hya -p hya-mini-agents-example`)",
+         invocation (`cargo build --locked -p hya-backend -p hya-mini-agents-example`)",
     );
 
     let session = env.create_session().await.unwrap();
@@ -1248,7 +1220,7 @@ async fn example_mini_agents_works_with_code_mode_agent_call() {
     for (index, library) in mini_agents_libraries().into_iter().enumerate() {
         let package = pack_mini_agents(&tmp.path().join(index.to_string()), &library);
         let built = E2eEnvBuilder::new()
-            .bare(true)
+            .builtin_bundles(&["example/mini-agents"])
             .agent("hya-bare")
             .code_mode("with_tools")
             .preinstall_bundle(package)
@@ -1275,7 +1247,7 @@ async fn example_mini_agents_works_with_code_mode_agent_call() {
     }
     let env = env.expect(
         "no hya-mini-agents-example cdylib matches this hya build; build both in one Cargo \
-         invocation (`cargo build-hya -p hya-mini-agents-example`)",
+         invocation (`cargo build --locked -p hya-backend -p hya-mini-agents-example`)",
     );
 
     let session = env.create_session().await.unwrap();

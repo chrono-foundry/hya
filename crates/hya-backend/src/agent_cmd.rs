@@ -1,5 +1,5 @@
-//! `hya agent list`: the agent catalog of the enabled bundles, without
-//! composing a runtime.
+//! `hya agent list`: the agent catalog of the selected installed bundles,
+//! without composing a runtime.
 
 use std::io::Write as _;
 
@@ -16,27 +16,27 @@ pub(crate) enum AgentCommand {
     },
 }
 
-pub(crate) fn run(
+pub(crate) async fn run(
     command: AgentCommand,
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
 ) -> anyhow::Result<()> {
     match command {
-        AgentCommand::List { json } => list(bare, bundles, pure, json),
+        AgentCommand::List { json } => list(bare, bundles, pure, json).await,
     }
 }
 
-fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Result<()> {
-    let catalog =
-        hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection_for(bare, bundles)?)?;
-    let mut ordinary = catalog.selectable();
-    if pure {
-        ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
-    }
-    ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
-
+async fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Result<()> {
     if json {
+        let catalog =
+            hya_app::installed_agent_catalog(&hya_app::builtin_selection_for(bare, bundles)?, pure)
+                .await?;
+        let mut ordinary = catalog.selectable();
+        if pure {
+            ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+        }
+        ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
         let rows: Vec<serde_json::Value> = ordinary
             .iter()
             .map(|agent| {
@@ -55,7 +55,7 @@ fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Re
         return Ok(());
     }
 
-    let text = list_text(bare, bundles, pure)?;
+    let text = list_text(bare, bundles, pure).await?;
     let mut out = std::io::stdout().lock();
     if let Err(error) = out.write_all(text.as_bytes()) {
         if error.kind() == std::io::ErrorKind::BrokenPipe {
@@ -66,9 +66,13 @@ fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyhow::Re
     Ok(())
 }
 
-fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Result<String> {
+/// Render the catalog's selectable agents, one block each: `id (mode)` plus
+/// its origin, then the description when it has one. Private agents (such as
+/// the `hya-title` system agent) are excluded; so is anything from disk.
+async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Result<String> {
     let catalog =
-        hya_app::builtin_agent_catalog_for(&hya_app::builtin_selection_for(bare, bundles)?)?;
+        hya_app::installed_agent_catalog(&hya_app::builtin_selection_for(bare, bundles)?, pure)
+            .await?;
     let mut ordinary = catalog.selectable();
     if pure {
         ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
@@ -108,13 +112,40 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn list_shows_the_catalog_and_never_disk_agents() {
+    #[tokio::test]
+    async fn list_shows_the_catalog_and_never_disk_agents() {
         hya_bundle_tooling::install_source_preparer();
-        let text = list_text(false, None, false).unwrap();
+        // Disk agents must never appear: the listing is catalog-only.
+        let dir = std::env::temp_dir().join(format!("hya-agent-list-{}", std::process::id()));
+        let agents = dir.join(".claude/agents");
+        std::fs::create_dir_all(&agents).expect("create .claude/agents");
+        std::fs::write(
+            agents.join("tester.md"),
+            "---\nname: tester\ndescription: a probe agent\ncategory: quick\n---\nProbe body.\n",
+        )
+        .expect("write agent file");
+
+        let text = list_text(true, None, false)
+            .await
+            .expect("render agent list");
+        std::fs::remove_dir_all(&dir).ok();
         let names = listed_agent_names(&text);
-        assert!(names.iter().any(|name| name == "hya-main"), "{text}");
-        assert!(names.iter().any(|name| name == "hya-task"), "{text}");
-        assert!(!names.iter().any(|name| name == "hya-title"), "{text}");
+
+        assert!(
+            names.iter().any(|name| name == "hya-bare"),
+            "the built-in primary agent must list:\n{text}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "tester"),
+            "tracked disk agent must not appear:\n{text}"
+        );
+        assert!(
+            !text.contains("category: quick"),
+            "disk metadata must not surface:\n{text}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "hya-title"),
+            "the listing must exclude the system agent hya-title:\n{text}"
+        );
     }
 }

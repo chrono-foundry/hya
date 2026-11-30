@@ -15,7 +15,7 @@ use crate::interaction::InteractionPlane;
 use crate::permission::{Action, Invocation, Mode, PermissionPlane, Resource};
 use crate::skill::SkillPlane;
 
-pub use hya_tool_error::ToolError;
+pub use hya_proto::tool_error::ToolError;
 
 /// Canonical tool names permanently reserved for the `hya-core` kernel loop.
 ///
@@ -38,6 +38,7 @@ const PROTECTED_STANDARD_TOOL: &str = "read";
 #[doc(hidden)]
 pub const NATIVE_ABI_SOURCES: &[&[u8]] = &[
     include_bytes!("tool.rs"),
+    include_bytes!("rewrite.rs"),
     include_bytes!("agents.rs"),
     include_bytes!("handle/plane.rs"),
     include_bytes!("handle/router.rs"),
@@ -383,7 +384,8 @@ impl ToolOperation {
     }
 }
 
-const BUILTIN_DISPATCH_IDENTITY_DOMAIN_V1: &[u8] = b"hya.tool.builtin-dispatch/v1";
+const BUILTIN_DISPATCH_IDENTITY_DOMAIN_V1: &[u8] =
+    b"hya.tool.builtin-dispatch.version-independent/v1";
 
 /// Policy used when bounding a successful tool result before persistence.
 ///
@@ -420,7 +422,7 @@ pub enum Notices {
 ///
 /// Implementations must not assume a particular UI. They assert permissions on
 /// [`ToolCtx::permission`], use planes for side effects, and return JSON values
-/// the engine will optionally pass through [`crate::cap_tool_output`].
+/// the engine bounds according to [`Tool::result_policy`].
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Canonical tool name as registered and advertised to the model.
@@ -1085,7 +1087,6 @@ fn maps_match(left: &HashMap<String, ResolvedTool>, right: &HashMap<String, Reso
 fn builtin_dispatch_identity(canonical: &str) -> Option<[u8; 32]> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(BUILTIN_DISPATCH_IDENTITY_DOMAIN_V1);
-    append_length_prefixed(&mut bytes, hya_version::BACKEND_VERSION.as_bytes())?;
     append_length_prefixed(&mut bytes, canonical.as_bytes())?;
     Some(Sha256::digest(bytes).into())
 }

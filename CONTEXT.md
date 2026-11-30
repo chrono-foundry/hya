@@ -140,7 +140,7 @@ builds or `<prefix>/bundles/hya-*.hyabundle` in installed layouts, through the
 same Native ABI v2 and `@hya/tui-sdk` v2 path as an installed bundle. No core
 code branches on its id except the reads of `hya/core-skills` and
 `hya/core-commands`, left to a follow-up (ADR-0040).
-`bundles/examples/mini-agents` shows the point: built
+`example/mini-agents` shows the point: built
 against `hya-runtime-abi` and `@hya/tui-sdk` alone, it replaces
 `hya/multi-agent`'s `task` under `--bare`.
 

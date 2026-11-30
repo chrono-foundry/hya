@@ -14,6 +14,10 @@
 mod bash;
 mod edit;
 mod grep;
+mod literal_span;
+mod media;
+#[cfg(unix)]
+pub mod process_group;
 mod read;
 pub(super) mod rewrite;
 mod skill;

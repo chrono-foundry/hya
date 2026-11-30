@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::fixture_catalogs;
+
 use std::sync::Arc;
 
 use hya_api::v2 as pb;
@@ -21,8 +23,7 @@ async fn serve() -> String {
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(Vec::new()))));
     let tools = Arc::new(hya_tool::ToolRegistry::default());
     // `hya/core-agents` provides the default `hya-main` agent.
-    let core_agents =
-        hya_bundle::first_party_bundle("hya/core-agents").expect("first-party hya/core-agents");
+    let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let catalog = BundleCatalog::from_prepared(core_agents.bundles()).expect("catalog");
     let catalog = hya_engine::AgentCatalog::new(Arc::new(catalog)).expect("agent catalog");
     let runtime = Arc::new(RuntimeRegistry::from_snapshot(

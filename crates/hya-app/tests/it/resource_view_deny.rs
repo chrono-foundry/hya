@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use hya_app::bundle_registry::{BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy};
-use hya_bundle::{BuiltinBundleSelection, BundleError, BundleSource, SourceFile};
+use hya_bundle::{BundleError, BundleSource, SourceFile};
 use hya_bundle_prepare::prepare_package;
 use hya_engine::{RuntimeCatalogRefresh, RuntimeRegistry};
 use hya_proto::SessionId;
@@ -43,15 +43,9 @@ async fn install(registry: &BundleRegistry, id: &str, manifest: &str, files: &[&
 #[tokio::test]
 async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
     hya_bundle_prepare::install_source_preparer();
-    // `hya/multi-agent`'s roster without `hya/coding-extras` (`apply_patch`)
-    // and with no tool library loaded: only the standard tools register.
-    let selection = BuiltinBundleSelection {
-        enable: vec!["hya/multi-agent".to_owned(), "hya/core-agents".to_owned()],
-        ..BuiltinBundleSelection::bare()
-    };
     let runtime = RuntimeRegistry::new(
         hya_app::bare_tool_registry(),
-        hya_app::builtin_agent_catalog_for(&selection).unwrap(),
+        hya_app::builtin_agent_catalog().unwrap(),
     );
     let registry_path = temp_path("registry.db");
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
@@ -72,13 +66,12 @@ async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
     install(
         &registry,
         "acme/deny-agents",
-        "schema_version: 2\nkind: Bundle\nidentity: { id: acme/deny-agents, version: 1.0.0, publisher: acme }\nagents:\n  - { id: denies-installed, role: main, resource_view: { deny: [harness:tool/acme_lint] } }\n  - { id: denies-first-party, role: main, resource_view: { deny: [harness:tool/apply_patch] } }\n  - { id: denies-unknown, role: main, resource_view: { deny: [harness:tool/never_installed] } }\n",
+        "schema_version: 2\nkind: Bundle\nidentity: { id: acme/deny-agents, version: 1.0.0, publisher: acme }\nagents:\n  - { id: denies-installed, role: main, resource_view: { deny: [harness:tool/acme_lint] } }\n  - { id: denies-unknown, role: main, resource_view: { deny: [harness:tool/never_installed] } }\n",
         &[],
         0x52,
     )
     .await;
-    let refresh = hya_app::InstalledBundleRefresh::new(registry_path.clone())
-        .with_builtin_selection(selection);
+    let refresh = hya_app::InstalledBundleRefresh::new(registry_path.clone());
     RuntimeCatalogRefresh::refresh_if_changed(&refresh, &runtime)
         .await
         .unwrap();
@@ -86,10 +79,6 @@ async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
     std::fs::create_dir_all(&workdir).unwrap();
     let binding = runtime.bind_turn(&workdir).unwrap();
 
-    // A first-party tool whose bundle is disabled (`hya-scout` denies
-    // `apply_patch`, `task`, and `archive`, none of which registers here).
-    binding.agent_resource_policy("hya-scout").unwrap();
-    binding.agent_resource_policy("denies-first-party").unwrap();
     // A tool of an installed bundle that is disabled.
     binding.agent_resource_policy("denies-installed").unwrap();
     // A name no known bundle declares.

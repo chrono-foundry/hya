@@ -2,9 +2,19 @@
 
 You can install Hya with a single command on **Linux** (`x86_64` or `ARM64`) and **macOS** (Apple silicon `M1`/`M2`/`M3`/`M4`). On **Windows**, Hya runs inside WSL 2 (Ubuntu or Debian).
 
-The installer downloads everything you need in one bundle: the `hya` command, built-in tools and skills, the terminal UI, the browser WebUI, and a bundled copy of Bun. You do not need to install Rust, Node, or Bun yourself.
+The installer verifies and installs the Hya core (`hya-bare`, shipped as `bin/hya`), migration CLI, terminal UI, browser WebUI, and Bun from a release archive. It then installs the official `default` distribution profile so the standard tools, skills, and model providers are available. Hya verifies official registry packages with Sigstore. You can install without a local Rust, Node, or Bun installation.
 
 ---
+
+## Upgrading from `0.52.0` or earlier
+
+To upgrade to `0.52.2`, run the updated installer once. This release moves
+built-in bundles out of the release archive. The installer installs
+`hya-bare` and then installs the `default` bundle profile from the registry.
+
+```sh
+curl -fsSL https://hya.ed-aisys.com/install.sh | sh
+```
 
 ## Install on Linux or macOS
 
@@ -29,6 +39,66 @@ hya --version
 ```
 
 > **Note on Linux:** Prebuilt releases need standard Linux (`glibc`, used by Ubuntu, Debian, Fedora, Arch, etc.). Alpine Linux (`musl`) and Intel Macs are not supported as prebuilt downloads—build from source there instead.
+
+### Choose a bundle profile
+
+```sh
+curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --profile minimal
+curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --bare
+```
+
+| Distribution profile | Bundles installed from the registry |
+|---|---|
+| `default` | All 21 first-party bundles |
+| `minimal` | TUI and presets, providers, Hashline, coding extras, and workspace files |
+| `providers` | Anthropic, Google, OpenAI, and Grok providers |
+| `tui` | Basic TUI components and the agents, skills, and commands presets |
+
+The registry's distribution profile, such as `/v1/profiles/default.json`, names the bundles to install. The installer populates the registry. Use `hya bundle enable`, `hya bundle disable`, or `bundles.builtin` in `config.yaml` to choose which installed bundles run.
+
+If installing a profile fails, the verified core remains in place. Run the retry command printed by the installer once the registry is reachable. Use `--force` if you rerun the installer for a core version that is already installed.
+
+### Install from an offline mirror
+
+On a connected machine, export the profile for the destination's target and native ABI. The example assumes the connected machine runs the same Hya release as the destination.
+
+```sh
+hya bundle mirror --profile default --target x86_64-unknown-linux-gnu --out ./bundle-mirror
+```
+
+Copy the bundle mirror, installer, and release archive with its `SHA256SUMS` to the offline machine. The release mirror serves the same `download/v<version>/` layout as GitHub. Set `HYA_VERSION` to the release staged in the mirror, then run:
+
+```sh
+HYA_RELEASES_URL=file:///mnt/releases \
+  sh ./hya-install.sh --version "$HYA_VERSION" --registry file:///mnt/bundle-mirror
+```
+
+You can also set `HYA_REGISTRY_URL=file:///mnt/bundle-mirror`. For a legacy core release whose CLI predates registry profiles, use `HYA_INSTALL_SKIP_PROFILE=1` to install its packaged bundles.
+
+### Installer options
+
+Command-line flags take precedence over the corresponding environment values. An explicit `--profile` overrides `HYA_BARE=1`. The `--bare` and `--profile` flags are mutually exclusive. Value flags accept either `--flag VALUE` or `--flag=VALUE`.
+
+| Flag | Environment | Value and behavior |
+|---|---|---|
+| `--version VERSION` | `HYA_VERSION` | Release version, with optional leading `v`. Defaults to latest stable. |
+| `--prefix DIR` | `HYA_INSTALL_DIR` | Install prefix. Defaults to `$HOME/.local`. |
+| `--profile NAME` | `HYA_PROFILE` | Registry distribution profile name. Defaults to `default`. |
+| `--bare` | `HYA_BARE` | Set the variable to `1` or pass the flag to install only core and its runtimes. |
+| `--registry URL` | `HYA_REGISTRY_URL` | Registry URL, including an absolute `file://` URL for an offline mirror. Defaults to the Hya CLI's registry selection. |
+| `--force` | — | Reinstall an already installed version and run the selected profile bootstrap unless skipped. |
+| `-h`, `--help` | — | Print the installer help. |
+| — | `HYA_INSTALL_SKIP_PROFILE` | Set to `1` to skip registry bootstrap. `hya update` uses this to manage bundle synchronization itself. |
+| — | `HYA_REPO` | GitHub release repository as `owner/repo`. Defaults to `chrono-foundry/hya`. |
+| — | `HYA_RELEASES_URL` | Release base URL with `latest/download/SHA256SUMS` and `download/v<version>/` assets. Defaults to the selected repository's GitHub releases URL. |
+| — | `HYA_TARGET` | Override the detected release target with a Rust target triple. |
+| — | `TMPDIR` | Temporary download directory. Defaults to `/tmp`. |
+
+Registry maintainers can generate the four profile documents with
+`cargo run -p xtask -- generate-profiles --out ./v1/profiles`. Each `<name>.json`
+contains integer `schema_version` (currently `1`), string fields `name`,
+`version` (currently `1.0.0`) and `description`, and a `bundles` array of
+qualified bundle ID strings.
 
 ---
 
@@ -82,7 +152,22 @@ Whenever a new release comes out, run:
 hya update
 ```
 
-`hya update` checks the download's SHA-256 checksum before swapping any files. If anything goes wrong during the update, it rolls back automatically so you are never left with a broken install. If Hya's background server is already running, `hya update` restarts it cleanly and reconnects your open chats.
+`hya update` stages the checksummed release inside the prefix, checks the
+backend and frontend versions, then probes the staged backend's native ABI.
+On an ABI change, it verifies and stages replacements for installed native
+bundles before swapping the live files. Use `hya update --registry NAME_OR_URL`
+to select a registry and `--from-source` to permit pinned source builds
+where a local-trust replacement is allowed. If bundle commit or daemon
+restart fails, Hya restores the previous release and any replaced registry
+rows. Restoring rows advances the registry generation so running clients
+can detect the change.
+
+If you are updating from a release with bundles under its installation
+prefix, add the official profile to the user registry once:
+
+```sh
+hya bundle install --profile default -y
+```
 
 ### Pin a specific version or install location
 
@@ -93,8 +178,9 @@ hya update --version v0.47.0
 # Reinstall the current version from scratch
 hya update --force
 
-# Install straight into a custom folder from the web installer
-curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version v0.47.0 --prefix /opt/hya
+# Install a legacy release with its packaged bundles in a custom folder
+curl -fsSL https://hya.ed-aisys.com/install.sh |
+  HYA_INSTALL_SKIP_PROFILE=1 sh -s -- --version v0.47.0 --prefix /opt/hya
 ```
 
 ---
@@ -114,6 +200,7 @@ Clone the repository and run the source installer:
 git clone https://github.com/chrono-foundry/hya.git
 cd hya
 ./install.sh --prefix "$HOME/.local"
+"$HOME/.local/bin/hya" bundle install --profile default -y
 ```
 
 ---
@@ -129,4 +216,4 @@ rm -rf ~/.local/lib/hya
 rm -f  ~/.local/bundles/hya-*.hyabundle
 ```
 
-Your chat history (`~/.local/state/hya`) and settings (`~/.config/hya`) stay untouched in case you reinstall later. Delete those two folders too if you want everything gone.
+The commands leave your chat history (`~/.local/state/hya`), settings (`~/.config/hya`), and registry-installed bundles (`~/.local/share/hya/bundles` by default) available for a future install.

@@ -5,30 +5,8 @@ fail-fast = false
 slow-timeout = { period = "5s", terminate-after = 4 }
 status-level = "pass"
 final-status-level = "flaky"
-# Include the seventeen lockstep first-party native bundle cdylibs in a fixed
-# Cargo 1.100 build-unit layout (`debug/build/<pkg>/ci-archive/out/`) plus
-# the installable `cli-driver-example` bundle and the `hya-tool-loader` cdylib
-# example fixtures so both `NEXTEST_BIN_EXE_hya` and archived test binaries can
-# dlopen them on zero-compile runners without packing intermediate rlib/rmeta
-# files.
+# Include only local fixture libraries in archives.
 archive.include = [
-  { path = "debug/build/hya-hashline/ci-archive/out/libhya_hashline.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-coding-extras/ci-archive/out/libhya_coding_extras.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-multi-agent/ci-archive/out/libhya_multi_agent.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-agent-channels/ci-archive/out/libhya_agent_channels.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-network/ci-archive/out/libhya_network.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-compaction/ci-archive/out/libhya_compaction.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-plan/ci-archive/out/libhya_plan.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-goal/ci-archive/out/libhya_goal.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-loop/ci-archive/out/libhya_loop.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-workflow/ci-archive/out/libhya_workflow.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-workspace-files/ci-archive/out/libhya_workspace_files.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-session-title/ci-archive/out/libhya_session_title.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-provider-anthropic/ci-archive/out/libhya_provider_anthropic.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-provider-google/ci-archive/out/libhya_provider_google.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-provider-openai/ci-archive/out/libhya_provider_openai.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-provider-grok/ci-archive/out/libhya_provider_grok.so", relative-to = "target", on-missing = "error" },
-  { path = "debug/build/hya-direct-shell/ci-archive/out/libhya_direct_shell.so", relative-to = "target", on-missing = "error" },
   { path = "debug/build/hya-cli-driver-example/ci-archive/out/libhya_cli_driver_example.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libtest_v2_bundle.so", relative-to = "target", on-missing = "error" },
   { path = "debug/examples/libwrong_abi_v2_bundle.so", relative-to = "target", on-missing = "error" },

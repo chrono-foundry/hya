@@ -197,7 +197,7 @@ fn change_target(directory: &str, project: bool) -> Result<Option<PathBuf>, V2Er
     Ok(Some(project_bundles_dir(Path::new(directory))))
 }
 
-/// `ListBundles`: inventory first-party, installed, and one directory's bundles.
+/// `ListBundles`: inventory installed and project bundles.
 async fn list_bundles(
     State(st): State<ServerState>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -310,7 +310,6 @@ async fn list_tui_extensions(
     let request: pb::ListTuiExtensionsRequest = super::query_request(&[], &query)?;
     let place = catalog_scope(&st, &request.directory).await?;
     let binding = place.bind(&st).await?;
-    let project = binding.project_bundle_dirs();
     let extensions = binding
         .bundle_catalog()
         .bundles()
@@ -344,8 +343,7 @@ async fn list_tui_extensions(
                 sdk: tui.sdk.clone(),
                 permissions: tui.permissions.clone(),
                 files,
-                first_party: hya_bundle::FIRST_PARTY_BUNDLES.contains(&identity.id.as_str())
-                    && !project.contains_key(&identity.id),
+                first_party: binding.bundle_catalog().is_official(&identity.id),
                 cached,
             })
         })

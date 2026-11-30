@@ -66,7 +66,7 @@ impl Default for E2eEnvBuilder {
             routes: Vec::new(),
             bare: false,
             yolo: true,
-            agent: "hya-main".into(),
+            agent: "hya-bare".into(),
             binary: None,
             permission_model: "allow".into(),
             code_mode: None,
@@ -85,7 +85,7 @@ impl Default for E2eEnvBuilder {
 }
 
 impl E2eEnvBuilder {
-    /// Empty builder with YOLO on, `allow` permissions, and agent `hya-main`.
+    /// Empty builder with YOLO on, `allow` permissions, and agent `hya-bare`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -444,12 +444,26 @@ impl E2eEnv {
 
     /// Create a session with an explicit agent name (still uses env model/workdir).
     pub async fn create_session_with_agent(&self, agent: &str) -> Result<SessionId, E2eError> {
+        self.create_session_for(agent, String::new()).await
+    }
+
+    /// Create a child session through the public session API.
+    pub async fn create_child_session(
+        &self,
+        parent: SessionId,
+        agent: &str,
+    ) -> Result<SessionId, E2eError> {
+        self.create_session_for(agent, parent.to_string()).await
+    }
+
+    async fn create_session_for(&self, agent: &str, parent: String) -> Result<SessionId, E2eError> {
         let resp = self
             .client
             .create_session(&pb::CreateSessionRequest {
                 agent: agent.to_string(),
                 model: self.model.clone(),
                 workdir: Some(self.backend.workdir_str()),
+                parent,
                 ..Default::default()
             })
             .await?;

@@ -8,9 +8,9 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hya_app::bundle_registry::BundleInstallCandidate;
-use hya_bundle::{Bundle, BundleCatalog};
-use hya_server::{BUNDLE_IMMUTABLE, BundleControlError};
+use hya_app::bundle_registry::{BundleInstallCandidate, BundleInstallProvenance};
+use hya_bundle::Bundle;
+use hya_server::BundleControlError;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::{failure, invalid};
@@ -71,46 +71,14 @@ pub fn inspect_package(package: &Path) -> Result<PublicPackageInspection, Bundle
 }
 
 /// Inspect a package for install: a public package with exactly one bundle
-/// that neither overrides an immutable trusted preset nor breaks the
-/// first-party catalog.
+/// from a `.hyabundle` file.
 ///
 /// # Errors
 /// Any of those checks fails.
 pub fn inspect_installable(package: &Path) -> Result<PublicPackageInspection, BundleControlError> {
     crate::install_source_preparer();
     validate_package_path(package)?;
-    let public = inspect_package(package)?;
-    let [incoming] = public.prepared.bundles() else {
-        return Err(invalid("a public package must contain exactly one bundle"));
-    };
-    let presets = hya_app::trusted_preset_inventory().map_err(failure)?;
-    if let Some(preset) = presets
-        .iter()
-        .find(|preset| preset.id == incoming.identity().id)
-    {
-        return Err(BundleControlError::new(
-            BUNDLE_IMMUTABLE,
-            format!(
-                "immutable trusted preset `{}` cannot be installed or overridden",
-                preset.id
-            ),
-        ));
-    }
-    let mut first_party = hya_app::first_party_catalogs().map_err(failure)?;
-    first_party.retain(|catalog| {
-        catalog.bundles().first().is_none_or(|bundle| {
-            bundle.identity().id != incoming.identity().id
-                && bundle.namespace() != incoming.namespace()
-        })
-    });
-    let mut catalogs = first_party.iter().collect::<Vec<_>>();
-    catalogs.push(&public.prepared);
-    BundleCatalog::from_verified_catalogs(&catalogs).map_err(|error| {
-        invalid(format!(
-            "validate package against the immutable first-party catalog: {error}"
-        ))
-    })?;
-    Ok(public)
+    inspect_package(package)
 }
 
 /// What a package's declared self-check did.
@@ -325,6 +293,34 @@ pub async fn run_check(root: &Path, bundle: &Bundle) -> Result<SelfCheck, Bundle
 #[must_use]
 pub fn reserved_agent_ids() -> Vec<&'static str> {
     vec![hya_engine::BARE_AGENT_ID]
+}
+
+/// Verify a detached Sigstore proof against the exact archive that was inspected.
+pub fn verify_install_provenance(
+    package: &Path,
+    sidecar: &Path,
+    public: &PublicPackageInspection,
+) -> anyhow::Result<BundleInstallProvenance> {
+    use anyhow::Context as _;
+    use std::io::Read as _;
+
+    // The original path may have changed since staging. The staged digest
+    // binds this bounded read to the bytes that passed package inspection.
+    let mut archive = Vec::new();
+    std::fs::File::open(package)
+        .with_context(|| format!("open signed archive {}", package.display()))?
+        .take(hya_bundle::PUBLIC_PACKAGE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut archive)
+        .with_context(|| format!("read signed archive {}", package.display()))?;
+    let signature = std::fs::read_to_string(sidecar)
+        .with_context(|| format!("read Sigstore bundle {}", sidecar.display()))?;
+    let proof = BundleInstallProvenance::verify(archive, signature)
+        .with_context(|| format!("verify Sigstore bundle {}", sidecar.display()))?;
+    anyhow::ensure!(
+        proof.archive_sha256() == public.source_digest,
+        "signed archive changed after inspection"
+    );
+    Ok(proof)
 }
 
 /// The registry candidate of an inspected package.

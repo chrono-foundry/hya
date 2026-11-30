@@ -81,37 +81,6 @@ fn public_writer_round_trips_agent_and_asset_packages_deterministically() {
 }
 
 #[test]
-fn every_extra_bundle_packages_deterministically() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundles/extra");
-    let mut dirs: Vec<_> = fs::read_dir(&root)
-        .expect("read bundles/extra")
-        .map(|entry| entry.expect("read dir entry").path())
-        .filter(|path| path.is_dir())
-        .collect();
-    dirs.sort();
-    assert!(
-        !dirs.is_empty(),
-        "expected bundles/extra/* source directories"
-    );
-    for dir in &dirs {
-        let source = BundleSource::read_directory(dir).expect("read extra bundle");
-        let first = write_public_package(&source)
-            .unwrap_or_else(|error| panic!("package {}: {error}", dir.display()));
-        assert!(
-            first == write_public_package(&source).expect("repackage"),
-            "{}",
-            dir.display()
-        );
-        assert_eq!(
-            inspect_public_package(&first).expect("inspect").digest(),
-            prepare_package(source).expect("prepare").digest(),
-            "{}",
-            dir.display()
-        );
-    }
-}
-
-#[test]
 fn e2e_schema_demo_fixture_matches_the_production_package_bytes() {
     let source = BundleSource::new(
         "schema-demo",

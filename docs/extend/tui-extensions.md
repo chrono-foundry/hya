@@ -379,9 +379,9 @@ export type HostCommand =
 
 Commands carrying a `token` deliver their outcome back to the originating surface or slash command via `tui/command_result` (`{ token, ok, value?, error? }`).
 
-## 4. First-Party Built-in TUI Extensions (`bundles/builtin/`)
+## 4. Official TUI Extensions
 
-Under the v2 modular architecture ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), five first-party bundles ship `@hya/tui-sdk` v2 extensions (`api_version: 2`). Hybrid `native` + `tui` bundles package both their compiled ABI v2 dynamic library and their `tui/*.ts` assets inside one `.hyabundle` archive; `GET /v2/tui-extensions` serves only the non-binary TUI assets.
+The official `default` registry profile includes five bundles with `@hya/tui-sdk` v2 extensions (`api_version: 2`). Hybrid `native` + `tui` bundles carry their compiled ABI v2 dynamic library and `tui/*.ts` assets in one `.hyabundle` archive. `GET /v2/tui-extensions` serves the TUI assets. See the [registry protocol](registry-protocol.md) for installation.
 
 | Bundle | Runtime | Contributed Surfaces & Commands | Required Permissions |
 | --- | --- | --- | --- |

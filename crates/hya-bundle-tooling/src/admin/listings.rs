@@ -12,10 +12,7 @@ use hya_server::{
 
 use super::changes::{InstallTarget, install, remove, set_enabled};
 use super::check::{inspect_installable, run_self_check};
-use super::{
-    SCOPE_FIRST_PARTY, SCOPE_PROJECT, SCOPE_USER, existing_registry, failure, open_registry,
-    store_error,
-};
+use super::{SCOPE_PROJECT, SCOPE_USER, existing_registry, failure, open_registry, store_error};
 
 /// What one prepared bundle contributes.
 fn components(prepared: &PreparedCatalog, bundle: &Bundle) -> BundleListingComponents {
@@ -70,7 +67,7 @@ fn listing(
         kind: bundle.kind().as_str().to_string(),
         state: state.to_string(),
         enabled,
-        removable: scope != SCOPE_FIRST_PARTY,
+        removable: true,
         description: String::new(),
         prepared_digest: bundle.digest().to_string(),
         error: String::new(),
@@ -78,13 +75,12 @@ fn listing(
     }
 }
 
-/// The administrative inventory of trusted and first-party bundles, the user
-/// registry, and the contents of one optional `project_dir` (`.hya/bundles`).
+/// The administrative inventory of the user registry and one optional `project_dir` (`.hya/bundles`).
 /// States and shadowing are computed from these rows. The published catalog
 /// can include other Project roots or retained generations. Sorted by id then scope.
 ///
 /// # Errors
-/// The registry or the shipped bundles cannot be read.
+/// The registry cannot be read.
 pub async fn listings(
     project_dir: Option<&Path>,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
@@ -96,7 +92,7 @@ pub async fn listings(
 /// example `--bare`).
 ///
 /// # Errors
-/// The registry or the selected shipped bundles cannot be read.
+/// The registry cannot be read.
 pub async fn listings_for(
     project_dir: Option<&Path>,
     selection: &hya_bundle::BuiltinBundleSelection,
@@ -140,7 +136,7 @@ pub async fn listings_for(
             }
         };
         let id = bundle.bundle_id().to_string();
-        let enabled = !disabled.contains(&id);
+        let enabled = !selection.is_bare() && !disabled.contains(&id);
         if enabled {
             higher_ids.insert(id);
             higher_namespaces.insert(bundle.bundle().namespace().to_string());
@@ -169,7 +165,8 @@ pub async fn listings_for(
     for loaded in &installed {
         let record = &loaded.record;
         let bundle = &loaded.prepared.bundles()[0];
-        let enabled = !disabled.contains(&record.bundle_id);
+        let enabled =
+            selection.is_enabled(&record.bundle_id) && !disabled.contains(&record.bundle_id);
         let shadowed = higher_ids.contains(&record.bundle_id)
             || higher_namespaces.contains(bundle.namespace());
         let state = match (enabled, shadowed) {
@@ -184,54 +181,6 @@ pub async fn listings_for(
             state,
             enabled,
         ));
-    }
-    for loaded in &installed {
-        if !disabled.contains(&loaded.record.bundle_id) {
-            higher_ids.insert(loaded.record.bundle_id.clone());
-            higher_namespaces.insert(loaded.prepared.bundles()[0].namespace().to_string());
-        }
-    }
-    let catalogs = hya_app::first_party_catalogs_for(selection).map_err(failure)?;
-    let catalog_ids: BTreeSet<&str> = catalogs
-        .iter()
-        .flat_map(PreparedCatalog::bundles)
-        .map(|bundle| bundle.identity().id.as_str())
-        .collect();
-    // A preset the catalog rows below list (with shadowing) gets no second row.
-    for preset in hya_app::trusted_preset_inventory_for(selection).map_err(failure)? {
-        if catalog_ids.contains(preset.id.as_str()) {
-            continue;
-        }
-        rows.push(BundleListing {
-            id: preset.id.clone(),
-            version: preset.version.clone(),
-            scope: SCOPE_FIRST_PARTY.to_string(),
-            kind: preset.kind.clone(),
-            state: "active".to_string(),
-            enabled: true,
-            removable: false,
-            prepared_digest: preset.digest.clone(),
-            components: BundleListingComponents {
-                agents: preset.agent_ids.clone(),
-                tools: preset.resource_ids.clone(),
-                ..BundleListingComponents::default()
-            },
-            ..BundleListing::default()
-        });
-    }
-    for catalog in &catalogs {
-        let [bundle] = catalog.bundles() else {
-            continue;
-        };
-        let enabled = !disabled.contains(&bundle.identity().id);
-        let shadowed = higher_ids.contains(&bundle.identity().id)
-            || higher_namespaces.contains(bundle.namespace());
-        // A first-party bundle an installed or project bundle replaces is not listed.
-        if enabled && shadowed {
-            continue;
-        }
-        let state = if enabled { "active" } else { "disabled" };
-        rows.push(listing(catalog, bundle, SCOPE_FIRST_PARTY, state, enabled));
     }
     let rank = |scope: &str| match scope {
         SCOPE_PROJECT => 0,

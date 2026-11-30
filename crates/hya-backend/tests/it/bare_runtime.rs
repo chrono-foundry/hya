@@ -1,6 +1,6 @@
 //! Integration tests for unified global `--bare` runtime across `exec`, `serve`,
 //! daemon lifecycle, `--bare --pure`, and zero-bundle bootability when
-//! `bundles/builtin/` is completely absent (`HYA_FIRST_PARTY_SOURCE_ROOT` empty).
+//! the install contains only the Hya core.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -93,12 +93,6 @@ impl RecordingProvider {
     }
 }
 
-fn setup_empty_builtin_root(scratch: &Scratch) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let empty_bundles = scratch.0.join("empty-first-party");
-    fs::create_dir_all(&empty_bundles)?;
-    Ok(empty_bundles)
-}
-
 fn write_fake_provider_config(
     scratch: &Scratch,
     base_url: &str,
@@ -170,7 +164,6 @@ fn system_prompt_text(request: &Value) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surface() -> TestResult {
     let scratch = Scratch::new("hya-bare-exec")?;
-    let empty_bundles = setup_empty_builtin_root(&scratch)?;
     let work = scratch.0.join("work");
     write_workspace_context(&work, "BARE_AGENTS_MD_MARKER", "bare-local-skill")?;
 
@@ -179,7 +172,6 @@ async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surfa
 
     let mut cmd = scratch.hya();
     cmd.current_dir(&work)
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
         .args(["--bare", "--yolo", "exec", "--json", "hello bare"]);
     let output = run_bounded(&mut cmd, Duration::from_secs(30))?;
     assert_success("hya --bare exec --json", &output);
@@ -190,7 +182,6 @@ async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surfa
     let mut after_cmd = scratch.hya();
     after_cmd
         .current_dir(&work)
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
         .args(["--yolo", "exec", "--bare", "hello bare after"]);
     let after_out = run_bounded(&mut after_cmd, Duration::from_secs(30))?;
     assert_success("hya exec --bare", &after_out);
@@ -230,19 +221,11 @@ async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surfa
     }
 
     // Bare non-TTY banner and `hya --bare agent list` also work with zero builtin bundles.
-    let banner = scratch
-        .hya()
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
-        .arg("--bare")
-        .output()?;
+    let banner = scratch.hya().arg("--bare").output()?;
     assert_success("hya --bare banner", &banner);
     assert!(String::from_utf8(banner.stdout)?.contains("a multi-agent coding agent"));
 
-    let agents = scratch
-        .hya()
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
-        .args(["--bare", "agent", "list"])
-        .output()?;
+    let agents = scratch.hya().args(["--bare", "agent", "list"]).output()?;
     assert_success("hya --bare agent list", &agents);
     let agents_out = String::from_utf8(agents.stdout)?;
     assert!(agents_out.contains("hya-bare"), "{agents_out}");
@@ -254,7 +237,6 @@ async fn exec_bare_boots_without_builtin_bundles_and_exposes_standard_bare_surfa
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_bare_pure_skips_external_context_and_skills_without_builtin_bundles() -> TestResult {
     let scratch = Scratch::new("hya-bare-pure-exec")?;
-    let empty_bundles = setup_empty_builtin_root(&scratch)?;
     let work = scratch.0.join("work");
     write_workspace_context(&work, "PURE_MUST_NOT_SEE_AGENTS", "pure-hidden-skill")?;
 
@@ -263,7 +245,6 @@ async fn exec_bare_pure_skips_external_context_and_skills_without_builtin_bundle
 
     let mut cmd = scratch.hya();
     cmd.current_dir(&work)
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
         .args(["exec", "--bare", "--pure", "--yolo", "benchmark turn"]);
     let output = run_bounded(&mut cmd, Duration::from_secs(30))?;
     assert_success("hya exec --bare --pure", &output);
@@ -293,7 +274,6 @@ async fn exec_bare_pure_skips_external_context_and_skills_without_builtin_bundle
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let scratch = Scratch::new("hya-bare-serve")?;
-    let empty_bundles = setup_empty_builtin_root(&scratch)?;
     let work = scratch.0.join("work");
     fs::create_dir_all(&work)?;
     let db = scratch.0.join("bare-serve.db");
@@ -303,7 +283,6 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let mut serve_cmd = scratch.hya();
     serve_cmd
         .current_dir(&work)
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
         .args(["server", "run", "--bare", "--bind", "127.0.0.1:0", "--db"])
         .arg(&db);
     let disc = PathBuf::from(format!("{}.server.json", db.display()));
@@ -448,7 +427,6 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     // `exec --bare` cannot route onto an already-running server holding `--db` (exit 75).
     let blocked = scratch
         .hya()
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
         .arg("--db")
         .arg(&db)
         .args(["exec", "--bare", "cannot route"])
@@ -469,7 +447,6 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let mut daemons = Daemons(Vec::new());
     let started = scratch
         .hya()
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
         .args(["server", "start", "--bare", "--json", "--db"])
         .arg(&daemon_db)
         .output()?;
@@ -496,7 +473,6 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
 
     let stopped = scratch
         .hya()
-        .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
         .args(["server", "stop", "--db"])
         .arg(&daemon_db)
         .output()?;

@@ -18,7 +18,7 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BundlesConfig {
-    /// Built-in first-party bundle profile and selective enable/disable lists.
+    /// Installed bundle profile and selective enable/disable lists.
     pub builtin: BuiltinBundleSelection,
     /// Inline config tables, keyed by canonical bundle identity.
     #[serde(flatten)]
@@ -272,9 +272,9 @@ pub fn configured_code_mode() -> CodeMode {
         .unwrap_or_default()
 }
 
-/// Built-in first-party bundle selection from the active `config.toml`,
-/// after applying the active profile. Defaults to [`BuiltinBundleSelection::full`]
-/// when neither layer selects built-ins.
+/// Installed bundle selection from the active `config.toml`, after applying
+/// the active profile. Defaults to [`BuiltinBundleSelection::full`] when
+/// neither layer selects bundles.
 ///
 /// # Errors
 /// Returns an error when an existing `config.toml` cannot be read or fails

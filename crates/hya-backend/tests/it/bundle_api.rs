@@ -51,8 +51,8 @@ impl Api {
             .await?;
         Ok(body["bundles"]
             .as_array()
-            .ok_or("no bundles")?
-            .iter()
+            .into_iter()
+            .flatten()
             .find(|r| r["id"] == id && r["scope"] == scope)
             .cloned())
     }
@@ -104,11 +104,6 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
     let pkg = root.join("tui-panel.hyabundle");
     std::fs::write(&pkg, hya_bundle_tooling::write_public_package(&src)?)?;
 
-    let basic = api
-        .row("", "hya/basic-tui-components", "first_party")
-        .await?
-        .ok_or("first-party")?;
-    assert!(basic["removable"] != true && basic["components"]["tui"] == true);
     assert_eq!(
         api.status(
             "/v2/bundles:install",
@@ -147,19 +142,6 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
     );
     assert!(api.has_tui_ext(BUNDLE).await?);
 
-    assert_eq!(
-        api.status(
-            "/v2/bundles:set-enabled",
-            json!({"bundleId": "hya/core-agents", "enabled": false})
-        )
-        .await?,
-        409
-    );
-    assert_eq!(
-        api.status("/v2/bundles:uninstall", json!({"bundleId": "hya/goal"}))
-            .await?,
-        409
-    );
     assert_eq!(
         api.status("/v2/bundles:uninstall", json!({"bundleId": BUNDLE}))
             .await?,

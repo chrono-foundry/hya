@@ -47,8 +47,8 @@ exempt = [
 # is in exactly one group, and every mapped directory must exist on disk.
 # `cargo run -p xtask -- ring-report` sizes them.
 [rings]
-r0 = ["crates/hya-proto", "crates/hya-context", "crates/hya-tool-error", "crates/hya-version", "crates/hya-paths", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core"]
-r1 = ["crates/hya-runtime-abi", "crates/hya-tool-loader", "crates/hya-bundle", "crates/hya-engine", "crates/hya-mcp", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-child-io", "packages/hya-code-mode"]
+r0 = ["crates/hya-proto", "crates/hya-version", "crates/hya-paths", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core"]
+r1 = ["crates/hya-runtime-abi", "crates/hya-tool-loader", "crates/hya-bundle", "crates/hya-bundle-trust", "crates/hya-engine", "crates/hya-mcp", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-child-io", "packages/hya-code-mode"]
 r2 = ["crates/hya-server", "crates/hya-api", "crates/hya-app", "crates/hya-relay", "crates/hya-updater", "proto"]
 entry = ["crates/hya-backend"]
 clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]

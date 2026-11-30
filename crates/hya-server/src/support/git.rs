@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::process::Command;
 
-use hya_tool::git as shared_git;
 use serde::Serialize;
 
 use crate::ApiError;
 
+mod commands;
 mod status;
 
 #[derive(Serialize)]
@@ -48,18 +48,18 @@ fn untracked_raw(workdir: &Path, file: &str) -> Result<String, ApiError> {
     if matches!(output.status.code(), Some(0) | Some(1)) {
         return String::from_utf8(output.stdout).map_err(|e| ApiError::internal(e.to_string()));
     }
-    Err(ApiError::internal(shared_git::format_error(
+    Err(ApiError::internal(commands::format_error(
         &["diff", "--no-index"],
         &output,
     )))
 }
 
 pub(crate) fn branch(workdir: &Path) -> Option<String> {
-    shared_git::output_trimmed_sync(workdir, &["branch", "--show-current"])
+    commands::output_trimmed_sync(workdir, &["branch", "--show-current"])
 }
 
 pub(crate) fn is_repo(workdir: &Path) -> bool {
-    shared_git::is_inside_work_tree_sync(workdir)
+    commands::is_inside_work_tree_sync(workdir)
 }
 
 pub(crate) fn status(workdir: &Path) -> Result<Vec<FileStatus>, ApiError> {
@@ -101,7 +101,7 @@ pub(crate) fn raw_diff(workdir: &Path, paths: &[String]) -> Result<String, ApiEr
 }
 
 pub(crate) fn apply_patch(workdir: &Path, patch: &str) -> Result<(), ()> {
-    shared_git::run_sync_with_stdin(workdir, &["apply", "--whitespace=nowarn"], patch.as_bytes())
+    commands::run_sync_with_stdin(workdir, &["apply", "--whitespace=nowarn"], patch.as_bytes())
         .map_err(|_| ())
 }
 
@@ -129,11 +129,11 @@ fn parse_usize(value: Option<&str>) -> usize {
 }
 
 fn has_head(workdir: &Path) -> bool {
-    shared_git::run_sync(workdir, &["rev-parse", "--verify", "HEAD"]).is_ok()
+    commands::run_sync(workdir, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
 
 fn text(workdir: &Path, args: &[&str]) -> Result<String, ApiError> {
-    shared_git::run_sync(workdir, args).map_err(ApiError::internal)
+    commands::run_sync(workdir, args).map_err(ApiError::internal)
 }
 
 fn line_count(path: &Path) -> Result<usize, ApiError> {

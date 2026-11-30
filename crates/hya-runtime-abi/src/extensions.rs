@@ -1,6 +1,6 @@
 //! Native bundle extension traits registered through ABI v2.
 //!
-//! Alongside [`hya_tool::Tool`] and [`hya_context::rewrite::Rewriter`], native
+//! Alongside [`hya_tool::Tool`] and [`hya_tool::rewrite::Rewriter`], native
 //! bundles may register lifecycle services, runtime hooks, bundle HTTP/gRPC API
 //! handlers, event projection reducers, custom URI scheme handlers, and
 //! drivers.
@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_bundle::{ApiMethod, ApiScope};
+use hya_proto::bundle::{ApiMethod, ApiScope};
 use hya_proto::{
     ActorClaim, AgentName, Envelope, EventSeq, FinishCause, FinishReason, MessageId, ModelRef,
     PartId, SessionId, ToolCallId,

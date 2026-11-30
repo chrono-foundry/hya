@@ -76,7 +76,7 @@ pub(crate) struct Cli {
     /// `AGENTS.md`, disk skills, MCP, user/project bundles & plugins, and the minimal `hya-bare` agent.
     #[arg(long, global = true, conflicts_with = "bundles")]
     pub(crate) bare: bool,
-    /// Select built-in first-party bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
+    /// Select installed bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
     /// and `config.toml` `bundles.builtin`). Accepts `bare`, `full`, or a
     /// comma-separated list of bundle names/IDs, presets (`static`, `presets`,
     /// `tui`, `providers`), and negations (`-network`, `-multi-agent`).
@@ -494,7 +494,13 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Reinstall or upgrade hya from published GitHub releases.
+    /// Inspect this executable's native bundle ABI.
+    Abi {
+        #[command(subcommand)]
+        command: AbiCommand,
+    },
+    /// Reinstall or upgrade hya from published GitHub releases and synchronize
+    /// installed native bundles.
     Update(hya_updater::release_install::ReleaseInstallArgs),
     /// Generate shell completion scripts for bash, zsh, fish, or PowerShell.
     Completions {
@@ -649,6 +655,17 @@ pub(crate) fn merge_model_effort(
         anyhow::bail!("--effort conflicts with a model effort suffix");
     }
     Ok(Some(format!("{model}#{effort}")))
+}
+
+/// Native ABI commands.
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum AbiCommand {
+    /// Show the target, toolchain, and lockstep ABI identity.
+    Info {
+        /// Emit a JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[cfg(test)]
@@ -862,6 +879,16 @@ mod tests {
         assert!(matches!(
             p("hya update --version v1.2.3 --force").command,
             Some(Command::Update(ref u)) if u.version.as_deref() == Some("v1.2.3") && u.force
+        ));
+        assert!(matches!(
+            p("hya update --from-source --auto-toolchain -y").command,
+            Some(Command::Update(ref u)) if u.from_source && u.auto_toolchain && u.yes
+        ));
+        assert!(matches!(
+            p("hya abi info --json").command,
+            Some(Command::Abi {
+                command: super::AbiCommand::Info { json: true }
+            })
         ));
 
         // FlagCaps rejection prevents silent ignoring

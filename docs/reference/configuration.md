@@ -42,7 +42,7 @@ profile = "bare"
 | `agents` | `map<id, AgentPref>` | `{}` | Per-agent pinned `model` and `reasoning` effort, by Agent id whatever bundle provides the Agent. |
 | `roles` | `map<name, string \| string[]>` | `{}` | Named model references, role aliases, and ordered failover candidates. |
 | `categories` | `map<name, string \| string[]>` | `{}` | Compatibility entries. A role with the same name takes precedence. |
-| `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Controls which of the 21 built-in bundles under `bundles/builtin/` load at startup, provider bundles included. |
+| `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Selects installed user bundles at startup, including provider bundles. |
 | `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
 | `tools` | `{code?: {mode: normal \| with_tools \| only}}` | `{code: {mode: normal}}` | Core Code Mode (`packages/hya-code-mode`) mode setting. |
@@ -51,26 +51,28 @@ profile = "bare"
 
 ---
 
-### `bundles.builtin` (Composing `hya-bare` + 21 Built-in Bundles)
+### `bundles.builtin` (Selecting installed bundles)
+
+Install bundles with `hya bundle install`. The [official `default` profile](../extend/registry-protocol.md) installs 21 bundles. The `bundles.builtin` configuration controls which installed bundles the runtime loads.
 
 ```toml
 schema_version = 3
 
 [bundles.builtin]
-profile = "full"
-enable = []
-disable = ["hya/network", "hya/hashline"]
+profile = "full"                          # "full" selects all installed user bundles
+enable = []                               # Bundle IDs to select on top of profile = "bare"
+disable = ["hya/network", "hya/hashline"] # Exclude network tools or fall back to hya-bare file tools
 ```
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `bundles.builtin.profile` | `"full" \| "bare"` | `"full"` | Base built-in bundle profile. Passing `--bare` on the CLI overrides this to `bare` with empty `enable`. |
-| `bundles.builtin.enable` | `string[]` | `[]` | Built-in bundle IDs to enable selectively (for example `profile = "bare"` with `enable = ["hya/loop"]`). |
-| `bundles.builtin.disable` | `string[]` | `[]` | Built-in bundle IDs to disable selectively (for example `[hya/network]` for air-gapped environments or `[hya/hashline]` to use standard core file tools). |
+| `bundles.builtin.profile` | `"full" \| "bare"` | `"full"` | Base installed bundle profile. `full` selects all installed user bundles; `bare` starts with an empty selection. Passing `--bare` on the CLI overrides this to `bare` with empty `enable` and skips project bundles. |
+| `bundles.builtin.enable` | `string[]` | `[]` | Installed bundle IDs (`publisher/name`) to select when `profile = "bare"` (for example `enable = ["hya/loop"]`). |
+| `bundles.builtin.disable` | `string[]` | `[]` | Installed bundle IDs to exclude (for example `["hya/network"]` for air-gapped environments or `["hya/hashline"]` to use standard core file tools). |
 
-**Valid built-in bundle IDs (21):** `hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/compaction`, `hya/plan`, `hya/goal`, `hya/loop`, `hya/workflow`, `hya/workspace-files`, `hya/session-title`, `hya/direct-shell` (the TUI's `!` shell commands), `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, and the provider bundles `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`.
+See [Tools and presets](tools-and-presets.md) for the official bundle IDs. When a selected bundle requires another bundle, select that prerequisite as well.
 
-**Session titles.** `hya/session-title` titles every root session once, from its first prompt, when the session's first model turn starts: one call to the `hya-title` agent (billed as `purpose: title`), in `hya serve`, `hya exec`, and ACP sessions alike. A title the user set before the call returns wins. It requires `hya/core-agents`, which defines `hya-title`; a selection that enables it without `hya/core-agents` fails at startup. Disable it to turn automatic titles off; sessions then keep their default title:
+**Session titles.** `hya/session-title` titles every root session once, from its first prompt, when the session's first model turn starts. It calls the `hya-title` agent from `hya/core-agents` and bills the call as `purpose: title`. A title the user set before the call returns wins. Hya skips the bundle when its prerequisite is unavailable. To keep the default session title, disable the bundle as follows.
 
 ```toml
 [bundles.builtin]

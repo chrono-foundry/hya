@@ -11,14 +11,16 @@ use hya_app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolic
 use crate::admin as bundle_admin;
 
 mod claude;
-mod install;
+pub(crate) mod install;
 mod inventory;
+mod registry;
+pub use registry::RegistryCommand;
 mod schema;
 mod smoke;
 mod strict;
 mod verify;
 
-use install::{install_dispatch, remove};
+use install::{InstallInput, install_dispatch, remove};
 use inventory::{info, info_file, list, search};
 use schema::schema;
 use verify::{pack, verify};
@@ -107,22 +109,40 @@ pub enum BundleCommand {
     /// Install a bundle package or a Claude Code plugin source. Asks for
     /// confirmation unless `-y` is given.
     Install {
-        /// Bundle package (`.hyabundle`); conflicts with `--claude`.
-        #[arg(
-            value_name = "PACKAGE",
-            conflicts_with = "claude",
-            required_unless_present = "claude"
-        )]
+        /// Local package, registry bundle ID with optional @version, or git:<url>#<ref>.
+        #[arg(value_name = "TARGET", conflicts_with_all = ["claude", "profile"])]
         package: Option<PathBuf>,
         /// Claude Code plugin source: a local directory or
         /// `<marketplace-root>#<entry>` translated into a standard bundle.
         #[arg(
             long,
             value_name = "SOURCE",
-            conflicts_with = "package",
-            required_unless_present = "package"
+            conflicts_with_all = ["package", "profile", "registry"]
         )]
         claude: Option<PathBuf>,
+        /// Install all bundles from a named registry profile.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
+        #[arg(long)]
+        registry: Option<String>,
+        /// Require verified official provenance for every registry bundle in the dependency closure.
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        require_official: bool,
+        /// Build native bundles from their pinned source when no prebuilt archive matches.
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        from_source: bool,
+        /// Install and select the exact Rust toolchain for a native source build.
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        auto_toolchain: bool,
+        /// Detached Sigstore bundle JSON for a user-scope package install.
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "package",
+            conflicts_with = "claude"
+        )]
+        sigstore: Option<PathBuf>,
         /// Accept a namespace conflict (replacing the incumbent bundle) and
         /// same-bundle downgrades instead of failing.
         #[arg(long)]
@@ -133,6 +153,46 @@ pub enum BundleCommand {
         /// Install without asking for confirmation.
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Manage the configured static registries.
+    #[command(subcommand)]
+    Registry(registry::RegistryCommand),
+    /// Upgrade installed user bundles from the configured registries.
+    Upgrade {
+        /// Qualified bundle ID.
+        #[arg(
+            value_name = "BUNDLE_ID",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        name: Option<String>,
+        /// Check every installed user bundle.
+        #[arg(long)]
+        all: bool,
+        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
+        #[arg(long)]
+        registry: Option<String>,
+        /// Install without asking for confirmation.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Export a registry profile for offline installation.
+    Mirror {
+        /// Profile to export.
+        #[arg(long)]
+        profile: String,
+        /// Rust target triple.
+        #[arg(long)]
+        target: String,
+        /// Native ABI digest (defaults to the running host's digest).
+        #[arg(long)]
+        abi_digest: Option<String>,
+        /// Output directory.
+        #[arg(long)]
+        out: PathBuf,
+        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
+        #[arg(long)]
+        registry: Option<String>,
     },
     /// Enable a bundle globally.
     Enable {
@@ -159,9 +219,18 @@ pub enum BundleCommand {
     /// and tool ids.
     Search {
         /// Substring matched against bundle, agent, skill, and tool ids
-        /// (case-insensitive).
-        #[arg(value_name = "QUERY", value_parser = parse_search_query)]
+        /// (case-insensitive). Pass an empty string to list a remote catalog.
+        #[arg(value_name = "QUERY")]
         query: String,
+        /// Search the configured remote registries.
+        #[arg(long)]
+        remote: bool,
+        /// Only include installed user or project bundles.
+        #[arg(long)]
+        installed: bool,
+        /// Search a single registry or direct file:// mirror URL.
+        #[arg(long)]
+        registry: Option<String>,
         /// Scope filter (`all`, `builtin`, `user`, `project`).
         #[arg(long, value_enum, default_value_t = ReadScope::All)]
         scope: ReadScope,
@@ -217,6 +286,9 @@ pub enum BundleCommand {
         /// Bundle id, or a path to a `.hyabundle` package file.
         #[arg(value_name = "BUNDLE_ID_OR_FILE")]
         target: String,
+        /// Read the manifest from a named registry or direct file:// mirror URL.
+        #[arg(long)]
+        registry: Option<String>,
         /// Scope filter (`all`, `builtin`, `user`, `project`).
         #[arg(long, value_enum, default_value_t = ReadScope::All)]
         scope: ReadScope,
@@ -236,16 +308,6 @@ pub enum BundleCommand {
         #[arg(long)]
         json: bool,
     },
-}
-
-/// clap value parser for `bundle search <QUERY>`: a query of only whitespace
-/// cannot meaningfully substring-match, so reject it at parse time.
-fn parse_search_query(value: &str) -> Result<String, String> {
-    if value.trim().is_empty() {
-        Err("QUERY must contain at least one non-whitespace character".to_string())
-    } else {
-        Ok(value.to_string())
-    }
 }
 
 /// The backend serving a database, as the `hya` entry discovers it.
@@ -303,13 +365,74 @@ async fn run_inner(
         BundleCommand::Install {
             package,
             claude,
+            profile,
+            registry,
+            sigstore,
+            require_official,
+            from_source,
+            auto_toolchain,
             overwrite,
             scope,
             yes,
         } => {
+            let install = registry::InstallOptions {
+                policy: policy(overwrite),
+                scope: scope.into(),
+                require_official,
+                yes,
+                db: &db,
+                find_backend,
+            };
+            if let Some(git) = package
+                .as_deref()
+                .and_then(Path::to_str)
+                .filter(|value| value.starts_with("git:"))
+            {
+                anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
+                anyhow::ensure!(
+                    !require_official,
+                    "--require-official requires a registry archive"
+                );
+                return registry::install_git(git, registry.as_deref(), auto_toolchain, &install)
+                    .await;
+            }
+            let remote = package
+                .as_deref()
+                .and_then(Path::to_str)
+                .filter(|target| {
+                    registry.is_some()
+                        || (!target.ends_with(".hyabundle") && !Path::new(target).exists())
+                })
+                .and_then(|target| target.parse::<crate::registry::BundleSpec>().ok());
+            if profile.is_some() || remote.is_some() || registry.is_some() {
+                anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
+                anyhow::ensure!(
+                    profile.is_some() || remote.is_some(),
+                    "expected a bundle ID or --profile"
+                );
+                return registry::install(
+                    remote,
+                    profile.as_deref(),
+                    registry.as_deref(),
+                    (from_source, auto_toolchain),
+                    &install,
+                )
+                .await;
+            }
+            anyhow::ensure!(
+                !from_source && !auto_toolchain,
+                "source build flags require a registry or Git source"
+            );
+            anyhow::ensure!(
+                !require_official,
+                "--require-official requires a registry archive"
+            );
             install_dispatch(
-                package,
-                claude,
+                InstallInput {
+                    package,
+                    claude,
+                    sigstore,
+                },
                 policy(overwrite),
                 scope.into(),
                 yes,
@@ -318,12 +441,55 @@ async fn run_inner(
             )
             .await
         }
+        BundleCommand::Registry(command) => registry::manage(command).await,
+        BundleCommand::Upgrade {
+            name,
+            all: _,
+            registry,
+            yes,
+        } => {
+            let options = registry::InstallOptions {
+                policy: policy(false),
+                scope: Scope::User,
+                require_official: false,
+                yes,
+                db: &db,
+                find_backend,
+            };
+            registry::upgrade(name.as_deref(), registry.as_deref(), &options).await
+        }
+        BundleCommand::Mirror {
+            profile,
+            target,
+            abi_digest,
+            out,
+            registry,
+        } => {
+            let mut selection = crate::registry::ArtifactTarget::current()?;
+            selection.target = target;
+            if let Some(abi_digest) = abi_digest {
+                selection.abi_digest = abi_digest;
+            }
+            let clients = crate::registry::RegistryConfig::load()?.clients(registry.as_deref())?;
+            crate::registry::mirror_profile(&clients, &profile, &selection, &out).await
+        }
         BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
         BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
         BundleCommand::Refresh => refresh_daemon(&db, None, find_backend).await,
         BundleCommand::List { scope, json } => list(scope.filter(), selection, pure, json).await,
-        BundleCommand::Search { query, scope, json } => {
-            search(&query, scope.filter(), selection, pure, json).await
+        BundleCommand::Search {
+            query,
+            remote,
+            installed,
+            registry: selected,
+            scope,
+            json,
+        } => {
+            if remote || selected.is_some() {
+                registry::search(&query, selected.as_deref(), installed, scope.filter(), json).await
+            } else {
+                search(&query, scope.filter(), selection, installed, pure, json).await
+            }
         }
         BundleCommand::Remove { name, scope, yes } => {
             remove(&name, scope.into(), yes, &db, find_backend).await
@@ -349,14 +515,31 @@ async fn run_inner(
         }
         BundleCommand::Info {
             target,
+            registry: selected,
             scope,
             json,
         } => {
             let as_file = Path::new(&target);
-            if target.ends_with(".hyabundle") && as_file.is_file() {
+            if selected.is_some() {
+                registry::info(&target, selected.as_deref()).await
+            } else if target.ends_with(".hyabundle") && as_file.is_file() {
                 info_file(as_file, json)
             } else {
-                info(&target, scope.filter(), json).await
+                match info(&target, scope.filter(), json).await {
+                    Err(err)
+                        if scope.filter().is_none()
+                            && crate::registry::qualified_id(&target).is_ok()
+                            && matches!(
+                                err.downcast_ref(),
+                                Some(
+                                    hya_app::bundle_registry::BundleRegistryError::BundleNotFound { .. }
+                                )
+                            ) =>
+                    {
+                        registry::info(&target, None).await
+                    }
+                    other => other,
+                }
             }
         }
         BundleCommand::Schema {

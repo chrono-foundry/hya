@@ -202,7 +202,7 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
 }
 
 #[tokio::test]
-async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
+async fn skill_catalog_directory_order_uses_first_match() {
     hya_bundle_prepare::install_source_preparer();
     let _lock = env_lock().await;
     let home = tempdir();
@@ -256,7 +256,7 @@ async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
     assert_eq!(shared.description, "Local shared");
     assert_eq!(shared.content, "local body");
 
-    // Filesystem skill overrides embedded builtin with the same name while keeping other builtins.
+    // A local skill can use a name that used to be bundled.
     write_skill(
         &workdir.join(".hya/skills/native-authoring"),
         "agent-bundle-authoring",
@@ -274,39 +274,10 @@ async fn skill_catalog_dir_order_first_win_and_builtin_override_precedence() {
         hya_tool::SkillCatalogOrigin::Filesystem
     );
     assert_eq!(authoring[0].content, "native authoring body");
-    assert!(merged.iter().any(|s| {
-        s.name == "secure-self-update" && s.origin == hya_tool::SkillCatalogOrigin::Embedded
-    }));
 }
 
 #[test]
-fn skill_tool_lives_in_core_not_multi_agent_and_registers_in_bare_runtime() {
-    hya_bundle_prepare::install_source_preparer();
-    let full = hya_app::compose_builtin_tool_registry(&hya_bundle::BuiltinBundleSelection::full())
-        .unwrap();
-    assert_eq!(
-        full.builtin_bundle_origin("skill"),
-        Some("hya/bare"),
-        "skill must not remain in bundles/builtin/multi-agent"
-    );
-    assert!(
-        hya_core::kernel::tools::bare_tools()
-            .iter()
-            .any(|tool| tool.name() == hya_core::kernel::tools::SKILL),
-        "skill must be part of hya-bare core tools"
-    );
-
-    let bare_tools = hya_tool::ToolRegistry::default();
-    let catalog = Arc::new(
-        hya_engine::AgentCatalog::new(Arc::new(
-            hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
-        ))
-        .unwrap(),
-    );
-    let runtime = hya_engine::RuntimeRegistry::new(bare_tools, catalog);
-    let binding = runtime.bind_turn(Path::new(".")).unwrap();
-    let resolved = binding
-        .resolve_tool("skill")
-        .expect("bare runtime must expose core skill tool");
-    assert_eq!(resolved.permission, hya_tool::ToolPermission::ReadOnly);
+fn bare_runtime_registers_the_core_skill_tool() {
+    let registry = hya_app::bare_tool_registry();
+    assert!(registry.resolve("skill").is_some());
 }

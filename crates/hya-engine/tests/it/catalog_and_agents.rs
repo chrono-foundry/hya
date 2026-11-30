@@ -212,10 +212,8 @@ fn local_runtime(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegi
             })
         })
         .collect();
-    let reg = RuntimeRegistry::new(tools, catalog).with_skill_discovery(
-        discover_local_skills,
-        hya_engine::skill_catalog::builtin_skills,
-    );
+    let reg =
+        RuntimeRegistry::new(tools, catalog).with_skill_discovery(discover_local_skills, Vec::new);
     if !sources.is_empty() {
         reg.refresh(|c| c.replace_sources_of_kind(RuntimeSourceKind::Bundle, sources))
             .unwrap();
@@ -1059,7 +1057,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     na.resource_view.allow = vec![format!("bundle:{nb}/skill/bundle-skill")];
     let mut ca = prep_agent("clamped-agent");
     ca.prompt = Some("clamped".into());
-    let catalog = catalog_from_bundles(&[
+    let bundles = BundleCatalog::from_prepared(&[
         make_bundle(
             nb,
             na,
@@ -1070,7 +1068,9 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
             ca,
             vec![bundle_skill(cb, "bundle-skill", "embedded", "bundle body")],
         ),
-    ]);
+    ])
+    .unwrap();
+    let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
 
     let calls = Arc::new(AtomicUsize::new(0));
     let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
@@ -1087,7 +1087,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     .await;
     let base = agent_spec("general", "fake", dir.path());
 
-    for id in ["narrowed-agent", "clamped-agent", "general"] {
+    for id in ["narrowed-agent", "clamped-agent", hya_engine::BARE_AGENT_ID] {
         let sess = create_root_session(&engine, id, "fake", dir.path()).await;
         prompt_turn(&engine, sess, "exercise", &base).await.unwrap();
     }
@@ -4126,6 +4126,7 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
     );
 
     // 4. Session workdir wins over bundle & base workdir and records exactly one TurnBindingRecorded.
+    let engine = eng_with(builtin_only_catalog(), provider.clone()).await;
     let ws = create_root_session(&engine, "hya-main", "session-model", dir.path()).await;
     prompt_turn(&engine, ws, "wd", &composed_base(adir.path().to_path_buf()))
         .await

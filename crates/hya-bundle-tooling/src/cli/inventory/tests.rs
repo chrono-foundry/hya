@@ -151,6 +151,4 @@ fn search_entry_formatting_filters_and_falls_back_including_unreadable_rows() {
     let (all, fallback) = super::filter_search_entries(&entries, "schemas").unwrap();
     assert!(fallback && all.len() == entries.len());
     assert!(super::filter_search_entries(&entries, "   ").is_err());
-    assert!(crate::cli::parse_search_query("   ").is_err());
-    assert_eq!(crate::cli::parse_search_query("ok").unwrap(), "ok");
 }

@@ -6,19 +6,29 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+#[cfg(feature = "http-client")]
 use std::time::Duration;
 
+#[cfg(feature = "http-client")]
 use futures::StreamExt as _;
+#[cfg(feature = "http-client")]
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{Protocol, RequestPurpose, RouteCredential};
+#[cfg(feature = "http-client")]
+use crate::RequestPurpose;
+use crate::{Protocol, RouteCredential};
 
+#[cfg(feature = "http-client")]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(feature = "http-client")]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(feature = "http-client")]
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+#[cfg(feature = "http-client")]
 const MAX_PAGES: usize = 8;
+#[cfg(feature = "http-client")]
 const MAX_MODELS: usize = 2_000;
 
 /// Presence of authentication material on a discovery request.
@@ -373,6 +383,7 @@ pub enum ProviderDiscoveryOutcome {
 }
 
 /// Discover models from one declared provider using bounded HTTP semantics.
+#[cfg(feature = "http-client")]
 pub async fn discover_models(request: CatalogDiscoveryRequest) -> ProviderDiscoveryOutcome {
     let protocol = request.protocol.as_ref();
     let auth = if request.credential.is_some() {
@@ -478,6 +489,7 @@ pub async fn discover_models(request: CatalogDiscoveryRequest) -> ProviderDiscov
     }
 }
 
+#[cfg(feature = "http-client")]
 fn classify_failure(error: CatalogFailure, auth: AuthPresence) -> ProviderDiscoveryOutcome {
     match error {
         CatalogFailure::HttpStatus { status: 401 | 403 } => match auth {
@@ -496,8 +508,8 @@ fn classify_failure(error: CatalogFailure, auth: AuthPresence) -> ProviderDiscov
 pub fn models_resource_url(
     base: &str,
     strip_suffix: Option<&str>,
-) -> Result<reqwest::Url, CatalogFailure> {
-    let mut url = reqwest::Url::parse(base).map_err(|_| CatalogFailure::InvalidUrl)?;
+) -> Result<url::Url, CatalogFailure> {
+    let mut url = url::Url::parse(base).map_err(|_| CatalogFailure::InvalidUrl)?;
     let mut path = url.path().trim_end_matches('/').to_string();
     if let Some(suffix) = strip_suffix
         && path.ends_with(suffix)
@@ -522,14 +534,15 @@ pub fn models_resource_url(
 /// # Errors
 /// [`CatalogFailure::InvalidUrl`] when `url` is not a URL.
 pub fn append_query(url: &str, key: &str, value: &str) -> Result<String, CatalogFailure> {
-    let mut url = reqwest::Url::parse(url).map_err(|_| CatalogFailure::InvalidUrl)?;
+    let mut url = url::Url::parse(url).map_err(|_| CatalogFailure::InvalidUrl)?;
     url.query_pairs_mut().append_pair(key, value);
     Ok(url.into())
 }
 
 /// Parse a protocol-built URL and reject non-HTTP schemes and userinfo.
-fn checked_url(url: &str) -> Result<reqwest::Url, CatalogFailure> {
-    let url = reqwest::Url::parse(url).map_err(|_| CatalogFailure::InvalidUrl)?;
+#[cfg(feature = "http-client")]
+fn checked_url(url: &str) -> Result<url::Url, CatalogFailure> {
+    let url = url::Url::parse(url).map_err(|_| CatalogFailure::InvalidUrl)?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(CatalogFailure::InvalidUrl);
     }
@@ -539,9 +552,10 @@ fn checked_url(url: &str) -> Result<reqwest::Url, CatalogFailure> {
     Ok(url)
 }
 
+#[cfg(feature = "http-client")]
 async fn send_page(
     client: &reqwest::Client,
-    url: reqwest::Url,
+    url: url::Url,
     headers: &HeaderMap,
 ) -> Result<Vec<u8>, CatalogFailure> {
     let response = client
@@ -589,6 +603,7 @@ async fn send_page(
     Ok(body)
 }
 
+#[cfg(feature = "http-client")]
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

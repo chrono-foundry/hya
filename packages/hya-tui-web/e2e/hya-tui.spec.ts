@@ -1,11 +1,13 @@
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { expect, hyaTui, test, textStep, toolStep, wideViewport } from "./hya"
+import { basicTuiComponents, expect, hyaTui, test, textStep, toolStep, wideViewport } from "./hya"
 
 // These scenarios exercise the tiled workspace (ADR-0036: the workspace preset).
 test.use({ preset: "workspace" })
 
 test.describe("hya TUI in the browser", () => {
+  test.use({ projectBundles: { "basic-tui-components": basicTuiComponents() } })
+
   test("connects to the backend and lays out the main column and the sidebar", async ({ tui, backend }) => {
     const term = await tui(hyaTui(backend), { viewport: wideViewport })
     await term.waitForText("Message, !shell, or @file · / commands")
@@ -24,7 +26,7 @@ test.describe("hya TUI in the browser", () => {
     await term.waitForText("Message, !shell, or @file · / commands")
     await term.type("hello from the browser")
     await term.press("Enter")
-    await term.waitForText("● hya-main · hya/offline", 20_000)
+    await term.waitForText("● hya-bare · hya/offline", 20_000)
     await term.waitForText("No live provider is available")
     const text = await term.text()
     // The user's prompt is a block with the neutral bar, not a `user · stop` header.
@@ -39,21 +41,9 @@ test.describe("hya TUI in the browser", () => {
   test("Tab completes slash commands and /exit quits cleanly", async ({ tui, backend }) => {
     const term = await tui(hyaTui(backend), { viewport: wideViewport })
     await term.waitForText("Message, !shell, or @file · / commands")
-    // `/workflow` comes from the hya/workflow bundle's TUI extension, which
-    // registers its commands after the composer is ready: retry until it has.
-    const deadline = performance.now() + 20_000
-    for (;;) {
-      await term.type("/workf")
-      await term.press("Tab")
-      try {
-        await term.waitForText("/workflow", 1_000)
-        break
-      } catch (error) {
-        if (performance.now() >= deadline) throw error
-        await term.press("Control+a")
-        await term.press("Control+k")
-      }
-    }
+    await term.type("/recon")
+    await term.press("Tab")
+    await term.waitForText("/reconnect")
     await term.press("Control+a")
     await term.press("Control+k")
     await term.type("/exit")

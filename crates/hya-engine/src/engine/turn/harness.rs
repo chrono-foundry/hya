@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_context::rewrite::RewriteCtx;
 use hya_proto::{
     ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, PartId, PartProjection,
     Projection, SessionId, TokenUsage, ToolSchema,
 };
 use hya_provider::{CompletionRequest, EventStream, ProviderRetryClass, ProviderRouter};
 use hya_tool::AgentDef;
+use hya_tool::rewrite::RewriteCtx;
 use tokio_util::sync::CancellationToken;
 
 use super::super::roots::SessionWorkspace;

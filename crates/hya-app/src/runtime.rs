@@ -13,7 +13,7 @@ use hya_bundle::BundleCatalog;
 use hya_engine::agent_catalog::AgentCatalog;
 use hya_engine::{
     AgentSpec, CategoryRegistry, CoreError, DRAIN_DEADLINE, EventBus, RuntimeRegistry,
-    RuntimeSourceKind, SessionEngine, TokenAccounting, TurnDrainReport,
+    SessionEngine, TokenAccounting, TurnDrainReport,
 };
 
 // Single discovery/date implementation lives in hya-engine; re-export for callers.
@@ -28,7 +28,7 @@ use hya_provider::{
 use hya_store::SessionStore;
 use hya_tool::{
     Action, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel, PermissionPlane,
-    PermissionRules, QuestionRequest, Rule, ToolRegistry,
+    PermissionRules, QuestionRequest, Rule,
 };
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -45,28 +45,28 @@ use crate::{InstalledBundleRefresh, bundle_registry_path, plugins};
 /// Catalog materialization and export validation for Bundle sidecars.
 pub use crate::bundle_runtime::sidecar;
 
-/// Agent catalog for a process before installed bundles are refreshed.
-///
-/// Honors the active `config.toml` [`hya_bundle::BuiltinBundleSelection`].
+/// Agent catalog for a core-only process.
 pub fn builtin_agent_catalog() -> anyhow::Result<Arc<AgentCatalog>> {
-    builtin_agent_catalog_for(&crate::config::configured_builtin_bundles()?)
+    catalog_from_prepared(&[])
 }
 
-/// Agent catalog over the enabled first-party bundles of `selection`.
-///
-/// With no enabled bundle declaring `default_agent` (an empty selection, or
-/// `bundles/builtin/` absent) the roster is the compiled-in `hya-bare`.
-pub fn builtin_agent_catalog_for(
-    selection: &hya_bundle::BuiltinBundleSelection,
+fn catalog_from_prepared(
+    prepared: &[&hya_bundle::PreparedCatalog],
 ) -> anyhow::Result<Arc<AgentCatalog>> {
-    let first_party = crate::installed_bundle_refresh::first_party_catalogs_for(selection)
-        .context("decode embedded first-party bundles")?;
-    let first_party_refs = first_party.iter().collect::<Vec<_>>();
-    let bundles = BundleCatalog::from_verified_catalogs(&first_party_refs)
-        .context("build first-party bundle catalog")?;
-    let catalog =
-        AgentCatalog::new(Arc::new(bundles)).context("build agent catalog over built-ins")?;
-    Ok(Arc::new(catalog))
+    let bundles = BundleCatalog::from_verified_catalogs(prepared)?;
+    Ok(Arc::new(AgentCatalog::new(Arc::new(bundles))?))
+}
+
+/// Resolve the default agent and roster of the selected installed bundles.
+///
+/// # Errors
+/// The registry cannot be read or the bundle catalog has conflicting agents.
+pub async fn installed_agent_catalog(
+    selection: &hya_bundle::BuiltinBundleSelection,
+    pure: bool,
+) -> anyhow::Result<Arc<AgentCatalog>> {
+    let active = crate::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
+    catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())
 }
 
 /// Standalone [`hya_tool::ToolRegistry`] containing the six registry-backed
@@ -135,12 +135,12 @@ fn caller_workdir() -> PathBuf {
 /// the catalog `runtime`'s built-in bundle selection composes.
 ///
 /// # Errors
-/// The first-party bundles of the selection fail to load or compose.
+/// The core catalog fails to initialize.
 pub fn agent_base_for_runtime(
     runtime: &RuntimeConfig,
     reasoning: Option<ReasoningEffort>,
 ) -> anyhow::Result<AgentSpec> {
-    let catalog = builtin_agent_catalog_for(runtime.settings.builtin_bundles())?;
+    let catalog = builtin_agent_catalog()?;
     Ok(AgentSpec {
         name: AgentName::new(catalog.default_agent_id()),
         ..agent_base_with_model(&runtime.model, reasoning)
@@ -278,7 +278,7 @@ pub struct RuntimeConfig {
 }
 
 /// Opt-in developer environment variable allowing startup to skip missing
-/// first-party native bundle libraries (`AbiError::DisabledOrMissing`) with a
+/// native bundle libraries (`AbiError::DisabledOrMissing`) with a
 /// warning instead of failing closed.
 ///
 /// Only honored in non-installed (Cargo dev) layouts (never when the running
@@ -305,6 +305,9 @@ pub(crate) fn dev_skip_missing_bundles_enabled(
     if !(value == "1" || value.eq_ignore_ascii_case("true")) {
         return false;
     }
+    if !cfg!(debug_assertions) {
+        return false;
+    }
     let Some(parent) = exe_path.and_then(Path::parent) else {
         return false;
     };
@@ -321,7 +324,7 @@ fn dev_skip_missing_bundles() -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeFlags {
     /// `--bare` (`BuiltinBundleProfile::Bare`): disable all built-in
-    /// first-party bundles (their provider kinds included), use the 8
+    /// installed and project bundles (including provider kinds), use the 8
     /// standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`,
     /// `rewrite`, `skill`), core `code-mode` without `agent()`, and the
     /// minimal `hya-bare` default agent while keeping `AGENTS.md`,
@@ -978,26 +981,6 @@ fn is_engine_native_bundle(bundle: &hya_bundle::Bundle) -> bool {
     })
 }
 
-/// The enabled, present first-party bundles that run a native library at
-/// engine time, in first-party order. Provider-only bundles are left out:
-/// their kinds are registered once, at config time ([`crate::provider_kinds`]).
-fn enabled_native_bundles(selection: &hya_bundle::BuiltinBundleSelection) -> Vec<&'static str> {
-    #[cfg(test)]
-    hya_bundle_prepare::install_source_preparer();
-    hya_bundle::FIRST_PARTY_BUNDLES
-        .iter()
-        .copied()
-        .filter(|id| selection.is_enabled(id))
-        .filter(|id| {
-            hya_bundle::first_party_bundle_optional(id)
-                .ok()
-                .flatten()
-                .and_then(|catalog| catalog.bundles().first())
-                .is_some_and(is_engine_native_bundle)
-        })
-        .collect()
-}
-
 /// Releases a claimed runtime owner on early return, cancellation, or panic
 /// until disarmed when ownership transfers into [`BuiltSessionEngine`].
 struct RuntimeOwnerGuard {
@@ -1030,71 +1013,6 @@ impl Drop for RuntimeOwnerGuard {
             );
         }
     }
-}
-
-/// Load enabled first-party engine native bundles.
-///
-/// By default this is strictly fail-closed: any missing or incompatible native
-/// library fails startup. When [`DEV_SKIP_MISSING_BUNDLES_ENV`] is explicitly
-/// set to `1`/`true` in a non-installed (Cargo dev) layout, missing libraries
-/// (`AbiError::DisabledOrMissing`) are skipped individually with a warning
-/// while all other load/ABI errors still fail hard.
-fn load_engine_native_bundles(
-    registry: &ToolRegistry,
-    native_ids: &[&str],
-    host_runtime: Arc<dyn hya_runtime_abi::HostRuntime>,
-) -> anyhow::Result<Vec<(String, hya_runtime_abi::NativeRegistrations)>> {
-    if !dev_skip_missing_bundles() {
-        return hya_tool_loader::load_native_bundles(registry, native_ids, host_runtime)
-            .map_err(|error| anyhow::anyhow!("load native bundles: {error}"));
-    }
-    let mut loaded = Vec::with_capacity(native_ids.len());
-    for &id in native_ids {
-        match hya_tool_loader::load_native_bundles(registry, &[id], Arc::clone(&host_runtime)) {
-            Ok(regs) => loaded.extend(regs),
-            Err(hya_tool_loader::LoadError::Library {
-                error: hya_runtime_abi::AbiError::DisabledOrMissing { detail, .. },
-                ..
-            }) => {
-                tracing::warn!(
-                    bundle_id = %id,
-                    detail = %detail,
-                    "HYA_DEV_SKIP_MISSING_BUNDLES=1: skipping missing native bundle library in dev layout"
-                );
-            }
-            Err(error) => {
-                return Err(anyhow::anyhow!("load native bundle `{id}`: {error}"));
-            }
-        }
-    }
-    Ok(loaded)
-}
-
-/// Compose the built-in [`ToolRegistry`] for `selection` (`config.toml` -> `bundles.builtin`).
-///
-/// The non-kernel-exclusive `hya/bare` standard primitives (`read`, `write`,
-/// `edit`, `bash`, `grep`, `skill`) register first from `hya-core` with origin
-/// `"hya/bare"`; enabled native bundles then load over them through the same
-/// path as installed ones, so one replaces a standard tool only by declaring
-/// `overrides: hya/bare` (`hya/hashline`'s `read`/`write`/`edit`/`grep`).
-///
-/// Kernel-exclusive primitives (`todo`, `rewrite`) are never registered into
-/// [`ToolRegistry`] and remain permanently owned by the kernel loop.
-///
-/// # Errors
-/// Returns a diagnostic message if an enabled native bundle cannot be loaded
-/// or disagrees with its declared tool policy.
-pub fn compose_builtin_tool_registry(
-    selection: &hya_bundle::BuiltinBundleSelection,
-) -> Result<ToolRegistry, String> {
-    let registry = hya_core::kernel::tools::standard_registry();
-    hya_tool_loader::load_native_bundles(
-        &registry,
-        &enabled_native_bundles(selection),
-        hya_tool_loader::noop_host_runtime(),
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(registry)
 }
 
 async fn build_session_engine_with_mcp_defer(
@@ -1135,35 +1053,15 @@ async fn build_session_engine_with_mcp_defer(
         Arc::clone(&categories),
     ));
     let host_runtime: Arc<dyn hya_runtime_abi::HostRuntime> = app_host_runtime.clone();
-    // Resolve active first-party and installed bundles once so an enabled
-    // installed replacement cleanly shadows its first-party counterpart before
-    // any native library or catalog entry loads (`--pure` loads no installed
-    // extensions).
     let active =
         crate::installed_bundle_refresh::resolve_active_bundles(&builtins, options.pure).await?;
     for (bundle_id, warning) in &active.unsatisfied {
         tracing::warn!(bundle_id = %bundle_id, "{warning}");
     }
     let known_bundle_tools =
-        crate::installed_bundle_refresh::known_bundle_tools(&active.all_installed)?;
-    let native_ids = active
-        .first_party
-        .iter()
-        .filter(|(_, catalog)| {
-            catalog
-                .bundles()
-                .first()
-                .is_some_and(is_engine_native_bundle)
-        })
-        .map(|(id, _)| *id)
-        .collect::<Vec<_>>();
+        crate::installed_bundle_refresh::known_bundle_tools(&active.all_installed);
     let registry = hya_core::kernel::tools::standard_registry();
-    let native_regs =
-        load_engine_native_bundles(&registry, &native_ids, Arc::clone(&host_runtime))?;
     let mut native = crate::native_bundles::NativeInstall::default();
-    for (bundle_id, regs) in native_regs {
-        native.add(&app_host_runtime, &bundle_id, regs);
-    }
     for catalog in &active.installed {
         for bundle in catalog
             .bundles()
@@ -1175,8 +1073,18 @@ async fn build_session_engine_with_mcp_defer(
                 &registry,
                 bundle,
                 Arc::clone(&host_runtime),
-            )
-            .map_err(anyhow::Error::msg)?;
+            );
+            let regs = match regs {
+                Ok(regs) => regs,
+                Err(hya_tool_loader::LoadError::Library {
+                    error: hya_runtime_abi::AbiError::DisabledOrMissing { detail, .. },
+                    ..
+                }) if dev_skip_missing_bundles() => {
+                    tracing::warn!(%bundle_id, %detail, "skipping missing native bundle library in dev layout");
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             native.add(&app_host_runtime, &bundle_id, regs);
         }
     }
@@ -1193,65 +1101,18 @@ async fn build_session_engine_with_mcp_defer(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
-    // The startup catalog holds only the active unshadowed first-party bundles,
-    // so its schema rows come straight from the same prepared documents.
-    let first_party_refs = active
-        .first_party
-        .iter()
-        .map(|(_, catalog)| *catalog)
-        .filter(|catalog| {
-            catalog
-                .bundles()
-                .iter()
-                .any(crate::installed_bundle_refresh::composes_into_catalog)
-        })
-        .collect::<Vec<_>>();
-    let startup_bundles = BundleCatalog::from_verified_catalogs(&first_party_refs)
-        .context("build startup first-party bundle catalog")?;
-    let catalog = Arc::new(
-        AgentCatalog::new(Arc::new(startup_bundles))
-            .context("build agent catalog over active built-ins")?,
-    );
-    let schema_rows = first_party_refs
-        .iter()
-        .flat_map(|catalog| catalog.schemas().to_vec())
-        .collect::<Vec<_>>();
-    let static_sources = crate::installed_bundle_refresh::static_bundle_skill_sources(
-        catalog.bundles().as_ref(),
-        &schema_rows,
-    )?;
-    let static_skill_bundles = active
-        .first_party
-        .iter()
-        .flat_map(|(_, catalog)| catalog.bundles().iter())
-        .filter(|bundle| {
-            !crate::installed_bundle_refresh::composes_into_catalog(bundle)
-                && !bundle.skills().is_empty()
-        });
-    let builtin_bundle_skills =
-        hya_engine::skill_catalog::skills_from_bundles(static_skill_bundles);
+    let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
     let command_bundles = active
-        .first_party
+        .installed
         .iter()
-        .flat_map(|(_, catalog)| catalog.bundles().iter())
-        .chain(
-            active
-                .installed
-                .iter()
-                .flat_map(|catalog| catalog.bundles().iter()),
-        );
+        .flat_map(|catalog| catalog.bundles());
     let bundle_commands = hya_server::commands_from_bundles(command_bundles)
         .map_err(|error| anyhow::anyhow!("load bundle command templates: {error}"))?;
     let child_agents = registry.has_permission(hya_tool::ToolPermission::Task);
-    let runtime_registry =
-        RuntimeRegistry::new(registry, catalog).with_bundle_skills(builtin_bundle_skills);
+    let runtime_registry = RuntimeRegistry::new(registry, catalog)
+        .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new);
     let runtime = Arc::new(runtime_registry.with_pure_skills(options.pure));
     runtime.set_known_bundle_tools(known_bundle_tools);
-    if !static_sources.is_empty() {
-        runtime.refresh(|candidate| {
-            candidate.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)
-        })?;
-    }
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
@@ -1299,7 +1160,11 @@ async fn build_session_engine_with_mcp_defer(
         RuntimeExtensionsRefresh::new(
             crate::ProjectScopeRefresh::new(Arc::new(
                 InstalledBundleRefresh::new(bundle_registry_path())
-                    .with_builtin_selection(builtins)
+                    .with_builtin_selection(if options.pure {
+                        hya_bundle::BuiltinBundleSelection::bare()
+                    } else {
+                        builtins
+                    })
                     .with_config_file(settings.resolved_config_file())
                     .with_io_tasks(lifecycle.io_tasks.clone())
                     .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
@@ -1512,7 +1377,7 @@ impl ServerEngine {
     pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
         // The server retains the base. Per-turn guidance is resolved by the harness.
         let builtin_selection = runtime.settings.builtin_bundles().clone();
-        let catalog = builtin_agent_catalog_for(&builtin_selection)?;
+        let catalog = installed_agent_catalog(&builtin_selection, runtime.pure).await?;
         let agent = Arc::new(AgentSpec {
             name: AgentName::new(catalog.default_agent_id()),
             ..agent_base_with_model(&runtime.model, None)

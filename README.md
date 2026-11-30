@@ -36,6 +36,14 @@ export PATH="$HOME/.local/bin:$PATH"   # if not already on PATH
 hya                                    # Terminal TUI here + WebUI on http://127.0.0.1:3250
 ```
 
+The installer adds the official `default` profile from the [Hya registry].
+The 21 packages are released independently by the [Hya bundles repository].
+Choose installer `--bare` for the core alone. From a core install, run
+`hya bundle install --profile default -y` to add the profile.
+
+[Hya registry]: https://github.com/chrono-foundry/hya-registry
+[Hya bundles repository]: https://github.com/chrono-foundry/hya-bundles
+
 Add a model provider with `hya provider add` (or `/key` inside the TUI). See
 [Quick Start](docs/getting-started/quickstart.md) for providers, source builds, and
 headless runs, [Install & Update](docs/getting-started/installation.md) for updates and version

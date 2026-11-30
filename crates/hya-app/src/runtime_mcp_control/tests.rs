@@ -15,7 +15,7 @@ async fn mcp_add_keeps_failed_servers_and_never_connects_disabled() -> anyhow::R
 
     let registry = Arc::new(RuntimeRegistry::new(
         hya_tool::ToolRegistry::default(),
-        crate::runtime::builtin_agent_catalog_for(&hya_bundle::BuiltinBundleSelection::full())?,
+        crate::runtime::builtin_agent_catalog()?,
     ));
     let control = RuntimeMcpControl::new(Arc::new(RuntimeReconciler::new(registry)));
     let broken = McpServerConfig {

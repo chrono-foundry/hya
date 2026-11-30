@@ -1,0 +1,25 @@
+identity:
+  id: hya/multi-agent
+assets:
+  - { id: tui-main, path: tui/main.ts }
+  - { id: tui-state, path: tui/state.ts }
+  - { id: tui-subagents, path: tui/subagents.ts }
+  - { id: tui-viewer, path: tui/viewer.ts }
+  - { id: tui-commands, path: tui/commands.ts }
+  - { id: tui-tools, path: tui/tools.ts }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.session.control
+    - tui.render
+    - tui.transcript.read
+    - tui.panel
+    - tui.action
+    - tui.keys
+    - tui.session.read
+    - tui.sessions.read
+    - tui.bundle_api
+    - tui.extension_state.read
+    - tui.transcript.embed

@@ -20,20 +20,13 @@ not_contains() {
   [[ "$haystack" != *"$needle"* ]] || fail "expected output not to contain: $needle"
 }
 
-first_party=(hashline coding-extras multi-agent network compaction plan goal loop core-skills core-commands core-agents agent-channels workflow basic-tui-components workspace-files session-title provider-anthropic provider-google provider-openai provider-grok direct-shell)
 
 help=$(bash ./install.sh --help)
 [[ -x ./install.sh ]] || fail "install.sh must be executable"
 script=$(<./install.sh)
 ci_workflow=$(<.github/workflows/ci.yml)
 release_workflow=$(<.github/workflows/release.yml)
-package_helper=$(<scripts/package-argus-example.sh)
-contains "$release_workflow" "examples/hya-argus-example.hyabundle"
-[[ -x ./scripts/package-argus-example.sh ]] || fail "Argus package helper must be executable"
-contains "$package_helper" "package-bundle"
-not_contains "$package_helper" "7z a"
 contains "$script" "set -Eeuo pipefail"
-contains "$script" "stage-first-party-bundles"
 contains "$script" "stage-bun-programs"
 contains "$release_workflow" "stage-release"
 not_contains "$script" "compat"
@@ -64,7 +57,6 @@ contains "$help" "--dry-run"
 contains "$help" "bin/hya "
 contains "$help" "bin/hya-migration"
 not_contains "$help" "hya-backend"
-contains "$help" "bundles/hya-*.hyabundle"
 contains "$help" "lib/hya/bun-adapter"
 contains "$help" "lib/hya/code-mode"
 contains "$help" "lib/hya/tui "
@@ -72,11 +64,9 @@ contains "$help" "lib/hya/tui-web"
 not_contains "$help" "compat"
 
 dry_run=$(bash ./install.sh --dry-run --prefix /tmp/hya-install-test --profile debug)
-contains "$dry_run" "Permission preflight: /tmp/hya-install-test/bin /tmp/hya-install-test/bundles /tmp/hya-install-test/lib/hya"
+contains "$dry_run" "Permission preflight: /tmp/hya-install-test/bin /tmp/hya-install-test/lib/hya"
 [[ "$dry_run" == *"Bun preflight: bun"*"cargo build --locked -p hya-backend -p hya-migration --bins"* ]] || fail "Bun preflight must run before cargo build"
 contains "$dry_run" "cargo build --locked -p hya-backend -p hya-migration --bins"
-contains "$dry_run" "cargo build --locked -p hya-hashline -p hya-coding-extras -p hya-multi-agent -p hya-network -p hya-agent-channels -p hya-compaction -p hya-plan -p hya-goal -p hya-loop -p hya-workflow -p hya-workspace-files -p hya-session-title -p hya-provider-anthropic -p hya-provider-google -p hya-provider-openai -p hya-provider-grok -p hya-direct-shell --lib"
-contains "$dry_run" "stage-first-party-bundles --library-dir"
 contains "$dry_run" "stage-bun-programs --package-root"
 not_contains "$dry_run" "--profile debug"
 contains "$dry_run" "/tmp/hya-install-test/bin/.hya.tmp"
@@ -85,25 +75,21 @@ contains "$dry_run" "/tmp/hya-install-test/bin/.hya-migration.tmp"
 contains "$dry_run" "/tmp/hya-install-test/bin/.hya-migration.bak"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/.hya-programs.tmp"
 contains "$dry_run" 'lib/hya/.<program>.bak'
-contains "$dry_run" "/tmp/hya-install-test/bundles/.hya-bundles.tmp"
-contains "$dry_run" "/tmp/hya-install-test/bundles/.hya-bundles.bak"
 contains "$dry_run" "/tmp/hya-install-test/bin/hya"
 contains "$dry_run" "/tmp/hya-install-test/bin/hya-migration"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/bun-adapter"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/code-mode/runtime.ts"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/tui/src/main.ts"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/tui-web/src/main.ts"
-contains "$dry_run" "bundle list (isolated HOME) must list: ${first_party[*]}"
 contains "$dry_run" "PATH check: command -v hya must resolve to /tmp/hya-install-test/bin/hya"
 contains "$dry_run" "rm -f /tmp/hya-install-test/bin/hya-backend (legacy executable name, if present)"
 [[ ! -e /tmp/hya-install-test ]] || fail "dry run created /tmp/hya-install-test"
 repo=$(pwd -P)
 relative_dry_run=$(bash ./install.sh --dry-run --bin-dir bin --profile debug)
 contains "$relative_dry_run" "PATH check: command -v hya must resolve to $repo/bin/hya"
-contains "$relative_dry_run" "$repo/bundles"
 contains "$relative_dry_run" "$repo/lib/hya/bun-adapter"
 if bash ./install.sh --dry-run --bin-dir /tmp/hya-install-test/tools >/dev/null 2>&1; then
-  fail "installer accepted a --bin-dir the backend cannot find bundles from"
+  fail "installer accepted a --bin-dir outside the supported layout"
 fi
 
 contains "$dry_run" 'XDG_CONFIG_HOME/hya/config.toml'
@@ -138,18 +124,6 @@ if [[ " $* " == *" stage-bun-programs "* ]]; then
     "$root/tui-web/"{tsconfig.json,web/index.html}
   exit 0
 fi
-if [[ " $* " == *" stage-first-party-bundles "* ]]; then
-  package_root=""
-  while [[ $# -gt 0 ]]; do
-    [[ "$1" == --package-root ]] && package_root=$2
-    shift
-  done
-  mkdir -p "${package_root:?}/bundles"
-  for bundle in ${HYA_TEST_FIRST_PARTY:?}; do
-    printf 'new-%s\n' "$bundle" >"$package_root/bundles/hya-$bundle.hyabundle"
-  done
-  exit 0
-fi
 profile=debug
 [[ " $* " == *" --profile release "* ]] && profile=release
 out="${CARGO_TARGET_DIR:?}/$profile"
@@ -161,13 +135,6 @@ set -euo pipefail
 [[ "${HYA_INSTALL_SMOKE_FAIL:-}" != hya ]] || exit 91
 case "${1:-}" in
   --help|--version) exit 0 ;;
-  bundle)
-    bundles_dir="$(dirname "$0")/../bundles"
-    for bundle in ${HYA_TEST_FIRST_PARTY:?}; do
-      [[ -f "$bundles_dir/hya-$bundle.hyabundle" ]] && printf 'hya/%s 0.0.0  active Plugin -\n' "$bundle"
-    done
-    exit 0
-    ;;
 esac
 exit 2
 FAKE_BACKEND
@@ -205,7 +172,7 @@ run_install() {
   local root=$1
   shift
   PATH="$fake_bin:$root/bin:$PATH" CARGO_TARGET_DIR="$target" \
-    HYA_BUN_PREFLIGHT_MARKER="$fixture/bun-ready" HYA_TEST_FIRST_PARTY="${first_party[*]}" \
+    HYA_BUN_PREFLIGHT_MARKER="$fixture/bun-ready" \
     "$@" bash ./install.sh --prefix "$root" --profile debug
 }
 
@@ -214,8 +181,7 @@ no_leftovers() {
   ! compgen -G "$root/bin/.*.tmp.*" >/dev/null &&
     ! compgen -G "$root/bin/.*.bak.*" >/dev/null &&
     ! compgen -G "$root/lib/hya/.*.tmp.*" >/dev/null &&
-    ! compgen -G "$root/lib/hya/.*.bak.*" >/dev/null &&
-    ! compgen -G "$root/bundles/.hya-bundles.*" >/dev/null
+    ! compgen -G "$root/lib/hya/.*.bak.*" >/dev/null
 }
 
 install_root="$fixture/install"
@@ -227,10 +193,7 @@ run_install "$install_root" env >/dev/null
 [[ -x "$install_root/bin/hya" ]] || fail "missing installed binary: hya"
 [[ -x "$install_root/bin/hya-migration" ]] || fail "missing installed binary: hya-migration"
 [[ ! -e "$install_root/bin/hya-backend" ]] || fail "installer kept the legacy hya-backend executable"
-for bundle in "${first_party[@]}"; do
-  [[ $(<"$install_root/bundles/hya-$bundle.hyabundle") == "new-$bundle" ]] ||
-    fail "missing installed first-party bundle: $bundle"
-done
+[[ ! -e "$install_root/bundles/hya-core-agents.hyabundle" ]] || fail "source install staged a bundle"
 [[ $(<"$install_root/bundles/other.txt") == unrelated ]] || fail "installer touched an unrelated bundles/ file"
 bun_adapter="$install_root/lib/hya/bun-adapter"
 for path in package.json bun.lock src/main.ts node_modules; do
