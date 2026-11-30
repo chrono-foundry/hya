@@ -86,6 +86,9 @@ pub async fn stage_native_replacement(
         version,
         artifact,
     };
+    let require_official = installed.trust_tier == hya_bundle_trust::TrustTier::Official
+        || bundle.registry.is_official()
+        || bundle.manifest.trust_tier == "official";
     let (bytes, provenance) = if bundle.artifact.is_some() {
         let resolved = bundle.into_prebuilt()?;
         let archive = resolved
@@ -94,11 +97,17 @@ pub async fn stage_native_replacement(
                 &resolved.manifest.id,
                 &resolved.manifest.trust_tier,
                 &resolved.artifact,
+                require_official,
             )
             .await?;
         resolved.check_identity(&archive.bytes)?;
         (archive.bytes, archive.provenance)
     } else {
+        anyhow::ensure!(
+            !require_official,
+            "official artifact {} requires a signed prebuilt archive",
+            bundle.manifest.id
+        );
         (bundle.build_source(options).await?, None)
     };
     std::fs::write(path, bytes)?;

@@ -361,13 +361,14 @@ swapping=0
 say "Installed hya $release to $prefix/bin/hya"
 if [ "$bare" -eq 0 ] && [ "${HYA_INSTALL_SKIP_PROFILE:-0}" != 1 ]; then
   say "Installing hya bundle profile '$profile'..."
-  set -- bundle install --profile "$profile" -y
-  if [ -n "$registry_url" ]; then
-    set -- "$@" --registry "$registry_url"
+  if [ -z "$registry_url" ]; then
+    set -- bundle install --profile "$profile" --require-official -y
+  else
+    set -- bundle install --profile "$profile" -y --registry "$registry_url"
   fi
   if ! "$prefix/bin/hya" "$@"; then
     printf '%s\n' "hya-install: profile installation failed. Hya core is installed at $prefix/bin/hya." >&2
-    printf 'Retry when the registry is reachable:\n  %s bundle install --profile %s -y' \
+    printf 'Retry when the registry is reachable:\n  %s bundle install --profile %s' \
       "$(shell_quote "$prefix/bin/hya")" "$(shell_quote "$profile")" >&2
     if [ -n "$registry_url" ]; then
       printf ' --registry %s' "$(shell_quote "$registry_url")" >&2

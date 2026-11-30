@@ -101,7 +101,12 @@ frontend_version_of() { awk -F '"' '/frontendVersion =/ { print $2; exit }' "$1/
 assert_profile() {
   local dest=$1 profile=$2
   shift 2
-  diff -u <(printf '%s\n' "$dest/bin/hya" bundle install --profile "$profile" -y "$@") "$profile_log" ||
+  if [[ $# -eq 0 ]]; then
+    set -- --require-official -y
+  else
+    set -- -y "$@"
+  fi
+  diff -u <(printf '%s\n' "$dest/bin/hya" bundle install --profile "$profile" "$@") "$profile_log" ||
     fail 'profile invocation differs from expected arguments'
 }
 

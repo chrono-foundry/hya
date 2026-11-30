@@ -44,7 +44,7 @@ pub async fn mirror_profile(
     for mut bundle in resolved {
         let id = &bundle.manifest.id;
         let downloaded = client
-            .download(id, &bundle.manifest.trust_tier, &bundle.artifact)
+            .download(id, &bundle.manifest.trust_tier, &bundle.artifact, false)
             .await?;
         bundle.check_identity(&downloaded.bytes)?;
         let artifact_path = format!(

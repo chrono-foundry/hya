@@ -354,14 +354,14 @@ async fn remote_registry_cli_lifecycle() {
     );
     cli(&["registry", "remove", "official"]).await.unwrap();
 
-    let mut signed = release(&root, "signed", "1.0.0", &[], false);
+    let mut signed = release(&root, "signed", "1.0.0", &["acme/leaf"], false);
     let artifact = &mut signed["artifacts"][0];
     let archive = fs::read(root.join(artifact["download_url"].as_str().unwrap())).unwrap();
-    let (artifact_root, proof) = signed_fixture(&archive);
+    let (artifact_root, artifact_proof) = signed_fixture(&archive);
     artifact["sigstore_bundle_url"] = json!("v1/artifacts/signed.sigstore.json");
     let signature = root.join("v1/artifacts/signed.sigstore.json");
     write(&signature, "{}");
-    bundle(&root, "signed", &[signed], "official");
+    bundle(&root, "signed", std::slice::from_ref(&signed), "official");
     let advisories = serde_json::to_vec(&json!({
         "schema_version": 1, "generated_at": "2025-01-01T00:00:02Z",
         "advisories": [{
@@ -384,13 +384,51 @@ async fn remote_registry_cli_lifecycle() {
     write(&root.join("v1/advisories.json"), advisories);
     write(&root.join("v1/advisories.json.sigstore.json"), proof);
     assert!(cli(&["install", "acme/signed", "-y"]).await.is_err());
-    write(&signature, proof);
+    write(&signature, artifact_proof);
     cli(&["install", "acme/signed", "-y"]).await.unwrap();
     assert!(
         records()
             .await
             .iter()
             .any(|r| r.bundle_id == "acme/signed" && r.trust_tier == TrustTier::Official)
+    );
+
+    bundle(&root, "leaf", std::slice::from_ref(&leaf), "verified");
+    cli(&["registry", "add", "official", &url]).await.unwrap();
+    assert!(
+        cli(&strict_install)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("official artifact acme/leaf requires a Sigstore bundle")
+    );
+    cli(&["registry", "remove", "official"]).await.unwrap();
+    let error = cli(&["install", "acme/signed", "--require-official", "-y"])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("official artifact acme/leaf requires a Sigstore bundle"),
+        "{error:#}"
+    );
+
+    let next = release(&root, "signed", "2.0.0", &[], false);
+    bundle(&root, "signed", &[signed, next], "verified");
+    let error = cli(&["upgrade", "acme/signed", "-y"]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("official artifact acme/signed requires a Sigstore bundle"),
+        "{error:#}"
+    );
+    assert!(
+        records()
+            .await
+            .iter()
+            .any(|record| record.bundle_id == "acme/signed"
+                && record.version == "1.0.0"
+                && record.trust_tier == TrustTier::Official)
     );
 
     assert!(

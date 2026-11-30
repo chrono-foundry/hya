@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Context as _;
 use clap::Subcommand;
 use hya_app::bundle_registry::{BundleRegistryRecord, NamespaceInstallPolicy};
+use hya_bundle_trust::TrustTier;
 use semver::Version;
 
 use super::{FindBackend, Scope, bundle_admin, install::install_inspected, project_dir};
@@ -72,15 +73,11 @@ async fn user_records() -> anyhow::Result<BTreeMap<String, BundleRegistryRecord>
         return Ok(BTreeMap::new());
     };
     Ok(registry
-        .snapshot_with_catalogs()
+        .snapshot()
         .await?
         .bundles
         .into_iter()
-        .map(|loaded| {
-            let mut record = loaded.record;
-            record.trust_tier = loaded.trust_tier;
-            (record.bundle_id.clone(), record)
-        })
+        .map(|record| (record.bundle_id.clone(), record))
         .collect())
 }
 
@@ -143,6 +140,7 @@ pub(super) async fn info(id: &str, registry: Option<&str>) -> anyhow::Result<()>
 pub(super) struct InstallOptions<'a> {
     pub(super) policy: NamespaceInstallPolicy,
     pub(super) scope: Scope,
+    pub(super) require_official: bool,
     pub(super) yes: bool,
     pub(super) db: &'a str,
     pub(super) find_backend: &'a FindBackend,
@@ -205,9 +203,11 @@ pub(super) async fn install(
     options: &InstallOptions<'_>,
 ) -> anyhow::Result<()> {
     let mut clients = RegistryConfig::load()?.clients(registry)?;
+    let mut require_official = options.require_official;
     let roots = if let Some(profile) = profile {
         let (pos, profile) = find_profile(&clients, profile).await?;
         let origin = clients.remove(pos);
+        require_official |= origin.is_official();
         clients.insert(0, origin);
         profile
             .bundles
@@ -239,15 +239,32 @@ pub(super) async fn install(
             }
             error
         })?;
+    let require_official =
+        require_official || bundles.iter().any(|bundle| bundle.registry.is_official());
+    let mut inspected = Vec::new();
     for bundle in bundles {
-        if bundle.artifact.is_some() {
-            install_resolved(vec![bundle.into_prebuilt()?], &installed, options).await?;
+        let strict =
+            require_official || requires_official_replacement(&installed, &bundle.manifest.id);
+        let package = if bundle.artifact.is_some() {
+            inspect_resolved(bundle.into_prebuilt()?, &installed, strict).await?
         } else {
+            anyhow::ensure!(
+                !strict && bundle.manifest.trust_tier != "official",
+                "official artifact {} requires a signed prebuilt archive",
+                bundle.manifest.id
+            );
             let bytes = bundle
                 .build_source(&build_options(&target, auto_toolchain, options))
                 .await?;
-            install_source(&bytes, options).await?;
-        }
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("source.hyabundle");
+            std::fs::write(&path, bytes)?;
+            Some((bundle_admin::inspect_installable(&path)?, None))
+        };
+        inspected.extend(package);
+    }
+    for (public, provenance) in inspected {
+        install_package(public, provenance, options).await?;
     }
     Ok(())
 }
@@ -306,67 +323,78 @@ pub(super) async fn upgrade(
         println!("no bundle upgrades available");
         return Ok(());
     }
-    install_resolved(
-        resolve(&clients, &roots, &target).await?,
-        &installed,
-        options,
-    )
-    .await
-}
-
-async fn install_resolved(
-    bundles: Vec<ResolvedBundle>,
-    installed: &BTreeMap<String, BundleRegistryRecord>,
-    options: &InstallOptions<'_>,
-) -> anyhow::Result<()> {
-    let staged = tempfile::tempdir()?;
+    let bundles = resolve(&clients, &roots, &target).await?;
+    let require_official = bundles.iter().any(|bundle| bundle.registry.is_official());
+    let mut inspected = Vec::new();
     for bundle in bundles {
-        let id = &bundle.manifest.id;
-        let artifact = &bundle.artifact;
-        let version = &bundle.version.version;
-        if let Some(existing) = installed.get(id)
-            && existing.version == *version
-            && hex::encode(existing.source_digest).eq_ignore_ascii_case(&artifact.sha256)
-            && (artifact.sigstore_bundle_url.is_none()
-                || existing.trust_tier == hya_bundle_trust::TrustTier::Official)
-        {
-            bundle
-                .registry
-                .check_artifact(id, artifact, bundle.manifest.trust_tier == "official")
-                .await?;
-            anyhow::ensure!(
-                bundle.manifest.trust_tier != "official" || artifact.sigstore_bundle_url.is_some(),
-                "official artifact {id} requires a Sigstore bundle"
-            );
-            println!("unchanged {id} {version}");
-            continue;
-        }
-        let archive = bundle
-            .registry
-            .download(id, &bundle.manifest.trust_tier, artifact)
-            .await?;
-        let path = staged.path().join("package.hyabundle");
-        std::fs::write(&path, archive.bytes)?;
-        let public = bundle_admin::inspect_installable(&path)?;
-        let [prepared] = public.prepared.bundles() else {
-            anyhow::bail!("public package must contain exactly one bundle");
-        };
-        bundle.check_bundle_identity(prepared)?;
-        let provenance = if options.scope == Scope::User {
-            archive.provenance
-        } else {
-            None
-        };
-        install_inspected(
-            public,
-            provenance,
-            options.policy,
-            options.scope,
-            options.yes,
-            options.db,
-            options.find_backend,
-        )
-        .await?;
+        let strict =
+            require_official || requires_official_replacement(&installed, &bundle.manifest.id);
+        inspected.extend(inspect_resolved(bundle, &installed, strict).await?);
+    }
+    for (public, provenance) in inspected {
+        install_package(public, provenance, options).await?;
     }
     Ok(())
+}
+
+fn requires_official_replacement(
+    installed: &BTreeMap<String, BundleRegistryRecord>,
+    id: &str,
+) -> bool {
+    installed
+        .get(id)
+        .is_some_and(|record| record.trust_tier == TrustTier::Official)
+}
+
+async fn inspect_resolved(
+    bundle: ResolvedBundle,
+    installed: &BTreeMap<String, BundleRegistryRecord>,
+    require_official: bool,
+) -> anyhow::Result<
+    Option<(
+        crate::package::PublicPackageInspection,
+        Option<hya_app::bundle_registry::BundleInstallProvenance>,
+    )>,
+> {
+    let id = &bundle.manifest.id;
+    let artifact = &bundle.artifact;
+    let version = &bundle.version.version;
+    if !require_official
+        && bundle.manifest.trust_tier != "official"
+        && artifact.sigstore_bundle_url.is_none()
+        && let Some(existing) = installed.get(id)
+        && existing.version == *version
+        && hex::encode(existing.source_digest).eq_ignore_ascii_case(&artifact.sha256)
+    {
+        bundle.registry.check_artifact(id, artifact, false).await?;
+        println!("unchanged {id} {version}");
+        return Ok(None);
+    }
+    let archive = bundle
+        .registry
+        .download(id, &bundle.manifest.trust_tier, artifact, require_official)
+        .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("package.hyabundle");
+    std::fs::write(&path, archive.bytes)?;
+    let public = bundle_admin::inspect_installable(&path)?;
+    bundle.check_bundle_identity(&public.prepared.bundles()[0])?;
+    Ok(Some((public, archive.provenance)))
+}
+
+async fn install_package(
+    public: crate::package::PublicPackageInspection,
+    provenance: Option<hya_app::bundle_registry::BundleInstallProvenance>,
+    options: &InstallOptions<'_>,
+) -> anyhow::Result<()> {
+    install_inspected(
+        public,
+        provenance.filter(|_| options.scope == Scope::User),
+        options.policy,
+        options.scope,
+        options.yes,
+        options.db,
+        options.find_backend,
+    )
+    .await
 }

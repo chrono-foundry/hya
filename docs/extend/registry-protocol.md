@@ -21,7 +21,7 @@ hya bundle registry add community https://packages.example.org/hya
 hya bundle registry refresh community
 hya bundle search --remote --registry official ''
 hya bundle info --remote hya/hashline
-hya bundle install --profile default -y
+hya bundle install --profile default --require-official -y
 hya bundle upgrade --all -y
 hya abi info --json
 ```
@@ -35,13 +35,17 @@ hya abi info --json
   target and, for native bundles, ABI version and digest. `--profile NAME`
   installs the profile's bundle specifications. `--registry NAME` or
   `--registry URL` selects a source. A direct URL can use HTTPS, loopback HTTP
-  (for example `http://127.0.0.1:8080`), or a local `file://` path. `-y` accepts prompts.
+  (for example `http://127.0.0.1:8080`), or a local `file://` path.
+  `--require-official` verifies official Sigstore provenance for every
+  archive in the dependency closure. Installs from the built-in `official`
+  registry enforce the same policy automatically. `-y` accepts prompts.
 - `install --from-source` permits a pinned source build when no prebuilt
   archive matches. `--auto-toolchain` permits installing the exact Rust
   compiler through rustup. The resulting build has `local` trust.
 - `upgrade ID` or `upgrade --all` selects newer compatible releases for
   installed user bundles. `hya update` checks installed native bundles when
-  the host ABI changes and can synchronize matching archives. Restart the
+  the host ABI changes and can synchronize matching archives. Both commands
+  require a verified official replacement for any installed official bundle. Restart the
   backend to activate native library or provider changes.
 - The release installer uses the `default` profile. Choose one with
   `scripts/hya-install.sh --profile NAME --registry URL`. Use
@@ -67,8 +71,9 @@ manifests below from a static HTTPS origin. Upload each `.hyabundle` and
 record its exact size and SHA-256. Relative URLs keep a registry relocatable.
 Publish profiles and ABI snapshots as needed. Clients try configured
 registries in order, with the implicit official root first. The registry's
-name and declared trust tier are metadata. Verification determines installed
-trust.
+name determines whether clients enforce the built-in official policy. The
+manifest trust tier cannot grant installed trust. Verification determines
+the installed tier.
 
 ## Interface definitions
 

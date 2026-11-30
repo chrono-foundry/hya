@@ -96,6 +96,9 @@ pub enum BundleCommand {
         /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
         #[arg(long)]
         registry: Option<String>,
+        /// Require verified official provenance for every registry bundle in the dependency closure.
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        require_official: bool,
         /// Build native bundles from their pinned source when no prebuilt archive matches.
         #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
         from_source: bool,
@@ -327,6 +330,7 @@ async fn run_inner(
             profile,
             registry,
             sigstore,
+            require_official,
             from_source,
             auto_toolchain,
             overwrite,
@@ -336,6 +340,7 @@ async fn run_inner(
             let install = registry::InstallOptions {
                 policy: policy(overwrite),
                 scope: scope.target(),
+                require_official,
                 yes,
                 db: &db,
                 find_backend,
@@ -346,6 +351,10 @@ async fn run_inner(
                 .filter(|value| value.starts_with("git:"))
             {
                 anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
+                anyhow::ensure!(
+                    !require_official,
+                    "--require-official requires a registry archive"
+                );
                 return registry::install_git(git, registry.as_deref(), auto_toolchain, &install)
                     .await;
             }
@@ -376,6 +385,10 @@ async fn run_inner(
                 !from_source && !auto_toolchain,
                 "source build flags require a registry or Git source"
             );
+            anyhow::ensure!(
+                !require_official,
+                "--require-official requires a registry archive"
+            );
             install_dispatch(
                 InstallInput {
                     package,
@@ -400,6 +413,7 @@ async fn run_inner(
             let options = registry::InstallOptions {
                 policy: policy(false),
                 scope: Scope::User,
+                require_official: false,
                 yes,
                 db: &db,
                 find_backend,

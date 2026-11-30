@@ -471,11 +471,12 @@ impl RegistryClient {
         id: &str,
         trust_tier: &str,
         artifact: &RegistryArtifact,
+        require_official: bool,
     ) -> anyhow::Result<VerifiedArchive> {
-        self.check_artifact(id, artifact, trust_tier == "official")
-            .await?;
+        let require_official = require_official || self.is_official() || trust_tier == "official";
+        self.check_artifact(id, artifact, require_official).await?;
         anyhow::ensure!(
-            trust_tier != "official" || artifact.sigstore_bundle_url.is_some(),
+            !require_official || artifact.sigstore_bundle_url.is_some(),
             "official artifact {id} requires a Sigstore bundle"
         );
         let url = self.url(&artifact.download_url)?;
@@ -505,6 +506,13 @@ impl RegistryClient {
         } else {
             (None, None)
         };
+        anyhow::ensure!(
+            !require_official
+                || provenance.as_ref().is_some_and(|proof| {
+                    proof.trust_tier() == hya_bundle_trust::TrustTier::Official
+                }),
+            "official artifact {id} requires verified official provenance"
+        );
         Ok(VerifiedArchive {
             bytes,
             sigstore,
