@@ -590,6 +590,46 @@ async fn refresh_context_invalidates_agents_md_and_checks_unknown_session() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let session = SessionId::new();
+    let workdir = std::env::temp_dir();
+    store
+        .append_event(
+            session,
+            &Event::SessionCreated {
+                session,
+                parent: Some(session),
+                agent: AgentName::new("hya-bare"),
+                model: ModelRef::new("hya/offline"),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.list_child_sessions(session).await.unwrap(), [session]);
+
+    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionRules::default());
+    let app = router(state_of(engine, workdir));
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.oneshot(
+            Request::delete(format!("/v2/sessions/{session}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("the parent cycle must not hang deletion")
+    .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!store.session_exists(session).await.unwrap());
+}
+
 // ---- Ephemeral Sessions ----
 
 fn ephemeral_state(store: SessionStore, grace: EphemeralGrace) -> AppState {

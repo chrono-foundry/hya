@@ -532,9 +532,17 @@ impl ServerState {
     ) -> Result<bool, crate::ApiError> {
         self.engine.ensure_session_delete_allowed(session).await?;
         let mut sessions = vec![session];
+        let mut visited = std::collections::HashSet::from([session]);
         let mut next = 0;
         while let Some(&parent) = sessions.get(next) {
-            sessions.extend(self.engine.store().list_child_sessions(parent).await?);
+            sessions.extend(
+                self.engine
+                    .store()
+                    .list_child_sessions(parent)
+                    .await?
+                    .into_iter()
+                    .filter(|&child| visited.insert(child)),
+            );
             next += 1;
         }
         let _deleting = self
