@@ -1137,6 +1137,93 @@ impl PermissionPlane {
         }
     }
 
+    fn resource_action(&self, action: Action) -> Action {
+        // The kernel's write tool historically asserts Edit checks.
+        if action == Action::Edit
+            && self
+                .invoked_operation
+                .as_ref()
+                .is_some_and(|action| action.as_str() == "write")
+        {
+            Action::custom("write")
+        } else {
+            action
+        }
+    }
+
+    async fn resource_mode(&self, action: &Action, resource: &Resource) -> Mode {
+        if let Some(policy) = self.current_policy() {
+            let model = self.active_model(&policy);
+            let explicit =
+                policy.resource_rule(model, action, resource, self.permission_workdir.as_deref());
+            let approved = self.approved_resource.as_ref().is_some_and(
+                |(approved, approved_action, approved_resource)| {
+                    Arc::ptr_eq(approved, &policy)
+                        && approved_action == action
+                        && (approved_resource == resource
+                            || match (approved_resource, resource, &self.permission_workdir) {
+                                (Resource::Path(a), Resource::Path(b), Some(workdir)) => {
+                                    crate::path::resolve_file(workdir, a)
+                                        == crate::path::resolve_file(workdir, b)
+                                }
+                                _ => false,
+                            })
+                },
+            );
+            return match explicit {
+                Some(Mode::Ask) if approved => Mode::Allow,
+                Some(mode) => mode,
+                None if approved
+                    || self.snapshot.grants(action.clone(), resource)
+                    || (self.approves_own(action) && model != PermissionModel::DontAsk) =>
+                {
+                    Mode::Allow
+                }
+                None => policy.resource_fallback(model, action, resource),
+            };
+        }
+        let model = self.invocation_policy.as_ref().map(|policy| policy.model);
+        if model == Some(PermissionModel::Danger) {
+            return Mode::Allow;
+        }
+        // Snapshot decisions take priority over remembered and call grants.
+        match self.snapshot.evaluate(action.clone(), resource) {
+            Mode::Ask => {}
+            mode => return mode,
+        }
+        if model == Some(PermissionModel::Allow)
+            || (self.call_grant && *action != Action::ExternalDirectory)
+            || self.approves_own(action)
+            || self
+                .persistent
+                .lock()
+                .await
+                .grants(action.clone(), resource)
+        {
+            return Mode::Allow;
+        }
+        if let Some(scope) = self.grant_scope()
+            && self
+                .scoped
+                .lock()
+                .await
+                .get(&scope)
+                .is_some_and(|rules| rules.grants(action.clone(), resource))
+        {
+            return Mode::Allow;
+        }
+        Mode::Ask
+    }
+
+    /// Whether an in-tool resource check can proceed without asking for approval.
+    ///
+    /// Applies the same rules and existing grants as [`Self::assert`].
+    pub async fn is_resource_allowed(&self, action: Action, resource: &Resource) -> bool {
+        self.resource_mode(&self.resource_action(action), resource)
+            .await
+            == Mode::Allow
+    }
+
     /// Resource-level check used by tools mid-execution.
     ///
     /// Call grants satisfy later asserts except [`Action::ExternalDirectory`].
@@ -1144,53 +1231,13 @@ impl PermissionPlane {
     /// # Errors
     /// Returns [`PermissionError::Denied`] or [`PermissionError::Unavailable`].
     pub async fn assert(&self, action: Action, resource: Resource) -> Result<(), PermissionError> {
-        if let Some(policy) = self.current_policy() {
-            // The kernel's write tool historically asserts Edit checks.
-            let action = if action == Action::Edit
-                && self
-                    .invoked_operation
-                    .as_ref()
-                    .is_some_and(|action| action.as_str() == "write")
-            {
-                Action::custom("write")
-            } else {
-                action
-            };
-            let model = self.active_model(&policy);
-            let explicit = policy.resource_rule(
-                model,
-                &action,
-                &resource,
-                self.permission_workdir.as_deref(),
-            );
-            let approved = self.approved_resource.as_ref().is_some_and(
-                |(approved, approved_action, approved_resource)| {
-                    Arc::ptr_eq(approved, &policy)
-                        && approved_action == &action
-                        && approved_resource == &resource
-                },
-            );
-            let mode = match explicit {
-                Some(Mode::Ask) if approved => Mode::Allow,
-                Some(mode) => mode,
-                None if approved
-                    || self.snapshot.grants(action.clone(), &resource)
-                    || (self.approves_own(&action) && model != PermissionModel::DontAsk) =>
-                {
-                    Mode::Allow
-                }
-                None => policy.resource_fallback(model, &action, &resource),
-            };
+        let managed = self.policy.is_some();
+        let action = self.resource_action(action);
+        let mode = self.resource_mode(&action, &resource).await;
+        if managed {
             return self.enforce_policy_decision(mode, action, resource).await;
         }
-        let model = self.invocation_policy.as_ref().map(|policy| policy.model);
-        // `danger` bypasses every resource check, including explicit Deny rules.
-        if model == Some(PermissionModel::Danger) {
-            return Ok(());
-        }
-        // Precedence: a snapshot Allow/Deny is authoritative. Only on Ask do we
-        // consult the accumulated "allow always" rules, then fall through to the user.
-        match self.snapshot.evaluate(action.clone(), &resource) {
+        match mode {
             Mode::Allow => return Ok(()),
             Mode::Deny => {
                 return Err(PermissionError::Denied {
@@ -1201,47 +1248,15 @@ impl PermissionPlane {
             }
             Mode::Ask => {}
         }
-        // `allow` auto-approves remaining resource checks (including ExternalDirectory)
-        // so `permission.model: allow` never prompts. Explicit Deny above still wins.
-        if model == Some(PermissionModel::Allow) {
-            return Ok(());
-        }
-        if self.call_grant && action != Action::ExternalDirectory {
-            return Ok(());
-        }
-        if self
-            .persistent
-            .lock()
-            .await
-            .grants(action.clone(), &resource)
-        {
-            return Ok(());
-        }
-        let scope = self.grant_scope();
-        if let Some(scope) = &scope
-            && self
-                .scoped
-                .lock()
-                .await
-                .get(scope)
-                .is_some_and(|rules| rules.grants(action.clone(), &resource))
-        {
-            return Ok(());
-        }
-        // ADR-0026: an outside directory is remembered as the concrete
-        // directory for this Project (or session), never as `*`; it later
-        // covers exactly that directory.
+        // External-directory grants cover the concrete directory in this Project.
         let remember = if action == Action::ExternalDirectory {
             RememberScope::Scoped {
                 pattern: resource.pattern(),
-                scope,
+                scope: self.grant_scope(),
             }
         } else {
             RememberScope::LegacyAction
         };
-        if self.approves_own(&action) {
-            return Ok(());
-        }
         if let Some(interceptor) = &self.interceptor
             && let Some(decision) = interceptor
                 .intercept(self.session, action.clone(), &resource)

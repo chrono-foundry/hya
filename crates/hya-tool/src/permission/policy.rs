@@ -1,5 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 
+use crate::path::{absolutize, normalize};
+use crate::project_scope::resolve_path;
+
 use super::{
     Action, Invocation, InvocationDecision, Mode, PermissionModel, Resource, glob_match,
     grant_directory,
@@ -188,74 +191,272 @@ impl ParsedRule {
         Ok(Self { action, pattern })
     }
 
-    /// Check a concrete operation. Relative file rules use the supplied workdir.
+    /// Check whether a rule matches a resource or any of its resolved forms.
+    ///
+    /// For Bash this tests the full command and each shell unit. Compound
+    /// allows are evaluated across all configured rules by [`PermissionPolicy`].
     #[must_use]
     pub fn matches(&self, action: &Action, resource: &Resource, workdir: Option<&Path>) -> bool {
-        let target = resource.pattern();
-        self.matches_target(action, Some(&target), workdir)
+        self.matches_subject(&Subject::new(action.clone(), resource, workdir))
     }
 
-    fn matches_target(
-        &self,
-        action: &Action,
-        target: Option<&str>,
-        workdir: Option<&Path>,
-    ) -> bool {
-        if &self.action != action
-            && !(self.action == Action::Read && *action == Action::Grep)
-            && !(self.action == Action::Edit && action.as_str() == "write")
-        {
+    fn covers(&self, action: &Action) -> bool {
+        &self.action == action
+            || (self.action == Action::Read && *action == Action::Grep)
+            || (self.action == Action::Edit && action.as_str() == "write")
+    }
+
+    fn matches_subject(&self, subject: &Subject) -> bool {
+        if !self.covers(&subject.action) {
             return false;
         }
-        if matches!(self.pattern, Pattern::Any) {
-            return true;
+        if let Target::Shell(shell) = &subject.target {
+            return shell.targets().any(|unit| self.matches_command(unit));
         }
-        let Some(target) = target else { return false };
-        match &self.pattern {
-            Pattern::Any => true,
-            Pattern::Regex(regex) => regex.is_match(target.trim()),
-            Pattern::Domain(domain) => http_host(target).is_some_and(|host| {
-                let host = host.to_ascii_lowercase();
-                if let Some(suffix) = domain.strip_prefix("*.") {
-                    host.strip_suffix(suffix)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-                } else {
-                    host == *domain
-                }
-            }),
-            Pattern::Directory(path) => Path::new(path) == Path::new(grant_directory(target)),
-            Pattern::Glob(glob) => match action {
-                Action::Bash => glob_match(glob, target.trim()),
-                Action::Mcp => glob_match(glob, &normalize_mcp(target)),
-                Action::Read | Action::Grep | Action::Edit => path_matches(glob, target, workdir),
-                _ if action.as_str() == "write" => path_matches(glob, target, workdir),
-                _ => glob_match(glob, target),
-            },
+        match (&self.pattern, &subject.target) {
+            (Pattern::Any, _) => true,
+            (Pattern::Glob(glob), Target::Paths(paths)) => {
+                let glob = glob.trim_start_matches("./");
+                paths.iter().any(|path| {
+                    path.is_absolute() == Path::new(glob).is_absolute()
+                        && glob_match(glob, &path.to_string_lossy())
+                })
+            }
+            (Pattern::Glob(glob), Target::Text(target)) if subject.action == Action::Mcp => {
+                glob_match(glob, &normalize_mcp(target))
+            }
+            (Pattern::Glob(glob), Target::Text(target)) => glob_match(glob, target),
+            (Pattern::Domain(domain), Target::Text(target)) => {
+                http_host(target).is_some_and(|host| {
+                    let host = host.to_ascii_lowercase();
+                    if let Some(suffix) = domain.strip_prefix("*.") {
+                        host.strip_suffix(suffix)
+                            .is_some_and(|prefix| prefix.ends_with('.'))
+                    } else {
+                        host == *domain
+                    }
+                })
+            }
+            (Pattern::Directory(path), Target::Text(target)) => {
+                Path::new(path) == Path::new(grant_directory(target))
+            }
+            _ => false,
         }
     }
+
+    fn matches_command(&self, command: &str) -> bool {
+        self.action == Action::Bash
+            && match &self.pattern {
+                Pattern::Any => true,
+                Pattern::Glob(glob) => bash_glob_matches(glob, command),
+                Pattern::Regex(regex) => regex.is_match(command),
+                _ => false,
+            }
+    }
+
+    fn explicitly_allows_command(&self, command: &str) -> bool {
+        self.action == Action::Bash
+            && match &self.pattern {
+                Pattern::Glob(glob) => !glob.contains('*') && glob == command,
+                Pattern::Regex(regex) => regex.is_match(command),
+                _ => false,
+            }
+    }
+}
+
+struct Subject {
+    action: Action,
+    target: Target,
+}
+
+enum Target {
+    Shell(ShellCommand),
+    Paths(Vec<PathBuf>),
+    Text(String),
+    Unspecified,
+}
+
+impl Subject {
+    fn new(action: Action, resource: &Resource, workdir: Option<&Path>) -> Self {
+        let target = match (&action, resource) {
+            (Action::Bash, Resource::Command(command)) => Target::Shell(ShellCommand::new(command)),
+            (_, Resource::Path(path)) if is_file_action(&action) => {
+                Target::Paths(path_candidates(Path::new(path), workdir))
+            }
+            // An invocation without a concrete path can match an action-wide
+            // rule, but a grep query is not a file path.
+            _ if is_file_action(&action) => Target::Unspecified,
+            _ => Target::Text(resource.pattern()),
+        };
+        Self { action, target }
+    }
+}
+
+fn is_file_action(action: &Action) -> bool {
+    matches!(action, Action::Read | Action::Grep | Action::Edit) || action.as_str() == "write"
 }
 
 fn clean_absolute(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
 
-fn path_matches(glob: &str, target: &str, workdir: Option<&Path>) -> bool {
-    let glob = glob.trim_start_matches("./");
-    let target = target.trim_start_matches("./");
-    let path = Path::new(target);
-    if Path::new(glob).is_absolute() {
-        return if path.is_absolute() {
-            glob_match(glob, target)
-        } else {
-            workdir.is_some_and(|dir| glob_match(glob, &dir.join(path).to_string_lossy()))
+fn path_candidates(path: &Path, workdir: Option<&Path>) -> Vec<PathBuf> {
+    let base = workdir.map(absolutize);
+    let absolute = match &base {
+        Some(base) => base.join(path),
+        None => absolutize(path),
+    };
+    let lexical = normalize(&absolute);
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(base) = &base {
+        if let Ok(relative) = lexical.strip_prefix(normalize(base)) {
+            candidates.push(relative.to_path_buf());
+        }
+    } else if path.is_relative() {
+        candidates.push(normalize(path));
+    }
+    candidates.push(lexical);
+    // Resolve the original spelling: a parent component after a symlink
+    // can reach a different directory than lexical normalization does.
+    if let Ok(canonical) = resolve_path(&absolute) {
+        let canonical_base = match base {
+            Some(base) => resolve_path(&base).ok(),
+            None if path.is_relative() => std::env::current_dir().ok(),
+            None => None,
         };
+        if let Some(relative) =
+            canonical_base.and_then(|base| canonical.strip_prefix(base).ok().map(Path::to_path_buf))
+        {
+            candidates.push(relative);
+        }
+        candidates.push(canonical);
     }
-    if path.is_absolute() {
-        return workdir
-            .and_then(|dir| path.strip_prefix(dir).ok())
-            .is_some_and(|relative| glob_match(glob, &relative.to_string_lossy()));
+    candidates
+}
+
+fn bash_glob_matches(glob: &str, command: &str) -> bool {
+    // The final space-star means zero or more arguments at a shell word boundary.
+    if let Some(prefix) = glob.strip_suffix(" *") {
+        glob_match(prefix, command)
+            || glob_match(glob, command)
+            || glob_match(&format!("{prefix}\t*"), command)
+    } else {
+        glob_match(glob, command)
     }
-    glob_match(glob, target)
+}
+
+struct ShellCommand {
+    full: String,
+    units: Vec<String>,
+    requires_explicit_allow: bool,
+}
+
+impl ShellCommand {
+    fn new(command: &str) -> Self {
+        let full = command.trim();
+        let bytes = full.as_bytes();
+        let mut units = Vec::new();
+        let mut start = 0;
+        let mut index = 0;
+        let mut quote = None;
+        let mut requires_explicit_allow = false;
+        let mut word_start = true;
+        while let Some(&byte) = bytes.get(index) {
+            let next = bytes.get(index + 1).copied();
+            if byte == b'\\'
+                && quote != Some(b'\'')
+                && (quote != Some(b'"')
+                    || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
+            {
+                requires_explicit_allow |= next.is_none() || next == Some(b'\n');
+                index += if next.is_some() { 2 } else { 1 };
+                word_start = false;
+                continue;
+            }
+            if let Some(active) = quote {
+                if byte == if active == b'$' { b'\'' } else { active } {
+                    quote = None;
+                } else if active == b'"' {
+                    requires_explicit_allow |=
+                        byte == b'\x60' || (byte == b'$' && next == Some(b'('));
+                }
+                index += 1;
+                continue;
+            }
+
+            match (byte, next) {
+                (b'$', Some(b'\'')) => {
+                    // ANSI-C quoting can change the spelling of a command.
+                    quote = Some(b'$');
+                    requires_explicit_allow = true;
+                    index += 1;
+                }
+                (b'\'' | b'"', _) => quote = Some(byte),
+                (b'#', _) if word_start => {
+                    push_shell_unit(&mut units, &full[start..index]);
+                    index += bytes[index..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .unwrap_or(bytes.len() - index);
+                    start = index;
+                    continue;
+                }
+                (b'&', Some(b'>'))
+                | (b'>', _)
+                | (b'<', Some(b'<' | b'('))
+                | (b'(' | b')' | b'\x60', _)
+                | (b'$', Some(b'(')) => {
+                    requires_explicit_allow = true;
+                    if byte == b'&' {
+                        index += 1;
+                    }
+                }
+                (b'{', _) if full[start..index].trim().is_empty() => {
+                    requires_explicit_allow = true;
+                }
+                (b'&' | b'|' | b';' | b'\n', _) => {
+                    push_shell_unit(&mut units, &full[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+            word_start = start == index + 1 || matches!(byte, b' ' | b'\t');
+            index += 1;
+        }
+        push_shell_unit(&mut units, &full[start..]);
+        Self {
+            full: full.to_owned(),
+            units,
+            requires_explicit_allow: requires_explicit_allow || quote.is_some(),
+        }
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.full.as_str()).chain(self.units.iter().map(String::as_str))
+    }
+
+    fn is_compound(&self) -> bool {
+        self.requires_explicit_allow || self.units.len() > 1
+    }
+
+    fn allowed_by(&self, rules: &[ParsedRule]) -> bool {
+        rules
+            .iter()
+            .any(|rule| rule.explicitly_allows_command(&self.full))
+            || (!self.requires_explicit_allow
+                && !self.units.is_empty()
+                && self
+                    .units
+                    .iter()
+                    .all(|unit| rules.iter().any(|rule| rule.matches_command(unit))))
+    }
+}
+
+fn push_shell_unit(units: &mut Vec<String>, unit: &str) {
+    let unit = unit.trim();
+    if !unit.is_empty() {
+        units.push(unit.to_owned());
+    }
 }
 
 fn dns_name(host: &str) -> bool {
@@ -372,23 +573,33 @@ impl PermissionPolicy {
         self.spec.default_mode
     }
 
-    pub(super) fn decision(
-        &self,
-        model: PermissionModel,
-        matches: impl Fn(&ParsedRule) -> bool,
-    ) -> Option<Mode> {
+    fn decision(&self, model: PermissionModel, subjects: &[Subject]) -> Option<Mode> {
         if model == PermissionModel::Danger {
             return Some(Mode::Allow);
         }
+        // Compare every spelling at each tier before considering mode fallback.
+        let matches =
+            |rule: &ParsedRule| subjects.iter().any(|subject| rule.matches_subject(subject));
         if !(model == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
-            && self.deny.iter().any(&matches)
+            && self.deny.iter().any(matches)
         {
             return Some(Mode::Deny);
         }
-        if self.ask.iter().any(&matches) {
+        if self.ask.iter().any(matches) {
             return Some(model.resolve_ask());
         }
-        self.allow.iter().any(matches).then_some(Mode::Allow)
+        let mut compound_commands = subjects.iter().filter_map(|subject| match &subject.target {
+            Target::Shell(shell) if shell.is_compound() => Some(shell),
+            _ => None,
+        });
+        let allowed = match compound_commands.next() {
+            Some(shell) => {
+                shell.allowed_by(&self.allow)
+                    && compound_commands.all(|shell| shell.allowed_by(&self.allow))
+            }
+            None => self.allow.iter().any(matches),
+        };
+        allowed.then_some(Mode::Allow)
     }
 
     pub(super) fn resource_rule(
@@ -398,7 +609,7 @@ impl PermissionPolicy {
         resource: &Resource,
         workdir: Option<&Path>,
     ) -> Option<Mode> {
-        self.decision(model, |rule| rule.matches(action, resource, workdir))
+        self.decision(model, &[Subject::new(action.clone(), resource, workdir)])
     }
 
     pub(super) fn resource_fallback(
@@ -454,9 +665,7 @@ impl PermissionPolicy {
         workdir: Option<&Path>,
     ) -> InvocationDecision {
         let (action, resource) = invocation.permission();
-        let matched = self.decision(model, |rule| {
-            invocation_matches(rule, invocation, &action, &resource, workdir)
-        });
+        let matched = self.decision(model, &invocation_subjects(invocation, workdir));
         let mode = matched.unwrap_or_else(|| {
             if action == Action::Tool {
                 model.fallback(
@@ -483,33 +692,35 @@ impl PermissionPolicy {
         invocation: Option<&Invocation>,
         workdir: Option<&Path>,
     ) -> Mode {
-        self.decision(model, |rule| {
-            rule.matches(action, resource, workdir)
-                || invocation.is_some_and(|invocation| {
-                    let (action, resource) = invocation.permission();
-                    invocation_matches(rule, invocation, &action, &resource, workdir)
-                })
-        })
-        .unwrap_or_else(|| self.resource_fallback(model, action, resource))
+        let mut subjects = vec![Subject::new(action.clone(), resource, workdir)];
+        if let Some(invocation) = invocation {
+            subjects.extend(invocation_subjects(invocation, workdir));
+        }
+        self.decision(model, &subjects)
+            .unwrap_or_else(|| self.resource_fallback(model, action, resource))
     }
 }
 
-fn invocation_matches(
-    rule: &ParsedRule,
-    invocation: &Invocation,
-    action: &Action,
-    resource: &Resource,
-    workdir: Option<&Path>,
-) -> bool {
-    rule.matches(action, resource, workdir)
-        || invocation.subjects.iter().any(|subject| {
+fn invocation_subjects(invocation: &Invocation, workdir: Option<&Path>) -> Vec<Subject> {
+    let mut subjects: Vec<_> = invocation
+        .subjects
+        .iter()
+        .map(|subject| {
             let (action, resource) = subject.permission();
-            rule.matches(&action, &resource, workdir)
+            Subject::new(action, &resource, workdir)
         })
-        || (*action == Action::Tool
-            && invocation
-                .operation()
-                .is_some_and(|operation| rule.matches_target(&operation, None, workdir)))
+        .collect();
+    if let Some((action, resource)) = &invocation.resource {
+        subjects.push(Subject::new(action.clone(), resource, workdir));
+    } else if invocation.primary.target == super::PermissionTarget::Tool
+        && let Some(action) = invocation.operation()
+    {
+        subjects.push(Subject {
+            action,
+            target: Target::Unspecified,
+        });
+    }
+    subjects
 }
 
 #[cfg(test)]
@@ -761,6 +972,182 @@ mod tests {
                 .mode,
             Mode::Deny,
         );
+    }
+
+    #[test]
+    fn bash_glob_space_star_uses_a_shell_word_boundary() {
+        for (rule, expected) in [
+            ("Bash(git diff *)", [true, true, true, false]),
+            ("Bash(git diff*)", [true, true, true, true]),
+            ("Bash(git diff)", [true, false, false, false]),
+        ] {
+            let policy = policy(PermissionModel::Default, &[], &[], &[rule]);
+            for (command, allowed) in [
+                "git diff",
+                "git diff --stat",
+                "git diff\t--stat",
+                "git diff-index",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                let invocation = Invocation::command("bash", command);
+                assert_eq!(
+                    policy.evaluate_invocation(&invocation, None).mode == Mode::Allow,
+                    allowed,
+                    "{rule}: {command:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bash_checks_units_and_requires_explicit_rules_for_complex_syntax() {
+        let policy = policy(
+            PermissionModel::Default,
+            &["Bash(rm -rf *)", "Bash(git diff && git status --blocked)"],
+            &["Bash(git status --review)"],
+            &[
+                "Bash(git diff *)",
+                "Bash(git status *)",
+                "Tool(bash)",
+                "Bash(git diff > /tmp/approved)",
+                r"Bash(re:^git diff > /tmp/approved-\d+$)",
+                "Bash(re:^git diff && get-exact$)",
+            ],
+        );
+        for (command, expected) in [
+            ("git diff && rm -rf /", Mode::Deny),
+            ("git diff; rm -rf /", Mode::Deny),
+            ("git diff | rm -rf /", Mode::Deny),
+            ("git diff & rm -rf /", Mode::Deny),
+            ("git diff || rm -rf /", Mode::Deny),
+            ("git diff\nrm -rf /", Mode::Deny),
+            ("git diff && git status --blocked", Mode::Deny),
+            ("git diff && git status --review; rm -rf /", Mode::Deny),
+            ("git diff; git status --review", Mode::Ask),
+            ("git diff; unapproved", Mode::Ask),
+            ("git diff $(rm -rf /)", Mode::Ask),
+            ("git diff \"$(rm -rf /)\"", Mode::Ask),
+            ("git diff \x60rm -rf /\x60", Mode::Ask),
+            ("git diff <(echo text)", Mode::Ask),
+            ("git diff >(echo text)", Mode::Ask),
+            ("git diff > /tmp/out", Mode::Ask),
+            ("git diff &> /tmp/out", Mode::Ask),
+            ("git diff 'unclosed", Mode::Ask),
+            ("git diff; ( git status )", Mode::Ask),
+            ("git diff; { git status; }", Mode::Ask),
+            ("git diff '$(rm -rf /); >' && git status", Mode::Allow),
+            ("git diff \"\\\"\\\\\\$\\\x60;>\" | git status", Mode::Allow),
+            (r"git diff \; \> \|", Mode::Allow),
+            ("git diff > /tmp/approved", Mode::Allow),
+            ("git diff > /tmp/approved-12", Mode::Allow),
+            ("git diff && get-exact", Mode::Allow),
+        ] {
+            let invocation = Invocation::command("bash", command);
+            assert_eq!(
+                policy.evaluate_invocation(&invocation, None).mode,
+                expected,
+                "invocation: {command:?}",
+            );
+            assert_eq!(
+                policy.evaluate_resource(&Action::Bash, &Resource::Command(command.into()), None),
+                expected,
+                "resource: {command:?}",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_rules_evaluate_lexical_and_resolved_paths_at_each_tier() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("hya-policy-{}", hya_proto::SessionId::new()));
+        let workdir = root.join("workdir");
+        fs::create_dir_all(workdir.join("sub")).expect("create workdir");
+        fs::write(workdir.join(".env"), "").expect("create file");
+        symlink(".env", workdir.join("link")).expect("link to secret");
+        symlink("sub", workdir.join("linked-dir")).expect("link to directory");
+        symlink("workdir", root.join("workdir-alias")).expect("link to workdir");
+        let canonical_workdir = workdir.canonicalize().expect("canonical workdir");
+        for (name, action) in [
+            ("Read", Action::Read),
+            ("Read", Action::Grep),
+            ("Edit", Action::Edit),
+            ("Write", Action::custom("write")),
+        ] {
+            let relative = format!("{name}(.env)");
+            let absolute = format!("{name}({})", canonical_workdir.join(".env").display());
+            let allow = format!("{name}(link)");
+            for rule in [&relative, &absolute] {
+                let deny = policy(PermissionModel::Default, &[rule], &[], &[&allow]);
+                let ask = policy(PermissionModel::Default, &[], &[rule], &[&allow]);
+                for path in [
+                    PathBuf::from("link"),
+                    PathBuf::from("sub/../.env"),
+                    workdir.join("link"),
+                ] {
+                    let resource = Resource::Path(path.to_string_lossy().into_owned());
+                    assert_eq!(
+                        deny.evaluate_resource(&action, &resource, Some(&workdir)),
+                        Mode::Deny
+                    );
+                    assert_eq!(
+                        ask.evaluate_resource(&action, &resource, Some(&workdir)),
+                        Mode::Ask
+                    );
+                    assert_eq!(
+                        deny.evaluate_resource(
+                            &action,
+                            &resource,
+                            Some(&root.join("workdir-alias"))
+                        ),
+                        Mode::Deny
+                    );
+                }
+            }
+        }
+        let write = Action::custom("write");
+        let deny = policy(
+            PermissionModel::Default,
+            &["Write(sub/new/.env)"],
+            &[],
+            &["Write"],
+        );
+        assert_eq!(
+            deny.evaluate_resource(
+                &write,
+                &Resource::Path("linked-dir/new/.env".into()),
+                Some(&workdir)
+            ),
+            Mode::Deny,
+        );
+        let deny = policy(
+            PermissionModel::Default,
+            &["Read(link)"],
+            &[],
+            &["Read(.env)"],
+        );
+        assert_eq!(
+            deny.evaluate_resource(
+                &Action::Read,
+                &Resource::Path("link".into()),
+                Some(&workdir)
+            ),
+            Mode::Deny,
+        );
+        let allow = policy(PermissionModel::Strict, &[], &[], &["Read(.env)"]);
+        assert_eq!(
+            allow.evaluate_resource(
+                &Action::Read,
+                &Resource::Path("link".into()),
+                Some(&workdir)
+            ),
+            Mode::Allow,
+        );
+        fs::remove_dir_all(root).expect("remove test directory");
     }
 
     #[tokio::test]
