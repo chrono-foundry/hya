@@ -39,3 +39,54 @@ fn pack_writes_deterministic_archive_and_rejects_bad_paths() {
     assert!(super::pack(&src, &dir.path().join("bad.zip")).is_err());
     assert!(super::pack(&out_a, &dir.path().join("c.hyabundle")).is_err());
 }
+
+#[test]
+fn packaged_native_artifact_is_checked_without_loading_the_library() {
+    use hya_bundle::{BundleSource, SourceFile};
+    use hya_runtime_abi::{ABI_VERSION_V2, TARGET_TRIPLE, abi_digest_v2_hex};
+
+    let source = BundleSource::new(
+        "native-package",
+        vec![
+            SourceFile::new("bundle.yaml", b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native, version: 1.2.3, publisher: acme }\nruntime: { kind: native, abi_version: 2, library: libexample.so }\n".to_vec()),
+            SourceFile::new("libexample.so", b"fixture bytes".to_vec()),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.hyabundle");
+    let bytes = crate::write_public_package(&source).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let inspection = crate::stage_package(&path, dir.path())
+        .unwrap()
+        .inspect()
+        .unwrap();
+    let bundle = &inspection.prepared.bundles()[0];
+    super::verify_native_artifact(bundle).unwrap();
+    let artifact = bundle.runtime().unwrap().native_artifact.clone().unwrap();
+    assert_eq!(artifact.target, TARGET_TRIPLE);
+    assert_eq!(artifact.abi_version, ABI_VERSION_V2);
+    assert_eq!(artifact.abi_digest, abi_digest_v2_hex());
+
+    let prepared = hya_bundle_prepare::prepare_package(source).unwrap();
+    let mut wrong_target = artifact.clone();
+    wrong_target.target = "aarch64-unknown-linux-musl".into();
+    let mut wrong_version = artifact.clone();
+    wrong_version.abi_version = ABI_VERSION_V2 + 1;
+    let mut wrong_digest = artifact;
+    wrong_digest.abi_digest = "0".repeat(64);
+    for (artifact, diagnostic) in [
+        (wrong_target, "target mismatch"),
+        (wrong_version, "ABI version mismatch"),
+        (wrong_digest, "ABI digest mismatch"),
+    ] {
+        let prepared = prepared.with_native_artifact(artifact).unwrap();
+        let bytes = crate::package::encode_public_package(&prepared, &inspection.files).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let packaged = crate::stage_package(&path, dir.path())
+            .unwrap()
+            .inspect()
+            .unwrap();
+        let error = super::verify_native_artifact(&packaged.prepared.bundles()[0]).unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
+}

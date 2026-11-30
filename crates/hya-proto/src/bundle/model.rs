@@ -314,6 +314,22 @@ impl PreparedNativeCapability {
     }
 }
 
+/// Build identity and library checksum for a packaged native runtime.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedNativeArtifact {
+    /// Full Cargo target triple.
+    pub target: String,
+    /// Lockstep native ABI major version.
+    pub abi_version: u32,
+    /// Full lowercase hex ABI digest.
+    pub abi_digest: String,
+    /// Compiler identity from `rustc -V`.
+    pub rustc: String,
+    /// Lowercase SHA-256 of the packaged library bytes.
+    pub library_sha256: String,
+}
+
 /// Validated top-level `runtime:` block preserved in a prepared Bundle.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -335,6 +351,9 @@ pub struct PreparedRuntime {
     /// Packaged dynamic library path inside the bundle, when `kind == Native`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
+    /// Build metadata for a packaged native library, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_artifact: Option<PreparedNativeArtifact>,
     /// Sorted, unique native capabilities, when `kind == Native`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<PreparedNativeCapability>,

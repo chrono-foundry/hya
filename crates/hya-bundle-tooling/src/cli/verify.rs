@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use hya_app::bundle_registry::NamespaceInstallPolicy;
-use hya_bundle::{BundleSource, inspect_public_package};
+use hya_bundle::{Bundle, BundleSource, inspect_public_package};
 use hya_bundle_prepare::prepare_package;
+use hya_runtime_abi::{ABI_VERSION_V2, TARGET_TRIPLE, abi_digest_v2_hex};
 
 use super::install::{action_label, preview_install, report_self_check};
 use super::smoke::run_protocol_smoke;
@@ -73,10 +74,11 @@ pub(super) async fn verify(
         return verify_directory(package, policy, scope, strict, protocol_smoke).await;
     }
     let public = bundle_admin::inspect_installable(package)?;
-    report_self_check(bundle_admin::run_self_check(&public).await?);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");
     };
+    verify_native_artifact(bundle)?;
+    report_self_check(bundle_admin::run_self_check(&public).await?);
     if strict {
         verify_strict_bundle(bundle, None, &public.files)?;
     }
@@ -129,12 +131,6 @@ async fn verify_directory(
 
     let archive_a = write_public_package(&source)
         .with_context(|| format!("pack bundle source directory {}", dir.display()))?;
-    let round_trip = inspect_public_package(&archive_a)
-        .with_context(|| format!("verify packed archive for {}", dir.display()))?;
-    anyhow::ensure!(
-        round_trip.digest() == prepared.digest(),
-        "packed archive prepared digest differs from directory source"
-    );
     if strict {
         let archive_b = write_public_package(&source)
             .with_context(|| format!("re-pack bundle source directory {}", dir.display()))?;
@@ -186,6 +182,32 @@ async fn verify_directory(
     if let Some(status) = smoke_status {
         println!("protocol_smoke={status}");
     }
+    Ok(())
+}
+
+fn verify_native_artifact(bundle: &Bundle) -> anyhow::Result<()> {
+    let Some(artifact) = bundle
+        .runtime()
+        .and_then(|runtime| runtime.native_artifact.as_ref())
+    else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        artifact.target == TARGET_TRIPLE,
+        "native artifact target mismatch: package {}, host {TARGET_TRIPLE}",
+        artifact.target,
+    );
+    anyhow::ensure!(
+        artifact.abi_version == ABI_VERSION_V2,
+        "native artifact ABI version mismatch: package {}, host {ABI_VERSION_V2}",
+        artifact.abi_version,
+    );
+    let digest = abi_digest_v2_hex();
+    anyhow::ensure!(
+        artifact.abi_digest == digest,
+        "native artifact ABI digest mismatch: package {}, host {digest}",
+        artifact.abi_digest,
+    );
     Ok(())
 }
 

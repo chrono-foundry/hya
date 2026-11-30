@@ -14,6 +14,8 @@ use hya_bundle::{
     SourceFile, read_public_package,
 };
 use hya_bundle_prepare::package_closure_with_prepared;
+use hya_proto::bundle::PreparedNativeArtifact;
+use hya_runtime_abi::{ABI_VERSION_V2, RUSTC_VERSION, TARGET_TRIPLE, abi_digest_v2_hex};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 use sha2::{Digest, Sha256};
 
@@ -159,6 +161,16 @@ impl StagedPackage {
             "public-package",
             files.clone(),
         ))?;
+        let [bundle] = prepared.bundles() else {
+            return Err(BundleError::NonCanonicalPreparedCatalog);
+        };
+        let reprepared = match bundle
+            .runtime()
+            .and_then(|runtime| runtime.native_artifact.clone())
+        {
+            Some(artifact) => reprepared.with_native_artifact(artifact)?,
+            None => reprepared,
+        };
         if reprepared.digest() != prepared.digest() || reprepared.bytes() != prepared.bytes() {
             return Err(BundleError::PreparedDigestMismatch {
                 expected: reprepared.digest().to_string(),
@@ -282,6 +294,35 @@ impl Drop for StagedPackage {
 /// [`BundleError::Io`] when the archive cannot be encoded.
 pub fn write_public_package(source: &BundleSource) -> Result<Vec<u8>, BundleError> {
     let (prepared, closure) = package_closure_with_prepared(source)?;
+    let [bundle] = prepared.bundles() else {
+        return Err(BundleError::NonCanonicalPreparedCatalog);
+    };
+    let prepared = if let Some(library) = bundle
+        .runtime()
+        .and_then(|runtime| runtime.library.as_deref())
+    {
+        let resource = bundle
+            .extensions()
+            .iter()
+            .find(|resource| resource.source_path == library)
+            .ok_or(BundleError::NonCanonicalPreparedCatalog)?;
+        prepared.with_native_artifact(PreparedNativeArtifact {
+            target: TARGET_TRIPLE.to_owned(),
+            abi_version: ABI_VERSION_V2,
+            abi_digest: abi_digest_v2_hex(),
+            rustc: RUSTC_VERSION.to_owned(),
+            library_sha256: resource.digest.clone(),
+        })?
+    } else {
+        prepared
+    };
+    encode_public_package(&prepared, &closure)
+}
+
+pub(crate) fn encode_public_package(
+    prepared: &PreparedCatalog,
+    closure: &[SourceFile],
+) -> Result<Vec<u8>, BundleError> {
     let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(closure.len() + 1);
     entries.push((PREPARED_ARCHIVE_ENTRY, prepared.bytes()));
     entries.extend(closure.iter().map(|file| (file.path(), file.bytes())));

@@ -568,6 +568,17 @@ For the full `HostRuntime` sub-trait reference, `ExtensionPlanes`/`ErasedPlane` 
   - Platform-independent bundles (Static / JS / TUI): `<publisher>-<name>-<version>.hyabundle` (installed built-ins use `hya-<name>.hyabundle`).
   - Platform-specific Native bundles: `<publisher>-<name>-<version>-<target-triple>.hyabundle` (installed built-ins use `hya-<name>.hyabundle`).
 
+A package with a compiled `runtime.library` includes optional
+`runtime.native_artifact` in `.hya-prepared.json`. It records the packer's
+`target` (Cargo triple), `abi_version` (integer), `abi_digest` (64 lowercase
+hex characters), `rustc` (compiler identity), and `library_sha256` (64
+lowercase hex characters covering the packed library bytes). Use a packer
+built for the same target and ABI as the library. Archive verification checks
+the library checksum and compares target, ABI version, and digest before
+running the bundle self-check or protocol smoke. The runtime loader still
+checks the library's exported digest before registration. Packages without
+`native_artifact` continue to use the runtime check.
+
 ### 6.2 Packaging & Verification Commands
 
 `hya bundle` provides self-contained packaging and validation commands so authors and external CI pipelines only need the `hya` binary (never `xtask` or the Hya Rust source tree):

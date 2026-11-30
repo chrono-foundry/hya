@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use hya_proto::AgentName;
+use hya_proto::{AgentName, bundle::PreparedNativeArtifact};
 use sha2::{Digest, Sha256};
 
 use crate::error::BundleError;
@@ -52,6 +52,29 @@ const MAX_PERMISSION_MODES_PER_BUNDLE: usize = 16;
 const RESERVED_PERMISSION_MODE_IDS: [&str; 2] = ["manual", "yolo"];
 
 impl PreparedCatalog {
+    /// Bind archive-only build metadata to the prepared native library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no native library with the supplied checksum
+    /// or the updated catalog cannot be encoded.
+    pub fn with_native_artifact(
+        &self,
+        artifact: PreparedNativeArtifact,
+    ) -> Result<Self, BundleError> {
+        let mut bundle = self.bundle.as_ref().clone();
+        let runtime = bundle
+            .runtime
+            .as_mut()
+            .ok_or(BundleError::NonCanonicalPreparedCatalog)?;
+        runtime.native_artifact = Some(artifact);
+        set_bundle_digest(&mut bundle)?;
+        let bytes = serde_json::to_vec(&bundle).map_err(|error| BundleError::PreparedEncode {
+            detail: error.to_string(),
+        })?;
+        Self::decode(&bytes, &digest_bytes(&bytes))
+    }
+
     /// Decode canonical prepared bytes and verify catalog, payload, content,
     /// closure, and index integrity before publication.
     ///
@@ -1253,6 +1276,17 @@ fn validate_prepared_runtime(bundle: &Bundle) -> bool {
     let Some(runtime) = bundle.runtime() else {
         return true;
     };
+    if let Some(artifact) = &runtime.native_artifact {
+        let library_matches = runtime.kind == PreparedRuntimeKind::Native
+            && runtime.library.as_ref().is_some_and(|library| {
+                bundle.extensions().iter().any(|resource| {
+                    resource.source_path == *library && resource.digest == artifact.library_sha256
+                })
+            });
+        if !library_matches {
+            return false;
+        }
+    }
     match runtime.kind {
         PreparedRuntimeKind::Static => {
             runtime.mode.is_none()

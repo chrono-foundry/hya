@@ -1635,6 +1635,7 @@ dependencies = [
  "hya-engine",
  "hya-plugin-claude",
  "hya-proto",
+ "hya-runtime-abi",
  "hya-server",
  "hya-tool",
  "hya-version",
