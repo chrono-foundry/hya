@@ -863,6 +863,7 @@ fn smoke_release_installer(
             OsString::from(format!("file://{}", releases.display())),
         ),
     ];
+    let removed_installer_env = ["HYA_HOME"];
     run_checked(
         OsStr::new("sh"),
         &[
@@ -873,7 +874,7 @@ fn smoke_release_installer(
         ],
         scratch.path(),
         &envs,
-        &[],
+        &removed_installer_env,
     )
     .context("install the unified release archive")?;
     verify_package_layout(&installed, target)?;
@@ -883,7 +884,7 @@ fn smoke_release_installer(
         &arg_list(&["--version"]),
         scratch.path(),
         &envs,
-        &[],
+        &removed_installer_env,
     )?;
     ensure!(
         combined_output(&version_output).trim() == format!("hya {version}"),
@@ -895,7 +896,7 @@ fn smoke_release_installer(
         &arg_list(&["--version"]),
         scratch.path(),
         &envs,
-        &[],
+        &removed_installer_env,
     )?;
     ensure!(
         combined_output(&migration_output).trim() == format!("hya-migration {version}"),
@@ -906,7 +907,7 @@ fn smoke_release_installer(
         &arg_list(&["update"]),
         scratch.path(),
         &envs,
-        &[],
+        &removed_installer_env,
     )
     .context("run hya update against the installed release")?;
     ensure!(
@@ -942,12 +943,12 @@ fn smoke_claude_adapter(
     fs::create_dir_all(&config_dir)?;
     let plugin_dir = serde_json::to_string(&plugin)?;
     fs::write(
-        config_dir.join("config.yaml"),
+        config_dir.join("config.toml"),
         format!(
-            "schema_version: 2\nplugins:\n  claude-smoke:\n    kind: claude\n    plugin_dir: {plugin_dir}\n"
+            "schema_version = 3\n\n[plugins.claude-smoke]\nkind = \"claude\"\nplugin_dir = {plugin_dir}\n"
         ),
     )?;
-    let removed_env = ["HYA_CLAUDE_ADAPTER_DIR", "BUN"];
+    let removed_env = ["HYA_CLAUDE_ADAPTER_DIR", "BUN", "HYA_HOME"];
     run_checked(
         backend.as_os_str(),
         &arg_list(&[
