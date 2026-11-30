@@ -18,7 +18,7 @@ This page explains how `hya-server` serves HTTP and gRPC from one port, how `hya
 
 ## 2. Blind Zero-Trust Relay (`crates/hya-relay`)
 
-`hya-relay` (`proto/hya/relay/v1`, [ADR-0025](../adr/0025-secure-relay.md)) has zero dependency on runtime crates and splits remote access into three roles:
+`hya-relay` (`proto/hya/relay/v1`) has zero dependency on runtime crates and splits remote access into three roles:
 
 ```mermaid
 sequenceDiagram
@@ -41,7 +41,7 @@ sequenceDiagram
 
 ## 3. OpenTUI Frontend (`packages/hya-tui`)
 
-`packages/hya-tui` (Solid + `@opentui/solid` on Bun) is Hya's sole interactive UI ([ADR-0019](../adr/0019-adopt-opentui-frontend.md), [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)):
+`packages/hya-tui` (Solid + `@opentui/solid` on Bun) is Hya's sole interactive UI:
 
 - **Pure `hya.v2` transport:** Both `HyaClient` (HTTP/JSON+SSE under `/v2/*`) and `GrpcHyaClient` (`src/proto/hya/v2/*.proto`) speak exclusively `hya.v2`. Domain-specific endpoints (multi-agent roster/steer/archive, workflow listing/state/commands, channel inboxes) are never hardcoded in `packages/hya-tui`; bundles invoke their own endpoints through confined `BundleApi` calls.
 - **Server projection is authoritative:** The TUI never builds a competing state model from raw SSE tokens. Live `seq = 0` deltas animate the active streaming block in `src/state/store.ts`, while durable boundaries (`messageFinished`, `sessionReverted`, `catalogUpdated`, `extensionEvent`, `resync`) reconcile directly against `/v2` server projections (`SessionInfo`, `SessionInfo.extensions`, messages).
@@ -55,7 +55,7 @@ sequenceDiagram
 
 ## 4. Browser WebUI & PTY Host (`packages/hya-tui-web`)
 
-`packages/hya-tui-web` ([ADR-0018](../adr/0018-browser-rendered-tui-test-environment.md), [ADR-0020](../adr/0020-bundle-tui-and-webui-in-hya.md)) is intentionally **generic**: it knows nothing about Hya's domain logic.
+`packages/hya-tui-web` is intentionally **generic**: it knows nothing about Hya's domain logic.
 
 - For each browser tab on `http://127.0.0.1:3250`, it spawns `bun packages/hya-tui/src/main.ts ... --web-tab` on a real OS PTY (`Bun.spawn({ terminal })`) and exchanges `PtyClientFrame` / `PtyServerFrame` WebSocket messages with `xterm.js` in the browser.
 - Standard terminal escape sequences drive browser features naturally: **OSC 0/2** sets `document.title`, **OSC 9/777** triggers deduplicated browser desktop `Notification`s when the tab is unfocused, **OSC 52** copies text to the clipboard, and dropped/pasted files upload to a `0700` temp directory and paste their quoted local paths into the PTY.

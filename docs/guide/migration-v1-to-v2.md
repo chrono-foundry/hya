@@ -2,7 +2,7 @@
 
 ## 1. Introduction
 
-Hya v2 ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)) is a clean-sheet modular release: the runtime speaks only `hya.v2`, `hya-store` enforces SQLite `format_version = 2`, `config.yaml` requires `schema_version: 2`, `hyabundle` accepts `schema_version: 2` only, and `packages/hya-tui` requires `tui.json` `paneLayout` `version: 4` and `@hya/tui-sdk` v2 (`api_version: 2`).
+Hya v2 is a clean-sheet modular release: the runtime speaks only `hya.v2`, `hya-store` enforces SQLite `format_version = 2`, `config.yaml` requires `schema_version: 2`, `hyabundle` accepts `schema_version: 2` only, and `packages/hya-tui` requires `tui.json` `paneLayout` `version: 4` and `@hya/tui-sdk` v2 (`api_version: 2`).
 
 Rather than carrying legacy v1 compatibility shims inside the runtime crates, **100% of v1-to-v2 upgrade logic is isolated in the standalone `hya-migration` CLI binary** (`crates/hya-migration`, packaged alongside `bin/hya` in release archives).
 

@@ -1,6 +1,6 @@
 # Bundle trust verification
 
-This Rust library implements the trust policy from [ADR-0042](../../docs/adr/0042-bundle-distribution-registry-and-sigstore-trust.md). It verifies signed artifact digests offline and classifies artifacts that satisfy the official release policy. The caller supplies the artifact digest, detached Sigstore bundle, trust root and release policy.
+This Rust library implements Hya's bundle trust policy (see [Open Static Registry Protocol v1](../../docs/extend/registry-protocol.md)). It verifies signed artifact digests offline and classifies artifacts that satisfy the official release policy. The caller supplies the artifact digest, detached Sigstore bundle, trust root and release policy.
 
 ## Verify an artifact
 

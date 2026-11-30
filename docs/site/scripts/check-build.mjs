@@ -25,7 +25,7 @@ assert.ok(landingHtml.includes('href="docs/"'), 'Root landing page must link to 
 
 // 2. Verify Starlight documentation pages, navigation, assets, OpenAPI, and Pagefind
 const htmlFiles = readdirSync(docsOutput, { recursive: true }).filter((file) => file.endsWith('.html'));
-assert.ok(htmlFiles.length >= 65, 'Expected the documentation pages to be rendered');
+assert.ok(htmlFiles.length >= 45, 'Expected the documentation pages to be rendered');
 assert.ok(existsSync(path.join(docsOutput, 'pagefind/pagefind.js')), 'Missing production search index');
 JSON.parse(readFileSync(path.join(docsOutput, 'protocol/openapi.json'), 'utf8'));
 

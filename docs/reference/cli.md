@@ -470,7 +470,7 @@ hya bundle info --scope user hya/plan
 
 `--sigstore <PATH>` takes a Sigstore bundle JSON file authenticating the
 SHA-256 of the exact `.hyabundle` archive. It accepts user-scope package installs
-and checks the official release policy from [ADR-0043](../adr/0043-bundle-distribution-registry-and-sigstore-trust.md) before confirmation,
+and checks the official release policy from the [Open Static Registry Protocol](../extend/registry-protocol.md#sigstore-verification-and-trust-tiers) before confirmation,
 package self-checks, or registry writes. An unreadable, invalid, mismatched,
 or unofficial proof aborts installation. Unsigned installs and project bundles
 use the `local` tier and the `internal_public` tool plane. Reinstall the same

@@ -2,7 +2,7 @@
 
 Config v3 splits backend settings, provider declarations, credentials,
 permissions, and TUI state across files with separate purposes under the unified XDG /
-`HYA_HOME` layout (ADR-0041). The session database continues to use SQLite
+`HYA_HOME` layout. The session database continues to use SQLite
 format v2. If Hya finds a legacy `config.yaml` beside a missing default
 `config.toml`, startup fails fast and directs you to run `hya-migration run`
 so it cannot silently boot with defaults in place of your existing settings.

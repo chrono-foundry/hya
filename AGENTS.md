@@ -228,7 +228,7 @@ do not decide that their own objective is done.
 | `.dev/` | Local development notes, experiments, and helpers. |
 | `.lint/` | Local error-correction material and checks beyond unit tests. |
 | `.agents/spec` | Project coding guidelines. Read the relevant layer's `index.md` before changing code. |
-| `docs` | Project documentation organized into Getting Started (`docs/getting-started/`), Guides (`docs/guide/`), Reference (`docs/reference/`), Extending & Protocol (`docs/extend/`, `docs/protocol/`), and Architecture & Contributing (`docs/architecture/`, `docs/contributing/`, `docs/adr/`). |
+| `docs` | Project documentation organized into Getting Started (`docs/getting-started/`), Guides (`docs/guide/`), Reference (`docs/reference/`), Extending & Protocol (`docs/extend/`, `docs/protocol/`), and Architecture & Contributing (`docs/architecture/`, `docs/contributing/`). |
 
 ## Change Guidance
 
