@@ -46,6 +46,18 @@ impl ParsedConfig {
     pub fn builtin_bundles(&self) -> &hya_bundle::BuiltinBundleSelection {
         &self.file.bundles.builtin
     }
+
+    /// The configured `default_model`, if set.
+    #[must_use]
+    pub fn default_model(&self) -> Option<&str> {
+        self.file.default_model.as_deref()
+    }
+
+    /// Number of declared providers in the active models catalog.
+    #[must_use]
+    pub fn provider_count(&self) -> usize {
+        self.models.providers.len()
+    }
 }
 
 fn failed_result(error: &CatalogFailure) -> ProviderCatalogResult {

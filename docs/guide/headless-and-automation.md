@@ -4,9 +4,9 @@ You don't need to open an interactive screen to use Hya. From shell scripts, Mak
 
 | Mode | Command | When it stops |
 | --- | --- | --- |
-| **Single run** | `hya exec "<prompt>"` | After finishing one turn (including any tool calls it makes) |
-| **Goal mode** | `hya -p "<goal>"` | When a separate **judge model** agrees the goal is met (or `--max-iterations` runs out) |
-| **Loop mode** | `hya loop --target "..." --until "<cmd>"` | When your **shell command exits `0`** and the verifier agrees (or `--budget` runs out) |
+| **Single run** | `hya exec "<prompt>"` (or `hya -p "<prompt>"`) | After finishing one turn (including any tool calls it makes) |
+| **Goal mode** | `hya goal "<goal>"` | When a separate **judge model** agrees the goal is met (or `--max-iterations` runs out) |
+| **Loop mode** | `hya loop "<target>" --until "<cmd>"` | When your **shell command exits `0`** and the verifier agrees (or `--max-iterations` runs out) |
 
 ---
 
@@ -24,10 +24,11 @@ git diff HEAD~1 | hya exec "Review this diff for obvious bugs"
 
 ### Saving history vs running in memory
 
-By default, `hya exec` keeps its history in memory and throws it away when the command finishes, so parallel scripts never fight over a database lock. Pass `--db` if you want to keep the session on disk and inspect or resume it later:
+By default, `hya exec` persists to `~/.local/state/hya/sessions.db` (or `--db <PATH>`), so you can follow up with `hya exec -c "..."` or `hya exec -s <ID> "..."`. Pass `--ephemeral` to run on a transient in-memory store so parallel scripts never touch disk or wait on a database lock:
 
 ```sh
 hya --db ./ci-run.db exec "Fix formatting issues in src/"
+hya exec --ephemeral "Quick one-off check without saving to disk"
 ```
 
 ### JSON output for scripts (`--json`)
@@ -40,7 +41,7 @@ hya exec --json "List all public endpoints" | jq -r 'select(.event.type == "mess
 
 ### Bare mode (`hya --bare`)
 
-Want a lean runtime with **zero** built-in bundles (`bundles/builtin/`), the minimal `hya-bare` agent, and only the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`)? Pass the global `--bare` flag on `hya exec`, `hya serve`, or interactive `hya`:
+Want a lean runtime with **zero** built-in bundles (`bundles/builtin/`), the minimal `hya-bare` agent, and only the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`) plus built-in `code-mode` (without `agent()`)? Pass the global `--bare` flag on `hya exec`, `hya server run`, or interactive `hya`:
 
 ```sh
 # Headless bare run (keeps AGENTS.md, disk skills, MCP, and user/project plugins)
@@ -50,7 +51,7 @@ hya exec --bare "Fix the failing assertion in tests/math.test.ts"
 hya exec --bare --pure "Benchmark prompt"
 
 # Bare server or interactive TUI
-hya serve --bare --bind 127.0.0.1:8080
+hya server run --bare --bind 127.0.0.1:8080
 hya --bare
 ```
 
@@ -58,23 +59,23 @@ Because `--bare` uses the unified `SessionEngine`, it still enforces your config
 
 ---
 
-## 2. Autopilot with a judge (`hya -p` Goal Mode)
+## 2. Autopilot with a judge (`hya goal` Goal Mode)
 
 In regular chat tools, an AI sometimes stops early and says *"All done!"* when two files are still broken.
 
-**Goal mode (`hya -p`)** fixes that by separating the **worker** from the **judge**. Goal mode is provided by the built-in **`hya/goal`** native ABI v2 bundle (the `hya/goal:goal` driver + `goal-contract`, `guided-goal`, and `evaluator-prompt` skills + `hya-goal-guide` and `hya-goal-verifier` agents). After Hya finishes a round of work, an independent evaluator (a registered `hya/goal:evaluate` hook or the tool-free model verifier) checks the transcript before letting Hya stop. If anything is missing, Hya gets sent back to finish the job.
+**Goal mode (`hya goal`)** fixes that by separating the **worker** from the **judge**. Goal mode is provided by the built-in **`hya/goal`** native ABI v2 bundle (the `hya/goal:goal` driver + `goal-contract`, `guided-goal`, and `evaluator-prompt` skills + `hya-goal-guide` and `hya-goal-verifier` agents). After Hya finishes a round of work, an independent evaluator (a registered `hya/goal:evaluate` hook or the tool-free model verifier) checks the transcript before letting Hya stop. If anything is missing, Hya gets sent back to finish the job.
 
-> **Bundle availability:** Goal mode requires `hya/goal` to be enabled (default in `profile = "full"`). Without `hya/goal` (`hya --bare -p "..."`, or `bundles.builtin.disable = ["hya/goal"]`), `-p` runs one unverified headless turn instead and the goal-mode flags are not available. Configure the default judge model per bundle in `~/.config/hya/bundles/hya%2Fgoal/config.yml` (`goal.evaluator_model`), or override it per run with `--evaluator-model`.
+> **Bundle availability:** Goal mode requires `hya/goal` to be enabled (default in `profile = "full"`). Without `hya/goal` (`--bare`, or `bundles.builtin.disable = ["hya/goal"]`), `hya goal` does not exist (`unrecognized subcommand 'goal'`). Root `hya -p "<prompt>"` always runs a single headless turn like `hya exec`. Configure the default judge model per bundle under `[bundles."hya/goal"]` in `~/.config/hya/config.toml` (or `~/.config/hya/bundles/hya/goal.toml`, `goal.evaluator_model`), or override it per run with `--evaluator-model`.
 
 ```sh
-hya -p "Add unit tests for src/billing.rs and make sure cargo test passes" \
+hya goal "Add unit tests for src/billing.rs and make sure cargo test passes" \
   --max-iterations 6
 ```
 
 You can pick a fast or strict model specifically for judging:
 
 ```sh
-hya -p "Clean up all compiler warnings" \
+hya goal "Clean up all compiler warnings" \
   --evaluator-model anthropic/claude-sonnet-4-6 \
   --max-iterations 5
 ```
@@ -84,7 +85,7 @@ hya -p "Clean up all compiler warnings" \
 Plain sentences work fine, or you can write a structured goal file with five clear headings (`## Objective`, `## Success criteria`, `## Verification`, `## Boundaries`, `## Stop conditions`) so the judge knows the exact command Hya must run to prove success:
 
 ```sh
-hya -p "$(cat <<'EOF'
+hya goal "$(cat <<'EOF'
 ## Objective
 Convert src/config.js to TypeScript.
 
@@ -114,9 +115,9 @@ When you already have a test suite, typechecker, or linter that tells you pass/f
 
 ```sh
 hya loop \
-  --target "Make all workspace clippy lints and unit tests pass" \
+  "Make all workspace clippy lints and unit tests pass" \
   --until "cargo clippy --workspace -- -D warnings && cargo test --workspace" \
-  --budget 8
+  --max-iterations 8
 ```
 
 > **Safety guard:** In `--until` / `--while`, exit codes `0` and `1` mean "met" or "not met yet." Any other exit code (like `127` command not found or a syntax error in your check command) stops the loop immediately with an error instead of burning through your token budget on a broken check!

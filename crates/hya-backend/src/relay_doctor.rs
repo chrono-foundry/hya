@@ -23,45 +23,39 @@ use hya_relay::transport::TransportError;
 use serde::Serialize;
 use tokio::time::timeout;
 
-/// `hya relay` subcommands.
-#[derive(clap::Subcommand)]
-pub(crate) enum RelayCommand {
-    /// Probe a proxy URL or relay link and recommend a `t=` value.
-    Doctor {
-        /// `https://…`/`http://…` proxy URL, a redacted
-        /// `hya://`/`hya+insecure://` link (no `#…`), a full link, or `-` to
-        /// read it from stdin. The link's secret is never printed; a full
-        /// link as an argument prints a process-listing warning.
-        target: String,
-        /// Extra trusted CA certificates (PEM), for a private CA.
-        #[arg(long)]
-        relay_ca: Option<PathBuf>,
-        /// Deadline for each probe, in seconds.
-        #[arg(long, default_value_t = 5)]
-        timeout: u64,
-        /// Also measure how long an idle stream survives on this path
-        /// (bounded at 130 s); needs a link with a room that currently has a
-        /// host registered.
-        #[arg(long)]
-        measure_idle: bool,
-        /// Emit the report as JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
+/// `hya relay doctor` flags.
+#[derive(clap::Args, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RelayDoctorArgs {
+    /// `https://…`/`http://…` proxy URL, a redacted `hya://`/`hya+insecure://`
+    /// link (no `#…`), a full link, or `-` to read it from stdin.
+    pub(crate) target: String,
+    /// Extra trusted CA certificates (PEM), for a private CA.
+    #[arg(long = "ca", value_name = "PEM")]
+    pub(crate) ca: Option<PathBuf>,
+    /// Deadline for each probe, in seconds.
+    #[arg(long, default_value_t = 5, value_name = "SECONDS")]
+    pub(crate) timeout: u64,
+    /// Also measure how long an idle stream survives on this path (bounded at
+    /// 130 s); needs a link with a room that currently has a host registered.
+    #[arg(long)]
+    pub(crate) measure_idle: bool,
+    /// Emit the report as JSON instead of text.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// Run `hya relay doctor`. Returns the process exit code (0: at least one
 /// binding works; 1: neither does).
-pub(crate) async fn run(command: RelayCommand) -> anyhow::Result<i32> {
-    let RelayCommand::Doctor {
+pub(crate) async fn run(args: RelayDoctorArgs) -> anyhow::Result<i32> {
+    let RelayDoctorArgs {
         target,
-        relay_ca,
+        ca,
         timeout: timeout_secs,
         measure_idle,
         json,
-    } = command;
+    } = args;
     let options = DoctorOptions {
-        relay_ca,
+        relay_ca: ca,
         timeout: Duration::from_secs(timeout_secs),
         measure_idle,
         idle_cap: MAX_IDLE_MEASUREMENT,

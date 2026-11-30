@@ -425,7 +425,7 @@ export function workspaceDb(workspace: Workspace): string {
 export function daemon(workspace: Workspace, args: string[]): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const { HYA_MODEL: _model, ...inherited } = process.env
   return new Promise((resolve, reject) => {
-    const child = spawn(hyaBin, ["serve", ...args, "--db", workspaceDb(workspace)], { cwd: workspace.dir, env: { ...inherited, ...workspace.env }, stdio: ["ignore", "pipe", "pipe"] })
+    const child = spawn(hyaBin, ["server", ...args, "--db", workspaceDb(workspace)], { cwd: workspace.dir, env: { ...inherited, ...workspace.env }, stdio: ["ignore", "pipe", "pipe"] })
     let stdout = ""
     let stderr = ""
     child.stdout!.on("data", (chunk: Buffer) => (stdout += chunk.toString()))

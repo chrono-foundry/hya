@@ -81,16 +81,16 @@ const alive = (pid: number): boolean => {
   }
 }
 
-// --- The backend daemon (ADR-0023): `hya serve start --json` starts or finds it.
+// --- The backend daemon (ADR-0023): `hya server start --json` starts or finds it.
 
 const daemonJson = (pid: number, started: boolean, url = "http://127.0.0.1:4321") =>
   JSON.stringify({ url, pid, version: "0.41.0", startedAt: 1_700_000_000_000, db: "/s/sessions.db", log: "/s/sessions.db.server.log", started })
 
-test("starts the daemon with `hya serve start --json --db <db>` in the directory and reads what it reports", async () => {
+test("starts the daemon with `hya server start --json --db <db>` in the directory and reads what it reports", async () => {
   const { bin, dir } = await fakeHya(`echo "note: noise" >&2\necho '${daemonJson(4242, true)}'`)
   const info = await startDaemon({ bin, directory: dir, db: join(dir, "s.db") })
   expect(info).toEqual({ url: "http://127.0.0.1:4321", pid: 4242, version: "0.41.0", startedAt: 1_700_000_000_000, db: "/s/sessions.db", started: true } satisfies DaemonInfo)
-  expect((await readFile(join(dir, "argv"), "utf8")).trim()).toBe(`serve start --json --db ${join(dir, "s.db")}`)
+  expect((await readFile(join(dir, "argv"), "utf8")).trim()).toBe(`server start --json --db ${join(dir, "s.db")}`)
   expect(await Bun.file(join(dir, "cwd")).text()).toContain(dir.split("/").at(-1)!)
 })
 
@@ -98,7 +98,7 @@ test("a failed daemon start is an error carrying its exit code and output", asyn
   const { bin, dir } = await fakeHya(`echo "Error: the hya server daemon did not answer within 60 s" >&2\nexit 1`)
   const failure = await startDaemon({ bin, directory: dir, db: join(dir, "s.db") }).then(() => undefined, (error: unknown) => error)
   expect(failure).toBeInstanceOf(BackendError)
-  expect((failure as BackendError).message).toContain("hya serve start exited with code 1")
+  expect((failure as BackendError).message).toContain("hya server start exited with code 1")
   expect((failure as BackendError).detail).toContain("did not answer within 60 s")
   expect((failure as BackendError).exitCode).toBe(1)
 })

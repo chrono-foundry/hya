@@ -1,10 +1,18 @@
-use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::agent_cmd::AgentCommand;
-use crate::auth_cmd::OauthCommand;
+use crate::auth_cmd::AuthCommand;
+use crate::models_cmd::ModelCommand;
+use crate::provider_cmd::ProviderCommand;
 use crate::proxy_cmd::ProxyArgs;
-use crate::relay_doctor::RelayCommand;
+use crate::relay_doctor::RelayDoctorArgs;
+use crate::sessions_cmd::SessionCommand;
 use hya_bundle_tooling::cli::BundleCommand;
+
+/// Default WebUI port of bare `hya` and `hya attach` (`--web-port` overrides it).
+pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
 
 #[derive(Parser)]
 #[command(
@@ -12,11 +20,12 @@ use hya_bundle_tooling::cli::BundleCommand;
     version,
     about = "hya — a multi-agent coding agent",
     long_about = "hya — a multi-agent coding agent.\n\n\
-        Run bare `hya` in a terminal to start the TUI and the WebUI: it connects to \
-        the backend daemon of the database (starting one if none runs), then runs \
-        the terminal TUI and the WebUI on http://127.0.0.1:3250 (`--port` to change). \
-        The daemon keeps running after you quit; `hya serve status|stop|restart` \
-        control it. Needs Bun. Subcommands select headless, server, and admin areas."
+        Run bare `hya` in a terminal to open the TUI and WebUI (http://127.0.0.1:3250) \
+        against the local database's backend daemon (auto-started if not running). \
+        Use `hya attach` to connect to an existing or remote backend, `hya exec` (or `-p`) \
+        for single-turn headless runs, `hya server` for daemon lifecycle, `hya relay` for \
+        encrypted remote access, and `hya auth`/`provider`/`model`/`session`/`bundle` for \
+        administration."
 )]
 pub(crate) struct Cli {
     /// Base configuration file (overrides HYA_CONFIG).
@@ -27,76 +36,41 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "HYA_PROFILE", value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
-    /// Headless prompt. An enabled bundle may claim `-p` with its own driver
-    /// and flags (`hya/goal`: goal mode); otherwise it runs one headless turn.
-    #[arg(short = 'p', long = "prompt", value_name = "GOAL")]
-    pub(crate) prompt: Option<String>,
-    /// Port of the WebUI that bare `hya` serves on 127.0.0.1 next to the
-    /// terminal TUI (default 3250; 0 picks a free port). Only for bare `hya`.
-    #[arg(long, value_name = "PORT")]
-    pub(crate) port: Option<u16>,
-    /// Connect bare `hya` to this running backend (`http://host:port`)
-    /// instead of the database's daemon: no discovery, no auto-start; an
-    /// unreachable URL is an error. Only for bare `hya`.
-    #[arg(long, value_name = "URL")]
-    pub(crate) backend: Option<String>,
-    /// Connect bare `hya` to a remote backend through a secure relay link:
-    /// no local daemon; an in-process bridge carries the TUI and the WebUI
-    /// to the backend, end-to-end encrypted. `--connect -` reads the link
-    /// from the terminal without echoing it (recommended: an argument is
-    /// visible in process listings); `--connect` alone reads
-    /// `$HYA_RELAY_LINK`. Only for bare `hya`.
+    /// Run a single headless prompt turn and print the output (shortcut for `hya exec`).
+    /// Never claimed by bundles; use `hya goal` for iterative goal mode.
     #[arg(
-        long,
-        value_name = "LINK",
-        num_args = 0..=1,
-        default_missing_value = "",
-        conflicts_with = "backend"
+        short = 'p',
+        long = "print",
+        value_name = "PROMPT",
+        conflicts_with_all = ["continue_session", "resume", "web_port", "allow_host"]
     )]
-    pub(crate) connect: Option<String>,
-    /// PEM file of extra trusted CA certificates for the relay's TLS, used
-    /// by `--connect`'s in-process bridge (a relay behind a private CA).
-    /// Only with `--connect`.
-    #[arg(long = "relay-ca", value_name = "PEM", requires = "connect")]
-    pub(crate) connect_relay_ca: Option<std::path::PathBuf>,
-    /// Relay binding of `--connect`'s in-process bridge: `auto`, `grpc`, or
-    /// `ws`, overriding the link's `t=`. Only with `--connect`.
-    #[arg(
-        long = "transport",
-        value_name = "BINDING",
-        value_parser = ["auto", "grpc", "ws"],
-        requires = "connect"
-    )]
-    pub(crate) connect_transport: Option<String>,
-    /// Accept this Host name (a host name or IP address, no port) besides
-    /// `localhost`, `127.0.0.1`, and `[::1]` on the backend daemon bare
-    /// `hya` starts (repeatable; the Host allowlist, docs/cli.md "Allowed
-    /// Host names"). Only for bare `hya` without `--backend`/`--connect`.
-    #[arg(
-        long = "allow-host",
-        value_name = "HOST",
-        conflicts_with_all = ["backend", "connect"]
-    )]
-    pub(crate) allow_host: Vec<String>,
-    /// Open this session in the terminal TUI and unarchive it; without an
-    /// id, pick one of the directory's sessions (archived ones included).
-    /// Only for bare `hya`.
-    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    pub(crate) print: Option<String>,
+    /// Resume the most recent session for the current directory (bare `hya` only).
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    pub(crate) continue_session: bool,
+    /// Resume a specific session id, or open the session picker when omitted (bare `hya` only).
+    #[arg(short = 'r', long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
     pub(crate) resume: Option<String>,
-    /// Model id to use (overrides config `default_model` + `HYA_MODEL`).
-    #[arg(long, global = true, value_name = "MODEL")]
+    /// Port of the local WebUI on 127.0.0.1 (default 3250; 0 picks a free port; bare `hya` only).
+    #[arg(long = "web-port", value_name = "PORT")]
+    pub(crate) web_port: Option<u16>,
+    /// Extra allowed Host header name on the daemon bare `hya` auto-starts (repeatable; bare `hya` only).
+    #[arg(long = "allow-host", value_name = "HOST")]
+    pub(crate) allow_host: Vec<String>,
+
+    // --- Shared flags (defined once; validated per command via `FlagCaps`) ---
+    /// Model id to use (overrides config `default_model` and `HYA_MODEL`).
+    #[arg(short = 'm', long, global = true, value_name = "MODEL")]
     pub(crate) model: Option<String>,
-    /// Reasoning effort for the selected model, encoded as a `#effort` suffix.
+    /// Reasoning effort for the selected model, encoded as a `#effort` suffix (requires `--model`).
     #[arg(long, global = true, value_name = "EFFORT")]
     pub(crate) effort: Option<String>,
     /// Auto-approve every tool action (edit/write/shell anywhere). Use with care.
     #[arg(long, global = true)]
     pub(crate) yolo: bool,
-    /// Enable no built-in bundles: use only the 8 standard bare tools (`read`, `write`, `edit`,
-    /// `bash`, `grep`, `todo`, `rewrite`, `skill`), core `code-mode` (without
-    /// `agent()`), `AGENTS.md`, skills, MCP, user/project bundles & plugins,
-    /// and the minimal `hya-bare` default agent.
-    #[arg(long, global = true)]
+    /// Enable no built-in bundles: use only the 8 standard bare tools, core `code-mode`,
+    /// `AGENTS.md`, disk skills, MCP, user/project bundles & plugins, and the minimal `hya-bare` agent.
+    #[arg(long, global = true, conflicts_with = "bundles")]
     pub(crate) bare: bool,
     /// Select built-in first-party bundles to enable (overrides `HYA_BUILTIN_BUNDLES`
     /// and `config.toml` `bundles.builtin`). Accepts `bare`, `full`, or a
@@ -104,89 +78,244 @@ pub(crate) struct Cli {
     /// `tui`, `providers`), and negations (`-network`, `-multi-agent`).
     #[arg(long, global = true, conflicts_with = "bare", value_name = "SPEC")]
     pub(crate) bundles: Option<String>,
-    /// Skip external `AGENTS.md` context, MCP servers, disk skills, and plugins.
-    /// Combine with `--bare` (`--bare --pure`) for pure kernel benchmarks.
+    /// Skip external `AGENTS.md` context, MCP servers, disk skills, and user/project bundles/plugins.
     #[arg(long, global = true)]
     pub(crate) pure: bool,
-    /// SQLite database path. Applies to headless exec persistence, serve,
-    /// bare `hya`, sessions, and replay. Empty: an in-memory store for
-    /// exec/serve; `$XDG_STATE_HOME/hya/sessions.db` for bare `hya`,
-    /// sessions, and tail-session.
-    #[arg(long, global = true, default_value = "")]
-    pub(crate) db: String,
+    /// SQLite database path (defaults to `$XDG_STATE_HOME/hya/sessions.db`; use `--ephemeral`
+    /// or `:memory:` for an in-memory store).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub(crate) db: Option<String>,
+
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 }
 
-/// `hya serve start|status|stop|restart`: the backend daemon of a database
-/// (ADR-0023; docs/cli.md "Backend daemon").
+/// Which shared flags a command actually honors. Anything `false` is rejected
+/// explicitly rather than silently ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlagCaps {
+    pub(crate) model: bool,
+    pub(crate) yolo: bool,
+    pub(crate) bundles: bool,
+    pub(crate) pure: bool,
+    pub(crate) db: bool,
+}
+
+impl FlagCaps {
+    pub(crate) const NONE: Self = Self {
+        model: false,
+        yolo: false,
+        bundles: false,
+        pure: false,
+        db: false,
+    };
+    pub(crate) const DB_ONLY: Self = Self {
+        db: true,
+        ..Self::NONE
+    };
+    pub(crate) const BUNDLES_ONLY: Self = Self {
+        bundles: true,
+        pure: true,
+        ..Self::NONE
+    };
+    pub(crate) const BUNDLES_AND_DB: Self = Self {
+        bundles: true,
+        pure: true,
+        db: true,
+        ..Self::NONE
+    };
+    pub(crate) const FULL_RUNTIME: Self = Self {
+        model: true,
+        yolo: true,
+        bundles: true,
+        pure: true,
+        db: true,
+    };
+    pub(crate) const DRIVER_RUNTIME: Self = Self {
+        model: true,
+        yolo: true,
+        bundles: true,
+        pure: true,
+        db: false,
+    };
+    pub(crate) const ACP: Self = Self {
+        model: true,
+        yolo: false,
+        bundles: true,
+        pure: true,
+        db: true,
+    };
+    pub(crate) const ATTACH: Self = Self {
+        model: true,
+        yolo: false,
+        bundles: false,
+        pure: false,
+        db: false,
+    };
+}
+
+/// Validate that no shared flag disallowed by `caps` was set for `label`.
+pub(crate) fn validate_flag_caps(cli: &Cli, label: &str, caps: FlagCaps) -> anyhow::Result<()> {
+    if !caps.model && cli.model.is_some() {
+        anyhow::bail!("--model does not apply to `{label}`");
+    }
+    if !caps.model && cli.effort.is_some() {
+        anyhow::bail!("--effort does not apply to `{label}`");
+    }
+    if !caps.yolo && cli.yolo {
+        anyhow::bail!("--yolo does not apply to `{label}`");
+    }
+    if !caps.bundles && cli.bare {
+        anyhow::bail!("--bare does not apply to `{label}`");
+    }
+    if !caps.bundles && cli.bundles.is_some() {
+        anyhow::bail!("--bundles does not apply to `{label}`");
+    }
+    if !caps.pure && cli.pure {
+        anyhow::bail!("--pure does not apply to `{label}`");
+    }
+    if !caps.db && cli.db.is_some() {
+        anyhow::bail!("--db does not apply to `{label}`");
+    }
+    Ok(())
+}
+
+/// `hya attach`: connect the TUI and WebUI to an existing HTTP backend URL or
+/// remote `hya://` relay link (in-process encrypted bridge).
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttachArgs {
+    /// Backend URL (`http(s)://host:port`), relay link (`hya://…`), `-` to read
+    /// a relay link from stdin without echoing, or omit to read `$HYA_RELAY_LINK`.
+    #[arg(value_name = "URL_OR_LINK")]
+    pub(crate) target: Option<String>,
+    /// Relay transport binding: `auto`, `grpc`, or `ws` (relay links only).
+    #[arg(long, value_name = "BINDING", value_parser = ["auto", "grpc", "ws"])]
+    pub(crate) transport: Option<String>,
+    /// Extra trusted CA certificates (PEM) for the relay's TLS (relay links only).
+    #[arg(long = "ca", value_name = "PEM")]
+    pub(crate) ca: Option<PathBuf>,
+    /// Port of the local WebUI on 127.0.0.1 (default 3250; 0 picks a free port).
+    #[arg(long = "web-port", value_name = "PORT")]
+    pub(crate) web_port: Option<u16>,
+    /// Resume the most recent session for the current directory.
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    pub(crate) continue_session: bool,
+    /// Resume a specific session id, or open the session picker when omitted.
+    #[arg(short = 'r', long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    pub(crate) resume: Option<String>,
+}
+
+/// `hya exec`: run a single prompt headlessly and print the resulting transcript or JSONL stream.
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExecArgs {
+    /// The user prompt to send to the agent. Use `-` to read it from stdin.
+    pub(crate) prompt: String,
+    /// Emit the event stream as JSONL instead of a rendered transcript.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Include durable events from every descendant in the local JSONL stream.
+    #[arg(long, requires = "json")]
+    pub(crate) include_subagents: bool,
+    /// Wall-clock budget in seconds for in-process runs.
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) time_budget: Option<u64>,
+    /// Continue the most recent root session for the current directory.
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])]
+    pub(crate) continue_session: bool,
+    /// Continue an existing session by id.
+    #[arg(
+        short = 's',
+        long,
+        value_name = "SESSION_ID",
+        conflicts_with = "ephemeral"
+    )]
+    pub(crate) session: Option<String>,
+    /// Run against an ephemeral in-memory store (do not persist or route through the daemon).
+    #[arg(long)]
+    pub(crate) ephemeral: bool,
+}
+
+/// `hya server`: manage the foreground server and background daemon lifecycle.
 #[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ServeAction {
-    /// Start the backend daemon for `--db` unless one is running, then print
-    /// its URL and pid. The daemon runs detached (its own session, output to
-    /// `<db>.server.log`) and outlives this command and every client.
+pub(crate) enum ServerCommand {
+    /// Run the HTTP/SSE + gRPC server in the foreground.
+    Run {
+        /// Address to bind. Use `127.0.0.1:0` for an ephemeral port.
+        #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")]
+        bind: String,
+        /// Extra allowed Host header names besides loopback (repeatable).
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_host: Vec<String>,
+        /// Use an ephemeral in-memory store instead of the database file.
+        #[arg(long)]
+        ephemeral: bool,
+        /// Join a secure relay at startup.
+        #[command(flatten)]
+        relay: RelayFlags,
+    },
+    /// Start the detached background daemon for `--db` unless one is running.
     Start {
         /// Print `{url, pid, version, startedAt, db, log, started}` as JSON.
         #[arg(long)]
         json: bool,
-        /// Join a secure relay at start (the daemon runs `hya serve --relay`).
+        /// Extra allowed Host header names besides loopback (repeatable).
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_host: Vec<String>,
+        /// Join a secure relay at start.
         #[command(flatten)]
         relay: RelayFlags,
     },
-    /// Show the running backend of `--db` (url, pid, version, db, uptime);
-    /// exit 1 when none is running.
-    Status {
-        /// Print the status as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Stop the backend of `--db` gracefully (SIGTERM, then wait until it
-    /// released the database). Stopping nothing is not an error.
+    /// Stop the background daemon of `--db` gracefully (SIGTERM, wait for drain).
     Stop {
-        /// Kill it (SIGKILL) when it has not stopped within `--timeout`.
+        /// Send SIGKILL when the daemon has not stopped within `--timeout`.
         #[arg(long)]
         force: bool,
         /// Seconds to wait for a graceful stop.
         #[arg(long, default_value_t = 45, value_name = "SECONDS")]
         timeout: u64,
     },
-    /// Stop the backend of `--db` (if one runs), then start a new daemon.
-    ///
+    /// Stop the running daemon of `--db` (if any) and start a fresh one.
     Restart {
-        /// Print the new daemon as JSON (like `start --json`).
+        /// Print the new daemon as JSON.
         #[arg(long)]
         json: bool,
-        /// Kill the old backend when it has not stopped within `--timeout`.
+        /// Send SIGKILL when the old daemon has not stopped within `--timeout`.
         #[arg(long)]
         force: bool,
-        /// Seconds to wait for the old backend to stop.
+        /// Seconds to wait for the old daemon to stop.
         #[arg(long, default_value_t = 45, value_name = "SECONDS")]
         timeout: u64,
-        /// Join this relay instead of the one the old backend was joined to
-        /// (by default the new daemon rejoins the old backend's relay).
+        /// Extra allowed Host header names (defaults to the old daemon's allowlist).
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_host: Vec<String>,
+        /// Join this relay instead of the old daemon's relay.
         #[command(flatten)]
         relay: RelayFlags,
     },
-    /// Control the secure relay of the running backend of `--db`
-    /// (docs/relay.md "Hosting a backend on a relay"). Loopback only.
-    Relay {
-        #[command(subcommand)]
-        action: ServeRelayAction,
+    /// Show the running backend of `--db` (exit 1 when none is running).
+    Status {
+        /// Print the status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the daemon log file (`<db>.server.log`).
+    Logs {
+        /// Keep following newly appended log lines until interrupted.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Number of trailing lines to show initially.
+        #[arg(short = 'n', long, default_value_t = 100, value_name = "N")]
+        lines: usize,
     },
 }
 
-/// Relay flags of `hya serve`, `hya serve start`, and `hya serve restart`
-/// (ADR-0025; docs/relay.md "Hosting a backend on a relay").
-#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+/// Relay flags of `hya server run`, `hya server start`, and `hya server restart`.
+#[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RelayFlags {
-    /// Join the secure relay published at this public URL
-    /// (`https://host[:port][/prefix]`, or `http://…` for plaintext on a
-    /// LAN or tailnet) and print the relay link once on stderr. The link is
-    /// a secret: whoever holds it controls this backend.
+    /// Join the secure relay published at this public URL and print the relay link once on stderr.
     #[arg(long = "relay", value_name = "URL")]
     pub(crate) relay: Option<String>,
-    /// Relay binding: `auto` (gRPC, falling back to WebSocket), `grpc`, or
-    /// `ws`; also the link's `t=` hint.
+    /// Relay binding: `auto`, `grpc`, or `ws`.
     #[arg(
         long = "relay-transport",
         value_name = "BINDING",
@@ -196,66 +325,64 @@ pub(crate) struct RelayFlags {
     pub(crate) relay_transport: Option<String>,
     /// PEM file of extra trusted CA certificates for the relay's TLS.
     #[arg(long = "relay-ca", value_name = "PEM", requires = "relay")]
-    pub(crate) relay_ca: Option<std::path::PathBuf>,
-    /// Use a throwaway relay identity instead of the database's identity
-    /// file `<db>.relay-identity.json`: the link dies with the process.
+    pub(crate) relay_ca: Option<PathBuf>,
+    /// Use a throwaway relay identity instead of `<db>.relay-identity.json`.
     #[arg(long = "relay-ephemeral", requires = "relay")]
     pub(crate) relay_ephemeral: bool,
-    /// Relay heartbeat interval in seconds (default 15; a stream silent for
-    /// three intervals is presumed dead).
+    /// Relay heartbeat interval in seconds (default 15).
     #[arg(long = "relay-heartbeat", value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) relay_heartbeat: Option<u64>,
-    /// Do not print the relay link (the daemon's output goes to its log
-    /// file; `hya serve start` prints the link instead).
+    /// Do not print the relay link (internal: used by daemon launcher).
     #[arg(long = "relay-quiet-link", hide = true)]
     pub(crate) relay_quiet_link: bool,
 }
 
-impl RelayFlags {
-    /// Whether any relay flag was given.
-    pub(crate) fn is_set(&self) -> bool {
-        self.relay.is_some() || self.relay_heartbeat.is_some()
-    }
-}
-
-/// `hya serve relay …`: the running backend's relay connector, through the
-/// loopback-only `RelayControl` rpcs.
+/// `hya relay`: standalone relay tools (`proxy`, `bridge`, `doctor`) and
+/// loopback control of the running daemon's relay connector.
 #[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ServeRelayAction {
-    /// Join a relay (replacing any current one) and print the relay link.
+pub(crate) enum RelayCommand {
+    /// Run the stateless blind Noise rendezvous proxy (no config, providers, or database).
+    Proxy(ProxyArgs),
+    /// Open a loopback HTTP bridge carrying encrypted Noise tunnels to a remote backend.
+    Bridge(crate::bridge::BridgeArgs),
+    /// Probe TLS, gRPC, and WebSocket relay paths end to end and recommend a `t=` transport.
+    Doctor(RelayDoctorArgs),
+    /// Attach the running daemon of `--db` to a relay and print its secret `hya://` link.
     Connect {
-        /// The relay's public URL (`https://host[:port][/prefix]` or
-        /// `http://…`).
+        /// The relay's public URL (`https://host[:port][/prefix]` or `http://…`).
         proxy_url: String,
         /// Relay binding: `auto`, `grpc`, or `ws`.
         #[arg(long, value_name = "BINDING", value_parser = ["auto", "grpc", "ws"], default_value = "auto")]
         transport: String,
         /// PEM file of extra trusted CA certificates.
-        #[arg(long = "relay-ca", value_name = "PEM")]
-        relay_ca: Option<std::path::PathBuf>,
-        /// A throwaway identity: the link dies with this connection.
+        #[arg(long = "ca", value_name = "PEM")]
+        ca: Option<PathBuf>,
+        /// Use a throwaway identity: the link dies with this connection.
         #[arg(long)]
         ephemeral: bool,
         /// Print `{status, link}` as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Leave the relay: the room is released and relay clients are cut off.
+    /// Disconnect the running daemon of `--db` from the relay.
     Disconnect {
         /// Print the status as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Show the relay connector's state (never the link's secret part).
+    /// Show the running daemon's relay state (secret link redacted).
     Status {
         /// Print the status as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Print the full relay link (a secret) on stdout.
-    Link,
-    /// Issue a new link key: every earlier link stops working and open relay
-    /// connections are closed. Prints the new link.
+    /// Print the running daemon's full secret `hya://` relay link.
+    Link {
+        /// Print `{link}` as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rotate the pre-shared key, revoking all previous links and printing the new link.
     Rotate {
         /// Print `{link, status}` as JSON.
         #[arg(long)]
@@ -263,7 +390,15 @@ pub(crate) enum ServeRelayAction {
     },
 }
 
-// Parsed once per process; boxing a variant would only add indirection.
+/// Target shell for `hya completions`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum Command {
@@ -278,190 +413,95 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: crate::profile_cmd::ProfileCommand,
     },
+    /// Connect the TUI and WebUI to an existing HTTP backend or remote `hya://` relay link.
+    Attach(AttachArgs),
+    /// Run a single prompt headlessly and print the resulting transcript or JSONL stream.
+    Exec(ExecArgs),
     /// Serve an ACP v1 editor over standard input and output.
     Acp,
-    /// Run a single prompt headlessly and print the resulting transcript.
-    Exec {
-        /// The user prompt to send to the agent. Use `-` to read it from stdin.
-        prompt: String,
-        /// Emit the event stream as JSONL instead of a rendered transcript.
-        #[arg(long)]
-        json: bool,
-        /// Include durable events from every descendant in the local JSONL stream.
-        #[arg(long, requires = "json")]
-        include_subagents: bool,
-        /// Wall-clock budget in seconds for in-process runs, including --bare.
-        /// Enables deadline notices and caps tool timeouts. The outside harness
-        /// enforces the process deadline.
-        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
-        time_budget: Option<u64>,
-    },
-    /// Start the HTTP + SSE server.
-    Serve {
-        /// Address to bind. Use `127.0.0.1:0` for an ephemeral port.
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        bind: String,
-        /// Accept requests whose Host names HOST (a host name or IP
-        /// address, no port) besides `localhost`, `127.0.0.1`, and `[::1]`
-        /// (repeatable; also after `start`/`restart`). Every other Host is
-        /// refused with 403 (DNS rebinding); a non-wildcard `--bind` host is
-        /// accepted by itself, a wildcard bind (`0.0.0.0`) needs
-        /// the LAN names here.
-        #[arg(long = "allow-host", value_name = "HOST", global = true)]
-        allow_host: Vec<String>,
-        /// Override global SQLite database path for this server (also after
-        /// `start`, `status`, `stop`, `restart`).
-        #[arg(long, global = true)]
-        db: Option<String>,
-        /// Join a secure relay (foreground `hya serve`).
-        #[command(flatten)]
-        relay: RelayFlags,
-        /// Control the backend daemon of `--db` instead of serving in the
-        /// foreground (default database: `$XDG_STATE_HOME/hya/sessions.db`).
+    /// Manage the foreground HTTP/gRPC server and background daemon lifecycle.
+    Server {
         #[command(subcommand)]
-        action: Option<ServeAction>,
+        action: ServerCommand,
     },
-    /// Replay a session's event log from a database as JSON lines.
-    TailSession {
-        /// Session id (`hysec_...`, `ses_...`, or legacy raw UUID).
-        id: String,
-        /// Override global SQLite database path for replay.
-        #[arg(long)]
-        db: Option<String>,
-    },
-    /// Save an auth token for a provider id (used instead of an inline api_key).
-    Login {
-        /// Provider id as it appears in your hya config.
-        provider: String,
-        /// The bearer/API token to store.
-        token: String,
-    },
-    /// Interactive OAuth login / status for openai-codex and grok-build.
-    Oauth {
-        #[command(subcommand)]
-        command: OauthCommand,
-    },
-    /// Add, list, or remove model providers and their saved keys (`hya
-    /// provider add` walks through base URL, protocol, and API key, and
-    /// checks the model list).
-    #[command(alias = "providers")]
-    Provider {
-        #[command(subcommand)]
-        command: crate::provider_cmd::ProviderCommand,
-    },
-    /// Manage agents.
-    Agent {
-        #[command(subcommand)]
-        command: AgentCommand,
-    },
-    /// Manage agent bundles.
-    Bundle {
-        #[command(subcommand)]
-        command: BundleCommand,
-    },
-    /// List the effective model catalog (model cache ∪ config entries).
-    Models {
-        /// Provider id to filter models by.
-        provider: Option<String>,
-        /// Include safe source/metadata per model.
-        #[arg(long)]
-        verbose: bool,
-        /// Fetch every provider's remote model list (or only `provider`'s)
-        /// into the model cache before listing.
-        #[arg(long)]
-        refresh: bool,
-    },
-    /// List sessions stored in a database (archived root sessions only with
-    /// `--all` or `--archived`), or archive/unarchive one.
-    Sessions {
-        /// Override global SQLite database path (also after `archive` and
-        /// `unarchive`).
-        #[arg(long, global = true)]
-        db: Option<String>,
-        /// Include child sessions and archived sessions.
-        #[arg(long, conflicts_with = "archived")]
-        all: bool,
-        /// List only archived root sessions.
-        #[arg(long)]
-        archived: bool,
-        /// Archive or unarchive a session instead of listing.
-        #[command(subcommand)]
-        action: Option<crate::sessions_cmd::SessionsAction>,
-    },
-    /// Update hya: bare `hya update` reinstalls the latest GitHub release into
-    /// this hya's prefix (docs/getting-started/installation.md); `hya update
-    /// version` prints the updater's package version.
-    #[command(args_conflicts_with_subcommands = true)]
-    Update {
-        #[command(subcommand)]
-        command: Option<hya_updater::cli::UpdateCommand>,
-        #[command(flatten)]
-        install: hya_updater::release_install::ReleaseInstallArgs,
-    },
-    /// Run the relay proxy: a blind Noise rendezvous between a backend and a
-    /// client (docs/relay.md). No config, providers, or database.
-    Proxy {
-        #[command(flatten)]
-        args: ProxyArgs,
-    },
-    /// Reach a remote backend through a secure relay link: listen on a
-    /// loopback port and carry every connection end-to-end encrypted to the
-    /// backend (docs/relay.md "Connecting from a client"). Point a TUI at it
-    /// with `--server <url> --remote`.
-    Bridge {
-        #[command(flatten)]
-        args: crate::bridge::BridgeArgs,
-    },
-    /// Relay diagnostics.
+    /// Run relay infrastructure (`proxy`, `bridge`, `doctor`) or control the daemon's relay.
     Relay {
         #[command(subcommand)]
         command: RelayCommand,
     },
+    /// Manage API keys and OAuth credentials across providers.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+    /// Add, list, or remove model provider declarations.
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
+    /// Inspect the effective model catalog and manage the default model.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+    /// List, archive, unarchive, or inspect persisted sessions.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// Inspect selectable agents from the active catalog.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Install, inspect, enable/disable, pack, and verify `.hyabundle` packages.
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+    /// Run a local environment health check (config, auth, daemon, bundles, Bun/TUI).
+    Doctor {
+        /// Emit the health report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reinstall or upgrade hya from published GitHub releases.
+    Update(hya_updater::release_install::ReleaseInstallArgs),
+    /// Generate shell completion scripts for bash, zsh, fish, or PowerShell.
+    Completions {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
 }
 
-/// Default WebUI port of bare `hya` (`--port` overrides it).
-pub(crate) const DEFAULT_WEB_PORT: u16 = 3250;
-
-/// The WebUI port of bare `hya`: `--port`, else [`DEFAULT_WEB_PORT`].
-///
-/// `--port` is a top-level flag of the bare invocation only; with a
-/// subcommand or `-p` goal mode it is an error rather than silently ignored
-/// (`hya serve --bind` sets the server's address).
-pub(crate) fn bare_web_port(cli: &Cli) -> anyhow::Result<u16> {
-    if cli.port.is_some() && (cli.command.is_some() || cli.prompt.is_some()) {
+/// Reject bare-only top-level flags on `-p` or any subcommand (core or bundle).
+pub(crate) fn reject_bare_only_flags(cli: &Cli) -> anyhow::Result<()> {
+    if cli.web_port.is_some() {
         anyhow::bail!(
-            "--port only applies to bare `hya` (the WebUI port); use `hya serve --bind` for the server"
+            "--web-port only applies to bare `hya` (or `hya attach --web-port`); use `hya server run --bind` for the server"
         );
     }
-    Ok(cli.port.unwrap_or(DEFAULT_WEB_PORT))
-}
-
-/// Bare `hya`'s `--backend <URL>`, validated: an `http(s)://` URL, and only
-/// without a subcommand or `-p`.
-pub(crate) fn bare_backend(cli: &Cli) -> anyhow::Result<Option<String>> {
-    let Some(url) = &cli.backend else {
-        return Ok(None);
-    };
-    if cli.command.is_some() || cli.prompt.is_some() {
-        anyhow::bail!("--backend only applies to bare `hya`");
+    if cli.continue_session {
+        anyhow::bail!(
+            "--continue at the root only applies to bare `hya`; pass it after `exec` or `attach`"
+        );
     }
-    let trimmed = url.trim().trim_end_matches('/');
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        || trimmed.contains(char::is_whitespace)
-    {
-        anyhow::bail!("--backend needs an http:// or https:// URL, got {url:?}");
+    if cli.resume.is_some() {
+        anyhow::bail!("--resume at the root only applies to bare `hya`; pass it after `attach`");
     }
-    Ok(Some(trimmed.to_string()))
+    if !cli.allow_host.is_empty() {
+        anyhow::bail!(
+            "--allow-host at the root only applies to bare `hya`; pass it after `server run|start|restart`"
+        );
+    }
+    Ok(())
 }
 
 /// Bare `hya`'s `--allow-host` names (normalized) for the daemon it starts.
-/// Only without a subcommand or `-p`.
 pub(crate) fn bare_allow_hosts(cli: &Cli) -> anyhow::Result<Vec<String>> {
     if cli.allow_host.is_empty() {
         return Ok(Vec::new());
-    }
-    if cli.command.is_some() || cli.prompt.is_some() {
-        anyhow::bail!("--allow-host applies to bare `hya` and `hya serve`; put it after `serve`");
     }
     allow_host_names(&cli.allow_host)
 }
@@ -474,7 +514,7 @@ pub(crate) fn allow_host_names(names: &[String]) -> anyhow::Result<Vec<String>> 
         .map_err(anyhow::Error::msg)
 }
 
-/// The Host allowlist of `hya serve --bind <bind> --allow-host …`: the
+/// The Host allowlist of `hya server run --bind <bind> --allow-host …`: the
 /// `--allow-host` names, plus the bind host unless it is a wildcard
 /// (`0.0.0.0`, `::`) or loopback.
 pub(crate) fn serve_host_policy(
@@ -501,79 +541,63 @@ pub(crate) fn serve_host_policy(
     hya_server::HostPolicy::with_hosts(&names).map_err(anyhow::Error::msg)
 }
 
-/// Bare `hya`'s `--connect [LINK]`: where the relay link comes from, and
-/// the in-process bridge's `--relay-ca` / `--transport`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BareConnect {
-    pub(crate) source: crate::bridge::LinkSource,
-    pub(crate) relay_ca: Option<std::path::PathBuf>,
-    pub(crate) transport: Option<hya_relay::link::Transport>,
-}
-
-/// Bare `hya`'s `--connect [LINK]` with its bridge flags. Only without a
-/// subcommand or `-p` (`hya bridge` is the standalone form).
-pub(crate) fn bare_connect(cli: &Cli) -> anyhow::Result<Option<BareConnect>> {
-    let Some(value) = &cli.connect else {
-        return Ok(None);
-    };
-    if cli.command.is_some() || cli.prompt.is_some() {
-        anyhow::bail!(
-            "--connect only applies to bare `hya`; use `hya bridge` for a standalone bridge"
-        );
-    }
-    let transport = cli
-        .connect_transport
-        .as_deref()
-        .map(crate::bridge::parse_transport)
-        .transpose()?;
-    Ok(Some(BareConnect {
-        source: crate::bridge::LinkSource::from_arg(Some(value)),
-        relay_ca: cli.connect_relay_ca.clone(),
-        transport,
-    }))
-}
-
-/// Bare `hya`'s `--resume [ID]` for the terminal TUI: a session id, or the
-/// picker without one. Only without a subcommand or `-p`.
-pub(crate) fn bare_resume(cli: &Cli) -> anyhow::Result<Option<crate::frontend::Resume>> {
+/// Convert `continue_session` + `resume` flags into [`crate::frontend::Resume`].
+pub(crate) fn resolve_resume(
+    continue_session: bool,
+    resume: Option<&str>,
+) -> Option<crate::frontend::Resume> {
     use crate::frontend::Resume;
-    let Some(id) = &cli.resume else {
-        return Ok(None);
-    };
-    if cli.command.is_some() || cli.prompt.is_some() {
-        anyhow::bail!("--resume only applies to bare `hya` (the terminal TUI)");
+    if continue_session {
+        return Some(Resume::Continue);
     }
-    let id = id.trim();
-    Ok(Some(if id.is_empty() {
+    let id = resume?.trim();
+    Some(if id.is_empty() {
         Resume::Pick
     } else {
         Resume::Session(id.to_string())
-    }))
+    })
 }
 
-/// Reject bare-only top-level flags (`--port`, `--backend`, `--resume`,
-/// `--connect`, `--allow-host`) on `-p` or any subcommand (core or bundle).
-pub(crate) fn reject_bare_only_flags(cli: &Cli) -> anyhow::Result<()> {
-    if cli.port.is_some() {
-        anyhow::bail!(
-            "--port only applies to bare `hya` (the WebUI port); use `hya serve --bind` for the server"
-        );
+/// How `hya attach` reaches its target backend: direct HTTP URL or relay link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttachTarget {
+    /// Direct `http://` or `https://` backend URL.
+    Http(String),
+    /// Remote `hya://` relay link (arg, stdin `-`, or `$HYA_RELAY_LINK`).
+    Relay {
+        source: crate::bridge::LinkSource,
+        ca: Option<PathBuf>,
+        transport: Option<hya_relay::link::Transport>,
+    },
+}
+
+/// Parse and validate `hya attach`'s target and relay-only flags.
+pub(crate) fn resolve_attach_target(args: &AttachArgs) -> anyhow::Result<AttachTarget> {
+    let trimmed = args.target.as_deref().map(str::trim);
+    if let Some(url) = trimmed
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        if url.contains(char::is_whitespace) {
+            anyhow::bail!("attach URL must not contain whitespace: {url:?}");
+        }
+        if args.transport.is_some() {
+            anyhow::bail!("--transport only applies to relay links (`hya://…`), not HTTP URLs");
+        }
+        if args.ca.is_some() {
+            anyhow::bail!("--ca only applies to relay links (`hya://…`), not HTTP URLs");
+        }
+        return Ok(AttachTarget::Http(url.trim_end_matches('/').to_string()));
     }
-    if cli.backend.is_some() {
-        anyhow::bail!("--backend only applies to bare `hya`");
-    }
-    if cli.resume.is_some() {
-        anyhow::bail!("--resume only applies to bare `hya` (the terminal TUI)");
-    }
-    if cli.connect.is_some() {
-        anyhow::bail!(
-            "--connect only applies to bare `hya`; use `hya bridge` for a standalone bridge"
-        );
-    }
-    if !cli.allow_host.is_empty() {
-        anyhow::bail!("--allow-host applies to bare `hya` and `hya serve`; put it after `serve`");
-    }
-    Ok(())
+    let transport = args
+        .transport
+        .as_deref()
+        .map(crate::bridge::parse_transport)
+        .transpose()?;
+    Ok(AttachTarget::Relay {
+        source: crate::bridge::LinkSource::from_arg(trimmed),
+        ca: args.ca.clone(),
+        transport,
+    })
 }
 
 /// Merge a validated `--effort` flag into a model reference.
@@ -603,7 +627,10 @@ pub(crate) fn merge_model_effort(
 mod tests {
     use clap::{CommandFactory as _, Parser as _};
 
-    use super::{Cli, Command, RelayFlags, ServeAction, ServeRelayAction};
+    use super::{
+        AttachTarget, Cli, Command, CompletionShell, FlagCaps, RelayCommand, RelayFlags,
+        ServerCommand,
+    };
 
     fn p(cmd: &str) -> Cli {
         Cli::try_parse_from(cmd.split_whitespace()).unwrap_or_else(|e| panic!("{cmd}: {e}"))
@@ -619,330 +646,202 @@ mod tests {
     }
 
     #[test]
-    fn cli_metadata_help_and_rejected_legacy_flags() {
+    fn cli_metadata_and_rejected_legacy_commands() {
         assert_eq!(Cli::command().get_name(), "hya");
         let help = Cli::command().render_long_help().to_string();
-        assert!(!help.contains("--mini"));
-        for needle in ["--port <PORT>", "3250", "WebUI"] {
+        for needle in [
+            "--web-port <PORT>",
+            "--continue",
+            "--resume",
+            "attach",
+            "server",
+            "relay",
+            "auth",
+            "model",
+            "session",
+            "doctor",
+            "completions",
+        ] {
             assert!(help.contains(needle), "{help}");
         }
-        assert_eq!(
-            Cli::try_parse_from(["hya", "--mini"]).err().unwrap().kind(),
-            clap::error::ErrorKind::UnknownArgument
-        );
-        reject(&["hya auth list"]);
+        reject(&[
+            "hya --mini",
+            "hya --port 3250",
+            "hya --backend http://127.0.0.1:8080",
+            "hya --connect -",
+            "hya serve",
+            "hya proxy",
+            "hya bridge",
+            "hya login openai sk-123",
+            "hya oauth status",
+            "hya models",
+            "hya providers list",
+            "hya sessions",
+            "hya tail-session hysec_1",
+            "hya update version",
+            "hya bundle uninstall hya/demo",
+            "hya bundle info -f demo.hyabundle",
+            "hya bundle install --user demo.hyabundle",
+            "hya -c -r",
+            "hya -p hi -c",
+            "hya -p hi --web-port 3250",
+        ]);
     }
 
     #[test]
-    fn parses_update_and_bundle_subcommands_and_rejects_invalid_combinations() {
-        use hya_bundle_tooling::cli::BundleCommand;
-        use hya_updater::cli::UpdateCommand;
+    fn parses_redesigned_commands_and_caps() {
+        // Attach HTTP vs relay
+        let Command::Attach(args) = p("hya attach http://127.0.0.1:4096/ --web-port 0 -c")
+            .command
+            .unwrap()
+        else {
+            panic!("expected attach");
+        };
+        assert_eq!(
+            super::resolve_attach_target(&args).unwrap(),
+            AttachTarget::Http("http://127.0.0.1:4096".into())
+        );
+        assert!(args.continue_session && args.web_port == Some(0));
 
+        let Command::Attach(bad_http) = p("hya attach http://127.0.0.1:4096 --transport ws")
+            .command
+            .unwrap()
+        else {
+            panic!("expected attach");
+        };
+        assert!(super::resolve_attach_target(&bad_http).is_err());
+
+        let Command::Attach(relay_args) = p("hya attach - --ca /etc/ca.pem --transport ws")
+            .command
+            .unwrap()
+        else {
+            panic!("expected attach");
+        };
+        assert!(matches!(
+            super::resolve_attach_target(&relay_args).unwrap(),
+            AttachTarget::Relay { .. }
+        ));
+
+        // Server pure subcommands
+        assert!(matches!(
+            p("hya server run --bind 127.0.0.1:0 --ephemeral").command,
+            Some(Command::Server {
+                action: ServerCommand::Run {
+                    ephemeral: true,
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            p("hya server start --json --db /s.db").command,
+            Some(Command::Server {
+                action: ServerCommand::Start { json: true, .. }
+            })
+        ));
+        assert!(matches!(
+            p("hya server logs -f -n 50").command,
+            Some(Command::Server {
+                action: ServerCommand::Logs {
+                    follow: true,
+                    lines: 50
+                }
+            })
+        ));
+        reject(&[
+            "hya server --bind 127.0.0.1:0 start",
+            "hya server --relay https://r.example stop",
+        ]);
+
+        // Relay consolidated namespace
+        assert!(matches!(
+            p("hya relay proxy --bind 127.0.0.1:9000 --idle-timeout 30 --drain-timeout 5").command,
+            Some(Command::Relay {
+                command: RelayCommand::Proxy(_)
+            })
+        ));
+        assert!(matches!(
+            p("hya relay bridge - --bind 127.0.0.1:0 --ca /c.pem --json").command,
+            Some(Command::Relay {
+                command: RelayCommand::Bridge(_)
+            })
+        ));
+        assert!(matches!(
+            p("hya relay doctor https://r.example --ca /c.pem --json").command,
+            Some(Command::Relay {
+                command: RelayCommand::Doctor(_)
+            })
+        ));
+        assert!(matches!(
+            p("hya relay link --json").command,
+            Some(Command::Relay {
+                command: RelayCommand::Link { json: true }
+            })
+        ));
+
+        // Exec + -p shortcut
+        assert!(matches!(
+            p("hya exec -c --json hi").command,
+            Some(Command::Exec(ref e)) if e.continue_session && e.json && e.prompt == "hi"
+        ));
+        assert!(matches!(
+            p("hya exec --ephemeral hi").command,
+            Some(Command::Exec(ref e)) if e.ephemeral
+        ));
+        reject(&[
+            "hya exec --ephemeral -c hi",
+            "hya exec --ephemeral -s ses_1 hi",
+            "hya exec -c -s ses_1 hi",
+        ]);
+        assert_eq!(p("hya -p hello").print.as_deref(), Some("hello"));
+
+        // Auth / Provider / Model / Session / Doctor / Completions / Update
+        assert!(matches!(
+            p("hya auth login codex --oauth openai-codex --loopback --browser --register-model gpt-5").command,
+            Some(Command::Auth { .. })
+        ));
+        reject(&[
+            "hya auth login codex --oauth openai-codex --browser --no-browser",
+            "hya auth login codex --api-key-stdin --oauth openai-codex",
+            "hya auth login codex --loopback",
+        ]);
+        assert!(matches!(
+            p("hya model list openai --refresh --json").command,
+            Some(Command::Model { .. })
+        ));
+        assert!(matches!(
+            p("hya model default openai/gpt-5").command,
+            Some(Command::Model { .. })
+        ));
+        assert!(matches!(
+            p("hya session list --all --json").command,
+            Some(Command::Session { .. })
+        ));
+        assert!(matches!(
+            p("hya session events hysec_1").command,
+            Some(Command::Session { .. })
+        ));
+        assert!(matches!(
+            p("hya doctor --json").command,
+            Some(Command::Doctor { json: true })
+        ));
+        assert!(matches!(
+            p("hya completions zsh").command,
+            Some(Command::Completions {
+                shell: CompletionShell::Zsh
+            })
+        ));
         assert!(matches!(
             p("hya update --version v1.2.3 --force").command,
-            Some(Command::Update { command: None, ref install })
-                if install.version.as_deref() == Some("v1.2.3") && install.force
-        ));
-        assert!(matches!(
-            p("hya update version").command,
-            Some(Command::Update {
-                command: Some(UpdateCommand::Version),
-                ..
-            })
-        ));
-        reject(&[
-            "hya update --force version",
-            "hya update --tui-only",
-            "hya update --backend-only",
-            "hya update tui",
-            "hya update status --root /tmp/u",
-            "hya update apply --root /tmp/u",
-            "hya update init-roots --root /tmp/u",
-        ]);
-        for verb in ["remove", "uninstall"] {
-            assert!(matches!(
-                p(&format!("hya bundle {verb} -y --project hya/demo")).command,
-                Some(Command::Bundle {
-                    command: BundleCommand::Remove { .. }
-                })
-            ));
-        }
-        for ok in [
-            "hya bundle install -y demo.hyabundle",
-            "hya bundle install --yes --user demo.hyabundle",
-            "hya bundle install --project demo.hyabundle",
-            "hya bundle pack ./my-bundle out.hyabundle",
-            "hya bundle verify --project --overwrite demo.hyabundle",
-            "hya bundle verify --strict --protocol-smoke ./my-bundle",
-            "hya bundle list --project",
-            "hya bundle list --user",
-            "hya bundle info --project hya/demo",
-            "hya bundle info -f demo.hyabundle",
-            "hya bundle info demo.hyabundle",
-            "hya bundle search --project goal-loop",
-            "hya bundle schema --user hya/demo",
-        ] {
-            p(ok);
-        }
-        reject(&[
-            "hya bundle install --user --project demo.hyabundle",
-            "hya bundle verify -y demo.hyabundle",
-            "hya bundle search",
-            "hya bundle schemas",
-        ]);
-        assert!(Cli::try_parse_from(["hya", "bundle", "search", "   "]).is_err());
-    }
-
-    #[test]
-    fn bare_hya_port_resume_backend_connect_and_allow_host_validation() {
-        use crate::bridge::LinkSource;
-        use crate::frontend::Resume;
-        use hya_relay::link::Transport;
-
-        assert_eq!(super::bare_web_port(&p("hya")).unwrap(), 3250);
-        assert_eq!(super::bare_web_port(&p("hya --port 0")).unwrap(), 0);
-        reject(&["hya --port 70000", "hya --port web"]);
-        for sub in ["hya --port 9000 sessions", "hya --port 9000 -p goal"] {
-            assert!(
-                super::bare_web_port(&p(sub))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("--port only applies to bare `hya`")
-            );
-        }
-        assert_eq!(
-            super::bare_resume(&p("hya --resume hysec_abcdefghijklmnopqrst")).unwrap(),
-            Some(Resume::Session("hysec_abcdefghijklmnopqrst".into()))
-        );
-        assert_eq!(
-            super::bare_resume(&p("hya --resume --port 0")).unwrap(),
-            Some(Resume::Pick)
-        );
-        assert!(super::bare_resume(&p("hya --resume x sessions")).is_err());
-
-        assert_eq!(
-            super::bare_backend(&p("hya --backend http://127.0.0.1:4096/"))
-                .unwrap()
-                .as_deref(),
-            Some("http://127.0.0.1:4096")
-        );
-        assert!(super::bare_backend(&p("hya --backend localhost:4096")).is_err());
-        assert!(super::bare_backend(&p("hya --backend http://x sessions")).is_err());
-
-        let link = "hya://relay.example.com/eh7ddx5bksrgcytl7bkai36se4#k.p";
-        let bare = super::bare_connect(&p(
-            "hya --connect - --relay-ca /etc/relay-ca.pem --transport ws",
-        ))
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            (bare.source, bare.transport, bare.relay_ca.as_deref()),
-            (
-                LinkSource::Stdin,
-                Some(Transport::Ws),
-                Some(std::path::Path::new("/etc/relay-ca.pem"))
-            )
-        );
-        assert_eq!(
-            super::bare_connect(&p(&format!("hya --connect {link}")))
-                .unwrap()
-                .unwrap()
-                .source,
-            LinkSource::Arg(link.into())
-        );
-        assert_eq!(
-            super::bare_connect(&p("hya --connect"))
-                .unwrap()
-                .unwrap()
-                .source,
-            LinkSource::Env
-        );
-        assert!(super::bare_connect(&p("hya --connect - sessions")).is_err());
-        reject(&[
-            "hya --relay-ca /x.pem",
-            "hya --transport ws",
-            "hya --connect - --transport quic",
-            "hya --connect - --backend http://x",
-            "hya --allow-host x --backend http://h:1",
-        ]);
-        assert_eq!(
-            super::bare_allow_hosts(&p("hya --allow-host hya.lan")).unwrap(),
-            ["hya.lan"]
-        );
-    }
-
-    #[test]
-    fn parses_serve_actions_relay_flags_and_host_policy() {
-        let serve_of = |cmd: &str| match p(cmd).command {
-            Some(Command::Serve {
-                action,
-                db,
-                relay,
-                allow_host,
-                ..
-            }) => (action, db, relay, allow_host),
-            _ => panic!("expected serve"),
-        };
-        let (action, db, _, _) = serve_of("hya serve start --json --db /s.db");
-        assert_eq!(
-            action,
-            Some(ServeAction::Start {
-                json: true,
-                relay: RelayFlags::default()
-            })
-        );
-        assert_eq!(db.as_deref(), Some("/s.db"));
-        assert_eq!(
-            serve_of("hya serve stop --force --timeout 5").0,
-            Some(ServeAction::Stop {
-                force: true,
-                timeout: 5
-            })
-        );
-        assert_eq!(
-            serve_of("hya serve restart").0,
-            Some(ServeAction::Restart {
-                json: false,
-                force: false,
-                timeout: 45,
-                relay: RelayFlags::default()
-            })
-        );
-        let (action, _, relay, _) = serve_of(
-            "hya serve --relay https://relay.example.com/hya --relay-transport ws --relay-ephemeral",
-        );
-        assert!(
-            action.is_none()
-                && relay.relay_transport.as_deref() == Some("ws")
-                && relay.relay_ephemeral
-        );
-        reject(&["hya serve --relay-ephemeral"]);
-
-        for (words, expected) in [
-            ("status", ServeRelayAction::Status { json: false }),
-            ("link", ServeRelayAction::Link),
-            ("rotate", ServeRelayAction::Rotate { json: false }),
-            ("disconnect", ServeRelayAction::Disconnect { json: false }),
-        ] {
-            assert_eq!(
-                serve_of(&format!("hya serve relay {words}")).0,
-                Some(ServeAction::Relay { action: expected })
-            );
-        }
-        assert!(matches!(
-            serve_of("hya serve relay connect https://relay.example.com --transport grpc").0,
-            Some(ServeAction::Relay {
-                action: ServeRelayAction::Connect { .. }
-            })
-        ));
-        let (_, _, _, allow) =
-            serve_of("hya serve --allow-host Hya.Example.Lan --allow-host 192.168.1.20");
-        assert_eq!(
-            super::allow_host_names(&allow).unwrap(),
-            ["192.168.1.20", "hya.example.lan"]
-        );
-        assert!(super::allow_host_names(&["host:8080".into()]).is_err());
-
-        let hosts = |bind: &str| super::serve_host_policy(bind, &[]).unwrap().extra_hosts();
-        for empty in ["127.0.0.1:8080", "0.0.0.0:8080", "[::]:8080"] {
-            assert!(hosts(empty).is_empty());
-        }
-        assert_eq!(hosts("192.168.1.5:8080"), ["192.168.1.5"]);
-        assert_eq!(hosts("[fe80::1]:8080"), ["[fe80::1]"]);
-        assert_eq!(hosts("MyBox:8080"), ["mybox"]);
-        let policy = super::serve_host_policy("0.0.0.0:8080", &["hya.lan".into()]).unwrap();
-        assert!(policy.allows("hya.lan:8080") && !policy.allows("192.168.1.5:8080"));
-    }
-
-    #[test]
-    fn parses_exec_sessions_models_provider_oauth_and_effort() {
-        assert_eq!(
-            super::merge_model_effort(Some("openai/gpt".into()), Some("high".into())).unwrap(),
-            Some("openai/gpt#high".into())
-        );
-        assert!(
-            super::merge_model_effort(Some("openai/gpt#low".into()), Some("high".into())).is_err()
-        );
-        assert!(
-            super::merge_model_effort(Some("openai/gpt".into()), Some("bogus".into())).is_err()
-        );
-        reject(&[
-            "hya exec --time-budget 0 hi",
-            "hya exec --time-budget -1 hi",
-            "hya exec --time-budget 1.5 hi",
-            "hya workflow list",
-        ]);
-        assert!(matches!(
-            p("hya exec --json --time-budget 30 go").command,
-            Some(Command::Exec {
-                json: true,
-                time_budget: Some(30),
-                ..
-            })
-        ));
-        assert!(
-            matches!(p("hya --db /a.db sessions --db /b.db").command, Some(Command::Sessions { db: Some(ref d), .. }) if d == "/b.db")
-        );
-        assert!(
-            matches!(p("hya models openai --verbose --refresh").command, Some(Command::Models { provider: Some(ref p), verbose: true, refresh: true }) if p == "openai")
-        );
-        assert!(matches!(
-            p("hya providers list").command,
-            Some(Command::Provider { .. })
-        ));
-        assert!(matches!(
-            p("hya bridge - --json --listen 127.0.0.1:0").command,
-            Some(Command::Bridge { .. })
-        ));
-        assert!(matches!(
-            p("hya oauth login --provider codex --type openai-codex --loopback --browser --model gpt-5.3-codex").command,
-            Some(Command::Oauth { command: crate::auth_cmd::OauthCommand::Login { ref provider, loopback: true, browser: true, no_browser: false, model: Some(ref m), .. } })
-                if provider == "codex" && m == "gpt-5.3-codex"
+            Some(Command::Update(ref u)) if u.version.as_deref() == Some("v1.2.3") && u.force
         ));
 
-        // Global `--bare` routes across interactive `hya`, `serve`, `serve start|restart`,
-        // `exec`, and composes cleanly with `--pure` for kernel benchmarks.
-        for cmd in [
-            "hya --bare",
-            "hya --bare --port 0",
-            "hya --bare serve",
-            "hya serve --bare",
-            "hya serve --bare start",
-            "hya serve start --bare",
-            "hya serve restart --bare",
-            "hya --bare exec hi",
-            "hya exec --bare hi",
-            "hya exec --bare --pure hi",
-            "hya --bare --pure exec hi",
-        ] {
-            assert!(p(cmd).bare, "{cmd}");
-        }
-        let bare_pure = p("hya exec --bare --pure hi");
-        assert!(bare_pure.bare && bare_pure.pure);
-
-        // Global `--bundles <SPEC>` routes across interactive `hya`, `serve`,
-        // `serve start|restart`, `exec`, `acp`, `agent list`, `bundle list`,
-        // `oauth`, and `models`, and conflicts with `--bare`.
-        for (cmd, expected) in [
-            ("hya --bundles workflow,tui", "workflow,tui"),
-            ("hya --bundles=bare", "bare"),
-            ("hya serve --bundles workflow", "workflow"),
-            ("hya serve start --bundles workflow,tui", "workflow,tui"),
-            ("hya serve restart --bundles full,-network", "full,-network"),
-            ("hya exec --bundles workflow hi", "workflow"),
-            (
-                "hya --bundles workflow,provider-openai exec hi",
-                "workflow,provider-openai",
-            ),
-            ("hya --bundles tui acp", "tui"),
-            ("hya --bundles workflow agent list", "workflow"),
-            ("hya --bundles workflow bundle list", "workflow"),
-        ] {
-            assert_eq!(p(cmd).bundles.as_deref(), Some(expected), "{cmd}");
-        }
-        assert!(
-            Cli::try_parse_from(["hya", "--bare", "--bundles", "workflow"]).is_err(),
-            "--bare and --bundles must conflict"
-        );
+        // FlagCaps rejection prevents silent ignoring
+        let bad = p("hya --yolo relay proxy");
+        assert!(super::validate_flag_caps(&bad, "hya relay proxy", FlagCaps::NONE).is_err());
+        let bad_db = p("hya --db /x.db relay doctor https://r.example");
+        assert!(super::validate_flag_caps(&bad_db, "hya relay doctor", FlagCaps::NONE).is_err());
+        let ok = p("hya --db /x.db server stop");
+        assert!(super::validate_flag_caps(&ok, "hya server stop", FlagCaps::DB_ONLY).is_ok());
+        assert!(RelayFlags::default().relay.is_none());
     }
 }

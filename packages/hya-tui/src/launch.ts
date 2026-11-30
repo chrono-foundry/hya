@@ -101,12 +101,12 @@ export interface DaemonInfo {
 
 const tailLimit = 8192
 
-/** Run `hya serve start --json --db <db>` in `directory`; resolves to the daemon it reports. */
+/** Run `hya server start --json --db <db>` in `directory`; resolves to the daemon it reports. */
 export async function startDaemon(options: DaemonOptions): Promise<DaemonInfo> {
   const { bin, directory, db } = options
   let child: Bun.Subprocess<"ignore", "pipe", "pipe">
   try {
-    child = Bun.spawn([bin, "serve", "start", "--json", "--db", db], {
+    child = Bun.spawn([bin, "server", "start", "--json", "--db", db], {
       cwd: directory,
       env: options.env ?? process.env,
       stdin: "ignore",
@@ -114,13 +114,13 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonInfo> {
       stderr: "pipe",
     })
   } catch (error) {
-    throw new BackendError(`could not run ${bin} serve start: ${error instanceof Error ? error.message : String(error)}`)
+    throw new BackendError(`could not run ${bin} server start: ${error instanceof Error ? error.message : String(error)}`)
   }
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   const detail = `${stderr}${stdout}`.slice(-tailLimit).trim()
-  if (code !== 0) throw new BackendError(`hya serve start exited with code ${code}`, detail, code)
+  if (code !== 0) throw new BackendError(`hya server start exited with code ${code}`, detail, code)
   const info = parseDaemonInfo(stdout.trim().split("\n").at(-1) ?? "")
-  if (!info) throw new BackendError("hya serve start printed unexpected output (is --hya an older hya?)", detail)
+  if (!info) throw new BackendError("hya server start printed unexpected output (is --hya an older hya?)", detail)
   return info
 }
 

@@ -24,15 +24,19 @@ use crate::stop_signals::StopSignal;
 /// How often a routed command polls the server while it waits.
 const POLL: Duration = Duration::from_millis(250);
 
-/// A `hya exec`/`run` invocation to run on a server.
+/// A `hya exec` invocation to run on a server.
 pub(crate) struct ExecRequest {
     pub(crate) prompt: String,
     /// `--model`: the new session's model (the server's default otherwise).
     pub(crate) model: Option<String>,
-    /// `--yolo`: set the new session's permission mode to `yolo`.
+    /// `--yolo`: set the session's permission mode to `yolo`.
     pub(crate) yolo: bool,
     /// `--json`: print the session's durable envelopes as JSONL.
     pub(crate) json: bool,
+    /// `--session`: reuse an existing session instead of creating a new one.
+    pub(crate) session: Option<String>,
+    /// `--continue`: reuse the newest active root session for the working directory.
+    pub(crate) continue_session: bool,
 }
 
 fn api(error: SdkError) -> anyhow::Error {
@@ -81,7 +85,28 @@ fn terminal(state: i32) -> bool {
 pub(crate) async fn exec(url: &str, request: ExecRequest) -> anyhow::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let (sdk, workdir) = client(url)?;
-    let id = create_session(&sdk, &workdir, request.model).await?;
+    let id = if let Some(existing) = request.session {
+        existing
+    } else if request.continue_session {
+        let listed = sdk
+            .list_sessions(None)
+            .await
+            .map_err(api)
+            .context("list sessions for --continue")?;
+        listed
+            .sessions
+            .into_iter()
+            .filter(|s| s.parent.is_empty() && s.workdir == workdir)
+            .max_by_key(|s| {
+                s.time_created
+                    .as_ref()
+                    .map_or((0, 0), |t| (t.seconds, t.nanos))
+            })
+            .map(|s| s.id)
+            .ok_or_else(|| anyhow::anyhow!("no active session found for {workdir} to --continue"))?
+    } else {
+        create_session(&sdk, &workdir, request.model).await?
+    };
     let session: SessionId = id.parse().context("parse the server's session id")?;
     if request.yolo {
         sdk.update_session(pb::UpdateSessionRequest {

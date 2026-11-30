@@ -37,7 +37,7 @@ async fn symbols_response(
         ),
     )?;
     let mut backend = tokio::process::Command::new(hya_bin())
-        .args(["serve", "--bind", "127.0.0.1:0"])
+        .args(["server", "run", "--bind", "127.0.0.1:0", "--ephemeral"])
         .env_remove("HYA_HOME")
         .env("HOME", scratch.0.join("home"))
         .env("XDG_CONFIG_HOME", &config)

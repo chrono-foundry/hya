@@ -43,7 +43,7 @@ async fn sessions_archive_and_unarchive_round_trip_and_reject_child_or_unknown()
     let run = |args: &[&str]| {
         scratch
             .hya()
-            .arg("sessions")
+            .arg("session")
             .args(args)
             .arg("--db")
             .arg(&db)
@@ -54,13 +54,13 @@ async fn sessions_archive_and_unarchive_round_trip_and_reject_child_or_unknown()
     assert_success("archive", &out);
     assert!(String::from_utf8(out.stdout)?.contains(&format!("archived {parked}")));
 
-    let active = String::from_utf8(run(&[])?.stdout)?;
+    let active = String::from_utf8(run(&["list"])?.stdout)?;
     assert!(
         active.contains(&kept) && !active.contains(&parked),
         "{active}"
     );
-    assert!(String::from_utf8(run(&["--archived"])?.stdout)?.contains(&parked));
-    let all = String::from_utf8(run(&["--all"])?.stdout)?;
+    assert!(String::from_utf8(run(&["list", "--archived"])?.stdout)?.contains(&parked));
+    let all = String::from_utf8(run(&["list", "--all"])?.stdout)?;
     assert!(all.contains(&parked) && all.contains(&kept) && all.contains(&child));
 
     assert!(!run(&["archive", &child])?.status.success());
@@ -72,6 +72,6 @@ async fn sessions_archive_and_unarchive_round_trip_and_reject_child_or_unknown()
 
     let out = run(&["unarchive", &parked])?;
     assert_success("unarchive", &out);
-    assert!(String::from_utf8(run(&[])?.stdout)?.contains(&parked));
+    assert!(String::from_utf8(run(&["list"])?.stdout)?.contains(&parked));
     Ok(())
 }

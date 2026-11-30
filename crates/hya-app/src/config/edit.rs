@@ -370,6 +370,24 @@ pub fn remove_provider_entry(
     Ok(removed)
 }
 
+/// Set `default_model` in `config.toml`, creating the file with `schema_version = 3`
+/// if it does not exist and preserving every other key and comment.
+///
+/// # Errors
+/// [`ConfigEditError::Io`] or [`ConfigEditError::Invalid`] for read/parse/write failures.
+pub fn set_default_model(config_path: &Path, model: &str) -> Result<(), ConfigEditError> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(ConfigEditError::Invalid(
+            "default_model must not be empty".to_owned(),
+        ));
+    }
+    let _lock = crate::agent_model_config::lock_for(config_path)?;
+    let mut doc = read_document(config_path)?;
+    doc["default_model"] = value(model);
+    write_document(config_path, &doc)
+}
+
 /// Dotted paths outside the provider table that reference its models.
 ///
 /// # Errors

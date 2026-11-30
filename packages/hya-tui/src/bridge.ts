@@ -132,12 +132,12 @@ export function looksLikeRelayLink(link: string): boolean {
   return /^hya(?:\+insecure)?:\/\/[^\s#]+#\S+$/i.test(link.trim())
 }
 
-/** `hya bridge` argv for `bin` and `flags`; the link goes to stdin, never here. */
+/** `hya relay bridge` argv for `bin` and `flags`; the link goes to stdin, never here. */
 export function bridgeArgv(bin: string, flags: BridgeFlags = {}): string[] {
   return [
-    bin, "bridge", "-", "--json", "--exit-with-stdin",
+    bin, "relay", "bridge", "-", "--json", "--exit-with-stdin",
     ...(flags.transport ? ["--transport", flags.transport] : []),
-    ...(flags.relayCa ? ["--relay-ca", flags.relayCa] : []),
+    ...(flags.relayCa ? ["--ca", flags.relayCa] : []),
   ]
 }
 

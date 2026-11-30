@@ -56,35 +56,24 @@ pub(crate) async fn cmd_serve(
     serve_until(prepared, terminate).await
 }
 
-/// `hya serve start|status|stop|restart` (ADR-0023): control the backend
+/// `hya server start|stop|restart|status|logs` (ADR-0023): control the backend
 /// daemon of `db` (already resolved to the durable default when unset).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn cmd_serve_action(
-    action: crate::cli_args::ServeAction,
+pub(crate) async fn cmd_server_action(
+    action: crate::cli_args::ServerCommand,
     db: String,
     model: Option<String>,
     yolo: bool,
     bare: bool,
     bundles: Option<String>,
     pure: bool,
-    parent_relay: RelayFlags,
-    allow_hosts: Vec<String>,
 ) -> anyhow::Result<()> {
-    use crate::cli_args::ServeAction;
-    let allow_hosts = crate::cli_args::allow_host_names(&allow_hosts)?;
-    // `hya serve --relay X start` means `hya serve start --relay X`.
-    let relay_flags = |own: RelayFlags| -> anyhow::Result<RelayFlags> {
-        let flags = if own.is_set() {
-            own
-        } else {
-            parent_relay.clone()
-        };
+    use crate::cli_args::ServerCommand;
+    let validate_relay = |flags: RelayFlags| -> anyhow::Result<RelayFlags> {
         let flags = serve_relay::absolutize(flags)?;
         serve_relay::settings(&flags)?;
         Ok(flags)
     };
-    // After `start|restart --relay`: the daemon's link (its own output goes
-    // to the log file, so it never prints it).
     let print_daemon_link = |ready: &daemon::Ready, relay: &RelayFlags| {
         let url = ready.discovery.url.clone();
         let asked = relay.relay.is_some();
@@ -95,7 +84,7 @@ pub(crate) async fn cmd_serve_action(
             }
             if !started {
                 eprintln!(
-                    "hya: a server was already running; --relay was not applied (use `hya serve relay connect <url>`)"
+                    "hya: a server was already running; --relay was not applied (use `hya relay connect <url>`)"
                 );
                 return;
             }
@@ -129,7 +118,6 @@ pub(crate) async fn cmd_serve_action(
             eprintln!("{note}");
         }
     };
-    // `quiet`: report on stderr (restart --json keeps stdout for the JSON).
     let stop = |timeout: u64, force: bool, quiet: bool, reason: hya_server::ShutdownReason| {
         let db = db.clone();
         async move {
@@ -141,8 +129,6 @@ pub(crate) async fn cmd_serve_action(
                     let how = if killed { "killed" } else { "stopped" };
                     let mut line = format!("{how} hya server pid {pid} (db {db})");
                     if reason == hya_server::ShutdownReason::Stop {
-                        // ADR-0023: after a manual stop, clients do not
-                        // start the next server themselves.
                         line.push_str(
                             "\nconnected TUIs stay disconnected until /reconnect, or until a new hya client starts the next server",
                         );
@@ -159,28 +145,38 @@ pub(crate) async fn cmd_serve_action(
         }
     };
     match action {
-        ServeAction::Start { json, relay } => {
-            let relay = relay_flags(relay)?;
+        ServerCommand::Run { .. } => {
+            unreachable!("ServerCommand::Run is dispatched directly to cmd_serve")
+        }
+        ServerCommand::Start {
+            json,
+            allow_host,
+            relay,
+        } => {
+            let allow_hosts = crate::cli_args::allow_host_names(&allow_host)?;
+            let relay = validate_relay(relay)?;
             let asked_hosts = !allow_hosts.is_empty();
             let ready =
                 daemon::start_with_relay(&spec(allow_hosts)?, &relay, daemon::START_WAIT).await?;
             print_ready(&ready, json);
             if asked_hosts && !ready.started {
                 eprintln!(
-                    "hya: a server was already running; --allow-host was not applied (use `hya serve restart --allow-host …`)"
+                    "hya: a server was already running; --allow-host was not applied (use `hya server restart --allow-host …`)"
                 );
             }
             print_daemon_link(&ready, &relay).await;
         }
-        ServeAction::Restart {
+        ServerCommand::Restart {
             json,
             force,
             timeout,
+            allow_host,
             relay,
         } => {
+            let allow_hosts = crate::cli_args::allow_host_names(&allow_host)?;
             let old = daemon::running(&db).await;
             let relay = serve_relay::restart_flags(
-                relay_flags(relay)?,
+                validate_relay(relay)?,
                 old.as_ref().and_then(|found| found.relay.as_ref()),
             );
             let daemon_spec = spec(restart_allow_hosts(allow_hosts, old.as_ref()))?;
@@ -195,13 +191,10 @@ pub(crate) async fn cmd_serve_action(
             }
             print_daemon_link(&ready, &relay).await;
         }
-        ServeAction::Relay { action } => {
-            serve_relay::run(action, &db).await?;
-        }
-        ServeAction::Stop { force, timeout } => {
+        ServerCommand::Stop { force, timeout } => {
             stop(timeout, force, false, hya_server::ShutdownReason::Stop).await?;
         }
-        ServeAction::Status { json } => {
+        ServerCommand::Status { json } => {
             let Some(found) = daemon::running(&db).await else {
                 match db_lock::holder(&db)? {
                     Some(busy) => eprintln!(
@@ -240,7 +233,7 @@ pub(crate) async fn cmd_serve_action(
                 }
                 if let Some(relay) = &found.relay {
                     println!(
-                        "  relay    {} (`hya serve relay status` for the connection)",
+                        "  relay    {} (`hya relay status` for the connection)",
                         relay.proxy_url
                     );
                 }
@@ -250,6 +243,76 @@ pub(crate) async fn cmd_serve_action(
             }
             if let Some(note) = daemon::version_note(&found) {
                 eprintln!("{note}");
+            }
+        }
+        ServerCommand::Logs { follow, lines } => {
+            cmd_server_logs(&db, lines, follow).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Show the last `lines` lines of `<db>.server.log`, and with `follow` keep
+/// streaming appended bytes until SIGINT/SIGTERM.
+async fn cmd_server_logs(db: &str, lines: usize, follow: bool) -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let Some(path) = crate::daemon::log_path(db) else {
+        anyhow::bail!("in-memory database `{db}` has no server log file");
+    };
+    anyhow::ensure!(
+        path.is_file(),
+        "no server log file found at {} (start the daemon with `hya server start`)",
+        path.display()
+    );
+    let mut file = std::fs::File::open(&path)
+        .with_context(|| format!("open server log {}", path.display()))?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .with_context(|| format!("read server log {}", path.display()))?;
+    let all: Vec<&str> = contents.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    let mut out = std::io::stdout().lock();
+    for line in &all[start..] {
+        if let Err(err) = writeln!(out, "{line}") {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(err).context("write server log output");
+        }
+    }
+    let _ = out.flush();
+    drop(out);
+
+    if !follow {
+        return Ok(());
+    }
+    let mut pos = file.metadata().map_or(contents.len() as u64, |m| m.len());
+    let (mut sigint, mut sigterm, mut sighup) =
+        install_termination_signals().context("install signal handlers")?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            _ = sigint.recv() => break,
+            _ = sigterm.recv() => break,
+            _ = sighup.recv() => break,
+            _ = tick.tick() => {
+                let Ok(mut f) = std::fs::File::open(&path) else { continue };
+                let len = f.metadata().map_or(0, |m| m.len());
+                if len < pos {
+                    pos = 0;
+                }
+                if len > pos {
+                    let _ = f.seek(SeekFrom::Start(pos));
+                    let mut buf = Vec::new();
+                    if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                        let mut out = std::io::stdout().lock();
+                        if out.write_all(&buf).is_err() {
+                            break;
+                        }
+                        let _ = out.flush();
+                        pos += buf.len() as u64;
+                    }
+                }
             }
         }
     }

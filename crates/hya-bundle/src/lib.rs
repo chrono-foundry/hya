@@ -22,7 +22,8 @@ pub use api::{
 };
 pub use catalog::{BundleCatalog, ExportKind};
 pub use cli::{
-    CliArg, CliCommand, CliCommandKind, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
+    CliArg, CliCommand, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
+    RESERVED_LONG_FLAGS, RESERVED_SHORT_FLAGS, is_reserved_long_flag, is_reserved_short_flag,
 };
 pub use error::BundleError;
 pub use first_party::{

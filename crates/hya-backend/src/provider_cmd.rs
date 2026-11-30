@@ -1,21 +1,15 @@
-//! `hya provider add|list|remove`: add a model provider with a guided prompt
-//! (base URL, protocol, API key), checking its model list before anything is
-//! saved; list configured providers with their models; remove one.
-//!
-//! Declarations go to `models.toml` (`providers.<id>`), keys to
-//! `auth.json`, and fetched models to the model cache, the same stores
-//! the TUI Provider View writes through `PUT /v2/providers/{id}`. A running
-//! backend of the database is told to rebuild the provider, so it serves the
-//! change without a restart; `list --refresh` fetches through that backend,
-//! so its TUI and WebUI offer the refreshed models at once.
+//! `hya provider add|list|remove`: manage model provider declarations in
+//! `models.toml` (`providers.<id>`), saving keys to `auth.json`, probing model
+//! lists, and syncing a running backend without restart.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use hya_app::provider_control::{SavedProviderKey, persist_provider_upsert};
 use hya_app::{auth, config, model_cache};
-use hya_provider::{ModelCatalogSource, ProviderKinds};
+use hya_provider::ProviderKinds;
 
 use crate::prompt;
 
@@ -24,24 +18,22 @@ pub(crate) enum ProviderCommand {
     /// Add (or replace) a provider: asks for anything not given as a flag,
     /// fetches the provider's model list with the key, then saves it.
     Add(AddArgs),
-    /// List configured providers with their protocol, base URL, key, and models.
+    /// List configured providers with their protocol, base URL, auth status, and model count.
     List {
-        /// Fetch every provider's model list now instead of showing the cache.
+        /// Fetch every provider's model list now instead of reading the cache.
         #[arg(long)]
         refresh: bool,
+        /// Emit provider list as JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Remove a provider from models.toml with its saved key and cached models.
+    /// Remove a provider from models.toml along with its saved credentials and cached models.
     Remove {
         /// Provider id (as in `hya provider list`).
         id: String,
         /// Do not ask for confirmation.
         #[arg(short = 'y', long)]
         yes: bool,
-    },
-    /// Delete a provider's saved API key (`auth.json`); its declaration stays.
-    Logout {
-        /// Provider id whose saved key to delete.
-        id: String,
     },
 }
 
@@ -57,9 +49,12 @@ pub(crate) struct AddArgs {
     /// (`openai`, `anthropic`, `google`, `openai-response`, …).
     #[arg(long, value_name = "KIND")]
     protocol: Option<String>,
-    /// API key (visible in process listings; omit it to be asked with hidden input).
-    #[arg(long, value_name = "KEY")]
+    /// API key (visible in process listings; prefer `--api-key-stdin` or interactive hidden prompt).
+    #[arg(long, value_name = "KEY", conflicts_with = "api_key_stdin")]
     api_key: Option<String>,
+    /// Read the API key from stdin without echoing.
+    #[arg(long = "api-key-stdin", conflicts_with = "api_key")]
+    api_key_stdin: bool,
     /// Replace an existing provider of the same id without asking.
     #[arg(short = 'y', long)]
     yes: bool,
@@ -75,19 +70,17 @@ pub(crate) async fn run(
 ) -> anyhow::Result<()> {
     match command {
         ProviderCommand::Add(args) => add(args, &db, bare, bundles, pure).await,
-        ProviderCommand::List { refresh } => list(refresh, &db, bare, bundles, pure).await,
+        ProviderCommand::List { refresh, json } => {
+            list(refresh, json, &db, bare, bundles, pure).await
+        }
         ProviderCommand::Remove { id, yes } => remove(&id, yes, &db).await,
-        ProviderCommand::Logout { id } => logout(&id, &db).await,
     }
 }
 
-/// Answer `question`, or fail naming the flag that would have answered it.
 fn required(question: &str, flag: &str, hidden: bool) -> anyhow::Result<String> {
     prompt::ask(question, hidden)?.with_context(|| format!("no answer on stdin; pass {flag}"))
 }
 
-/// A provider id from the base URL host: `api.openai.com` → `openai`,
-/// `api.12th.day` → `12th`; `local` for an IP address or `localhost`.
 fn suggested_id(base_url: &str) -> String {
     let host = reqwest::Url::parse(base_url)
         .ok()
@@ -124,9 +117,7 @@ fn suggested_id(base_url: &str) -> String {
 
 fn check_id(id: &str) -> anyhow::Result<()> {
     if !hya_provider::valid_provider_id(id) || id == "hya" {
-        anyhow::bail!(
-            "invalid provider id `{id}`: use letters, digits, `-`, `_`, or `.` (not `hya`)"
-        );
+        anyhow::bail!("invalid provider id `{id}`: use letters, digits, `-`, or `_` (not `hya`)");
     }
     Ok(())
 }
@@ -145,7 +136,6 @@ fn ask_base_url() -> anyhow::Result<String> {
     }
 }
 
-/// The registered kinds (aliases left out), sorted by label.
 fn kind_menu(kinds: &ProviderKinds) -> Vec<(&str, &str)> {
     kinds
         .labels()
@@ -156,8 +146,6 @@ fn kind_menu(kinds: &ProviderKinds) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Ask for a kind from `kinds`, suggesting the first one whose label the
-/// base URL contains (`openai` otherwise).
 fn ask_protocol(base_url: &str, kinds: &ProviderKinds) -> anyhow::Result<String> {
     let menu = kind_menu(kinds);
     let guess = menu
@@ -205,10 +193,8 @@ fn ask_id(base_url: &str) -> anyhow::Result<String> {
     }
 }
 
-/// Most model ids `add` prints; `hya provider list` shows them all.
 const SHOWN_MODELS: usize = 20;
 
-/// The printed model list: the first [`SHOWN_MODELS`] ids, wrapped.
 fn model_summary(ids: &[&str]) -> String {
     let mut out = String::new();
     let mut width = 0;
@@ -229,14 +215,13 @@ fn model_summary(ids: &[&str]) -> String {
     }
     if ids.len() > SHOWN_MODELS {
         out.push_str(&format!(
-            "\n  … and {} more (`hya provider list`)",
+            "\n  … and {} more (`hya model list`)",
             ids.len() - SHOWN_MODELS
         ));
     }
     out
 }
 
-/// Ask before replacing a declared provider (skipped with `--yes`).
 fn confirm_replace(id: &str, yes: bool) -> anyhow::Result<()> {
     let Some(existing) = config::provider_declarations()?
         .into_iter()
@@ -262,7 +247,6 @@ async fn add(
     bundles: Option<&str>,
     pure: bool,
 ) -> anyhow::Result<()> {
-    // A given id is checked first, so a refused replacement asks nothing else.
     let named = match &args.name {
         Some(name) => {
             check_id(name)?;
@@ -296,13 +280,20 @@ async fn add(
         Some(protocol) => protocol,
         None => ask_protocol(&base_url, &kinds)?,
     };
-    let api_key = match args.api_key {
-        Some(key) => key,
-        None => required(
+    let api_key = if args.api_key_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("read API key from stdin")?;
+        buf
+    } else if let Some(key) = args.api_key {
+        key
+    } else {
+        required(
             "API key (input hidden; empty for none): ",
-            "--api-key",
+            "--api-key-stdin",
             true,
-        )?,
+        )?
     };
     let api_key = Some(api_key.trim().to_string()).filter(|key| !key.is_empty());
 
@@ -372,25 +363,16 @@ async fn add(
     }
     if let Some(first) = ids.first() {
         println!(
-            "Use a model with `hya --model {id}/{first}`, or set `default_model = \"{id}/{first}\"` in config.toml"
+            "Use a model with `hya -m {id}/{first}`, or set it default via `hya model default {id}/{first}`"
         );
     }
     sync_running_backend(db, &id, SyncAction::Rebuild).await;
     Ok(())
 }
 
-/// The note after a model row: where its metadata comes from when config
-/// is involved (a `models:` entry overrides a fetched model field by field).
-fn source_note(source: ModelCatalogSource) -> &'static str {
-    match source {
-        ModelCatalogSource::Overridden => "  (config override)",
-        ModelCatalogSource::Configured => "  (config only)",
-        ModelCatalogSource::Discovered | ModelCatalogSource::Offline => "",
-    }
-}
-
 async fn list(
     refresh: bool,
+    json: bool,
     db: &str,
     bare: bool,
     bundles: Option<&str>,
@@ -402,13 +384,12 @@ async fn list(
         .into_iter()
         .filter(|id| !declared.iter().any(|provider| &provider.id == id))
         .collect();
-    if declared.is_empty() && orphans.is_empty() {
+    if !json && declared.is_empty() && orphans.is_empty() {
         println!("No providers configured. Add one with `hya provider add`.");
         return Ok(());
     }
-    let mut models: BTreeMap<String, Vec<(String, ModelCatalogSource)>> = BTreeMap::new();
+    let mut model_counts: BTreeMap<String, usize> = BTreeMap::new();
     if !declared.is_empty() {
-        // The backend writes the model cache that `resolve` then reads.
         let refreshed = refresh
             && !bare
             && bundles.is_none()
@@ -431,61 +412,64 @@ async fn list(
             resolved.catalog
         };
         for model in catalog.models() {
-            models
-                .entry(model.provider_id.clone())
-                .or_default()
-                .push((model.model_id.clone(), model.source));
+            *model_counts.entry(model.provider_id.clone()).or_default() += 1;
         }
     }
-    for (index, provider) in declared.iter().enumerate() {
-        if index > 0 {
-            println!();
+    if json {
+        let mut rows = Vec::with_capacity(declared.len());
+        for provider in &declared {
+            let auth_source = match auth::load_credential(&provider.id)? {
+                Some(credential) if credential.oauth().is_some() => "oauth",
+                Some(_) => "saved_key",
+                None if provider.inline_api_key => "config_api_key",
+                None => "none",
+            };
+            rows.push(serde_json::json!({
+                "id": provider.id,
+                "protocol": provider.kind,
+                "base_url": provider.base_url,
+                "auth": auth_source,
+                "models": model_counts.get(&provider.id).copied().unwrap_or(0),
+            }));
         }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "providers": rows,
+                "orphan_credentials": orphans,
+            }))?
+        );
+        return Ok(());
+    }
+    for provider in &declared {
         let key = match auth::load_credential(&provider.id)? {
             Some(credential) if credential.oauth().is_some() => "oauth",
             Some(_) => "saved key",
             None if provider.inline_api_key => "config api_key",
             None => "no key",
         };
+        let count = model_counts.get(&provider.id).copied().unwrap_or(0);
         println!(
-            "{}  {}  {}  {key}",
-            provider.id, provider.kind, provider.base_url
+            "{}  {}  {}  {key}  ({count} model{})",
+            provider.id,
+            provider.kind,
+            provider.base_url,
+            if count == 1 { "" } else { "s" }
         );
-        match models.get_mut(&provider.id) {
-            Some(rows) => {
-                rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-                for (id, source) in rows.iter() {
-                    println!("  {}/{id}{}", provider.id, source_note(*source));
-                }
-            }
-            None => println!("  (no models known; `hya provider list --refresh` fetches them)"),
-        }
+    }
+    if !declared.is_empty() {
+        println!("Run `hya model list [<provider>]` to inspect individual models.");
     }
     if !orphans.is_empty() {
         if !declared.is_empty() {
             println!();
         }
         println!(
-            "Saved keys without a provider in models.toml (`hya provider logout <id>` deletes one):"
+            "Saved credentials without a provider in models.toml (`hya auth logout <id>` deletes one):"
         );
         for id in orphans {
             println!("  {id}");
         }
-    }
-    Ok(())
-}
-
-/// Delete a provider's saved key and keep its declaration.
-async fn logout(id: &str, db: &str) -> anyhow::Result<()> {
-    if !auth::remove_token(id).with_context(|| format!("remove the key of `{id}`"))? {
-        anyhow::bail!("no saved key for `{id}`");
-    }
-    println!("Removed the saved key of `{id}`");
-    if config::provider_declarations()?
-        .iter()
-        .any(|provider| provider.id == id)
-    {
-        sync_running_backend(db, id, SyncAction::DropKey).await;
     }
     Ok(())
 }
@@ -517,7 +501,7 @@ async fn remove(id: &str, yes: bool, db: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-enum SyncAction {
+pub(crate) enum SyncAction {
     /// Re-read the provider from config, credential, and cache (fetching its models).
     Rebuild,
     /// Drop the removed provider's route and models.
@@ -526,10 +510,8 @@ enum SyncAction {
     DropKey,
 }
 
-/// Bring the database's running backend (if any) up to date without a
-/// restart. Best effort: a failure is reported, never fatal, because the
-/// files are already written and a restart applies them.
-async fn sync_running_backend(db: &str, id: &str, action: SyncAction) {
+/// Bring the database's running backend (if any) up to date without a restart.
+pub(crate) async fn sync_running_backend(db: &str, id: &str, action: SyncAction) {
     let Some(found) = crate::daemon::running(db).await else {
         return;
     };
@@ -552,21 +534,17 @@ async fn sync_running_backend(db: &str, id: &str, action: SyncAction) {
             println!("Updated the running backend at {url}");
         }
         Ok(response) => eprintln!(
-            "warning: the running backend at {url} answered {} for `{id}`; `hya serve restart` applies the change",
+            "warning: the running backend at {url} answered {} for `{id}`; `hya server restart` applies the change",
             response.status()
         ),
         Err(error) => eprintln!(
-            "warning: could not reach the running backend at {url} ({error}); `hya serve restart` applies the change"
+            "warning: could not reach the running backend at {url} ({error}); `hya server restart` applies the change"
         ),
     }
 }
 
-/// Refresh the model list of every declared provider (only `only` when
-/// given) through the database's running backend: it fetches each list once,
-/// writes the model cache, and tells its clients (TUI, WebUI) that the
-/// catalog changed. Fetch failures are reported on stderr. Returns the
-/// refreshed provider ids, or `None` when no backend runs (the caller then
-/// fetches itself).
+/// Refresh the model list of every declared provider (only `only` when given)
+/// through the database's running backend.
 pub(crate) async fn refresh_through_backend(
     db: &str,
     only: Option<&str>,
@@ -618,7 +596,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suggested_id_check_id_and_source_notes() {
+    fn suggested_id_and_check_id() {
         for (url, expected) in [
             ("https://api.openai.com/v1", "openai"),
             ("https://gateway.example.org/v1", "example"),
@@ -633,16 +611,6 @@ mod tests {
         for bad in ["", "hya", "acme.3", "bad/id", "has space"] {
             assert!(check_id(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(
-            source_note(ModelCatalogSource::Overridden),
-            "  (config override)"
-        );
-        assert_eq!(
-            source_note(ModelCatalogSource::Configured),
-            "  (config only)"
-        );
-        assert_eq!(source_note(ModelCatalogSource::Discovered), "");
-        assert_eq!(source_note(ModelCatalogSource::Offline), "");
     }
 
     #[test]

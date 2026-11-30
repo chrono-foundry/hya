@@ -1,14 +1,9 @@
-//! `hya` — the unified command-line entry point and the workspace's only
+//! `hya` — the unified command-line entry point and the workspace's primary
 //! shipped executable (built from the `hya-backend` package). Bare `hya` on a
-//! terminal starts the Bun TUI and WebUI against the database's daemon
-//! (`frontend.rs`; a guidance banner without a terminal); subcommands select
-//! the controlled area: headless `exec`, `-p` goal mode, HTTP/SSE `serve`,
-//! `tail-session`, auth, bundles, models, sessions, `update` for the release
-//! installer, and the commands enabled bundles contribute (`bundle_cli.rs`).
-//!
-//! Models come from Hya's provider declarations. Explicit model lists or bounded
-//! startup discovery build authenticated or anonymous routes. With no resolved
-//! live model rows, the offline echo provider keeps the whole stack runnable.
+//! terminal starts the Bun TUI and WebUI against the database's daemon;
+//! `hya attach` connects to an existing or remote backend; subcommands select
+//! headless, server, relay, auth, provider, model, session, agent, bundle,
+//! doctor, update, completions, and bundle-contributed areas.
 
 mod acp;
 mod agent_cmd;
@@ -16,10 +11,12 @@ mod auth_cmd;
 mod bridge;
 mod bundle_cli;
 mod cli_args;
+mod completions_cmd;
 mod config_cmd;
 mod daemon;
 mod db_lock;
 mod db_writer;
+mod doctor_cmd;
 mod exec_stream;
 mod frontend;
 mod models_cmd;
@@ -47,7 +44,10 @@ use hya_proto::{ProjectId, SessionId};
 use hya_store::SessionStore;
 use tokio_util::sync::CancellationToken;
 
-use cli_args::{Cli, Command};
+use cli_args::{
+    AttachTarget, Cli, Command, DEFAULT_WEB_PORT, ExecArgs, FlagCaps, RelayCommand, ServerCommand,
+    validate_flag_caps,
+};
 use stop_signals::{StopSignals, exit_if_stopped, run_until_stopped, start_headless_with_signals};
 
 pub use hya_app::{
@@ -60,15 +60,11 @@ pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()
     config::first_run_config_bootstrap(interactive)
 }
 
-/// Resolve the SQLite path for session-backed subcommands (`tail-session`, `sessions`).
-///
-/// Empty `--db` (CLI default) maps to `$XDG_STATE_HOME/hya/sessions.db` so
-/// those subcommands see the same durable store across restarts. Explicit
-/// `--db ""` is not distinguishable from the clap default here; use a real
-/// path or `HYA_DB=` empty override for intentional in-memory runs.
-fn resolve_interactive_db(cli_db: &str) -> String {
-    if !cli_db.is_empty() {
-        return cli_db.to_string();
+/// Resolve `--db`: an explicit path (including `""` / `:memory:`) is kept as
+/// given; omitted defaults uniformly to `$XDG_STATE_HOME/hya/sessions.db`.
+fn resolve_default_db(cli_db: Option<&str>) -> String {
+    if let Some(db) = cli_db {
+        return db.to_string();
     }
     state_dir()
         .join("sessions.db")
@@ -77,7 +73,7 @@ fn resolve_interactive_db(cli_db: &str) -> String {
 }
 
 /// `db` as an absolute path (relative to the working directory), so a
-/// daemon, its clients, and `hya serve stop` name the same file wherever they
+/// daemon, its clients, and `hya server stop` name the same file wherever they
 /// run. In-memory stores and SQLite URIs are returned unchanged.
 fn absolute_db(db: String) -> String {
     if db.is_empty() || db == ":memory:" || db.starts_with("file:") || db.starts_with("sqlite:") {
@@ -102,9 +98,44 @@ enum ExecOutput {
     TreeJson,
 }
 
-/// `hya exec` on `db`, respecting the database lock
-/// ([`db_writer`]): through the server that owns a file database, else
-/// in process while holding its lock (in-memory stores are not locked).
+fn read_prompt_arg(mut prompt: String) -> anyhow::Result<String> {
+    if prompt == "-" {
+        prompt.clear();
+        std::io::stdin()
+            .read_to_string(&mut prompt)
+            .context("read the exec prompt from stdin as UTF-8")?;
+        if prompt.ends_with('\n') {
+            prompt.pop();
+        }
+        anyhow::ensure!(!prompt.is_empty(), "empty exec prompt on stdin");
+    }
+    Ok(prompt)
+}
+
+async fn resolve_continue_session(store: &SessionStore) -> anyhow::Result<SessionId> {
+    let cwd = std::env::current_dir()
+        .context("resolve current directory")?
+        .to_string_lossy()
+        .into_owned();
+    let mut sessions = store.list_sessions().await.context("list sessions")?;
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
+    let mut fallback: Option<SessionId> = None;
+    for row in sessions {
+        let proj = store.read_projection_shared(row.session).await?;
+        if proj.session.parent.is_some() || proj.session.archived_at_millis().is_some() {
+            continue;
+        }
+        if proj.session.workdir.as_deref() == Some(cwd.as_str()) {
+            return Ok(row.session);
+        }
+        if fallback.is_none() {
+            fallback = Some(row.session);
+        }
+    }
+    fallback.ok_or_else(|| anyhow::anyhow!("no active session found to --continue"))
+}
+
+/// `hya exec` on `db`, respecting the database lock ([`db_writer`]).
 #[allow(clippy::too_many_arguments)]
 async fn exec_entry(
     prompt: String,
@@ -116,6 +147,8 @@ async fn exec_entry(
     bundles: Option<String>,
     pure: bool,
     time_budget: Option<u64>,
+    session_arg: Option<String>,
+    continue_session: bool,
 ) -> anyhow::Result<()> {
     match db_writer::claim_or_memory(db, "exec").await? {
         db_writer::Writer::Server(server) => {
@@ -166,11 +199,20 @@ async fn exec_entry(
                     model: model_override,
                     yolo,
                     json: output == ExecOutput::Json,
+                    session: session_arg,
+                    continue_session,
                 },
             )
             .await
         }
         db_writer::Writer::Direct(store) => {
+            let existing = if let Some(id) = session_arg {
+                Some(id.parse::<SessionId>().context("parse --session id")?)
+            } else if continue_session {
+                Some(resolve_continue_session(&store).await?)
+            } else {
+                None
+            };
             cmd_exec(
                 prompt,
                 model_override,
@@ -181,19 +223,14 @@ async fn exec_entry(
                 bundles,
                 pure,
                 time_budget,
+                existing,
             )
             .await
         }
     }
 }
 
-/// Ensure a Project for `workdir` (F1 design Q3: the process-start-dir tier
-/// is gone; an in-process root session — `exec`/`run`/`-p` goal/`loop`/a
-/// bundle command — ensures a Project for its cwd instead). Callers must do this
-/// before binding runtime for that directory (agent/model resolution) and
-/// before creating the session, so the directory's `.hya/bundles` project
-/// bundles, project plugins, and skills apply through the Project catalog
-/// scope exactly like a routed (daemon) session's server-ensured Project.
+/// Ensure a Project for `workdir`.
 pub(crate) async fn ensure_project_for_workdir(
     store: &SessionStore,
     workdir: &std::path::Path,
@@ -216,6 +253,7 @@ async fn cmd_exec(
     bundles: Option<String>,
     pure: bool,
     time_budget: Option<u64>,
+    existing_session: Option<SessionId>,
 ) -> anyhow::Result<()> {
     let mut signals = StopSignals::install()?;
     if let Some(seconds) = time_budget {
@@ -230,7 +268,7 @@ async fn cmd_exec(
         bare,
         bundles,
         pure,
-        None,
+        existing_session,
     )
     .await?;
     let body_result: anyhow::Result<(
@@ -241,9 +279,6 @@ async fn cmd_exec(
         let session = headless.session;
         let agent = &headless.agent;
         let built = &mut headless.built;
-        // `--json` streams durable envelopes live from the event bus (db
-        // persistence is unchanged and per-event): an abnormally terminated run
-        // still leaves a usable partial trajectory on stdout.
         let mut json_printer = (output != ExecOutput::Transcript).then(|| {
             let scope = if output == ExecOutput::TreeJson {
                 exec_stream::StreamScope::tree(session, engine.store().clone())
@@ -276,9 +311,6 @@ async fn cmd_exec(
         )
         .await;
         hya_tool::deadline::shutdown_background_jobs().await;
-        // End of the run: nothing may keep streaming after `exec` returns. Every
-        // other in-flight member turn is drained before the trajectory is flushed, so stdout and the log end
-        // on terminal events.
         let stop_seen = stop.is_some();
         if !stop_seen {
             signals
@@ -302,10 +334,6 @@ async fn cmd_exec(
                         .await
                         .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))?
                         .context("stream json envelopes")?;
-                    // Authoritative tail flush: anything the bus dropped or that was
-                    // appended without a broadcast comes from the durable log, keeping
-                    // stdout equal to `tail-session` on healthy disks and warning once
-                    // on stderr if a storage fault or timeout intervenes.
                     exec_stream::finish_json_stream(
                         printer,
                         || final_scope.replay(&store_for_replay, exec_stream::ReplayPass::Lag),
@@ -341,7 +369,6 @@ async fn cmd_exec(
     let (turn, stop) = body_result?;
     shutdown_res?;
     exit_if_stopped(stop);
-    // Surface the turn error only after the stdout trajectory is complete.
     turn?;
     Ok(())
 }
@@ -390,11 +417,7 @@ async fn cmd_driver(
     Ok(())
 }
 
-/// A `database: true` api route: on `--db` through the server that owns it
-/// (after its `routed_refuse` checks), else in process on the claimed store.
-/// A `database: read` one runs in process directly against the bundle's native
-/// handler (no `SessionEngine`, native services, provider cdylibs, or
-/// `code-mode` subprocess), falling back to the offline runtime for JS bundles.
+/// A `database: true` or `database: read` api route.
 async fn cmd_database_api(
     cli: &Cli,
     bundle: &str,
@@ -403,10 +426,11 @@ async fn cmd_database_api(
     args: serde_json::Value,
     model: Option<String>,
 ) -> anyhow::Result<()> {
-    hya_store::validate_database_arg(&cli.db)?;
+    let db_path = resolve_default_db(cli.db.as_deref());
+    hya_store::validate_database_arg(&db_path)?;
     let command = database.command.as_str();
     if database.read {
-        let (cwd, project_roots) = read_scope_roots(&cli.db).await?;
+        let (cwd, project_roots) = read_scope_roots(&db_path).await?;
         let body = serde_json::json!({ "args": args, "cwd": cwd.to_string_lossy() });
         if let Some(reply) = hya_app::invoke_read_only_bundle_api_for(
             bundle,
@@ -422,7 +446,7 @@ async fn cmd_database_api(
         {
             return print_api_report(bundle, api, reply.body);
         }
-        let store = read_scope_store(&cli.db).await?;
+        let store = read_scope_store(&db_path).await?;
         return cmd_bundle_api(
             bundle,
             api,
@@ -447,14 +471,14 @@ async fn cmd_database_api(
         })
         .transpose()?;
     let claimed = if session.is_some() {
-        db_writer::claim(&cli.db, command).await?
+        db_writer::claim(&db_path, command).await?
     } else {
-        db_writer::claim_or_memory(&cli.db, command).await?
+        db_writer::claim_or_memory(&db_path, command).await?
     };
     match claimed {
         db_writer::Writer::Server(server) => {
             if let Some(reason) = database.refusal(&args, cli) {
-                db_writer::exit_unroutable(command, &cli.db, &server, reason);
+                db_writer::exit_unroutable(command, &db_path, &server, reason);
             }
             let reply = routed::bundle_api(
                 &server.url,
@@ -489,9 +513,6 @@ async fn cmd_database_api(
     }
 }
 
-/// Resolve `(cwd, project_roots)` from an existing `db` opened read-only
-/// (never claiming it), falling back to `[cwd]` when no registered Project
-/// matches.
 async fn read_scope_roots(
     db: &str,
 ) -> anyhow::Result<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
@@ -517,9 +538,6 @@ async fn read_scope_roots(
     Ok((cwd, roots))
 }
 
-/// An in-memory store holding the Project the working directory resolves to
-/// in an existing `db` (opened read-only, never claimed), else a Project of
-/// the directory alone, so a `database: read` call sees that Project's roots.
 async fn read_scope_store(db: &str) -> anyhow::Result<SessionStore> {
     let cwd = std::env::current_dir().context("resolve current directory")?;
     let cwd = cwd.to_string_lossy();
@@ -544,12 +562,6 @@ async fn read_scope_store(db: &str) -> anyhow::Result<SessionStore> {
     Ok(store)
 }
 
-/// Call a bundle's BundleApi endpoint `api` headlessly on `store` with
-/// `{"args": …, "cwd": …}` and print the reply's `{stdout, stderr,
-/// exit_code}`. A Session-scope endpoint gets `session` (`<command> Session …
-/// was not found` when missing) or a new session, deleted again when the call
-/// fails without writing to it; a Global one none.
-/// `offline` composes [`startup::HeadlessRuntime::start_offline`].
 #[allow(clippy::too_many_arguments)]
 async fn cmd_bundle_api(
     bundle: &str,
@@ -644,9 +656,6 @@ async fn cmd_bundle_api(
         engine.invoke_bundle_api(call),
     )
     .await;
-    // A failed call (a rejected run) leaves no empty Session behind: the
-    // session it was given goes again when the call wrote nothing to it. The
-    // delete waits for the runtime shutdown, which records its own activity.
     let unused = match created {
         Some((session, created_at))
             if stop.is_none()
@@ -673,8 +682,6 @@ async fn cmd_bundle_api(
     print_api_report(bundle, api, reply.body)
 }
 
-/// Print a [`hya_runtime_abi::DriverReport`]'s `stdout` and `stderr`, flush
-/// `stdout`, and exit with `exit_code` when nonzero.
 fn finish_driver_report(report: &hya_runtime_abi::DriverReport) {
     print!("{}", report.stdout);
     eprint!("{}", report.stderr);
@@ -684,33 +691,10 @@ fn finish_driver_report(report: &hya_runtime_abi::DriverReport) {
     }
 }
 
-/// Print a bundle CLI reply `{stdout, stderr, exit_code}` and exit with its
-/// code when nonzero.
 fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow::Result<()> {
     let report: hya_runtime_abi::DriverReport = serde_json::from_value(body)
         .with_context(|| format!("{bundle} {api} replied without stdout/stderr/exit_code"))?;
     finish_driver_report(&report);
-    Ok(())
-}
-
-async fn cmd_tail_session(id: String, db: String) -> anyhow::Result<()> {
-    let session: SessionId = id.parse().context("parse session id")?;
-    let store = SessionStore::connect_read_only(&db)
-        .await
-        .with_context(|| format!("open existing database read-only at {db}"))?;
-    let envelopes = store.replay(session).await.context("replay session")?;
-    let mut out = std::io::stdout().lock();
-    for env in envelopes {
-        let line = serde_json::to_string(&env).context("serialize envelope")?;
-        // A downstream `head`/`grep -q` closing the pipe is normal for a filter:
-        // exit cleanly on broken pipe instead of panicking in the print machinery.
-        if let Err(e) = writeln!(out, "{line}") {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                return Ok(());
-            }
-            return Err(e).context("write envelope");
-        }
-    }
     Ok(())
 }
 
@@ -723,64 +707,28 @@ fn main() -> anyhow::Result<()> {
         .block_on(async {
             match bundle_cli::parse(std::env::args_os().collect()).await? {
                 bundle_cli::Parsed::Core(cli) => run(cli).await,
-                bundle_cli::Parsed::Prompt { cli, route, args } => {
-                    run_prompt(cli, route, args).await
-                }
-                bundle_cli::Parsed::Bundle { cli, route, args } => {
-                    run_bundle_command(cli, route, args).await
-                }
+                bundle_cli::Parsed::Bundle {
+                    cli,
+                    route,
+                    args,
+                    label,
+                } => run_bundle_command(cli, route, args, &label).await,
             }
         })
 }
 
-/// `hya -p <PROMPT>`: the prompt driver an enabled bundle declares, else one
-/// headless turn whose transcript is printed.
-async fn run_prompt(
-    cli: Cli,
-    route: Option<bundle_cli::Route>,
-    args: serde_json::Value,
-) -> anyhow::Result<()> {
-    cli_args::reject_bare_only_flags(&cli)?;
-    let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
-    match route {
-        Some(route) => {
-            let label = route.label().to_string();
-            run_route(
-                route,
-                args,
-                model,
-                cli.yolo,
-                cli.bare,
-                cli.bundles,
-                cli.pure,
-            )
-            .await
-            .inspect_err(|error| eprintln!("{label} error: {error:#}"))
-        }
-        None => {
-            exec_entry(
-                cli.prompt.clone().unwrap_or_default(),
-                model,
-                &cli.db,
-                cli.yolo,
-                ExecOutput::Transcript,
-                cli.bare,
-                cli.bundles,
-                cli.pure,
-                None,
-            )
-            .await
-        }
-    }
-}
-
-/// A bundle-contributed `hya <command>`.
+/// A bundle-contributed command (top-level or nested under a namespace).
 async fn run_bundle_command(
     cli: Cli,
     route: bundle_cli::Route,
     args: serde_json::Value,
+    label: &str,
 ) -> anyhow::Result<()> {
+    if cli.print.is_some() {
+        anyhow::bail!("-p/--print cannot be combined with `{label}`");
+    }
     cli_args::reject_bare_only_flags(&cli)?;
+    validate_flag_caps(&cli, label, route.flag_caps())?;
     let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
     if let bundle_cli::Route::Api {
         bundle,
@@ -790,6 +738,7 @@ async fn run_bundle_command(
     {
         return cmd_database_api(&cli, bundle, api, database, args, model).await;
     }
+    let err_label = route.label().to_string();
     run_route(
         route,
         args,
@@ -800,6 +749,7 @@ async fn run_bundle_command(
         cli.pure,
     )
     .await
+    .inspect_err(|error| eprintln!("{err_label} error: {error:#}"))
 }
 
 async fn run_route(
@@ -835,74 +785,89 @@ async fn run_route(
     }
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
-    // Validate before path absolutization or best-effort daemon discovery can
-    // obscure an invalid database argument, including command-local overrides.
-    let database = match &cli.command {
-        Some(
-            Command::Serve { db: Some(db), .. }
-            | Command::TailSession { db: Some(db), .. }
-            | Command::Sessions { db: Some(db), .. },
-        ) => db,
-        _ => &cli.db,
-    };
-    // Validate only the lexical database argument here (no filesystem syscalls on main thread).
-    if let Err(error) = hya_store::validate_database_arg(database) {
-        return Err(error.into());
+async fn run(mut cli: Cli) -> anyhow::Result<()> {
+    if let Some(ref db) = cli.db {
+        hya_store::validate_database_arg(db)?;
     }
-    let web_port = cli_args::bare_web_port(&cli)?;
-    let backend = cli_args::bare_backend(&cli)?;
-    let resume = cli_args::bare_resume(&cli)?;
-    let connect = cli_args::bare_connect(&cli)?;
-    let allow_hosts = cli_args::bare_allow_hosts(&cli)?;
-    let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
-    let yolo = cli.yolo;
-    let bare = cli.bare;
-    let bundles = cli.bundles;
-    let pure = cli.pure;
-    let db = cli.db.clone();
-    match cli.command {
-        Some(Command::Profile { command }) => profile_cmd::run(command),
-        Some(Command::Config { command }) => {
-            config_cmd::run(command, &db, model, bare, bundles.as_deref(), yolo).await
+    // `-p / --print <PROMPT>`: permanent single-turn headless shortcut to `exec`.
+    if let Some(raw_prompt) = cli.print.clone() {
+        if cli.command.is_some() {
+            anyhow::bail!("-p/--print cannot be combined with a subcommand");
         }
-        // Bare `hya` on a terminal starts the TUI and the WebUI against the
-        // database's backend daemon (frontend.rs, daemon.rs); without a
-        // terminal it only points at the other surfaces.
+        cli_args::reject_bare_only_flags(&cli)?;
+        validate_flag_caps(&cli, "hya -p", FlagCaps::FULL_RUNTIME)?;
+        let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+        let prompt = read_prompt_arg(raw_prompt)?;
+        let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+        return exec_entry(
+            prompt,
+            model,
+            &db,
+            cli.yolo,
+            ExecOutput::Transcript,
+            cli.bare,
+            cli.bundles,
+            cli.pure,
+            None,
+            None,
+            false,
+        )
+        .await;
+    }
+
+    let command = cli.command.take();
+    if command.is_some() {
+        cli_args::reject_bare_only_flags(&cli)?;
+    }
+
+    match command {
+        Some(Command::Profile { command }) => {
+            validate_flag_caps(&cli, "hya profile", FlagCaps::NONE)?;
+            profile_cmd::run(command)
+        }
+        Some(Command::Config { command }) => {
+            let caps = match &command {
+                config_cmd::ConfigCommand::Schema { .. } => FlagCaps::NONE,
+                config_cmd::ConfigCommand::Validate { .. }
+                | config_cmd::ConfigCommand::Paths { .. } => FlagCaps::DB_ONLY,
+                config_cmd::ConfigCommand::Show { .. } => FlagCaps {
+                    model: true,
+                    yolo: true,
+                    bundles: true,
+                    pure: false,
+                    db: true,
+                },
+            };
+            validate_flag_caps(&cli, "hya config", caps)?;
+            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            config_cmd::run(command, &db, model, cli.bare, cli.bundles.as_deref(), cli.yolo).await
+        }
+        // Bare `hya`: local TUI + WebUI against the local database's daemon.
         None => {
+            validate_flag_caps(&cli, "hya", FlagCaps::FULL_RUNTIME)?;
+            let web_port = cli.web_port.unwrap_or(DEFAULT_WEB_PORT);
+            let allow_hosts = cli_args::bare_allow_hosts(&cli)?;
+            let resume = cli_args::resolve_resume(cli.continue_session, cli.resume.as_deref());
+            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
             use std::io::IsTerminal as _;
             if frontend::should_launch(
                 std::io::stdin().is_terminal(),
                 std::io::stdout().is_terminal(),
             ) {
-                // The link (read before the TUI owns the terminal) is the
-                // credential: only its redacted form is ever printed.
-                let (connect, connect_relay_ca) = match connect {
-                    Some(bare_conn) => {
-                        if bridge::exposed_in_argv(&bare_conn.source) {
-                            eprintln!("hya: {}", bridge::ARGV_WARNING);
-                        }
-                        let link = bridge::read_link(&bare_conn.source, "--connect")?;
-                        (
-                            Some(bridge::with_transport(link, bare_conn.transport)),
-                            bare_conn.relay_ca,
-                        )
-                    }
-                    None => (None, None),
-                };
                 return frontend::run(frontend::LaunchRequest {
                     port: web_port,
-                    db: absolute_db(resolve_interactive_db(&db)),
-                    backend,
+                    db: absolute_db(resolve_default_db(cli.db.as_deref())),
+                    backend: None,
                     resume,
                     model,
-                    yolo,
-                    bare,
-                    bundles,
-                    pure,
+                    yolo: cli.yolo,
+                    bare: cli.bare,
+                    bundles: cli.bundles,
+                    pure: cli.pure,
                     state_dir: state_dir(),
-                    connect,
-                    connect_relay_ca,
+                    connect: None,
+                    connect_relay_ca: None,
                     allow_hosts,
                 })
                 .await;
@@ -912,39 +877,72 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 env!("CARGO_PKG_VERSION")
             );
             println!(
-                "Run `hya` in a terminal to start the TUI and the WebUI \
+                "Run `hya` in a terminal to start the TUI and WebUI \
                  (http://127.0.0.1:{web_port}; needs Bun). Without a terminal, try \
-                 `hya serve`, `hya exec \"<prompt>\"`, `hya -p \"<goal>\"`, or `hya --help`."
+                 `hya exec \"<prompt>\"`, `hya -p \"<prompt>\"`, `hya server start`, or `hya --help`."
             );
             Ok(())
         }
-        Some(Command::Acp) => {
-            anyhow::ensure!(!yolo, "hya acp uses the daemon's permission policy");
-            acp::run(
-                absolute_db(resolve_interactive_db(&db)),
+        Some(Command::Attach(ref args)) => {
+            validate_flag_caps(&cli, "hya attach", FlagCaps::ATTACH)?;
+            let target = cli_args::resolve_attach_target(args)?;
+            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            let web_port = args.web_port.unwrap_or(DEFAULT_WEB_PORT);
+            let resume = cli_args::resolve_resume(args.continue_session, args.resume.as_deref());
+            use std::io::IsTerminal as _;
+            anyhow::ensure!(
+                frontend::should_launch(
+                    std::io::stdin().is_terminal(),
+                    std::io::stdout().is_terminal(),
+                ),
+                "hya attach requires an interactive terminal (use `hya relay bridge` for a headless loopback bridge)"
+            );
+            let (backend, connect, connect_relay_ca) = match target {
+                AttachTarget::Http(url) => (Some(url), None, None),
+                AttachTarget::Relay {
+                    source,
+                    ca,
+                    transport,
+                } => {
+                    if bridge::exposed_in_argv(&source) {
+                        eprintln!("hya: {}", bridge::ARGV_WARNING);
+                    }
+                    let link = bridge::read_link(&source, "hya attach")?;
+                    (None, Some(bridge::with_transport(link, transport)), ca)
+                }
+            };
+            frontend::run(frontend::LaunchRequest {
+                port: web_port,
+                db: String::new(),
+                backend,
+                resume,
                 model,
-                bare,
-                bundles,
-                pure,
-            )
+                yolo: false,
+                bare: false,
+                bundles: None,
+                pure: false,
+                state_dir: state_dir(),
+                connect,
+                connect_relay_ca,
+                allow_hosts: Vec::new(),
+            })
             .await
         }
-        Some(Command::Exec {
-            mut prompt,
+        Some(Command::Exec(ExecArgs {
+            prompt,
             json,
             include_subagents,
             time_budget,
-        }) => {
-            if prompt == "-" {
-                prompt.clear();
-                std::io::stdin()
-                    .read_to_string(&mut prompt)
-                    .context("read the exec prompt from stdin as UTF-8")?;
-                if prompt.ends_with('\n') {
-                    prompt.pop();
-                }
-                anyhow::ensure!(!prompt.is_empty(), "empty exec prompt on stdin");
+            continue_session,
+            session,
+            ephemeral,
+        })) => {
+            validate_flag_caps(&cli, "hya exec", FlagCaps::FULL_RUNTIME)?;
+            if ephemeral && cli.db.is_some() {
+                anyhow::bail!("--ephemeral conflicts with --db");
             }
+            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            let prompt = read_prompt_arg(prompt)?;
             let output = if include_subagents {
                 ExecOutput::TreeJson
             } else if json {
@@ -952,194 +950,282 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 ExecOutput::Transcript
             };
+            let db = if ephemeral {
+                String::new()
+            } else {
+                absolute_db(resolve_default_db(cli.db.as_deref()))
+            };
             exec_entry(
                 prompt,
                 model,
                 &db,
-                yolo,
+                cli.yolo,
                 output,
-                bare,
-                bundles,
-                pure,
+                cli.bare,
+                cli.bundles,
+                cli.pure,
                 time_budget,
+                session,
+                continue_session,
             )
             .await
         }
-        Some(Command::Serve {
-            action: Some(action),
-            db: command_db,
-            relay,
-            allow_host,
-            ..
-        }) => {
-            let path = command_db.unwrap_or_else(|| db.clone());
-            serve::cmd_serve_action(
-                action,
-                absolute_db(resolve_interactive_db(&path)),
+        Some(Command::Acp) => {
+            validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
+            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            acp::run(
+                absolute_db(resolve_default_db(cli.db.as_deref())),
                 model,
-                yolo,
-                bare,
-                bundles,
-                pure,
-                relay,
-                allow_host,
+                cli.bare,
+                cli.bundles,
+                cli.pure,
             )
             .await
         }
-        Some(Command::Serve {
-            bind,
-            db: command_db,
-            action: None,
-            relay,
-            allow_host,
-            ..
-        }) => {
-            serve::cmd_serve(
+        Some(Command::Server { action }) => match action {
+            ServerCommand::Run {
                 bind,
-                command_db.unwrap_or_else(|| db.clone()),
-                model,
-                yolo,
-                bare,
-                bundles,
-                pure,
-                relay,
                 allow_host,
-            )
-            .await
-        }
-        Some(Command::TailSession { id, db: command_db }) => {
-            let path = command_db.unwrap_or_else(|| db.clone());
-            cmd_tail_session(id, resolve_interactive_db(&path)).await
-        }
-        Some(Command::Login { provider, token }) => auth_cmd::login(provider, token).await,
-        Some(Command::Oauth { command }) => {
-            auth_cmd::run_oauth(command, bare, bundles.as_deref(), pure).await
+                ephemeral,
+                relay,
+            } => {
+                validate_flag_caps(&cli, "hya server run", FlagCaps::FULL_RUNTIME)?;
+                if ephemeral && cli.db.is_some() {
+                    anyhow::bail!("--ephemeral conflicts with --db");
+                }
+                let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+                let db = if ephemeral {
+                    String::new()
+                } else {
+                    absolute_db(resolve_default_db(cli.db.as_deref()))
+                };
+                serve::cmd_serve(
+                    bind,
+                    db,
+                    model,
+                    cli.yolo,
+                    cli.bare,
+                    cli.bundles,
+                    cli.pure,
+                    relay,
+                    allow_host,
+                )
+                .await
+            }
+            action @ (ServerCommand::Start { .. } | ServerCommand::Restart { .. }) => {
+                let label = if matches!(action, ServerCommand::Start { .. }) {
+                    "hya server start"
+                } else {
+                    "hya server restart"
+                };
+                validate_flag_caps(&cli, label, FlagCaps::FULL_RUNTIME)?;
+                let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+                serve::cmd_server_action(
+                    action,
+                    absolute_db(resolve_default_db(cli.db.as_deref())),
+                    model,
+                    cli.yolo,
+                    cli.bare,
+                    cli.bundles,
+                    cli.pure,
+                )
+                .await
+            }
+            action @ (ServerCommand::Stop { .. }
+            | ServerCommand::Status { .. }
+            | ServerCommand::Logs { .. }) => {
+                let label = match &action {
+                    ServerCommand::Stop { .. } => "hya server stop",
+                    ServerCommand::Status { .. } => "hya server status",
+                    ServerCommand::Logs { .. } => "hya server logs",
+                    _ => "hya server",
+                };
+                validate_flag_caps(&cli, label, FlagCaps::DB_ONLY)?;
+                serve::cmd_server_action(
+                    action,
+                    absolute_db(resolve_default_db(cli.db.as_deref())),
+                    None,
+                    false,
+                    false,
+                    None,
+                    false,
+                )
+                .await
+            }
+        },
+        Some(Command::Relay { command }) => match command {
+            RelayCommand::Proxy(args) => {
+                validate_flag_caps(&cli, "hya relay proxy", FlagCaps::NONE)?;
+                proxy_cmd::cmd_proxy(args).await
+            }
+            RelayCommand::Bridge(args) => {
+                validate_flag_caps(&cli, "hya relay bridge", FlagCaps::NONE)?;
+                bridge::cmd_bridge(args).await
+            }
+            RelayCommand::Doctor(args) => {
+                validate_flag_caps(&cli, "hya relay doctor", FlagCaps::NONE)?;
+                let code = relay_doctor::run(args).await?;
+                std::process::exit(code);
+            }
+            other => {
+                validate_flag_caps(&cli, "hya relay", FlagCaps::DB_ONLY)?;
+                let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+                serve_relay::run(other, &db).await
+            }
+        },
+        Some(Command::Auth { command }) => {
+            let (label, caps) = match &command {
+                auth_cmd::AuthCommand::Login { .. } => ("hya auth login", FlagCaps::BUNDLES_AND_DB),
+                auth_cmd::AuthCommand::Logout { .. } => ("hya auth logout", FlagCaps::DB_ONLY),
+                auth_cmd::AuthCommand::Status { .. } => ("hya auth status", FlagCaps::NONE),
+            };
+            validate_flag_caps(&cli, label, caps)?;
+            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            auth_cmd::run(command, &db, cli.bare, cli.bundles.as_deref(), cli.pure).await
         }
         Some(Command::Provider { command }) => {
+            let (label, caps) = match &command {
+                provider_cmd::ProviderCommand::Add(_) => {
+                    ("hya provider add", FlagCaps::BUNDLES_AND_DB)
+                }
+                provider_cmd::ProviderCommand::List { .. } => {
+                    ("hya provider list", FlagCaps::BUNDLES_AND_DB)
+                }
+                provider_cmd::ProviderCommand::Remove { .. } => {
+                    ("hya provider remove", FlagCaps::DB_ONLY)
+                }
+            };
+            validate_flag_caps(&cli, label, caps)?;
             provider_cmd::run(
                 command,
-                absolute_db(resolve_interactive_db(&db)),
-                bare,
-                bundles.as_deref(),
-                pure,
+                absolute_db(resolve_default_db(cli.db.as_deref())),
+                cli.bare,
+                cli.bundles.as_deref(),
+                cli.pure,
             )
             .await
         }
-        Some(Command::Agent { command }) => agent_cmd::run(command, bare, bundles.as_deref()),
+        Some(Command::Model { command }) => match command {
+            models_cmd::ModelCommand::Default { model, json } => {
+                validate_flag_caps(&cli, "hya model default", FlagCaps::NONE)?;
+                models_cmd::cmd_default(model, json)
+            }
+            models_cmd::ModelCommand::List {
+                provider,
+                refresh,
+                json,
+            } => {
+                validate_flag_caps(&cli, "hya model list", FlagCaps::BUNDLES_AND_DB)?;
+                first_run_config_bootstrap(false)?;
+                let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+                let refreshed = if refresh && !cli.bare && cli.bundles.is_none() && !cli.pure {
+                    provider_cmd::refresh_through_backend(&db, provider.as_deref()).await?
+                } else {
+                    None
+                };
+                let mut runtime = resolve_runtime(
+                    None,
+                    hya_app::RuntimeFlags {
+                        bare: cli.bare,
+                        bundles: cli.bundles,
+                        pure: cli.pure,
+                    },
+                )
+                .await?;
+                if let Some(refreshed) = &refreshed {
+                    runtime
+                        .pending_discovery
+                        .retain(|entry| !refreshed.contains(&entry.provider_id));
+                }
+                if refresh && refreshed.is_none() {
+                    let ids = provider
+                        .clone()
+                        .map(|id| std::collections::BTreeSet::from([id]));
+                    let rebuilt = config::rebuild_providers(
+                        ids.as_ref(),
+                        config::DiscoverMode::Always,
+                        runtime.catalog.as_ref(),
+                        &runtime.router,
+                        &runtime.kinds,
+                    )
+                    .await
+                    .context("refresh provider catalog")?;
+                    for (provider_id, discovery) in &rebuilt.discovery {
+                        if let Some(error) = discovery.error_message() {
+                            eprintln!(
+                                "hya: {provider_id}: model list {}: {error}",
+                                discovery.label()
+                            );
+                        }
+                    }
+                    runtime.router = rebuilt.router;
+                    runtime.catalog = rebuilt.catalog;
+                } else if !runtime.pending_discovery.is_empty() {
+                    let pending = std::mem::take(&mut runtime.pending_discovery);
+                    let (router, catalog) = config::refresh_pending_catalogs(
+                        pending,
+                        runtime.catalog.as_ref(),
+                        &runtime.router,
+                    )
+                    .await
+                    .context("refresh provider catalog")?;
+                    runtime.router = router;
+                    runtime.catalog = catalog;
+                }
+                models_cmd::cmd_models(&runtime.catalog, provider, json)
+            }
+        },
+        Some(Command::Session { command }) => {
+            validate_flag_caps(&cli, "hya session", FlagCaps::DB_ONLY)?;
+            sessions_cmd::run(resolve_default_db(cli.db.as_deref()), command).await
+        }
+        Some(Command::Agent { command }) => {
+            validate_flag_caps(&cli, "hya agent list", FlagCaps::BUNDLES_ONLY)?;
+            agent_cmd::run(command, cli.bare, cli.bundles.as_deref(), cli.pure)
+        }
         Some(Command::Bundle { command }) => {
-            let selection = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
+            use hya_bundle_tooling::cli::BundleCommand;
+            let (label, caps) = match &command {
+                BundleCommand::List { .. } => ("hya bundle list", FlagCaps::BUNDLES_ONLY),
+                BundleCommand::Search { .. } => ("hya bundle search", FlagCaps::BUNDLES_ONLY),
+                BundleCommand::Install { .. } => ("hya bundle install", FlagCaps::DB_ONLY),
+                BundleCommand::Remove { .. } => ("hya bundle remove", FlagCaps::DB_ONLY),
+                BundleCommand::Enable { .. } => ("hya bundle enable", FlagCaps::DB_ONLY),
+                BundleCommand::Disable { .. } => ("hya bundle disable", FlagCaps::DB_ONLY),
+                BundleCommand::Refresh => ("hya bundle refresh", FlagCaps::DB_ONLY),
+                BundleCommand::Info { .. } => ("hya bundle info", FlagCaps::NONE),
+                BundleCommand::Schema { .. } => ("hya bundle schema", FlagCaps::NONE),
+                BundleCommand::Pack { .. } => ("hya bundle pack", FlagCaps::NONE),
+                BundleCommand::Verify { .. } => ("hya bundle verify", FlagCaps::NONE),
+            };
+            validate_flag_caps(&cli, label, caps)?;
+            let selection = hya_app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
             hya_bundle_tooling::cli::run_with_selection(
                 command,
-                absolute_db(resolve_interactive_db(&db)),
+                absolute_db(resolve_default_db(cli.db.as_deref())),
                 &daemon::find_backend,
                 &selection,
+                cli.pure,
             )
             .await
         }
-        Some(Command::Models {
-            provider,
-            verbose,
-            refresh,
-        }) => {
-            first_run_config_bootstrap(false)?;
-            // With a running backend (and no `--bare`/`--bundles`/`--pure`
-            // override that could diverge from the daemon's bundle selection),
-            // route `--refresh` through it so TUI/WebUI see the new models and
-            // `resolve_runtime` reuses the updated cache.
-            let refreshed = if refresh && !bare && bundles.is_none() && !pure {
-                provider_cmd::refresh_through_backend(
-                    &absolute_db(resolve_interactive_db(&db)),
-                    provider.as_deref(),
-                )
-                .await?
-            } else {
-                None
-            };
-            let mut runtime = resolve_runtime(
-                model,
-                hya_app::RuntimeFlags {
-                    bare,
-                    bundles,
-                    pure,
-                },
-            )
-            .await?;
-            if let Some(refreshed) = &refreshed {
-                runtime
-                    .pending_discovery
-                    .retain(|entry| !refreshed.contains(&entry.provider_id));
-            }
-            if refresh && refreshed.is_none() {
-                let ids = provider
-                    .clone()
-                    .map(|id| std::collections::BTreeSet::from([id]));
-                let rebuilt = config::rebuild_providers(
-                    ids.as_ref(),
-                    config::DiscoverMode::Always,
-                    runtime.catalog.as_ref(),
-                    &runtime.router,
-                    &runtime.kinds,
-                )
-                .await
-                .context("refresh provider catalog")?;
-                for (provider_id, discovery) in &rebuilt.discovery {
-                    if let Some(error) = discovery.error_message() {
-                        eprintln!(
-                            "hya: {provider_id}: model list {}: {error}",
-                            discovery.label()
-                        );
-                    }
-                }
-                runtime.router = rebuilt.router;
-                runtime.catalog = rebuilt.catalog;
-            } else if !runtime.pending_discovery.is_empty() {
-                let pending = std::mem::take(&mut runtime.pending_discovery);
-                let (router, catalog) = config::refresh_pending_catalogs(
-                    pending,
-                    runtime.catalog.as_ref(),
-                    &runtime.router,
-                )
-                .await
-                .context("refresh provider catalog")?;
-                runtime.router = router;
-                runtime.catalog = catalog;
-            }
-            models_cmd::cmd_models(&runtime.catalog, provider, verbose)
-        }
-        Some(Command::Sessions {
-            db: command_db,
-            all,
-            archived,
-            action,
-        }) => {
-            let path = command_db.unwrap_or_else(|| db.clone());
-            let listing = if archived {
-                sessions_cmd::Listing::Archived
-            } else if all {
-                sessions_cmd::Listing::All
-            } else {
-                sessions_cmd::Listing::Active
-            };
-            sessions_cmd::run(resolve_interactive_db(&path), action, listing).await
-        }
-        // Install without composing a runtime, then notify the database daemon.
-        Some(Command::Update { command, install }) => match command {
-            Some(command) => {
-                let mut stdout = std::io::stdout().lock();
-                hya_updater::cli::run(command, &mut stdout)
-                    .map_err(|error| anyhow::anyhow!("hya update: {error}"))
-            }
-            None => update_cmd::run(&install, &resolve_interactive_db(&db)).await,
-        },
-        // The proxy composes no runtime either: no config, providers, MCP,
-        // or session store — it only opens network connections.
-        Some(Command::Proxy { args }) => proxy_cmd::cmd_proxy(args).await,
-        // The bridge composes no runtime either: it only relays connections.
-        Some(Command::Bridge { args }) => bridge::cmd_bridge(args).await,
-        // The doctor also composes no runtime: it only probes the relay.
-        Some(Command::Relay { command }) => {
-            let code = relay_doctor::run(command).await?;
+        Some(Command::Doctor { json }) => {
+            validate_flag_caps(&cli, "hya doctor", FlagCaps::BUNDLES_AND_DB)?;
+            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            let code =
+                doctor_cmd::run(&db, cli.bare, cli.bundles.as_deref(), cli.pure, json).await?;
             std::process::exit(code);
+        }
+        Some(Command::Update(install)) => {
+            validate_flag_caps(&cli, "hya update", FlagCaps::DB_ONLY)?;
+            update_cmd::run(&install, &resolve_default_db(cli.db.as_deref())).await
+        }
+        Some(Command::Completions { shell }) => {
+            validate_flag_caps(&cli, "hya completions", FlagCaps::BUNDLES_ONLY)?;
+            let cmd =
+                bundle_cli::build_full_command(cli.bare, cli.bundles.as_deref(), cli.pure).await?;
+            print!("{}", completions_cmd::render(shell, &cmd));
+            Ok(())
         }
     }
 }

@@ -72,7 +72,7 @@ fn install_extra(env: &E2eEnv, tmp: &Path, name: &str) {
 fn uninstall_bundle(env: &E2eEnv, id: &str) {
     let out = env
         .backend
-        .bundle_cli(&["bundle", "uninstall", "-y", id])
+        .bundle_cli(&["bundle", "remove", "-y", id])
         .unwrap();
     assert!(
         out.status.success(),
@@ -178,7 +178,7 @@ for line in sys.stdin:
         .unwrap();
     let _out = Command::new(&env.backend.binary)
         .args([
-            "-p",
+            "goal",
             "把 README 写完。",
             "--evaluator-model",
             "fake/model",

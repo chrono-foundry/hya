@@ -90,7 +90,7 @@ When Hya needs to inspect 20 files or run several tools back-to-back, calling on
 
 ### Usage & Configuration
 
-Enable it in `~/.config/hya/config.toml` (then run `hya serve restart`):
+Enable it in `~/.config/hya/config.toml` (then run `hya server restart`):
 
 ```toml
 [tools.code]

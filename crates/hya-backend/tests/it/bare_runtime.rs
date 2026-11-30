@@ -294,12 +294,12 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let db = scratch.0.join("bare-serve.db");
     create_db(&db)?;
 
-    // 1. Foreground `hya serve --bare` with zero builtin bundles.
+    // 1. Foreground `hya server run --bare` with zero builtin bundles.
     let mut serve_cmd = scratch.hya();
     serve_cmd
         .current_dir(&work)
         .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
-        .args(["serve", "--bare", "--bind", "127.0.0.1:0", "--db"])
+        .args(["server", "run", "--bare", "--bind", "127.0.0.1:0", "--db"])
         .arg(&db);
     let disc = PathBuf::from(format!("{}.server.json", db.display()));
     let mut server = ForegroundServer::start(serve_cmd, "hya server listening on ", Some(&disc))?;
@@ -458,17 +458,17 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let status = server.terminate()?;
     assert!(status.success(), "bare serve SIGTERM exit: {status:?}");
 
-    // 2. Detached daemon `hya serve start --bare` / `status` / `stop` with zero builtin bundles.
+    // 2. Detached daemon `hya server start --bare` / `status` / `stop` with zero builtin bundles.
     let daemon_db = scratch.0.join("bare-daemon.db");
     create_db(&daemon_db)?;
     let mut daemons = Daemons(Vec::new());
     let started = scratch
         .hya()
         .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
-        .args(["serve", "start", "--bare", "--json", "--db"])
+        .args(["server", "start", "--bare", "--json", "--db"])
         .arg(&daemon_db)
         .output()?;
-    assert_success("hya serve start --bare", &started);
+    assert_success("hya server start --bare", &started);
     let info: Value = serde_json::from_slice(&started.stdout)?;
     let pid = i32::try_from(info["pid"].as_i64().ok_or("no pid")?)?;
     daemons.0.push(pid);
@@ -492,10 +492,10 @@ async fn serve_bare_and_daemon_boot_without_builtin_bundles() -> TestResult {
     let stopped = scratch
         .hya()
         .env("HYA_FIRST_PARTY_SOURCE_ROOT", &empty_bundles)
-        .args(["serve", "stop", "--db"])
+        .args(["server", "stop", "--db"])
         .arg(&daemon_db)
         .output()?;
-    assert_success("hya serve stop", &stopped);
+    assert_success("hya server stop", &stopped);
     Ok(())
 }
 
@@ -524,7 +524,7 @@ models = ["claude-opus"]
 "#,
     )?;
 
-    // 1. `hya --bare --pure oauth login --provider p --type openai-codex` must
+    // 1. `hya --bare --pure auth login codex --oauth openai-codex` must
     //    respect `--bare` and fail before any network request because no OAuth
     //    provider bundle is loaded in the bare selection.
     let oauth_bare = scratch
@@ -532,17 +532,16 @@ models = ["claude-opus"]
         .args([
             "--bare",
             "--pure",
-            "oauth",
+            "auth",
             "login",
-            "--provider",
             "codex",
-            "--type",
+            "--oauth",
             "openai-codex",
         ])
         .output()?;
     assert!(
         !oauth_bare.status.success(),
-        "expected bare oauth login to fail without provider bundles: {}",
+        "expected bare auth login --oauth to fail without provider bundles: {}",
         combined_text(&oauth_bare)
     );
     let oauth_out = combined_text(&oauth_bare);
@@ -552,13 +551,13 @@ models = ["claude-opus"]
         "{oauth_out}"
     );
 
-    // 2. `hya --bare --pure models` must keep servable `gw/gpt-5` online while
+    // 2. `hya --bare --pure model list` must keep servable `gw/gpt-5` online while
     //    skipping `gw/claude-sonnet` and marking `claude` unsupported.
     let models_bare = scratch
         .hya()
-        .args(["--bare", "--pure", "models"])
+        .args(["--bare", "--pure", "model", "list"])
         .output()?;
-    assert_success("hya --bare --pure models", &models_bare);
+    assert_success("hya --bare --pure model list", &models_bare);
     let models_stdout = String::from_utf8_lossy(&models_bare.stdout);
     let models_stderr = String::from_utf8_lossy(&models_bare.stderr);
     assert!(
@@ -578,10 +577,10 @@ models = ["claude-opus"]
         "skipped model should be reported on stderr: {models_stderr}"
     );
 
-    // 3. `hya login` rejects unsafe provider IDs (path traversal).
+    // 3. `hya auth login` rejects unsafe provider IDs (path traversal).
     let bad_login = scratch
         .hya()
-        .args(["login", "../escape", "sk-secret"])
+        .args(["auth", "login", "../escape", "--api-key-stdin"])
         .output()?;
     assert!(
         !bad_login.status.success(),
@@ -602,14 +601,7 @@ models = ["claude-opus"]
     )?;
     let broken_oauth = scratch
         .hya()
-        .args([
-            "oauth",
-            "login",
-            "--provider",
-            "p",
-            "--type",
-            "openai-codex",
-        ])
+        .args(["auth", "login", "p", "--oauth", "openai-codex"])
         .output()?;
     assert!(!broken_oauth.status.success());
     let broken_out = combined_text(&broken_oauth);
