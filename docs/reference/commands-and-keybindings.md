@@ -51,8 +51,9 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 
 The **Project Trust** modal blocks startup or a Project switch for an
 undecided directory. It shows the canonical path and detected checkout
-artifacts. Use `Up` or `Down` and `Enter`, or press `1` for **Trust All**,
-`2` for **Limited**, or `3` for **Do not trust**. `Esc` also declines.
+artifacts, starting with **Limited** highlighted alongside **Trust All**
+and **Do not trust**. Use `Up` or `Down` and `Enter` (or click) to choose,
+or press `Esc` to decline.
 Declining leaves trust undecided and exits at startup or cancels the switch.
 A saved `none` blocks opening immediately. For example, run `/trust limited`
 in the active Project to save limited trust and refresh its catalog.
