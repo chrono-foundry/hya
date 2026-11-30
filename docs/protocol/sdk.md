@@ -71,6 +71,14 @@ Prefer gRPC over HTTP/JSON? Point any tonic, Go, Python, or Connect/gRPC client 
 
 In Rust workspace crates, `hya_api::v2` exports all generated `prost` messages and `tonic` client stubs out of the box.
 
+### Editor MCP leases
+
+A local editor can call `Mcp/OpenMcpSession` or `POST /v2/mcp/session` with
+`{"session":"<id>","peers":[]}` to replace an existing session's MCP peers with
+an empty set. Read the initial response's `session` field and keep the stream
+open to own the lease. Creating a session through this RPC requires at least
+one peer.
+
 ---
 
 ## 3. Lightweight Shell / TypeScript / Python Integration

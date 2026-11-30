@@ -933,6 +933,113 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
 }
 
 #[tokio::test]
+async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
+    use axum::response::IntoResponse;
+
+    let peer = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
+            let result = match request["method"].as_str() {
+                Some("initialize") => {
+                    json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}})
+                }
+                Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+                Some("tools/list") => json!({"tools": [{
+                    "name": "ping",
+                    "description": "Ping",
+                    "inputSchema": {"type": "object"}
+                }]}),
+                Some("resources/list") => json!({"resources": []}),
+                Some("resources/templates/list") => json!({"resourceTemplates": []}),
+                method => panic!("unexpected MCP method {method:?}"),
+            };
+            axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        axum::serve(listener, peer)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let state = state_with_provider(TextProvider).await;
+    let app = router(state.clone());
+    let workdir = std::env::temp_dir();
+    let session = create_session(&app, &workdir).await;
+    let id = session.parse().unwrap();
+    let has_peer_tool = || async {
+        state
+            .engine
+            .bind_session_runtime(id, &workdir)
+            .await
+            .unwrap()
+            .tool_schemas()
+            .iter()
+            .any(|tool| tool.name.as_str() == "mcp__peerA__ping")
+    };
+
+    let mut mcp = pb::mcp_client::McpClient::new(grpc_channel(state.clone()).await);
+    let mut first = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            session: session.clone(),
+            peers: vec![pb::SessionMcpPeer {
+                name: "peerA".into(),
+                url,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.message().await.unwrap().unwrap().session, session);
+    assert!(has_peer_tool().await);
+
+    let mut empty = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            session: session.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty.message().await.unwrap().unwrap().session, session);
+    assert!(!has_peer_tool().await, "the first stream is still open");
+    drop(first);
+    drop(empty);
+
+    for (request, expected) in [
+        (
+            pb::OpenMcpSessionRequest::default(),
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            pb::OpenMcpSessionRequest {
+                session: SessionId::new().to_string(),
+                ..Default::default()
+            },
+            tonic::Code::NotFound,
+        ),
+    ] {
+        let error = mcp.open_mcp_session(request).await.err().unwrap();
+        assert_eq!(error.code(), expected);
+    }
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewatched() {
     let dir = support::tempdir("ephemeral-sweep");
     let db = dir.join("sessions.db").to_string_lossy().into_owned();

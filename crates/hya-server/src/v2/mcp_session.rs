@@ -165,7 +165,7 @@ pub(super) async fn open(
     state: ServerState,
     request: pb::OpenMcpSessionRequest,
 ) -> Result<impl Stream<Item = pb::OpenMcpSessionResponse> + Send + use<>, V2Error> {
-    if request.peers.is_empty() {
+    if request.session.is_empty() && request.peers.is_empty() {
         return Err(V2Error::invalid_argument("MCP peers required"));
     }
     if request.session.is_empty()
