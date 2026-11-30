@@ -134,6 +134,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 eventsource-stream = "0.2"
 httpdate = "1"
 http-body-util = "0.1"
+schemars = "1"
 serde = { version = "1", features = ["derive", "alloc", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value"] }
 # Unifies `indexmap/serde` (enabled by `agent-client-protocol-schema` in `hya-backend`)

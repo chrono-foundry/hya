@@ -27,7 +27,7 @@ pub struct BundlesConfig {
 }
 
 /// Top-level shape of `~/.config/hya/config.toml` (v3).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileConfig {
     /// Required schema version (`3` only).
@@ -47,14 +47,22 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     pub(super) default_agent: Option<String>,
     #[serde(default)]
+    #[schemars(skip)]
     providers: Option<serde::de::IgnoredAny>,
     #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<BTreeMap<String, super::schema::Agent>>")]
     pub(crate) agents: BTreeMap<String, crate::agent_model_config::AgentFileSettings>,
     #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<BTreeMap<String, super::schema::Mcp>>")]
     pub(super) mcp: BTreeMap<String, McpServerConfig>,
     #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<BTreeMap<String, super::schema::Plugin>>")]
     pub(crate) plugins: BTreeMap<String, PluginEntry>,
     #[serde(default)]
+    #[schemars(schema_with = "super::schema::bundles")]
     pub(crate) bundles: BundlesConfig,
     #[serde(default)]
     pub(super) tools: Option<ToolsConfig>,
@@ -198,7 +206,7 @@ impl EngineSettings {
 /// `catalog_scopes:` block: how many Project/Directory catalog scopes (and
 /// their project plugin and bundle processes) stay cached, and for how long
 /// an unbound scope is kept.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CatalogScopesFile {
     /// Most cached scopes; the least recently bound beyond it are dropped.
@@ -209,14 +217,14 @@ struct CatalogScopesFile {
     idle_ttl_secs: Option<u64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ToolsConfig {
     #[serde(default)]
     code: CodeToolConfig,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CodeToolConfig {
     #[serde(default)]
@@ -225,7 +233,7 @@ struct CodeToolConfig {
 
 /// `tools.code.mode`: whether built-in agents get the code-mode tool, a tool
 /// that runs a JavaScript program calling the agent's other tools.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeMode {
     /// The tool is not loaded.
@@ -267,26 +275,29 @@ pub(crate) fn configured_builtin_bundles_at(path: &Path) -> anyhow::Result<Built
     Ok(EngineSettings::load_at(path)?.file.bundles.builtin)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PermissionConfig {
     /// Policy model (`allow` / `default` / `strict` / `danger`).
     #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<super::schema::Permission>")]
     model: PermissionModel,
     #[serde(default)]
     rules: Vec<PermissionRuleConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PermissionRuleConfig {
+    #[schemars(with = "super::schema::Target")]
     target: PermissionTarget,
     selector: String,
     permission: PermissionModeConfig,
 }
 
 /// Rule effect, spelled in lowercase like `permission.model`.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum PermissionModeConfig {
     Allow,
@@ -305,11 +316,13 @@ impl From<PermissionModeConfig> for Mode {
 }
 
 /// `context:` block of `config.toml`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ContextFile {
     /// How window occupancy is measured; `HYA_TOKEN_ACCOUNTING` wins over it.
     #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<super::schema::Accounting>")]
     token_accounting: Option<TokenAccountingMode>,
 }
 
@@ -436,7 +449,18 @@ pub fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn parse_config(raw: &str) -> anyhow::Result<FileConfig> {
+pub(super) fn validate_base_config_shape(path: &Path) -> anyhow::Result<()> {
+    check_legacy_config(path)?;
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_config_shape(&raw)
+            .with_context(|| format!("load {}", path.display()))
+            .map(|_| ()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
     let file: FileConfig = toml::from_str(raw).context("parse hya config.toml")?;
     anyhow::ensure!(
         file.schema_version == Some(CONFIG_SCHEMA_VERSION),
@@ -449,6 +473,11 @@ pub(crate) fn parse_config(raw: &str) -> anyhow::Result<FileConfig> {
     for id in file.bundles.inline.keys() {
         crate::bundle_config::split_bundle_id(id)?;
     }
+    Ok(file)
+}
+
+pub(crate) fn parse_config(raw: &str) -> anyhow::Result<FileConfig> {
+    let file = parse_config_shape(raw)?;
     resolve_categories(&file)?;
     Ok(file)
 }
@@ -506,7 +535,7 @@ pub fn resolve_event_bus_capacity() -> usize {
 }
 
 /// A role declaration accepts a model/alias or an ordered candidate list.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum Role {
     Single(String),

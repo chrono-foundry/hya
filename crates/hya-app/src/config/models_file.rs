@@ -9,7 +9,7 @@ use super::provider::ProviderConfig;
 pub(super) const DEFAULT_MODELS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/models.json\nschema_version = 1\n";
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ModelsFile {
     schema_version: u32,
@@ -19,7 +19,7 @@ pub(super) struct ModelsFile {
     pub(super) providers: BTreeMap<String, ProviderConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct CatalogFile {
     pub(super) models_dev: bool,
@@ -37,7 +37,8 @@ impl Default for CatalogFile {
     }
 }
 
-pub(super) fn models_path_from_report(
+/// Resolve the models file relative to the layer that selected it, honoring the environment override.
+pub fn models_path_from_report(
     config_path: &Path,
     report: &super::EffectiveConfigReport,
 ) -> PathBuf {
@@ -78,6 +79,14 @@ pub(super) fn load_models_at(path: &Path) -> anyhow::Result<ModelsFile> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ModelsFile::default()),
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
+}
+
+/// Validate the models file and enabled provider declarations offline.
+pub fn validate_models_file(path: &Path) -> anyhow::Result<()> {
+    let models = load_models_at(path)?;
+    super::provider::resolve_providers_filtered(&models, None, None, false)
+        .with_context(|| format!("validate {}", path.display()))?;
+    Ok(())
 }
 
 pub(super) struct Preset {

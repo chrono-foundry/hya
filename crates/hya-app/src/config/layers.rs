@@ -494,3 +494,60 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+impl EffectiveConfigReport {
+    /// Check effective permission rules and MCP declarations without starting services.
+    pub fn validate(&self, config_file: &Path) -> anyhow::Result<()> {
+        super::file::resolve_permission(&self.settings.file)
+            .and_then(|_| super::file::resolve_mcp(&self.settings.file))
+            .with_context(|| format!("validate effective config for {}", config_file.display()))?;
+        Ok(())
+    }
+
+    /// Apply CLI settings and record their origin in the display report.
+    pub fn apply_cli(
+        &mut self,
+        model: Option<String>,
+        bare: bool,
+        bundles: Option<&str>,
+        yolo: bool,
+    ) -> anyhow::Result<()> {
+        let mut add = |flag: &str, table| {
+            merge_layer(
+                &mut self.table,
+                table,
+                &mut self.provenance,
+                &ConfigSource::Cli(flag.into()),
+            );
+        };
+        if let Some(model) = model {
+            add(
+                "--model",
+                toml::Table::from_iter([("default_model".into(), model.into())]),
+            );
+        }
+        if yolo {
+            add("--yolo", toml::from_str("[permission]\nmodel = 'danger'")?);
+        }
+        if bare || bundles.is_some() {
+            let selection = crate::builtin_selection_for(bare, bundles)?;
+            let flag = if bare { "--bare" } else { "--bundles" };
+            self.provenance
+                .retain(|key, _| !key.starts_with(&["bundles".into(), "builtin".into()]));
+            let values = self
+                .table
+                .entry("bundles")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .context("bundles must be a table")?;
+            values.insert("builtin".into(), toml::Value::try_from(selection)?);
+            for key in ["profile", "enable", "disable"] {
+                self.provenance.insert(
+                    vec!["bundles".into(), "builtin".into(), key.into()],
+                    vec![ConfigSource::Cli(flag.into())],
+                );
+            }
+        }
+        Ok(())
+    }
+}

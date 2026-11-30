@@ -16,6 +16,7 @@ mod auth_cmd;
 mod bridge;
 mod bundle_cli;
 mod cli_args;
+mod config_cmd;
 mod daemon;
 mod db_lock;
 mod db_writer;
@@ -862,6 +863,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let db = cli.db.clone();
     match cli.command {
         Some(Command::Profile { command }) => profile_cmd::run(command),
+        Some(Command::Config { command }) => {
+            config_cmd::run(command, &db, model, bare, bundles.as_deref(), yolo).await
+        }
         // Bare `hya` on a terminal starts the TUI and the WebUI against the
         // database's backend daemon (frontend.rs, daemon.rs); without a
         // terminal it only points at the other surfaces.

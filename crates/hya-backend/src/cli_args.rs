@@ -267,6 +267,11 @@ pub(crate) enum ServeRelayAction {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Generate schemas or inspect and validate configuration.
+    Config {
+        #[command(subcommand)]
+        command: crate::config_cmd::ConfigCommand,
+    },
     /// List or inspect standalone user profiles.
     Profile {
         /// Profile operation.

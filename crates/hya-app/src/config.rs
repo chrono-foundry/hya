@@ -20,6 +20,16 @@ mod layers;
 mod models_file;
 mod profile;
 mod provider;
+pub mod schema;
+pub use models_file::{models_path_from_report, validate_models_file};
+pub use profile::profile_path;
+pub use schema::validate_tui_file;
+
+/// Validate the base file in isolation to preserve source locations in diagnostics.
+pub fn validate_base_config(path: &std::path::Path) -> anyhow::Result<()> {
+    file::validate_base_config_shape(path)?;
+    Ok(())
+}
 
 pub use catalog::{
     DiscoverMode, DiscoveryResult, ParsedConfig, PendingCatalogDiscovery, ProviderRebuild, parse,

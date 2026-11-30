@@ -13,7 +13,7 @@ use hya_provider::http::ModelMetadata;
 use hya_provider::registry::{RegistryModel, embedded_registry};
 use hya_provider::{ModelCompat, ModelCost};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderConfig {
     /// Kind label, resolved against the registered provider kinds.
@@ -32,8 +32,11 @@ pub(super) struct ProviderConfig {
     #[serde(default)]
     exclude: Vec<String>,
     #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<super::schema::Compat>")]
     compat: ModelCompat,
     #[serde(default, deserialize_with = "deserialize_models")]
+    #[schemars(schema_with = "super::schema::models")]
     pub(super) models: Vec<ModelConfig>,
     /// Per-provider overrides on top of the global `provider_retry:` block.
     /// Unset fields inherit the global value.
@@ -131,7 +134,7 @@ fn deserialize_models<'de, D: serde::Deserializer<'de>>(
 /// File shape of a retry policy block (`provider_retry:` global default or a
 /// provider's `retry:` override). Every field is optional; unset fields fall
 /// back to the enclosing layer and finally the engine defaults.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderRetryFile {
     #[serde(default)]
@@ -222,7 +225,7 @@ impl<'de> Deserialize<'de> for ModelConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DetailedModelConfig {
     #[serde(default)]
@@ -246,20 +249,27 @@ pub(super) struct DetailedModelConfig {
     modalities: Option<ModelModalitiesFile>,
     tools: Option<bool>,
     prompt_cache: Option<bool>,
+    #[schemars(with = "Option<super::schema::Cost>")]
     cost: Option<ModelCost>,
     #[serde(default)]
+    #[schemars(!default)]
+    #[schemars(with = "Option<super::schema::Compat>")]
     compat: ModelCompat,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "BTreeMap<String, u32>")]
+#[schemars(!try_from, deny_unknown_fields)]
 struct ModelLimitFile {
+    #[schemars(range(min = 1))]
     context: Option<u32>,
+    #[schemars(range(min = 1))]
     output: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "BTreeMap<String, Vec<String>>")]
+#[schemars(!try_from, deny_unknown_fields)]
 struct ModelModalitiesFile {
     input: Option<Vec<String>>,
     output: Option<Vec<String>>,
@@ -294,7 +304,7 @@ impl TryFrom<BTreeMap<String, Vec<String>>> for ModelModalitiesFile {
 }
 
 /// A model entry's `reasoning:` value.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum ReasoningField {
     /// `reasoning: false` advertises no efforts; `true` keeps the remote or
@@ -304,7 +314,7 @@ enum ReasoningField {
     Detailed(ModelReasoningConfig),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelReasoningConfig {
     #[serde(default)]

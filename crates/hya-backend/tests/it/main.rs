@@ -7,6 +7,7 @@ mod bundle_api;
 mod bundle_cli;
 mod common;
 mod compat_agent_cli;
+mod config_cli;
 mod db_ownership;
 mod db_writers;
 mod installed_cli;
