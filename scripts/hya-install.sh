@@ -1,14 +1,14 @@
 #!/bin/sh
 # hya release installer: download a published hya release for this machine,
-# verify it against the release's SHA256SUMS, and install it into one prefix.
+# verify it against the release's SHA256SUMS, install it into one prefix,
+# and add the selected bundle profile from the registry.
 #
 #   curl -fsSL https://hya.ed-aisys.com/install.sh | sh
 #   curl -fsSL https://hya.ed-aisys.com/install.sh | sh -s -- --version 0.47.0 --prefix /opt/hya
 #
 # Releases do not carry this script: hya.ed-aisys.com/install.sh serves it from
 # the repository's main branch, and `hya update` runs the copy compiled into
-# the running hya for that hya's prefix. It only reads release assets from
-# HYA_RELEASES_URL.
+# the running hya for that hya's prefix.
 #
 # Environment (flags win over environment):
 #   HYA_REPO          GitHub owner/repo of the releases     (chrono-foundry/hya)
@@ -17,6 +17,10 @@
 #   HYA_VERSION       version to install (`0.47.0` or `v0.47.0`; default: latest)
 #   HYA_INSTALL_DIR   install prefix                        ($HOME/.local)
 #   HYA_TARGET        override the detected target triple
+#   HYA_PROFILE       distribution profile (default: default)
+#   HYA_BARE          set to 1 to install core only
+#   HYA_REGISTRY_URL  bundle registry URL, including file:// mirrors
+#   HYA_INSTALL_SKIP_PROFILE  set to 1 when the updater manages bundles
 set -eu
 
 repo=${HYA_REPO:-chrono-foundry/hya}
@@ -25,20 +29,29 @@ releases=${releases%/}
 version=${HYA_VERSION:-}
 prefix=${HYA_INSTALL_DIR:-}
 force=0
+bare=0
+profile_explicit=0
+profile=${HYA_PROFILE:-default}
+registry_url=${HYA_REGISTRY_URL:-}
 
 usage() {
   cat <<'USAGE'
 Usage: install.sh [--version VERSION] [--prefix DIR] [--force]
+                  [--bare | --profile NAME] [--registry URL]
 
-Install or update hya (backend, migration CLI, bundles, Bun runtime, code-mode,
-TUI, and WebUI) from its GitHub release.
+Install hya and its runtimes from a release, then install a bundle profile.
 
   --version VERSION  install this release (`0.47.0`, `v0.47.0`, or `v0.47.0-dev.1`;
                      default: the latest stable release)
   --prefix DIR       install into DIR/bin, DIR/lib/hya, DIR/bundles
                      (default: $HOME/.local)
   --force            reinstall even when this version is already installed
+  --bare             install core only (also HYA_BARE=1)
+  --profile NAME     install the named distribution profile (HYA_PROFILE; default: default)
+  --registry URL     use this registry or file:// mirror (HYA_REGISTRY_URL)
   -h, --help         show this help
+
+HYA_INSTALL_SKIP_PROFILE=1 skips registry installation for hya update.
 USAGE
 }
 
@@ -49,6 +62,10 @@ say() {
 die() {
   printf 'hya-install: %s\n' "$*" >&2
   exit 1
+}
+
+shell_quote() {
+  printf '%s\n' "$1" | sed 's/[\\`"$]/\\&/g; 1s/^/"/; $s/$/"/'
 }
 
 while [ $# -gt 0 ]; do
@@ -75,6 +92,30 @@ while [ $# -gt 0 ]; do
       force=1
       shift
       ;;
+    --bare)
+      bare=1
+      shift
+      ;;
+    --profile)
+      [ $# -ge 2 ] || die "--profile needs a value"
+      profile=$2
+      profile_explicit=1
+      shift 2
+      ;;
+    --profile=*)
+      profile=${1#--profile=}
+      profile_explicit=1
+      shift
+      ;;
+    --registry)
+      [ $# -ge 2 ] || die "--registry needs a value"
+      registry_url=$2
+      shift 2
+      ;;
+    --registry=*)
+      registry_url=${1#--registry=}
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -85,6 +126,13 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$profile_explicit" -eq 1 ]; then
+  [ "$bare" -eq 0 ] || die "--bare cannot be combined with --profile"
+  [ -n "$profile" ] || die "--profile needs a value"
+elif [ "${HYA_BARE:-0}" = 1 ]; then
+  bare=1
+fi
 
 version=${version#v}
 [ -n "$prefix" ] || prefix=${HOME:?HOME is not set; pass --prefix}/.local
@@ -266,7 +314,9 @@ for name in bun-adapter tui tui-web; do
 done
 (cd "$package_dir/bin" && for name in *; do if [ -e "$name" ]; then printf '%s\n' "$name"; fi; done) >"$stage/bin.list"
 (cd "$package_dir/lib/hya" && for name in *; do if [ -e "$name" ]; then printf '%s\n' "$name"; fi; done) >"$stage/lib.list"
-(cd "$package_dir/bundles" && for name in hya-*.hyabundle; do if [ -e "$name" ]; then printf '%s\n' "$name"; fi; done) >"$stage/bundles.list"
+if [ "$bare" -eq 0 ] && [ -d "$package_dir/bundles" ]; then
+  (cd "$package_dir/bundles" && for name in hya-*.hyabundle; do if [ -e "$name" ]; then printf '%s\n' "$name"; fi; done)
+fi >"$stage/bundles.list"
 
 swapping=1
 while IFS= read -r name; do
@@ -306,6 +356,23 @@ fi
 swapping=0
 
 say "Installed hya $release to $prefix/bin/hya"
+if [ "$bare" -eq 0 ] && [ "${HYA_INSTALL_SKIP_PROFILE:-0}" != 1 ]; then
+  say "Installing hya bundle profile '$profile'..."
+  set -- bundle install --profile "$profile" -y
+  if [ -n "$registry_url" ]; then
+    set -- "$@" --registry "$registry_url"
+  fi
+  if ! "$prefix/bin/hya" "$@"; then
+    printf '%s\n' "hya-install: profile installation failed. Hya core is installed at $prefix/bin/hya." >&2
+    printf 'Retry when the registry is reachable:\n  %s bundle install --profile %s -y' \
+      "$(shell_quote "$prefix/bin/hya")" "$(shell_quote "$profile")" >&2
+    if [ -n "$registry_url" ]; then
+      printf ' --registry %s' "$(shell_quote "$registry_url")" >&2
+    fi
+    printf '\nOr re-run the installer with --force --bare or with --force and HYA_REGISTRY_URL=file:///path/to/mirror.\n' >&2
+    exit 1
+  fi
+fi
 # Compare real directories: a PATH entry may reach <prefix>/bin through a
 # symlink (macOS /tmp is /private/tmp).
 real_bin=$(cd "$prefix/bin" && pwd -P)

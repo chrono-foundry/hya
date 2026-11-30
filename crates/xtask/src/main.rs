@@ -10,6 +10,7 @@ mod lifecycle_bench;
 mod matrix_check;
 mod package_abi_sdk;
 mod package_bundle;
+mod profiles;
 mod release_rehearsal;
 mod release_staging;
 mod rings;
@@ -25,6 +26,7 @@ const TASKS: &[(&str, Task)] = &[
     ("matrix-check", matrix_check::run),
     ("package-abi-sdk", package_abi_sdk::run),
     ("package-bundle", package_bundle::run),
+    ("generate-profiles", profiles::run),
     (
         "package-native-tool-library",
         package_bundle::run_native_library,
