@@ -10,7 +10,7 @@ use hya_provider::ReasoningEffort;
 use hya_tool::{InvocationPolicy, InvocationRule, Mode, PermissionModel, PermissionTarget};
 use serde::Deserialize;
 
-use super::provider::{ProviderConfig, ProviderRetryFile};
+use super::provider::ProviderRetryFile;
 
 /// Supported `config.toml` schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 3;
@@ -47,7 +47,7 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     pub(super) default_agent: Option<String>,
     #[serde(default)]
-    pub(super) providers: BTreeMap<String, ProviderConfig>,
+    providers: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub(crate) agents: BTreeMap<String, crate::agent_model_config::AgentFileSettings>,
     #[serde(default)]
@@ -441,6 +441,10 @@ pub(crate) fn parse_config(raw: &str) -> anyhow::Result<FileConfig> {
     anyhow::ensure!(
         file.schema_version == Some(CONFIG_SCHEMA_VERSION),
         "config.toml requires schema_version = 3; run `hya-migration run` to migrate"
+    );
+    anyhow::ensure!(
+        file.providers.is_none(),
+        "move [providers] from config.toml to models.toml (schema_version = 1)"
     );
     for id in file.bundles.inline.keys() {
         crate::bundle_config::split_bundle_id(id)?;

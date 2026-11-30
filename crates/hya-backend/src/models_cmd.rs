@@ -42,6 +42,9 @@ fn verbose_line(provider: &str, id: &str, row: Option<&ProviderModel>) -> serde_
         if model.capabilities.max_output > 0 {
             line["output"] = serde_json::json!(model.capabilities.max_output);
         }
+        if let Some(cost) = model.capabilities.cost {
+            line["cost"] = serde_json::json!(cost);
+        }
         if let Some(reasoning) = model.reasoning {
             line["reasoning"] = serde_json::json!(reasoning);
         }

@@ -1,13 +1,9 @@
-//! Build a provider router from hya's own config (`~/.config/hya/config.toml`).
+//! Resolve standalone `models.toml` declarations into live provider routes.
 //!
-//! Reads TOML: each entry under `providers.<id>` maps to one `HttpProvider`
-//! whose protocol is the registered provider kind named by `kind`, and the
-//! union of `models` becomes the set hya can address. [`parse`] reads the file;
-//! [`resolve`] resolves it against the registered kinds. API keys come from
-//! `~/.config/hya/auth/<id>.yaml` (via `hya login`) or an inline `api_key` in
-//! the provider block; the kind's protocol decides which headers carry them.
-//! OAuth credentials live under `~/.config/hya/auth/` and are auto-refreshed
-//! when near expiry. No resolved live model rows → offline.
+//! [`parse`] reads the base configuration and its selected models file.
+//! [`resolve`] combines explicit model metadata with discovery and registry
+//! metadata, then routes models through registered protocols. Saved API keys
+//! and renewable OAuth credentials come from `auth.json` in the Hya data root.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,6 +17,7 @@ mod catalog;
 pub(crate) mod edit;
 mod file;
 mod layers;
+mod models_file;
 mod profile;
 mod provider;
 
@@ -30,9 +27,9 @@ pub use catalog::{
     unknown_kind,
 };
 pub use edit::{
-    ConfigEditError, ModelEntryOverride, ProviderDeclaration, provider_declarations,
-    provider_model_references, remove_model_entry, remove_provider_entry, set_model_entry,
-    upsert_oauth_provider, upsert_provider_entry,
+    ConfigEditError, ModelEntryOverride, ProviderDeclaration, active_models_path,
+    provider_declarations, provider_model_references, remove_model_entry, remove_provider_entry,
+    set_model_entry, upsert_oauth_provider, upsert_provider_entry,
 };
 pub(crate) use file::parse_plugin_config;
 pub use file::{

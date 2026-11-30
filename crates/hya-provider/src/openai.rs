@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use crate::media::image_url;
 use crate::wire::{ToolImages, tool_input, tool_result};
 use crate::{
-    CompletionRequest, Decoder, Protocol, ProviderError, ReasoningEffort, ReasoningReplayPolicy,
+    CompletionRequest, Decoder, MaxTokensField, ModelCompat, Protocol, ProviderError,
+    ReasoningEffort, ReasoningField, ReasoningReplayPolicy,
 };
 
 mod decoder;
@@ -45,33 +46,55 @@ impl Protocol for OpenAiChatProtocol {
     fn encode_for_model(
         &self,
         req: &CompletionRequest,
+        output_limit: Option<u32>,
+        images: bool,
+    ) -> Result<Value, ProviderError> {
+        let registry = crate::registry::embedded_registry();
+        let compat = registry
+            .get("deepseek", req.model.as_str())
+            .map(|model| &model.compat);
+        self.encode_with_compat(
+            req,
+            output_limit,
+            images,
+            compat.unwrap_or(&ModelCompat::default()),
+        )
+    }
+
+    fn encode_with_compat(
+        &self,
+        req: &CompletionRequest,
         _output_limit: Option<u32>,
         images: bool,
+        compat: &ModelCompat,
     ) -> Result<Value, ProviderError> {
         let images = ToolImages::new(&req.messages, images);
         let mut messages = Vec::new();
-        let deepseek = req
-            .model
-            .as_str()
-            .rsplit('/')
-            .next()
-            .is_some_and(|model| model.starts_with("deepseek-"));
-        // Thinking-mode routes (DeepSeek, Kimi) reject a later request whose
-        // assistant message lacks `reasoning_content`, so once the transcript
-        // holds chat-native reasoning every assistant message carries it.
-        // DeepSeek also needs an empty field when it supplied no delta.
-        let thinking = deepseek
+        let thinking = compat.require_reasoning_replay.unwrap_or(false)
             || req.messages.iter().any(|m| {
                 matches!(m, Message::Assistant { parts, .. }
                 if parts.iter().any(replays_reasoning))
             });
+        let reasoning_field = match compat
+            .reasoning_field
+            .unwrap_or(ReasoningField::ReasoningContent)
+        {
+            ReasoningField::ReasoningContent => thinking.then_some("reasoning_content"),
+            ReasoningField::Reasoning => thinking.then_some("reasoning"),
+            ReasoningField::None => None,
+        };
+        let system_role = if compat.supports_developer_role == Some(true) {
+            "developer"
+        } else {
+            "system"
+        };
         if let Some(system) = &req.system {
-            messages.push(json!({"role": "system", "content": system}));
+            messages.push(json!({"role": system_role, "content": system}));
         }
         for m in &req.messages {
             match m {
                 Message::System { content, .. } => {
-                    messages.push(json!({"role": "system", "content": content}));
+                    messages.push(json!({"role": system_role, "content": content}));
                 }
                 Message::User { parts, .. } => {
                     messages.push(json!({
@@ -81,7 +104,7 @@ impl Protocol for OpenAiChatProtocol {
                 }
                 Message::Assistant { model, parts, .. } => {
                     let same_model = hya_proto::context::same_model_id(model, &req.model);
-                    emit_assistant(&mut messages, parts, thinking, same_model, &images)?;
+                    emit_assistant(&mut messages, parts, reasoning_field, same_model, &images)?;
                 }
             }
         }
@@ -103,8 +126,10 @@ impl Protocol for OpenAiChatProtocol {
             "model": req.model.as_str(),
             "messages": messages,
             "stream": true,
-            "stream_options": { "include_usage": true },
         });
+        if compat.supports_stream_options != Some(false) {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
         }
@@ -112,7 +137,11 @@ impl Protocol for OpenAiChatProtocol {
             body["temperature"] = json!(t);
         }
         if let Some(m) = req.max_output_tokens {
-            body["max_tokens"] = json!(m);
+            let field = match compat.max_tokens_field.unwrap_or(MaxTokensField::MaxTokens) {
+                MaxTokensField::MaxTokens => "max_tokens",
+                MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
+            };
+            body[field] = json!(m);
         }
         if let Some(label) = req
             .reasoning
@@ -166,7 +195,7 @@ struct Cluster<'a> {
 fn emit_assistant(
     out: &mut Vec<Value>,
     parts: &[Part],
-    thinking: bool,
+    reasoning_field: Option<&str>,
     same_model: bool,
     images: &ToolImages<'_>,
 ) -> Result<(), ProviderError> {
@@ -178,7 +207,9 @@ fn emit_assistant(
                     cluster.text.push_str(text);
                 }
                 Part::Tool { .. } => cluster.tools.push(part),
-                Part::Reasoning { text, .. } if replays_reasoning(part) => {
+                Part::Reasoning { text, .. }
+                    if reasoning_field.is_some() && replays_reasoning(part) =>
+                {
                     if !cluster.reasoning.is_empty() && !text.is_empty() {
                         cluster.reasoning.push_str("\n\n");
                     }
@@ -193,7 +224,7 @@ fn emit_assistant(
             }
         }
         if !cluster.tools.is_empty() || !cluster.text.is_empty() || !cluster.reasoning.is_empty() {
-            flush_cluster(out, &cluster, thinking, same_model, images)?;
+            flush_cluster(out, &cluster, reasoning_field, same_model, images)?;
         }
     }
     Ok(())
@@ -202,18 +233,18 @@ fn emit_assistant(
 fn flush_cluster(
     out: &mut Vec<Value>,
     cluster: &Cluster<'_>,
-    thinking: bool,
+    reasoning_field: Option<&str>,
     same_model: bool,
     images: &ToolImages<'_>,
 ) -> Result<(), ProviderError> {
-    let content = if cluster.text.is_empty() && !thinking {
+    let content = if cluster.text.is_empty() && reasoning_field.is_none() {
         Value::Null
     } else {
         json!(cluster.text)
     };
     let mut message = json!({"role": "assistant", "content": content});
-    if thinking {
-        message["reasoning_content"] = json!(cluster.reasoning);
+    if let Some(field) = reasoning_field {
+        message[field] = json!(cluster.reasoning);
     }
     if cluster.tools.is_empty() {
         out.push(message);

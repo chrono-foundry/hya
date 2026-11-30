@@ -1935,6 +1935,7 @@ dependencies = [
  "hya-provider-test-support",
  "reqwest",
  "secrecy",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",

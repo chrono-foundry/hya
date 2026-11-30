@@ -135,6 +135,7 @@ pub type AuthRefresher = Arc<
 #[derive(Default)]
 struct RouteModel {
     served: bool,
+    metadata: ModelMetadata,
     reasoning_variants: Option<Vec<String>>,
     reasoning_default: Option<ReasoningEffort>,
     limit: Option<ModelLimitOverride>,
@@ -142,6 +143,23 @@ struct RouteModel {
     image_input: Option<bool>,
     display_name: Option<String>,
     source: Option<ModelCatalogSource>,
+}
+
+/// Effective per-model pricing, capability, and request metadata.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelMetadata {
+    /// Published pricing.
+    pub cost: Option<crate::ModelCost>,
+    /// Published input modalities.
+    pub modalities_input: Option<Vec<String>>,
+    /// Published output modalities.
+    pub modalities_output: Option<Vec<String>>,
+    /// Whether tools are supported.
+    pub tools: Option<bool>,
+    /// Whether the model supports prompt caching.
+    pub prompt_cache: Option<bool>,
+    /// Completion wire overrides.
+    pub compat: crate::ModelCompat,
 }
 
 /// One configured HTTP route: reqwest client + [`Protocol`] + SSE → [`EventStream`].
@@ -241,6 +259,18 @@ impl HttpProvider {
     pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
         self.prompt_caching = enabled && self.protocol.supports_prompt_cache();
         self.caps.prompt_caching = self.prompt_caching;
+        self
+    }
+
+    /// Apply effective metadata to the models served by this route.
+    #[must_use]
+    pub fn with_model_metadata(
+        mut self,
+        entries: impl IntoIterator<Item = (String, ModelMetadata)>,
+    ) -> Self {
+        for (id, metadata) in entries {
+            self.models.entry(id).or_default().metadata = metadata;
+        }
         self
     }
 
@@ -622,6 +652,19 @@ impl HttpProvider {
             }
             caps.max_output = limit.output;
         }
+        if let Some(row) = row {
+            caps.cost = row.metadata.cost;
+            caps.modalities_input
+                .clone_from(&row.metadata.modalities_input);
+            caps.modalities_output
+                .clone_from(&row.metadata.modalities_output);
+            if let Some(tools) = row.metadata.tools {
+                caps.streaming_tool_calls = tools;
+            }
+            if let Some(prompt_cache) = row.metadata.prompt_cache {
+                caps.prompt_caching = prompt_cache;
+            }
+        }
         if let Some(image_input) = row.and_then(|row| row.image_input) {
             caps.image_input = Some(image_input);
         }
@@ -663,9 +706,10 @@ impl HttpProvider {
         &self,
         mut req: CompletionRequest,
     ) -> Result<(CompletionRequest, Value), ProviderError> {
-        let caps = self
+        let row = self
             .served_model_name(&req.model)
-            .map(|model| self.caps_for_model(self.models.get(model)));
+            .and_then(|id| self.models.get(id));
+        let caps = row.map(|row| self.caps_for_model(Some(row)));
         let output_limit = caps
             .as_ref()
             .map(|caps| caps.max_output)
@@ -677,9 +721,28 @@ impl HttpProvider {
         if let Some(limit) = output_limit {
             req.max_output_tokens = Some(req.max_output_tokens.map_or(limit, |max| max.min(limit)));
         }
-        let mut body = self.protocol.encode_for_model(&req, output_limit, images)?;
-        self.protocol
-            .post_encode(&mut body, &mut req.headers, self.prompt_caching);
+        let mut body = if let Some(row) = row {
+            let mut compat = crate::registry::embedded_registry()
+                .get(self.protocol.kind(), req.model.as_str())
+                .or_else(|| {
+                    crate::registry::embedded_registry().get("deepseek", req.model.as_str())
+                })
+                .map_or_else(crate::ModelCompat::default, |model| model.compat.clone());
+            compat.overlay(&row.metadata.compat);
+            let headers = std::mem::take(&mut req.headers);
+            req.headers = compat.headers.clone();
+            req.headers.extend(headers);
+            self.protocol
+                .encode_with_compat(&req, output_limit, images, &compat)?
+        } else {
+            self.protocol.encode_for_model(&req, output_limit, images)?
+        };
+        self.protocol.post_encode(
+            &mut body,
+            &mut req.headers,
+            row.and_then(|row| row.metadata.prompt_cache)
+                .unwrap_or(self.prompt_caching),
+        );
         Ok((req, body))
     }
 

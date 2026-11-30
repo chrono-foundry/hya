@@ -120,7 +120,16 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     std::fs::create_dir_all(&home).unwrap();
     let config = config_home.join("hya/config.toml");
     if let Some(toml) = config_yaml {
-        std::fs::write(&config, toml).unwrap();
+        if let Some(i) = toml.find("[providers") {
+            std::fs::write(&config, &toml[..i]).unwrap();
+            std::fs::write(
+                config.with_file_name("models.toml"),
+                format!("schema_version = 1\n{}", &toml[i..]),
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&config, toml).unwrap();
+        }
     }
     let mut guard = EnvVarGuard::new();
     guard.set("XDG_CONFIG_HOME", &config_home);
@@ -128,6 +137,9 @@ fn env(label: &str, config_yaml: Option<&str>) -> Env {
     guard.set("XDG_DATA_HOME", &data_home);
     guard.set("HYA_HOME", "");
     guard.set("HOME", &home);
+    guard.set("HYA_MODELS_CONFIG", "");
+    guard.set("HYA_DISABLE_MODELS_FETCH", "1");
+    guard.set("HYA_DISABLE_LOCAL_DISCOVERY", "1");
     Env {
         auth: data_home.join("hya"),
         root,
@@ -312,7 +324,7 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
         vec![Some("Bearer sk-first".to_string())]
     );
 
-    let config = std::fs::read_to_string(&env.config).unwrap();
+    let config = std::fs::read_to_string(env.config.with_file_name("models.toml")).unwrap();
     assert!(
         config.contains("[providers.gw]") && !config.contains("sk-first"),
         "{config}"
@@ -581,7 +593,7 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}: {body}");
     }
     assert!(
-        !std::fs::read_to_string(&env.config)
+        !std::fs::read_to_string(env.config.with_file_name("models.toml"))
             .unwrap()
             .contains("other")
     );
@@ -652,17 +664,13 @@ async fn deferred_discovery_publishes_one_global_catalog_notice() {
 }
 
 async fn seed_cache(provider: &str, rows: Vec<hya_app::model_cache::CachedModel>) {
-    let cache = hya_app::model_cache::ModelCache::open_default()
-        .await
-        .expect("open cache");
-    cache.replace_provider(provider, &rows).await.expect("seed");
-    cache.close().await;
+    hya_app::model_cache::store_provider_or_warn(provider, &rows).await;
 }
 
 fn cached_row(id: &str) -> hya_app::model_cache::CachedModel {
     hya_app::model_cache::CachedModel {
         id: id.to_string(),
-        tools: true,
+        tools: Some(true),
         fetched_at_ms: 1,
         ..hya_app::model_cache::CachedModel::default()
     }
@@ -723,7 +731,12 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     );
     assert_eq!(rich.reasoning_default, None);
     assert_eq!(loaded.pending_discovery.len(), 1);
-    assert!(env_hit.cache_home.join("hya/model_cache.db").is_file());
+    assert!(
+        env_hit
+            .cache_home
+            .join("hya/models-discovered/gateway.json")
+            .is_file()
+    );
     drop(env_hit);
 
     // Pinned provider merges cached rows with config entries (config fields win, no refresh).
@@ -784,4 +797,51 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(loaded.pending_discovery.len(), 1);
     assert_eq!(loaded.catalog.default_model().as_str(), "gateway/pinned");
+}
+
+#[tokio::test]
+async fn listing_models_reloads_standalone_declarations_and_removals() {
+    let _lock = env_lock().await;
+    let env = env("live-reload", None);
+    let (offline, _) = hya_app::offline_router(None);
+    let (app, state) = app(offline).await;
+    let path = env.config.with_file_name("models.toml");
+    std::fs::write(
+        &path,
+        r#"
+schema_version = 1
+[providers.anthropic]
+api_key = "test"
+"#,
+    )
+    .unwrap();
+
+    let (status, body) = send(&app, Method::GET, "/v2/models", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "anthropic/claude-sonnet-4-6")
+        .unwrap();
+    assert_eq!(row["contextLimit"], "1000000");
+    assert_eq!(row["outputLimit"], "128000");
+    assert_eq!(row["imageInput"], true);
+    assert_eq!(row["reasoning"], true);
+    let snapshot = state.engine.provider_snapshot();
+    let model = hya_proto::ModelRef::new("anthropic/claude-sonnet-4-6");
+    assert!(snapshot.router().resolve(&model).is_some());
+
+    std::fs::remove_file(path).unwrap();
+    let (status, body) = send(&app, Method::GET, "/v2/models", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["models"][0]["id"], "hya/offline");
+    assert!(
+        state
+            .engine
+            .provider_snapshot()
+            .router()
+            .resolve(&model)
+            .is_none()
+    );
 }

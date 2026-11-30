@@ -471,6 +471,14 @@ async fn list_models(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListModelsResponse>, V2Error> {
     let request: pb::ListModelsRequest = super::query_request(&[], &query)?;
+    if st
+        .provider_control
+        .reload_catalog()
+        .await
+        .map_err(super::providers::map_control_error)?
+    {
+        st.notify_catalog_updated();
+    }
     let mut models = model_rows(&st.engine.provider_catalog_snapshot());
     if !request.provider_id.is_empty() {
         models.retain(|model| model.provider_id == request.provider_id);
@@ -544,6 +552,14 @@ async fn list_providers(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ListProvidersResponse>, V2Error> {
     let request: pb::ListProvidersRequest = super::query_request(&[], &query)?;
+    if st
+        .provider_control
+        .reload_catalog()
+        .await
+        .map_err(super::providers::map_control_error)?
+    {
+        st.notify_catalog_updated();
+    }
     let snapshot = st.engine.provider_catalog_snapshot();
     let providers = provider_rows(&st, &snapshot).await;
     let (providers, page) = paginate(providers, &request.page)?;

@@ -13,9 +13,10 @@ use super::edit::ConfigEditError;
 use super::file::{
     EngineSettings, FileConfig, active_config_path, resolve_mcp, resolve_permission,
 };
+use super::models_file::{ModelsFile, load_models_at, models_path_from_report};
 use super::provider::{
-    EffectiveModel, ParsedProvider, ProviderCredential, ProviderSupport, kind_protocol,
-    merge_provider_models, provider_support, resolve_provider_credential, resolve_providers,
+    EffectiveModel, ParsedProvider, ProviderCredential, ProviderSupport, is_local_preset,
+    kind_protocol, merge_provider_models, provider_support, resolve_provider_credential,
     resolve_providers_filtered, route_for_models, status_auth, validate_base_url,
 };
 
@@ -36,6 +37,7 @@ pub struct PendingCatalogDiscovery {
 pub struct ParsedConfig {
     path: std::path::PathBuf,
     file: FileConfig,
+    models: ModelsFile,
 }
 
 impl ParsedConfig {
@@ -163,14 +165,27 @@ async fn discover_provider(
         AuthPresence::Unauthenticated => ProviderAuthState::Unauthenticated,
     };
     let fetched_at = crate::model_cache::now_ms();
-    match discover_models(CatalogDiscoveryRequest::new(
+    let request = CatalogDiscoveryRequest::new(
         provider.id.clone(),
         protocol,
         provider.base_url.clone(),
         credential.route_credential(),
-    ))
-    .await
-    {
+    )
+    .with_headers(provider.headers.clone());
+    let result = if is_local_preset(&provider.id) {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            discover_models(request),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => return DiscoveryResult::timed_out(status_auth(credential)),
+        }
+    } else {
+        discover_models(request).await
+    };
+    match result {
         ProviderDiscoveryOutcome::Discovered { models, auth } => {
             let rows = models
                 .iter()
@@ -265,6 +280,12 @@ pub async fn probe_provider(
         models: Vec::new(),
         retry: hya_provider::RetryConfig::default(),
         prompt_cache: None,
+        headers: BTreeMap::new(),
+        compat: hya_provider::ModelCompat::default(),
+        include: Vec::new(),
+        exclude: Vec::new(),
+        registry: None,
+        authoritative_discovery: false,
     };
     let credential = ProviderCredential {
         token: api_key
@@ -343,7 +364,10 @@ fn plan_supported(
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderPlanResult> {
     let protocol = &support.protocol;
-    let merged_result = merge_provider_models(provider, cached, kinds)?;
+    let mut provider = provider.clone();
+    provider.authoritative_discovery |=
+        discovery.is_some_and(|discovery| matches!(discovery.cache, CacheAction::Replace(_)));
+    let merged_result = merge_provider_models(&provider, cached, kinds)?;
     let merged = merged_result.models;
     let skipped = merged_result.skipped;
     for entry in &skipped {
@@ -355,7 +379,7 @@ fn plan_supported(
             .map(|entry| entry.reason.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        return Ok(unsupported_plan(provider, credential, &summary));
+        return Ok(unsupported_plan(&provider, credential, &summary));
     }
     let auth = discovery.map_or_else(|| status_auth(credential), |discovery| discovery.auth);
     let source = if merged.is_empty() {
@@ -423,7 +447,7 @@ fn plan_supported(
             }
         };
         let route = route_for_models(
-            provider,
+            &provider,
             &partition_credential,
             route_protocol,
             support.auth_flow.as_ref(),
@@ -440,27 +464,70 @@ fn plan_supported(
     })
 }
 
-/// Read and validate the base config and active profile. Returns `None`
-/// when both files are absent.
+/// Read and validate the base config, active profile, and selected models file.
+/// Returns `None` when none of those files exist.
 ///
 /// # Errors
 /// The file cannot be read or does not parse.
 pub fn parse() -> anyhow::Result<Option<ParsedConfig>> {
     let path = active_config_path();
     let report = super::load_layers(&path, &[])?;
+    let models_file = models_path_from_report(&path, &report);
     let configured = path.try_exists()?
-        || super::profile::profile_path(&path, report.settings.active_profile())?.try_exists()?;
-    Ok(configured.then_some(ParsedConfig {
+        || super::profile::profile_path(&path, report.settings.active_profile())?.try_exists()?
+        || models_file.try_exists()?;
+    if !configured {
+        return Ok(None);
+    }
+    let models = load_models_at(&models_file)?;
+    Ok(Some(ParsedConfig {
         file: report.settings.file,
+        models,
         path,
     }))
+}
+
+fn local_discovery_enabled(models: &ModelsFile) -> bool {
+    models.catalog.discover_local
+        && !std::env::var_os("HYA_DISABLE_LOCAL_DISCOVERY").is_some_and(|value| value == "1")
+}
+
+fn add_local_presets(models: &mut ModelsFile) -> BTreeSet<String> {
+    let mut implicit = BTreeSet::new();
+    for id in ["ollama", "lmstudio"] {
+        if !models.providers.contains_key(id) {
+            models.providers.insert(
+                id.to_owned(),
+                super::provider::ProviderConfig::local_preset(),
+            );
+            implicit.insert(id.to_owned());
+        }
+    }
+    implicit
+}
+
+async fn sync_registry(
+    models: &ModelsFile,
+    force: bool,
+    has_providers: bool,
+) -> Option<Arc<hya_provider::registry::ModelRegistry>> {
+    if !force && !has_providers {
+        return None;
+    }
+    crate::model_cache::synced_registry(
+        models.catalog.models_dev,
+        models.catalog.refresh_ttl_hours,
+        force,
+    )
+    .await
+    .map(Arc::new)
 }
 
 /// Resolve a parsed config against the registered provider `kinds`: resolve
 /// every provider catalog before publishing.
 ///
 /// A provider's effective model list is its model-cache rows
-/// (`$XDG_CACHE_HOME/hya/model_cache.db`) merged per model id with its
+/// (`$XDG_CACHE_HOME/hya/models-discovered/<provider>.json`) merged per model id with its
 /// config `models:` entries (config fields win). Providers with cached rows
 /// or config entries start without waiting on discovery HTTP; a provider with
 /// neither makes one bounded blocking request. Providers with no cached rows,
@@ -474,10 +541,24 @@ pub async fn resolve(
     parsed: ParsedConfig,
     kinds: &Arc<ProviderKinds>,
 ) -> anyhow::Result<ResolvedConfig> {
-    let ParsedConfig { path, file } = parsed;
+    let ParsedConfig {
+        path,
+        file,
+        mut models,
+    } = parsed;
     let permission = resolve_permission(&file)?;
     let mcp = resolve_mcp(&file)?;
-    let parsed = resolve_providers(&file)?;
+    let local = local_discovery_enabled(&models);
+    let implicit_local = if local {
+        add_local_presets(&mut models)
+    } else {
+        BTreeSet::new()
+    };
+    let mut parsed = resolve_providers_filtered(&models, file.provider_retry.as_ref(), None, true)?;
+    let registry = sync_registry(&models, false, !parsed.is_empty()).await;
+    for provider in &mut parsed {
+        provider.registry.clone_from(&registry);
+    }
 
     let mut cache = if parsed.is_empty() {
         BTreeMap::new()
@@ -489,7 +570,7 @@ pub async fn resolve(
     let mut tasks = tokio::task::JoinSet::new();
     let mut plans = Vec::new();
     let mut pending_discovery = Vec::new();
-    for provider in parsed {
+    for mut provider in parsed {
         let credential = resolve_provider_credential(&provider)?;
         let support = match provider_support(&provider, &credential, kinds) {
             Ok(support) => support,
@@ -498,7 +579,10 @@ pub async fn resolve(
                 continue;
             }
         };
-        let cached = cache.remove(&provider.id).unwrap_or_default();
+        let cached = cache.remove(&provider.id);
+        provider.authoritative_discovery = cached.is_some();
+        let cached = cached.unwrap_or_default();
+        let implicit = implicit_local.contains(&provider.id);
         let pending = PendingCatalogDiscovery {
             provider_id: provider.id.clone(),
             base_url: provider.base_url.clone(),
@@ -506,8 +590,12 @@ pub async fn resolve(
             provider: provider.clone(),
             kinds: Arc::clone(kinds),
         };
-        if !provider.models.is_empty() || !cached.is_empty() {
-            if cached.is_empty() || provider.models.is_empty() {
+        let should_fetch = local || !is_local_preset(&provider.id);
+        let preset_bootstrap = super::models_file::preset(&provider.id).is_some()
+            && !is_local_preset(&provider.id)
+            && !provider.authoritative_discovery;
+        if !should_fetch || !provider.models.is_empty() || !cached.is_empty() || preset_bootstrap {
+            if !implicit && should_fetch && (cached.is_empty() || provider.models.is_empty()) {
                 pending_discovery.push(pending);
             }
             plans.push(plan_supported(
@@ -523,7 +611,9 @@ pub async fn resolve(
         // Nothing cached and nothing configured: one bounded blocking
         // request so a discovery-only provider is usable on first start. A
         // queued refresh is kept only when this attempt fails.
-        pending_discovery.push(pending);
+        if !implicit {
+            pending_discovery.push(pending);
+        }
         let semaphore = Arc::clone(&semaphore);
         let kinds = Arc::clone(kinds);
         tasks.spawn(async move {
@@ -536,6 +626,9 @@ pub async fn resolve(
                 Ok(discovery) => discovery,
                 Err(_) => DiscoveryResult::timed_out(status_auth(&credential)),
             };
+            if implicit && discovery.model_count() == 0 {
+                return Ok(None);
+            }
             let rows = apply_discovery(&provider.id, Vec::new(), &discovery).await;
             plan_supported(
                 &provider,
@@ -545,10 +638,15 @@ pub async fn resolve(
                 Some(&discovery),
                 &kinds,
             )
+            .map(Some)
         });
     }
     while let Some(result) = tasks.join_next().await {
-        let plan = result.map_err(|error| anyhow::anyhow!("catalog discovery task: {error}"))??;
+        let Some(plan) =
+            result.map_err(|error| anyhow::anyhow!("catalog discovery task: {error}"))??
+        else {
+            continue;
+        };
         if !plan.routes.is_empty() && !plan.models.is_empty() {
             pending_discovery.retain(|entry| entry.provider_id != plan.state.provider_id);
         }
@@ -715,8 +813,10 @@ pub async fn refresh_pending_catalogs(
 /// When a live provider rebuild fetches the remote model list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiscoverMode {
-    /// Always fetch (refresh, provider upsert).
+    /// Force both registry sync and provider discovery on explicit refresh.
     Always,
+    /// Fetch the provider model list after upsert and honor the registry TTL.
+    ProviderUpsert,
     /// Fetch only when the model cache has no rows for the provider (key save).
     IfUncached,
     /// Never fetch (key removal, config model edits).
@@ -749,22 +849,47 @@ pub async fn rebuild_providers(
     current_router: &ProviderRouter,
     kinds: &ProviderKinds,
 ) -> anyhow::Result<ProviderRebuild> {
-    let selected = match parse()? {
-        Some(parsed) => resolve_providers_filtered(&parsed.file, ids, true)?,
-        None => Vec::new(),
-    };
+    let parsed = parse()?;
+    let mut selected = Vec::new();
+    let mut local = false;
+    let mut implicit_local = BTreeSet::new();
+    if let Some(mut parsed) = parsed {
+        local = local_discovery_enabled(&parsed.models);
+        if local {
+            implicit_local = add_local_presets(&mut parsed.models);
+        }
+        selected = resolve_providers_filtered(
+            &parsed.models,
+            parsed.file.provider_retry.as_ref(),
+            ids,
+            true,
+        )?;
+        let force = matches!(mode, DiscoverMode::Always);
+        let registry = sync_registry(&parsed.models, force, !selected.is_empty()).await;
+        for provider in &mut selected {
+            provider.registry.clone_from(&registry);
+        }
+    }
     let configured = selected
         .iter()
+        .filter(|provider| !implicit_local.contains(&provider.id))
         .map(|provider| provider.id.clone())
         .collect::<BTreeSet<_>>();
     let mut replaced = configured.clone();
     if let Some(ids) = ids {
         replaced.extend(ids.iter().cloned());
+    } else {
+        replaced.extend(
+            current
+                .providers()
+                .iter()
+                .map(|state| state.provider_id.clone()),
+        );
     }
     let mut cache = crate::model_cache::read_all_or_empty().await;
     let mut plans = Vec::with_capacity(selected.len());
     let mut discovery = BTreeMap::new();
-    for provider in selected {
+    for mut provider in selected {
         let credential = resolve_provider_credential(&provider)?;
         let support = match provider_support(&provider, &credential, kinds) {
             Ok(support) => support,
@@ -773,12 +898,15 @@ pub async fn rebuild_providers(
                 continue;
             }
         };
-        let mut cached = cache.remove(&provider.id).unwrap_or_default();
-        let fetch = match mode {
-            DiscoverMode::Always => true,
-            DiscoverMode::IfUncached => cached.is_empty(),
-            DiscoverMode::Never => false,
-        };
+        let cached = cache.remove(&provider.id);
+        provider.authoritative_discovery = cached.is_some();
+        let mut cached = cached.unwrap_or_default();
+        let fetch = (local || !is_local_preset(&provider.id))
+            && match mode {
+                DiscoverMode::Always | DiscoverMode::ProviderUpsert => true,
+                DiscoverMode::IfUncached => cached.is_empty(),
+                DiscoverMode::Never => false,
+            };
         let outcome = if fetch {
             let outcome =
                 discover_provider(&provider, &credential, Arc::clone(&support.protocol)).await;
@@ -787,6 +915,9 @@ pub async fn rebuild_providers(
         } else {
             None
         };
+        if implicit_local.contains(&provider.id) && cached.is_empty() {
+            continue;
+        }
         plans.push(plan_supported(
             &provider,
             &credential,

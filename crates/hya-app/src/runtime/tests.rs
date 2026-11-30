@@ -1383,7 +1383,12 @@ async fn resolve_runtime_config_permission_and_tool_exposure() {
     // 4. Selected model reasoning default stays in catalog, not baked into root Agent.
     std::fs::write(
         &config_path,
-        "schema_version = 3\ndefault_model = \"gateway/gpt-5.6-sol\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"https://example.test/v1\"\napi_key = \"test\"\nmodels = [{ id = \"gpt-5.6-sol\", reasoning = { default = \"medium\", variants = [\"low\", \"medium\"] } }]\n",
+        "schema_version = 3\ndefault_model = \"gateway/gpt-5.6-sol\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config_path.with_file_name("models.toml"),
+        "schema_version = 1\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"https://example.test/v1\"\napi_key = \"test\"\nmodels = [{ id = \"gpt-5.6-sol\", reasoning = { default = \"medium\", variants = [\"low\", \"medium\"] } }]\n",
     )
     .unwrap();
     let reasoning_rt = resolve_runtime(None, RuntimeFlags::default())
@@ -1448,7 +1453,12 @@ async fn pure_and_bare_flags_shape_the_resolved_runtime() {
     std::fs::create_dir_all(home.join("hya")).unwrap();
     std::fs::write(
         home.join("hya/config.toml"),
-        "schema_version = 3\ndefault_agent = \"hya-main\"\n\n[mcp.external]\ncommand = [\"echo\"]\n\n[providers.claude]\nkind = \"anthropic\"\nbase_url = \"https://anthropic.example.test/v1\"\napi_key = \"test\"\nmodels = [\"sonnet\"]\n\n[providers.local]\nkind = \"openai\"\nbase_url = \"https://local.example.test/v1\"\napi_key = \"test\"\nmodels = [\"qwen\"]\n",
+        "schema_version = 3\ndefault_agent = \"hya-main\"\n\n[mcp.external]\ncommand = [\"echo\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("hya/models.toml"),
+        "schema_version = 1\n\n[providers.claude]\nkind = \"anthropic\"\nbase_url = \"https://anthropic.example.test/v1\"\napi_key = \"test\"\nmodels = [\"sonnet\"]\n\n[providers.local]\nkind = \"openai\"\nbase_url = \"https://local.example.test/v1\"\napi_key = \"test\"\nmodels = [\"qwen\"]\n",
     )
     .unwrap();
 

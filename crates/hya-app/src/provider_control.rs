@@ -1,8 +1,8 @@
-//! Live provider management behind the v1 provider routes: saved keys
+//! Live provider management behind the v2 provider routes: saved keys
 //! (`auth.json` in the Hya data directory), provider declarations and model overrides
-//! (`config.yaml`), and remote model refresh (the model cache).
+//! (`models.toml`), and remote model refresh (the model cache).
 //!
-//! Every mutation re-reads `config.yaml` and the provider's credential,
+//! Every mutation re-reads `models.toml` and the provider's credential,
 //! rebuilds that provider's route and catalog rows (model cache ∪ config
 //! entries), splices them into the engine's current router/catalog, and
 //! publishes the result on the engine before returning — no restart. One
@@ -24,12 +24,30 @@ use hya_server::{
 
 use crate::config::{self, ConfigEditError, DiscoverMode, PendingCatalogDiscovery};
 
+#[derive(Clone, PartialEq, Eq)]
+struct ModelsRevision {
+    path: std::path::PathBuf,
+    text: Option<String>,
+}
+
+impl ModelsRevision {
+    fn read() -> anyhow::Result<Self> {
+        let path = config::active_models_path()?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        Ok(Self { path, text })
+    }
+}
+
 /// App-owned [`ProviderControl`] over one shared engine.
 #[derive(Clone)]
 pub struct ProviderManager {
     engine: Arc<SessionEngine>,
     kinds: Arc<ProviderKinds>,
-    lock: Arc<tokio::sync::Mutex<()>>,
+    lock: Arc<tokio::sync::Mutex<Option<ModelsRevision>>>,
 }
 
 fn failure(error: impl std::fmt::Display) -> ProviderControlError {
@@ -119,7 +137,7 @@ impl ProviderManager {
         Self {
             engine,
             kinds,
-            lock: Arc::new(tokio::sync::Mutex::new(())),
+            lock: Arc::new(tokio::sync::Mutex::new(ModelsRevision::read().ok())),
         }
     }
 
@@ -203,6 +221,31 @@ impl ProviderControl for ProviderManager {
         true
     }
 
+    fn reload_catalog(&self) -> ProviderControlFuture<'_, bool> {
+        Box::pin(async {
+            let mut previous = self.lock.lock().await;
+            let revision = ModelsRevision::read().map_err(failure)?;
+            if previous.as_ref() == Some(&revision) {
+                return Ok(false);
+            }
+            let snapshot = self.engine.provider_snapshot();
+            let rebuilt = config::rebuild_providers(
+                None,
+                DiscoverMode::Never,
+                snapshot.catalog(),
+                snapshot.router(),
+                &self.kinds,
+            )
+            .await
+            .map_err(failure)?;
+            let changed = snapshot.catalog() != rebuilt.catalog.as_ref();
+            self.engine
+                .publish_provider_catalog(Arc::new(rebuilt.router), rebuilt.catalog);
+            *previous = Some(revision);
+            Ok(changed)
+        })
+    }
+
     fn list_saved_keys(&self) -> ProviderControlFuture<'_, Vec<String>> {
         Box::pin(async { crate::auth::list_tokens().map_err(failure) })
     }
@@ -279,7 +322,8 @@ impl ProviderControl for ProviderManager {
             )
             .await
             .map_err(edit_error)?;
-            self.rebuild(&request.id, DiscoverMode::Always).await
+            self.rebuild(&request.id, DiscoverMode::ProviderUpsert)
+                .await
         })
     }
 

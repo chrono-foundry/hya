@@ -73,9 +73,16 @@ impl FakeModels {
     }
 }
 
+fn hya(s: &Scratch) -> std::process::Command {
+    let mut command = s.hya();
+    command
+        .env("HYA_DISABLE_MODELS_FETCH", "1")
+        .env("HYA_DISABLE_LOCAL_DISCOVERY", "1");
+    command
+}
+
 fn provider(s: &Scratch, args: &[&str], input: &str) -> Result<Output, Box<dyn std::error::Error>> {
-    let mut child = s
-        .hya()
+    let mut child = hya(s)
         .arg("provider")
         .args(args)
         .stdin(Stdio::piped())
@@ -91,7 +98,7 @@ fn provider(s: &Scratch, args: &[&str], input: &str) -> Result<Output, Box<dyn s
 }
 
 fn config(root: &Path) -> String {
-    fs::read_to_string(root.join("config/hya/config.toml")).unwrap_or_default()
+    fs::read_to_string(root.join("config/hya/models.toml")).unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -147,7 +154,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     );
 
     fs::write(
-        root.join("config/hya/config.toml"),
+        root.join("config/hya/models.toml"),
         yaml.replace(
             "models = []",
             "models = [{ id = \"alpha\", name = \"Alpha Custom\" }, \"gamma\"]",
@@ -155,7 +162,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     )?;
     assert_success(
         "login orphan",
-        &s.hya().args(["login", "orphan", "sk-orphan"]).output()?,
+        &hya(&s).args(["login", "orphan", "sk-orphan"]).output()?,
     );
 
     let listed = String::from_utf8(provider(&s, &["list"], "")?.stdout)?;
@@ -170,7 +177,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         assert!(listed.contains(n), "list lacks `{n}`:\n{listed}");
     }
     assert_eq!(
-        String::from_utf8(s.hya().args(["providers", "list"]).output()?.stdout)?,
+        String::from_utf8(hya(&s).args(["providers", "list"]).output()?.stdout)?,
         listed
     );
 
@@ -196,7 +203,7 @@ fn login_saves_credentials_under_hya_home_data() -> TestResult {
     let hya_home = s.0.join("hya-home");
     assert_success(
         "login",
-        &s.hya()
+        &hya(&s)
             .env("HYA_HOME", &hya_home)
             .args(["login", "example", "sk-test"])
             .output()?,
@@ -271,8 +278,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
     let db = s.0.join("s.db");
     create_db(&db)?;
     let db_s = db.to_str().ok_or("db")?;
-    let started = s
-        .hya()
+    let started = hya(&s)
         .args(["serve", "start", "--json", "--db", db_s])
         .output()?;
     assert_success("serve start", &started);
@@ -292,8 +298,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         if let Ok(mut m) = srv.models.lock() {
             *m = vec!["alpha", "beta", "gamma"];
         }
-        let listed = s
-            .hya()
+        let listed = hya(&s)
             .args(["provider", "list", "--refresh", "--db", db_s])
             .output()?;
         assert!(
@@ -306,8 +311,7 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         if let Ok(mut m) = srv.models.lock() {
             *m = vec!["alpha", "beta", "gamma", "delta"];
         }
-        let models = s
-            .hya()
+        let models = hya(&s)
             .args(["models", "fake", "--refresh", "--db", db_s])
             .output()?;
         assert!(
@@ -319,6 +323,6 @@ async fn refresh_updates_the_running_backend() -> TestResult {
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
-    let _ = s.hya().args(["serve", "stop", "--db", db_s]).output();
+    let _ = hya(&s).args(["serve", "stop", "--db", db_s]).output();
     result
 }

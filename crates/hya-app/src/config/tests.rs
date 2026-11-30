@@ -11,30 +11,49 @@ use hya_provider::{
 
 use super::catalog::{ProviderPlanResult, plan_for_provider};
 use super::file::parse_config;
+use super::models_file::parse_models;
 use super::provider::{
     ModelConfig, ParsedProvider, ProviderCredential, merge_provider_models,
-    resolve_provider_credential_with, resolve_providers,
+    resolve_provider_credential_with, resolve_providers_filtered,
 };
 use super::*;
 use crate::test_env::{EnvGuard, StableEnvGuard};
 
 const FIXTURE: &str = "schema_version = 3\ndefault_model = \"gpt-5.5\"\n\n[providers.gw-oai]\nkind = \"openai\"\nbase_url = \"https://gw.example/v1\"\napi_key = \"sk-test-literal\"\nmodels = [\"gpt-5.5\", \"gpt-5.4\"]\n\n[providers.gw-anth]\nkind = \"anthropic\"\nbase_url = \"https://gw.example/v1\"\napi_key = \"sk-test-literal\"\nmodels = [\"claude-sonnet-4-6\"]\n\n[providers.gw-google]\nkind = \"google\"\nbase_url = \"https://gl.googleapis.com/v1beta\"\napi_key = \"sk-test-literal\"\nmodels = [\"gemini-2.0-flash\"]\n\n[providers.no-models]\nkind = \"openai\"\nbase_url = \"https://y/v1\"\napi_key = \"x\"\n";
 
-fn parse_providers(yaml: &str) -> anyhow::Result<Vec<ParsedProvider>> {
-    let with_version = if yaml.contains("schema_version") {
-        std::borrow::Cow::Borrowed(yaml)
-    } else if yaml.trim() == "{}" {
-        std::borrow::Cow::Borrowed("schema_version = 3\n")
+fn parse_providers(raw: &str) -> anyhow::Result<Vec<ParsedProvider>> {
+    let (config, models) = split_provider_fixture(raw);
+    let config = parse_config(&config)?;
+    let models = parse_models(&models)?;
+    resolve_providers_filtered(&models, config.provider_retry.as_ref(), None, true)
+}
+
+fn split_provider_fixture(raw: &str) -> (String, String) {
+    let raw = raw.trim();
+    let (settings, providers) = if raw.starts_with("schema_version = 1") {
+        (
+            "",
+            raw.strip_prefix("schema_version = 1").unwrap_or_default(),
+        )
+    } else if let Some(i) = raw.find("[providers") {
+        (&raw[..i], &raw[i..])
     } else {
-        std::borrow::Cow::Owned(format!("schema_version = 3\n{yaml}"))
+        (raw, "")
     };
-    resolve_providers(&parse_config(&with_version)?)
+    let settings = if settings.starts_with("schema_version") {
+        settings.to_owned()
+    } else if settings == "{}" {
+        "schema_version = 3".to_owned()
+    } else {
+        format!("schema_version = 3\n{settings}")
+    };
+    (settings, format!("schema_version = 1\n{providers}"))
 }
 
 fn cached(id: &str) -> crate::model_cache::CachedModel {
     crate::model_cache::CachedModel {
         id: id.to_string(),
-        tools: true,
+        tools: Some(true),
         fetched_at_ms: 1,
         ..crate::model_cache::CachedModel::default()
     }
@@ -209,7 +228,13 @@ fn temp_config(label: &str, yaml: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
-    std::fs::write(&path, yaml).unwrap();
+    if yaml.contains("[providers") {
+        let (config, models) = split_provider_fixture(yaml);
+        std::fs::write(&path, config).unwrap();
+        std::fs::write(path.with_file_name("models.toml"), models).unwrap();
+    } else {
+        std::fs::write(&path, yaml).unwrap();
+    }
     path
 }
 
@@ -437,7 +462,7 @@ fn model_limits_and_modalities_validate_and_reach_route_capabilities() {
     ] {
         let err = format!("{:#}", parse_providers(&format!("[providers.12th]\nkind = \"anthropic\"\nbase_url = \"https://x\"\nmodels = [{{ id = \"m\", limit = {limit} }}]\n")).unwrap_err());
         assert!(
-            err.contains(expected) || err.contains("parse hya config.toml"),
+            err.contains(expected) || err.contains("parse hya models.toml"),
             "{limit}: {err}"
         );
     }
@@ -584,17 +609,18 @@ fn upsert_provider_and_oauth_entries_preserve_other_keys_and_models() {
     assert!(upsert_provider_entry(&path, "fresh", "google", "https://g.example").unwrap());
     // The edit writes any label: callers check it against the registered kinds.
     assert!(upsert_provider_entry(&path, "x", "bogus", "https://x").unwrap());
-    let file = parse_config(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let file = parse_models(&std::fs::read_to_string(path.with_file_name("models.toml")).unwrap())
+        .unwrap();
     let gw = file.providers.get("gw").unwrap();
     assert_eq!(
         (
-            gw.kind.as_str(),
-            gw.base_url.as_str(),
+            gw.kind.as_deref().unwrap(),
+            gw.base_url.as_deref().unwrap(),
             gw.api_key.as_deref()
         ),
         ("anthropic", "https://new.example/v1", Some("{env:GW_KEY}"))
     );
-    assert_eq!(file.providers["x"].kind, "bogus");
+    assert_eq!(file.providers["x"].kind.as_deref(), Some("bogus"));
     assert!(file.providers.get("fresh").unwrap().models.is_empty());
 
     // OAuth upsert creates with empty models and preserves explicit user models on re-upsert.
@@ -606,10 +632,12 @@ fn upsert_provider_and_oauth_entries_preserve_other_keys_and_models() {
         "https://chatgpt.com/backend-api/codex",
     )
     .unwrap();
-    let parsed = parse_config(&std::fs::read_to_string(&oauth_path).unwrap()).unwrap();
+    let parsed =
+        parse_models(&std::fs::read_to_string(oauth_path.with_file_name("models.toml")).unwrap())
+            .unwrap();
     assert!(parsed.providers["codex"].models.is_empty());
-    assert_eq!(parsed.default_model.as_deref(), Some("hya/offline"));
-    std::fs::write(&oauth_path, "schema_version = 3\ndefault_model = \"codex/user-model\"\n\n[providers.codex]\nkind = \"openai-codex\"\nbase_url = \"https://old\"\nmodels = [\"user-model\"]\n").unwrap();
+    assert!(!oauth_path.exists());
+    std::fs::write(oauth_path.with_file_name("models.toml"), "schema_version = 1\n\n[providers.codex]\nkind = \"openai-codex\"\nbase_url = \"https://old\"\nmodels = [\"user-model\"]\n").unwrap();
     upsert_oauth_provider(
         &oauth_path,
         "codex",
@@ -617,7 +645,9 @@ fn upsert_provider_and_oauth_entries_preserve_other_keys_and_models() {
         "https://chatgpt.com/backend-api/codex",
     )
     .unwrap();
-    let parsed = parse_config(&std::fs::read_to_string(&oauth_path).unwrap()).unwrap();
+    let parsed =
+        parse_models(&std::fs::read_to_string(oauth_path.with_file_name("models.toml")).unwrap())
+            .unwrap();
     assert!(
         matches!(parsed.providers["codex"].models.as_slice(), [ModelConfig::Id(id)] if id == "user-model")
     );
@@ -631,7 +661,7 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
         "schema_version = 3\n\n[providers.gw]\nkind = \"openai\"\nbase_url = \"https://gw.example/v1\"\nmodels = [\"plain\", { id = \"typed\", kind = \"anthropic\", name = \"Mine\", limit = { context = 1000, output = 100 }, reasoning = { variants = [\"low\", \"high\"] } }]\n",
     );
     let entry = |id: &str| {
-        parse_providers(&std::fs::read_to_string(&path).unwrap())
+        parse_providers(&std::fs::read_to_string(path.with_file_name("models.toml")).unwrap())
             .unwrap()
             .remove(0)
             .models
@@ -663,7 +693,7 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
     assert_eq!(m.reasoning_variants, vec!["low", "high"]);
 
     // Output above kept context fails without modifying file.
-    let before = std::fs::read_to_string(&path).unwrap();
+    let before = std::fs::read_to_string(path.with_file_name("models.toml")).unwrap();
     assert!(matches!(
         set_model_entry(
             &path,
@@ -676,7 +706,10 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
         ),
         Err(ConfigEditError::Invalid(_))
     ));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(
+        std::fs::read_to_string(path.with_file_name("models.toml")).unwrap(),
+        before
+    );
 
     // Clearing name and zeroing limits drops limit block; bare string entry converts and reverts cleanly.
     set_model_entry(
@@ -692,7 +725,11 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
     )
     .unwrap();
     assert_eq!(entry("typed").display_name, None);
-    assert!(!std::fs::read_to_string(&path).unwrap().contains("limit"));
+    assert!(
+        !std::fs::read_to_string(path.with_file_name("models.toml"))
+            .unwrap()
+            .contains("limit")
+    );
 
     set_model_entry(
         &path,
@@ -715,7 +752,7 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
     )
     .unwrap();
     assert!(
-        std::fs::read_to_string(&path)
+        std::fs::read_to_string(path.with_file_name("models.toml"))
             .unwrap()
             .contains("\"vendor/new:free\"")
     );
@@ -746,7 +783,11 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
     let mut env = EnvGuard::with_home(&home, &home);
     env.set("XDG_CACHE_HOME", home.join("cache"));
     std::fs::create_dir_all(home.join("hya")).unwrap();
-    std::fs::write(home.join("hya/config.toml"), MIXED_KINDS).unwrap();
+    env.set("HYA_DISABLE_MODELS_FETCH", "1");
+    env.set("HYA_DISABLE_LOCAL_DISCOVERY", "1");
+    let (config, models) = split_provider_fixture(MIXED_KINDS);
+    std::fs::write(home.join("hya/config.toml"), config).unwrap();
+    std::fs::write(home.join("hya/models.toml"), models).unwrap();
     // `codex` holds an OAuth credential whose type no registered kind provides.
     crate::auth::save_credential_in(
         &crate::auth::auth_dir().unwrap(),
@@ -874,9 +915,10 @@ async fn edit_succeeds_while_another_providers_kind_is_unregistered() {
         matches!(refused, ConfigEditError::Invalid(ref message) if message.contains("unknown provider kind `anthropic`")),
         "{refused:?}"
     );
-    let file = parse_config(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(file.providers["gw"].kind, "openai");
-    assert_eq!(file.providers["claude"].kind, "anthropic");
+    let file = parse_models(&std::fs::read_to_string(path.with_file_name("models.toml")).unwrap())
+        .unwrap();
+    assert_eq!(file.providers["gw"].kind.as_deref(), Some("openai"));
+    assert_eq!(file.providers["claude"].kind.as_deref(), Some("anthropic"));
     assert!(!file.providers.contains_key("other"));
 }
 
@@ -1118,4 +1160,138 @@ fn configured_builtin_bundles_surfaces_config_parse_errors() {
 
     let blank = temp_config("blank-bundles", "   \n");
     assert!(super::file::configured_builtin_bundles_at(&blank).is_err());
+}
+
+#[test]
+fn preset_models_enrich_cached_rows_and_keep_explicit_exclusions() {
+    let _env = StableEnvGuard::new();
+    let mut providers = parse_providers(
+        r#"
+[providers.anthropic]
+api_key = "test"
+include = ["claude-*"]
+exclude = ["*-private", "claude-sonnet-4-6"]
+
+[providers.anthropic.models."claude-sonnet-4-6"]
+name = "My Sonnet"
+limit = { output = 8192 }
+"#,
+    )
+    .unwrap();
+    let provider = &mut providers[0];
+    assert_eq!(provider.kind, "anthropic");
+    assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
+    provider.registry = Some(std::sync::Arc::new(
+        hya_provider::registry::parse_models_dev_json(r#"{"anthropic":{"models":{
+            "claude-sonnet-4-6":{"limit":{"context":123456},"cost":{"input":4,"output":16,"tiers":[]}}
+        }}}"#).unwrap()
+    ));
+    let rows = [
+        crate::model_cache::CachedModel {
+            output_limit: 16384,
+            tools: Some(false),
+            ..cached("claude-sonnet-4-6")
+        },
+        cached("claude-private"),
+        cached("other"),
+    ];
+    let plan = plan_for_provider(provider, &no_key(), &rows, None, &kinds()).unwrap();
+    assert_eq!(plan.models.len(), 1);
+    let row = &plan.models[0];
+    assert_eq!(row.source, ModelCatalogSource::Overridden);
+    assert_eq!(row.display_name.as_deref(), Some("My Sonnet"));
+    assert_eq!(row.capabilities.max_context, 123456);
+    assert_eq!(row.capabilities.max_output, 8192);
+    assert_eq!(row.capabilities.image_input, Some(true));
+    assert_eq!(row.reasoning, Some(true));
+    assert!(!row.capabilities.streaming_tool_calls);
+    assert_eq!(row.capabilities.cost.unwrap().input, 4.0);
+}
+
+#[test]
+fn rejects_legacy_provider_table_with_migration_guidance() {
+    let error = parse_config("schema_version = 3\n[providers]\n").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("move [providers] from config.toml to models.toml")
+    );
+}
+
+#[test]
+fn relative_and_environment_models_paths_are_used_by_the_editor() {
+    let mut env = EnvGuard::new();
+    env.remove("HYA_MODELS_CONFIG");
+    let config = temp_config(
+        "models-path",
+        "schema_version = 3\nmodels_file = \"custom/models.toml\"\n",
+    );
+    let selected = config.with_file_name("custom/models.toml");
+    upsert_provider_entry(&config, "test", "openai", "https://test.example/v1").unwrap();
+    assert!(selected.is_file());
+    assert!(!config.with_file_name("models.toml").exists());
+
+    let override_path = config.with_file_name("override.toml");
+    env.set("HYA_MODELS_CONFIG", &override_path);
+    std::fs::write(
+        &override_path,
+        r#"schema_version = 1
+[providers.test]
+kind = "openai"
+base_url = "https://test.example/v1"
+
+# Keep this note
+[providers.test.models."vendor/model"]
+tools = false
+"#,
+    )
+    .unwrap();
+    set_model_entry(
+        &config,
+        "test",
+        "vendor/model",
+        &ModelEntryOverride {
+            display_name: Some("Named Model".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rendered = std::fs::read_to_string(&override_path).unwrap();
+    assert!(rendered.contains("# Keep this note"));
+    assert!(rendered.contains("tools = false"));
+    assert!(rendered.contains("name = \"Named Model\""));
+    assert!(remove_model_entry(&config, "test", "vendor/model").unwrap());
+    assert!(!remove_model_entry(&config, "test", "vendor/model").unwrap());
+    assert!(
+        std::fs::read_to_string(&selected)
+            .unwrap()
+            .contains("models = []")
+    );
+}
+
+#[test]
+fn profile_relative_models_file_resolves_against_declaring_profile() {
+    let mut env = EnvGuard::new();
+    env.remove("HYA_MODELS_CONFIG");
+    env.remove("HYA_PROFILE");
+    let config = temp_config("profile-models-path", "schema_version = 3\n");
+    let profiles_dir = config.with_file_name("profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("work.toml"),
+        "models_file = \"work-models.toml\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles_dir.join("work-models.toml"),
+        "schema_version = 1\n[providers.corp]\nkind = \"openai\"\nbase_url = \"https://corp.example/v1\"\nmodels = [\"m1\"]\n",
+    )
+    .unwrap();
+    env.set("HYA_CONFIG", &config);
+    env.set("HYA_PROFILE", "work");
+    let expected = profiles_dir.join("work-models.toml");
+    assert_eq!(active_models_path().unwrap(), expected);
+    let declarations = provider_declarations().unwrap();
+    assert_eq!(declarations.len(), 1);
+    assert_eq!(declarations[0].id, "corp");
 }

@@ -168,6 +168,11 @@ pub trait ProviderControl: Send + Sync {
     /// Whether a real application-owned control is installed.
     fn available(&self) -> bool;
 
+    /// Reload model declarations from disk. Returns whether the live catalog changed.
+    fn reload_catalog(&self) -> ProviderControlFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Sorted provider ids with a saved credential file.
     fn list_saved_keys(&self) -> ProviderControlFuture<'_, Vec<String>>;
 

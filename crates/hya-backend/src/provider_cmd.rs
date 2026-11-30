@@ -2,8 +2,8 @@
 //! (base URL, protocol, API key), checking its model list before anything is
 //! saved; list configured providers with their models; remove one.
 //!
-//! Declarations go to `config.yaml` (`providers.<id>`), keys to
-//! `auth/<id>.yaml`, and fetched models to the model cache, the same stores
+//! Declarations go to `models.toml` (`providers.<id>`), keys to
+//! `auth.json`, and fetched models to the model cache, the same stores
 //! the TUI Provider View writes through `PUT /v2/providers/{id}`. A running
 //! backend of the database is told to rebuild the provider, so it serves the
 //! change without a restart; `list --refresh` fetches through that backend,
@@ -30,7 +30,7 @@ pub(crate) enum ProviderCommand {
         #[arg(long)]
         refresh: bool,
     },
-    /// Remove a provider from config.yaml with its saved key and cached models.
+    /// Remove a provider from models.toml with its saved key and cached models.
     Remove {
         /// Provider id (as in `hya provider list`).
         id: String,
@@ -38,7 +38,7 @@ pub(crate) enum ProviderCommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Delete a provider's saved API key (`auth/<id>.yaml`); its declaration stays.
+    /// Delete a provider's saved API key (`auth.json`); its declaration stays.
     Logout {
         /// Provider id whose saved key to delete.
         id: String,
@@ -273,7 +273,7 @@ async fn add(
     };
     let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
     // A given `--protocol` is checked before any prompt and saved as its
-    // canonical kind label, so an alias never reaches `config.yaml`.
+    // canonical kind label, so an alias never reaches `models.toml`.
     let given = match &args.protocol {
         Some(label) => Some(
             kinds
@@ -363,7 +363,7 @@ async fn add(
 
     println!(
         "Saved provider `{id}` ({protocol}, {base_url}) to {}",
-        config_path.display()
+        config::active_models_path()?.display()
     );
     if api_key.is_some()
         && let Some(path) = auth::auth_file_path()
@@ -372,7 +372,7 @@ async fn add(
     }
     if let Some(first) = ids.first() {
         println!(
-            "Use a model with `hya --model {id}/{first}`, or set `default_model: {id}/{first}` in config.yaml"
+            "Use a model with `hya --model {id}/{first}`, or set `default_model = \"{id}/{first}\"` in config.toml"
         );
     }
     sync_running_backend(db, &id, SyncAction::Rebuild).await;
@@ -414,7 +414,7 @@ async fn list(
             && bundles.is_none()
             && !pure
             && refresh_through_backend(db, None).await?.is_some();
-        let parsed = config::parse()?.context("config.toml is missing")?;
+        let parsed = config::parse()?.context("models.toml is missing")?;
         let kinds = hya_app::provider_kinds::load_for_selection(bare, bundles, pure).await?;
         let resolved = config::resolve(parsed, &kinds).await?;
         let catalog = if refresh && !refreshed {
@@ -466,7 +466,7 @@ async fn list(
             println!();
         }
         println!(
-            "Saved keys without a provider in config.yaml (`hya provider logout <id>` deletes one):"
+            "Saved keys without a provider in models.toml (`hya provider logout <id>` deletes one):"
         );
         for id in orphans {
             println!("  {id}");
@@ -511,7 +511,7 @@ async fn remove(id: &str, yes: bool, db: &str) -> anyhow::Result<()> {
     model_cache::store_provider_or_warn(id, &[]).await;
     println!("Removed provider `{id}`");
     for path in config::provider_model_references(id)? {
-        println!("warning: `{path}` in config.yaml still names a model of `{id}`");
+        println!("warning: `{path}` in config.toml still names a model of `{id}`");
     }
     sync_running_backend(db, id, SyncAction::Drop).await;
     Ok(())
@@ -540,7 +540,7 @@ async fn sync_running_backend(db: &str, id: &str, action: SyncAction) {
             .post(format!("{url}/v2/providers/{id}/refresh"))
             .json(&serde_json::json!({})),
         // Deleting the (already deleted) key rebuilds the provider without
-        // it; a provider no longer in config.yaml loses its route and models.
+        // it; a provider no longer in models.toml loses its route and models.
         SyncAction::Drop | SyncAction::DropKey => client.delete(format!("{url}/v2/auth/{id}")),
     };
     match request
@@ -609,7 +609,7 @@ pub(crate) async fn refresh_through_backend(
         }
         refreshed.insert(provider.id);
     }
-    Ok(Some(refreshed))
+    Ok((!refreshed.is_empty()).then_some(refreshed))
 }
 
 #[cfg(test)]

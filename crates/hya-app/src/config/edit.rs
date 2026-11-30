@@ -4,13 +4,16 @@ use anyhow::Context as _;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 use super::file::{DEFAULT_CONFIG_TOML, config_path, parse_config};
+use super::models_file::{
+    DEFAULT_MODELS_TOML, load_models_at, models_path_from_report, parse_models,
+};
 use super::provider::resolve_providers_filtered;
 
-/// Upsert a non-secret OAuth provider route into `config.toml`.
+/// Upsert a non-secret OAuth provider route into `models.toml`.
 ///
 /// Creates the file (and parents) when missing. Preserves unrelated top-level
 /// keys and the provider's other keys. Does **not** write secrets — tokens
-/// live under `auth/<provider>.yaml`.
+/// live in `auth.json`.
 ///
 /// Existing user-authored model lists remain untouched. OAuth login creates an
 /// empty model field for a new provider so the next startup can discover it;
@@ -26,13 +29,13 @@ pub fn upsert_oauth_provider(
         .map_err(anyhow::Error::from)
 }
 
-/// Failure of a `config.toml` edit.
+/// Failure of a configuration edit.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigEditError {
     /// The edit would produce an invalid config, or names something absent.
     #[error("{0}")]
     Invalid(String),
-    /// The provider or model entry is not in `config.toml`.
+    /// The provider or model entry is not in `models.toml`.
     #[error("{0}")]
     NotFound(String),
     /// Reading, parsing, or writing the file failed.
@@ -59,7 +62,7 @@ pub struct ModelEntryOverride {
     pub reasoning: Option<bool>,
 }
 
-/// Non-secret facts about one provider declaration in `config.toml`.
+/// Non-secret facts about one provider declaration in `models.toml`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderDeclaration {
     /// Provider id.
@@ -88,17 +91,52 @@ pub(crate) fn read_document(path: &Path) -> anyhow::Result<DocumentMut> {
 
 pub(crate) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), ConfigEditError> {
     let rendered = doc.to_string();
-    let file =
-        parse_config(&rendered).map_err(|error| ConfigEditError::Invalid(format!("{error:#}")))?;
-    resolve_providers_filtered(&file, None, false)
-        .map_err(|error| ConfigEditError::Invalid(format!("{error:#}")))?;
+    parse_config(&rendered).map_err(|error| ConfigEditError::Invalid(format!("{error:#}")))?;
+
+    write_rendered(path, &rendered)
+}
+
+fn write_rendered(path: &Path, rendered: &str) -> Result<(), ConfigEditError> {
     let permissions = match std::fs::metadata(path) {
         Ok(metadata) => Some(metadata.permissions()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(anyhow::Error::from(error).into()),
     };
-    crate::agent_model_config::atomic_replace(path, &rendered, permissions)?;
+    crate::agent_model_config::atomic_replace(path, rendered, permissions)?;
     Ok(())
+}
+
+pub(super) fn provider_file_path(config_path: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let report = super::load_layers(config_path, &[])?;
+    Ok(models_path_from_report(config_path, &report))
+}
+
+/// Path of the active standalone provider and model file.
+///
+/// # Errors
+/// The base configuration could not be read or parsed.
+pub fn active_models_path() -> anyhow::Result<std::path::PathBuf> {
+    provider_file_path(&super::file::active_config_path())
+}
+
+fn read_models_document(path: &Path) -> anyhow::Result<DocumentMut> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DEFAULT_MODELS_TOML.to_owned()
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    parse_models(&raw).with_context(|| format!("load {}", path.display()))?;
+    Ok(raw.parse()?)
+}
+
+fn write_models_document(path: &Path, doc: &DocumentMut) -> Result<(), ConfigEditError> {
+    let rendered = doc.to_string();
+    let validation = parse_models(&rendered)
+        .and_then(|file| resolve_providers_filtered(&file, None, None, false));
+    validation.map_err(|error| ConfigEditError::Invalid(format!("{error:#}")))?;
+    write_rendered(path, &rendered)
 }
 
 pub(crate) fn table_at<'a>(
@@ -135,8 +173,9 @@ pub fn upsert_provider_entry(
     kind: &str,
     base_url: &str,
 ) -> Result<bool, ConfigEditError> {
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let mut doc = read_document(config_path)?;
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
     let providers = table_at(doc.as_table_mut(), "providers")?;
     let created = !providers.contains_key(provider_id);
     let provider = table_at(providers, provider_id)?;
@@ -145,7 +184,7 @@ pub fn upsert_provider_entry(
     if !provider.contains_key("models") {
         provider.insert("models", value(Array::new()));
     }
-    write_document(config_path, &doc)?;
+    write_models_document(&path, &doc)?;
     Ok(created)
 }
 
@@ -215,14 +254,17 @@ pub fn set_model_entry(
     model_id: &str,
     metadata: &ModelEntryOverride,
 ) -> Result<(), ConfigEditError> {
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let mut doc = read_document(config_path)?;
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
     let provider = provider_at(&mut doc, provider_id)?;
     if !provider.contains_key("models") {
         provider.insert("models", value(Array::new()));
     }
     let models = provider.get_mut("models").context("missing models")?;
-    if let Some(tables) = models.as_array_of_tables_mut() {
+    if let Some(table) = models.as_table_like_mut() {
+        patch_model(table_at(table, model_id)?, metadata)?;
+    } else if let Some(tables) = models.as_array_of_tables_mut() {
         let position = tables.iter().position(|entry| {
             entry.get("id").and_then(Item::as_str).map(str::trim) == Some(model_id)
         });
@@ -261,7 +303,7 @@ pub fn set_model_entry(
             None => array.push(updated),
         }
     }
-    write_document(config_path, &doc)
+    write_models_document(&path, &doc)
 }
 
 /// Remove a configured model. Returns whether a matching entry existed.
@@ -273,12 +315,15 @@ pub fn remove_model_entry(
     provider_id: &str,
     model_id: &str,
 ) -> Result<bool, ConfigEditError> {
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let mut doc = read_document(config_path)?;
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
     let Some(models) = provider_at(&mut doc, provider_id)?.get_mut("models") else {
         return Ok(false);
     };
-    let removed = if let Some(tables) = models.as_array_of_tables_mut() {
+    let removed = if let Some(table) = models.as_table_like_mut() {
+        table.remove(model_id).is_some()
+    } else if let Some(tables) = models.as_array_of_tables_mut() {
         let indices: Vec<_> = tables
             .iter()
             .enumerate()
@@ -298,7 +343,7 @@ pub fn remove_model_entry(
         array.len() != before
     };
     if removed {
-        write_document(config_path, &doc)?;
+        write_models_document(&path, &doc)?;
     }
     Ok(removed)
 }
@@ -311,15 +356,16 @@ pub fn remove_provider_entry(
     config_path: &Path,
     provider_id: &str,
 ) -> Result<bool, ConfigEditError> {
-    let _lock = crate::agent_model_config::lock_for(config_path)?;
-    let mut doc = read_document(config_path)?;
+    let path = provider_file_path(config_path)?;
+    let _lock = crate::agent_model_config::lock_for(&path)?;
+    let mut doc = read_models_document(&path)?;
     let removed = doc
         .get_mut("providers")
         .and_then(Item::as_table_like_mut)
         .and_then(|providers| providers.remove(provider_id))
         .is_some();
     if removed {
-        write_document(config_path, &doc)?;
+        write_models_document(&path, &doc)?;
     }
     Ok(removed)
 }
@@ -367,30 +413,30 @@ pub fn provider_model_references(provider_id: &str) -> anyhow::Result<Vec<String
 /// # Errors
 /// The configuration could not be read or parsed.
 pub fn provider_declarations() -> anyhow::Result<Vec<ProviderDeclaration>> {
-    let Some(path) = config_path() else {
-        return Ok(Vec::new());
-    };
-    let doc = read_document(&path)?;
-    let Some(providers) = doc.get("providers").and_then(Item::as_table_like) else {
-        return Ok(Vec::new());
-    };
+    let path = super::file::active_config_path();
+    let models_file = provider_file_path(&path)?;
+    let models = load_models_at(&models_file)?;
     let mut out = Vec::new();
-    for (id, item) in providers.iter() {
-        let provider = item.as_table_like().context("provider must be a table")?;
-        let text = |field| {
-            provider
-                .get(field)
-                .and_then(Item::as_str)
-                .unwrap_or_default()
-                .trim()
-        };
+    for (id, provider) in models.providers {
+        if !provider.enabled {
+            continue;
+        }
+        let (kind, base_url) = provider.endpoint(&id)?;
+        let preset_key = super::models_file::preset(&id).is_some_and(|preset| {
+            preset
+                .key_env
+                .iter()
+                .any(|name| std::env::var(name).is_ok_and(|key| !key.trim().is_empty()))
+        });
         out.push(ProviderDeclaration {
-            id: id.to_owned(),
-            kind: text("kind").to_owned(),
-            base_url: text("base_url").to_owned(),
-            inline_api_key: !text("api_key").is_empty(),
+            kind: kind.to_owned(),
+            base_url: base_url.to_owned(),
+            inline_api_key: provider
+                .api_key
+                .as_deref()
+                .map_or(preset_key, |key| !key.trim().is_empty()),
+            id,
         });
     }
-    out.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(out)
 }
