@@ -1,17 +1,18 @@
 ---
 kind: Bundle
+schema_version: 2
 identity:
   id: hya/docs-bun-transient
   version: 1.0.0
   publisher: hya
+runtime:
+  kind: js
+  mode: managed
+  entry: extensions/runtime.js
 resources:
   tools:
     - id: echo
-      path: extensions/runtime.js
-extensions:
-  js:
-    - id: runtime
-      path: extensions/runtime.js
+      path: tools/echo.json
 agents:
   - id: docs-bun-transient
     role: main

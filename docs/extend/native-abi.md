@@ -4,7 +4,7 @@
 
 **Lockstep Native ABI v2** (`crates/hya-runtime-abi`) is the unified Rust dynamic-library (`cdylib`) contract between the `hya` host binary and compiled native bundles (`runtime: { kind: native, abi_version: 2 }`).
 
-Under Hya v2 ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), core crates (`hya-core`, `hya-engine`, `hya-server`, `hya-store`, `hya-proto`) stay slim and single-agent focused while domain capabilities—hashline editing, LSP/formatters, context compaction, network fetch/search, plan mode, goal/loop drivers, multi-agent supervision, vertical channels, and workflows—live in modular native bundles under the official bundle repository.
+Under Hya v2, core crates (`hya-core`, `hya-engine`, `hya-server`, `hya-store`, `hya-proto`) stay slim and single-agent focused while domain capabilities—hashline editing, LSP/formatters, context compaction, network fetch/search, plan mode, goal/loop drivers, multi-agent supervision, vertical channels, and workflows—live in modular native bundles under the official bundle repository.
 
 Native ABI v2 solves two problems that limited ABI v1:
 
@@ -49,7 +49,7 @@ A native tool registers under its own `Tool::name()`, whatever the publisher. Wh
 Every native bundle crate MUST respect the **zero-linkage red line** (enforced in CI and crate boundaries):
 
 - **ABI boundary crates:** `hya-runtime-abi`, `hya-proto`, `hya-tool`, and `hya-provider`.
-- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and the bundle types from `hya_proto::bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) does exactly that: its `task` tool and child session run with `hya --bundles example/mini-agents` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
+- **One dependency is enough:** `hya-runtime-abi` re-exports `hya_proto`, `hya_tool`, and `hya_tool_error` (`hya_runtime_abi::hya_tool::Tool`, `hya_runtime_abi::hya_proto::ToolSchema`, …), and the bundle types from `hya_proto::bundle`. An external bundle can depend on `hya-runtime-abi` and generic crates alone. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) does exactly that: its `task` tool and child session run with `hya --bundles example/mini-agents` (see [Bundles](bundles.md#18-replaceability-example-examplemini-agents)).
 - **Forbidden host-internal crates:** `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, `tonic`.
 
 > **Tip (rlib core + thin `cdylib` wrapper):** If a workspace test or another crate needs to import your bundle's Rust types directly alongside other native bundles, put the domain logic in a pure library crate (`crate-type = ["rlib"]`) and keep `export_native_bundle_v2!` inside a thin `cdylib`-only wrapper crate so two linked crates never export colliding `#[no_mangle]` ABI v2 C symbols.
@@ -68,7 +68,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 async-trait = "0.1"
-hya-runtime-abi = { path = "../../../crates/hya-runtime-abi" }
+# Inside an extracted hya-abi-sdk workspace, use `{ workspace = true }`:
+hya-runtime-abi = { workspace = true }
 serde_json = "1"
 ```
 
@@ -464,21 +465,8 @@ id, as each native service starts (`HYA_STARTUP_TRACE_FILE`).
 The host also records one `native_bundle` mark per installed native bundle,
 with `detail` = `{bundle, hooks: [id], services: [id]}`.
 
-`hya/multi-agent` and `hya/agent-channels` drive their teams through these
-points; the legacy methods below have no first-party caller left and are
-removed in the next CHR-43 step.
-
-### Legacy host methods
-
-The CHR-47 removals still expose resident capacity, root activity, managed
-spawn/activation/ending, and actor claims for older callers. Those
-operations carry supervisor scheduling or fencing rules beyond session
-creation and turn execution. Channel policies still come from the bound
-agent. Mail marks, consumption, and user-stop checks read or update the
-supervisor synchronously. Mail revival and steering still deliver through
-the parent DM. The unread-mail hook stages its compatibility acknowledgment
-at `tool.execute.after` for the tool-result transaction. Root deletion still
-waits for member teardown before deleting the session tree.
+`hya/multi-agent` and `hya/agent-channels` drive their teams through the
+generic primitives above.
 
 ### 3.4 Native Extension Traits
 

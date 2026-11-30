@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "hooks": [
+    {
+      "event": "event",
+      "handler": {
+        "kind": "js",
+        "target": "extensions/alpha.js#event"
+      }
+    }
+  ]
+}

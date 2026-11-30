@@ -1,23 +1,35 @@
-# Creating Bundles (`.hyabundle`)
+# Developing, Installing & Publishing Bundles (`.hyabundle`)
 
-A **Bundle** (`kind: Bundle`) is Hya's all-in-one package format. A single `.hyabundle` file (or project folder under `.hya/bundles/`) can ship:
+A **Bundle** (`kind: Bundle`, `schema_version: 2`) is Hya's unified, deterministic package format. A single `.hyabundle` archive (or project directory under `.hya/bundles/`) can ship any combination of:
 
-- **Skills, Tools, MCP servers, and Hooks** for existing agents (*agentless Plugin role*),
-- **One or more custom Agents** with scoped permissions and channel policies,
-- **A compiled Workflow** with its stage agents,
-- **Custom HTTP endpoints** (`apis:`), **custom permission modes** (`permission_modes:`), **URI schemes** (`schemas:`), and **TUI panels** (`tui:`).
+- **Skills, Tools, MCP servers, Commands, and Hooks** for existing agents,
+- **One or more custom Agents** with system prompts, model policies, and scoped resource views,
+- **Workflows** (`workflows/<id>.hya.md`) and **channel templates** (`channels/<id>.yaml`) declared as data assets,
+- **Custom HTTP/gRPC endpoints** (`apis:`), **CLI subcommands** (`cli:`), **custom permission modes** (`permission_modes:`), **URI schemes** (`schemas:`), **model provider kinds** (`capabilities: [providers]`), and **sandboxed TUI extensions** (`tui:` via `@hya/tui-sdk` v2).
 
-Static bundles run zero extra processes. Executable bundles run either out-of-process **JS Bundles** (Bun / Claude sidecars over stdio NDJSON JSON-RPC 2.0) cleanly isolated from Hya's core engine, or **Native Bundles** (compiled Rust `cdylib` libraries speaking Lockstep Native ABI v2 via `crates/hya-runtime-abi`, optionally paired with `@hya/tui-sdk` v2 TUI extensions in a hybrid `native` + `tui` bundle).
+Bundles run on one of three archetypes:
 
-For the complete normative format, all five descriptor file schemas, loading precedence, and independent CI architecture, see the **[`hyabundle` Specification](hyabundle-spec.md)**, **[Native Bundle Runtime ABI v2](native-abi.md)**, and **[ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)**.
+| Archetype | `runtime.kind` | Best for | Portability |
+| --- | --- | --- | --- |
+| **Static Bundle** | `static` *(default)* | Agents, skills, slash commands, workflows, channel templates, MCP declarations, standalone TUI extensions | Portable (`target: "any"`) |
+| **JS / TS Bundle** | `js` (`managed` \| `process` \| `claude`) | Custom tools, hooks, HTTP `BundleApi` handlers, custom permission modes, imported Claude Code plugins (isolated Bun subprocess over stdio NDJSON JSON-RPC 2.0) | Portable (`target: "any"`) |
+| **Native Rust Bundle** | `native` (`abi_version: 2`) | High-performance tools, context rewriters, background services, drivers, providers, projection reducers, URI handlers (compiled Rust `cdylib` against `hya-runtime-abi`, optionally paired with `tui:`) | Per-target & ABI (`<target-triple>`, `abi_digest`) |
+
+For deeper references, see:
+- **[`hyabundle` Specification](hyabundle-spec.md)** — Normative manifest, descriptor schemas, CLI mounting, and archive bounds.
+- **[Native Bundle Runtime ABI v2](native-abi.md)** — `crates/hya-runtime-abi`, `Arc<dyn HostRuntime>`, and native extension traits.
+- **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** — JS/TS JSON-RPC 2.0 protocol and all hook points.
+- **[TUI Extensions (`@hya/tui-sdk` v2)](tui-extensions.md)** — Dynamic panes, tool cards, slash commands, and sandbox permissions.
+- **[Open Static Registry Protocol v1](registry-protocol.md)** — Registry JSON schemas, Sigstore provenance, advisories, and offline mirrors.
+- **[`hya-sdk` Reference & Client Integration](../protocol/sdk.md)** — Driving a Hya backend and invoking bundle `BundleApi` routes from Rust or HTTP/gRPC clients.
 
 ---
 
-## 1. Your first Bundle in 60 seconds
+## 1. Developing a `.hyabundle`
 
-### Single-file Agent Bundle (`bundle.hya.md`)
+### 1.1 Single-file static agent (`bundle.hya.md`)
 
-For a simple custom agent that uses Hya's built-in tools, you only need **one file** named `bundle.hya.md` (see [`docs/examples/bundle.hya.md`](../examples/bundle.hya.md)):
+For a custom agent using Hya's built-in tools, one file named `bundle.hya.md` is enough (see [`docs/examples/bundle.hya.md`](../examples/bundle.hya.md)):
 
 ```markdown
 ---
@@ -35,31 +47,22 @@ agents:
       allow:
         - harness:tool/read
         - harness:tool/grep
-        - harness:tool/glob
 ---
 You are a PostgreSQL specialist. Inspect queries and migration files carefully, flag lock hazards or missing indexes, and explain fixes clearly.
 ```
 
-Package, verify, and install it:
+Verify, pack, and test it locally:
 
 ```sh
-# Package the folder containing bundle.hya.md into a deterministic .hyabundle
-hya bundle pack ./sql-helper sql-helper.hyabundle
-
-# Dry-run verification (supports both directories and .hyabundle archives)
 hya bundle verify --strict ./sql-helper
-hya bundle verify --strict --protocol-smoke sql-helper.hyabundle
-
-# Install globally (or pass --project to install into ./.hya/bundles/)
-hya bundle install -y sql-helper.hyabundle
-
-# Use it right away inside Hya with `/agent sql-helper`!
+hya bundle pack ./sql-helper acme-sql-helper-1.0.0.hyabundle
+hya bundle install -y ./acme-sql-helper-1.0.0.hyabundle
 hya bundle list
 ```
 
-### Multi-file Directory Bundle (`bundle.yaml`)
+### 1.2 Multi-file directory bundle (`bundle.yaml`)
 
-When packaging multiple agents, a Workflow, skills, or JS/TS extensions, use `bundle.yaml` instead of `bundle.hya.md` (a folder must contain **either** `bundle.yaml` **or** `bundle.hya.md`, never both):
+When packaging multiple agents, skills, commands, workflows, MCP servers, JS/TS tools, or native code, use `bundle.yaml` instead of `bundle.hya.md` (a directory must contain **either** `bundle.yaml` **or** `bundle.hya.md`, never both):
 
 ```yaml
 kind: Bundle
@@ -69,12 +72,15 @@ identity:
   version: 1.0.0
   publisher: acme
 check:
-  command: ["bun", "test", "--pass-with-no-tests"]   # Optional self-test run automatically on verify/install!
+  command: ["bun", "test", "--pass-with-no-tests"]   # Optional self-check run on verify/install
   timeout_secs: 120
 resources:
   skills:
     - id: review-checklist
       path: skills/review-checklist/SKILL.md
+  commands:
+    - id: review-pr
+      path: commands/review-pr.md
 agents:
   - id: acme-reviewer
     description: Security & correctness code reviewer
@@ -89,47 +95,27 @@ agents:
         - harness:tool/grep
         - harness:tool/skill
         - review-checklist
+assets:
+  - id: review-flow
+    path: workflows/review-flow.hya.md
 ```
 
-Check out runnable source examples in [`docs/examples/`](../examples/):
-- [`docs/examples/bundle.hya.md`](../examples/bundle.hya.md) — Single-file static agent
+Runnable source examples live in [`docs/examples/`](../examples/):
+- [`docs/examples/bundle.hya.md`](../examples/bundle.hya.md) — Single-file static agent (`schema_version: 2`)
 - [`docs/examples/bun-transient/`](../examples/bun-transient/) & [`docs/examples/bun-resident/`](../examples/bun-resident/) — Agent + Bun JS tool
-- [`docs/examples/bun-disjoint/`](../examples/bun-disjoint/) — Multi-agent bundle selecting disjoint JS tools and hooks
+- [`docs/examples/bun-disjoint/`](../examples/bun-disjoint/) — Agent selecting a bundle-local JS tool and hook
 
----
+### 1.3 Developing a JS / TS bundle (`runtime.kind: js`)
 
-## 2. Manifest Reference (`bundle.yaml`)
+JS bundles run out-of-process under Bun (`mode: managed` for high-level JS modules loaded by `hya-plugin-bun`, or `mode: process` for standalone stdio NDJSON JSON-RPC 2.0 executables).
 
-Hya v2 accepts **`schema_version: 2` only** (upgrade v1 manifests with `hya-migration run`). Unknown YAML fields are rejected (`deny_unknown_fields`), so typos are caught at package time.
+- Declare every tool in `resources.tools` pointing to a JSON/YAML descriptor (`tools/<id>.json`) and every hook in `resources.hooks` (`hooks/hooks.json`).
+- List runtime entrypoints and JSON schemas under `assets:` if referenced by a `process` command or `apis:`.
+- Pre-bundle multi-file TypeScript modules into a self-contained entrypoint before packing—managed JS activation loads only the declared entrypoint file and does not resolve undeclared transitive imports.
 
-| Top-level key | Purpose |
-| --- | --- |
-| `kind` | Required. Always `Bundle`. |
-| `schema_version` | Required. Must be `2`. |
-| `identity` | Required `{ id: "<publisher>/<name>", version: "<semver>", publisher: "<name>" }`. |
-| `version_ref` | Optional legacy field. `hya` resolves `0.0.0` to the host release version during preparation. Publish registry bundles with an independent `identity.version`. |
-| `namespace` | Optional tool/schema prefix (defaults to `<name>`; cannot be `mcp`, `harness`, `builtin`, or `plugin`). |
-| `overrides` | Optional bundle ID whose primitives this bundle overrides (e.g. `overrides: hya/bare` on `hya/hashline`). Reserved kernel tools `todo` and `rewrite` can never be overridden. |
-| `tool_plane` | Optional (`internal_public` default, or `full`). `full` requests the full Harness tool plane. The host grants it to verified official user installs and to bundles it loads from trusted built-in sources. |
-| `runtime` | Optional runtime declaration `{ kind: static \| js \| native, mode?, entry?, command?, timeout_ms?, abi_version?, crate_dir?, library?, capabilities? }`. |
-| `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` run in an isolated `0o700` copy with bounded output capture during `verify`, `install` (only *after* interactive confirmation unless `-y` is passed), and Bundle CI. |
-| `resources` | Optional `{ tools: [...], skills: [...], commands: [...], mcp: [...], hooks: [...] }` (`{ id, path, aliases?, overrides? }`). See the **[Descriptor Schemas](hyabundle-spec.md#4-standardized-descriptor-file-schemas)**. |
-| `assets` | Optional list of runtime data files (`[{ id, path }]`, such as JSON Schemas, TUI sources, or config templates). |
-| `agents` | Optional list of standalone Markdown agent references (`{ path: "agents/<id>.md" }`) or inline Agent definitions (`id`, `role: main \| subagent`, `description?`, `prompt?`, `model_policy?`, `resource_view?`, `advertise?`, `handoff?: model \| deterministic`, `private?`, `can_spawn?`, `hook_refs?`). |
-| `workflow` | Optional `{ id, path: "workflows/*.hya.md" }` (requires `agents` to match the exact reachable closure). |
-| `channels` | Optional vertical channel policy templates (`kind: unit \| parent_dm`, `participants`, `capabilities`, `scope`, `retention: team_session`). |
-| `schemas` | Optional custom URI schemes (`[{ scheme, tool, writable? }]`) routed through `read`/`write` (e.g. `db://...`; native bundles may also register `UriSchemaHandler` via ABI v2). |
-| `apis` | Optional custom HTTP/gRPC endpoints mounted on `hya.v2.BundleApi` and served by a `js` `process` runtime or a native ABI v2 `NativeBundleApiHandler`. |
-| `permission_modes` | Optional custom session permission modes (`[{ id, title, description? }]`) backed by `permission.approve`. |
-| `tui` | Optional `{ api_version: 2, entry, sdk: "2.0.0", permissions: [...] }` (may be combined with `runtime.kind: native` in hybrid bundles; see **[TUI Extensions](tui-extensions.md)**). |
+#### Custom HTTP/gRPC endpoints (`apis:` / `BundleApi`)
 
----
-
-## 3. Advanced Bundle Capabilities
-
-### API endpoints (`apis:` / `BundleApi`)
-
-A bundle with `runtime: { kind: js, mode: process, ... }` (or a native ABI v2 bundle registering `NativeBundleApiHandler`) can mount custom JSON endpoints on the Hya v2 server (`/v2/sessions/{session}/bundles/{bundle}/{path}` or `/v2/bundles/{bundle}/api/{path}`):
+A `process` JS bundle (or a native ABI v2 bundle implementing `NativeBundleApiHandler`) can expose JSON endpoints on the Hya v2 server (`/v2/sessions/{session}/bundles/{bundle}/{path}` or `/v2/bundles/{bundle}/api/{path}`):
 
 ```yaml
 kind: Bundle
@@ -141,30 +127,26 @@ runtime:
   command: [bun, run, '${BUNDLE_ROOT}/notes.ts']
 assets:
   - { id: notes, path: notes.ts }
-  - { id: note-schema, path: schemas/note.json }   # packaged JSON Schema
+  - { id: note-schema, path: schemas/note.json }
 apis:
   # GET /v2/sessions/{session}/bundles/acme%2Fnotes/usage
   - id: usage
     method: GET
     scope: session
     path: /usage
-    description: Token usage of the session tree        # optional
+    description: Token usage of the session tree
   # PUT /v2/bundles/acme%2Fnotes/api/notes/{key}
   - id: put-note
     method: PUT
     scope: global
     path: /notes/{key}
-    request_schema: schemas/note.json                   # optional
-    response_schema: schemas/note.json                  # optional
+    request_schema: schemas/note.json
+    response_schema: schemas/note.json
 ```
 
-### Provider kinds (`capabilities: [providers]`)
+#### Custom permission modes (`permission_modes:`)
 
-A native ABI v2 bundle can add model provider kinds. It declares `providers` in `runtime.capabilities` and pushes one `hya_provider::ProviderKindEntry` per kind in its `export_native_bundle_v2!` registration: the kind's `Protocol` (its `kind` label, request encoder and stream decoder, auth headers, optional native compaction wire, and model-list adapter) and, optionally, a `ProviderAuthFlow` for `hya oauth login --type <oauth_type>` and token refresh. The host keeps the HTTP transport, retries, the bounded model-list loop, and credential storage. A bundle that registers providers without declaring the capability fails to load. The four [official provider bundles](https://github.com/chrono-foundry/hya-bundles) are the reference. Hya reads provider kinds from enabled installed bundles when it starts (and when `hya models`, `hya provider add`, or `hya oauth login` runs), so a newly installed or enabled provider bundle takes effect after a restart.
-
-### Permission modes (`permission_modes:`)
-
-Add selectable modes to `/permissions` (for example `acme/approver/careful` to auto-allow read-only shell commands while deferring everything else to the user) by pairing `permission_modes:` with a `js` `process` runtime (or native hook) that handles `hook/permission.approve`:
+Add selectable modes to `/permissions` (for example `acme/approver/careful`) by pairing `permission_modes:` with a `process` JS runtime (or native hook) implementing `hook/permission.approve`:
 
 ```yaml
 kind: Bundle
@@ -191,7 +173,7 @@ import { createInterface } from "node:readline"
 
 const READ_ONLY = /^(git (status|diff|log)|ls|cat) /
 
-function approve(params) {
+function approve(params: { mode?: string; action?: string; resource?: { value?: string } }) {
   const { mode, action, resource } = params ?? {}
   if (mode !== "careful" || action !== "bash") return { outcome: "defer" }
   return READ_ONLY.test(`${resource?.value ?? ""} `)
@@ -199,12 +181,12 @@ function approve(params) {
     : { outcome: "defer" }
 }
 
-function reply(id, result) {
+function reply(id: unknown, result: unknown) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`)
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
-  let message
+  let message: { id?: unknown; method?: string; params?: Record<string, unknown> }
   try {
     message = JSON.parse(line)
   } catch {
@@ -219,114 +201,404 @@ for await (const line of createInterface({ input: process.stdin })) {
       tools: [],
     })
   } else if (message.method === "hook/permission.approve") {
-    reply(message.id, approve(message.params))
+    reply(message.id, approve(message.params ?? {}))
   } else {
     reply(message.id, {})
   }
 }
 ```
 
-### User-owned Bundle configuration (`config.toml`)
+### 1.4 Developing a Native Rust bundle (`runtime.kind: native`)
 
-Never hardcode API keys inside a bundle! Users configure an installed bundle in `~/.config/hya/bundles/<namespace>/<name>.toml` (or `.hya/bundles/<dir>/config.toml` for `--project` installs). Your bundle process and MCP servers receive that path automatically via `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` (or `${BUNDLE_CONFIG_FILE}` in argv).
+Native bundles compile to a Rust `cdylib` (`.so` on Linux, `.dylib` on macOS) speaking **Lockstep Native ABI v2** (`crates/hya-runtime-abi`). They have zero private hooks into Hya core and must never link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; all host access flows through `Arc<dyn HostRuntime>`.
 
----
+Every Hya release publishes a deterministic four-crate **ABI SDK** (`hya-proto`, `hya-tool`, `hya-provider`, `hya-runtime-abi`, plus `rust-toolchain.toml`, `Cargo.lock.abi`, and `abi-manifest.json`) matching the host's exact compiler and cross-boundary dependency features.
 
-## 4. Importing Claude Code Plugins (`--claude`)
+1. **Inspect your target Hya host ABI:**
+   ```sh
+   hya abi info --json
+   # -> { "hya_version", "target", "rustc", "abi_version": 2, "abi_digest", "abi_id" }
+   ```
+2. **Download the matching ABI SDK** from the Hya GitHub Release (`hya-abi-sdk-<abi_id>-<target>.tar.gz` and `abi-manifest-<target>.json`), or generate one from a local Hya checkout:
+   ```sh
+   cargo run --locked -p xtask -- package-abi-sdk --out dist-sdk
+   ```
+3. **Wire your native crate into the extracted SDK workspace:**
+   Extract the archive, copy `Cargo.lock.abi` to `Cargo.lock`, add your bundle crate as a workspace member, and depend only on `hya-runtime-abi = { workspace = true }` plus ordinary crates (do not enable `tokio/parking_lot`):
+   ```toml
+   [package]
+   name = "acme-weather-native"
+   version = "1.0.0"
+   edition = "2024"
 
-Have a local Claude Code plugin folder (`plugin.json` or `.claude-plugin/plugin.json`) or marketplace entry? Convert and install it directly as a native Hya bundle:
+   [lib]
+   crate-type = ["cdylib"]
 
-```sh
-hya bundle install --claude ./my-claude-plugin
-hya bundle install --claude './marketplace#code-review'
-```
+   [dependencies]
+   async-trait = "0.1"
+   hya-runtime-abi = { workspace = true }
+   serde = { version = "1", features = ["derive"] }
+   serde_json = "1"
+   ```
+4. **Declare `runtime` in `bundle.yaml` and compile:**
+   ```yaml
+   kind: Bundle
+   schema_version: 2
+   identity:
+     id: acme/weather
+     version: 1.0.0
+     publisher: acme
+   runtime:
+     kind: native
+     abi_version: 2
+     crate_dir: native
+     library: native/libacme_weather_native.so   # .dylib on macOS
+     capabilities: [tools]
+   resources:
+     tools:
+       - id: weather
+         path: tools/weather.json
+   ```
+   Build with the compiler pinned in the SDK's `rust-toolchain.toml`, place the compiled library at `runtime.library`, and pack with a `hya` binary that reports the same full `abi_digest`.
 
-Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart`/`SessionEnd`, `SubagentStart` → the `hya/multi-agent:spawn` point) into a deterministic `.hyabundle`. Unsupported Claude hook events (such as `Stop` or `UserPromptSubmit`) fail import with a clear message rather than being silently ignored.
+#### Provider kinds (`capabilities: [providers]`)
 
----
+A native ABI v2 bundle can add model provider kinds by declaring `providers` in `runtime.capabilities` and pushing `hya_provider::ProviderKindEntry` entries in `export_native_bundle_v2!` (each providing a `Protocol` and an optional `ProviderAuthFlow` for `hya auth login --oauth <oauth_type>`). A bundle that registers providers without declaring `providers` fails to load. See the four official provider bundles in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) for complete implementations.
 
-## 5. Tool Plane, Packaging & Activation Contract
+#### Adding TUI extensions (`tui:`) and CLI commands (`cli:`)
 
-Keep these exact runtime invariants in mind when authoring bundles with `agents`, `resource_view`, or Bun sidecars:
+- **TUI panels, panes, tool cards & slash commands:** Add a `tui:` block (`api_version: 2`, `entry: tui/main.ts`, `sdk: "2.1.0"`, `permissions: [...]`) and list the TypeScript entry under `assets:`. This works in both static TUI bundles and hybrid `native` + `tui` bundles. See **[TUI Extensions (`@hya/tui-sdk` v2)](tui-extensions.md)**.
+- **CLI subcommands:** Add a `cli:` section routing leaf commands to either a native `driver: <name>` or a JS/native `api: <endpoint-id>` (with optional `parent: [...]` mounting under existing namespaces). See **[`hyabundle` Specification — CLI commands](hyabundle-spec.md#cli-commands-cli)**.
 
-- **Origin-derived tool plane:** A bundle agent sees the full Harness plane when its bundle declares `tool_plane: full` and the host grants it only from verified official provenance. See [signed installs](../reference/cli.md#hya-bundle) for the user install command. Agents in the `internal_public` plane, including all project bundle agents, see Hya's built-in public tools plus their own bundle's `resources.{tools,skills,mcp}` (and automatically receive every tool whose descriptor sets `view.inject`: today `report`, `wait`, `send`, `list_channel`, plus `task`/`archive` when `can_spawn` is non-empty; see the tool descriptor `view` field in [the bundle spec](hyabundle-spec.md), section 4.1). The clamp is not a sandbox. If `can_spawn` names a built-in agent, that child runs on its own plane.
-- **Pre-prepared `.hyabundle` archives & closure:** `hya bundle pack` pre-emits `.hya-prepared.json` alongside the declared closure so runtime loading verifies raw digests and decodes prepared metadata without YAML authoring parsers. On packaging, undeclared directory files are ignored; unreferenced archive files are rejected. A compact single-file + JS layout uses `bundle.hya.md extensions/runtime.js` (see [`bun-disjoint`](../examples/bun-disjoint/) where a module exports two tools while two agents each select a different one).
-- **Exact-path JS entrypoints & views:** Each selected Tool or Hook source path must exact-path match a JavaScript Extension resource in the owning bundle; only selected Tool/Hook resources determine a deduplicated deterministic entrypoint list—staged does not mean activated. Initialize checks the declarations of the loaded modules, regardless of order, while tools outside `resource_view` and hooks outside `hook_refs` are neither advertised nor dispatched (and any process Skill list is checked against the complete packaged Skill set, independently of the agent's Skill selection).
-- **Self-contained activation JS:** The activation-scoped JS profile admits only self-contained selected Extension entrypoints; it does not load inert support files or discover transitive JS imports. Use external single-file bundling before packaging—activation never executes the authoring tree, and a missing relative helper import fails before ACK.
-- **Sidecar hooks & JSON-RPC wire:** On an agent's `hook_refs`, `hook_refs` select Bundle-local Hook resources only (all `harness:hook/*` spellings reject; Harness host hooks stay outside Bundle metadata); supported hook IDs are exactly `event`, `tool.execute.before`, and `tool.execute.after`, and aliases do not rename hooks. Sidecars speak newline-delimited JSON-RPC 2.0 on plugin protocol version 1: `initialize` retains existing `protocol_version` and `host` fields, and the only activation-specific metadata is `{ activation_id, lifecycle }`.
+### 1.5 Manifest reference (`bundle.yaml`)
 
----
+Hya v2 accepts **`schema_version: 2` only** (upgrade v1 manifests with `hya-migration run`). Unknown YAML fields are rejected (`deny_unknown_fields`), so typos fail at verify/pack time.
 
-## 6. Replaceability example: `example/mini-agents`
+| Top-level key | Purpose |
+| --- | --- |
+| `kind` | Required. Always `Bundle`. |
+| `schema_version` | Required. Must be `2`. |
+| `identity` | Required `{ id: "<publisher>/<name>", version: "<semver>", publisher: "<name>" }`. |
+| `version_ref` | Optional legacy field. Resolves `0.0.0` to the host release version during local preparation. Publish registry bundles with an independent SemVer `identity.version` and omit `version_ref`. |
+| `namespace` | Optional tool/schema prefix (defaults to `<name>`; cannot be `mcp`, `harness`, `builtin`, or `plugin`). |
+| `overrides` | Optional bundle ID whose primitives this bundle overrides (e.g. `overrides: hya/bare`). Reserved kernel tools `todo` and `rewrite` can never be overridden. |
+| `requires` | Optional list of prerequisite `<publisher>/<name>` bundle IDs that must be enabled alongside this bundle. |
+| `default_agent` | Optional ID of a non-private `role: main` agent in this bundle that becomes the default primary agent when enabled. |
+| `tool_plane` | Optional (`internal_public` default, or `full`). `full` is granted only to bundles with verified `official` Sigstore provenance. |
+| `runtime` | Optional runtime declaration `{ kind: static \| js \| native, mode?, entry?, command?, timeout_ms?, abi_version?, crate_dir?, library?, capabilities? }`. |
+| `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` run in an isolated `0o700` copy with bounded output capture during `verify` and `install` (only *after* confirmation unless `-y` is passed). |
+| `resources` | Optional `{ tools: [...], skills: [...], commands: [...], mcp: [...], hooks: [...] }` (`{ id, path, aliases?, overrides? }`). See **[Descriptor Schemas](hyabundle-spec.md#4-standardized-descriptor-file-schemas)**. |
+| `assets` | Optional list of runtime data files (`[{ id, path }]`), including JSON schemas, TUI sources, Workflow sources (`workflows/<id>.hya.md`), and channel templates (`channels/<id>.yaml`). *(Legacy top-level `workflow:` and `channels:` keys are rejected.)* |
+| `agents` | Optional list of standalone Markdown agent references (`{ path: "agents/<id>.md" }`) or inline Agent definitions (`id`, `role: main \| subagent`, `description?`, `prompt?`, `model_policy?`, `resource_view?`, `advertise?`, `handoff?: model \| deterministic`, `private?`, `can_spawn?`, `hook_refs?`). |
+| `schemas` | Optional custom URI schemes (`[{ scheme, tool, writable? }]`) routed through `read`/`write` (native bundles may also register `UriSchemaHandler`). |
+| `apis` | Optional custom HTTP/gRPC endpoints mounted on `hya.v2.BundleApi` and served by a `js` `process` runtime or a native `NativeBundleApiHandler`. |
+| `permission_modes` | Optional custom session permission modes (`[{ id, title, description? }]`) backed by `permission.approve`. |
+| `cli` | Optional `hya` CLI subcommands contributed by this bundle (`driver:` or `api:` routes). |
+| `tui` | Optional `{ api_version: 2, entry, sdk: "2.1.0", permissions: [...] }` (may be combined with `runtime.kind: native`). |
 
-[`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) is a
-minimal multi-agent bundle. It replaces `hya/multi-agent`'s `task` tool and
-child session, and it shows that a first-party bundle has no private path into
-the core: the example is built only against `hya-runtime-abi` (plus
-`async-trait`, `serde`, and `serde_json`) and `@hya/tui-sdk`, it is installed
-as an ordinary package, and it runs when selected in place of `hya/multi-agent`. The `T2.61` Track P scenario
-(`crates/hya-e2e/tests/it/p06_bundle_lifecycle_and_runtime.rs`) runs this end
-to end.
+### 1.6 User-owned bundle configuration (`config.toml`)
 
-### Usage
+Never embed API keys or secrets inside a bundle (`hya bundle verify --strict` scans for secrets). Users configure an installed bundle in:
 
-Install the package for your host ABI from the official registry, then start Hya
-with only the example selected.
+- **User scope:** `~/.config/hya/bundles/<namespace>/<name>.toml` (or `<HYA_HOME>/config/bundles/...`)
+- **Project scope (`--scope project`):** `<project-root>/.hya/bundles/<dir>/config.toml`
+
+Hya injects `HYA_BUNDLE_CONFIG_FILE` and `HYA_BUNDLE_CONFIG_DIR` (and expands `${BUNDLE_CONFIG_FILE}` in argv/MCP descriptors), and native bundles read their config through `HostCatalogReader::bundle_config`.
+
+### 1.7 Tool plane, packaging & activation invariants
+
+- **Origin-derived tool plane:** `tool_plane: full` is granted only to bundles with verified `official` provenance. All other user and project bundles run in `internal_public` (Hya's built-in public tools plus their own bundle's `resources.{tools,skills,mcp}`, plus tools whose descriptor sets `view.inject`).
+- **Pre-prepared `.hyabundle` closure:** `hya bundle pack` pre-emits `.hya-prepared.json` inside the deterministic 7z archive alongside the declared file closure. Undeclared directory files are ignored on pack; unreferenced archive files are rejected on load.
+- **Self-contained JS entrypoints:** Managed JS entrypoints must be self-contained single files; activation never reads undeclared relative helpers from the authoring tree.
+- **Sidecar hooks & JSON-RPC wire:** Agent `hook_refs` select bundle-local hook resources only (`event`, `tool.execute.before`, `tool.execute.after`). Sidecars speak newline-delimited JSON-RPC 2.0 on plugin protocol version 1.
+
+### 1.8 Replaceability example: `example/mini-agents`
+
+[`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents) is a minimal multi-agent bundle built only against `hya-runtime-abi` (plus `async-trait`, `serde`, `serde_json`) and `@hya/tui-sdk`. It replaces `hya/multi-agent`'s `task` tool and child session with zero private core hooks:
 
 ```sh
 hya bundle install example/mini-agents -y
 hya --bundles example/mini-agents
 ```
 
-In the session the model is offered the standard tools plus `task`. A
-call such as `task({"description": "summarize README", "prompt": "Summarize README.md"})`
-creates a child session of the calling session, runs the prompt there as one
-turn of `hya-bare`, and returns when that turn ends. The TUI shows the call as
-a card with a header line and the child's live transcript.
-
-### Interface
-
 | Part | Contract |
 | --- | --- |
-| Manifest | `identity: {id: example/mini-agents, version: 0.0.0, publisher: example}`, `runtime: {kind: native, abi_version: 2, crate_dir: native, capabilities: [tools]}`, `resources.tools: [{id: task, path: tools/task.json}]`, `tui: {api_version: 2, entry: tui/main.ts, permissions: [tui.render, tui.transcript.read, tui.transcript.embed]}`. No service, hook, state, or `requires:`. |
-| Tool `task` input | `{description: string, prompt: string, agent?: string}`; `agent` defaults to `hya-bare`. Permission action `task`, resource the agent id. |
-| Tool `task` behaviour | `catalog_reader().authorize_agent_run(session, caller, agent)` (the caller is the calling session's agent), then `turn_runner().spawn_session_and_run(TurnSpawnRequest { parent: Some(session), agent, title: Some(description), prompt, .. }, cancel)`. |
-| Tool `task` output | `{child_session_id: string, output_text: string, error: string \| null}`: the child session, its final visible text, and the turn's error, if any. |
-| TUI | `registerToolRenderer({id: "mini-task", tools: ["task"]})` renders the header `<agent> · <description>` and `{type: "transcript", sessionId: output.child_session_id}`. |
-
-Unlike `hya/multi-agent`, the example has no supervisor, mail, batches,
-archive, or background members: the call blocks until the child's turn ends.
-Because Code Mode's `agent({ agent, prompt, title? })` routes through the core
-`agent.run` capability (gated by any registered `ToolPermission::Task` tool
-such as `task`), Code Mode scripts calling `agent({ agent: "hya-bare", prompt: "..." })`
-work identically with `example/mini-agents` installed under `hya --bare` as
-they do with `hya/multi-agent`.
+| Manifest | `identity: {id: example/mini-agents, ...}`, `runtime: {kind: native, abi_version: 2, crate_dir: native, capabilities: [tools]}`, `resources.tools: [{id: task, path: tools/task.json}]`, `tui: {api_version: 2, entry: tui/main.ts, permissions: [tui.render, tui.transcript.read, tui.transcript.embed]}`. |
+| Tool `task` | Input `{description, prompt, agent?}` (`agent` defaults to `hya-bare`), authorizes via `catalog_reader().authorize_agent_run(...)`, runs `turn_runner().spawn_session_and_run(...)`, and returns `{child_session_id, output_text, error}`. |
+| TUI | `registerToolRenderer({id: "mini-task", tools: ["task"]})` renders `<agent> · <description>` and `{type: "transcript", sessionId: output.child_session_id}`. |
 
 ---
 
-## 7. Publishing an independently versioned bundle
+## 2. Verifying & Packaging a Bundle
 
-Develop the bundle in its own repository. Set `identity.version` to the
-bundle's SemVer release and omit `version_ref`. Native authors build against
-the source SDK that matches the host ABI. The official bundles and examples
-are maintained in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles).
+You only need the `hya` binary to validate and package a bundle—no Hya Rust source tree or `xtask` is required:
 
 ```sh
-hya bundle verify --strict ./weather
-hya bundle pack ./weather acme-weather.hyabundle
-hya bundle install ./acme-weather.hyabundle
-hya --bundles acme/weather
+# 1. Strict static validation, secret scan, self-check, and optional JS JSON-RPC smoke test
+hya bundle verify --strict --protocol-smoke ./my-bundle
+
+# 2. Pack into a deterministic public .hyabundle archive
+hya bundle pack ./my-bundle ./acme-my-bundle-1.0.0.hyabundle
+
+# 3. Verify the packed archive itself (checks closure, native ELF/Mach-O headers, and ABI metadata)
+hya bundle verify --strict ./acme-my-bundle-1.0.0.hyabundle
+hya bundle info ./acme-my-bundle-1.0.0.hyabundle
 ```
 
-Publish the archive and register its SHA-256, byte count, and download URL.
-For a native archive, declare the target triple, ABI version, and full ABI
-digest. A community registry can serve the documents and assets from a
-static HTTPS origin.
+- **Recommended archive filenames:**
+  - Portable (Static / JS / TUI): `<publisher>-<name>-<version>.hyabundle`
+  - Native (`runtime.kind: native`): `<publisher>-<name>-<version>-<target-triple>.hyabundle`
+- **Native ABI metadata:** When `runtime.library` is present, `hya bundle pack` validates the ELF64 / Mach-O binary header for the declared target and writes `runtime.native_artifact` (`target`, `abi_version`, `abi_digest`, `rustc`, `library_sha256`) into `.hya-prepared.json`. Always pack native bundles with a `hya` binary whose `hya abi info --json` matches the library's compiled ABI.
+
+---
+
+## 3. Installing & Managing Bundles
+
+### 3.1 Installing from registries (recommended)
+
+The built-in `official` registry (`chrono-foundry/hya-registry`) is enabled automatically alongside any community registries you add.
 
 ```sh
+# Discover bundles in configured registries
+hya bundle search --remote ""
+hya bundle search --remote plan
+hya bundle info --registry official hya/workflow
+
+# Install an official distribution profile (default = all 21 official bundles, minimal, providers, tui)
+hya bundle install --profile default -y
+hya bundle install --profile minimal -y
+
+# Install a specific bundle (latest compatible release or exact SemVer pin) and its `requires:` closure
+hya bundle install hya/hashline -y
+hya bundle install acme/weather@1.0.0 --registry acme -y
+
+# Require verified official Sigstore provenance across the entire dependency closure
+hya bundle install --profile default --require-official -y
+```
+
+### 3.2 Installing local `.hyabundle` files & Project scope
+
+```sh
+# Install into user scope (default: ~/.local/share/hya/bundles/registry.sqlite3)
+hya bundle install -y ./acme-weather-1.0.0.hyabundle
+
+# Install an official archive offline with its detached Sigstore proof
+hya bundle install --sigstore hya-plan.hyabundle.sigstore.json ./hya-plan.hyabundle
+
+# Install into the current project's ./.hya/bundles/ directory
+hya bundle install --scope project -y ./acme-review-pack-1.0.0.hyabundle
+
+# Replace an existing bundle occupying the same namespace or allow a downgrade
+hya bundle install --overwrite -y ./acme-weather-1.0.0.hyabundle
+```
+
+> **Project scope & checkout trust:** Project bundles in `<root>/.hya/bundles/` load only for registered Projects whose checkout trust is set to `all` in `permissions.toml`, always run in the `internal_public` tool plane, and shadow user-scope bundles by ID or namespace.
+
+### 3.3 Installing native bundles from source or Git
+
+When a registry release publishes a pinned `source` recipe (and no prebuilt archive matches your host target/ABI), or when installing directly from a Git repository:
+
+```sh
+# Build from a registry release's pinned source recipe
+hya bundle install example/native@1.2.3 --from-source --auto-toolchain
+
+# Build and install directly from a Git URL (HTTPS or file://)
+hya bundle install "git:https://github.com/acme/hya-weather.git#v1.0.0" --auto-toolchain
+hya bundle install "git:file://$PWD/my-bundle?subdir=bundles/native#v1.2.3" -y
+```
+
+Before running Cargo, Hya prints the resolved Git commit, required `rustc -V`, and ABI SDK source and asks for confirmation (skip with `-y`). Set `HYA_ABI_SDK_DIR` (extracted SDK directory) or `HYA_ABI_SDK_ARCHIVE` (local `.tar.gz` or `file://` URL) to supply the ABI SDK offline. Source builds install at `local` trust.
+
+### 3.4 Air-gapped / offline mirrors
+
+Export a self-contained static mirror (archives, manifests, ABI snapshots, and detached Sigstore proofs) on a connected host and install from it offline:
+
+```sh
+# On a connected machine (omit --abi-digest to use the current host's ABI)
+hya bundle mirror --profile default --target x86_64-unknown-linux-gnu --out ./hya-mirror
+
+# On the air-gapped machine
+hya bundle install --profile default --registry "file://$PWD/hya-mirror" -y
+```
+
+### 3.5 Importing Claude Code plugins (`--claude`)
+
+Convert and install a local Claude Code plugin folder (`plugin.json` or `.claude-plugin/plugin.json`) or marketplace entry directly as a native Hya bundle:
+
+```sh
+hya bundle install --claude ./my-claude-plugin
+hya bundle install --claude './marketplace#code-review'
+hya bundle install --scope project --claude ./my-claude-plugin
+```
+
+Hya maps `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and command hooks (`PreToolUse` → `tool.execute.before`, `PostToolUse` → `tool.execute.after`, `PreCompact` → `compaction.before`, `SessionStart`/`SessionEnd`, `SubagentStart` → `hya/multi-agent:spawn`). Unsupported Claude hook events fail import explicitly.
+
+### 3.6 Managing, upgrading & selecting installed bundles
+
+```sh
+hya bundle list [--scope all|builtin|user|project] [--json]
+hya bundle enable acme/weather
+hya bundle disable acme/weather
+hya bundle refresh                         # Hot-reload edited project bundles & TOML configs
+hya bundle upgrade --all -y                # Upgrade all installed user bundles
+hya bundle upgrade acme/weather -y
+hya bundle remove acme/weather [-y]        # Add --scope project for project bundles
+
+# Manage configured registries (~/.config/hya/bundle-registries.json)
+hya bundle registry list --json
 hya bundle registry add acme https://packages.example.org/hya
-hya bundle install --registry acme acme/weather@1.0.0
+hya bundle registry refresh acme
+hya bundle registry remove acme
+
+# Per-run selection without changing config.toml
+hya --bare                                 # Core 8-tool runtime with zero bundles
+hya --bundles workflow,tui,provider-openai # Select specific bundles/presets + prerequisites
+hya --bundles full,-network                # Full set minus specific bundles
 ```
 
-See the [registry protocol](registry-protocol.md) for the document schemas,
-signatures, and profile installation commands.
+> **Activating native / provider changes:** Static, JS, and TUI changes refresh live via `hya bundle refresh` (or `/reload-bundles`). After installing, upgrading, or toggling a **native library** or **provider bundle**, run `hya server restart` so the daemon reloads the dynamic libraries and provider catalog.
+
+---
+
+## 4. Publishing a Bundle
+
+Bundles are versioned and distributed independently of Hya's release schedule. You can distribute a `.hyabundle` file directly (GitHub Release attachment, internal artifact store) or host a **Static Registry** on any static HTTPS origin (GitHub Pages, S3/R2, raw GitHub repo, or internal HTTPS server).
+
+### 4.1 Prepare release metadata
+
+1. Set an independent SemVer `identity.version` in `bundle.yaml` (omit `version_ref`).
+2. Verify and pack every target artifact:
+   ```sh
+   hya bundle verify --strict --protocol-smoke ./weather
+   hya bundle pack ./weather dist/acme-weather-1.0.0.hyabundle
+   ```
+3. Record each archive's exact SHA-256 digest and byte size (and for native bundles, your host ABI metadata):
+   ```sh
+   shasum -a 256 dist/acme-weather-1.0.0.hyabundle
+   wc -c dist/acme-weather-1.0.0.hyabundle
+   hya abi info --json
+   ```
+
+### 4.2 Publish to a static HTTPS registry
+
+A static registry serves plain JSON files and `.hyabundle` archives under one HTTPS root (relative URLs keep the registry relocatable and mirror-friendly):
+
+```text
+https://packages.example.org/hya/
+├── .well-known/
+│   └── hya-registry.json                # Discovery (protocol_version: 1)
+├── v1/
+│   ├── index.json                       # Catalog index (ETag-cacheable)
+│   ├── bundles/
+│   │   └── acme/
+│   │       └── weather.json             # BundleManifest with releases & artifacts
+│   ├── profiles/
+│   │   └── starter.json                 # Optional curated bundle profile
+│   ├── abi/
+│   │   └── <64-hex-abi-digest>.json     # Optional AbiSnapshot (for native --from-source)
+│   └── advisories.json                  # Optional yanked-artifact feed
+└── artifacts/
+    └── acme/weather/1.0.0/
+        └── acme-weather-1.0.0.hyabundle
+```
+
+#### Example `/.well-known/hya-registry.json`
+
+```json
+{
+  "protocol_version": 1,
+  "name": "acme",
+  "display_name": "Acme Hya Bundles",
+  "index_url": "v1/index.json",
+  "bundle_url_template": "v1/bundles/{publisher}/{name}.json",
+  "profile_url_template": "v1/profiles/{name}.json",
+  "abi_url_template": "v1/abi/{abi_digest}.json",
+  "advisories_url": "v1/advisories.json"
+}
+```
+
+#### Example `/v1/index.json`
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-11-30T12:00:00Z",
+  "profiles": ["starter"],
+  "bundles": [
+    {
+      "id": "acme/weather",
+      "publisher": "acme",
+      "name": "weather",
+      "summary": "Local weather lookup tool and forecast agent.",
+      "runtime_kind": "js",
+      "has_tui": false,
+      "trust_tier": "local",
+      "capabilities": ["tools"],
+      "latest_version": "1.0.0",
+      "tags": ["weather", "tools"],
+      "supported_targets": ["any"],
+      "supports_source_build": false
+    }
+  ]
+}
+```
+
+#### Example `/v1/bundles/acme/weather.json`
+
+Use `"target": "any"` for portable bundles (static, JS, standalone TUI). For native bundles, publish one artifact per supported Rust target triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`) with `abi_version: 2` and the full 64-hex `abi_digest` from `hya abi info --json`, plus an optional `source` recipe for `--from-source` fallback:
+
+```json
+{
+  "schema_version": 1,
+  "id": "acme/weather",
+  "publisher": "acme",
+  "trust_tier": "local",
+  "homepage": "https://github.com/acme/hya-weather",
+  "versions": [
+    {
+      "version": "1.0.0",
+      "published_at": "2026-11-30T12:00:00Z",
+      "hya_version_req": ">=0.53.0",
+      "requires": [],
+      "runtime_kind": "js",
+      "artifacts": [
+        {
+          "target": "any",
+          "filename": "acme-weather-1.0.0.hyabundle",
+          "download_url": "artifacts/acme/weather/1.0.0/acme-weather-1.0.0.hyabundle",
+          "sha256": "<64-char-lowercase-sha256>",
+          "size_bytes": 4096
+        }
+      ]
+    }
+  ]
+}
+```
+
+> **Prerequisite parity:** Every `requires` entry declared inside the `.hyabundle` manifest must also appear in the registry release's `requires` array so clients can resolve and verify the complete closure before installing.
+
+### 4.3 Trust tiers, Sigstore signing & official bundles
+
+- **Trust tiers:** Installed trust is determined strictly by cryptographic verification, never by the registry manifest's `trust_tier` string:
+  - `official` — verified offline against Hya's pinned Sigstore trust root and official GitHub Actions OIDC release policy (`chrono-foundry/hya-bundles` + `chrono-foundry/hya-registry`). Eligible for `tool_plane: full`.
+  - `verified` — reserved for downstream verification policies (`internal_public` tool plane).
+  - `local` — community/unsigned archives, local builds, and `--scope project` bundles (`internal_public` tool plane).
+- **HTTPS safety:** HTTPS registries cannot downgrade resolved artifact, SDK, or advisory URLs to non-HTTPS endpoints.
+- **Official bundles:** First-party bundles and developer examples are maintained and signed via GitHub Actions OIDC (`cosign sign-blob --new-bundle-format`) in [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) and published to [chrono-foundry/hya-registry](https://github.com/chrono-foundry/hya-registry).
+
+### 4.4 Test your published registry end to end
+
+You can verify your static directory locally via `file://` before deploying to HTTPS:
+
+```sh
+# Test against a local directory build of the registry
+hya bundle search --remote --registry "file://$PWD/registry-out" ""
+hya bundle install --registry "file://$PWD/registry-out" acme/weather@1.0.0 -y
+
+# Once deployed to HTTPS, register and install
+hya bundle registry add acme https://packages.example.org/hya
+hya bundle registry refresh acme
+hya bundle install --registry acme acme/weather@1.0.0 -y
+```
+
+See the **[Open Static Registry Protocol v1](registry-protocol.md)** for the complete JSON schemas for `Discovery`, `Index`, `BundleManifest`, `Profile`, `AbiSnapshot`, `Advisories`, and Sigstore X.509 policy checks.
