@@ -202,8 +202,12 @@ impl Agent {
             cursor: request.cursor.unwrap_or_default(),
             limit: 100,
         };
+        let cwd = match request.cwd {
+            Some(cwd) => Some(tokio::fs::canonicalize(&cwd).await.unwrap_or(cwd)),
+            None => None,
+        };
         // Sessions of the cwd's Project; an unknown directory has none.
-        let response = match &request.cwd {
+        let response = match &cwd {
             Some(cwd) => match sdk
                 .resolve_project(&cwd.to_string_lossy())
                 .await
@@ -223,10 +227,7 @@ impl Agent {
                 s.parent.is_empty()
                     && !s.ephemeral
                     && !s.temp_chat
-                    && request
-                        .cwd
-                        .as_ref()
-                        .is_none_or(|cwd| Path::new(&s.workdir) == cwd)
+                    && cwd.as_ref().is_none_or(|cwd| Path::new(&s.workdir) == cwd)
             })
             .map(|s| {
                 acp::SessionInfo::new(s.id, s.workdir)
