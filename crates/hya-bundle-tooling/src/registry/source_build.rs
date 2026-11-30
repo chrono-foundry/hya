@@ -9,12 +9,14 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
+use hya_app::bundle_registry::load_bundle_trusted_root;
 use hya_bundle::BundleSource;
+use hya_bundle_trust::{OfficialPolicy, verify_artifact_bundle};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, digest};
+use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, client::hya_cache_dir, digest};
 
 const CRATES: [&str; 4] = ["hya-proto", "hya-provider", "hya-runtime-abi", "hya-tool"];
 
@@ -129,13 +131,8 @@ pub async fn build(
             "fetched Git commit does not match the pinned recipe"
         );
     }
-    let summary = format!(
-        "Build {}@{} for {} with {} (Cargo may execute build scripts).\n",
-        recipe.git_url,
-        commit.trim(),
-        target.target,
-        options.rustc
-    );
+    let sdk_source = SdkSource::resolve(recipe, registries, options).await?;
+    let summary = build_summary(recipe, commit.trim(), options, &sdk_source.origin());
     if options.yes {
         eprint!("{summary}");
     } else {
@@ -146,12 +143,7 @@ pub async fn build(
         crate::cli::install::confirm(&summary, "build", false)?;
     }
 
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .context("set XDG_CACHE_HOME or HOME to locate the native build cache")?
-        .join("hya");
+    let cache = hya_cache_dir()?;
     let toolchain = options
         .rustc
         .split_whitespace()
@@ -194,17 +186,19 @@ pub async fn build(
         actual_version.trim()
     );
 
-    let mut sdk = sdk_path(recipe, registries, options, &cache).await?;
+    let sdk = sdk_source.acquire(options, &cache, checkout.path()).await?;
     let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
-    if fs::read(sdk.join("Cargo.lock")).ok().as_ref() != Some(&sdk_lock) {
-        let copy = checkout.path().join("sdk");
+    let sdk = if fs::read(sdk.join("Cargo.lock")).ok().as_ref() == Some(&sdk_lock) {
+        sdk
+    } else {
+        let copy = checkout.path().join("sdk-copy");
         checked(
             Command::new("cp").arg("-R").arg(&sdk).arg(&copy),
             "copy SDK into the build directory",
         )?;
         fs::write(copy.join("Cargo.lock"), &sdk_lock)?;
-        sdk = copy.canonicalize()?;
-    }
+        copy.canonicalize()?
+    };
 
     git(&[
         "-c",
@@ -534,49 +528,55 @@ fn validate_sdk(path: &Path, options: &BuildOptions<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn sdk_path(
+fn build_summary(
     recipe: &RegistrySourceRecipe,
-    registries: &[RegistryClient],
+    commit: &str,
     options: &BuildOptions<'_>,
-    cache: &Path,
-) -> anyhow::Result<PathBuf> {
-    let parent = cache.join("abi-sdk");
-    let cached = parent.join(&options.target.abi_digest);
-    let override_dir = options
-        .abi_sdk_override
-        .clone()
-        .or_else(|| std::env::var_os("HYA_ABI_SDK_DIR").map(PathBuf::from));
-    if let Some(path) = override_dir {
-        let path = path.canonicalize()?;
-        validate_sdk(&path, options)?;
-        return Ok(path);
-    }
-    fs::create_dir_all(&parent)?;
-    let cache_lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(parent.join(format!(".{}.lock", options.target.abi_digest)))?;
-    cache_lock
-        .try_lock()
-        .context("another process is caching this ABI SDK")?;
-    if cached.is_dir() && validate_sdk(&cached, options).is_ok() {
-        return Ok(cached.canonicalize()?);
-    }
-    let (bytes, lock_sha) = if let Some(archive) = std::env::var_os("HYA_ABI_SDK_ARCHIVE") {
-        let path = if let Some(url) = archive
-            .to_str()
-            .filter(|value| value.starts_with("file://"))
+    sdk_origin: &str,
+) -> String {
+    format!(
+        "Build {}@{commit} for {} (Cargo may execute build scripts).\n  Required rustc -V: {}\n  ABI SDK: {sdk_origin}\n",
+        recipe.git_url, options.target.target, options.rustc
+    )
+}
+
+enum SdkSource<'a> {
+    Directory(PathBuf),
+    Archive(PathBuf),
+    Registry {
+        registry: &'a RegistryClient,
+        url: Url,
+        archive_sha: Option<[u8; 32]>,
+        lock_sha: Option<[u8; 32]>,
+    },
+}
+
+impl<'a> SdkSource<'a> {
+    async fn resolve(
+        recipe: &RegistrySourceRecipe,
+        registries: &'a [RegistryClient],
+        options: &BuildOptions<'_>,
+    ) -> anyhow::Result<Self> {
+        if let Some(path) = options
+            .abi_sdk_override
+            .clone()
+            .or_else(|| std::env::var_os("HYA_ABI_SDK_DIR").map(PathBuf::from))
         {
-            Url::parse(url)?
-                .to_file_path()
-                .map_err(|()| anyhow::anyhow!("invalid SDK file URL"))?
-        } else {
-            PathBuf::from(archive)
-        };
-        (fs::read(path)?, None)
-    } else {
-        let mut download = None;
+            return Ok(Self::Directory(path.canonicalize()?));
+        }
+        if let Some(archive) = std::env::var_os("HYA_ABI_SDK_ARCHIVE") {
+            let path = if let Some(url) = archive
+                .to_str()
+                .filter(|value| value.starts_with("file://"))
+            {
+                Url::parse(url)?
+                    .to_file_path()
+                    .map_err(|()| anyhow::anyhow!("invalid SDK file URL"))?
+            } else {
+                PathBuf::from(archive)
+            };
+            return Ok(Self::Archive(path.canonicalize()?));
+        }
         for registry in registries {
             let snapshot = registry.abi_snapshot(&options.target.abi_digest).await?;
             if let Some(url) = snapshot
@@ -584,35 +584,132 @@ async fn sdk_path(
                 .and_then(|item| item.abi_sdk_url.as_deref())
                 .or(recipe.compatible_abi_sdk.as_deref())
             {
-                let url = registry.url(url)?;
-                let bytes = registry
-                    .bytes(&url, 128 * 1024 * 1024)
-                    .await?
-                    .with_context(|| format!("ABI SDK missing at {url}"))?;
-                download = Some((bytes, snapshot.and_then(|item| item.cargo_lock_sha256)));
-                break;
+                return Ok(Self::Registry {
+                    registry,
+                    url: registry.url(url)?,
+                    archive_sha: snapshot
+                        .as_ref()
+                        .and_then(|item| item.abi_sdk_sha256.as_deref())
+                        .map(digest)
+                        .transpose()?,
+                    lock_sha: snapshot
+                        .as_ref()
+                        .and_then(|item| item.cargo_lock_sha256.as_deref())
+                        .map(digest)
+                        .transpose()?,
+                });
             }
         }
-        download.context(
-            "no ABI SDK published for this host; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE",
-        )?
-    };
-    let staging = tempfile::tempdir_in(&parent)?;
-    extract_sdk(&bytes, staging.path())?;
-    validate_sdk(staging.path(), options)?;
-    let lock = fs::read(staging.path().join("Cargo.lock.abi"))?;
-    if let Some(sha) = lock_sha {
-        ensure!(
-            Sha256::digest(&lock)[..] == digest(&sha)?,
-            "ABI SDK lockfile checksum mismatch"
-        );
+        anyhow::bail!(
+            "no ABI SDK published for this host; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE"
+        )
     }
-    fs::write(staging.path().join("Cargo.lock"), lock)?;
-    if cached.is_dir() {
-        fs::remove_dir_all(&cached).context("remove invalid cached ABI SDK")?;
+
+    fn origin(&self) -> String {
+        match self {
+            Self::Directory(path) | Self::Archive(path) => path.display().to_string(),
+            Self::Registry { url, .. } => url.to_string(),
+        }
     }
-    fs::rename(staging.path(), &cached).context("cache extracted ABI SDK")?;
-    Ok(cached.canonicalize()?)
+
+    async fn acquire(
+        self,
+        options: &BuildOptions<'_>,
+        cache: &Path,
+        checkout: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        let sdk = checkout.join("sdk");
+        match self {
+            Self::Directory(path) => {
+                validate_sdk(&path, options)?;
+                return Ok(path);
+            }
+            Self::Archive(path) => {
+                fs::create_dir(&sdk)?;
+                extract_sdk(&fs::read(path)?, &sdk)?;
+                validate_sdk(&sdk, options)?;
+            }
+            Self::Registry {
+                registry,
+                url,
+                archive_sha,
+                lock_sha,
+            } => {
+                let parent = sdk_cache_dir(cache, &options.target.abi_digest, registry, &url);
+                fs::create_dir_all(&parent)?;
+                let cached = parent.join("archive.tar.gz");
+                let (bytes, downloaded) = match fs::read(&cached) {
+                    Ok(bytes) => (bytes, false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                        registry
+                            .bytes(&url, 128 * 1024 * 1024)
+                            .await?
+                            .with_context(|| format!("ABI SDK missing at {url}"))?,
+                        true,
+                    ),
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("read {}", cached.display()));
+                    }
+                };
+                let sha = check_sdk_digest(&bytes, archive_sha, "archive")?;
+                if registry.is_official()
+                    && registry.is_https()
+                    && archive_sha.is_none()
+                    && lock_sha.is_none()
+                {
+                    let proof_url = super::client::sigstore_sidecar(&url);
+                    let proof = registry
+                        .bytes(&proof_url, 8 * 1024 * 1024)
+                        .await?
+                        .with_context(|| {
+                            format!(
+                                "official ABI SDK requires a checksum or signature at {proof_url}"
+                            )
+                        })?;
+                    verify_artifact_bundle(
+                        sha,
+                        std::str::from_utf8(&proof)?,
+                        &load_bundle_trusted_root()?,
+                        &OfficialPolicy::new(
+                            ["https://github.com/chrono-foundry/hya"],
+                            "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
+                        ),
+                    )?;
+                }
+                fs::create_dir(&sdk)?;
+                extract_sdk(&bytes, &sdk)?;
+                validate_sdk(&sdk, options)?;
+                check_sdk_digest(&fs::read(sdk.join("Cargo.lock.abi"))?, lock_sha, "lockfile")?;
+                if downloaded {
+                    use std::io::Write as _;
+                    let mut file = tempfile::NamedTempFile::new_in(&parent)?;
+                    file.write_all(&bytes)?;
+                    file.persist(&cached)?;
+                }
+            }
+        }
+        fs::copy(sdk.join("Cargo.lock.abi"), sdk.join("Cargo.lock"))?;
+        Ok(sdk.canonicalize()?)
+    }
+}
+
+fn sdk_cache_dir(cache: &Path, abi: &str, registry: &RegistryClient, url: &Url) -> PathBuf {
+    let origin = format!("{}\n{}\n{url}", registry.name(), registry.root());
+    let origin_sha = hex::encode(Sha256::digest(origin));
+    cache.join("abi-sdk").join(abi).join(&origin_sha[..32])
+}
+
+fn check_sdk_digest(
+    bytes: &[u8],
+    expected: Option<[u8; 32]>,
+    name: &str,
+) -> anyhow::Result<[u8; 32]> {
+    let actual = Sha256::digest(bytes).into();
+    ensure!(
+        expected.is_none_or(|expected| actual == expected),
+        "ABI SDK {name} checksum mismatch"
+    );
+    Ok(actual)
 }
 
 fn extract_sdk(bytes: &[u8], to: &Path) -> anyhow::Result<()> {
@@ -708,5 +805,61 @@ impl super::SelectedBundle {
             self.version.version
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::RegistryEntry;
+
+    #[test]
+    fn sdk_origin_is_shown_and_partitions_the_cache() {
+        let registry = |name: &str, url: &str| {
+            RegistryClient::new(RegistryEntry {
+                name: name.into(),
+                url: url.into(),
+            })
+            .unwrap()
+        };
+        let official = registry("official", "https://example.org/official");
+        let community = registry("community", "https://example.org/community");
+        let url = Url::parse("https://example.org/abi-sdk.tar.gz").unwrap();
+        let target = ArtifactTarget::current().unwrap();
+        let cache = Path::new("cache");
+        assert_ne!(
+            sdk_cache_dir(cache, &target.abi_digest, &official, &url),
+            sdk_cache_dir(cache, &target.abi_digest, &community, &url)
+        );
+        let recipe = git_recipe(
+            "git:https://example.org/source.git#main",
+            target.abi_version,
+        )
+        .unwrap();
+        let options = BuildOptions {
+            target: &target,
+            rustc: "rustc 1.99.0",
+            yes: false,
+            auto_toolchain: false,
+            abi_sdk_override: None,
+        };
+        let prompt = build_summary(&recipe, "exact-commit", &options, url.as_str());
+        for text in [url.as_str(), "source.git@exact-commit", options.rustc] {
+            assert!(prompt.contains(text), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn sdk_checksums_reject_wrong_bytes() {
+        for name in ["archive", "lockfile"] {
+            let expected = Sha256::digest(b"published").into();
+            assert!(check_sdk_digest(b"published", Some(expected), name).is_ok());
+            let error = check_sdk_digest(b"different", Some(expected), name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("ABI SDK {name} checksum mismatch"))
+            );
+        }
     }
 }

@@ -100,6 +100,10 @@ impl RegistryClient {
         self.name == "official"
     }
 
+    pub(super) fn root(&self) -> &Url {
+        &self.root
+    }
+
     pub(super) fn is_https(&self) -> bool {
         self.root.scheme() == "https"
     }
@@ -353,8 +357,7 @@ impl RegistryClient {
                     .as_deref()
                     .unwrap_or("v1/advisories.json");
                 let url = self.url(path)?;
-                let mut signature_url = url.clone();
-                signature_url.set_path(&format!("{}.sigstore.json", url.path()));
+                let signature_url = sigstore_sidecar(&url);
                 let Some(bytes) = self.bytes(&url, METADATA_LIMIT).await? else {
                     anyhow::ensure!(
                         discovery.advisories_url.is_none(),
@@ -561,6 +564,12 @@ fn check_freshness(
         "signed advisories are in the future: {generated_at}"
     );
     Ok(())
+}
+
+pub(super) fn sigstore_sidecar(url: &Url) -> Url {
+    let mut sidecar = url.clone();
+    sidecar.set_path(&format!("{}.sigstore.json", url.path()));
+    sidecar
 }
 
 pub(super) fn default_discovery(name: String) -> RegistryDiscovery {

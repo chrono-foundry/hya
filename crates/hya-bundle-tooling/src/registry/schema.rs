@@ -202,6 +202,9 @@ pub struct RegistryAbiSnapshot {
     /// Abi sdk url.
     pub abi_sdk_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// SHA-256 of the exact ABI SDK archive.
+    pub abi_sdk_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     /// Cargo lock sha256.
     pub cargo_lock_sha256: Option<String>,
 }

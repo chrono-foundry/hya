@@ -41,7 +41,9 @@ hya abi info --json
   registry enforce the same policy automatically. `-y` accepts prompts.
 - `install --from-source` permits a pinned source build when no prebuilt
   archive matches. `--auto-toolchain` permits installing the exact Rust
-  compiler through rustup. The resulting build has `local` trust.
+  compiler through rustup. The confirmation shows the exact Git commit,
+  required `rustc -V` output, and ABI SDK URL or local path before the SDK
+  is downloaded or extracted. The resulting build has `local` trust.
 - `upgrade ID` or `upgrade --all` selects newer compatible releases for
   installed user bundles. `hya update` checks installed native bundles when
   the host ABI changes and can synchronize matching archives. Both commands
@@ -144,8 +146,16 @@ Profile = { schema_version: 1, name: string, version: string,
 AbiSnapshot = { schema_version: 1, abi_version: u32, abi_digest: SHA256,
                 abi_id: string, target: string, rustc: string,
                 hya_versions: string[], abi_sdk_url?: string,
-                cargo_lock_sha256?: SHA256 }
+                abi_sdk_sha256?: SHA256, cargo_lock_sha256?: SHA256 }
 ```
+
+Hya checks `abi_sdk_sha256` against the downloaded archive and
+`cargo_lock_sha256` against its `Cargo.lock.abi` when those fields are
+published. HTTPS snapshots from the `official` registry must provide
+at least one checksum or a detached `<abi_sdk_url>.sigstore.json` proof
+from the official Hya release workflow. The archive cache lives under
+`$XDG_CACHE_HOME/hya/abi-sdk/<abi_digest>/<origin_sha256_prefix>/`.
+The origin key includes the registry name, registry root and SDK URL.
 
 ### Advisories
 
