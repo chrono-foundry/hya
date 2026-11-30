@@ -43,6 +43,7 @@ pub(super) struct Opened {
     pub(super) session: Arc<Session>,
     pub(super) modes: acp::SessionModeState,
     pub(super) options: Vec<acp::SessionConfigOption>,
+    pub(super) replay: Vec<acp::SessionUpdate>,
     commands: Vec<acp::AvailableCommand>,
     ready: oneshot::Sender<()>,
 }
@@ -104,6 +105,7 @@ impl Agent {
         cwd: &Path,
         servers: Vec<acp::McpServer>,
         existing: Option<&str>,
+        replay: bool,
         client: Editor,
         wants: Wants,
     ) -> Result<Opened> {
@@ -127,7 +129,9 @@ impl Agent {
         };
         let replace = existing.is_some();
         let opened = self
-            .attach(&sdk, &id, &canonical, servers, replace, client, wants)
+            .attach(
+                &sdk, &id, &canonical, servers, replace, replay, client, wants,
+            )
             .await;
         if opened.is_err() && !replace {
             let _ = sdk.delete_session(&id).await;
@@ -143,6 +147,7 @@ impl Agent {
         cwd: &Path,
         servers: Vec<acp::McpServer>,
         replace: bool,
+        replay: bool,
         client: Editor,
         wants: Wants,
     ) -> Result<Opened> {
@@ -157,6 +162,12 @@ impl Agent {
         let config = Config::read(sdk, &info).await?;
         let commands = commands(sdk, id).await?;
         let (modes, options) = (config.modes(), config.options());
+        let workdir = PathBuf::from(info.workdir);
+        let replay = if replay {
+            collect_replay(sdk, id, &workdir).await?
+        } else {
+            Vec::new()
+        };
         // All fallible reads precede the lease replacement.
         let has_peers = !servers.is_empty();
         let peers = if replace || has_peers {
@@ -177,7 +188,7 @@ impl Agent {
         };
         let stop = self.shutdown.child_token();
         let session = Arc::new(Session {
-            workdir: PathBuf::from(info.workdir),
+            workdir,
             sdk: sdk.clone(),
             id: id.to_owned(),
             active: Mutex::default(),
@@ -202,40 +213,10 @@ impl Agent {
             session,
             modes,
             options,
+            replay,
             commands,
             ready,
         })
-    }
-
-    /// Replay the session's transcript and plan to the editor.
-    pub(super) async fn replay(&self, session: &Session, client: &Editor) -> Result<()> {
-        let send = |update| {
-            client.send_notification(acp::SessionNotification::new(session.id.clone(), update))
-        };
-        let mut updates = updates::Updates::new(session.workdir.clone());
-        let mut page = pb::PageRequest {
-            cursor: String::new(),
-            limit: 500,
-        };
-        loop {
-            let response = session
-                .sdk
-                .list_messages_page(&session.id, &page)
-                .await
-                .map_err(api)?;
-            for message in &response.messages {
-                updates.message(message).into_iter().try_for_each(send)?;
-            }
-            match response.page {
-                Some(next) if next.has_more => page.cursor = next.next_cursor,
-                _ => break,
-            }
-        }
-        let todo = session.sdk.todo(&session.id).await.map_err(api)?;
-        if !todo.items.is_empty() {
-            send(updates::plan(&todo.items))?;
-        }
-        Ok(())
     }
 
     /// Fork a session at its head and open the fork for the editor.
@@ -265,6 +246,7 @@ impl Agent {
                 &cwd,
                 request.mcp_servers,
                 true,
+                false,
                 client,
                 wants,
             )
@@ -429,4 +411,29 @@ async fn commands(sdk: &Sdk, session: &str) -> Result<Vec<acp::AvailableCommand>
         }
     }
     Ok(commands)
+}
+
+/// Read the full transcript and plan before replacing the editor's MCP lease.
+async fn collect_replay(sdk: &Sdk, id: &str, workdir: &Path) -> Result<Vec<acp::SessionUpdate>> {
+    let mut updates = updates::Updates::new(workdir.to_path_buf());
+    let mut replay = Vec::new();
+    let mut page = pb::PageRequest {
+        cursor: String::new(),
+        limit: 500,
+    };
+    loop {
+        let response = sdk.list_messages_page(id, &page).await.map_err(api)?;
+        for message in &response.messages {
+            replay.extend(updates.message(message));
+        }
+        match response.page {
+            Some(next) if next.has_more => page.cursor = next.next_cursor,
+            _ => break,
+        }
+    }
+    let todo = sdk.todo(id).await.map_err(api)?;
+    if !todo.items.is_empty() {
+        replay.push(updates::plan(&todo.items));
+    }
+    Ok(replay)
 }

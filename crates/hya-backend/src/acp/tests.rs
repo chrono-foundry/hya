@@ -427,6 +427,7 @@ async fn load_clears_empty_mcp_and_publishes_live_updates_after_replay() {
     let (leases, mut leased) = mpsc::unbounded_channel();
     let (reached, mut replaying) = mpsc::unbounded_channel();
     let fail_commands = Arc::new(AtomicBool::new(true));
+    let fail_todo = Arc::new(AtomicBool::new(true));
     let app = TabDaemon::app(daemon.clone())
         .route_layer(middleware::from_fn(
             move |req: Request, next: middleware::Next| {
@@ -485,7 +486,22 @@ async fn load_clears_empty_mcp_and_publishes_live_updates_after_replay() {
         )
         .route(
             "/v2/sessions/:id/todo",
-            get(|| async { Json(pb::TodoList::default()) }),
+            get(move || {
+                let fail = fail_todo.swap(false, Ordering::Relaxed);
+                async move {
+                    if fail {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "error": {"code":"internal", "message":"todo failed"}
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        Json(pb::TodoList::default()).into_response()
+                    }
+                }
+            }),
         );
     let (url, server) = mock_daemon(app).await;
     let agent = Arc::new(Agent {
@@ -500,14 +516,24 @@ async fn load_clears_empty_mcp_and_publishes_live_updates_after_replay() {
     assert!(leased.try_recv().is_err());
     drop(opened.try_recv().unwrap());
 
-    request(&editor, 3, "session/load", params);
+    request(&editor, 3, "session/load", params.clone());
     let replay = timeout(Duration::from_secs(5), replaying.recv())
         .await
         .unwrap()
         .unwrap();
-    let lease = leased.try_recv().unwrap();
-    assert_eq!(lease.session, "s");
-    assert!(lease.peers.is_empty());
+    replay.send(()).unwrap();
+    let failure = next(&mut editor).await;
+    assert_eq!(failure["id"], 3);
+    assert_eq!(failure["error"]["code"], -32603);
+    assert!(leased.try_recv().is_err());
+    drop(opened.try_recv().unwrap());
+
+    request(&editor, 4, "session/load", params);
+    let replay = timeout(Duration::from_secs(5), replaying.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(leased.try_recv().is_err());
     let (seq, stream) = opened.try_recv().unwrap();
     assert_eq!(seq, 1);
     let event = daemon.record_model(2, "two");
@@ -525,7 +551,10 @@ async fn load_clears_empty_mcp_and_publishes_live_updates_after_replay() {
     );
     assert_eq!(transcript["params"]["update"]["content"]["text"], "loaded");
     let response = next(&mut editor).await;
-    assert_eq!(response["id"], 3);
+    assert_eq!(response["id"], 4);
+    let lease = leased.try_recv().unwrap();
+    assert_eq!(lease.session, "s");
+    assert!(lease.peers.is_empty());
     assert_eq!(current_model(&response["result"]["configOptions"]), "p/one");
     assert_eq!(
         next(&mut editor).await["params"]["update"]["sessionUpdate"],

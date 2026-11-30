@@ -241,6 +241,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
                         &request.cwd,
                         request.mcp_servers,
                         None,
+                        false,
                         client.clone(),
                         wants,
                     )
@@ -265,23 +266,27 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             async move |request: acp::LoadSessionRequest, responder, client| {
                 let result = async {
                     let wants = turn::Wants::of(load.ready()?);
-                    let opened = load
-                        .open(
-                            &request.cwd,
-                            request.mcp_servers,
-                            Some(&request.session_id.0),
-                            client.clone(),
-                            wants,
-                        )
-                        .await?;
-                    load.replay(&opened.session, &client).await?;
-                    Ok(opened)
+                    load.open(
+                        &request.cwd,
+                        request.mcp_servers,
+                        Some(&request.session_id.0),
+                        true,
+                        client.clone(),
+                        wants,
+                    )
+                    .await
                 }
                 .await;
-                let opened = match result {
+                let mut opened = match result {
                     Ok(opened) => opened,
                     Err(error) => return responder.respond_with_error(error),
                 };
+                for update in opened.replay.drain(..) {
+                    client.send_notification(acp::SessionNotification::new(
+                        opened.session.id.clone(),
+                        update,
+                    ))?;
+                }
                 responder.respond(
                     acp::LoadSessionResponse::new()
                         .modes(opened.modes.clone())
@@ -300,6 +305,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
                             &request.cwd,
                             request.mcp_servers,
                             Some(&request.session_id.0),
+                            false,
                             client.clone(),
                             wants,
                         )
