@@ -12,7 +12,7 @@ Use this page to pick the lightest tool that solves your problem.
 | --- | --- | --- | --- |
 | Teach Hya rules that apply to **every** chat in a repo | **[`AGENTS.md`](../guide/context-and-memory.md)** | None (Markdown) | `<repo>/AGENTS.md` or `~/.config/hya/AGENTS.md` |
 | Give Hya domain knowledge loaded **only when needed** | **[Skills](skills-and-commands.md)** | None (Markdown) | `.hya/skills/<name>/SKILL.md` |
-| Save a reusable prompt you trigger with `/name` | **[Custom Commands](skills-and-commands.md#2-custom-slash-commands)** | None (Markdown) | `.hya/commands/<name>.md` |
+| Save a reusable prompt you trigger with `/name` | **[Custom Commands](skills-and-commands.md#2-custom-slash-commands-commandsmd)** | None (Markdown) | `.hya/commands/<name>.md` |
 | Connect existing external tools (GitHub, DBs, browsers) | **[MCP Servers](../guide/skills-commands-and-mcp.md#3-mcp-servers-model-context-protocol)** | None (`config.toml`) | `~/.config/hya/config.toml` `[mcp.<name>]` |
 | Run a repeatable multi-agent pipeline (plan → code → review) | **[Workflows](authoring-workflows.md)** | None (`*.hya.md` + `flowchart TD`) | `.hya/workflows/*.hya.md` or inside a Bundle |
 | Ship custom Agents, Tools, Hooks, APIs, or Claude plugins as one package | **[Bundles (`.hyabundle`)](bundles.md)** | YAML + optional JS/TS or Rust | `~/.local/share/hya/bundles/` or `.hya/bundles/` |
@@ -29,7 +29,7 @@ Use this page to pick the lightest tool that solves your problem.
 2. **Step up to Workflows (`*.hya.md`)** when you want Hya to follow an explicit multi-stage graph where a reviewer verifies an implementer's work instead of letting one agent grade its own homework.
 3. **Package a `.hyabundle`** when you want to distribute custom agents, Bun/Rust tools, lifecycle hooks, custom HTTP endpoints, or TUI panels to teammates in a single verified file (`hya bundle install team-pack.hyabundle`).
 
-A bundle you write gets the same entry points as Hya's own first-party bundles: they load through the same Native ABI v2 and `@hya/tui-sdk` v2 path, with no private hook into the core. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents), built against `hya-runtime-abi` and `@hya/tui-sdk` alone, replaces `hya/multi-agent`'s `task` tool and child session under `hya --bare` (see [Bundles](bundles.md#6-replaceability-example-examplemini-agents)).
+A bundle you write gets the same entry points as Hya's own first-party bundles: they load through the same Native ABI v2 and `@hya/tui-sdk` v2 path, with no private hook into the core. [`bundles/examples/mini-agents`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/examples/mini-agents), built against `hya-runtime-abi` and `@hya/tui-sdk` alone, replaces `hya/multi-agent`'s `task` tool and child session under `hya --bare` (see [Bundles](bundles.md#18-replaceability-example-examplemini-agents)).
 
 Already built plugins for **Claude Code**? You don't have to rewrite them—install them straight into Hya with:
 
@@ -37,4 +37,4 @@ Already built plugins for **Claude Code**? You don't have to rewrite them—inst
 hya bundle install --claude ./my-claude-plugin
 ```
 
-See **[Creating Bundles](bundles.md#importing-claude-code-plugins---claude)** for details.
+See **[Developing, Installing & Publishing Bundles](bundles.md#35-importing-claude-code-plugins---claude)** for details.

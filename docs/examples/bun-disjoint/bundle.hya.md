@@ -1,20 +1,21 @@
 ---
 kind: Bundle
+schema_version: 2
 identity:
   id: hya/docs-bun-disjoint
   version: 1.0.0
   publisher: hya
+runtime:
+  kind: js
+  mode: managed
+  entry: extensions/alpha.js
 resources:
   tools:
     - id: echo
-      path: extensions/alpha.js
+      path: tools/echo.json
   hooks:
     - id: event
-      path: extensions/alpha.js
-extensions:
-  js:
-    - id: alpha
-      path: extensions/alpha.js
+      path: hooks/event.json
 agents:
   - id: docs-bun-alpha
     role: main

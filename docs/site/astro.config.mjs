@@ -2,7 +2,7 @@ import { defineConfig } from 'astro/config';
 import { unified } from '@astrojs/markdown-remark';
 import starlight from '@astrojs/starlight';
 import remarkDocs from './src/lib/remark-docs.mjs';
-import { documentLinks, resolveDocsBase } from './src/lib/paths.mjs';
+import { resolveDocsBase } from './src/lib/paths.mjs';
 
 const base = resolveDocsBase();
 
@@ -72,7 +72,7 @@ export default defineConfig({
           { label: 'Overview', slug: 'extend/overview' },
           { label: 'Skills & Slash Commands', slug: 'extend/skills-and-commands' },
           { label: 'Authoring Workflows & Evaluators', slug: 'extend/authoring-workflows' },
-          { label: 'Creating Bundles (.hyabundle)', slug: 'extend/bundles' },
+          { label: 'Bundles: Develop, Install & Publish', slug: 'extend/bundles' },
           { label: 'hyabundle Specification', slug: 'extend/hyabundle-spec' },
           { label: 'Open Static Registry Protocol v1', slug: 'extend/registry-protocol' },
           { label: 'Native Runtime ABI v2', slug: 'extend/native-abi' },
@@ -85,7 +85,7 @@ export default defineConfig({
         collapsed: true,
         items: [
           { label: 'hya.v2 Protocol Overview', slug: 'protocol/index' },
-          { label: 'SDK & Client Integration', slug: 'protocol/sdk' },
+          { label: 'hya-sdk Reference', slug: 'protocol/sdk' },
           { label: 'Generated API Reference', slug: 'protocol/api-reference' },
         ],
       },
@@ -114,7 +114,6 @@ export default defineConfig({
           { label: 'Versioning & Release Guide', slug: 'contributing/release' },
         ],
       },
-      { label: 'Architecture Decisions (ADR)', collapsed: true, items: documentLinks('adr') },
     ],
   })],
 });

@@ -2,7 +2,7 @@
 
 ## 1. Introduction
 
-Bundles customize Hya's terminal UI and browser WebUI in TypeScript through **`@hya/tui-sdk` v2** (`api_version: 2`). Extensions can declare the minimum compatible 2.x SDK version. Under the clean-sheet `hya.v2` modular architecture ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), domain UI surfaces—such as subagent panes and viewers, workflow dashboards, channel renderers, and workspace sidebar panels—live in bundles rather than being hardcoded into `packages/hya-tui`.
+Bundles customize Hya's terminal UI and browser WebUI in TypeScript through **`@hya/tui-sdk` v2** (`api_version: 2`). Extensions can declare the minimum compatible 2.x SDK version. Under Hya's modular v2 architecture, domain UI surfaces—such as subagent panes and viewers, workflow dashboards, channel renderers, and workspace sidebar panels—live in bundles rather than being hardcoded into `packages/hya-tui`.
 
 `@hya/tui-sdk` v2 adds four core capabilities on top of the isolated execution model:
 

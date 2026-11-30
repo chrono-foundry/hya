@@ -32,7 +32,7 @@ pub struct Envelope {
 
 ## 2. SQLite v2 Schema Overview (`hya-store`, `format_version = 2`)
 
-`hya-store` runs SQLite in `WAL` journal mode with foreign keys enabled and enforces `schema_meta.format_version = 2` ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)). Opening an unmigrated v1 database fails fast and directs you to run `hya-migration run` (see **[Migrating from Hya v1 to v2](../guide/migration-v1-to-v2.md)**).
+`hya-store` runs SQLite in `WAL` journal mode with foreign keys enabled and enforces `schema_meta.format_version = 2`. Opening an unmigrated v1 database fails fast and directs you to run `hya-migration run` (see **[Migrating from Hya v1 to v2](../guide/migration-v1-to-v2.md)**).
 
 | Table | What it stores |
 | --- | --- |
@@ -40,7 +40,7 @@ pub struct Envelope {
 | `session` | Root and child session metadata (`id`, `parent_id`, `project_id`, `kind`, `created_at`, `archived_at`, `ephemeral`). |
 | `event_log` | Append-only `(seq INTEGER PRIMARY KEY, session_id, ts_millis, payload JSON)` truth (kernel events + `Event::Extension`). |
 | `projection_snapshot` | Versioned cached `Projection` blobs + `last_seq` for fast cold reads on long sessions. |
-| `project` / `project_root` | Client-managed Projects (`prj_...`) and their ordered canonical root paths ([ADR-0024](../adr/0024-project-model-and-client-chosen-workspace.md)). |
+| `project` / `project_root` | Client-managed Projects (`prj_...`) and their ordered canonical root paths. |
 | `bundle_state` | Generic `(bundle, scope, key)` JSON key-value store with optimistic-concurrency `version` CAS, exposed to native bundles via `HostBundleStorage`. |
 | `bundle_claim` | Generic `(bundle, resource_key)` fenced leases (`owner_id`, monotonic `epoch`, `expires_at_millis`, `metadata`) replacing v1's domain-specific `resident_actor_claim` table. |
 | `pending_resume` | Root sessions interrupted by a graceful daemon `stop`/`restart` awaiting a restore prompt on next start. |
@@ -55,12 +55,12 @@ pub struct Envelope {
 
 ### Kernel `flock` ownership (`<db>.runtime-owner.lock`)
 
-Before opening SQLite in read-write mode, a server or headless writer acquires an exclusive advisory kernel lock on `<resolved-db>.runtime-owner.lock` ([ADR-0022](../adr/0022-one-writer-per-database.md)):
+Before opening SQLite in read-write mode, a server or headless writer acquires an exclusive advisory kernel lock on `<resolved-db>.runtime-owner.lock`:
 - Plain paths are canonicalized (resolving symlinks); `sqlite:` and `file:` URI spellings are rejected up front.
 - If a daemon already holds the lock and published `<db>.server.json`, CLI writers (`exec`, `workflow`, `sessions archive`) route over `/v2` to that daemon; unroutable flags (`--bare`, `--pure`) exit **`75`**.
 - Read-only commands (`hya sessions`, `hya tail-session`) open SQLite read-only without touching the owner lock.
 
-### Bounded append queue & graceful exit drain ([ADR-0036](../adr/0036-bounded-append-queue-and-degraded-store.md))
+### Bounded append queue & graceful exit drain
 
 Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock contention) should not panic an active turn:
 - One-shot headless commands (`exec`, `-p`, direct `workflow run`) fall back to an in-memory store with a clear `stderr` warning if opening the DB fails or exceeds `OPEN_TIMEOUT` (5s); servers and existing-session commands fail closed instead.

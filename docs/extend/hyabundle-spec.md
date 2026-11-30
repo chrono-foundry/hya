@@ -9,7 +9,7 @@
 - **Skills & Commands** — on-demand `SKILL.md` guides and `/command` slash-command templates;
 - **Advanced extensions** — compiled `*.hya.md` Workflows, vertical channel policies, custom URI `schemas:`, custom HTTP/gRPC `apis:`, custom `permission_modes:`, and sandboxed `@hya/tui-sdk` TUI panels.
 
-For a quick authoring walkthrough, see **[Creating Bundles (`.hyabundle`)](bundles.md)**. For the native Rust `cdylib` contract, see **[Native Bundle Runtime ABI v2](native-abi.md)**. For the architectural rationale behind this specification and Hya v2's modular split, see **[ADR-0038](../adr/0038-hyabundle-standard-and-independent-ci.md)** and **[ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)**.
+For a step-by-step developing, installing, and publishing walkthrough, see **[Developing, Installing & Publishing Bundles (`.hyabundle`)](bundles.md)**. For the native Rust `cdylib` contract, see **[Native Bundle Runtime ABI v2](native-abi.md)**.
 
 ---
 
@@ -45,8 +45,7 @@ lists the profile's features.
 
 Publish each bundle with its own SemVer identity. Users install packages
 from a registry or a local archive. The [registry protocol](registry-protocol.md)
-and [ADR-0043](../adr/0043-bundle-distribution-registry-and-sigstore-trust.md)
-define artifact selection and Sigstore trust verification.
+defines artifact selection and Sigstore trust verification.
 
 ---
 
@@ -191,11 +190,11 @@ Workflow sources are ordinary assets: `hya bundle install` and preparation check
 
 #### Strict `schema_version: 2` Enforcement
 
-Hya v2 accepts **`schema_version: 2` manifests exclusively** ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)). Legacy v1 manifests (`extensions.*` blocks, omitted `schema_version`, or legacy exposure policy files) are rejected at parse time; run `hya-migration run` to upgrade existing v1 user or project bundles (see **[Migrating from Hya v1 to v2](../guide/migration-v1-to-v2.md)**). Native bundles are never required to list `native/src/*.rs` files under `assets:`.
+Hya v2 accepts **`schema_version: 2` manifests exclusively**. Legacy v1 manifests (`extensions.*` blocks, omitted `schema_version`, or legacy exposure policy files) are rejected at parse time; run `hya-migration run` to upgrade existing v1 user or project bundles (see **[Migrating from Hya v1 to v2](../guide/migration-v1-to-v2.md)**). Native bundles are never required to list `native/src/*.rs` files under `assets:`.
 
 #### CLI commands (`cli:`)
 
-A bundle can add commands to the `hya` command line at **arbitrary positions** — either at the top level or mounted under any existing namespace command via `parent: [...]` ([ADR-0040](../adr/0040-context-kernel-is-the-only-core.md)). When the bundle is enabled, `hya --help` (or the parent namespace's `--help`) lists them prefixed with **`[from: <vendor/name>]`**, and `hya [parent...] <name> …` runs them; when it is disabled (or with `--bare` for built-in bundles, or `--pure` for user-installed bundles) they do not exist. An enabled user-installed bundle with the same ID as a non-preset first-party bundle (or declaring `overrides:` / the same namespace) shadows that first-party bundle across CLI, runtime, and providers—even if the replacement omits `cli:`, the shadowed first-party CLI entry is suppressed. Each command routes to one of the bundle's own extension points:
+A bundle can add commands to the `hya` command line at **arbitrary positions** — either at the top level or mounted under any existing namespace command via `parent: [...]`. When the bundle is enabled, `hya --help` (or the parent namespace's `--help`) lists them prefixed with **`[from: <vendor/name>]`**, and `hya [parent...] <name> …` runs them; when it is disabled (or with `--bare` for built-in bundles, or `--pure` for user-installed bundles) they do not exist. An enabled user-installed bundle with the same ID as a non-preset first-party bundle (or declaring `overrides:` / the same namespace) shadows that first-party bundle across CLI, runtime, and providers—even if the replacement omits `cli:`, the shadowed first-party CLI entry is suppressed. Each command routes to one of the bundle's own extension points:
 
 - `driver: <name>` runs the bundle's native driver `<bundle-id>:<name>` in a headless in-memory session. The driver receives the parsed arguments as `DriverRequest::args` and returns a `DriverReport` (`stdout`, `stderr`, `exit_code`), which `hya` prints and exits with. Only `runtime.kind: native` bundles have drivers.
 - `api: <endpoint-id>` calls one of the bundle's BundleApi endpoints with the JSON body `{"args": {…}, "cwd": "<absolute working directory of the caller>"}`; the reply body must be `{"stdout": …, "stderr": …, "exit_code": …}`, which `hya` prints (stdout, then stderr) and exits with when `exit_code` is nonzero. A failure the bundle detects is such a reply (for example `stderr: "Error: <message>\n"`, `exit_code: 1`); a missing endpoint, a non-2xx status, or a body of another shape is reported by `hya` itself (`Error: …`, exit 1). A Session-scope endpoint runs for a new session in the caller's directory; a Global endpoint gets no session. This works for JS (`apis:`) and native (`NativeBundleApiHandler`) bundles alike.
@@ -278,7 +277,7 @@ A user-installed native bundle (`runtime.library`) contributes commands the same
 
 #### Prerequisites and default agent (`requires:`, `default_agent:`, `can_spawn: ["*"]`)
 
-A bundle names the bundles it cannot work without in `requires:`, and may make one of its Agents the default primary agent with `default_agent:` ([ADR-0040](../adr/0040-context-kernel-is-the-only-core.md) §5: bare to full is composition).
+A bundle names the bundles it cannot work without in `requires:`, and may make one of its Agents the default primary agent with `default_agent:`.
 
 ```yaml
 requires: [hya/agent-channels]  # bundle ids (<publisher>/<name>)
@@ -342,7 +341,7 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
   - JS (`managed`): `<module-path>#<exported-tool-name>`.
   - JS (`process`): tool name dispatched via JSON-RPC `tool/call`.
   - Native: matches `Tool::name()` registered into `NativeRegistrations::tools` by `hya_native_register_v2`; mismatches fail bundle loading.
-- **Names & overrides:** A native tool registers under its own name (`Tool::name()`), whatever the bundle's publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>` (`overrides: hya/bare` to replace a standard tool, as `hya/hashline` does for `read`, `write`, `edit`, and `grep`); otherwise the load fails, and load order never decides. Only tools served by a bundle's JS runtime (managed or process) and plugin tools are qualified, as `namespace__local` (the namespace must not be `mcp`, `harness`, or `builtin`), and MCP tools are `mcp__<server>__<local>`. `rewrite` and `todo` remain permanently reserved for `hya-core` ([ADR-0035](../adr/0035-full-mode-follows-the-kernel.md), [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)).
+- **Names & overrides:** A native tool registers under its own name (`Tool::name()`), whatever the bundle's publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>` (`overrides: hya/bare` to replace a standard tool, as `hya/hashline` does for `read`, `write`, `edit`, and `grep`); otherwise the load fails, and load order never decides. Only tools served by a bundle's JS runtime (managed or process) and plugin tools are qualified, as `namespace__local` (the namespace must not be `mcp`, `harness`, or `builtin`), and MCP tools are `mcp__<server>__<local>`. `rewrite` and `todo` remain permanently reserved for `hya-core`.
 
 ### 4.2 Hook Descriptor (`hooks/hooks.json` or `hooks/<id>.json`)
 
@@ -504,7 +503,7 @@ See **[Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)** for full J
 
 ### 5.2 Native Bundle: Lockstep Native ABI v2 (`crates/hya-runtime-abi`)
 
-Official native bundles target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` through the one path every native bundle takes, first-party or installed (`load_native_bundle`), per [ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
+Official native bundles target **Lockstep Native ABI v2** (`runtime.abi_version: 2`), implemented in `crates/hya-runtime-abi` (exported via `export_native_bundle_v2!`) and loaded by `crates/hya-tool-loader` through the one path every native bundle takes, first-party or installed (`load_native_bundle`). Native ABI v2 crates MUST NOT link `hya-store`, `sqlx`, `hya-engine`, `hya-server`, `axum`, or `tonic`; instead, the host injects an `Arc<dyn HostRuntime>` into `NativePluginContext`.
 
 | Exported C symbol | Required | Purpose |
 | --- | --- | --- |
@@ -554,7 +553,7 @@ hya bundle verify --strict ./my-bundle.hyabundle
 
 # Install globally or into the current project's .hya/bundles/
 hya bundle install -y ./my-bundle.hyabundle
-hya bundle install --project -y ./my-bundle.hyabundle
+hya bundle install --scope project -y ./my-bundle.hyabundle
 ```
 
 - **`hya bundle pack <source-dir> <output.hyabundle>`:** Validates the manifest and resource closure and writes a deterministic public `.hyabundle` archive.
@@ -572,7 +571,7 @@ prerequisites. Without a declared default agent, Hya uses `hya-bare`.
 
 `--bare` excludes both bundle tiers. `--pure` also suppresses external runtime
 context and extensions. `--bundles <SPEC>` selects installed bundles and
-overrides `HYA_BUILTIN_BUNDLES` and `config.yaml` `bundles.builtin`.
+overrides `HYA_BUILTIN_BUNDLES` and `config.toml` `bundles.builtin`.
 
 `runtime.native_artifact` in `.hya-prepared.json` records `target`,
 `abi_version`, `abi_digest`, `rustc`, and `library_sha256`. The loader checks

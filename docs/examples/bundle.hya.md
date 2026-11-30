@@ -1,5 +1,6 @@
 ---
 kind: Bundle
+schema_version: 2
 identity:
   id: hya/docs-example
   version: 1.0.0

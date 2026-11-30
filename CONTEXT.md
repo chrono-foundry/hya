@@ -46,19 +46,18 @@ Running with global `--bare`: the core with no built-in bundle enabled. It
 offers the five standard tools (`read`, `write`, `edit`, `bash`, `grep`) plus
 `todo`, `rewrite`, and `skill`, and keeps MCP, Code Mode, the plugin host,
 skills, and installed bundles. It is not a separate mode in code: bare is the
-empty set of enabled built-in bundles, and full is all of them enabled
-(ADR-0040).
+empty set of enabled built-in bundles, and full is all of them enabled.
 _Avoid_: minimal mode, safe mode
 
 **Core**:
-What stays in `crates/` when every bundle is disabled (ADR-0040): the context
+What stays in `crates/` when every bundle is disabled: the context
 kernel (event log, Projection, View, the three primitives, turn loop,
 providers), the standard tools, the tool registry and permission plane, MCP,
 Code Mode, the plugin host, skills, the extension host with its `HookChain`,
 the `RuntimeRegistry`, the Native ABI, and the bundle loader. It knows the
 first-party bundles as data (`FIRST_PARTY_BUNDLES`, `FULL_PLANE_BUNDLES`, and
 `PRESET_BUNDLES`, the immutable presets, in `hya-bundle`); two reads by id remain, `hya/core-skills` and
-`hya/core-commands`, left to a follow-up (ADR-0040).
+`hya/core-commands`, left to a follow-up.
 _Avoid_: host (unqualified), base
 
 **Registration shape**:
@@ -67,8 +66,7 @@ one `HookChain` per point. Native bundles, first-party and installed, produce
 `NativeRegistrations` through one load path and one install function. A JS
 bundle enters the chain as one `PluginHostAdapter` entry of its
 catalog-scoped `RuntimeSource`, with scope as a property of the entry. The
-standard tools are kernel primitives (`standard_registry()`). This is the
-"one registration shape" of CHR-48 (ADR-0040); JS sources and kernel tools
+standard tools are kernel primitives (`standard_registry()`). JS sources and kernel tools
 are not converted into `NativeRegistrations`, because nothing would consume
 the conversion.
 _Avoid_: side-channel registration
@@ -76,7 +74,7 @@ _Avoid_: side-channel registration
 **Injection point**:
 A generic place where a bundle adds behavior to the core: a tool, rewriter,
 hook, service, BundleApi route, projection reducer, URI scheme, driver, CLI
-command, or TUI contribution (ADR-0040). The core never names the bundle or
+command, or TUI contribution. The core never names the bundle or
 its concepts, and first-party bundles use the same points as third-party
 ones. Each point exists because a bundle uses it.
 _Avoid_: extension slot, plugin hook
@@ -109,7 +107,7 @@ Which source an Agent came from: **built-in** (the agents of the bundles in
 `FULL_PLANE_BUNDLES`: `hya/core-agents`, `hya/multi-agent`, and `hya/plan`,
 granted the `Full` Harness tool plane) or **bundle** (clamped `InternalPublic` tool plane
 plus its own bundle's declared resources). Origin is determined by provenance,
-never by a manifest field ([ADR-0012](docs/adr/0012-one-agent-per-bundle-and-host-controlled-tool-plane.md)).
+never by a manifest field.
 _Avoid_: kind, type
 
 **Tool plane**:
@@ -134,12 +132,11 @@ by `hya/workflow`) and channel templates (`channels/<id>.yaml`, read by
 (one Workflow + reachable Agent closure).
 
 **First-party bundle (Preset)**:
-One of the twenty-one trusted bundles under `bundles/builtin/` shipped with the
-backend (`FIRST_PARTY_BUNDLES`, ADR-0039). Loaded from in-tree sources in Cargo
-builds or `<prefix>/bundles/hya-*.hyabundle` in installed layouts, through the
-same Native ABI v2 and `@hya/tui-sdk` v2 path as an installed bundle. No core
-code branches on its id except the reads of `hya/core-skills` and
-`hya/core-commands`, left to a follow-up (ADR-0040).
+One of the twenty-one official packages in the `default` profile published from
+`chrono-foundry/hya-bundles` (`FIRST_PARTY_BUNDLES`), installed into the user
+registry and loaded through the same Native ABI v2 and `@hya/tui-sdk` v2 path
+as any third-party bundle. No core code branches on its id except the reads of
+`hya/core-skills` and `hya/core-commands`, left to a follow-up.
 `example/mini-agents` shows the point: built
 against `hya-runtime-abi` and `@hya/tui-sdk` alone, it replaces
 `hya/multi-agent`'s `task` under `--bare`.
@@ -166,8 +163,7 @@ synthesize results.
 _Avoid_: lead (use *unit leader* for intermediate parents), root agent
 
 **Subagent (Member)**:
-A child Session spawned via `task` (or a Workflow Stage). Since `0.41.0`
-([ADR-0015](docs/adr/0015-unified-resident-subagent-lifecycle.md)), **every
+A child Session spawned via `task` (or a Workflow Stage). **Every
 spawned subagent is an episodic resident actor** (`hya/multi-agent`'s depth cap: 2). Use
 *member* for spawn/supervision mechanics (`MemberId`, `MemberInfo`) and
 *subagent* for the agent concept.
@@ -193,8 +189,7 @@ synthesis.
 
 **Team**:
 The Session tree rooted at one root Session. Team roster, channels, and mail
-events are appended to the **team-root** Session's `event_log`
-([ADR-0001](docs/adr/0001-event-sourced-mailbox-and-channels.md)).
+events are appended to the **team-root** Session's `event_log`.
 _Avoid_: swarm, crew
 
 **Handle**:
@@ -205,7 +200,7 @@ are minted deterministically as `<sanitized-subagent-type>-<operator>`
 _Avoid_: bare agent name, caller-chosen name
 
 **Channel & Mail**:
-Event-sourced inter-agent communication ([ADR-0016](docs/adr/0016-channel-communication-plane.md)).
+Event-sourced inter-agent communication.
 Addressing is strictly **vertical** (parent ⇄ direct child; siblings are
 invisible to one another) over two event-minted channel kinds:
 - **Group channel (`#announce-{8}`)**: one per unit; only the unit leader may
@@ -226,10 +221,7 @@ team-root `event_log`.
 A named, revisioned, acyclic graph of **Stages** authored in `*.hya.md`
 (YAML frontmatter + `flowchart TD` topology), compiled, admitted, inspected,
 and executed on the unified resident subagent substrate by the `hya/workflow`
-bundle. A bundle ships one as an `assets:` entry `workflows/<name>.hya.md`
-([ADR-0013](docs/adr/0013-user-assembled-agent-workflows.md),
-[ADR-0014](docs/adr/0014-workflowbundle-and-event-sourced-control.md),
-[ADR-0017](docs/adr/0017-workflow-on-unified-substrate.md)).
+bundle. A bundle ships one as an `assets:` entry `workflows/<name>.hya.md`.
 _Avoid_: preset pipeline, macro, script
 
 **Workflow program**:
@@ -239,7 +231,7 @@ starting specialised workers (`agents.run`) and asking a judge model
 (`models.classify`); the bundle runtime executes it and writes one trace
 record per effect. Stored by name and reused with new `args`. Not a
 **Workflow**: it is not compiled, has no Stages, and is authored by an agent
-at run time ([ADR-0032](docs/adr/0032-workflow-programs-and-the-orchestrator-agent.md)).
+at run time.
 _Avoid_: workflow (unqualified), script, code-mode program
 
 **Observation**:
@@ -273,25 +265,21 @@ executes the DAG to `succeeded`, `failed`, `cancelled`, or `interrupted`.
 ## Projects, Daemon & Remote Access
 
 **Backend daemon**:
-The detached `hya serve` process owning a SQLite database via
-`<db>.runtime-owner.lock` and `<db>.server.json`
-([ADR-0022](docs/adr/0022-one-writer-per-database.md),
-[ADR-0023](docs/adr/0023-persistent-backend-daemon.md)). Outlives terminal and
-browser clients; controlled via `hya serve start|status|stop|restart`.
+The detached `hya server` process owning a SQLite database via
+`<db>.runtime-owner.lock` and `<db>.server.json`. Outlives terminal and
+browser clients; controlled via `hya server start|status|stop|restart`.
 
 **Project & Project root**:
 A named client-chosen workspace (`prj_...`) consisting of one or more ordered
-absolute **Project roots** on the backend host
-([ADR-0024](docs/adr/0024-project-model-and-client-chosen-workspace.md)). File
+absolute **Project roots** on the backend host. File
 tools access paths inside any root of the session's Project without asking and
-escalate outside paths as `ExternalDirectory` asks
-([ADR-0026](docs/adr/0026-multi-root-path-permissions.md)).
+escalate outside paths as `ExternalDirectory` asks.
 _Avoid_: server cwd, workspace folder
 
 **Catalog scope**:
 The `Global`, `Directory(path)`, or `Project { id, roots }` key determining a
 request's or session's merged bundle, plugin, skill, command, and `AGENTS.md`
-catalog ([ADR-0027](docs/adr/0027-per-project-catalog-tier.md)). Only a
+catalog. Only a
 registered `Project` scope spawns project-local `.hya/bundles` and
 `.hya/plugins` processes.
 
@@ -303,30 +291,27 @@ registered `Project` scope spawns project-local `.hya/bundles` and
   daemon reaps it ~5 s after no client stream watches it.
 
 **Relay, Room, Relay link, Bridge & Host connector**:
-Components of end-to-end encrypted remote control
-([ADR-0025](docs/adr/0025-secure-relay.md)):
-- **Relay (`hya proxy`)**: Stateless blind forwarder of `hya.relay.v1` frames
+Components of end-to-end encrypted remote control:
+- **Relay (`hya relay proxy`)**: Stateless blind forwarder of `hya.relay.v1` frames
   over gRPC or WebSocket; holds no keys and sees only Room IDs and ciphertext.
 - **Room**: In-memory rendezvous keyed by `room_id` derived from the backend's
   Ed25519 public key.
 - **Relay link**: `hya://<host>/<room_id>?t=<auto|grpc|ws>#<x25519_pub>.<psk>`
-  capability URL; holding it grants full backend access (`hya serve relay rotate`
+  capability URL; holding it grants full backend access (`hya server relay rotate`
   revokes it).
-- **Bridge (`hya bridge` / `hya --connect` / `/connect-remote`)**: Client-side
+- **Bridge (`hya relay bridge` / `hya attach` / `/connect-remote`)**: Client-side
   loopback HTTP listener that wraps each connection in a `Noise_NKpsk0` stream
-  so the TUI remains a plain `hya.v1` HTTP client.
-- **Host connector**: `hya-server::relay_host` component inside `hya serve` that
+  so the TUI remains a plain `hya.v2` HTTP client.
+- **Host connector**: `hya-server::relay_host` component inside `hya server` that
   registers the Room, terminates Noise as responder, and dispatches decrypted
-  requests into the `hya.v1` router tagged with `Origin::Relay`.
+  requests into the `hya.v2` router tagged with `Origin::Relay`.
 
 ## Client Surfaces & Models
 
 **TUI & WebUI**:
-`packages/hya-tui` is the sole interactive OpenTUI terminal client
-([ADR-0019](docs/adr/0019-adopt-opentui-frontend.md)); `packages/hya-tui-web`
-hosts that exact TUI on a real PTY and renders it in browsers via xterm.js as
-the WebUI ([ADR-0018](docs/adr/0018-browser-rendered-tui-test-environment.md),
-[ADR-0020](docs/adr/0020-bundle-tui-and-webui-in-hya.md)). Core TUI regions
+`packages/hya-tui` is the sole interactive OpenTUI terminal client;
+`packages/hya-tui-web` hosts that exact TUI on a real PTY and renders it in
+browsers via xterm.js as the WebUI. Core TUI regions
 include the **Transcript viewport**, **Prompt composer** (with client-side
 **Queued prompts** while a turn is busy), left **Projects sidebar**, right
 **Sidebar** (Session, Model/Context, Permissions, Workflow, Todo, MCP),
@@ -335,7 +320,6 @@ include the **Transcript viewport**, **Prompt composer** (with client-side
 `/extensions`, `/api`).
 
 **Category & Candidate**:
-A logical model name in `config.yaml` `categories:` mapped to an ordered list of
-concrete `provider/model` **Candidates** resolved by failover at spawn time
-([ADR-0004](docs/adr/0004-model-category-resolution-and-precedence.md)).
+A logical model name in `models.toml` / `config.toml` mapped to an ordered list of
+concrete `provider/model` **Candidates** resolved by failover at spawn time.
 Distinct from a `#variant` reasoning suffix.

@@ -1,6 +1,6 @@
 # Session Engine, Subagents & Channels
 
-`crates/hya-engine` provides the single-agent `SessionEngine` and extension host on top of the `hya-core` kernel, while modular native ABI v2 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>` ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)).
+`crates/hya-engine` provides the single-agent `SessionEngine` and extension host on top of the `hya-core` kernel, while modular native ABI v2 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>`.
 
 ---
 
@@ -16,7 +16,7 @@ When a prompt, slash command, or shell turn enters `SessionEngine`:
 
 ## 2. Episodic Resident Subagents (`hya/multi-agent`)
 
-Since `0.41.0` ([ADR-0015](../adr/0015-unified-resident-subagent-lifecycle.md)), Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), provided by the official `hya/multi-agent` bundle over Lockstep Native ABI v2. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
+Hya has **one unified subagent model**: every child spawned via `task` (or a Workflow Stage) is an **episodic resident actor** (at most two layers below the main agent), provided by the official `hya/multi-agent` bundle over Lockstep Native ABI v2. The core only knows that a session may have a parent; with the bundle disabled no supervisor, governor, or spawn queue exists and `task`, `wait`, `report`, and `archive` are not registered.
 
 ```mermaid
 stateDiagram-v2
@@ -38,7 +38,7 @@ The `task` tool is one bundle's tool, not a core path: [`bundles/examples/mini-a
 
 ## 3. Strictly Vertical Channel Plane (`hya/agent-channels`)
 
-Inter-agent mail ([ADR-0016](../adr/0016-channel-communication-plane.md)) is event-sourced on the **team-root** session's `event_log` as `Event::Extension` (`bundle: "hya/agent-channels"`, kinds `channel_created`, `channel_joined`, `mail_sent`, `mail_consumed`) with **strictly vertical addressing**:
+Inter-agent mail is event-sourced on the **team-root** session's `event_log` as `Event::Extension` (`bundle: "hya/agent-channels"`, kinds `channel_created`, `channel_joined`, `mail_sent`, `mail_consumed`) with **strictly vertical addressing**:
 
 - **`#DM-{8}`:** Private 1-on-1 pipe between a parent and one direct child, persisted across archive/revive episodes.
 - **`#announce-{8}`:** Broadcast pipe owned by a unit leader (`main` or a depth-1 parent) to all of its live direct children. Siblings cannot discover or message each other sideways.

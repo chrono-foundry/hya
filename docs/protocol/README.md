@@ -2,7 +2,7 @@
 
 Every client—Hya's own TUI (`packages/hya-tui`), the browser WebUI, code editors via [`hya acp`](../guide/editor-integration.md), headless CLI commands routed through the daemon, and your own custom scripts or apps—talks to the Hya server over one clean-sheet unified contract: **`hya.v2`** (15 services, 95 RPCs, defined in `proto/hya/v2/`).
 
-Both protocols are served **on the exact same port** (`hya serve --bind 127.0.0.1:8080`):
+Both protocols are served **on the exact same port** (`hya server run --bind 127.0.0.1:8080`):
 - **HTTP/JSON + Server-Sent Events (SSE) + WebSocket** under `/v2/*` (see **[OpenAPI Schema](openapi.json)** and **[Generated API Reference](api-reference.md)**).
 - **gRPC** (`hya.v2.*` over HTTP/2 `h2c`)—any request with `content-type: application/grpc*` routes automatically to `V2Grpc` on the same port and shares the exact same live server state.
 
@@ -92,7 +92,7 @@ Set `"persist": true` for *Always allow* (saved in `/v2/permissions/rules`).
 
 ## 3. Domain Extensions: `BundleApi` & `ExtensionEvent`
 
-In `hya.v2` ([ADR-0039](../adr/0039-hya-bare-and-v2-modular-architecture.md)), core services contain zero domain-coupled RPCs (workflows, subagent steering/archiving, channel inspection). Instead, both **Native ABI v2** (`NativeBundleApiHandler`) and **JS process** bundles expose domain routes uniformly through **`hya.v2.BundleApi`**, and domain state flows through **`Event::Extension` → `ExtensionEvent` → `SessionInfo.extensions`**:
+In `hya.v2`, core services contain zero domain-coupled RPCs (workflows, subagent steering/archiving, channel inspection). Instead, both **Native ABI v2** (`NativeBundleApiHandler`) and **JS process** bundles expose domain routes uniformly through **`hya.v2.BundleApi`**, and domain state flows through **`Event::Extension` → `ExtensionEvent` → `SessionInfo.extensions`**:
 
 | RPC / Route | Purpose |
 | --- | --- |
@@ -187,7 +187,7 @@ Folded per-bundle state produced by each bundle's `ProjectionReducer` is returne
 - **PTY WebSockets:** `POST /v2/pty` spawns a server terminal and `/v2/pty/{id}/ws` streams `PtyClientFrame` / `PtyServerFrame` JSON frames over WebSocket (or `StreamPty` over bidirectional gRPC).
 - **Session-scoped MCP overlays (`OpenMcpSession`):** Local adapters such as [`hya acp`](../guide/editor-integration.md) call `POST /v2/mcp/session` (SSE) with `{workdir, model?, session?, ephemeral?, tempChat?, peers: [{name, socket} | {name, url, transport?, headers?}]}` to attach MCP servers to a new session (or to the existing `session`) for the lifetime of the stream. A `socket` peer is a client-hosted stdio server bridged over a private Unix socket; a `url` peer is a remote Streamable HTTP (`transport: "http"`, the default) or HTTP+SSE (`"sse"`) server the backend connects to itself, sending `headers` with every request. A later stream on the same session replaces its peers; `ephemeral` and `tempChat` create the new session ephemeral or as a temp chat.
 - **Failed-turn error codes:** When a turn finishes in `TURN_STATE_FAILED`, both `MessageInfo.error` and `TurnInfo.errorCode`/`errorMessage` report one of `provider_auth` (expired OAuth login or HTTP `401`/`403`), `provider_error`, `tool_error`, `store_error`, `bundle_error`, `runtime_refresh_error`, `agent_definition_missing`, `invalid`, or `turn_already_active`.
-- **Server shutdown:** When the daemon stops or restarts (`hya serve stop|restart`), every open SSE and gRPC stream receives a final `serverStopping { reason: "stop" | "restart" | "signal" }` frame and closes cleanly.
+- **Server shutdown:** When the daemon stops or restarts (`hya server stop|restart`), every open SSE and gRPC stream receives a final `serverStopping { reason: "stop" | "restart" | "signal" }` frame and closes cleanly.
 
 ---
 
