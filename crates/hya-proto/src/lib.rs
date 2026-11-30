@@ -4,6 +4,9 @@
 //! a newtype per id. This crate is dependency-light (serde / uuid / time) so the
 //! TUI can share types without pulling sqlx/tokio into its build graph.
 
+/// Deterministic Rust source normalizer shared by ABI digest computation.
+#[doc(hidden)]
+pub mod abi_norm;
 /// Runtime-gated lifecycle copy counters (disabled by default).
 pub mod bench;
 /// Reasoning replay and compacted-context markers shared by token accounting

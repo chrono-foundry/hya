@@ -39,6 +39,7 @@ pub mod permission;
 pub mod post_write;
 /// Project-root path boundary shared by the builtin file tools (ADR-0026).
 pub mod project_scope;
+mod registry;
 pub mod rewrite;
 mod skill;
 /// Tool trait, registry, and permission class metadata.

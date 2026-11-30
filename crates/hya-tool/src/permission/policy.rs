@@ -1132,6 +1132,75 @@ impl PermissionPolicy {
     }
 }
 
+impl super::PolicyEvaluator for PermissionPolicy {
+    fn default_mode(&self) -> PermissionModel {
+        Self::default_mode(self)
+    }
+
+    fn invocation_decision(
+        &self,
+        model: PermissionModel,
+        invocation: &Invocation,
+        workdir: Option<&Path>,
+    ) -> InvocationDecision {
+        Self::invocation_decision(self, model, invocation, workdir)
+    }
+
+    fn resource_rule(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+        workdir: Option<&Path>,
+    ) -> Option<Mode> {
+        Self::resource_rule(self, model, action, resource, workdir)
+    }
+
+    fn resource_fallback(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+    ) -> Mode {
+        Self::resource_fallback(self, model, action, resource)
+    }
+
+    fn combined_resource(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+        invocation: Option<&Invocation>,
+        workdir: Option<&Path>,
+    ) -> Mode {
+        Self::combined_resource(self, model, action, resource, invocation, workdir)
+    }
+
+    fn semantic_spec_json(&self) -> Option<Vec<u8>> {
+        serde_json::to_vec(&self.spec).ok()
+    }
+
+    fn additional_directories(&self) -> &[PathBuf] {
+        &self.additional_directories
+    }
+}
+
+impl super::PermissionPlane {
+    /// Derive an isolated policy slot for one Project while retaining the ask channel.
+    #[must_use]
+    pub fn with_policy(&self, policy: PermissionPolicy) -> Self {
+        self.with_policy_evaluator(std::sync::Arc::new(policy))
+    }
+
+    /// Publish a compiled policy to this Project's slot and its derived planes.
+    ///
+    /// # Panics
+    /// Panics if this plane has no policy slot. Install one with [`Self::with_policy`].
+    pub fn replace_policy(&self, policy: PermissionPolicy) {
+        self.replace_policy_evaluator(std::sync::Arc::new(policy));
+    }
+}
+
 fn invocation_subjects(invocation: &Invocation, workdir: Option<&Path>) -> Vec<Subject> {
     let mut subjects: Vec<_> = invocation
         .subjects

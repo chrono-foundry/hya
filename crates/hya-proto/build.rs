@@ -5,6 +5,11 @@ use std::path::PathBuf;
 
 use sha2::{Digest as _, Sha256};
 
+#[allow(dead_code)]
+mod abi_norm {
+    include!("src/abi_norm.rs");
+}
+
 const ABI_SOURCES: &[&str] = &[
     "context.rs",
     "event.rs",
@@ -26,6 +31,7 @@ const ABI_SOURCES: &[&str] = &[
 ];
 
 fn main() -> io::Result<()> {
+    println!("cargo:rerun-if-changed=src/abi_norm.rs");
     let out = PathBuf::from(
         std::env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("OUT_DIR is not set"))?,
     );
@@ -37,7 +43,8 @@ fn main() -> io::Result<()> {
         println!("cargo:rerun-if-changed={path}");
         hash.update(source.as_bytes());
         hash.update([0]);
-        hash.update(std::fs::read(path)?);
+        let raw = std::fs::read(path)?;
+        hash.update(abi_norm::normalize_abi_source(&raw));
         hash.update([0xff]);
         write!(sources, "(\"hya-proto\", {source:?}),")?;
     }
