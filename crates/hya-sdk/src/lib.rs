@@ -30,7 +30,7 @@ use hya_api::v2 as pb;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use transport::{HttpTransport, encode_component};
+use transport::{HttpTransport, encode_component, page_query};
 
 /// One failed SDK call.
 #[derive(Debug, thiserror::Error)]
@@ -369,6 +369,100 @@ impl Sdk {
                 session = encode_component(session)
             ),
             None,
+            None::<&Value>,
+        )
+        .await
+    }
+
+    /// `GET /v2/sessions/{id}/messages` — one page of the projected transcript.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn list_messages_page(
+        &self,
+        session: &str,
+        page: &pb::PageRequest,
+    ) -> Result<pb::ListMessagesResponse, SdkError> {
+        self.call(
+            reqwest::Method::GET,
+            &format!(
+                "/v2/sessions/{session}/messages",
+                session = encode_component(session)
+            ),
+            Some(page_query(page)),
+            None::<&Value>,
+        )
+        .await
+    }
+
+    /// `DELETE /v2/sessions/{id}` — delete a session and its subagent tree.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn delete_session(&self, session: &str) -> Result<(), SdkError> {
+        self.call::<Value, pb::DeleteSessionResponse>(
+            reqwest::Method::DELETE,
+            &format!("/v2/sessions/{}", encode_component(session)),
+            None,
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `GET /v2/models` — one page of the selectable models.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn list_models(
+        &self,
+        page: &pb::PageRequest,
+    ) -> Result<pb::ListModelsResponse, SdkError> {
+        self.call(
+            reqwest::Method::GET,
+            "/v2/models",
+            Some(page_query(page)),
+            None::<&Value>,
+        )
+        .await
+    }
+
+    /// `GET /v2/commands?session=…` — one page of the slash commands a
+    /// session's command turns expand against.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn list_session_commands(
+        &self,
+        session: &str,
+        page: &pb::PageRequest,
+    ) -> Result<pb::ListCommandsResponse, SdkError> {
+        self.call(
+            reqwest::Method::GET,
+            "/v2/commands",
+            Some(format!(
+                "session={}&{}",
+                encode_component(session),
+                page_query(page)
+            )),
+            None::<&Value>,
+        )
+        .await
+    }
+
+    /// `GET /v2/permission-modes?session=…` — the modes
+    /// `UpdateSession.permission_mode` accepts for a session.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] on transport or API failure.
+    pub async fn list_session_permission_modes(
+        &self,
+        session: &str,
+    ) -> Result<pb::ListPermissionModesResponse, SdkError> {
+        self.call(
+            reqwest::Method::GET,
+            "/v2/permission-modes",
+            Some(format!("session={}", encode_component(session))),
             None::<&Value>,
         )
         .await
