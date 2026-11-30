@@ -341,7 +341,7 @@
     "/v2/mcp/session": {
       "post": {
         "operationId": "Mcp.OpenMcpSession",
-        "summary": "Create a root session with MCP peers supplied by a local client. The",
+        "summary": "Create a root session with MCP peers supplied by a local client, or",
         "tags": [
           "Mcp"
         ],
@@ -3446,12 +3446,36 @@
       },
       "SessionMcpPeer": {
         "type": "object",
-        "description": "A named MCP stdio peer bridged by the editor through a private Unix socket.",
+        "description": "A named MCP peer supplied by a local client: either a stdio server the client bridges through a private Unix socket (`socket`), or a remote server the backend connects to itself (`url`). Exactly one is set.",
         "properties": {
           "name": {
             "type": "string"
           },
           "socket": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpHeader"
+            }
+          }
+        }
+      },
+      "McpHeader": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
             "type": "string"
           }
         }
@@ -3471,6 +3495,9 @@
             "items": {
               "$ref": "#/components/schemas/SessionMcpPeer"
             }
+          },
+          "session": {
+            "type": "string"
           }
         }
       },

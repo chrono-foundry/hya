@@ -151,9 +151,9 @@ async fn connect_server(
     let (client, guard) = match config.url.clone() {
         Some(url) => {
             let client = match config.transport.as_deref() {
-                Some("sse") => McpClient::connect_classic_sse(&url).await?,
+                Some("sse") => McpClient::connect_classic_sse(&url, &[]).await?,
                 Some("http") | Some("streamable_http") | None => {
-                    McpClient::connect_streamable_http(url)?
+                    McpClient::connect_streamable_http(url, &[])?
                 }
                 Some(other) => {
                     return Err(McpError::Io(format!(

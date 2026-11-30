@@ -8230,24 +8230,47 @@ pub struct RemoveMcpAuthRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RemoveMcpAuthResponse {}
-/// A named MCP stdio peer bridged by the editor through a private Unix socket.
+/// A named MCP peer supplied by a local client: either a stdio server the
+/// client bridges through a private Unix socket (`socket`), or a remote
+/// server the backend connects to itself (`url`). Exactly one is set.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionMcpPeer {
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
+    /// Private `/tmp/hya-acp-*/peer-*` socket owned by the daemon user.
     #[prost(string, tag = "2")]
     pub socket: ::prost::alloc::string::String,
+    /// `http`/`https` endpoint of a remote MCP server.
+    #[prost(string, tag = "3")]
+    pub url: ::prost::alloc::string::String,
+    /// Remote transport: `http` (Streamable HTTP) or `sse` (HTTP+SSE).
+    #[prost(string, tag = "4")]
+    pub transport: ::prost::alloc::string::String,
+    /// HTTP headers sent with every request to `url`.
+    #[prost(message, repeated, tag = "5")]
+    pub headers: ::prost::alloc::vec::Vec<McpHeader>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct McpHeader {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionRequest {
-    /// Existing absolute workspace directory.
+    /// Existing absolute workspace directory. Ignored with `session`.
     #[prost(string, tag = "1")]
     pub workdir: ::prost::alloc::string::String,
-    /// Optional provider/model override.
+    /// Optional provider/model override. Ignored with `session`.
     #[prost(string, tag = "2")]
     pub model: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
     pub peers: ::prost::alloc::vec::Vec<SessionMcpPeer>,
+    /// Attach the peers to this existing session instead of creating one.
+    /// They replace any peers an earlier stream attached to it.
+    #[prost(string, tag = "4")]
+    pub session: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionResponse {
@@ -8390,8 +8413,9 @@ pub mod mcp_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /// Create a root session with MCP peers supplied by a local client. The
-        /// first frame identifies the session; closing the stream releases its peers.
+        /// Create a root session with MCP peers supplied by a local client, or
+        /// attach them to an existing session (`session`). The first frame
+        /// identifies the session; closing the stream releases its peers.
         ///
         /// hya.http: POST /v2/mcp/session
         pub async fn open_mcp_session(
@@ -8616,8 +8640,9 @@ pub mod mcp_server {
             >
             + std::marker::Send
             + 'static;
-        /// Create a root session with MCP peers supplied by a local client. The
-        /// first frame identifies the session; closing the stream releases its peers.
+        /// Create a root session with MCP peers supplied by a local client, or
+        /// attach them to an existing session (`session`). The first frame
+        /// identifies the session; closing the stream releases its peers.
         ///
         /// hya.http: POST /v2/mcp/session
         async fn open_mcp_session(

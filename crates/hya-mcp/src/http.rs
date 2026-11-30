@@ -53,6 +53,23 @@ fn http_error(status: u16, body: String) -> McpError {
 
 /// Streamable HTTP transport: one POST per JSON-RPC message, session header
 /// captured from the `initialize` response.
+/// HTTP client sending `headers` (for example `Authorization`) on every request.
+fn http_client(headers: &[(String, String)]) -> Result<reqwest::Client, McpError> {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let name = reqwest::header::HeaderName::try_from(name.as_str())
+            .map_err(|e| McpError::Io(format!("invalid header name `{name}`: {e}")))?;
+        let value = reqwest::header::HeaderValue::try_from(value.as_str())
+            .map_err(|e| McpError::Io(format!("invalid value for header `{name}`: {e}")))?;
+        map.append(name, value);
+    }
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .default_headers(map)
+        .build()
+        .map_err(|e| McpError::Io(e.to_string()))
+}
+
 pub(crate) struct StreamableHttpTransport {
     http: reqwest::Client,
     url: String,
@@ -67,11 +84,8 @@ struct StreamableState {
 }
 
 impl StreamableHttpTransport {
-    pub(crate) fn new(url: String) -> Result<Self, McpError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| McpError::Io(e.to_string()))?;
+    pub(crate) fn new(url: String, headers: &[(String, String)]) -> Result<Self, McpError> {
+        let http = http_client(headers)?;
         Ok(Self {
             http,
             url,
@@ -242,11 +256,8 @@ impl Drop for ClassicSseTransport {
 
 impl ClassicSseTransport {
     /// Open the SSE channel and wait for its `endpoint` event.
-    pub(crate) async fn connect(url: &str) -> Result<Self, McpError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| McpError::Io(e.to_string()))?;
+    pub(crate) async fn connect(url: &str, headers: &[(String, String)]) -> Result<Self, McpError> {
+        let http = http_client(headers)?;
         let response = http
             .get(url)
             .header("Accept", "text/event-stream")
@@ -428,7 +439,7 @@ mod ownership_tests {
             let mut buffer = [0; 64];
             assert_eq!(socket.read(&mut buffer).await.unwrap(), 0);
         });
-        let transport = ClassicSseTransport::connect(&format!("http://{address}/sse"))
+        let transport = ClassicSseTransport::connect(&format!("http://{address}/sse"), &[])
             .await
             .unwrap();
         let reader = transport

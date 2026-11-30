@@ -392,8 +392,9 @@ observed state.
 
 ### `Mcp.OpenMcpSession`
 
-Create a root session with MCP peers supplied by a local client. The
-first frame identifies the session; closing the stream releases its peers.
+Create a root session with MCP peers supplied by a local client, or
+attach them to an existing session (`session`). The first frame
+identifies the session; closing the stream releases its peers.
 
 
 ### `Mcp.GetMcpStatus`
@@ -2170,21 +2171,35 @@ HTTP/SSE transport: connect to a URL.
 
 ### `SessionMcpPeer`
 
-A named MCP stdio peer bridged by the editor through a private Unix socket.
+A named MCP peer supplied by a local client: either a stdio server the
+client bridges through a private Unix socket (`socket`), or a remote
+server the backend connects to itself (`url`). Exactly one is set.
 
 | Field | Type | Description |
 |---|---|---|
 | `name` (1) | `string` |  |
-| `socket` (2) | `string` |  |
+| `socket` (2) | `string` | Private `/tmp/hya-acp-*/peer-*` socket owned by the daemon user. |
+| `url` (3) | `string` | `http`/`https` endpoint of a remote MCP server. |
+| `transport` (4) | `string` | Remote transport: `http` (Streamable HTTP) or `sse` (HTTP+SSE). |
+| `headers` (5) | `repeated McpHeader` | HTTP headers sent with every request to `url`. |
+
+### `McpHeader`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `name` (1) | `string` |  |
+| `value` (2) | `string` |  |
 
 ### `OpenMcpSessionRequest`
 
 
 | Field | Type | Description |
 |---|---|---|
-| `workdir` (1) | `string` | Existing absolute workspace directory. |
-| `model` (2) | `string` | Optional provider/model override. |
+| `workdir` (1) | `string` | Existing absolute workspace directory. Ignored with `session`. |
+| `model` (2) | `string` | Optional provider/model override. Ignored with `session`. |
 | `peers` (3) | `repeated SessionMcpPeer` |  |
+| `session` (4) | `string` | Attach the peers to this existing session instead of creating one. They replace any peers an earlier stream attached to it. |
 
 ### `OpenMcpSessionResponse`
 

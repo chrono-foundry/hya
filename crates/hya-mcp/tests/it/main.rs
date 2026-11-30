@@ -141,8 +141,9 @@ async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
     assert!(err.to_string().contains("deliberate failure"));
 
     // Raw client skipping initialize has no Mcp-Session-Id -> server returns 404.
-    let raw = hya_mcp::McpClient::connect_streamable_http(format!("http://127.0.0.1:{port}/mcp"))
-        .expect("client builds");
+    let raw =
+        hya_mcp::McpClient::connect_streamable_http(format!("http://127.0.0.1:{port}/mcp"), &[])
+            .expect("client builds");
     let err = raw
         .call("tools/list", json!({}), Duration::from_secs(5))
         .await
@@ -243,14 +244,13 @@ async fn http_transports_connection_refused_fail_with_io_error() {
         "got: {streamable_err}"
     );
 
-    let sse_err = match hya_mcp::McpClient::connect_classic_sse(&format!(
-        "http://127.0.0.1:{port}/sse"
-    ))
-    .await
-    {
-        Err(error) => error,
-        Ok(_) => panic!("no listener on port, connect must fail"),
-    };
+    let sse_err =
+        match hya_mcp::McpClient::connect_classic_sse(&format!("http://127.0.0.1:{port}/sse"), &[])
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("no listener on port, connect must fail"),
+        };
     assert!(sse_err.to_string().contains("io"), "got: {sse_err}");
 }
 
