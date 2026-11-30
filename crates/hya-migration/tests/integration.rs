@@ -2296,7 +2296,7 @@ permission:
         Some(hya_app::config::ProjectTrust::Limited)
     );
     assert_eq!(file.deny, ["Bash(re:^git push$)"]);
-    assert_eq!(file.allow, ["Tool(read)"]);
+    assert_eq!(file.allow, ["Tool(read)", "Bash(re:^git push$)"]);
     let auth = JsonFileCredentialStore::new(targets.auth_json.clone());
     assert_eq!(
         auth.load("openai").unwrap().unwrap().access_token(),

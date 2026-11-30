@@ -278,7 +278,7 @@ fn build_read_only_scope_snapshot(
             .snapshot();
     let trust = crate::config::permissions_file::runtime_roots_trust(&permissions, project_roots);
     anyhow::ensure!(
-        !trust.has_blocked,
+        !trust.has_blocked && !crate::config::permissions_file::path_is_blocked(&permissions, cwd)?,
         "project trust is set to none in permissions.toml; run `hya trust <path> limited|all` to allow opening"
     );
     let workdir =
@@ -292,7 +292,14 @@ fn build_read_only_scope_snapshot(
         let mut seen_ids = BTreeSet::new();
         let mut seen_namespaces = BTreeSet::new();
         for root in &trust.trusted_all_roots {
-            let bundles_dir = crate::project_bundles::root_bundles_dir(root);
+            let bundles_dir = match crate::project_bundles::contained_bundle_root(root) {
+                Ok(Some(directory)) => directory,
+                Ok(None) => continue,
+                Err(error) => {
+                    diagnostics.push(format!("project bundle root {}: {error}", root.display()));
+                    continue;
+                }
+            };
             let entries = match std::fs::read_dir(&bundles_dir) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -307,7 +314,9 @@ fn build_read_only_scope_snapshot(
             let mut dirs = Vec::new();
             for entry in entries {
                 match entry {
-                    Ok(entry) if entry.path().is_dir() => dirs.push(entry.path()),
+                    Ok(entry) if entry.file_type().is_ok_and(|ty| ty.is_dir()) => {
+                        dirs.push(entry.path())
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         diagnostics.push(format!(
@@ -319,9 +328,13 @@ fn build_read_only_scope_snapshot(
             }
             dirs.sort();
             for dir in dirs {
-                let declared_id = hya_bundle::read_bundle_identity_via_hook(&dir)
-                    .ok()
-                    .map(|(id, _)| id);
+                let declared_id = if crate::project_bundles::bundle_manifests_are_local(&dir) {
+                    hya_bundle::read_bundle_identity_via_hook(&dir)
+                        .ok()
+                        .map(|(id, _)| id)
+                } else {
+                    None
+                };
                 if declared_id
                     .as_deref()
                     .is_some_and(|id| active.disabled.contains(id))

@@ -7,9 +7,7 @@ use super::SessionEngine;
 use crate::{CoreError, TurnBinding};
 
 impl SessionEngine {
-    /// Mode used by a session tree whose root records none: `yolo` when the
-    /// process invocation model is `danger` (config or `--yolo`), else
-    /// `manual`.
+    /// The mode inherited from the process-wide permission plane.
     #[must_use]
     pub fn default_permission_mode(&self) -> crate::permission_mode::SessionPermissionMode {
         crate::permission_mode::SessionPermissionMode::process_default(
@@ -33,15 +31,105 @@ impl SessionEngine {
         Ok((root, mode))
     }
 
-    /// Effective permission mode of `session`'s tree in wire form
-    /// (`manual`, `yolo`, or `<bundle-id>/<mode-id>`): the root's recorded
-    /// mode, else [`Self::default_permission_mode`].
+    /// Effective permission mode of a session tree, including its scoped default.
     ///
     /// # Errors
-    /// Returns store errors while walking the lineage.
+    /// Returns lineage store errors or failures to bind the inherited scope.
     pub async fn permission_mode(&self, session: SessionId) -> Result<String, CoreError> {
+        self.permission_mode_for_binding(session, None).await
+    }
+
+    /// Report the session tree's mode using an existing session binding when supplied.
+    ///
+    /// # Errors
+    /// Returns lineage store errors or failures to bind the inherited scope.
+    pub async fn permission_mode_for_binding(
+        &self,
+        session: SessionId,
+        binding: Option<&TurnBinding>,
+    ) -> Result<String, CoreError> {
         let (_, recorded) = self.recorded_permission_mode(session).await?;
-        Ok(recorded.unwrap_or_else(|| self.default_permission_mode().as_wire()))
+        if let Some(mode) = recorded {
+            return Ok(mode);
+        }
+        let refreshed = if binding.is_none()
+            && self
+                .catalog_refresh
+                .as_ref()
+                .is_some_and(|refresh| refresh.enforces_project_trust())
+        {
+            Some(self.session_scope_binding(session).await?)
+        } else {
+            None
+        };
+        let plane = binding
+            .or(refreshed.as_ref())
+            .and_then(TurnBinding::scoped_permission)
+            .unwrap_or(&self.permission);
+        Ok(
+            crate::permission_mode::SessionPermissionMode::process_default(
+                plane.invocation_model(),
+            )
+            .as_wire(),
+        )
+    }
+
+    /// Determine whether an outstanding ask is now allowed under an explicitly
+    /// selected auto-approval mode, using the session's current scoped policy.
+    ///
+    /// # Errors
+    /// Returns store or session binding failures.
+    pub async fn reevaluate_permission_ask(
+        &self,
+        session: SessionId,
+        action: hya_tool::Action,
+        resource: &hya_tool::Resource,
+        tool: Option<&str>,
+    ) -> Result<Option<hya_tool::Decision>, CoreError> {
+        use hya_tool::{Action, Decision, Invocation, Mode, PermissionModel, Resource};
+        let (_, recorded) = self.recorded_permission_mode(session).await?;
+        if !matches!(
+            recorded.as_deref(),
+            Some("yolo" | "bypass" | "accept_edits")
+        ) {
+            return Ok(None);
+        }
+        let binding = self.session_scope_binding(session).await?;
+        let plane = self.mode_permission_plane(&binding, session, None).await?;
+        let model = plane.invocation_model();
+        if !matches!(
+            model,
+            Some(PermissionModel::Bypass | PermissionModel::Danger | PermissionModel::AcceptEdits)
+        ) {
+            return Ok(None);
+        }
+        let invocation = match (&action, resource) {
+            (Action::Tool, Resource::Tool(name)) => Some(Invocation::tool(name, Mode::Ask)),
+            (Action::Mcp, Resource::Command(name)) => Some(Invocation::mcp(name)),
+            (Action::Bash, Resource::Command(command)) => {
+                Some(Invocation::command(tool.unwrap_or("bash"), command))
+            }
+            _ => tool.map(|name| {
+                Invocation::tool(name, Mode::Ask).with_resource(action.clone(), resource.clone())
+            }),
+        };
+        let outcome = match invocation {
+            Some(invocation) => plane.evaluate_invocation(&invocation).mode,
+            None if plane
+                .check_non_interactive(action, resource, None)
+                .await
+                .is_ok() =>
+            {
+                Mode::Allow
+            }
+            None if model == Some(PermissionModel::Bypass) => Mode::Deny,
+            None => Mode::Ask,
+        };
+        Ok(match outcome {
+            Mode::Allow => Some(Decision::AllowOnce),
+            Mode::Ask => None,
+            Mode::Deny => Some(Decision::Reject { feedback: None }),
+        })
     }
 
     /// Every selectable permission mode in the global view: the built-in

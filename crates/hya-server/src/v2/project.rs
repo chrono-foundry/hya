@@ -108,18 +108,18 @@ pub(crate) async fn ensure_project_for_path(
     st: &ServerState,
     path: &str,
 ) -> Result<(Project, bool), V2Error> {
-    let path = hya_store::normalize_project_path(path)?;
+    let path = canonical_workdir(path)?;
     check_trust(st, &path)?;
-    if st.permissions_control.is_some()
-        && let Some(project) = st.engine.store().resolve_project_by_path(&path).await?
+    let store = st.engine.store();
+    if let Some(project) =
+        hya_engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
     {
-        for root in &project.roots {
-            if root != &path {
-                check_trust(st, root)?;
-            }
-        }
+        check_placement(st, &path, &project.roots)?;
+        return Ok((project, false));
     }
-    let (project, created) = st.engine.store().ensure_project_for_path(&path).await?;
+    let (project, created) = store.ensure_project_for_path(&path).await?;
+    // The transactional ensure may find a Project registered after resolution.
+    check_placement(st, &path, &project.roots)?;
     if created {
         st.notify_projects_updated();
     }
@@ -149,13 +149,9 @@ async fn current_project(
 ) -> Result<Json<pb::ProjectInfo>, V2Error> {
     let request: pb::GetCurrentProjectRequest = super::query_request(&[], &query)?;
     let scope = scope_directory(&request.directory)?;
-    let scope = scope.to_string_lossy();
-    let project = st
-        .engine
-        .store()
-        .resolve_project_by_path(&scope)
+    let project = hya_engine::catalog_scope::resolve_project(st.engine.store(), &scope)
         .await?
-        .ok_or_else(|| V2Error::not_found(format!("no project contains {scope}")))?;
+        .ok_or_else(|| V2Error::not_found(format!("no project contains {}", scope.display())))?;
     Ok(Json(project_info(&st, &project, None).await?))
 }
 
@@ -164,15 +160,14 @@ async fn resolve_project(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::ResolveProjectResponse>, V2Error> {
     let request: pb::ResolveProjectRequest = super::query_request(&[], &query)?;
-    let project = match st
-        .engine
-        .store()
-        .resolve_project_by_path(request.path.trim())
-        .await?
-    {
-        Some(project) => Some(project_info(&st, &project, None).await?),
-        None => None,
-    };
+    let path = canonical_workdir(request.path.trim())?;
+    let project =
+        match hya_engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
+            .await?
+        {
+            Some(project) => Some(project_info(&st, &project, None).await?),
+            None => None,
+        };
     Ok(Json(pb::ResolveProjectResponse { project }))
 }
 
@@ -420,6 +415,27 @@ async fn apply_patch(
             "patch cannot be applied to the current working tree",
         )),
     }
+}
+
+pub(super) fn canonical_workdir(path: &str) -> Result<String, V2Error> {
+    let path = hya_store::normalize_project_path(path)?;
+    hya_engine::catalog_scope::canonical_project_path(Path::new(&path))
+        .map_err(|error| V2Error::invalid_argument(format!("resolve {path}: {error}")))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| V2Error::invalid_argument("workdir must be UTF-8"))
+}
+
+pub(super) fn check_placement(
+    st: &ServerState,
+    workdir: &str,
+    roots: &[String],
+) -> Result<(), V2Error> {
+    check_trust(st, workdir)?;
+    for root in roots.iter().filter(|root| root.as_str() != workdir) {
+        check_trust(st, root)?;
+    }
+    Ok(())
 }
 
 pub(super) fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {

@@ -200,7 +200,7 @@ mod tests {
         let (plane, rx): (PermissionPlane, UnboundedReceiver<AskRequest>) =
             PermissionPlane::new(PermissionRules::default());
         let owner = crate::state::ServerHandlers::default();
-        let requests = PermissionRequests::spawn(rx, store.clone(), &owner);
+        let requests = PermissionRequests::spawn(rx, store.clone(), None, &owner);
         (plane, requests, owner)
     }
 

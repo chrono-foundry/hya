@@ -87,18 +87,13 @@ impl SessionPermissionMode {
         }
     }
 
-    /// Mode used when the root projection records none: `yolo` when the
-    /// process invocation model bypasses prompts, else
-    /// `manual`.
+    /// Wire mode corresponding to the policy inherited by the session tree.
     #[must_use]
     pub fn process_default(process_model: Option<PermissionModel>) -> Self {
-        if matches!(
-            process_model,
-            Some(PermissionModel::Danger | PermissionModel::Bypass)
-        ) {
-            Self::Yolo
-        } else {
-            Self::Manual
+        match process_model {
+            Some(PermissionModel::Danger) => Self::Yolo,
+            Some(PermissionModel::Allow | PermissionModel::Strict) | None => Self::Manual,
+            Some(model) => Self::Policy(model),
         }
     }
 }
@@ -319,13 +314,24 @@ mod tests {
         );
         for model in [
             None,
-            Some(PermissionModel::Default),
             Some(PermissionModel::Allow),
             Some(PermissionModel::Strict),
         ] {
             assert_eq!(
                 SessionPermissionMode::process_default(model),
                 SessionPermissionMode::Manual
+            );
+        }
+        for model in [
+            PermissionModel::Default,
+            PermissionModel::AcceptEdits,
+            PermissionModel::Plan,
+            PermissionModel::DontAsk,
+            PermissionModel::Bypass,
+        ] {
+            assert_eq!(
+                SessionPermissionMode::process_default(Some(model)),
+                SessionPermissionMode::Policy(model)
             );
         }
     }

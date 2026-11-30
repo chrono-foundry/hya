@@ -117,71 +117,63 @@ impl SessionEngine {
     ) -> Result<(CatalogScope, PathBuf), CoreError> {
         let projection = self.read_projection_shared(session).await?;
         let workdir = session_workdir(session, &projection)?;
-        let scope = self
-            .scope_for_projection(session, &projection, &workdir)
-            .await;
+        let scope = self.scope_for_projection(&projection, &workdir).await?;
         Ok((scope, workdir))
     }
 
-    /// The catalog scope of a catalog read for `dir`: the registered
-    /// (unarchived) Project containing it, else `Directory(dir)`; `Global`
-    /// for no (or an empty) directory. A path the store cannot resolve (for
-    /// example a relative one) is a plain directory.
-    pub async fn catalog_scope_for_directory(&self, dir: Option<&Path>) -> CatalogScope {
+    /// The registered Project containing this directory, or a plain directory
+    /// outside registered Projects. An empty or absent directory is global.
+    ///
+    /// # Errors
+    /// Returns directory resolution or Project store errors.
+    pub async fn catalog_scope_for_directory(
+        &self,
+        dir: Option<&Path>,
+    ) -> Result<CatalogScope, CoreError> {
         let Some(dir) = dir.filter(|dir| !dir.as_os_str().is_empty()) else {
-            return CatalogScope::Global;
+            return Ok(CatalogScope::Global);
         };
-        match self
-            .store
-            .resolve_project_by_path(&dir.to_string_lossy())
-            .await
-        {
-            Ok(Some(project)) => CatalogScope::Project {
-                id: project.id,
-                roots: project.roots.iter().map(PathBuf::from).collect(),
+        let canonical = crate::catalog_scope::canonical_project_path(dir)
+            .map_err(|error| CoreError::Invalid(format!("resolve {}: {error}", dir.display())))?;
+        Ok(
+            match crate::catalog_scope::resolve_project(&self.store, &canonical).await? {
+                Some(project) => CatalogScope::Project {
+                    id: project.id,
+                    roots: project.roots.into_iter().map(PathBuf::from).collect(),
+                },
+                None => CatalogScope::Directory(canonical),
             },
-            Ok(None) => CatalogScope::Directory(dir.to_path_buf()),
-            Err(error) => {
-                tracing::debug!(
-                    dir = %dir.display(),
-                    %error,
-                    "directory does not resolve to a project; binding it as a plain directory"
-                );
-                CatalogScope::Directory(dir.to_path_buf())
-            }
-        }
+        )
     }
 
     /// The scope of `session` (folded into `projection`) for a bind in
-    /// `workdir`. Never fails: a deleted Project or a store failure binds
-    /// `Directory(workdir)`.
+    /// `workdir`. A deleted Project binds `Directory(workdir)`.
     pub(crate) async fn scope_for_projection(
         &self,
-        session: SessionId,
         projection: &Projection,
         workdir: &Path,
-    ) -> CatalogScope {
-        let directory = || CatalogScope::Directory(workdir.to_path_buf());
-        let project = match (projection.session.kind, projection.session.project) {
-            (SessionKind::Project, Some(project)) => project,
-            _ => return directory(),
-        };
-        match self.store.get_project(project).await {
-            Ok(Some(found)) => CatalogScope::Project {
+    ) -> Result<CatalogScope, CoreError> {
+        if let (SessionKind::Project, Some(project)) =
+            (projection.session.kind, projection.session.project)
+            && let Some(found) = self.store.get_project(project).await?
+        {
+            return Ok(CatalogScope::Project {
                 id: found.id,
-                roots: found.roots.iter().map(PathBuf::from).collect(),
-            },
-            Ok(None) => directory(),
-            Err(error) => {
-                tracing::warn!(
-                    %session,
-                    %project,
-                    %error,
-                    "reading the session project failed; binding the workdir's catalog"
-                );
-                directory()
-            }
+                roots: found.roots.into_iter().map(PathBuf::from).collect(),
+            });
         }
+        Ok(CatalogScope::Directory(workdir.to_path_buf()))
+    }
+
+    /// Check a workspace placement against active Project trust before use.
+    ///
+    /// # Errors
+    /// Returns an error when the workdir or any registered root is blocked.
+    pub fn validate_scope_trust(&self, workdir: &Path, roots: &[PathBuf]) -> Result<(), CoreError> {
+        if let Some(refresh) = &self.catalog_refresh {
+            refresh.validate_scope_trust(workdir, roots)?;
+        }
+        Ok(())
     }
 
     /// Refresh the base catalog and `scope`'s overlay (when an app refresher
@@ -216,6 +208,7 @@ impl SessionEngine {
         let before = self.runtime.publication_generation();
         let mut errors = Vec::new();
         if let Some(refresh) = &self.catalog_refresh {
+            self.validate_catalog_trust(scope, workdir)?;
             if let Err(error) = refresh.refresh_explicit(self.runtime.as_ref()).await {
                 errors.push(error);
             }
@@ -250,6 +243,7 @@ impl SessionEngine {
         own: Option<SessionId>,
     ) -> Result<TurnBinding, CoreError> {
         if let Some(refresh) = &self.catalog_refresh {
+            self.validate_catalog_trust(scope, workdir)?;
             if let Err(error) = refresh.refresh_if_changed(self.runtime.as_ref()).await {
                 tracing::warn!(%error, "runtime catalog refresh failed; retaining published sources");
             }
@@ -321,14 +315,32 @@ impl SessionEngine {
         Ok(resources.skills().to_vec())
     }
 
+    fn validate_catalog_trust(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+    ) -> Result<(), CoreError> {
+        self.validate_scope_trust(workdir, scope.roots())
+            .inspect_err(|_| {
+                self.runtime.drop_scope(&scope.key());
+                self.release_scope_session_hooks(&scope.key());
+            })
+    }
+
     fn bind_scope_unrefreshed(
         &self,
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, CoreError> {
+        let managed = if let Some(refresh) = &self.catalog_refresh {
+            self.validate_catalog_trust(scope, workdir)?;
+            refresh.enforces_project_trust()
+        } else {
+            false
+        };
         let binding = self
             .runtime
-            .bind_scoped(scope, workdir)
+            .bind_for_engine(scope, workdir, managed)
             .map_err(CoreError::runtime_refresh)?;
         self.touch_catalog_scope(scope.key());
         Ok(binding)
@@ -480,9 +492,21 @@ impl SessionEngine {
     /// # Errors
     /// Returns [`CoreError::RuntimeRefresh`] when binding fails.
     pub fn bind_runtime(&self, workdir: &std::path::Path) -> Result<TurnBinding, CoreError> {
-        self.runtime
-            .bind_turn(workdir)
-            .map_err(CoreError::runtime_refresh)
+        let managed = if let Some(refresh) = &self.catalog_refresh {
+            refresh.validate_scope_trust(workdir, &[])?;
+            refresh.enforces_project_trust()
+        } else {
+            false
+        };
+        let scope = CatalogScope::Directory(workdir.to_path_buf());
+        if managed {
+            self.runtime.bind_scoped_with_skills(&scope, workdir, || {
+                self.runtime.discover_skills(None, &[]).skills
+            })
+        } else {
+            self.runtime.bind_turn(workdir)
+        }
+        .map_err(CoreError::runtime_refresh)
     }
 
     /// Optionally refresh external catalogs, then bind the scope of
@@ -495,7 +519,7 @@ impl SessionEngine {
         &self,
         workdir: &std::path::Path,
     ) -> Result<TurnBinding, CoreError> {
-        let scope = self.catalog_scope_for_directory(Some(workdir)).await;
+        let scope = self.catalog_scope_for_directory(Some(workdir)).await?;
         self.bind_scope_runtime(&scope, workdir).await
     }
 
@@ -546,9 +570,7 @@ impl SessionEngine {
                 "session root not found: {root}"
             )));
         }
-        let scope = self
-            .scope_for_projection(session, &projection, workdir)
-            .await;
+        let scope = self.scope_for_projection(&projection, workdir).await?;
         let overrides = root_projection.session.agent_model_overrides.clone();
         drop(root_projection);
         drop(projection);
@@ -716,6 +738,19 @@ impl SessionEngine {
 /// I/O; the engine only rebinds after a successful refresh.
 #[async_trait]
 pub trait RuntimeCatalogRefresh: Send + Sync {
+    /// Whether non-global binds require a published authorization overlay.
+    fn enforces_project_trust(&self) -> bool {
+        false
+    }
+
+    /// Check the exact workdir before any scoped discovery.
+    ///
+    /// # Errors
+    /// Returns an error when the workdir is blocked by the active policy.
+    fn validate_scope_trust(&self, _workdir: &Path, _roots: &[PathBuf]) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     /// Refresh `runtime` if external sources changed.
     ///
     /// # Errors

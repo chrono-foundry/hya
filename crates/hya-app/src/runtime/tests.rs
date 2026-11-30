@@ -3770,8 +3770,24 @@ async fn project_trust_filters_roots_and_reloads_the_bound_permission_slot() -> 
     );
 
     let permissions_path = config::active_permissions_path()?;
+    let nested = first.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    set_project_trust(&config_path, &nested, ProjectTrust::None)?;
+    assert!(matches!(
+        engine.bind_scope_runtime(&scope, &nested).await,
+        Err(CoreError::Invalid(message)) if message.contains("project trust is set to none")
+    ));
+    assert!(registry.scope_overlay(&scope.key()).is_none());
+    engine.bind_scope_runtime(&scope, &first).await?;
     let valid = std::fs::read_to_string(&permissions_path)?;
     std::fs::write(&permissions_path, "invalid [[!")?;
+    assert_eq!(
+        manager
+            .get_project_trust(&nested)
+            .map_err(anyhow::Error::msg)?
+            .trust,
+        Some(ProjectTrust::None)
+    );
     engine.bind_scope_runtime(&scope, &second).await?;
     assert_eq!(slot.evaluate_invocation(&command).mode, Mode::Deny);
     std::fs::write(&permissions_path, valid)?;

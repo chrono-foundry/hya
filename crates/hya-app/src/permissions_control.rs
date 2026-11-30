@@ -47,7 +47,13 @@ fn saved_rule(row: StoredPermissionRule) -> StoredRuleView {
 #[async_trait::async_trait]
 impl PermissionsControl for PermissionsManager {
     fn get_project_trust(&self, path: &Path) -> Result<ProjectTrustView, String> {
-        let view = config::inspect_project_trust(self.config(), path).map_err(diagnostic)?;
+        let snapshot = self
+            .refresh
+            .catalogs
+            .permissions_snapshot()
+            .map_err(diagnostic)?;
+        let view = config::permissions_file::inspect_trust_snapshot(&snapshot, path)
+            .map_err(diagnostic)?;
         Ok(ProjectTrustView {
             canonical_path: view.canonical_path,
             trust: view.trust,
@@ -64,18 +70,27 @@ impl PermissionsControl for PermissionsManager {
         let canonical = config::permissions_file::canonical_path(path)
             .map_err(|error| format!("resolve {}: {error}", path.display()))?;
         config::set_project_trust(self.config(), &canonical, trust).map_err(diagnostic)?;
+        self.refresh
+            .catalogs
+            .permissions_snapshot()
+            .map_err(diagnostic)?;
         let runtime = self.engine.runtime_registry();
-        runtime.drop_scope(&ScopeKey::Directory(canonical.clone()));
+        for key in runtime.scope_keys() {
+            if let ScopeKey::Directory(dir) = &key
+                && config::permissions_file::canonical_path(dir)
+                    .is_ok_and(|dir| dir.starts_with(&canonical))
+            {
+                runtime.drop_scope(&key);
+            }
+        }
         for row in projects {
             let project = row.project;
             let roots: Vec<PathBuf> = project.roots.into_iter().map(PathBuf::from).collect();
             if roots.iter().any(|root| {
-                canonical.starts_with(root)
-                    || root
-                        .canonicalize()
-                        .is_ok_and(|root| canonical.starts_with(root))
+                config::permissions_file::canonical_path(root)
+                    .is_ok_and(|root| root.starts_with(&canonical) || canonical.starts_with(&root))
             }) {
-                runtime.drop_scope(&ScopeKey::Project(project.id));
+                self.engine.invalidate_catalog_scope(project.id);
             }
         }
         Ok(canonical)

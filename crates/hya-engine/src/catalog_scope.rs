@@ -74,6 +74,72 @@ impl CatalogScope {
     }
 }
 
+/// Resolve a directory's identity, including aliases in the existing prefix
+/// of a path whose final components do not exist yet.
+///
+/// # Errors
+/// Returns path resolution errors.
+pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    for prefix in absolute.ancestors() {
+        match prefix.canonicalize() {
+            Ok(mut resolved) => {
+                for component in missing.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = prefix.file_name() else {
+                    return Err(error);
+                };
+                missing.push(name);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("an absolute path has a root")
+}
+
+/// Resolve the registered Project whose canonical root most specifically
+/// contains the workdir. The store's recency order breaks ties.
+///
+/// # Errors
+/// Returns database errors or a failure to resolve the working directory.
+pub async fn resolve_project(
+    store: &hya_store::SessionStore,
+    workdir: &Path,
+) -> Result<Option<hya_store::Project>, crate::CoreError> {
+    let workdir = canonical_project_path(workdir).map_err(|error| {
+        crate::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
+    })?;
+    let mut best = None;
+    let mut depth = 0;
+    for row in store
+        .list_projects()
+        .await?
+        .into_iter()
+        .filter(|row| !row.project.archived)
+    {
+        let candidate = row
+            .project
+            .roots
+            .iter()
+            .filter_map(|root| canonical_project_path(Path::new(root)).ok())
+            .filter(|root| workdir.starts_with(root))
+            .map(|root| root.components().count())
+            .max();
+        if let Some(candidate) = candidate
+            && candidate > depth
+        {
+            depth = candidate;
+            best = Some(row.project);
+        }
+    }
+    Ok(best)
+}
+
 /// Workdir-first order for inert catalog discovery. Keep each directory once,
 /// then preserve the registered roots' order. Live Project sources use only
 /// the registered roots.

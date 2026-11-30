@@ -190,7 +190,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     let dir = support::TestDir::new("perm-modes");
     let rt = || support::builtin_test_runtime();
 
-    // 1. Default model starts manual; yolo skips asks; switching back to manual asks again.
+    // 1. Report the default model; yolo skips asks; switching back to manual asks again.
     let (engine, mut asks) = mode_engine(
         &["printf one", "printf two"],
         PermissionModel::Default,
@@ -198,7 +198,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     )
     .await;
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
-    assert_eq!(engine.permission_mode(session).await.unwrap(), "manual");
+    assert_eq!(engine.permission_mode(session).await.unwrap(), "default");
     engine.set_permission_mode(session, "yolo").await.unwrap();
     assert_eq!(
         engine
@@ -246,7 +246,12 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
         ids,
         [
             ("manual".into(), "builtin".into()),
-            ("yolo".into(), "builtin".into())
+            ("yolo".into(), "builtin".into()),
+            ("default".into(), "builtin".into()),
+            ("accept_edits".into(), "builtin".into()),
+            ("plan".into(), "builtin".into()),
+            ("dont_ask".into(), "builtin".into()),
+            ("bypass".into(), "builtin".into()),
         ]
     );
 

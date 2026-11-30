@@ -103,10 +103,25 @@ impl RuntimeExtensionsRefresh {
 
 #[async_trait::async_trait]
 impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
+    fn enforces_project_trust(&self) -> bool {
+        true
+    }
+
+    fn validate_scope_trust(
+        &self,
+        workdir: &Path,
+        roots: &[PathBuf],
+    ) -> Result<(), hya_engine::CoreError> {
+        self.catalogs.validate_scope_trust(workdir, roots)
+    }
+
     async fn refresh_if_changed(
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, hya_engine::CoreError> {
+        if self.pure {
+            return Ok(false);
+        }
         let before = runtime.effective_manifest().generation;
         let catalogs = self.catalogs.refresh_if_changed(runtime).await;
         let plugins = self.refresh_plugins(false).await;
@@ -119,6 +134,9 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, hya_engine::CoreError> {
+        if self.pure {
+            return Ok(false);
+        }
         let before = runtime.effective_manifest().generation;
         let catalogs = self.catalogs.refresh_explicit(runtime).await;
         let plugins = self.refresh_plugins(true).await;

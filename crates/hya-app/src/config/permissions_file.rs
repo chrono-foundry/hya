@@ -153,12 +153,7 @@ pub(crate) fn cli_trust_override() -> ProjectTrustStatus {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
-    match path.canonicalize() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::path::absolute(path),
-        result => result,
-    }
-}
+pub(crate) use hya_engine::catalog_scope::canonical_project_path as canonical_path;
 
 fn project_key(path: &Path) -> anyhow::Result<String> {
     canonical_path(path)?
@@ -168,7 +163,7 @@ fn project_key(path: &Path) -> anyhow::Result<String> {
 }
 
 fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
-    let file: PermissionsFile = toml::from_str(raw).map_err(|error| {
+    let mut file: PermissionsFile = toml::from_str(raw).map_err(|error| {
         anyhow::anyhow!(
             "parse permissions.toml: {}",
             super::file::format_toml_error(&error, raw)
@@ -178,10 +173,15 @@ fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
         file.schema_version == 1,
         "permissions.toml requires schema_version = 1"
     );
-    for key in file.projects.keys() {
+    for (key, entry) in std::mem::take(&mut file.projects) {
         anyhow::ensure!(
-            Path::new(key).is_absolute(),
+            Path::new(&key).is_absolute(),
             "expected an absolute Project root: {key}"
+        );
+        let canonical = project_key(Path::new(&key))?;
+        anyhow::ensure!(
+            file.projects.insert(canonical.clone(), entry).is_none(),
+            "multiple permissions tables resolve to Project root {canonical}"
         );
     }
     Ok(file)
@@ -221,11 +221,31 @@ pub fn inspect_project_trust(
 ) -> anyhow::Result<ProjectTrustSnapshot> {
     let path = path_for_config(config_path)?;
     let file = parse(&read(&path)?.1)?;
+    inspect_trust_snapshot(&file, project_dir)
+}
+
+fn recorded_trust(file: &PermissionsFile, canonical: &Path) -> ProjectTrustStatus {
+    let trust_at = |path: &Path| {
+        path.to_str()
+            .and_then(|key| file.projects.get(key))
+            .and_then(|entry| entry.trust)
+    };
+    if canonical
+        .ancestors()
+        .any(|path| trust_at(path) == Some(ProjectTrust::None))
+    {
+        Some(ProjectTrust::None)
+    } else {
+        trust_at(canonical)
+    }
+}
+
+pub(crate) fn inspect_trust_snapshot(
+    file: &PermissionsFile,
+    project_dir: &Path,
+) -> anyhow::Result<ProjectTrustSnapshot> {
     let canonical_path = canonical_path(project_dir)?;
-    let trust = canonical_path
-        .to_str()
-        .and_then(|key| file.projects.get(key))
-        .and_then(|entry| entry.trust);
+    let trust = recorded_trust(file, &canonical_path);
     let mut detected_artifacts = Vec::new();
     for artifact in [
         ".hya/config.toml",
@@ -261,31 +281,44 @@ pub struct RootsTrust {
 
 /// Evaluate each root independently against recorded user trust.
 pub fn effective_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
+    roots_trust(file, roots, None)
+}
+
+/// Evaluate root trust with the invocation override, preserving recorded blocks.
+pub fn runtime_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
+    roots_trust(file, roots, cli_trust_override())
+}
+
+fn roots_trust(
+    file: &PermissionsFile,
+    roots: &[PathBuf],
+    override_trust: ProjectTrustStatus,
+) -> RootsTrust {
     let mut result = RootsTrust::default();
     for root in roots {
-        let trust = project_key(root)
-            .ok()
-            .and_then(|key| file.projects.get(&key))
-            .and_then(|entry| entry.trust);
-        match trust {
+        let Ok(canonical) = canonical_path(root) else {
+            result.has_blocked = true;
+            continue;
+        };
+        let recorded = recorded_trust(file, &canonical);
+        if recorded.is_none() {
+            result.undecided_roots.push(root.clone());
+        }
+        match recorded {
             Some(ProjectTrust::None) => result.has_blocked = true,
-            Some(ProjectTrust::All) => result.trusted_all_roots.push(root.clone()),
-            Some(ProjectTrust::Limited) => {}
-            None => result.undecided_roots.push(root.clone()),
+            _ => match override_trust.or(recorded) {
+                Some(ProjectTrust::None) => result.has_blocked = true,
+                Some(ProjectTrust::All) => result.trusted_all_roots.push(root.clone()),
+                Some(ProjectTrust::Limited) | None => {}
+            },
         }
     }
     result
 }
 
-pub(crate) fn runtime_roots_trust(file: &PermissionsFile, roots: &[PathBuf]) -> RootsTrust {
-    let mut trust = effective_roots_trust(file, roots);
-    match cli_trust_override() {
-        Some(ProjectTrust::None) => trust.has_blocked = true,
-        Some(ProjectTrust::All) => trust.trusted_all_roots = roots.to_vec(),
-        Some(ProjectTrust::Limited) => trust.trusted_all_roots.clear(),
-        None => {}
-    }
-    trust
+pub(crate) fn path_is_blocked(file: &PermissionsFile, path: &Path) -> anyhow::Result<bool> {
+    Ok(cli_trust_override() == Some(ProjectTrust::None)
+        || recorded_trust(file, &canonical_path(path)?) == Some(ProjectTrust::None))
 }
 
 fn mode_rank(mode: PermissionModel) -> u8 {
@@ -465,7 +498,7 @@ impl PermissionsStore {
         Self::with_preset(path, None)
     }
 
-    pub(super) fn with_preset(path: PathBuf, preset: Option<String>) -> anyhow::Result<Self> {
+    pub(crate) fn with_preset(path: PathBuf, preset: Option<String>) -> anyhow::Result<Self> {
         let (metadata, raw) = read(&path)?;
         let snapshot = parse(&raw).with_context(|| format!("load {}", path.display()))?;
         validate(&snapshot)
@@ -566,8 +599,8 @@ fn edit(
 ) -> anyhow::Result<(PathBuf, bool)> {
     let path = path_for_config(config_path)?;
     let _lock = crate::agent_model_config::lock_for(&path)?;
-    let (metadata, raw) = read(&path)?;
-    parse(&raw)?;
+    let (_, raw) = read(&path)?;
+    validate(&parse(&raw)?)?;
     let mut document: DocumentMut = raw
         .parse()
         .map_err(|_| anyhow::anyhow!("cannot edit {}", path.display()))?;
@@ -575,11 +608,7 @@ fn edit(
     if changed {
         let rendered = document.to_string();
         validate(&parse(&rendered)?)?;
-        crate::agent_model_config::atomic_replace(
-            &path,
-            &rendered,
-            metadata.map(|metadata| metadata.permissions()),
-        )?;
+        crate::agent_model_config::atomic_replace(&path, &rendered, None)?;
     }
     Ok((path, changed))
 }
@@ -614,7 +643,15 @@ fn scope_table<'a>(
         None => Ok(table),
         Some(key) => {
             let inline = table.get("projects").is_some_and(Item::is_inline_table);
-            ensure_child(ensure_child(table, "projects", false)?, key, inline)
+            let projects = ensure_child(table, "projects", false)?;
+            // Edit a hand-written alias in place to preserve its comments.
+            let existing = projects.iter().find_map(|(spelling, _)| {
+                project_key(Path::new(spelling))
+                    .ok()
+                    .filter(|canonical| canonical == key)
+                    .map(|_| spelling.to_owned())
+            });
+            ensure_child(projects, existing.as_deref().unwrap_or(key), inline)
         }
     }
 }
@@ -771,6 +808,58 @@ pub fn list_project_trusts(config_path: &Path) -> anyhow::Result<Vec<(PathBuf, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_keys_share_trust_lookup_listing_and_mutation() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let file = dir.path().join("permissions.toml");
+        let project = dir.path().join("project");
+        let child = project.join("child");
+        fs::create_dir_all(&child)?;
+        let alias = dir.path().join("alias");
+        symlink(&project, &alias)?;
+        fs::write(
+            &file,
+            format!(
+                "schema_version = 1\n[projects.{}]\ntrust = 'none'\nallow = ['Tool(read)']\n[projects.{}]\ntrust = 'all'\n",
+                serde_json::to_string(&alias)?,
+                serde_json::to_string(&child)?
+            ),
+        )?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+
+        assert_eq!(
+            inspect_project_trust(&config, &alias.join("child"))?.trust,
+            Some(ProjectTrust::None)
+        );
+        let roots = [alias.join("child")];
+        let policy = parse(&fs::read_to_string(&file)?)?;
+        let overridden = roots_trust(&policy, &roots, Some(ProjectTrust::All));
+        assert!(overridden.has_blocked);
+        assert!(overridden.trusted_all_roots.is_empty());
+        assert_eq!(
+            list_project_trusts(&config)?[0],
+            (project.canonicalize()?, ProjectTrust::None)
+        );
+        let rules = list_permission_rules(&config)?;
+        assert_eq!(
+            rules[0].scope,
+            PermissionRuleScope::Project(project.canonicalize()?)
+        );
+        assert!(remove_permission_rule(
+            &config,
+            Some(&project),
+            Some(RuleBucket::Allow),
+            "Tool(read)"
+        )?);
+        assert!(list_permission_rules(&config)?.is_empty());
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
 
     #[test]
     fn locked_edits_keep_comments_and_use_canonical_project_keys() -> anyhow::Result<()> {

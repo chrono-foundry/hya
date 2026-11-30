@@ -412,7 +412,7 @@ impl RuntimeRegistry {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        self.bind_scoped_inner(scope, workdir, None::<fn() -> Vec<SkillCatalogEntry>>)
+        self.bind_for_engine(scope, workdir, false)
     }
 
     /// [`Self::bind_scoped`] with caller-supplied skill discovery for
@@ -428,13 +428,28 @@ impl RuntimeRegistry {
         workdir: &Path,
         discover: impl FnOnce() -> Vec<SkillCatalogEntry>,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
-        self.bind_scoped_inner(scope, workdir, Some(discover))
+        self.bind_scoped_inner(scope, workdir, false, Some(discover))
+    }
+
+    pub(crate) fn bind_for_engine(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        managed: bool,
+    ) -> Result<TurnBinding, RuntimeRefreshError> {
+        self.bind_scoped_inner(
+            scope,
+            workdir,
+            managed,
+            None::<fn() -> Vec<SkillCatalogEntry>>,
+        )
     }
 
     fn bind_scoped_inner(
         &self,
         scope: &CatalogScope,
         workdir: &Path,
+        managed: bool,
         discover: Option<impl FnOnce() -> Vec<SkillCatalogEntry>>,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
         let supplied = if self.pure_skills {
@@ -445,6 +460,19 @@ impl RuntimeRegistry {
         let key = scope.key();
         let (mut last_generation, overlay, discovered) = loop {
             let before = self.scope_overlay(&key);
+            if managed
+                && scope
+                    .roots()
+                    .iter()
+                    .any(|root| !root.as_os_str().is_empty())
+                && before
+                    .as_ref()
+                    .is_none_or(|overlay| overlay.trusted_skill_roots.is_none())
+            {
+                return Err(RuntimeRefreshError::InvalidCandidate(format!(
+                    "catalog scope {key} has no active authorization overlay"
+                )));
+            }
             let discovered = supplied.is_none().then(|| {
                 let directory = (!workdir.as_os_str().is_empty()).then_some(workdir);
                 let (directory, roots) = match before
@@ -459,6 +487,7 @@ impl RuntimeRegistry {
                             .or_else(|| roots.first().map(PathBuf::as_path)),
                         roots,
                     ),
+                    None if managed => (None, &[] as &[PathBuf]),
                     None => (directory, scope.project_roots()),
                 };
                 self.discover_skills(directory, roots).skills
@@ -547,7 +576,8 @@ impl RuntimeRegistry {
                     .as_ref()
                     .and_then(|overlay| overlay.permission.clone()),
                 trusted_skill_roots: overlay
-                    .and_then(|overlay| overlay.trusted_skill_roots.clone()),
+                    .and_then(|overlay| overlay.trusted_skill_roots.clone())
+                    .or_else(|| managed.then(Vec::new)),
                 scope: scope.clone(),
                 project_bundle_dirs,
                 bundle_efforts,
@@ -897,6 +927,12 @@ impl RuntimeRegistry {
             .publication
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Agent catalog of the last base publication.
+    #[must_use]
+    pub fn base_catalog(&self) -> Arc<AgentCatalog> {
+        Arc::clone(&self.active().catalog)
     }
 
     /// Bundle sources of the last base publication, for composing Project

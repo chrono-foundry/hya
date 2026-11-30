@@ -351,6 +351,23 @@ impl RuntimeConfig {
         self
     }
 
+    /// Attach the selected user permission policy independently of providers.
+    ///
+    /// # Errors
+    /// Returns configuration or permissions file validation errors.
+    pub fn with_active_permissions(mut self) -> anyhow::Result<Self> {
+        let path = config::active_config_path();
+        let report = config::load_existing_layers(&path, &[])?;
+        let preset = report.settings.file.permission_preset.clone();
+        let permissions_path = config::permissions_path_from_report(&path, &report);
+        self.settings.permissions_store = Some(Arc::new(config::PermissionsStore::with_preset(
+            permissions_path,
+            preset.clone(),
+        )?));
+        self.settings.file.permission_preset = preset;
+        Ok(self)
+    }
+
     /// Apply `--bare`, `--bundles`, and `--pure` ([`RuntimeFlags`]) to a
     /// resolved runtime. The provider kinds must already come from the
     /// matching selection.
@@ -1684,7 +1701,8 @@ impl HyaRuntime {
                 false,
                 crate::provider_kinds::load(&hya_bundle::BuiltinBundleSelection::default(), false)
                     .await?,
-            );
+            )
+            .with_active_permissions()?;
             runtime.default_agent = opts.default_agent;
             runtime
         } else {

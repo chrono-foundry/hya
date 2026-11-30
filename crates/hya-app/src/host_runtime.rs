@@ -1583,7 +1583,13 @@ impl HostCatalogReader for AppHostRuntime {
         self.on_host(async move {
             let project = if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
                 let workdir = &self.default_agent.workdir;
-                let scope = engine.catalog_scope_for_directory(Some(workdir)).await;
+                let scope = engine
+                    .catalog_scope_for_directory(Some(workdir))
+                    .await
+                    .map_err(map_core_error)?;
+                engine
+                    .validate_scope_trust(workdir, scope.roots())
+                    .map_err(map_core_error)?;
                 engine
                     .runtime_registry()
                     .scope_overlay(&scope.key())
@@ -1653,9 +1659,7 @@ impl HostCatalogReader for AppHostRuntime {
                 }
             };
             // Only these directories can contribute repository catalog assets.
-            let roots = binding
-                .trusted_skill_roots()
-                .unwrap_or_else(|| binding.scope().roots());
+            let roots = binding.trusted_skill_roots().unwrap_or_default();
             let trusted_workdir = hya_engine::catalog_scope::trusted_workdir(
                 &workdir,
                 binding.scope().roots(),
@@ -1793,8 +1797,24 @@ impl HostCatalogReader for AppHostRuntime {
                 hya_tool::Mode::Ask
             };
             let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
-            engine
-                .permission_plane()
+            let binding = match &resource {
+                hya_tool::Resource::Path(path) => Some(
+                    engine
+                        .bind_root_runtime(Path::new(path))
+                        .await
+                        .map_err(|error| HostError::PermissionDenied(error.to_string()))?,
+                ),
+                _ => None,
+            };
+            let plane = binding
+                .as_ref()
+                .and_then(|binding| binding.scoped_permission())
+                .unwrap_or_else(|| engine.permission_plane());
+            let plane = match &binding {
+                Some(binding) => plane.with_permission_workdir(binding.workdir().to_path_buf()),
+                None => plane.clone(),
+            };
+            plane
                 .check_non_interactive(action, &resource, invocation.as_ref())
                 .await
                 .map_err(|error| HostError::PermissionDenied(error.to_string()))

@@ -62,24 +62,41 @@ fn write_project_workflow(root: &Path, name: &str, directive: &str) {
     write_workflow(&root.join(".hya/workflows"), name, name, directive);
 }
 
-async fn offline_built() -> (hya_app::BuiltSessionEngine, hya_engine::AgentSpec) {
+fn trusted_settings(roots: &[&Path]) -> (tempfile::TempDir, hya_app::config::EngineSettings) {
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    for root in roots {
+        hya_app::config::set_project_trust(&config_path, root, hya_app::config::ProjectTrust::All)
+            .unwrap();
+    }
+    let settings = hya_app::config::load_effective_config(&config_path, &[])
+        .unwrap()
+        .settings;
+    (config_dir, settings)
+}
+
+async fn offline_built(
+    trusted_roots: &[&Path],
+) -> (
+    tempfile::TempDir,
+    hya_app::BuiltSessionEngine,
+    hya_engine::AgentSpec,
+) {
     hya_bundle_prepare::install_source_preparer();
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
+    let (config_dir, settings) = trusted_settings(trusted_roots);
     let built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         router,
         &agent,
         BTreeMap::new(),
         Vec::new(),
-        (
-            InvocationPolicy::default(),
-            hya_app::config::EngineSettings::default(),
-        ),
+        (InvocationPolicy::default(), settings),
     )
     .await
     .unwrap();
-    (built, agent)
+    (config_dir, built, agent)
 }
 
 async fn wf_command(engine: &SessionEngine, session: SessionId, body: Value) -> (u16, Value) {
@@ -123,7 +140,7 @@ async fn list_info_select_state_stale_revision_and_source_substitution() {
     let root = temp_dir("control");
     write_project_workflow(&root, "alpha", "ALPHA");
     write_project_workflow(&root, "beta", "BETA");
-    let (mut built, agent) = offline_built().await;
+    let (_trust_dir, mut built, agent) = offline_built(&[&root]).await;
     let engine = built.engine();
     let session = engine
         .create(CreateSession {
@@ -255,16 +272,14 @@ async fn run_is_idempotent_by_tool_operation_and_rejects_changed_inputs() {
     ]);
     let live_router = hya_provider::ProviderRouter::new().with(Arc::new(provider));
     let agent = agent_with_model("fake/model", None);
+    let (_trust_dir, settings) = trusted_settings(&[&root]);
     let mut built = build_session_engine(
         SessionStore::connect_memory().await.unwrap(),
         hya_provider::ProviderRouter::new(),
         &agent,
         BTreeMap::new(),
         Vec::new(),
-        (
-            InvocationPolicy::default(),
-            hya_app::config::EngineSettings::default(),
-        ),
+        (InvocationPolicy::default(), settings),
     )
     .await
     .unwrap();
@@ -391,7 +406,7 @@ async fn listing_never_selects_a_first_party_workflow_and_select_persists_it() {
     let project = temp_dir("first-party");
     std::fs::create_dir_all(&project).unwrap();
     // Listing/info/state never auto-selects first-party workflows; explicit select persists once.
-    let (mut built, agent) = offline_built().await;
+    let (_trust_dir, mut built, agent) = offline_built(&[&project]).await;
     let engine = built.engine();
     let session = engine
         .create(CreateSession {
@@ -443,7 +458,7 @@ async fn directory_global_and_multi_root_project_workflow_scopes() {
 
     // Standalone `list(Some(dir))` vs `list(None)` and multi-root Project
     // session selection (catalog dedupe rules: `native/core/tests/catalog.rs`).
-    let (mut built, agent) = offline_built().await;
+    let (_trust_dir, mut built, agent) = offline_built(&[&root_a, &root_b]).await;
     let engine = built.engine();
     assert_eq!(
         names(&wf_list_global(&engine, Some(&root_a)).await),

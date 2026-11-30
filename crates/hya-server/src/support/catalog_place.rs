@@ -33,19 +33,22 @@ impl CatalogPlace {
 
     /// The place of a catalog read for `directory`: its Project when it lies
     /// inside one, else the plain directory; no directory is global.
-    pub(crate) async fn for_directory(st: &ServerState, directory: Option<PathBuf>) -> Self {
+    pub(crate) async fn for_directory(
+        st: &ServerState,
+        directory: Option<PathBuf>,
+    ) -> Result<Self, CoreError> {
         let scope = st
             .engine
             .catalog_scope_for_directory(directory.as_deref())
-            .await;
-        match scope {
+            .await?;
+        Ok(match scope {
             CatalogScope::Global => Self::global(),
             scope => Self {
                 scope,
                 workdir: directory,
                 trusted_roots: None,
             },
-        }
+        })
     }
 
     /// The place `session`'s turns see: its catalog scope and its workdir.
@@ -91,7 +94,11 @@ impl CatalogPlace {
     pub(crate) async fn with_trust(mut self, st: &ServerState) -> Result<Self, CoreError> {
         if self.workdir.is_some() {
             let binding = self.bind(st).await?;
-            self.trusted_roots = binding.trusted_skill_roots().map(<[PathBuf]>::to_vec);
+            self.trusted_roots = match binding.trusted_skill_roots() {
+                Some(roots) => Some(roots.to_vec()),
+                None if st.permissions_control.is_some() => Some(Vec::new()),
+                None => None,
+            };
         }
         Ok(self)
     }

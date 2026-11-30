@@ -527,6 +527,71 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
     assert!(m_rx.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
+    let dir = std::env::temp_dir();
+    let plane = PermissionPlane::new(PermissionRules::default())
+        .0
+        .with_policy(
+            hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+                deny: vec!["Bash(blocked)".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    let engine = Arc::new(SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new()),
+        support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
+        plane,
+        EventBus::default(),
+    ));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = router(state_of(engine, &dir).with_permission_requests(rx));
+    let session = create_session(&app, &dir).await;
+    let send = |command| {
+        let (ask, reply) = bash_ask(
+            PermissionRequestId::new(),
+            session.parse().unwrap(),
+            command,
+            None,
+            None,
+        );
+        tx.send(ask).unwrap();
+        reply
+    };
+    let pending = send("allowed");
+    let denied = send("blocked");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if ok_get(&app, "/v2/interactions?type=INTERACTION_TYPE_PERMISSION").await["interactions"]
+                .as_array().is_some_and(|asks| asks.len() == 2)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(
+        ok_patch(
+            &app,
+            &format!("/v2/sessions/{session}"),
+            json!({"permissionMode": "bypass"})
+        )
+        .await["permissionMode"],
+        "bypass",
+    );
+    assert_eq!(pending.await.unwrap(), Decision::AllowOnce);
+    assert_eq!(denied.await.unwrap(), Decision::Reject { feedback: None });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), send("blocked"))
+            .await
+            .unwrap()
+            .unwrap(),
+        Decision::Reject { feedback: None },
+    );
+}
+
 // ---- Saved Permission Rules ----
 
 async fn authorized_without_ask(

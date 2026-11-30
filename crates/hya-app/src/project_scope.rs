@@ -3,7 +3,7 @@
 //! only changed inputs or an explicit refresh retry preparation.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -22,7 +22,8 @@ use crate::installed_bundle_refresh::{
     BaseCatalogs, InstalledBundleRefresh, SourceKey, Unsatisfied, compose, retain_satisfied,
 };
 use crate::project_bundles::{
-    directory_digest, directory_source, project_roots_digest, root_bundles_dir,
+    bundle_manifests_are_local, contained_bundle_root, directory_digest, directory_source,
+    project_roots_digest, root_bundles_dir,
 };
 use crate::project_plugins::{ProjectPluginSettings, ProjectPlugins};
 
@@ -183,6 +184,38 @@ impl ProjectScopeRefresh {
         self
     }
 
+    pub(crate) fn permissions_snapshot(&self) -> anyhow::Result<Arc<PermissionsFile>> {
+        match &self.permissions {
+            Some(permissions) => Ok(permissions.refresh()),
+            None => Ok(
+                PermissionsStore::open(path_for_config(self.installed.config_file())?)?.snapshot(),
+            ),
+        }
+    }
+
+    pub(crate) fn validate_scope_trust(
+        &self,
+        workdir: &Path,
+        roots: &[PathBuf],
+    ) -> Result<(), CoreError> {
+        if workdir.as_os_str().is_empty() && roots.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.permissions_snapshot().map_err(invalid_permissions)?;
+        for path in std::iter::once(workdir).chain(roots.iter().map(PathBuf::as_path)) {
+            if !path.as_os_str().is_empty()
+                && crate::config::permissions_file::path_is_blocked(&snapshot, path)
+                    .map_err(invalid_permissions)?
+            {
+                return Err(CoreError::Invalid(format!(
+                    "project trust is set to none in permissions.toml for directory {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn refresh_permission_slots(&self) -> anyhow::Result<()> {
         let Some(permissions) = &self.permissions else {
             return Ok(());
@@ -247,16 +280,7 @@ impl ProjectScopeRefresh {
         let mut guard = state.lock().await;
         // Split field borrows: the composed catalogs borrow `state.bundles`.
         let state = &mut *guard;
-        let snapshot = match &self.permissions {
-            Some(permissions) => permissions.refresh(),
-            None => {
-                let path =
-                    path_for_config(self.installed.config_file()).map_err(invalid_permissions)?;
-                PermissionsStore::open(path)
-                    .map_err(invalid_permissions)?
-                    .snapshot()
-            }
-        };
+        let snapshot = self.permissions_snapshot().map_err(invalid_permissions)?;
         let trust = runtime_roots_trust(&snapshot, all_roots);
         if trust.has_blocked {
             runtime.drop_scope(&key);
@@ -280,14 +304,14 @@ impl ProjectScopeRefresh {
         } else {
             &[]
         };
-        let base_error = if self.installed.base_catalogs().revision == 0 {
+        let base_error = if !roots.is_empty() && self.installed.base_catalogs().revision == 0 {
             self.installed.refresh_if_changed(runtime).await.err()
         } else {
             None
         };
         let base = self.installed.base_catalogs();
         let base_error = match (base.revision, base_error) {
-            (0, Some(error)) => return Err(error),
+            (0, Some(error)) if !roots.is_empty() => return Err(error),
             (_, error) => error,
         };
         let scan_bundles = explicit || state.bundle_inputs.is_none() || state.roots != roots;
@@ -297,8 +321,11 @@ impl ProjectScopeRefresh {
             state.bundle_inputs
         };
         let inputs = if roots.is_empty() {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(base.revision.to_le_bytes());
+            hasher.update(runtime.publication_generation().get().to_le_bytes());
             ScopeInputs {
-                fingerprint: sha2::Sha256::digest(base.revision.to_le_bytes()).into(),
+                fingerprint: hasher.finalize().into(),
                 bundle_inputs: [0; 32],
                 permission_preset: self
                     .permissions
@@ -337,13 +364,15 @@ impl ProjectScopeRefresh {
         {
             return Ok(false);
         }
+        let fingerprint_changed = state.attempted != Some(inputs.fingerprint);
         state.attempted = Some(inputs.fingerprint);
         let bundle_config_changed = state.inline != inputs.inline;
         state.inline = inputs.inline;
         let mut changed = skill_roots_changed
             || runtime.scope_overlay(&key).is_none()
             || state.base_revision != base.revision
-            || state.roots != roots;
+            || state.roots != roots
+            || (roots.is_empty() && fingerprint_changed);
         let retained_plugins =
             previous_overlay.map_or_else(Vec::new, |overlay| overlay.plugin_sources.clone());
         let (plugin_sources, plugin_errors, plugins_changed) = hya_child_io::io_tasks::scope(
@@ -405,7 +434,7 @@ impl ProjectScopeRefresh {
                 published: None,
                 error: None,
             });
-            let identity = if scan_bundles {
+            let identity = if scan_bundles && bundle_manifests_are_local(dir) {
                 hya_bundle::read_bundle_identity_via_hook(dir).ok()
             } else {
                 record.published.as_ref().map(|published| {
@@ -508,62 +537,71 @@ impl ProjectScopeRefresh {
                 Err(CoreError::BundleRefresh(errors))
             };
         }
-        // Select catalogs using the same first-root/id/namespace precedence as
-        // project loading, then installed bundles, then first-party bundles.
-        let (bundles, project_catalogs, unsatisfied) = compose_scope_catalog(
-            dirs.iter().filter_map(|dir| {
-                state.bundles[dir]
-                    .published
-                    .as_ref()
-                    .filter(|bundle| bundle.enabled)
-                    .map(|bundle| &bundle.catalog)
-            }),
-            base.installed.iter().map(Arc::as_ref),
-            base.first_party.iter().map(Arc::as_ref),
-            &base.disabled,
-            self.installed.builtin_selection(),
-        )?;
-        state
-            .diagnostics
-            .extend(unsatisfied.iter().map(|(_, message)| message.clone()));
-        errors.extend(unsatisfied.iter().cloned());
-        state.unsatisfied = unsatisfied;
-        let ids = bundles
-            .bundles()
-            .iter()
-            .map(|bundle| bundle.identity().id.clone())
-            .collect::<BTreeSet<_>>();
-        let mut project_bundle_dirs = BTreeMap::new();
-        let mut sources = BTreeMap::new();
-        for dir in &dirs {
-            let Some(published) = state.bundles[dir].published.as_ref() else {
-                continue;
-            };
-            let bundle = &published.catalog.bundles()[0];
-            let id = &bundle.identity().id;
-            // Failed edits can retain colliding old identities. Match the
-            // selected source itself when carrying its runtime metadata.
-            if !project_catalogs
+        let (catalog, bundle_sources, project_bundle_dirs, sources) = if roots.is_empty() {
+            state.unsatisfied.clear();
+            (
+                runtime.base_catalog(),
+                runtime.published_bundle_sources(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+        } else {
+            // Select catalogs using the same first-root/id/namespace precedence as
+            // project loading, then installed bundles, then first-party bundles.
+            let (bundles, project_catalogs, unsatisfied) = compose_scope_catalog(
+                dirs.iter().filter_map(|dir| {
+                    state.bundles[dir]
+                        .published
+                        .as_ref()
+                        .filter(|bundle| bundle.enabled)
+                        .map(|bundle| &bundle.catalog)
+                }),
+                base.installed.iter().map(Arc::as_ref),
+                base.first_party.iter().map(Arc::as_ref),
+                &base.disabled,
+                self.installed.builtin_selection(),
+            )?;
+            state
+                .diagnostics
+                .extend(unsatisfied.iter().map(|(_, message)| message.clone()));
+            errors.extend(unsatisfied.iter().cloned());
+            state.unsatisfied = unsatisfied;
+            let ids = bundles
+                .bundles()
                 .iter()
-                .any(|catalog| std::ptr::eq(*catalog, &published.catalog))
-            {
-                continue;
+                .map(|bundle| bundle.identity().id.clone())
+                .collect::<BTreeSet<_>>();
+            let mut project_bundle_dirs = BTreeMap::new();
+            let mut sources = BTreeMap::new();
+            for dir in &dirs {
+                let Some(published) = state.bundles[dir].published.as_ref() else {
+                    continue;
+                };
+                let bundle = &published.catalog.bundles()[0];
+                let id = &bundle.identity().id;
+                // Failed edits can retain colliding old identities. Match the
+                // selected source itself when carrying its runtime metadata.
+                if !project_catalogs
+                    .iter()
+                    .any(|catalog| std::ptr::eq(*catalog, &published.catalog))
+                {
+                    continue;
+                }
+                project_bundle_dirs.insert(id.clone(), dir.clone());
+                sources.extend(published.sources.clone());
             }
-            project_bundle_dirs.insert(id.clone(), dir.clone());
-            sources.extend(published.sources.clone());
-        }
-        let mut bundle_sources = sources.values().cloned().collect::<Vec<_>>();
-        bundle_sources.extend(
-            runtime
-                .published_bundle_sources()
-                .into_iter()
-                .filter(|source| {
+            let mut bundle_sources = sources.values().cloned().collect::<Vec<_>>();
+            bundle_sources.extend(runtime.published_bundle_sources().into_iter().filter(
+                |source| {
                     ids.contains(source.id().configured_id())
                         && !project_bundle_dirs.contains_key(source.id().configured_id())
-                }),
-        );
-        let catalog =
-            Arc::new(hya_engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?);
+                },
+            ));
+            let catalog = Arc::new(
+                hya_engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?,
+            );
+            (catalog, bundle_sources, project_bundle_dirs, sources)
+        };
         runtime
             .publish_scope(
                 key.clone(),
@@ -761,16 +799,23 @@ fn project_bundle_dirs(
     let mut dirs = Vec::new();
     for root in roots {
         let directory = root_bundles_dir(root);
-        let paths = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<Result<Vec<_>, _>>(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => Err(error),
-        };
+        let paths = contained_bundle_root(root).and_then(|contained| {
+            let Some(contained) = contained else {
+                return Ok(Vec::new());
+            };
+            std::fs::read_dir(contained)?
+                .filter_map(|entry| match entry {
+                    Ok(entry) => match entry.file_type() {
+                        Ok(ty) if ty.is_dir() => Some(Ok(entry.path())),
+                        Ok(_) => None,
+                        Err(error) => Some(Err(error)),
+                    },
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<Result<Vec<_>, _>>()
+        });
         match paths {
             Ok(mut paths) => {
-                paths.retain(|path| path.is_dir());
                 paths.sort();
                 dirs.extend(paths);
             }
@@ -898,6 +943,14 @@ fn invalid_permissions(error: anyhow::Error) -> CoreError {
 
 #[async_trait]
 impl RuntimeCatalogRefresh for ProjectScopeRefresh {
+    fn enforces_project_trust(&self) -> bool {
+        true
+    }
+
+    fn validate_scope_trust(&self, workdir: &Path, roots: &[PathBuf]) -> Result<(), CoreError> {
+        ProjectScopeRefresh::validate_scope_trust(self, workdir, roots)
+    }
+
     async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
         self.installed.refresh_if_changed(runtime).await
     }

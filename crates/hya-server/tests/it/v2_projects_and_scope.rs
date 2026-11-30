@@ -1534,6 +1534,18 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
         .into_inner();
     assert_eq!(set.trust, "limited");
     ok_post(&app, "/v2/projects/ensure", json!({"path": "/repo"})).await;
+    let source = create_session_id(&app, json!({"workdir": "/repo"})).await;
+    grpc.set_project_trust(pb::SetProjectTrustRequest {
+        path: "/repo".into(),
+        trust: "none".into(),
+    })
+    .await
+    .unwrap();
+    assert_err(
+        post(&app, &format!("/v2/sessions/{source}/fork"), json!({})).await,
+        StatusCode::FORBIDDEN,
+        "project_untrusted",
+    );
     let rule = &ok_get(&app, "/v2/permissions/rules").await["rules"][0];
     assert_eq!(rule["rule"], "Read(.env)");
     assert_eq!(rule["bucket"], "deny");

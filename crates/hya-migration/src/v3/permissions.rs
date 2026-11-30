@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use hya_app::config::{PermissionsFile, PermissionsStore, compile_effective_policy};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection as _, Row as _, SqliteConnection};
@@ -61,24 +63,17 @@ fn table_entry<'a>(table: &'a mut Table, key: &str, path: &Path) -> Result<&'a m
 }
 
 fn add_rule(table: &mut Table, bucket: &str, rule: String, path: &Path) -> Result<()> {
-    if BUCKETS.iter().any(|key| {
-        table
-            .get(*key)
-            .and_then(Toml::as_array)
-            .is_some_and(|rules| {
-                rules
-                    .iter()
-                    .any(|item| item.as_str().is_some_and(|s| s.trim() == rule))
-            })
-    }) {
-        return Ok(());
-    }
-    table
+    let rules = table
         .entry(bucket)
         .or_insert_with(|| Toml::Array(Vec::new()))
         .as_array_mut()
-        .ok_or_else(|| invalid(path, "expected an array of permission rules"))?
-        .push(Toml::String(rule));
+        .ok_or_else(|| invalid(path, "expected an array of permission rules"))?;
+    if !rules
+        .iter()
+        .any(|item| item.as_str().is_some_and(|s| s.trim() == rule))
+    {
+        rules.push(Toml::String(rule));
+    }
     Ok(())
 }
 
@@ -102,7 +97,8 @@ fn merge_legacy(path: &Path, policy: &mut Table, legacy: Toml) -> Result<()> {
     let rules = rules
         .as_array()
         .ok_or_else(|| invalid(path, "permission.rules must be an array"))?;
-    // Legacy rules used last-match precedence for the same selector.
+    // Resolve legacy precedence before merging with the destination buckets.
+    let mut selected = HashSet::new();
     for (index, rule) in rules.iter().enumerate().rev() {
         let field = |key| rule.get(key).and_then(Toml::as_str);
         let error = |detail| invalid(path, &format!("permission.rules[{index}]: {detail}"));
@@ -142,9 +138,63 @@ fn merge_legacy(path: &Path, policy: &mut Table, legacy: Toml) -> Result<()> {
         if !valid_rule(&rule) {
             return Err(error("invalid converted permission rule"));
         }
+        if !selected.insert(rule.clone()) {
+            continue;
+        }
+        if field("target") == Some("command")
+            && bucket != "allow"
+            && !trim_safe_command_selector(selector)
+        {
+            return Err(error(
+                "command restriction may depend on leading or trailing whitespace; Bash matches trimmed commands, so rewrite the selector before migrating",
+            ));
+        }
         add_rule(policy, bucket, rule, path)?;
     }
     Ok(())
+}
+
+// Prove trimming safety for a concatenation with required non-whitespace
+// literals at both edges, allowing nullable wildcards around that core.
+// Selectors outside this subset need an explicit rewrite.
+fn trim_safe_command_selector(selector: &str) -> bool {
+    let body = selector.strip_prefix('^').unwrap_or(selector);
+    let body = body
+        .strip_suffix('$')
+        .filter(|prefix| !prefix.ends_with('\\'))
+        .unwrap_or(body);
+    let mut body = body.trim_start_matches(".*");
+    while let Some(prefix) = body
+        .strip_suffix(".*")
+        .filter(|prefix| !prefix.ends_with('\\'))
+    {
+        body = prefix;
+    }
+    if body.is_empty() {
+        return true;
+    }
+    let mut chars = body.chars();
+    let mut first = None;
+    let mut last = false;
+    let mut atoms = 0;
+    while let Some(ch) = chars.next() {
+        let literal = match ch {
+            '\\' => match chars.next() {
+                Some(ch) if r"\\.^$|?*+()[]{}-#&~".contains(ch) => true,
+                Some('s' | 'S' | 't' | 'r' | 'n' | 'w' | 'W' | 'd' | 'D' | 'b' | 'B') => false,
+                _ => return false,
+            },
+            '|' | '(' | ')' | '[' | ']' | '{' | '}' => return false,
+            '.' | '^' | '$' | '+' => false,
+            '?' | '*' if atoms == 1 => return false,
+            '?' | '*' => false,
+            literal => !literal.is_whitespace(),
+        };
+        first.get_or_insert(literal);
+        atoms += 1;
+        last = literal;
+    }
+    first == Some(true) && last
 }
 
 // Translate a regex consisting of literal segments, anchors and .*, over single-line names.
@@ -335,4 +385,63 @@ fn grant_rule(action: &str, pattern: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("{tool}({pattern})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restrictions_survive_existing_allows_and_legacy_last_match_wins() -> Result<()> {
+        let mut policy = toml::from_str(
+            r#"allow = ["Tool(write)", "Tool(read)"]
+               deny = ["Tool(write)"]"#,
+        )
+        .map_err(|error| invalid(Path::new("permissions.toml"), &error.to_string()))?;
+        let legacy = toml::from_str(
+            r#"
+            rules = [
+                { target = "tool", selector = "^write$", permission = "allow" },
+                { target = "tool", selector = "^write$", permission = "deny" },
+                { target = "tool", selector = "^read$", permission = "deny" },
+                { target = "tool", selector = "^read$", permission = "ask" },
+                { target = "tool", selector = "^read$", permission = "ask" },
+            ]
+        "#,
+        )
+        .map_err(|error| invalid(Path::new("config.yaml"), &error.to_string()))?;
+        merge_legacy(Path::new("config.yaml"), &mut policy, legacy)?;
+        assert_eq!(
+            policy["allow"],
+            Toml::Array(vec![Toml::from("Tool(write)"), Toml::from("Tool(read)")])
+        );
+        assert_eq!(policy["deny"], Toml::Array(vec![Toml::from("Tool(write)")]));
+        assert_eq!(policy["ask"], Toml::Array(vec![Toml::from("Tool(read)")]));
+        Ok(())
+    }
+
+    #[test]
+    fn whitespace_dependent_command_restrictions_block_migration() {
+        for selector in [r"^\s+git", "^ git", "git $", r"git\s$", r"^[[:space:]]git"] {
+            let mut legacy = Table::new();
+            let rule = Table::from_iter([
+                ("target".into(), Toml::from("command")),
+                ("selector".into(), Toml::from(selector)),
+                ("permission".into(), Toml::from("deny")),
+            ]);
+            legacy.insert("rules".into(), Toml::Array(vec![Toml::Table(rule)]));
+            let result = merge_legacy(
+                Path::new("config.yaml"),
+                &mut Table::new(),
+                Toml::Table(legacy),
+            );
+            assert!(
+                result.is_err_and(|error| error
+                    .to_string()
+                    .contains("Bash matches trimmed commands")),
+                "{selector}"
+            );
+        }
+        assert!(trim_safe_command_selector(r"^git\s+push.*$"));
+    }
 }

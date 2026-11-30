@@ -316,7 +316,7 @@ pub(crate) async fn catalog_scope(
     requested: &str,
 ) -> Result<crate::support::catalog_place::CatalogPlace, V2Error> {
     let directory = request_scope(requested)?;
-    Ok(crate::support::catalog_place::CatalogPlace::for_directory(st, directory).await)
+    Ok(crate::support::catalog_place::CatalogPlace::for_directory(st, directory).await?)
 }
 
 /// The session a catalog read is scoped to, if its `session` field names

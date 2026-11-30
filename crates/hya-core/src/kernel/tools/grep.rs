@@ -73,7 +73,7 @@ impl Tool for Grep {
     fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "grep",
-            "Search authorized files with a regex or literal pattern, respecting .gitignore and .ignore files. An explicit file can prompt for approval. Directory searches skip files that require approval or are denied.",
+            "Search permitted file contents with a regex or literal pattern, respecting .gitignore and .ignore files.",
             json!({
                 "pattern": {
                     "type": "string",

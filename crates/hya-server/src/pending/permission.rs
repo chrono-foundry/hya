@@ -80,6 +80,7 @@ impl PermissionRequests {
     pub(crate) fn spawn(
         mut rx: mpsc::UnboundedReceiver<AskRequest>,
         store: SessionStore,
+        engine: Option<Arc<hya_engine::SessionEngine>>,
         handlers: &ServerHandlers,
     ) -> Self {
         let requests = Self::new(store.clone());
@@ -105,17 +106,16 @@ impl PermissionRequests {
                     reply: req.reply,
                 };
                 let request_id = req.id.to_string();
-                // Decide under the pending lock: `allow_tree_once` runs after
-                // the mode event is durable and takes the same lock, so an ask
-                // racing a switch to `yolo` is either swept or allowed here.
+                // An ask racing a mode switch is either inserted before the
+                // sweep or evaluated here against the already updated mode.
                 #[cfg(test)]
                 bridge_waiting.notify_one();
                 let mut pending = inner.lock().await;
-                if let Some(session) = entry.session
-                    && tree_is_yolo(&store, session).await
+                if let Some(engine) = &engine
+                    && let Some(decision) = reevaluate(engine, &entry).await
                 {
                     drop(pending);
-                    let _sent = entry.reply.send(Decision::AllowOnce);
+                    let _sent = entry.reply.send(decision);
                     continue;
                 }
                 let asked = PendingEvent::PermissionRequested(permission_view(&request_id, &entry));
@@ -174,7 +174,7 @@ impl PermissionRequests {
         message: Option<String>,
         control: Option<&dyn crate::PermissionsControl>,
     ) -> Result<bool, V2Error> {
-        let (entry, related) = {
+        let (entry, grant) = {
             let mut pending = self.inner.lock().await;
             let Some(entry) = pending.get(id) else {
                 return Ok(false);
@@ -182,8 +182,8 @@ impl PermissionRequests {
             if entry.session != Some(session) {
                 return Ok(false);
             }
-            if let Some(control) = control
-                && matches!(reply, PermissionReply::Always)
+            let grant = if matches!(reply, PermissionReply::Always)
+                && control.is_some()
                 && !entry.reply.is_closed()
                 && let Some((project, pattern)) = saved_row(&entry.remember)
             {
@@ -200,26 +200,32 @@ impl PermissionRequests {
                         .store
                         .with_projection(session, |p| p.session.workdir.clone())
                         .await?;
-                    let workdir = projection.as_deref().map(std::path::Path::new);
+                    let workdir = projection.as_deref().and_then(|dir| {
+                        hya_engine::catalog_scope::canonical_project_path(std::path::Path::new(dir))
+                            .ok()
+                    });
                     let root = project
                         .roots
                         .iter()
-                        .filter(|root| workdir.is_some_and(|dir| dir.starts_with(root)))
-                        .max_by_key(|root| root.len())
+                        .filter_map(|root| {
+                            let canonical = hya_engine::catalog_scope::canonical_project_path(
+                                std::path::Path::new(root),
+                            )
+                            .ok()?;
+                            workdir.as_ref().filter(|dir| dir.starts_with(&canonical))?;
+                            Some((canonical.components().count(), root))
+                        })
+                        .max_by_key(|(depth, _)| *depth)
+                        .map(|(_, root)| root)
                         .or_else(|| project.roots.first())
                         .ok_or_else(|| V2Error::internal("project has no roots"))?;
                     Some(std::path::PathBuf::from(root))
                 };
-                control
-                    .add_grant(root.as_deref(), entry.action.clone(), &pattern)
-                    .await
-                    .map_err(V2Error::invalid_argument)?;
-            }
-            let action = entry.action.clone();
-            let remember = entry.remember.clone();
-            let entry = pending.remove(id);
-            let related = take_related_for_reply(&mut pending, session, reply, &remember, action);
-            (entry, related)
+                Some((root, pattern))
+            } else {
+                None
+            };
+            (pending.remove(id), grant)
         };
         let Some(entry) = entry else {
             return Ok(false);
@@ -229,47 +235,58 @@ impl PermissionRequests {
         } else {
             reply
         };
-        let save_action = entry.action;
-        let save_remember = entry.remember.clone();
-        let ok = entry.reply.send(decision(applied, message)).is_ok();
-        if ok && control.is_none() && matches!(reply, PermissionReply::Always) {
-            self.saved.remember(id, save_action, &save_remember).await?;
+        if entry.reply.send(decision(applied, message)).is_err() {
+            return Ok(false);
         }
+        self.publish_resolved(Some(session), id);
+        if let Some((root, pattern)) = grant
+            && let Some(control) = control
+        {
+            control
+                .add_grant(root.as_deref(), entry.action.clone(), &pattern)
+                .await
+                .map_err(|error| {
+                    V2Error::invalid_argument(format!(
+                        "allowed once; could not save grant: {error}"
+                    ))
+                })?;
+        } else if control.is_none() && matches!(reply, PermissionReply::Always) {
+            self.saved
+                .remember(id, entry.action.clone(), &entry.remember)
+                .await?;
+        }
+        let mut pending = self.inner.lock().await;
+        let related =
+            take_related_for_reply(&mut pending, session, reply, &entry.remember, entry.action);
         for item in related {
             let _sent = item.reply.send(related_decision(applied));
         }
-        if ok {
-            self.publish_resolved(Some(session), id);
-        }
-        Ok(ok)
+        Ok(true)
     }
 
-    /// Allow once every pending ask whose session belongs to the tree rooted
-    /// at `root` (its lineage root is `root`), publishing the usual replied
-    /// notifications. Called after the tree switched to the `yolo` mode.
-    pub(crate) async fn allow_tree_once(&self, root: SessionId) -> usize {
-        let taken = {
-            let mut pending = self.inner.lock().await;
-            let mut ids = Vec::new();
-            for (id, entry) in pending.iter() {
-                if let Some(session) = entry.session
-                    && lineage_root(&self.store, session).await == Some(root)
-                {
-                    ids.push(id.clone());
-                }
+    /// Resolve asks in the updated tree only when the new policy decides them.
+    pub(crate) async fn reevaluate_tree(
+        &self,
+        engine: &hya_engine::SessionEngine,
+        root: SessionId,
+    ) {
+        let mut pending = self.inner.lock().await;
+        let mut decided = Vec::new();
+        for (id, entry) in pending.iter() {
+            if let Some(session) = entry.session
+                && lineage_root(&self.store, session).await == Some(root)
+                && let Some(decision) = reevaluate(engine, entry).await
+            {
+                decided.push((id.clone(), decision));
             }
-            ids.into_iter()
-                .filter_map(|id| pending.remove(&id).map(|entry| (id, entry)))
-                .collect::<Vec<_>>()
-        };
-        let mut allowed = 0;
-        for (id, entry) in taken {
-            if entry.reply.send(Decision::AllowOnce).is_ok() {
-                allowed += 1;
+        }
+        for (id, decision) in decided {
+            if let Some(entry) = pending.remove(&id)
+                && entry.reply.send(decision).is_ok()
+            {
                 self.publish_resolved(entry.session, &id);
             }
         }
-        allowed
     }
 
     pub(crate) async fn list_saved(
@@ -326,17 +343,26 @@ async fn lineage_root(store: &SessionStore, session: SessionId) -> Option<Sessio
     Some(current)
 }
 
-/// Whether `session`'s tree records the `yolo` permission mode.
-async fn tree_is_yolo(store: &SessionStore, session: SessionId) -> bool {
-    let Some(root) = lineage_root(store, session).await else {
-        return false;
-    };
-    store
-        .with_projection(root, |projection| {
-            projection.session.permission_mode.as_deref() == Some(hya_engine::permission_mode::YOLO)
-        })
+async fn reevaluate(
+    engine: &hya_engine::SessionEngine,
+    entry: &PendingPermission,
+) -> Option<Decision> {
+    let session = entry.session?;
+    match engine
+        .reevaluate_permission_ask(
+            session,
+            entry.action.clone(),
+            &entry.resource,
+            entry.tool.as_ref().map(|tool| tool.name.as_str()),
+        )
         .await
-        .unwrap_or(false)
+    {
+        Ok(decision) => decision,
+        Err(error) => {
+            tracing::warn!(%session, %error, "could not reevaluate pending permission request");
+            None
+        }
+    }
 }
 
 fn take_related_for_reply(

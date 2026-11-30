@@ -136,6 +136,29 @@ pub fn root_bundles_dir(root: &Path) -> PathBuf {
     root.join(".hya/bundles")
 }
 
+/// The repository bundle tier, after checking every ancestor against the root.
+pub(crate) fn contained_bundle_root(root: &Path) -> std::io::Result<Option<PathBuf>> {
+    let directory = root_bundles_dir(root);
+    let canonical = match directory.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(canonical
+        .starts_with(root.canonicalize()?)
+        .then_some(directory))
+}
+
+/// Check before reading manifest identity, including the fast pre-prepare path.
+pub(crate) fn bundle_manifests_are_local(dir: &Path) -> bool {
+    ["bundle.yaml", "bundle.hya.md"].iter().all(|name| {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
 /// Load the project bundles of every Project root, in root order.
 ///
 /// Each root contributes `<root>/.hya/bundles` (see [`load_project_bundles`]).
@@ -166,8 +189,13 @@ pub(crate) fn load_project_bundle_dirs_for_roots(
     let mut namespaces = std::collections::BTreeSet::new();
     let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
     for root in roots {
-        let (loaded, root_fingerprint) = load_project_bundle_dirs(&root_bundles_dir(root))?;
         root.hash(&mut fingerprint);
+        let Some(bundle_root) =
+            contained_bundle_root(root).map_err(|error| ProjectBundleError::io(root, &error))?
+        else {
+            continue;
+        };
+        let (loaded, root_fingerprint) = load_project_bundle_dirs(&bundle_root)?;
         root_fingerprint.hash(&mut fingerprint);
         for (prepared, dir) in loaded {
             let [bundle] = prepared.bundles() else {
@@ -208,7 +236,14 @@ pub(crate) fn project_roots_digest(roots: &[PathBuf], hasher: &mut sha2::Sha256)
     for root in roots {
         hasher.update(b"root\0");
         hasher.update(root.as_os_str().as_encoded_bytes());
-        let bundle_root = root_bundles_dir(root);
+        let bundle_root = match contained_bundle_root(root) {
+            Ok(Some(path)) => path,
+            Ok(None) => continue,
+            Err(error) => {
+                hasher.update(error.to_string());
+                continue;
+            }
+        };
         let dirs = match list_project_bundle_dirs(&bundle_root) {
             Ok(dirs) => dirs,
             Err(error) => {
@@ -221,7 +256,10 @@ pub(crate) fn project_roots_digest(roots: &[PathBuf], hasher: &mut sha2::Sha256)
             hasher.update(dir.as_os_str().as_encoded_bytes());
             match directory_digest(&dir) {
                 Ok(digest) => hasher.update(digest.to_le_bytes()),
-                Err(error) => hasher.update(error.to_string()),
+                Err(error) => {
+                    hasher.update(error.to_string());
+                    continue;
+                }
             }
             match std::fs::read(dir.join(crate::bundle_config::BUNDLE_CONFIG_FILE_NAME)) {
                 Ok(bytes) => {

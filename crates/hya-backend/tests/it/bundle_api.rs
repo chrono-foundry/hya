@@ -222,6 +222,15 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
     std::fs::create_dir_all(&broken)?;
     std::fs::write(broken.join("bundle.yaml"), "kind: [\n")?;
 
+    for dir in [&first, &second] {
+        let resp = api
+            .client
+            .put(format!("{}/v2/projects/trust", api.url))
+            .json(&json!({"path": dir, "trust": "all"}))
+            .send()
+            .await?;
+        assert_eq!(resp.status().as_u16(), 200);
+    }
     assert_eq!(
         api.status(
             "/v2/projects",

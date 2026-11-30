@@ -696,8 +696,16 @@ impl PermissionPolicy {
         if let Some(invocation) = invocation {
             subjects.extend(invocation_subjects(invocation, workdir));
         }
-        self.decision(model, &subjects)
-            .unwrap_or_else(|| self.resource_fallback(model, action, resource))
+        self.decision(model, &subjects).unwrap_or_else(|| {
+            if let Some(invocation) = invocation
+                && matches!(action, Action::Custom(_))
+                && invocation.fallback == Mode::Allow
+            {
+                model.fallback(true, false)
+            } else {
+                self.resource_fallback(model, action, resource)
+            }
+        })
     }
 }
 

@@ -62,7 +62,8 @@ impl TurnBinding {
         self.place.trusted_skill_roots.as_deref()
     }
 
-    pub(crate) fn scoped_permission(&self) -> Option<&PermissionPlane> {
+    /// Policy published for this workspace, when the runtime manages scoped permissions.
+    pub fn scoped_permission(&self) -> Option<&PermissionPlane> {
         self.place.permission.as_ref()
     }
 

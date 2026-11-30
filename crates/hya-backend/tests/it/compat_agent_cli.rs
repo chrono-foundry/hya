@@ -176,6 +176,10 @@ fn exec_resolves_project_bundle_default_agent_and_rejects_unselectable_agent() -
         "You are the project lead.\n",
     )?;
     write_config_with_default_agent(&scratch, "exec-project-lead")?;
+    assert_success(
+        "trust exec project",
+        &scratch.hya().args(["trust", "set", "all"]).output()?,
+    );
 
     let ok = scratch.hya().args(["exec", "--json", "hello"]).output()?;
     assert_success("exec project bundle agent", &ok);

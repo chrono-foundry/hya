@@ -44,7 +44,7 @@ use std::io::{Read as _, Write as _};
 use anyhow::Context as _;
 use hya_app::{prepare_driver, run_headless_lead};
 use hya_engine::render_transcript;
-use hya_proto::{ProjectId, SessionId};
+use hya_proto::SessionId;
 use hya_store::SessionStore;
 use tokio_util::sync::CancellationToken;
 
@@ -195,24 +195,6 @@ async fn exec_entry(
             .await
         }
     }
-}
-
-/// Ensure a Project for `workdir` (F1 design Q3: the process-start-dir tier
-/// is gone; an in-process root session — `exec`/`run`/`-p` goal/`loop`/a
-/// bundle command — ensures a Project for its cwd instead). Callers must do this
-/// before binding runtime for that directory (agent/model resolution) and
-/// before creating the session, so the directory's `.hya/bundles` project
-/// bundles, project plugins, and skills apply through the Project catalog
-/// scope exactly like a routed (daemon) session's server-ensured Project.
-pub(crate) async fn ensure_project_for_workdir(
-    store: &SessionStore,
-    workdir: &std::path::Path,
-) -> anyhow::Result<ProjectId> {
-    let (project, _created) = store
-        .ensure_project_for_path(&workdir.to_string_lossy())
-        .await
-        .context("ensure project for the working directory")?;
-    Ok(project.id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,16 +496,7 @@ async fn read_scope_roots(
     db: &str,
 ) -> anyhow::Result<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
     let cwd = std::env::current_dir().context("resolve current directory")?;
-    let cwd_str = cwd.to_string_lossy();
-    let project = if !db.is_empty() && std::path::Path::new(db).try_exists()? {
-        SessionStore::connect_read_only(db)
-            .await
-            .with_context(|| format!("open existing database read-only at {db}"))?
-            .resolve_project_by_path(&cwd_str)
-            .await?
-    } else {
-        None
-    };
+    let project = read_scope_project(db, &cwd).await?;
     let roots = match project {
         Some(project) if !project.roots.is_empty() => project
             .roots
@@ -540,26 +513,32 @@ async fn read_scope_roots(
 /// the directory alone, so a `database: read` call sees that Project's roots.
 async fn read_scope_store(db: &str) -> anyhow::Result<SessionStore> {
     let cwd = std::env::current_dir().context("resolve current directory")?;
-    let cwd = cwd.to_string_lossy();
-    let project = if !db.is_empty() && std::path::Path::new(db).try_exists()? {
-        SessionStore::connect_read_only(db)
-            .await
-            .with_context(|| format!("open existing database read-only at {db}"))?
-            .resolve_project_by_path(&cwd)
-            .await?
-    } else {
-        None
-    };
+    let project = read_scope_project(db, &cwd).await?;
     let store = open_store("").await?;
     match project {
         Some(project) => {
             store.create_project(&project.name, &project.roots).await?;
         }
         None => {
-            store.ensure_project_for_path(&cwd).await?;
+            store
+                .ensure_project_for_path(&cwd.to_string_lossy())
+                .await?;
         }
     }
     Ok(store)
+}
+
+async fn read_scope_project(
+    db: &str,
+    cwd: &std::path::Path,
+) -> anyhow::Result<Option<hya_store::Project>> {
+    if db.is_empty() || !std::path::Path::new(db).try_exists()? {
+        return Ok(None);
+    }
+    let store = SessionStore::connect_read_only(db)
+        .await
+        .with_context(|| format!("open existing database read-only at {db}"))?;
+    Ok(hya_engine::catalog_scope::resolve_project(&store, cwd).await?)
 }
 
 /// Call a bundle's BundleApi endpoint `api` headlessly on `store` with
@@ -902,6 +881,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         // database's backend daemon (frontend.rs, daemon.rs); without a
         // terminal it only points at the other surfaces.
         None => {
+            anyhow::ensure!(
+                cli.trust.is_none(),
+                "bare interactive hya uses the daemon's trust policy; use hya trust to set the Project decision"
+            );
             use std::io::IsTerminal as _;
             if frontend::should_launch(
                 std::io::stdin().is_terminal(),

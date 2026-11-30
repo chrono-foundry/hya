@@ -300,8 +300,12 @@ impl AppState {
     /// Attach the permission-ask receiver and start the pending-request bridge.
     #[must_use]
     pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
-        self.permission_requests =
-            pending::PermissionRequests::spawn(rx, self.engine.store().clone(), &self.handlers);
+        self.permission_requests = pending::PermissionRequests::spawn(
+            rx,
+            self.engine.store().clone(),
+            Some(self.engine.clone()),
+            &self.handlers,
+        );
         self.reconfigured()
     }
 
