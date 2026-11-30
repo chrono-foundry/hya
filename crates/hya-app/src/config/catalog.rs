@@ -678,7 +678,27 @@ pub async fn resolve(
     if live_models.is_empty() {
         router = router.with(Arc::new(hya_provider::DevProvider::new()));
     }
-    let requested_default = file.default_model.clone().map(hya_proto::ModelRef::new);
+    let requested_default = match file.default_model.as_deref() {
+        Some(value) if value.starts_with('@') => {
+            let role = value.trim_start_matches('@');
+            let categories = super::file::resolve_categories(&file)?;
+            let is_servable = |model: &hya_proto::ModelRef| {
+                let base = model
+                    .as_str()
+                    .split_once('#')
+                    .map_or(model.as_str(), |(base, _)| base);
+                live_models
+                    .iter()
+                    .any(|row| format!("{}/{}", row.provider_id, row.model_id) == base)
+            };
+            categories
+                .resolve_servable(role, is_servable)
+                .map(|resolved| resolved.model)
+                .or_else(|| Some(hya_proto::ModelRef::new(value)))
+        }
+        Some(value) => Some(hya_proto::ModelRef::new(value)),
+        None => None,
+    };
     let catalog = Arc::new(ProviderCatalogSnapshot::build(
         live_models,
         states,

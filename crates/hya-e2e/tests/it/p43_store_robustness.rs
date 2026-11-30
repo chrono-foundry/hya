@@ -77,12 +77,12 @@ impl IsolatedRunEnv {
         let xdg_state_home = root.join("state");
         let xdg_cache_home = root.join("cache");
         let hya_cfg = xdg_config_home.join("hya");
-        let auth_dir = hya_cfg.join("auth");
+        let hya_data = xdg_data_home.join("hya");
         for dir in [
             &project,
             &home,
-            &auth_dir,
-            &xdg_data_home,
+            &hya_cfg,
+            &hya_data,
             &xdg_state_home,
             &xdg_cache_home,
         ] {
@@ -91,24 +91,32 @@ impl IsolatedRunEnv {
         fs::write(project.join("README.md"), "hya-e2e-robust\n").expect("seed readme");
 
         if let Some(base_url) = fake_base_url {
-            let config = format!(
-                r#"schema_version: 2
-default_model: fake/model
-providers:
-  fake:
-    kind: openai-compatible
-    base_url: {base_url}
-    api_key: e2e-test-key
-    models:
-    - id: model
-plugins: {{}}
-permission:
-  model: allow
-  rules: []
+            let config = r#"schema_version = 3
+default_model = "fake/model"
+
+[plugins]
+
+[permission]
+model = "allow"
+rules = []
+"#;
+            let models = format!(
+                r#"schema_version = 1
+
+[providers.fake]
+kind = "openai-compatible"
+base_url = "{base_url}"
+api_key = "e2e-test-key"
+models = ["model"]
 "#
             );
-            fs::write(hya_cfg.join("config.yaml"), config).expect("write config.yaml");
-            fs::write(auth_dir.join("fake.yaml"), "token: e2e-test-key\n").expect("write auth");
+            fs::write(hya_cfg.join("config.toml"), config).expect("write config.toml");
+            fs::write(hya_cfg.join("models.toml"), models).expect("write models.toml");
+            fs::write(
+                hya_data.join("auth.json"),
+                "{\"fake\":{\"type\":\"api\",\"token\":\"e2e-test-key\"}}\n",
+            )
+            .expect("write auth.json");
         }
 
         Self {
@@ -1117,11 +1125,12 @@ async fn p43_signal_exit_paths_drain_store() {
     // Full-mode startup window (MCP handshake before turn starts) also catches SIGTERM and drains store.
     let mcp_env = IsolatedRunEnv::new("sig-startup", None);
     let mcp_ready = mcp_env.root.join("mcp.started");
+    let mcp_cmd = serde_json::to_string(&format!("touch '{}' && sleep 30", mcp_ready.display()))
+        .expect("serialize mcp command");
     let cfg = format!(
-        "schema_version: 2\ndefault_model: hya/offline\nmcp:\n  slow:\n    command: [\"sh\", \"-c\", \"touch '{}' && sleep 30\"]\n",
-        mcp_ready.display()
+        "schema_version = 3\ndefault_model = \"hya/offline\"\n\n[mcp.slow]\ncommand = [\"sh\", \"-c\", {mcp_cmd}]\n"
     );
-    fs::write(mcp_env.xdg_config_home.join("hya/config.yaml"), cfg).expect("write mcp config");
+    fs::write(mcp_env.xdg_config_home.join("hya/config.toml"), cfg).expect("write mcp config");
     let db = mcp_env.root.join("db-as-directory");
     fs::create_dir(&db).expect("create directory db blocker");
     let mut cmd = mcp_env.command(&db);

@@ -209,13 +209,19 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
 fn login_saves_credentials_under_hya_home_data() -> TestResult {
     let s = Scratch::new("hya-login-home")?;
     let hya_home = s.0.join("hya-home");
-    assert_success(
-        "login",
-        &hya(&s)
-            .env("HYA_HOME", &hya_home)
-            .args(["login", "example", "sk-test"])
-            .output()?,
-    );
+    let mut login_child = hya(&s)
+        .env("HYA_HOME", &hya_home)
+        .args(["auth", "login", "example", "--api-key-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    login_child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(b"sk-test\n")?;
+    assert_success("auth login", &login_child.wait_with_output()?);
     let path = hya_home.join("data/auth.json");
     let auth: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     assert_eq!(auth["example"], json!({"type": "api", "token": "sk-test"}));

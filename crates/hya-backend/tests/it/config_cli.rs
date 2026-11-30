@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use serde_json::Value;
 
 fn run(home: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_hya"))
+    Command::new(crate::common::hya_bin())
         .current_dir(home)
         .env_clear()
         .env("HYA_HOME", home)
@@ -210,7 +210,7 @@ async fn validates_only_registered_project_layers() -> anyhow::Result<()> {
         "--json",
     ];
     assert_eq!(json(run(home.path(), &args)?)?["ok"], true);
-    std::fs::create_dir(home.path().join("state"))?;
+    std::fs::create_dir_all(home.path().join("state"))?;
     let database = home.path().join("state/sessions.db");
     let store = hya_store::SessionStore::connect(database.to_str().context("UTF-8 path")?).await?;
     store

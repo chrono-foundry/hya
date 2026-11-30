@@ -14,7 +14,7 @@ snapshot and byte-exact rollback.
 
 ## 1. Stop Hya and inspect (`check` & `--dry-run`)
 
-Stop the backend with `hya serve stop` (using your `--db` override if
+Stop the backend with `hya server stop` (using your `--db` override if
 applicable) and close TUI clients before migrating. Then run the read-only
 preflight and dry run:
 

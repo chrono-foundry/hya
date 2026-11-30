@@ -237,7 +237,11 @@ export const test = withOptions.extend<Fixtures>({
   // at the backend's isolated config directory unless the spec sets one.
   tui: async ({ tui, backend, preset }, use, testInfo) => {
     let last: Tui | undefined
-    const isolated = { HYA_TUI_CONFIG: join(dirname(backend.dir), "config", "hya", "tui.json") }
+    const isolated = {
+      HYA_TUI_CONFIG: join(dirname(backend.dir), "config", "hya", "tui.json"),
+      HYA_DISABLE_LOCAL_DISCOVERY: "1",
+      HYA_DISABLE_MODELS_FETCH: "1",
+    }
     await use(async (command, options = {}) => {
       const env: Record<string, string> = { ...isolated, ...options.env }
       await writePreset(env.HYA_TUI_TOML ?? join(dirname(env.HYA_TUI_CONFIG!), "tui.toml"), preset)
@@ -254,7 +258,7 @@ export const test = withOptions.extend<Fixtures>({
 export { expect } from "./harness"
 export { hangStep, httpErrorStep, reasoningStep, startFakeModel, textStep, toolStep, toolsStep, type FakeModel, type Protocol, type Step } from "./fake-model"
 
-/** The isolated backend's hya config directory (`$XDG_CONFIG_HOME/hya`: config.yaml, auth/). */
+/** The isolated backend's hya config directory (`$XDG_CONFIG_HOME/hya`: config.toml, models.toml). */
 export function backendConfigDir(backend: Backend): string {
   return join(dirname(backend.dir), "config", "hya")
 }

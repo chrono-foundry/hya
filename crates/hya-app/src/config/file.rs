@@ -335,21 +335,34 @@ default_model = \"hya/offline\"
 profile = \"full\"
 ";
 
-static CLI_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static CLI_CONFIG: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// Set the process-wide base config path selected by the CLI.
 pub fn set_cli_config_path(path: PathBuf) {
-    let _ = CLI_CONFIG.set(path);
+    if let Ok(mut slot) = CLI_CONFIG.write() {
+        *slot = Some(path);
+    }
+}
+
+/// Clear the process-wide CLI base config override (for refined flag scans).
+pub fn clear_cli_config_path() {
+    if let Ok(mut slot) = CLI_CONFIG.write() {
+        *slot = None;
+    }
 }
 
 /// Explicit config selection, from CLI first and then `HYA_CONFIG`.
 #[must_use]
 pub fn selected_config_path() -> Option<PathBuf> {
-    CLI_CONFIG.get().cloned().or_else(|| {
-        std::env::var_os("HYA_CONFIG")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    })
+    CLI_CONFIG
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .or_else(|| {
+            std::env::var_os("HYA_CONFIG")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 pub(super) fn check_legacy_config(path: &Path) -> anyhow::Result<()> {
@@ -462,7 +475,7 @@ pub(super) fn validate_base_config_shape(path: &Path) -> anyhow::Result<()> {
 
 /// Format a TOML parse error with message and line/column location without
 /// quoting raw source lines that might contain adjacent inline secrets.
-pub(super) fn format_toml_error(error: &toml::de::Error, raw: &str) -> String {
+pub(crate) fn format_toml_error(error: &toml::de::Error, raw: &str) -> String {
     if let Some(span) = error.span() {
         let offset = span.start.min(raw.len());
         let prefix = &raw[..offset];
@@ -564,7 +577,7 @@ enum Role {
 
 type Roles = BTreeMap<String, Role>;
 
-fn resolve_categories(file: &FileConfig) -> anyhow::Result<CategoryRegistry> {
+pub(super) fn resolve_categories(file: &FileConfig) -> anyhow::Result<CategoryRegistry> {
     let roles: BTreeMap<_, _> = file
         .categories
         .iter()

@@ -625,7 +625,7 @@ fn config_flag_overrides_environment_and_legacy_default() -> TestResult {
     let legacy = scratch
         .hya()
         .env_remove("HYA_CONFIG")
-        .args(["--bare", "models"])
+        .args(["--bare", "model", "list"])
         .output()?;
     let err = combined_text(&legacy);
     assert!(
@@ -639,7 +639,7 @@ fn config_flag_overrides_environment_and_legacy_default() -> TestResult {
     let from_env = scratch
         .hya()
         .env("HYA_CONFIG", &env_config)
-        .args(["--bare", "models"])
+        .args(["--bare", "model", "list"])
         .output()?;
     let err = combined_text(&from_env);
     assert!(
@@ -653,7 +653,7 @@ fn config_flag_overrides_environment_and_legacy_default() -> TestResult {
     let cli = scratch
         .hya()
         .env("HYA_CONFIG", &env_config)
-        .args(["--bare", "models", "--config"])
+        .args(["--bare", "model", "list", "--config"])
         .arg(&selected)
         .output()?;
     assert!(cli.status.success(), "{}", combined_text(&cli));

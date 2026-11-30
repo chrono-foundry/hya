@@ -69,9 +69,13 @@ impl BundleConfigLocation {
 
     fn layers(&self) -> anyhow::Result<(Option<toml::Table>, Option<toml::Table>)> {
         let external = match std::fs::read_to_string(&self.file) {
-            Ok(raw) => Some(
-                toml::from_str(&raw).with_context(|| format!("parse {}", self.file.display()))?,
-            ),
+            Ok(raw) => Some(toml::from_str(&raw).map_err(|error| {
+                anyhow::anyhow!(
+                    "parse {}: {}",
+                    self.file.display(),
+                    crate::config::format_toml_error(&error, &raw)
+                )
+            })?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(error).with_context(|| format!("read {}", self.file.display()));

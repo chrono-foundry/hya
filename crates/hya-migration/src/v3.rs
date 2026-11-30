@@ -82,19 +82,32 @@ impl Plan {
         for (path, kind, bytes) in &self.writes {
             let mode = match kind {
                 ArtifactKind::AuthJson => {
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-                        && !exists(parent)?
-                    {
-                        let mut builder = fs::DirBuilder::new();
-                        builder.recursive(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::DirBuilderExt as _;
-                            builder.mode(0o700);
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        if !exists(parent)? {
+                            let mut builder = fs::DirBuilder::new();
+                            builder.recursive(true);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::DirBuilderExt as _;
+                                builder.mode(0o700);
+                            }
+                            builder.create(parent).map_err(|e| {
+                                MigrationError::io(parent, "create private auth directory", e)
+                            })?;
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt as _;
+                                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                                    .map_err(|e| {
+                                        MigrationError::io(
+                                            parent,
+                                            "restrict private auth directory permissions",
+                                            e,
+                                        )
+                                    })?;
+                            }
                         }
-                        builder.create(parent).map_err(|e| {
-                            MigrationError::io(parent, "create private auth directory", e)
-                        })?;
                     }
                     Some(0o600)
                 }
@@ -553,9 +566,12 @@ fn yaml_table(path: &Path, raw: &str) -> Result<Table> {
 fn toml_value(path: &Path, value: Value) -> Result<Toml> {
     Ok(match value {
         Value::Object(map) => {
-            // YAML parses an unquoted braced environment reference as a singleton map.
+            // YAML parses unquoted `{env:VAR}` or `{file:/path}` references as a singleton map.
             if let (1, Some((key, Value::Null))) = (map.len(), map.iter().next())
-                && key.strip_prefix("env:").is_some_and(is_env_name)
+                && (key.strip_prefix("env:").is_some_and(is_env_name)
+                    || key
+                        .strip_prefix("file:")
+                        .is_some_and(|path| !path.trim().is_empty()))
             {
                 return Ok(Toml::String(format!("{{{key}}}")));
             }

@@ -346,10 +346,16 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
                     Ok((full, _)) => scan_global_flags(&argv, &full),
                     Err(_) => initial.clone(),
                 };
-                if let Some(path) = &refined.config {
-                    hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+                match &refined.config {
+                    Some(path) => hya_app::config::set_cli_config_path(std::path::absolute(path)?),
+                    None => hya_app::config::clear_cli_config_path(),
+                }
+                match &refined.profile {
+                    Some(profile) => hya_app::config::set_cli_profile(profile.clone()),
+                    None => hya_app::config::clear_cli_profile(),
                 }
                 if refined.config != initial.config
+                    || refined.profile != initial.profile
                     || refined.bare
                     || refined.bundles.is_some()
                     || (refined.pure && !initial.pure)

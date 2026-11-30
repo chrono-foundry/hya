@@ -74,18 +74,18 @@ export function mcpToolsServer(count: number): string[] {
   return ["bun", fileURLToPath(new URL("./fixtures/mcp-tools-server.ts", import.meta.url)), String(count)]
 }
 
-/** The backend config's `agents:` map of pinned models; empty when no agent is pinned. */
-function agentsYaml(models: Record<string, string> | undefined): string {
+/** The backend config's `[agents.*]` map of pinned models; empty when no agent is pinned. */
+function agentsToml(models: Record<string, string> | undefined): string {
   const entries = Object.entries(models ?? {})
   if (entries.length === 0) return ""
-  return "agents:\n" + entries.map(([agent, model]) => `  ${JSON.stringify(agent)}:\n    model: ${JSON.stringify(model)}\n`).join("")
+  return "\n" + entries.map(([agent, model]) => `[agents.${JSON.stringify(agent)}]\nmodel = ${JSON.stringify(model)}\n`).join("\n")
 }
 
-/** The backend config's `mcp:` map; JSON arrays and strings are valid YAML flow values. */
-function mcpYaml(servers: Record<string, McpServerOption> | undefined): string {
+/** The backend config's `[mcp.*]` map; JSON arrays and strings are valid TOML basic strings/arrays. */
+function mcpToml(servers: Record<string, McpServerOption> | undefined): string {
   const entries = Object.entries(servers ?? {})
-  if (entries.length === 0) return "mcp: {}\n"
-  return "mcp:\n" + entries.map(([name, server]) => `  ${JSON.stringify(name)}:\n    command: ${JSON.stringify(server.command)}\n`).join("")
+  if (entries.length === 0) return "\n[mcp]\n"
+  return "\n" + entries.map(([name, server]) => `[mcp.${JSON.stringify(name)}]\ncommand = ${JSON.stringify(server.command)}\n`).join("\n")
 }
 
 /**
@@ -105,46 +105,61 @@ export async function prepareBackend(root: string, setup: BackendSetup): Promise
   if (bundles) await writeProjectBundles(dir, bundles)
   if (fakeModel) {
     const hyaCfgDir = join(env.config!, "hya")
-    await mkdir(join(hyaCfgDir, "auth"), { recursive: true })
-    const limit = contextLimit ? `        limit: { context: ${contextLimit} }\n` : ""
-    const modelsYaml = modelIds.map((id) => {
+    const hyaDataDir = join(env.data!, "hya")
+    await mkdir(hyaCfgDir, { recursive: true })
+    await mkdir(hyaDataDir, { recursive: true })
+    const limit = contextLimit ? `limit = { context = ${contextLimit} }\n` : ""
+    const modelsToml = modelIds.map((id) => {
       const modalities = modelModalities?.[id]
-      const modalitiesYaml = modalities ? `        modalities: { input: [${modalities.join(", ")}] }\n` : ""
-      return `      - id: ${id}\n${limit}${modalitiesYaml}`
+      const modalitiesToml = modalities ? `modalities = { input = ${JSON.stringify(modalities)} }\n` : ""
+      return `\n[[providers.fake.models]]\nid = ${JSON.stringify(id)}\n${limit}${modalitiesToml}`
     }).join("")
     await writeFile(
-      join(hyaCfgDir, "config.yaml"),
-      `schema_version: 2\ndefault_model: ${fakeModelRef}\n` +
-        agentsYaml(agentModels) +
-        "providers:\n" +
-        "  fake:\n" +
-        `    kind: ${providerKinds[protocol]}\n` +
-        `    base_url: ${fakeModel.baseUrl}\n` +
-        "    api_key: e2e-test-key\n" +
-        "    models:\n" +
-        modelsYaml +
-        mcpYaml(mcpServers) +
-        "plugins: {}\n" +
-        "permission:\n" +
-        `  model: ${permission}\n` +
-        "  rules: []\n",
+      join(hyaCfgDir, "config.toml"),
+      `schema_version = 3\ndefault_model = ${JSON.stringify(fakeModelRef)}\n` +
+        agentsToml(agentModels) +
+        mcpToml(mcpServers) +
+        "\n[plugins]\n" +
+        "\n[permission]\n" +
+        `model = ${JSON.stringify(permission)}\n` +
+        "rules = []\n",
     )
-    await writeFile(join(hyaCfgDir, "auth", "fake.yaml"), "token: e2e-test-key\n")
+    await writeFile(
+      join(hyaCfgDir, "models.toml"),
+      "schema_version = 1\n\n" +
+        "[providers.fake]\n" +
+        `kind = ${JSON.stringify(providerKinds[protocol])}\n` +
+        `base_url = ${JSON.stringify(fakeModel.baseUrl)}\n` +
+        `api_key = "e2e-test-key"\n` +
+        modelsToml,
+    )
+    await writeFile(
+      join(hyaDataDir, "auth.json"),
+      JSON.stringify({ fake: { type: "api", token: "e2e-test-key" } }) + "\n",
+    )
   } else if (mcpServers) {
     // No fake model: the offline echo model, plus the MCP servers.
     const hyaCfgDir = join(env.config!, "hya")
     await mkdir(hyaCfgDir, { recursive: true })
-    await writeFile(join(hyaCfgDir, "config.yaml"), `schema_version: 2\n${mcpYaml(mcpServers)}`)
+    await writeFile(join(hyaCfgDir, "config.toml"), `schema_version = 3\n${mcpToml(mcpServers)}`)
   }
   return {
     dir,
-    env: { HOME: env.home!, XDG_CONFIG_HOME: env.config!, XDG_DATA_HOME: env.data!, XDG_STATE_HOME: env.state!, XDG_CACHE_HOME: env.cache! },
+    env: {
+      HOME: env.home!,
+      XDG_CONFIG_HOME: env.config!,
+      XDG_DATA_HOME: env.data!,
+      XDG_STATE_HOME: env.state!,
+      XDG_CACHE_HOME: env.cache!,
+      HYA_DISABLE_LOCAL_DISCOVERY: "1",
+      HYA_DISABLE_MODELS_FETCH: "1",
+    },
   }
 }
 
 export async function startBackend(root: string, setup: BackendSetup): Promise<{ child: ChildProcess; backend: Backend }> {
   const { dir, env } = await prepareBackend(root, setup)
-  const { HYA_MODEL: _model, ...inherited } = process.env
+  const { HYA_MODEL: _model, HYA_HOME: _hyaHome, ...inherited } = process.env
   const args = ["server", "run", "--bind", "127.0.0.1:0", "--db", join(root, "hya.db"), ...(setup.bare ? ["--bare"] : [])]
   const child = spawn(hyaBin, args, {
     cwd: dir,

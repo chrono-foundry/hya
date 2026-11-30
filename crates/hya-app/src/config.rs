@@ -41,19 +41,19 @@ pub use edit::{
     provider_declarations, provider_model_references, remove_model_entry, remove_provider_entry,
     set_default_model, set_model_entry, upsert_oauth_provider, upsert_provider_entry,
 };
-pub(crate) use file::parse_plugin_config;
 pub use file::{
     BundlesConfig, CONFIG_SCHEMA_VERSION, CodeMode, CreatedConfig, EngineSettings,
-    active_config_path, configured_builtin_bundles, configured_code_mode, ensure_config_file,
-    ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
+    active_config_path, clear_cli_config_path, configured_builtin_bundles, configured_code_mode,
+    ensure_config_file, ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
     load_configured_plugin_ids, resolve_event_bus_capacity, selected_config_path,
     set_cli_config_path,
 };
+pub(crate) use file::{format_toml_error, parse_plugin_config};
 pub use layers::{ConfigSource, EffectiveConfigReport, LayerProvenance, load_effective_config};
 pub(crate) use layers::{load_existing_layers, load_layers};
 pub use profile::{
-    ProfileConfig, ProfileDetail, ProfileSummary, cli_profile, list_profiles, set_cli_profile,
-    show_profile,
+    ProfileConfig, ProfileDetail, ProfileSummary, clear_cli_profile, cli_profile, list_profiles,
+    set_cli_profile, show_profile,
 };
 pub use provider::validate_base_url;
 pub(crate) use provider::{resolve_secret, unavailable_bundles as unavailable_provider_bundles};

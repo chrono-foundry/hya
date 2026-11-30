@@ -841,7 +841,15 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             validate_flag_caps(&cli, "hya config", caps)?;
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
             let db = absolute_db(resolve_default_db(cli.db.as_deref()));
-            config_cmd::run(command, &db, model, cli.bare, cli.bundles.as_deref(), cli.yolo).await
+            config_cmd::run(
+                command,
+                &db,
+                model,
+                cli.bare,
+                cli.bundles.as_deref(),
+                cli.yolo,
+            )
+            .await
         }
         // Bare `hya`: local TUI + WebUI against the local database's daemon.
         None => {

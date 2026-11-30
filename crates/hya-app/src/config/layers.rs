@@ -191,15 +191,21 @@ fn validate_project(config: &Path, table: &toml::Table, local: bool) -> anyhow::
             profile.display()
         );
     }
-    if !local {
+    if !local && let Some(permission) = table.get("permission") {
+        let model = permission.get("model").and_then(toml::Value::as_str);
         ensure!(
-            table
-                .get("permission")
-                .and_then(|value| value.get("model"))
-                .and_then(toml::Value::as_str)
-                != Some("danger"),
-            "shared project configuration cannot set permission.model = \"danger\""
+            !matches!(model, Some("danger" | "allow")),
+            "shared project configuration cannot set permission.model = {:?}",
+            model.unwrap_or_default()
         );
+        if let Some(rules) = permission.get("rules").and_then(toml::Value::as_array) {
+            for rule in rules {
+                ensure!(
+                    rule.get("permission").and_then(toml::Value::as_str) != Some("allow"),
+                    "shared project configuration cannot add allow permission rules"
+                );
+            }
+        }
     }
     if let Some(plugins) = table.get("plugins") {
         for (id, entry) in plugins.as_table().context("plugins must be a table")? {
@@ -324,15 +330,16 @@ pub(crate) fn load_existing_layers(
     }
     for (profile, layer) in profile_chain(config_file, &name, true)? {
         if selected_by_shared_project
-            && layer
+            && let Some(model) = layer
                 .get("permission")
                 .and_then(|value| value.get("model"))
                 .and_then(toml::Value::as_str)
-                == Some("danger")
+                .filter(|m| matches!(*m, "danger" | "allow"))
         {
             anyhow::bail!(
-                "shared project configuration cannot select profile {:?} because it sets permission.model = \"danger\"",
-                profile.name
+                "shared project configuration cannot select profile {:?} because it sets permission.model = {:?}",
+                profile.name,
+                model
             );
         }
         merge_layer(

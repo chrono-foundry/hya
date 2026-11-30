@@ -494,17 +494,60 @@ pub(super) fn resolve_provider_credential_with(
     })
 }
 
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
 pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
     if let Some(var) = raw.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')) {
         std::env::var(var).with_context(|| format!("config env var {var} is not set"))
     } else if let Some(path) = raw.strip_prefix("{file:").and_then(|s| s.strip_suffix('}')) {
-        Ok(std::fs::read_to_string(path)
-            .with_context(|| format!("read config value from {path}"))?
-            .trim()
-            .to_string())
+        use std::io::Read as _;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("read config value from {path}"))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("stat config value file {path}"))?;
+        anyhow::ensure!(
+            meta.is_file(),
+            "config value file {path} must be a regular file"
+        );
+        anyhow::ensure!(
+            meta.len() <= MAX_SECRET_FILE_BYTES,
+            "config value file {path} exceeds {MAX_SECRET_FILE_BYTES} bytes"
+        );
+        let mut buf = Vec::new();
+        file.take(MAX_SECRET_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("read config value from {path}"))?;
+        anyhow::ensure!(
+            (buf.len() as u64) <= MAX_SECRET_FILE_BYTES,
+            "config value file {path} exceeds {MAX_SECRET_FILE_BYTES} bytes"
+        );
+        let text = String::from_utf8(buf)
+            .with_context(|| format!("config value file {path} is not valid UTF-8"))?;
+        Ok(text.trim().to_string())
     } else {
         Ok(raw.to_string())
     }
+}
+
+fn resolve_header_map(
+    headers: &BTreeMap<String, String>,
+    resolve_secrets: bool,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    if !resolve_secrets {
+        return Ok(headers.clone());
+    }
+    let mut resolved = BTreeMap::new();
+    for (key, value) in headers {
+        resolved.insert(key.clone(), resolve_secret(value)?);
+    }
+    Ok(resolved)
+}
+
+fn resolve_compat(compat: &ModelCompat, resolve_secrets: bool) -> anyhow::Result<ModelCompat> {
+    let mut resolved = compat.clone();
+    resolved.headers = resolve_header_map(&compat.headers, resolve_secrets)?;
+    Ok(resolved)
 }
 
 /// Resolve selected providers, optionally expanding secret references.
@@ -632,16 +675,19 @@ pub(super) fn resolve_providers_filtered(
                     cost: detailed.and_then(|model| model.cost),
                     tools: detailed.and_then(|model| model.tools),
                     prompt_cache: detailed.and_then(|model| model.prompt_cache),
-                    compat: detailed
-                        .map_or_else(ModelCompat::default, |model| model.compat.clone()),
+                    compat: match detailed {
+                        Some(model) => resolve_compat(&model.compat, resolve_secrets)?,
+                        None => ModelCompat::default(),
+                    },
                 },
             });
         }
         // Keep inline api_key unresolved here so saved credentials in `auth.json`
         // take precedence in `resolve_provider_credential` without failing on an
         // unused `{env:...}` or `{file:...}` reference.
-        let _ = resolve_secrets;
         let api_key = provider.api_key.clone();
+        let headers = resolve_header_map(&provider.headers, resolve_secrets)?;
+        let compat = resolve_compat(&provider.compat, resolve_secrets)?;
         out.push(ParsedProvider {
             id: id.clone(),
             kind: kind.to_string(),
@@ -650,8 +696,8 @@ pub(super) fn resolve_providers_filtered(
             models,
             retry: resolve_provider_retry(global_retry, provider.retry.as_ref()),
             prompt_cache: provider.prompt_cache,
-            headers: provider.headers.clone(),
-            compat: provider.compat.clone(),
+            headers,
+            compat,
             include: provider.include.clone(),
             exclude: provider.exclude.clone(),
             registry: None,
