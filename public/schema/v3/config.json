@@ -19,6 +19,20 @@
       ],
       "description": "Models catalog path override."
     },
+    "permissions_file": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "User-local permissions file override."
+    },
+    "permission_preset": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Named preset in the selected permissions file."
+    },
     "default_model": {
       "type": [
         "string",
@@ -134,16 +148,6 @@
       "additionalProperties": {
         "$ref": "#/$defs/Role"
       }
-    },
-    "permission": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/PermissionConfig"
-        },
-        {
-          "type": "null"
-        }
-      ]
     },
     "provider_retry": {
       "anyOf": [
@@ -372,75 +376,6 @@
         }
       ],
       "description": "A role declaration accepts a model/alias or an ordered candidate list."
-    },
-    "PermissionConfig": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "model": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Permission"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Policy model (`allow` / `default` / `strict` / `danger`)."
-        },
-        "rules": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/PermissionRuleConfig"
-          }
-        }
-      }
-    },
-    "Permission": {
-      "type": "string",
-      "enum": [
-        "allow",
-        "default",
-        "strict",
-        "danger"
-      ]
-    },
-    "PermissionRuleConfig": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "target": {
-          "$ref": "#/$defs/Target"
-        },
-        "selector": {
-          "type": "string"
-        },
-        "permission": {
-          "$ref": "#/$defs/PermissionModeConfig"
-        }
-      },
-      "required": [
-        "target",
-        "selector",
-        "permission"
-      ]
-    },
-    "Target": {
-      "type": "string",
-      "enum": [
-        "tool",
-        "mcp",
-        "command"
-      ]
-    },
-    "PermissionModeConfig": {
-      "type": "string",
-      "enum": [
-        "allow",
-        "deny",
-        "ask"
-      ],
-      "description": "Rule effect, spelled in lowercase like `permission.model`."
     },
     "ProviderRetryFile": {
       "type": "object",

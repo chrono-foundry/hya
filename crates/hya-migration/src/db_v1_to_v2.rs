@@ -224,13 +224,13 @@ fn decode_owner_run_id_blob(blob: &[u8]) -> Result<String> {
 
 /// Copy `db_path` (plus `-wal` and `-shm` if present) into a private staging
 /// directory so reading never modifies the original file or WAL sidecars.
-struct StagingDbCopy {
+pub(crate) struct StagingDbCopy {
     dir: PathBuf,
-    db_path: PathBuf,
+    pub(crate) db_path: PathBuf,
 }
 
 impl StagingDbCopy {
-    fn create(source: &Path) -> Result<Self> {
+    pub(crate) fn create(source: &Path) -> Result<Self> {
         let temp_name = unique_temp_path(source, "stage")?;
         let leaf = temp_name
             .file_name()

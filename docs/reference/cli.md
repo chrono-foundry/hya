@@ -202,7 +202,7 @@ Uses `~/.local/state/hya/sessions.db` unless `--db <PATH>` is given:
 
 | Command | Output and behavior |
 | --- | --- |
-| `hya config schema [config\|models\|profile\|tui] [-o\|--output PATH]` | Emit the named Draft 2020-12 JSON Schema with a trailing newline. Defaults to `config` and writes to stdout unless given an output path. |
+| `hya config schema [config\|models\|profile\|tui\|permissions] [-o\|--output PATH]` | Emit the named Draft 2020-12 JSON Schema with a trailing newline. Defaults to `config` and writes to stdout unless given an output path. |
 | `hya config validate [--profile NAME] [--dir PATH] [--json]` | Check the base, profile ancestors, applicable registered Project files, active models declarations, the resolved permissions file and selected preset, and optional TUI TOML. Model checks run offline. The TUI check parses TOML and requires version 2 when declared. `--dir` selects the directory for Project lookup. JSON is `{"ok":true}` or `{"ok":false,"error":"…"}`. Failure exits nonzero. |
 | `hya config show [--effective] [--profile NAME] [--json]` | Print merged configuration as pretty JSON before credential resolution. `--effective` adds per-key source annotations in text. JSON contains `effective` and a `provenance` array of `{key: string[], sources: string[]}`. Secret-bearing values are masked as `<redacted>`. Literal `{env:VAR}` references may be shown. |
 | `hya config paths [--profile NAME] [--json]` | Print resolved paths and active profile. Unavailable values are `null` in JSON and omitted in text. |

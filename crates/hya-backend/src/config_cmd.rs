@@ -15,7 +15,7 @@ pub(crate) enum ConfigCommand {
     /// Print or write the schema for a declarative TOML file.
     Schema {
         /// Schema name.
-        #[arg(default_value = "config", value_parser = ["config", "models", "profile", "tui"])]
+        #[arg(default_value = "config", value_parser = ["config", "models", "profile", "tui", "permissions"])]
         kind: String,
         /// Write the schema to this file.
         #[arg(short, long)]

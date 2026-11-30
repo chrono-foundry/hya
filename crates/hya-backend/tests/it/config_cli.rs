@@ -36,7 +36,7 @@ fn schema_outputs_all_published_ids_and_writes_files() -> anyhow::Result<()> {
         json(run(home.path(), &["config", "schema"])?)?["$id"],
         "https://hya.ed-aisys.com/schema/v3/config.json"
     );
-    for kind in ["models", "profile", "tui"] {
+    for kind in ["models", "profile", "tui", "permissions"] {
         let output = run(
             home.path(),
             &["config", "schema", kind, "-o", "schema.json"],
