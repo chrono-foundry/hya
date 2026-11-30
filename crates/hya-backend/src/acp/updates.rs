@@ -57,9 +57,17 @@ impl Updates {
             pb::part_info::Kind::Reasoning(r) if !user => {
                 acp::SessionUpdate::AgentThoughtChunk(text(self.delta(&part.id, &r.text)?))
             }
-            pb::part_info::Kind::Attachment(a) if user && !a.path.is_empty() => {
+            pb::part_info::Kind::Attachment(a) if user => {
                 if self.sent_text.insert(part.id.clone(), 0).is_some() {
                     return None;
+                }
+                if a.path.is_empty() {
+                    let label = if a.mime.is_empty() {
+                        format!("[Image: {}]", a.name)
+                    } else {
+                        format!("[Image: {} ({})]", a.name, a.mime)
+                    };
+                    return Some(acp::SessionUpdate::UserMessageChunk(text(&label)));
                 }
                 let link = acp::ResourceLink::new(a.name.clone(), format!("file://{}", a.path))
                     .mime_type((!a.mime.is_empty()).then(|| a.mime.clone()));
@@ -336,5 +344,31 @@ mod tests {
             panic!("expected a diff");
         };
         assert_eq!(diff.path, Path::new("/repo/outside.rs"));
+    }
+
+    #[test]
+    fn replay_includes_a_pathless_user_image_once() {
+        let mut updates = Updates::new(PathBuf::from("/w"));
+        let message = pb::MessageInfo {
+            role: pb::Role::User as i32,
+            ..message(vec![pb::PartInfo {
+                id: "image".into(),
+                kind: Some(pb::part_info::Kind::Attachment(pb::AttachmentPart {
+                    name: "image-1".into(),
+                    mime: "image/png".into(),
+                    ..Default::default()
+                })),
+            }])
+        };
+        let sent = updates.message(&message);
+        let [acp::SessionUpdate::UserMessageChunk(chunk)] = sent.as_slice() else {
+            panic!("expected an image placeholder, got {sent:?}");
+        };
+        assert_eq!(chunk.message_id, Some(acp::MessageId::new("m")));
+        let acp::ContentBlock::Text(text) = &chunk.content else {
+            panic!("expected a text placeholder");
+        };
+        assert_eq!(text.text, "[Image: image-1 (image/png)]");
+        assert!(updates.message(&message).is_empty());
     }
 }
