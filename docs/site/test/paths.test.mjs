@@ -27,7 +27,7 @@ test('resolvePagesBase and resolveDocsBase nest Starlight under /docs', () => {
 test('sidebar groups include pages loaded outside Starlight’s default content directory', () => {
   assert.ok(documentLinks('architecture').some(({ slug }) => slug === 'architecture/overview'));
   assert.ok(documentLinks('protocol').some(({ slug }) => slug === 'protocol/index'));
-  assert.ok(documentLinks('adr').some(({ slug }) => slug.startsWith('adr/')));
+  assert.ok(documentLinks('contributing').some(({ slug }) => slug === 'contributing/development'));
 });
 
 test('README routes and links work at the root and under a Pages base path', () => {

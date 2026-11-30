@@ -15,7 +15,7 @@
   <rect x="12" y="12" width="1136" height="496" rx="10" fill="none" stroke="#1e293b" stroke-width="1.5"/>
 
   <text x="36" y="46" fill="#f8fafc" font-size="19" font-weight="700">hya  —  Episodic Resident Subagents, Vertical Channels &amp; Zero-Trust Relay</text>
-  <text x="36" y="68" fill="#94a3b8" font-size="12">ADR-0015 Episodic Actors · ADR-0016 Vertical #announce / #DM Channels · ADR-0025 Noise_NKpsk0 Secure Relay</text>
+  <text x="36" y="68" fill="#94a3b8" font-size="12">Episodic Resident Actors · Vertical #announce / #DM Channels · Noise_NKpsk0 Secure Relay</text>
 
   <!-- Left Half: Episodic Subagent Lifecycle & Vertical Hierarchy -->
   <rect x="28" y="88" width="564" height="404" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
@@ -59,12 +59,12 @@
   <text x="62" y="374" fill="#94a3b8" font-size="11">" Depth 0 (Root): main   ↔  ↔ [#DM-xxxx] ↔  ↔ ¶  Depth 1: main/hya-task-exusiai   ↔  ↔ [#DM-yyyy] ↔  ↔ ¶  Depth 2: .../hya-task-amiya</text>
   <text x="62" y="395" fill="#94a3b8" font-size="11">" Unit Broadcast (#announce-zzzz): Leader-post only; no member list exposed; archived members excluded</text>
   <text x="62" y="416" fill="#94a3b8" font-size="11">" Depth 2 Leaf Rule: Orchestration tools (task, archive, workflow, list_agents, search_agent) hidden at depth 2</text>
-  <text x="62" y="437" fill="#34d399" font-size="11">" Workflow Unification (ADR-0017): Compiled Workflow stages execute as resident actors on this exact substrate</text>
+  <text x="62" y="437" fill="#34d399" font-size="11">" Workflow Unification: Compiled Workflow stages execute as resident actors on this exact substrate</text>
   <text x="62" y="458" fill="#64748b" font-size="10.5">" Invariant: "While I am live, my parent is live"  —  a parent cannot report/archive until all direct children archive</text>
 
   <!-- Right Half: Zero-Trust Secure Relay & Hot Reload -->
   <rect x="608" y="88" width="524" height="236" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
-  <text x="626" y="111" fill="#a78bfa" font-size="11.5" font-weight="700" letter-spacing="0.06em">ZERO-TRUST END-TO-END ENCRYPTED RELAY (ADR-0025)</text>
+  <text x="626" y="111" fill="#a78bfa" font-size="11.5" font-weight="700" letter-spacing="0.06em">ZERO-TRUST END-TO-END ENCRYPTED RELAY</text>
 
   <rect x="626" y="126" width="150" height="92" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2"/>
   <text x="638" y="147" fill="#f1f5f9" font-size="12" font-weight="600">Client Machine</text>
@@ -93,9 +93,9 @@
   <text x="640" y="272" fill="#94a3b8" font-size="10.8">" Link: hya://&lt;host&gt;/&lt;room_id&gt;?t=&lt;auto|grpc|ws&gt;#&lt;x25519_pub&gt;.&lt;psk&gt;</text>
   <text x="640" y="290" fill="#94a3b8" font-size="10.8">" Works across HTTP/1.1 proxies &amp; CDNs; hya serve relay rotate revokes old links</text>
 
-  <!-- Bottom Right: Hot Reload vs Stop/Start (ADR-0031) -->
+  <!-- Bottom Right: Hot Reload vs Stop/Start -->
   <rect x="608" y="338" width="524" height="154" rx="10" fill="#1e293b" fill-opacity="0.55" stroke="#334155"/>
-  <text x="626" y="361" fill="#34d399" font-size="11.5" font-weight="700" letter-spacing="0.06em">HOT RELOAD VS BINARY STOP/START RECOVERY (ADR-0031)</text>
+  <text x="626" y="361" fill="#34d399" font-size="11.5" font-weight="700" letter-spacing="0.06em">HOT RELOAD VS BINARY STOP/START RECOVERY</text>
 
   <rect x="626" y="374" width="238" height="102" rx="7" fill="#0f172a" stroke="#34d399" stroke-width="1.1"/>
   <text x="640" y="395" fill="#34d399" font-size="12" font-weight="600">Extensions → Hot Reload</text>

@@ -235,13 +235,13 @@ Full documentation is published at **[chrono-foundry.github.io/hya/docs](https:/
 | [Extending Hya](docs/extend/overview.md) · [Bundles](docs/extend/bundles.md) · [Native ABI v2](docs/extend/native-abi.md) | Authoring `.hyabundle` packages, Rust `cdylib` bundles, plugins, and `@hya/tui-sdk` panes |
 | [`hya.v2` Protocol & SDK](docs/protocol/README.md) | Protobuf services, `/v2` HTTP+SSE+WS, gRPC, `BundleApi`, and `hya-sdk` |
 | [CLI Reference](docs/reference/cli.md) · [Configuration](docs/reference/configuration.md) | Complete CLI flags, Config v3 (`config.toml`), profiles, and [built-in tools](docs/reference/tools-and-presets.md) |
-| [Architecture](docs/architecture/overview.md) · [Contributing](docs/contributing/development.md) | Kernel & event-sourcing internals, crate map, ADRs, and development guide |
+| [Architecture](docs/architecture/overview.md) · [Contributing](docs/contributing/development.md) | Kernel & event-sourcing internals, crate map, and development guide |
 
 ---
 
 ## Development
 
-Prerequisites: **Rust `1.91`+** (edition 2024), **Bun `1.4.2`+**, and standard C/OpenSSL build headers on Linux (`build-essential pkg-config libssl-dev`).
+Prerequisites: **Rust `1.100.1`** (pinned in `rust-toolchain.toml`; MSRV `1.91`, edition 2024), **Bun `1.4.2`+**, and standard C/OpenSSL build headers on Linux (`build-essential pkg-config libssl-dev`).
 
 ```sh
 git clone https://github.com/chrono-foundry/hya.git

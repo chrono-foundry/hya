@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "name": "echo",
+  "description": "Return input as deterministic JSON text.",
+  "permission": "read_only",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "value": { "type": "string", "description": "Value to echo back." }
+    }
+  },
+  "entrypoint": {
+    "js": "extensions/alpha.js#echo"
+  }
+}
