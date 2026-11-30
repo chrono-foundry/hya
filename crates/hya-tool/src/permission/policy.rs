@@ -1,0 +1,843 @@
+use std::path::{Component, Path, PathBuf};
+
+use super::{
+    Action, Invocation, InvocationDecision, Mode, PermissionModel, Resource, glob_match,
+    grant_directory,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+/// Whether a project's local configuration may be loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectTrust {
+    /// Refuse to open the project.
+    None,
+    /// Open without project-local configuration or skills.
+    Limited,
+    /// Load project-local configuration and skills.
+    All,
+}
+
+impl ProjectTrust {
+    /// Parse the lowercase configuration label.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "limited" => Some(Self::Limited),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Lowercase configuration label.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Limited => "limited",
+            Self::All => "all",
+        }
+    }
+}
+
+impl std::fmt::Display for ProjectTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A recorded trust decision, or an undecided project that needs user input.
+pub type ProjectTrustStatus = Option<ProjectTrust>;
+
+/// User-authored lists of Claude Code-style permission rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionRuleSpec {
+    /// Fallback mode after configured rules.
+    pub default_mode: PermissionModel,
+    /// Let bypass ignore explicit deny entries.
+    pub bypass_ignores_deny: bool,
+    /// Denials evaluated first.
+    pub deny: Vec<String>,
+    /// Prompts evaluated before allows.
+    pub ask: Vec<String>,
+    /// Grants evaluated before the fallback mode.
+    pub allow: Vec<String>,
+    /// Absolute directories trusted for external-directory checks.
+    pub additional_directories: Vec<PathBuf>,
+}
+
+/// An invalid entry in a permission policy.
+#[derive(Debug, thiserror::Error)]
+pub enum PermissionRuleError {
+    /// A rule has invalid syntax or a selector unsupported by its tool.
+    #[error("invalid permission rule {0:?}: {1}")]
+    Syntax(String, &'static str),
+    /// A Bash regex failed to compile.
+    #[error("invalid Bash regex in {0:?}: {1}")]
+    Regex(String, #[source] regex::Error),
+    /// Additional directories must be absolute and resolvable.
+    #[error("invalid additional directory {0:?}: {1}")]
+    Directory(PathBuf, #[source] std::io::Error),
+}
+
+#[derive(Clone, Debug)]
+enum Pattern {
+    Any,
+    Glob(String),
+    Regex(Regex),
+    Domain(String),
+    Directory(String),
+}
+
+/// Compiled Claude Code-style rule for a single tool or operation.
+#[derive(Clone, Debug)]
+pub struct ParsedRule {
+    action: Action,
+    pattern: Pattern,
+}
+
+impl ParsedRule {
+    /// Parse a bare tool name or a `Tool(pattern)` rule.
+    ///
+    /// # Errors
+    /// Returns an error for malformed syntax, invalid Bash regexes, or invalid directories.
+    pub fn parse(rule: &str) -> Result<Self, PermissionRuleError> {
+        let rule = rule.trim();
+        let invalid = |reason| PermissionRuleError::Syntax(rule.to_owned(), reason);
+        let (name, selector) = match rule.split_once('(') {
+            Some((name, tail)) => {
+                let selector = tail
+                    .strip_suffix(')')
+                    .map(str::trim)
+                    .filter(|selector| !selector.is_empty())
+                    .ok_or_else(|| {
+                        invalid("expected a nonempty pattern and closing parenthesis")
+                    })?;
+                (name.trim(), Some(selector))
+            }
+            None => (rule, None),
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.*".contains(&byte))
+            || (name.contains('*') && !name.starts_with("mcp__"))
+        {
+            return Err(invalid("invalid tool name"));
+        }
+
+        let name_lower = name.to_ascii_lowercase();
+        let action = match name_lower.as_str() {
+            "bash" => Action::Bash,
+            "read" => Action::Read,
+            "edit" => Action::Edit,
+            "write" => Action::custom("write"),
+            "webfetch" => Action::WebFetch,
+            "websearch" => Action::WebSearch,
+            "mcp" => Action::Mcp,
+            "skill" => Action::Skill,
+            "externaldir" => Action::ExternalDirectory,
+            "tool" => Action::Tool,
+            _ if name.starts_with("mcp__") => {
+                if selector.is_some() {
+                    return Err(invalid("use Mcp(pattern) for an MCP selector"));
+                }
+                return Ok(Self {
+                    action: Action::Mcp,
+                    pattern: Pattern::Glob(name.to_owned()),
+                });
+            }
+            _ => {
+                if selector.is_some() {
+                    return Err(invalid("use Tool(pattern) for custom tool names"));
+                }
+                return Ok(Self {
+                    action: Action::Tool,
+                    pattern: Pattern::Glob(name.to_owned()),
+                });
+            }
+        };
+        let pattern = match (&action, selector) {
+            (Action::ExternalDirectory, Some(path))
+                if clean_absolute(Path::new(path)) && !path.contains('*') =>
+            {
+                Pattern::Directory(path.to_owned())
+            }
+            (Action::ExternalDirectory, _) => {
+                return Err(invalid("expected an exact absolute directory"));
+            }
+            (_, None) => Pattern::Any,
+            (Action::Bash, Some(regex)) if regex.starts_with("re:") => Pattern::Regex(
+                Regex::new(&regex[3..])
+                    .map_err(|error| PermissionRuleError::Regex(rule.to_owned(), error))?,
+            ),
+            (Action::WebFetch, Some(domain)) if domain.starts_with("domain:") => {
+                let domain = &domain[7..];
+                let host = domain.strip_prefix("*.").unwrap_or(domain);
+                if !dns_name(host) {
+                    return Err(invalid("expected a DNS host or *.host after domain:"));
+                }
+                Pattern::Domain(domain.to_ascii_lowercase())
+            }
+            (Action::Mcp, Some(pattern)) => Pattern::Glob(normalize_mcp(pattern)),
+            (_, Some(pattern)) => Pattern::Glob(pattern.to_owned()),
+        };
+        Ok(Self { action, pattern })
+    }
+
+    /// Check a concrete operation. Relative file rules use the supplied workdir.
+    #[must_use]
+    pub fn matches(&self, action: &Action, resource: &Resource, workdir: Option<&Path>) -> bool {
+        let target = resource.pattern();
+        self.matches_target(action, Some(&target), workdir)
+    }
+
+    fn matches_target(
+        &self,
+        action: &Action,
+        target: Option<&str>,
+        workdir: Option<&Path>,
+    ) -> bool {
+        if &self.action != action
+            && !(self.action == Action::Read && *action == Action::Grep)
+            && !(self.action == Action::Edit && action.as_str() == "write")
+        {
+            return false;
+        }
+        if matches!(self.pattern, Pattern::Any) {
+            return true;
+        }
+        let Some(target) = target else { return false };
+        match &self.pattern {
+            Pattern::Any => true,
+            Pattern::Regex(regex) => regex.is_match(target.trim()),
+            Pattern::Domain(domain) => http_host(target).is_some_and(|host| {
+                let host = host.to_ascii_lowercase();
+                if let Some(suffix) = domain.strip_prefix("*.") {
+                    host.strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                } else {
+                    host == *domain
+                }
+            }),
+            Pattern::Directory(path) => Path::new(path) == Path::new(grant_directory(target)),
+            Pattern::Glob(glob) => match action {
+                Action::Bash => glob_match(glob, target.trim()),
+                Action::Mcp => glob_match(glob, &normalize_mcp(target)),
+                Action::Read | Action::Grep | Action::Edit => path_matches(glob, target, workdir),
+                _ if action.as_str() == "write" => path_matches(glob, target, workdir),
+                _ => glob_match(glob, target),
+            },
+        }
+    }
+}
+
+fn clean_absolute(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+}
+
+fn path_matches(glob: &str, target: &str, workdir: Option<&Path>) -> bool {
+    let glob = glob.trim_start_matches("./");
+    let target = target.trim_start_matches("./");
+    let path = Path::new(target);
+    if Path::new(glob).is_absolute() {
+        return if path.is_absolute() {
+            glob_match(glob, target)
+        } else {
+            workdir.is_some_and(|dir| glob_match(glob, &dir.join(path).to_string_lossy()))
+        };
+    }
+    if path.is_absolute() {
+        return workdir
+            .and_then(|dir| path.strip_prefix(dir).ok())
+            .is_some_and(|relative| glob_match(glob, &relative.to_string_lossy()));
+    }
+    glob_match(glob, target)
+}
+
+fn dns_name(host: &str) -> bool {
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn http_host(url: &str) -> Option<&str> {
+    let (scheme, tail) = url.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || url.contains('\\')
+        || url.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    let authority = tail.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = match host_port.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        Some(_) => return None,
+        None => host_port,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    dns_name(host).then_some(host)
+}
+
+fn normalize_mcp(name: &str) -> String {
+    if name == "*" || name.starts_with("mcp__") {
+        return name.to_owned();
+    }
+    format!("mcp__{}", name.replace(':', "__"))
+}
+
+/// Convert an action and grant pattern into a TOML-compatible permission rule.
+#[must_use]
+pub fn format_rule_for_grant(action: Action, pattern: &str) -> String {
+    let name = match action {
+        Action::Bash => "Bash",
+        Action::Read | Action::Grep => "Read",
+        Action::Edit => "Edit",
+        Action::WebFetch => "WebFetch",
+        Action::WebSearch => "WebSearch",
+        Action::Skill => "Skill",
+        Action::Mcp if pattern != "*" => return normalize_mcp(pattern),
+        Action::Mcp => "Mcp",
+        Action::ExternalDirectory => return format!("ExternalDir({})", grant_directory(pattern)),
+        Action::Tool => "Tool",
+        _ if action.as_str() == "write" => "Write",
+        _ => return format!("Tool({})", action.as_str()),
+    };
+    format!("{name}({pattern})")
+}
+
+/// Compiled policy for one project or the user default scope.
+#[derive(Clone, Debug)]
+pub struct PermissionPolicy {
+    pub(super) spec: PermissionRuleSpec,
+    deny: Vec<ParsedRule>,
+    ask: Vec<ParsedRule>,
+    allow: Vec<ParsedRule>,
+    pub(super) additional_directories: Vec<PathBuf>,
+}
+
+impl PermissionPolicy {
+    /// Compile all rules and canonicalize externally authorized directories.
+    ///
+    /// # Errors
+    /// Returns the first invalid rule or additional directory.
+    pub fn compile(spec: PermissionRuleSpec) -> Result<Self, PermissionRuleError> {
+        let compile = |rules: &[String]| {
+            rules
+                .iter()
+                .map(|rule| ParsedRule::parse(rule))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let deny = compile(&spec.deny)?;
+        let ask = compile(&spec.ask)?;
+        let allow = compile(&spec.allow)?;
+        let additional_directories = spec
+            .additional_directories
+            .iter()
+            .map(|path| {
+                if !path.is_absolute() {
+                    return Err(PermissionRuleError::Directory(
+                        path.clone(),
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "expected an absolute path",
+                        ),
+                    ));
+                }
+                path.canonicalize()
+                    .map_err(|error| PermissionRuleError::Directory(path.clone(), error))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            spec,
+            deny,
+            ask,
+            allow,
+            additional_directories,
+        })
+    }
+
+    /// Configured fallback mode.
+    #[must_use]
+    pub fn default_mode(&self) -> PermissionModel {
+        self.spec.default_mode
+    }
+
+    pub(super) fn decision(
+        &self,
+        model: PermissionModel,
+        matches: impl Fn(&ParsedRule) -> bool,
+    ) -> Option<Mode> {
+        if model == PermissionModel::Danger {
+            return Some(Mode::Allow);
+        }
+        if !(model == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
+            && self.deny.iter().any(&matches)
+        {
+            return Some(Mode::Deny);
+        }
+        if self.ask.iter().any(&matches) {
+            return Some(model.resolve_ask());
+        }
+        self.allow.iter().any(matches).then_some(Mode::Allow)
+    }
+
+    pub(super) fn resource_rule(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+        workdir: Option<&Path>,
+    ) -> Option<Mode> {
+        self.decision(model, |rule| rule.matches(action, resource, workdir))
+    }
+
+    pub(super) fn resource_fallback(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+    ) -> Mode {
+        if *action == Action::ExternalDirectory
+            && let Resource::Path(target) = resource
+            && let path = Path::new(grant_directory(target))
+            && clean_absolute(path)
+            && self
+                .additional_directories
+                .iter()
+                .any(|dir| path.starts_with(dir))
+        {
+            return Mode::Allow;
+        }
+        model.fallback(
+            *action == Action::Read || *action == Action::Grep || *action == Action::Glob,
+            *action == Action::Edit || action.as_str() == "write",
+        )
+    }
+
+    /// Evaluate a resource. File checks rely on the caller's separate workspace boundary check.
+    #[must_use]
+    pub fn evaluate_resource(
+        &self,
+        action: &Action,
+        resource: &Resource,
+        workdir: Option<&Path>,
+    ) -> Mode {
+        let model = self.default_mode();
+        self.resource_rule(model, action, resource, workdir)
+            .unwrap_or_else(|| self.resource_fallback(model, action, resource))
+    }
+
+    /// Evaluate the invocation's tool name, classification, and any concrete resource.
+    #[must_use]
+    pub fn evaluate_invocation(
+        &self,
+        invocation: &Invocation,
+        workdir: Option<&Path>,
+    ) -> InvocationDecision {
+        self.invocation_decision(self.default_mode(), invocation, workdir)
+    }
+
+    pub(super) fn invocation_decision(
+        &self,
+        model: PermissionModel,
+        invocation: &Invocation,
+        workdir: Option<&Path>,
+    ) -> InvocationDecision {
+        let (action, resource) = invocation.permission();
+        let matched = self.decision(model, |rule| {
+            invocation_matches(rule, invocation, &action, &resource, workdir)
+        });
+        let mode = matched.unwrap_or_else(|| {
+            if action == Action::Tool {
+                model.fallback(
+                    invocation.fallback == Mode::Allow,
+                    invocation
+                        .operation()
+                        .is_some_and(|op| op == Action::Edit || op.as_str() == "write"),
+                )
+            } else {
+                self.resource_fallback(model, &action, &resource)
+            }
+        });
+        InvocationDecision {
+            mode,
+            subject: invocation.primary.clone(),
+        }
+    }
+
+    pub(super) fn combined_resource(
+        &self,
+        model: PermissionModel,
+        action: &Action,
+        resource: &Resource,
+        invocation: Option<&Invocation>,
+        workdir: Option<&Path>,
+    ) -> Mode {
+        self.decision(model, |rule| {
+            rule.matches(action, resource, workdir)
+                || invocation.is_some_and(|invocation| {
+                    let (action, resource) = invocation.permission();
+                    invocation_matches(rule, invocation, &action, &resource, workdir)
+                })
+        })
+        .unwrap_or_else(|| self.resource_fallback(model, action, resource))
+    }
+}
+
+fn invocation_matches(
+    rule: &ParsedRule,
+    invocation: &Invocation,
+    action: &Action,
+    resource: &Resource,
+    workdir: Option<&Path>,
+) -> bool {
+    rule.matches(action, resource, workdir)
+        || invocation.subjects.iter().any(|subject| {
+            let (action, resource) = subject.permission();
+            rule.matches(&action, &resource, workdir)
+        })
+        || (*action == Action::Tool
+            && invocation
+                .operation()
+                .is_some_and(|operation| rule.matches_target(&operation, None, workdir)))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::PermissionPlane;
+
+    fn policy(
+        mode: PermissionModel,
+        deny: &[&str],
+        ask: &[&str],
+        allow: &[&str],
+    ) -> PermissionPolicy {
+        let strings = |rules: &[&str]| rules.iter().map(|rule| (*rule).to_owned()).collect();
+        PermissionPolicy::compile(PermissionRuleSpec {
+            default_mode: mode,
+            deny: strings(deny),
+            ask: strings(ask),
+            allow: strings(allow),
+            ..PermissionRuleSpec::default()
+        })
+        .expect("compile policy")
+    }
+
+    #[test]
+    fn matches_each_rule_family() {
+        let workdir = Path::new("/repo");
+        for (rule, action, resource, expected) in [
+            (
+                "Bash(ls *)",
+                Action::Bash,
+                Resource::Command("ls -la ".into()),
+                true,
+            ),
+            (
+                "Bash(ls *)",
+                Action::Bash,
+                Resource::Command("lsof".into()),
+                false,
+            ),
+            (
+                "Bash(re:^git (status|diff)$)",
+                Action::Bash,
+                Resource::Command("git diff".into()),
+                true,
+            ),
+            (
+                "Read(./.env)",
+                Action::Read,
+                Resource::Path("/repo/.env".into()),
+                true,
+            ),
+            (
+                "Read(.env)",
+                Action::Read,
+                Resource::Path("/elsewhere/.env".into()),
+                false,
+            ),
+            (
+                "Read(src/**)",
+                Action::Grep,
+                Resource::Path("src/deep/lib.rs".into()),
+                true,
+            ),
+            (
+                "Edit(src/**)",
+                Action::custom("write"),
+                Resource::Path("src/lib.rs".into()),
+                true,
+            ),
+            (
+                "Write(src/**)",
+                Action::Edit,
+                Resource::Path("src/lib.rs".into()),
+                false,
+            ),
+            (
+                "WebFetch(domain:*.example.org)",
+                Action::WebFetch,
+                Resource::Url("https://docs.EXAMPLE.org:443/a".into()),
+                true,
+            ),
+            (
+                "WebFetch(domain:example.org)",
+                Action::WebFetch,
+                Resource::Url("https://example.org@evil.org/a".into()),
+                false,
+            ),
+            (
+                "WebFetch(domain:example.org)",
+                Action::WebFetch,
+                Resource::Url("https://example.org.evil.org/a".into()),
+                false,
+            ),
+            (
+                "WebFetch(https://example.org/*)",
+                Action::WebFetch,
+                Resource::Url("https://example.org/a".into()),
+                true,
+            ),
+            (
+                "WebSearch",
+                Action::WebSearch,
+                Resource::WebSearch("rust".into()),
+                true,
+            ),
+            (
+                "mcp__github__*",
+                Action::Mcp,
+                Resource::Command("github:list".into()),
+                true,
+            ),
+            (
+                "Mcp(github:list)",
+                Action::Mcp,
+                Resource::Command("mcp__github__list".into()),
+                true,
+            ),
+            (
+                "Skill(deploy)",
+                Action::Skill,
+                Resource::Skill("deploy".into()),
+                true,
+            ),
+            (
+                "Tool(custom*)",
+                Action::Tool,
+                Resource::Tool("custom_run".into()),
+                true,
+            ),
+            (
+                "my_plugin__run",
+                Action::Tool,
+                Resource::Tool("my_plugin__run".into()),
+                true,
+            ),
+            (
+                "ExternalDir(/tmp/out)",
+                Action::ExternalDirectory,
+                Resource::Path("/tmp/out/*".into()),
+                true,
+            ),
+            (
+                "ExternalDir(/tmp/out)",
+                Action::ExternalDirectory,
+                Resource::Path("/tmp/out/nested/*".into()),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                ParsedRule::parse(rule).expect("valid rule").matches(
+                    &action,
+                    &resource,
+                    Some(workdir)
+                ),
+                expected,
+                "{rule}: {resource:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "Bash(",
+            "Bash()",
+            "Bash(re:[)",
+            "ExternalDir(relative)",
+            "ExternalDir(/tmp/*)",
+            "WebFetch(domain:../)",
+        ] {
+            assert!(ParsedRule::parse(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            format_rule_for_grant(Action::Mcp, "github:list"),
+            "mcp__github__list"
+        );
+        assert_eq!(
+            format_rule_for_grant(Action::ExternalDirectory, "/tmp/out/*"),
+            "ExternalDir(/tmp/out)"
+        );
+    }
+
+    #[test]
+    fn invocation_precedence_and_modes() {
+        let invocation = Invocation::command("bash", "git status");
+        let evaluate =
+            |policy: PermissionPolicy| policy.evaluate_invocation(&invocation, None).mode;
+        assert_eq!(
+            evaluate(policy(
+                PermissionModel::Default,
+                &["Bash"],
+                &["Bash"],
+                &["Bash"]
+            )),
+            Mode::Deny
+        );
+        assert_eq!(
+            evaluate(policy(
+                PermissionModel::Default,
+                &[],
+                &["Tool(bash)"],
+                &["Bash"]
+            )),
+            Mode::Ask
+        );
+        assert_eq!(
+            evaluate(policy(PermissionModel::DontAsk, &[], &["Bash"], &["Bash"])),
+            Mode::Deny
+        );
+        assert_eq!(
+            evaluate(policy(PermissionModel::DontAsk, &[], &[], &["Bash"])),
+            Mode::Allow
+        );
+        assert_eq!(
+            evaluate(policy(PermissionModel::Bypass, &["Bash"], &[], &[])),
+            Mode::Deny
+        );
+        assert_eq!(
+            evaluate(policy(PermissionModel::Bypass, &[], &["Bash"], &[])),
+            Mode::Allow
+        );
+        assert_eq!(
+            evaluate(
+                PermissionPolicy::compile(PermissionRuleSpec {
+                    default_mode: PermissionModel::Bypass,
+                    bypass_ignores_deny: true,
+                    deny: vec!["Bash".into()],
+                    ..PermissionRuleSpec::default()
+                })
+                .expect("compile policy")
+            ),
+            Mode::Allow
+        );
+
+        let write = Invocation::tool("write", Mode::Ask);
+        let evaluate_write = |model| {
+            policy(model, &[], &[], &[])
+                .evaluate_invocation(&write, None)
+                .mode
+        };
+        assert_eq!(evaluate_write(PermissionModel::AcceptEdits), Mode::Allow);
+        assert_eq!(evaluate_write(PermissionModel::Plan), Mode::Ask);
+        assert_eq!(evaluate_write(PermissionModel::DontAsk), Mode::Deny);
+
+        let read = Invocation::tool("read", Mode::Allow)
+            .with_resource(Action::Read, Resource::Path("/repo/.env".into()));
+        assert_eq!(
+            policy(PermissionModel::Default, &["Read(.env)"], &[], &["Read"])
+                .evaluate_invocation(&read, Some(Path::new("/repo")))
+                .mode,
+            Mode::Deny,
+        );
+    }
+
+    #[tokio::test]
+    async fn derived_planes_reload_independently_and_preserve_explicit_resource_rules() {
+        let (root, mut asks) = PermissionPlane::new(super::super::PermissionRules::default());
+        let project = root.with_policy(policy(
+            PermissionModel::AcceptEdits,
+            &[],
+            &["Write(secret)"],
+            &["Edit"],
+        ));
+        let sibling = root.with_policy(policy(PermissionModel::Bypass, &[], &[], &[]));
+        let invocation = Invocation::tool("write", Mode::Ask);
+        let authorized = project
+            .authorize(&invocation)
+            .await
+            .expect("edit allowed at invocation");
+        let worker = authorized.clone();
+        let writing = tokio::spawn(async move {
+            worker
+                .assert(Action::Edit, Resource::Path("secret".into()))
+                .await
+        });
+        let ask = asks
+            .recv()
+            .await
+            .expect("resource rule asks despite invocation approval");
+        assert_eq!(ask.action.as_str(), "write");
+        assert_eq!(ask.remember.pattern(), "secret");
+        ask.reply
+            .send(super::super::Decision::AllowOnce)
+            .expect("send reply");
+        writing.await.expect("join").expect("approved once");
+        let before = authorized.semantic_identity_v1();
+
+        project.replace_policy(policy(
+            PermissionModel::Bypass,
+            &["Write(secret)"],
+            &[],
+            &[],
+        ));
+        assert_ne!(before, authorized.semantic_identity_v1());
+        assert!(
+            authorized
+                .assert(Action::Edit, Resource::Path("secret".into()))
+                .await
+                .is_err()
+        );
+        assert!(
+            sibling
+                .assert(Action::Edit, Resource::Path("secret".into()))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn additional_directories_are_component_bounded_and_rules_win() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp directory");
+        let policy = PermissionPolicy::compile(PermissionRuleSpec {
+            additional_directories: vec![root.clone()],
+            ask: vec![format!("ExternalDir({})", root.join("blocked").display())],
+            ..PermissionRuleSpec::default()
+        })
+        .expect("compile policy");
+        let check = |path: &Path| {
+            policy.evaluate_resource(
+                &Action::ExternalDirectory,
+                &Resource::Path(path.join("*").display().to_string()),
+                None,
+            )
+        };
+        assert_eq!(check(&root.join("one/two")), Mode::Allow);
+        assert_eq!(check(&root.join("blocked")), Mode::Ask);
+        assert_eq!(check(&root.join("../outside")), Mode::Ask);
+        assert_eq!(check(&root.with_extension("sibling")), Mode::Ask);
+    }
+}

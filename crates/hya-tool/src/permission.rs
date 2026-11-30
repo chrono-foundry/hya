@@ -17,7 +17,8 @@
 //! literal `*` in a path, to its siblings (ADR-0026).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 // allow: SIZE_OK - permission rules, async asks, and tests already share one module.
 use hya_proto::{MessageId, PermissionRequestId, SessionId, ToolCallId};
@@ -27,6 +28,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 pub use hya_tool_error::{Action, PermissionError, Resource};
+
+mod policy;
+pub use policy::{
+    ParsedRule, PermissionPolicy, PermissionRuleError, PermissionRuleSpec, ProjectTrust,
+    ProjectTrustStatus, format_rule_for_grant,
+};
+
 /// Outcome of evaluating a permission rule for a subject or resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -40,7 +48,7 @@ pub enum Mode {
 
 /// Invocation-layer global model controlling how unmapped tools behave.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionModel {
     /// Auto-approve remaining resource checks (explicit deny still wins).
     Allow,
@@ -51,6 +59,68 @@ pub enum PermissionModel {
     Strict,
     /// Bypass invocation and resource checks entirely (including deny).
     Danger,
+    /// Automatically approve reads and file edits within the workspace.
+    #[serde(alias = "acceptEdits", alias = "auto_edits")]
+    AcceptEdits,
+    /// Permit read-only analysis and ask before other operations.
+    Plan,
+    /// Reject operations that would otherwise require approval.
+    #[serde(alias = "dontAsk")]
+    DontAsk,
+    /// Skip prompts while respecting explicit denials by default.
+    #[serde(alias = "bypassPermissions", alias = "yolo")]
+    Bypass,
+}
+
+impl PermissionModel {
+    /// Parse canonical mode names and supported compatibility labels.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "default" => Self::Default,
+            "accept_edits" | "acceptEdits" | "auto_edits" => Self::AcceptEdits,
+            "plan" => Self::Plan,
+            "dont_ask" | "dontAsk" => Self::DontAsk,
+            "bypass" | "bypassPermissions" | "yolo" => Self::Bypass,
+            "allow" => Self::Allow,
+            "strict" => Self::Strict,
+            "danger" => Self::Danger,
+            _ => return None,
+        })
+    }
+
+    /// Configuration label for this mode.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept_edits",
+            Self::Plan => "plan",
+            Self::DontAsk => "dont_ask",
+            Self::Bypass => "bypass",
+            Self::Allow => "allow",
+            Self::Strict => "strict",
+            Self::Danger => "danger",
+        }
+    }
+
+    fn resolve_ask(self) -> Mode {
+        match self {
+            Self::Bypass | Self::Danger => Mode::Allow,
+            Self::DontAsk => Mode::Deny,
+            _ => Mode::Ask,
+        }
+    }
+
+    fn fallback(self, read_only: bool, file_edit: bool) -> Mode {
+        if self == Self::Allow
+            || (self != Self::Strict && (read_only || (self == Self::AcceptEdits && file_edit)))
+        {
+            Mode::Allow
+        } else {
+            self.resolve_ask()
+        }
+    }
 }
 
 /// Domain of an invocation subject matched by regex rules.
@@ -122,6 +192,7 @@ pub struct Invocation {
     subjects: Vec<ExactSubject>,
     primary: ExactSubject,
     fallback: Mode,
+    resource: Option<(Action, Resource)>,
 }
 
 impl Invocation {
@@ -133,6 +204,7 @@ impl Invocation {
             subjects: vec![primary.clone()],
             primary,
             fallback,
+            resource: None,
         }
     }
 
@@ -144,6 +216,7 @@ impl Invocation {
             subjects: vec![primary.clone()],
             primary,
             fallback: Mode::Ask,
+            resource: None,
         }
     }
 
@@ -158,6 +231,40 @@ impl Invocation {
             ],
             primary,
             fallback: Mode::Ask,
+            resource: None,
+        }
+    }
+
+    /// Attach a known operation resource so patterned rules can apply before execution.
+    #[must_use]
+    pub fn with_resource(mut self, action: Action, resource: Resource) -> Self {
+        self.resource = Some((action, resource));
+        self
+    }
+
+    fn permission(&self) -> (Action, Resource) {
+        self.resource
+            .clone()
+            .unwrap_or_else(|| self.primary.permission())
+    }
+
+    fn operation(&self) -> Option<Action> {
+        if let Some((action, _)) = &self.resource {
+            return Some(action.clone());
+        }
+        if self.primary.target != PermissionTarget::Tool {
+            return Some(self.primary.permission().0);
+        }
+        match self.primary.value.as_str() {
+            "bash" => Some(Action::Bash),
+            "read" => Some(Action::Read),
+            "grep" => Some(Action::Grep),
+            "edit" => Some(Action::Edit),
+            "write" => Some(Action::custom("write")),
+            "skill" => Some(Action::Skill),
+            "webfetch" => Some(Action::WebFetch),
+            "websearch" => Some(Action::WebSearch),
+            _ => None,
         }
     }
 }
@@ -277,6 +384,33 @@ impl InvocationPolicy {
                 mode: Mode::Allow,
                 subject: invocation.primary.clone(),
             },
+            model => {
+                let operation = invocation.operation();
+                let fallback = model.fallback(
+                    invocation.fallback == Mode::Allow,
+                    operation
+                        .is_some_and(|action| action == Action::Edit || action.as_str() == "write"),
+                );
+                let matched = matches.min_by_key(|(mode, _)| match mode {
+                    Mode::Deny => 0,
+                    Mode::Ask => 1,
+                    Mode::Allow => 2,
+                });
+                matched.map_or(
+                    InvocationDecision {
+                        mode: fallback,
+                        subject: invocation.primary.clone(),
+                    },
+                    |(mode, subject)| InvocationDecision {
+                        mode: if mode == Mode::Ask {
+                            model.resolve_ask()
+                        } else {
+                            mode
+                        },
+                        subject: subject.clone(),
+                    },
+                )
+            }
         }
     }
 }
@@ -518,6 +652,11 @@ pub struct PermissionPlane {
     /// Remembered plane-wide "allow always" grants (never configured rules).
     persistent: Arc<Mutex<PermissionRules>>,
     invocation_policy: Option<Arc<InvocationPolicy>>,
+    policy: Option<Arc<RwLock<Arc<PermissionPolicy>>>>,
+    policy_model: Option<PermissionModel>,
+    permission_workdir: Option<PathBuf>,
+    approved_resource: Option<(Arc<PermissionPolicy>, Action, Resource)>,
+    invoked_operation: Option<Action>,
     native_grants: Arc<Mutex<HashSet<ExactSubject>>>,
     /// Allow-always rules remembered for one Project or one session, shared
     /// with every derived plane and consulted only by planes of that scope.
@@ -591,6 +730,11 @@ impl PermissionPlane {
             snapshot: Arc::new(rules),
             persistent: Arc::default(),
             invocation_policy: invocation_policy.map(Arc::new),
+            policy: None,
+            policy_model: None,
+            permission_workdir: None,
+            approved_resource: None,
+            invoked_operation: None,
             native_grants: Arc::default(),
             scoped: Arc::default(),
             grant_scope: None,
@@ -603,6 +747,70 @@ impl PermissionPlane {
             interceptor: None,
         };
         (plane, rx)
+    }
+
+    /// Derive an isolated policy slot for one Project while retaining the ask channel.
+    #[must_use]
+    pub fn with_policy(&self, policy: PermissionPolicy) -> Self {
+        let mut plane = self.clone();
+        plane.policy = Some(Arc::new(RwLock::new(Arc::new(policy))));
+        plane.policy_model = None;
+        plane.approved_resource = None;
+        plane.invoked_operation = None;
+        plane.call_grant = false;
+        plane
+    }
+
+    /// Publish a compiled policy to this Project's slot and its derived planes.
+    ///
+    /// # Panics
+    /// Panics if this plane has no policy slot. Install one with [`Self::with_policy`].
+    pub fn replace_policy(&self, policy: PermissionPolicy) {
+        let Some(slot) = &self.policy else {
+            panic!("install a permission policy before replacing it");
+        };
+        *slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
+    }
+
+    /// Set the workdir used to interpret relative path rules for a derived plane.
+    #[must_use]
+    pub fn with_permission_workdir(&self, workdir: PathBuf) -> Self {
+        let mut plane = self.clone();
+        plane.permission_workdir = Some(workdir);
+        plane
+    }
+
+    fn current_policy(&self) -> Option<Arc<PermissionPolicy>> {
+        self.policy.as_ref().map(|slot| {
+            slot.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    fn active_model(&self, policy: &PermissionPolicy) -> PermissionModel {
+        self.policy_model.unwrap_or_else(|| policy.default_mode())
+    }
+
+    /// Evaluate the invocation using the policy visible to this plane.
+    #[must_use]
+    pub fn evaluate_invocation(&self, invocation: &Invocation) -> InvocationDecision {
+        if let Some(policy) = self.current_policy() {
+            policy.invocation_decision(
+                self.active_model(&policy),
+                invocation,
+                self.permission_workdir.as_deref(),
+            )
+        } else if let Some(policy) = &self.invocation_policy {
+            policy.evaluate(invocation)
+        } else {
+            InvocationDecision {
+                mode: Mode::Allow,
+                subject: invocation.primary.clone(),
+            }
+        }
     }
 
     /// Stable identity for immutable permission policy semantics (rules + policy + interceptor).
@@ -623,6 +831,21 @@ impl PermissionPlane {
                     append_mode(&mut bytes, rule.permission);
                 }
             }
+        }
+        if let Some(policy) = self.current_policy() {
+            append_bytes(&mut bytes, b"hya.permission.project-policy/v1")?;
+            append_bytes(&mut bytes, &serde_json::to_vec(&policy.spec).ok()?)?;
+            append_permission_model(&mut bytes, self.active_model(&policy));
+            append_count(&mut bytes, policy.additional_directories.len())?;
+            for dir in &policy.additional_directories {
+                append_bytes(&mut bytes, dir.as_os_str().as_encoded_bytes())?;
+            }
+            append_bytes(
+                &mut bytes,
+                self.permission_workdir
+                    .as_deref()
+                    .map_or(b"", |path| path.as_os_str().as_encoded_bytes()),
+            )?;
         }
         match self.interceptor.as_deref() {
             None => bytes.push(0),
@@ -671,6 +894,9 @@ impl PermissionPlane {
     /// Active invocation model, or `None` for a rules-only plane.
     #[must_use]
     pub fn invocation_model(&self) -> Option<PermissionModel> {
+        if let Some(policy) = self.current_policy() {
+            return Some(self.active_model(&policy));
+        }
         self.invocation_policy.as_ref().map(|policy| policy.model)
     }
 
@@ -683,6 +909,10 @@ impl PermissionPlane {
     #[must_use]
     pub fn with_invocation_model(&self, model: PermissionModel) -> Self {
         let mut plane = self.clone();
+        if self.policy.is_some() {
+            plane.policy_model = Some(model);
+            return plane;
+        }
         if plane.invocation_model() == Some(model) {
             return plane;
         }
@@ -788,6 +1018,18 @@ impl PermissionPlane {
     /// # Errors
     /// Returns [`PermissionError::Denied`] or [`PermissionError::Unavailable`].
     pub async fn authorize(&self, invocation: &Invocation) -> Result<Self, PermissionError> {
+        if let Some(policy) = self.current_policy() {
+            let model = self.active_model(&policy);
+            let decision =
+                policy.invocation_decision(model, invocation, self.permission_workdir.as_deref());
+            let (action, resource) = invocation.permission();
+            self.enforce_policy_decision(decision.mode, action.clone(), resource.clone())
+                .await?;
+            let mut plane = self.authorized();
+            plane.invoked_operation = invocation.operation();
+            plane.approved_resource = Some((policy, action, resource));
+            return Ok(plane);
+        }
         let Some(policy) = &self.invocation_policy else {
             return Ok(self.clone());
         };
@@ -863,6 +1105,38 @@ impl PermissionPlane {
         plane
     }
 
+    async fn enforce_policy_decision(
+        &self,
+        mode: Mode,
+        action: Action,
+        resource: Resource,
+    ) -> Result<(), PermissionError> {
+        match mode {
+            Mode::Allow => Ok(()),
+            Mode::Deny => Err(PermissionError::Denied {
+                action,
+                resource,
+                feedback: None,
+            }),
+            Mode::Ask => {
+                let remember = RememberScope::Scoped {
+                    pattern: resource.pattern(),
+                    scope: self.grant_scope(),
+                };
+                if let Some(interceptor) = &self.interceptor
+                    && let Some(decision) = interceptor
+                        .intercept(self.session, action.clone(), &resource)
+                        .await
+                {
+                    return self
+                        .apply_decision(action, resource, remember, decision)
+                        .await;
+                }
+                self.ask(action, resource, remember).await
+            }
+        }
+    }
+
     /// Resource-level check used by tools mid-execution.
     ///
     /// Call grants satisfy later asserts except [`Action::ExternalDirectory`].
@@ -870,6 +1144,45 @@ impl PermissionPlane {
     /// # Errors
     /// Returns [`PermissionError::Denied`] or [`PermissionError::Unavailable`].
     pub async fn assert(&self, action: Action, resource: Resource) -> Result<(), PermissionError> {
+        if let Some(policy) = self.current_policy() {
+            // The kernel's write tool historically asserts Edit checks.
+            let action = if action == Action::Edit
+                && self
+                    .invoked_operation
+                    .as_ref()
+                    .is_some_and(|action| action.as_str() == "write")
+            {
+                Action::custom("write")
+            } else {
+                action
+            };
+            let model = self.active_model(&policy);
+            let explicit = policy.resource_rule(
+                model,
+                &action,
+                &resource,
+                self.permission_workdir.as_deref(),
+            );
+            let approved = self.approved_resource.as_ref().is_some_and(
+                |(approved, approved_action, approved_resource)| {
+                    Arc::ptr_eq(approved, &policy)
+                        && approved_action == &action
+                        && approved_resource == &resource
+                },
+            );
+            let mode = match explicit {
+                Some(Mode::Ask) if approved => Mode::Allow,
+                Some(mode) => mode,
+                None if approved
+                    || self.snapshot.grants(action.clone(), &resource)
+                    || (self.approves_own(&action) && model != PermissionModel::DontAsk) =>
+                {
+                    Mode::Allow
+                }
+                None => policy.resource_fallback(model, &action, &resource),
+            };
+            return self.enforce_policy_decision(mode, action, resource).await;
+        }
         let model = self.invocation_policy.as_ref().map(|policy| policy.model);
         // `danger` bypasses every resource check, including explicit Deny rules.
         if model == Some(PermissionModel::Danger) {
@@ -957,6 +1270,24 @@ impl PermissionPlane {
         resource: &Resource,
         invocation: Option<&Invocation>,
     ) -> Result<(), PermissionError> {
+        if let Some(policy) = self.current_policy() {
+            let mode = policy.combined_resource(
+                self.active_model(&policy),
+                &action,
+                resource,
+                invocation,
+                self.permission_workdir.as_deref(),
+            );
+            return if mode == Mode::Allow {
+                Ok(())
+            } else {
+                Err(PermissionError::Denied {
+                    action,
+                    resource: resource.clone(),
+                    feedback: None,
+                })
+            };
+        }
         let model = self.invocation_policy.as_ref().map(|policy| policy.model);
         if model == Some(PermissionModel::Danger) {
             return Ok(());
@@ -1060,6 +1391,7 @@ impl PermissionPlane {
     ) -> Result<(), PermissionError> {
         match decision {
             Decision::AllowOnce => Ok(()),
+            Decision::AllowAlways if self.policy.is_some() => Ok(()),
             Decision::AllowAlways => {
                 match remember {
                     RememberScope::LegacyAction => {
@@ -1179,6 +1511,10 @@ fn append_permission_model(bytes: &mut Vec<u8>, model: PermissionModel) {
         PermissionModel::Default => 1,
         PermissionModel::Strict => 2,
         PermissionModel::Danger => 3,
+        PermissionModel::AcceptEdits => 4,
+        PermissionModel::Plan => 5,
+        PermissionModel::DontAsk => 6,
+        PermissionModel::Bypass => 7,
     });
 }
 
