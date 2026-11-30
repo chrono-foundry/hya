@@ -7,17 +7,41 @@ use futures::{
     stream::{BoxStream, FuturesUnordered},
 };
 use hya_api::v2 as pb;
-use hya_sdk::{Sdk, SessionMirror};
+use hya_sdk::SessionMirror;
 use std::{collections::HashSet, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-use super::{Editor, Session, api, ask, lock, updates};
+use super::{Editor, Session, admit, api, ask, lock, updates};
+
+/// What the editor declared it can take beyond the base protocol.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Wants {
+    /// Questions as form elicitations.
+    elicitation: bool,
+    /// `compaction_update`s.
+    compaction: bool,
+}
+
+impl Wants {
+    pub(super) fn of(client: &acp::ClientCapabilities) -> Self {
+        Self {
+            elicitation: client
+                .elicitation
+                .as_ref()
+                .is_some_and(|e| e.form.is_some()),
+            compaction: client
+                .session
+                .as_ref()
+                .is_some_and(|s| s.compaction.is_some()),
+        }
+    }
+}
 
 pub(super) async fn run(
     session: &Session,
     client: Editor,
     kind: pb::create_turn_request::Kind,
-    elicitation: bool,
+    wants: Wants,
     cancel: &CancellationToken,
 ) -> Result<acp::StopReason> {
     let watermark = session
@@ -31,14 +55,14 @@ pub(super) async fn run(
         .stream_session(&session.id, watermark)
         .await
         .map_err(api)?;
-    let Some(turn) = admit(
+    let Some(turn) = admit::admit(
         &session.sdk,
         &session.id,
         &mut live,
         watermark,
         &kind,
         cancel,
-        &BUSY_BACKOFF_MS,
+        &admit::BUSY_BACKOFF_MS,
     )
     .await?
     else {
@@ -51,7 +75,7 @@ pub(super) async fn run(
         mirror: SessionMirror::from_messages(Vec::new(), watermark),
         within: false,
         updates: updates::Updates::new(session.workdir.clone()),
-        elicitation,
+        wants,
         answered: HashSet::new(),
         replies: FuturesUnordered::new(),
         tree: crate::routed::Asks::new(session.id.clone()),
@@ -66,81 +90,6 @@ pub(super) async fn run(
     result
 }
 
-/// Delays between `session_busy` retries, the TUI's
-/// (`packages/hya-tui/src/app/turns.ts`): a turn's run releases the session
-/// just after its last `messageFinished`.
-const BUSY_BACKOFF_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
-
-type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, hya_sdk::SdkError>>;
-
-/// Admit `kind` as the session's next turn. The server has no prompt queue:
-/// while another turn holds the session (another client's, or a resident
-/// wake of the lead) `CreateTurn` answers `session_busy`, so the prompt
-/// waits here: retried after each delay of `backoff`, then again after each
-/// turn end on `live`. `None`: `cancel` fired first.
-async fn admit<'a>(
-    sdk: &'a Sdk,
-    session: &str,
-    live: &mut Live<'a>,
-    watermark: u64,
-    kind: &pb::create_turn_request::Kind,
-    cancel: &CancellationToken,
-    backoff: &[u64],
-) -> Result<Option<pb::TurnInfo>> {
-    use pb::stream_event::Payload as P;
-    let mut seen = watermark;
-    // Messages known not to end a turn; one that started before `watermark`
-    // may be the busy turn's answer.
-    let mut not_answers = HashSet::new();
-    loop {
-        for delay in backoff.iter().map(Some).chain([None]) {
-            if cancel.is_cancelled() {
-                return Ok(None);
-            }
-            match sdk.create_turn(session, kind.clone()).await {
-                Ok(turn) => return Ok(Some(turn)),
-                Err(hya_sdk::SdkError::Api { code, .. }) if code == "session_busy" => {}
-                Err(error) => return Err(api(error)),
-            }
-            let Some(&ms) = delay else { break };
-            tokio::select! {
-                () = cancel.cancelled() => return Ok(None),
-                () = tokio::time::sleep(Duration::from_millis(ms)) => {}
-            }
-        }
-        loop {
-            let frame = tokio::select! {
-                () = cancel.cancelled() => return Ok(None),
-                frame = live.next() => frame,
-            };
-            let event = match frame {
-                Some(Ok(pb::StreamFrame {
-                    frame: Some(pb::stream_frame::Frame::Event(event)),
-                })) => event,
-                // Lagged: a turn end may be lost, so try again now.
-                Some(Ok(_)) => break,
-                _ => {
-                    *live = sdk.stream_session(session, seen).await.map_err(api)?;
-                    break;
-                }
-            };
-            seen = seen.max(event.seq);
-            match event.payload {
-                Some(P::MessageStarted(m)) if m.role != pb::Role::Assistant as i32 => {
-                    not_answers.insert(m.message);
-                }
-                Some(P::MessageFinished(m))
-                    if m.finish != pb::FinishReason::ToolCalls as i32
-                        && !not_answers.contains(&m.message) =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 struct Output<'a> {
     session: &'a Session,
     client: Editor,
@@ -148,8 +97,7 @@ struct Output<'a> {
     within: bool,
     mirror: SessionMirror,
     updates: updates::Updates,
-    /// Whether the editor answers questions through form elicitation.
-    elicitation: bool,
+    wants: Wants,
     answered: HashSet<String>,
     replies: FuturesUnordered<BoxFuture<'a, Result<()>>>,
     tree: crate::routed::Asks,
@@ -301,6 +249,12 @@ impl Output<'_> {
         let Some(pb::stream_frame::Frame::Event(event)) = &frame.frame else {
             return Ok(());
         };
+        if let Some(P::CompactionApplied(compaction)) = &event.payload
+            && own
+            && self.wants.compaction
+        {
+            self.send(self.compacted(compaction, event.seq))?;
+        }
         let message_id = match &event.payload {
             Some(P::PartStarted(p)) => &p.message,
             Some(P::PartAppended(p)) => &p.message,
@@ -318,6 +272,30 @@ impl Output<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A finished compaction, with the summary its divider message carries.
+    fn compacted(&self, compaction: &pb::CompactionApplied, seq: u64) -> acp::SessionUpdate {
+        let summary: String = self
+            .mirror
+            .message(&compaction.message)
+            .into_iter()
+            .flat_map(|message| &message.parts)
+            .filter_map(|part| match &part.kind {
+                Some(pb::part_info::Kind::Text(text)) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let id = if compaction.message.is_empty() {
+            seq.to_string()
+        } else {
+            compaction.message.clone()
+        };
+        let mut update = acp::CompactionUpdate::new(id, acp::CompactionStatus::Completed);
+        if !summary.is_empty() {
+            update = update.summary(vec![summary.into()]);
+        }
+        acp::SessionUpdate::CompactionUpdate(update)
     }
 
     fn send(&self, update: acp::SessionUpdate) -> Result<()> {
@@ -353,127 +331,14 @@ impl Output<'_> {
         if !self.answered.insert(ask.id.clone()) {
             return;
         }
-        self.replies
-            .push(ask::answer(self.session, self.client.clone(), self.elicitation, ask).boxed());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A prompt that meets a busy session (a resident wake's turn holds it)
-    /// waits for that turn's end on the session stream and is then admitted,
-    /// instead of failing the editor's prompt.
-    #[tokio::test]
-    #[allow(clippy::unwrap_used)]
-    async fn a_prompt_on_a_busy_session_is_admitted_after_the_turn_ends() {
-        use axum::{
-            Json,
-            http::StatusCode,
-            response::{IntoResponse, sse},
-            routing::{get, post},
-        };
-        use std::sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        };
-        let (frames, stream) = tokio::sync::mpsc::unbounded_channel::<pb::StreamFrame>();
-        let stream = Arc::new(Mutex::new(Some(stream)));
-        let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let (ended, count) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let app = axum::Router::new()
-            .route(
-                "/v2/sessions/:id/events/stream",
-                get(move || {
-                    let frames = stream.lock().unwrap().take().unwrap();
-                    async move {
-                        sse::Sse::new(
-                            tokio_stream::wrappers::UnboundedReceiverStream::new(frames).map(
-                                |frame| {
-                                    Ok::<_, std::convert::Infallible>(
-                                        sse::Event::default()
-                                            .data(serde_json::to_string(&frame).unwrap()),
-                                    )
-                                },
-                            ),
-                        )
-                    }
-                }),
+        self.replies.push(
+            ask::answer(
+                self.session,
+                self.client.clone(),
+                self.wants.elicitation,
+                ask,
             )
-            .route(
-                "/v2/sessions/:id/turns",
-                post({
-                    let (ended, count) = (ended.clone(), count.clone());
-                    move || {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        let ended = ended.load(Ordering::SeqCst);
-                        attempted.send(()).unwrap();
-                        async move {
-                            if ended {
-                                Json(pb::CreateTurnResponse {
-                                    turn: Some(pb::TurnInfo {
-                                        id: "prompt".into(),
-                                        ..Default::default()
-                                    }),
-                                })
-                                .into_response()
-                            } else {
-                                let body = serde_json::json!({"error": {"code": "session_busy", "message": "busy"}});
-                                (StatusCode::CONFLICT, Json(body)).into_response()
-                            }
-                        }
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let sdk = hya_sdk::Sdk::for_local_daemon(&url, "").unwrap();
-        let mut live = sdk.stream_session("lead", 0).await.unwrap();
-        let cancel = CancellationToken::new();
-        let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
-            text: "prompt".into(),
-            attachments: Vec::new(),
-        });
-        let admitted = admit(&sdk, "lead", &mut live, 0, &kind, &cancel, &[]);
-        tokio::pin!(admitted);
-        let first = async {
-            attempts.recv().await.unwrap();
-            ended.store(true, Ordering::SeqCst);
-            // The wake's answer finishes (it started before the watermark).
-            frames
-                .send(pb::StreamFrame {
-                    frame: Some(pb::stream_frame::Frame::Event(pb::StreamEvent {
-                        seq: 1,
-                        session: "lead".into(),
-                        payload: Some(pb::stream_event::Payload::MessageFinished(
-                            pb::MessageFinished {
-                                message: "wake".into(),
-                                finish: pb::FinishReason::Stop as i32,
-                                ..Default::default()
-                            },
-                        )),
-                        ..Default::default()
-                    })),
-                })
-                .unwrap();
-            std::future::pending::<()>().await;
-        };
-        let turn = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                turn = &mut admitted => turn,
-                () = first => unreachable!(),
-            }
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        server.abort();
-        assert_eq!(turn.map(|turn| turn.id), Some("prompt".into()));
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+            .boxed(),
+        );
     }
 }

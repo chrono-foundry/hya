@@ -1,4 +1,5 @@
 //! ACP v1 stdio frontend to the local database's backend.
+mod admit;
 mod ask;
 mod config;
 mod mcp;
@@ -106,12 +107,9 @@ impl Agent {
             Ok(kind) => kind,
             Err(e) => return responder.respond_with_error(e),
         };
-        let elicitation = self.ready().is_ok_and(|client| {
-            client
-                .elicitation
-                .as_ref()
-                .is_some_and(|e| e.form.is_some())
-        });
+        let wants = self
+            .ready()
+            .map_or_else(|_| turn::Wants::default(), turn::Wants::of);
         let cancel = self.shutdown.child_token();
         {
             let mut active = lock(&session.active);
@@ -122,7 +120,7 @@ impl Agent {
         }
         self.work.spawn(async move {
             let request_cancel = responder.cancellation();
-            let run = turn::run(&session, client, kind, elicitation, &cancel);
+            let run = turn::run(&session, client, kind, wants, &cancel);
             tokio::pin!(run);
             let result = tokio::select! {
                 result = &mut run => result,

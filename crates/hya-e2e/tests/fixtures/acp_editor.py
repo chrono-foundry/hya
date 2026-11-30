@@ -172,11 +172,11 @@ def peer(tool):
             "env": [{"name": "FIXTURE_TOOL", "value": tool}]}
 
 
-async def launch(binary, db):
+async def launch(binary, db, version=1):
     proc = await asyncio.create_subprocess_exec(binary, "--db", db, "acp",
                                                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     editor = Editor(proc)
-    req = editor.request("initialize", protocolVersion=1, clientCapabilities={})
+    req = editor.request("initialize", protocolVersion=version, clientCapabilities={})
     result = (await editor.response(req))["result"]
     assert result["protocolVersion"] == 1
     capabilities = result["agentCapabilities"]
@@ -193,8 +193,9 @@ def option(result, ident):
 
 
 async def reopen(binary, db, first):
-    """List, load, reconfigure, resume, and delete sessions from a fresh editor."""
-    c = await launch(binary, db)
+    """List, load, reconfigure, resume, and delete sessions from a fresh editor
+    that asks for ACP v2 first, as T3 Code does."""
+    c = await launch(binary, db, version=2)
     try:
         cwd = Path.cwd()
         listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
@@ -254,8 +255,14 @@ async def reopen(binary, db, first):
 
         doomed = (await c.new(cwd, []))["result"]["sessionId"]
         assert "result" in await c.response(c.request("session/delete", sessionId=doomed))
+        # An orchestrator's probe: a session opened for its models and modes, then closed unused.
+        probe = (await c.new(cwd, []))["result"]["sessionId"]
+        assert "result" in await c.response(c.request("session/close", sessionId=probe))
         listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
         assert doomed not in [s["sessionId"] for s in listed], listed
+        gone = await c.response(c.request("session/load", sessionId=doomed, cwd=str(cwd), mcpServers=[]))
+        assert gone["error"]["code"] == -32002, gone
+        assert probe not in [s["sessionId"] for s in listed], listed
         c.proc.stdin.close()
         assert await asyncio.wait_for(c.proc.wait(), 6) == 0
     finally:

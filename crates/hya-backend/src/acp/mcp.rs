@@ -66,6 +66,7 @@ impl Peers {
                 model,
                 peers,
                 session: session.unwrap_or_default().to_owned(),
+                ephemeral: session.is_none(),
             })
             .await?
             .into_inner();

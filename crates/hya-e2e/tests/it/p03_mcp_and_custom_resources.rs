@@ -954,7 +954,13 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             .contains("allow [fixture](file:///fixture) after-link")
     );
     let sessions = env.get_json("/v2/sessions").await.unwrap();
-    let rows = sessions["sessions"].as_array().unwrap();
+    // Unused sessions are ephemeral: the server drops them once unwatched.
+    let rows: Vec<_> = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["ephemeral"] != true)
+        .collect();
     assert_eq!(rows.len(), 3, "failed discovery must not leave a session");
     let first = rows
         .iter()

@@ -1,13 +1,14 @@
 //! Session lifecycle: open a new or existing hya session for the editor,
 //! replay a loaded one, list, delete, and change its mode and options.
 use agent_client_protocol::{Error, Result, v1::schema as acp};
+use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_sdk::Sdk;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{Agent, Editor, api, config::Config, lock, mcp, updates};
 
@@ -21,6 +22,9 @@ pub(super) struct Session {
     pub(super) config: Mutex<Config>,
     /// Slash command names its command turns expand.
     pub(super) commands: Vec<String>,
+    /// Stops the watch that keeps a new, still unused session from being
+    /// dropped while the editor holds it.
+    _watch: DropGuard,
 }
 
 /// What a setup request answers besides the session id.
@@ -43,9 +47,10 @@ impl Opened {
     }
 }
 
-/// Codes the backend answers for a session id that names no session.
+/// Codes the backend answers for a session id that names no session
+/// (`invalid_argument`: not even a session id).
 fn missing(code: &str) -> bool {
-    matches!(code, "not_found" | "invalid_argument")
+    matches!(code, "session_not_found" | "invalid_argument")
 }
 
 pub(super) fn unknown_session(id: &str) -> Error {
@@ -88,14 +93,30 @@ impl Agent {
         } else if let Some(id) = existing {
             (id.to_owned(), None)
         } else {
+            // Ephemeral: a session the editor closes without prompting (an
+            // orchestrator's model probe, say) leaves nothing behind.
             let request = pb::CreateSessionRequest {
                 workdir: Some(dir.into()),
                 model,
+                ephemeral: true,
                 ..Default::default()
             };
             (sdk.create_session(request).await.map_err(api)?.id, None)
         };
         let info = sdk.get_session(&id).await.map_err(api)?;
+        // The server keeps an unused ephemeral session only while a stream watches it.
+        let watch = sdk.stream_session(&id, info.last_seq).await.map_err(api)?;
+        let stop = CancellationToken::new();
+        tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = watch.for_each(|_| std::future::ready(())) => {}
+                }
+            }
+        });
+        let watch = stop.drop_guard();
         let config = Config::read(&sdk, &info).await?;
         let commands = commands(&sdk, &id).await?;
         let session = Arc::new(Session {
@@ -106,6 +127,7 @@ impl Agent {
             peers,
             commands: commands.iter().map(|c| c.name.clone()).collect(),
             config: Mutex::new(config),
+            _watch: watch,
         });
         // Opening a session again replaces the editor's earlier handle on it.
         if let Some(earlier) = lock(&self.sessions).insert(acp::SessionId::new(id), session.clone())
@@ -181,8 +203,10 @@ impl Agent {
         let sessions = response
             .sessions
             .into_iter()
+            // An ephemeral session is one nobody has used yet: nothing to resume.
             .filter(|s| {
                 s.parent.is_empty()
+                    && !s.ephemeral
                     && request
                         .cwd
                         .as_ref()

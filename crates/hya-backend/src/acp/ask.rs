@@ -2,7 +2,7 @@
 use agent_client_protocol::{Result, v1::schema as acp};
 use hya_api::v2 as pb;
 
-use super::{Editor, Session, api};
+use super::{Editor, Session, api, updates};
 
 const ALLOW_ONCE: &str = "allow";
 const ALLOW_ALWAYS: &str = "always";
@@ -20,9 +20,12 @@ pub(super) async fn answer(
         let payload = serde_json::to_value(&ask.payload).unwrap_or_default();
         let call = acp::ToolCallUpdate::new(
             payload["callId"].as_str().unwrap_or(&ask.id).to_owned(),
-            acp::ToolCallUpdateFields::new()
-                .title(ask.title)
-                .raw_input(payload.get("input").cloned()),
+            updates::ask_fields(
+                payload["tool"].as_str().unwrap_or_default(),
+                payload.get("input"),
+                &session.workdir,
+            )
+            .title(ask.title),
         );
         let mut options = vec![acp::PermissionOption::new(
             ALLOW_ONCE,

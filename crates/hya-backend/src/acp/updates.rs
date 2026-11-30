@@ -137,6 +137,21 @@ impl Updates {
     }
 }
 
+/// What a permission ask shows of the call it gates: its kind, the files it
+/// touches, and an edit's diff, so a client's policy can judge it alone.
+pub(super) fn ask_fields(
+    tool: &str,
+    input: Option<&Value>,
+    workdir: &Path,
+) -> acp::ToolCallUpdateFields {
+    let call = ToolView::new(tool, input, workdir);
+    acp::ToolCallUpdateFields::new()
+        .kind(call.kind)
+        .locations(call.locations)
+        .content(call.diff.into_iter().collect::<Vec<_>>())
+        .raw_input(input.cloned())
+}
+
 /// How the editor shows one call of a hya tool, from its name and input.
 struct ToolView {
     title: String,
