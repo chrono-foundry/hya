@@ -5,7 +5,7 @@
     <img src="docs/assets/hya-logo-light.svg" alt="Hya" width="300">
   </picture>
   <br>
-  <strong>Disciplined context, verified multi-agent execution, modular to the core.</strong>
+  <strong>Long-Horizon. Verified. Modular.</strong>
 </p>
 
 <p align="center">
@@ -18,24 +18,21 @@
 ---
 
 **Hya** (`hya`) is an open-source multi-agent coding runtime written in Rust,
-built for long-horizon engineering.
+built for real-world software engineering.
 
-- **Disciplined context.** Context changes only through three explicit edits:
-  what tools observe, what the model says, and rewrites that free space. When
-  the window fills up, `hya` compacts step by step and preserves your prompts
-  and goals word for word. → [Kernel](docs/architecture/kernel-and-context.md) · [Compaction](docs/guide/context-and-memory.md)
-- **Verification-guided multi-agent execution.** Spawn subagents that pass on
-  concise handoff notes instead of full transcripts, coordinate over channels,
-  and run durable [Workflows](docs/guide/workflows.md) where independent
-  evaluators and verifiers—never workers grading their own work—govern
-  completion. → [Subagents](docs/architecture/engine-and-subagents.md)
-- **Modular to the core.** Start from the minimal `hya-bare` 3-primitive kernel
-  and compose capabilities through `.hyabundle` packages, Native ABI v2
-  extensions, MCP servers, and `@hya/tui-sdk` panes. → [Bundles](docs/extend/bundles.md)
-- **Wherever you work.** Terminal TUI and browser WebUI side by side, editor
-  integration over [ACP](docs/guide/editor-integration.md), one `hya.v2` API for
-  every client, end-to-end encrypted remote access, and providers from OpenAI,
-  Anthropic, Google Gemini, and Grok—plus offline execution with no API key.
+- **Long-horizon.** Context changes only through three explicit edits: what
+  tools observe, what the model says, and rewrites that free space. When the
+  window fills up, `hya` compacts step by step and preserves your prompts and
+  goals word for word. → [Kernel](docs/architecture/kernel-and-context.md) · [Compaction](docs/guide/context-and-memory.md)
+- **Verified.** Spawn subagents that pass on concise handoff notes instead of
+  full transcripts, coordinate over channels, and run durable
+  [Workflows](docs/guide/workflows.md) where independent evaluators and
+  verifiers—never workers grading their own work—govern completion. → [Subagents](docs/architecture/engine-and-subagents.md)
+- **Modular.** Start from the minimal `hya-bare` 3-primitive kernel and compose
+  capabilities through `.hyabundle` packages, Native ABI v2 extensions, MCP
+  servers, and `@hya/tui-sdk` panes—across terminal TUI, browser WebUI, editor
+  [ACP](docs/guide/editor-integration.md), encrypted remote relay, and major or
+  offline model providers. → [Bundles](docs/extend/bundles.md)
 
 ## Install
 
