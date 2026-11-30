@@ -1,6 +1,11 @@
 <p align="center">
-  <img src="docs/assets/hya-logo.png" alt="Hya" width="50%"><br>
-  <strong>Tidy memory, your words safe, many paws on the code.</strong>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hya-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hya-logo-light.svg">
+    <img src="docs/assets/hya-logo-light.svg" alt="Hya" width="300">
+  </picture>
+  <br>
+  <strong>Disciplined context, verified multi-agent execution, modular to the core.</strong>
 </p>
 
 <p align="center">
@@ -12,21 +17,25 @@
 
 ---
 
-`hya` is an open-source coding agent written in Rust, built for long sessions
-and teams of agents.
+**Hya** (`hya`) is an open-source multi-agent coding runtime written in Rust,
+built for long-horizon engineering.
 
-- **Tidy memory.** Context changes only through three explicit edits: what
-  tools observe, what the model says, and rewrites that free space. When the
-  window fills up, `hya` compacts step by step and keeps your messages word
-  for word. → [Kernel](docs/architecture/kernel-and-context.md) · [Compaction](docs/guide/context-and-memory.md)
-- **Many paws.** Spawn subagents that pass on short handoff notes instead of
-  whole transcripts, talk over channels, and run together as
-  [Workflows](docs/guide/workflows.md). →
-  [Subagents](docs/architecture/engine-and-subagents.md)
+- **Disciplined context.** Context changes only through three explicit edits:
+  what tools observe, what the model says, and rewrites that free space. When
+  the window fills up, `hya` compacts step by step and preserves your prompts
+  and goals word for word. → [Kernel](docs/architecture/kernel-and-context.md) · [Compaction](docs/guide/context-and-memory.md)
+- **Verification-guided multi-agent execution.** Spawn subagents that pass on
+  concise handoff notes instead of full transcripts, coordinate over channels,
+  and run durable [Workflows](docs/guide/workflows.md) where independent
+  evaluators and verifiers—never workers grading their own work—govern
+  completion. → [Subagents](docs/architecture/engine-and-subagents.md)
+- **Modular to the core.** Start from the minimal `hya-bare` 3-primitive kernel
+  and compose capabilities through `.hyabundle` packages, Native ABI v2
+  extensions, MCP servers, and `@hya/tui-sdk` panes. → [Bundles](docs/extend/bundles.md)
 - **Wherever you work.** Terminal TUI and browser WebUI side by side, editor
-  integration over [ACP](docs/guide/editor-integration.md), one API for every
-  client, secure remote access, and providers from OpenAI, Anthropic, Google
-  Gemini, and Grok. It even runs offline with no API key.
+  integration over [ACP](docs/guide/editor-integration.md), one `hya.v2` API for
+  every client, end-to-end encrypted remote access, and providers from OpenAI,
+  Anthropic, Google Gemini, and Grok—plus offline execution with no API key.
 
 ## Install
 

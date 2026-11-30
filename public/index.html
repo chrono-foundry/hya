@@ -1,8 +1,8 @@
 <!doctype html>
 <html
   lang="zh-CN"
-  data-title-zh="Hya · Little agents that go far"
-  data-title-en="Hya · Little agents that go far"
+  data-title-zh="Hya · 面向长程工程的多智能体编码运行时"
+  data-title-en="Hya · Long-horizon multi-agent coding runtime"
 >
 <head>
   <meta charset="utf-8" />
@@ -38,17 +38,18 @@
     })();
   </script>
 
-  <title>Hya · Little agents that go far</title>
+  <title>Hya · Long-horizon multi-agent coding runtime</title>
   <meta
     name="description"
-    content="专为长程自主任务与多 Agent 协作设计的开源本地 Agent。"
-    data-desc-zh="专为长程自主任务与多 Agent 协作设计的开源本地 Agent。"
-    data-desc-en="Open-source local agents built for long-running work and multi-agent collaboration."
+    content="专为长程工程任务、受控上下文管理与校验引导多智能体协作设计的模块化开源编码运行时。"
+    data-desc-zh="专为长程工程任务、受控上下文管理与校验引导多智能体协作设计的模块化开源编码运行时。"
+    data-desc-en="Modular open-source coding runtime built for long-horizon context discipline and verification-guided multi-agent execution."
   />
-  <link rel="icon" type="image/png" href="assets/favicon.png" />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon.png" />
   <link rel="apple-touch-icon" href="assets/hya-mark.png" />
-  <meta name="theme-color" content="#0f141e" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#f5f3ee" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0b1019" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f4f6f9" media="(prefers-color-scheme: light)" />
 
   <script type="speculationrules">
     {
@@ -73,6 +74,59 @@
 </head>
 
 <body>
+  <svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden;pointer-events:none">
+    <defs>
+      <symbol id="hya-brand-mark" viewBox="0 0 256 256">
+        <g fill="var(--logo-pillars)">
+          <path d="M 44.00 61.00 A 7.00 7.00 0 0 1 51.00 54.00 L 71.00 54.00 A 7.00 7.00 0 0 1 78.00 61.00 L 78.00 114.96 A 2.20 2.20 0 0 1 76.34 117.10 L 46.74 124.62 A 2.20 2.20 0 0 1 44.00 122.49 Z"/>
+          <path d="M 212.00 122.49 A 2.20 2.20 0 0 1 209.26 124.62 L 179.66 117.10 A 2.20 2.20 0 0 1 178.00 114.96 L 178.00 61.00 A 7.00 7.00 0 0 1 185.00 54.00 L 205.00 54.00 A 7.00 7.00 0 0 1 212.00 61.00 Z"/>
+          <path d="M 44.00 137.51 A 2.20 2.20 0 0 1 46.74 135.38 L 76.34 142.90 A 2.20 2.20 0 0 1 78.00 145.04 L 78.00 199.00 A 7.00 7.00 0 0 1 71.00 206.00 L 51.00 206.00 A 7.00 7.00 0 0 1 44.00 199.00 Z"/>
+          <path d="M 212.00 199.00 A 7.00 7.00 0 0 1 205.00 206.00 L 185.00 206.00 A 7.00 7.00 0 0 1 178.00 199.00 L 178.00 145.04 A 2.20 2.20 0 0 1 179.66 142.90 L 209.26 135.38 A 2.20 2.20 0 0 1 212.00 137.51 Z"/>
+        </g>
+        <g fill="var(--logo-star-shade)">
+          <path d="M 128.45 130.45 L 113.00 115.00 L 128.00 28.00 L 128.45 36.00 Z"/>
+          <path d="M 127.55 130.45 L 143.00 115.00 L 202.00 130.00 L 194.00 130.45 Z"/>
+          <path d="M 127.55 129.55 L 143.00 145.00 L 128.00 209.00 L 127.55 201.00 Z"/>
+          <path d="M 128.45 129.55 L 113.00 145.00 L 54.00 130.00 L 62.00 129.55 Z"/>
+        </g>
+        <g fill="var(--logo-star-light)">
+          <path d="M 128.00 130.00 L 128.00 28.00 L 143.00 115.00 Z"/>
+          <path d="M 128.00 130.00 L 202.00 130.00 L 143.00 145.00 Z"/>
+          <path d="M 128.00 130.00 L 128.00 209.00 L 113.00 145.00 Z"/>
+          <path d="M 128.00 130.00 L 54.00 130.00 L 113.00 115.00 Z"/>
+        </g>
+      </symbol>
+
+      <symbol id="hya-brand-lockup" viewBox="0 0 454 198">
+        <g transform="translate(-12.0, -6.2) scale(0.84)">
+          <g fill="var(--logo-pillars)">
+            <path d="M 44.00 61.00 A 7.00 7.00 0 0 1 51.00 54.00 L 71.00 54.00 A 7.00 7.00 0 0 1 78.00 61.00 L 78.00 114.96 A 2.20 2.20 0 0 1 76.34 117.10 L 46.74 124.62 A 2.20 2.20 0 0 1 44.00 122.49 Z"/>
+            <path d="M 212.00 122.49 A 2.20 2.20 0 0 1 209.26 124.62 L 179.66 117.10 A 2.20 2.20 0 0 1 178.00 114.96 L 178.00 61.00 A 7.00 7.00 0 0 1 185.00 54.00 L 205.00 54.00 A 7.00 7.00 0 0 1 212.00 61.00 Z"/>
+            <path d="M 44.00 137.51 A 2.20 2.20 0 0 1 46.74 135.38 L 76.34 142.90 A 2.20 2.20 0 0 1 78.00 145.04 L 78.00 199.00 A 7.00 7.00 0 0 1 71.00 206.00 L 51.00 206.00 A 7.00 7.00 0 0 1 44.00 199.00 Z"/>
+            <path d="M 212.00 199.00 A 7.00 7.00 0 0 1 205.00 206.00 L 185.00 206.00 A 7.00 7.00 0 0 1 178.00 199.00 L 178.00 145.04 A 2.20 2.20 0 0 1 179.66 142.90 L 209.26 135.38 A 2.20 2.20 0 0 1 212.00 137.51 Z"/>
+          </g>
+          <g fill="var(--logo-star-shade)">
+            <path d="M 128.45 130.45 L 113.00 115.00 L 128.00 28.00 L 128.45 36.00 Z"/>
+            <path d="M 127.55 130.45 L 143.00 115.00 L 202.00 130.00 L 194.00 130.45 Z"/>
+            <path d="M 127.55 129.55 L 143.00 145.00 L 128.00 209.00 L 127.55 201.00 Z"/>
+            <path d="M 128.45 129.55 L 113.00 145.00 L 54.00 130.00 L 62.00 129.55 Z"/>
+          </g>
+          <g fill="var(--logo-star-light)">
+            <path d="M 128.00 130.00 L 128.00 28.00 L 143.00 115.00 Z"/>
+            <path d="M 128.00 130.00 L 202.00 130.00 L 143.00 145.00 Z"/>
+            <path d="M 128.00 130.00 L 128.00 209.00 L 113.00 145.00 Z"/>
+            <path d="M 128.00 130.00 L 54.00 130.00 L 113.00 115.00 Z"/>
+          </g>
+        </g>
+        <g transform="translate(208.0, 54.0)" fill="var(--logo-pillars)" fill-rule="evenodd">
+          <path d="M 0 0 L 15.5 0 L 15.5 42.5 L 56.5 42.5 L 56.5 0 L 72 0 L 72 100 L 56.5 100 L 56.5 55.5 L 15.5 55.5 L 15.5 100 L 0 100 Z"/>
+          <path d="M 82.0 27.0 L 98.0 27.0 L 115.2 78.5 L 117.8 78.5 L 134.5 27.0 L 150.0 27.0 L 117.0 115.0 C 113.66 123.90, 108.8 127.0, 99.8 127.0 L 94.5 127.0 L 94.5 114.5 L 99.2 114.5 C 103.5 114.5, 105.8 112.8, 107.6 107.8 L 110.2 100.2 Z"/>
+          <path d="M 206.5 27.0 L 221.0 27.0 L 221.0 100.0 L 206.5 100.0 L 206.5 89.5 C 200.8 97.5, 192.2 101.5, 181.8 101.5 C 163.8 101.5, 152.0 86.2, 152.0 63.5 C 152.0 40.8, 163.8 25.5, 181.8 25.5 C 192.2 25.5, 200.8 29.5, 206.5 37.5 Z M 206.0 48.0 C 202.2 41.2, 195.2 38.2, 186.5 38.2 C 174.5 38.2, 167.2 48.0, 167.2 63.5 C 167.2 79.0, 174.5 88.8, 186.5 88.8 C 195.2 88.8, 202.2 85.8, 206.0 79.0 Z"/>
+        </g>
+      </symbol>
+    </defs>
+  </svg>
+
   <header class="site-header">
     <a href="#main-title" class="skip-link visually-hidden">
       <span data-zh>跳至正文</span><span data-en>Skip to main content</span>
@@ -80,7 +134,7 @@
     <div class="sticky-nav">
       <div class="sticky-nav-inner">
         <a href="./" class="sticky-nav-logo" aria-current="page">
-          <img src="assets/hya-logo.png" alt="" width="800" height="413" />
+          <svg viewBox="0 0 454 198" aria-hidden="true"><use href="#hya-brand-lockup"/></svg>
           <span class="visually-hidden"><span data-zh>Hya 首页</span><span data-en>Hya home</span></span>
         </a>
 
@@ -143,30 +197,23 @@
     <!-- ================= Hero ================= -->
     <section class="hero">
       <div class="hero-heading-group">
-        <img
-          class="hero-logo"
-          src="assets/hya-logo.png"
-          alt="Hya"
-          width="800"
-          height="413"
-          fetchpriority="high"
-        />
+        <svg class="hero-logo" viewBox="0 0 454 198" role="img" aria-label="Hya">
+          <use href="#hya-brand-lockup"/>
+        </svg>
 
-        <h1 id="main-title" class="hero-subtitle" lang="en" tabindex="-1">
-          <span class="hero-subtitle-line">Little agents that go far solo,</span>
-          <span class="hero-subtitle-line">and even further <span class="hero-subtitle-accent">as a pack</span>.</span>
+        <h1 id="main-title" class="hero-subtitle" tabindex="-1">
+          <span data-zh>
+            <span class="hero-subtitle-line">受控上下文与校验引导的多智能体，</span>
+            <span class="hero-subtitle-line"><span class="hero-subtitle-accent">生而模块化</span>的长程编码底座。</span>
+          </span>
+          <span data-en lang="en">
+            <span class="hero-subtitle-line">Disciplined context, verified agents,</span>
+            <span class="hero-subtitle-line"><span class="hero-subtitle-accent">modular to the core</span>.</span>
+          </span>
         </h1>
       </div>
 
       <div class="tab-box" data-tabs>
-        <img
-          class="hero-mascot"
-          src="assets/mascot-hero.webp"
-          alt=""
-          width="564"
-          height="840"
-          decoding="async"
-        />
         <div
           class="tab-list"
           role="tablist"
@@ -604,16 +651,6 @@
             </div>
           </template>
 
-          <div class="section-mascot" aria-hidden="true">
-            <img
-              src="assets/mascot-context.webp"
-              alt=""
-              width="960"
-              height="799"
-              loading="lazy"
-              decoding="async"
-            />
-          </div>
           <span class="section-kicker">01</span>
           <h2 class="section-title">
             <span data-zh>不靠摘要硬撑的结构化记忆</span>
@@ -801,16 +838,6 @@
             </div>
           </template>
 
-          <div class="section-mascot" aria-hidden="true">
-            <img
-              src="assets/mascot-pack.webp"
-              alt=""
-              width="960"
-              height="789"
-              loading="lazy"
-              decoding="async"
-            />
-          </div>
           <span class="section-kicker">02</span>
           <h2 class="section-title">
             <span data-zh>随时叫醒续做的多 Agent 小队</span>
@@ -1012,16 +1039,6 @@
             </div>
           </template>
 
-          <div class="section-mascot" aria-hidden="true">
-            <img
-              src="assets/mascot-workspace.webp"
-              alt=""
-              width="960"
-              height="750"
-              loading="lazy"
-              decoding="async"
-            />
-          </div>
           <span class="section-kicker">03</span>
           <h2 class="section-title">
             <span data-zh>不绑死窗口的本地常驻工作台</span>
@@ -1045,16 +1062,8 @@
   <!-- ================= Footer ================= -->
   <footer class="site-footer">
     <div class="site-footer-inner">
-      <img
-        class="footer-mascot"
-        src="assets/mascot-footer.webp"
-        alt=""
-        width="420"
-        height="359"
-        loading="lazy"
-        decoding="async"
-      />
       <div class="footer-left">
+        <svg class="footer-mark" viewBox="0 0 256 256" aria-hidden="true"><use href="#hya-brand-mark"/></svg>
         <div><a class="link" href="https://github.com/chrono-foundry/hya">Hya</a> &amp; Contributors · © 2026 · MIT / Apache-2.0</div>
       </div>
       <div class="footer-right">
