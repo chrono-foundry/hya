@@ -1,5 +1,6 @@
 //! Run editor-provided commands in the adapter, with the editor session cwd.
-//! Only connected MCP byte streams cross into the shared backend.
+//! Only connected MCP byte streams cross into the shared backend; the backend
+//! connects to editor-provided HTTP and SSE servers itself.
 use std::{os::unix::fs::PermissionsExt, path::Path, process::Stdio};
 
 use agent_client_protocol::v1::schema as acp;
@@ -17,11 +18,13 @@ pub(super) struct Peers {
 }
 
 impl Peers {
+    /// Connect `servers` to `session`, or to a new session in `cwd`.
     pub(super) async fn open(
         url: &str,
         cwd: &Path,
         model: String,
         servers: Vec<acp::McpServer>,
+        session: Option<&str>,
     ) -> anyhow::Result<(String, Self)> {
         let dir = tempfile::Builder::new()
             .prefix("hya-acp-")
@@ -31,29 +34,27 @@ impl Peers {
         let guard = stop.clone().drop_guard();
         let mut peers = Vec::new();
         for server in servers {
-            let acp::McpServer::Stdio(server) = server else {
-                anyhow::bail!("only stdio MCP peers are supported")
-            };
-            ensure!(
-                server.command.is_absolute(),
-                "MCP command must be an absolute path"
-            );
-            let socket = dir
-                .path()
-                .join(format!("peer-{}", hya_proto::SessionId::new()));
-            let listener = UnixListener::bind(&socket)?;
-            peers.push(pb::SessionMcpPeer {
-                name: server.name.clone(),
-                socket: socket.to_string_lossy().into_owned(),
-            });
-            let cwd = cwd.to_path_buf();
-            let stop = stop.clone();
-            tokio::spawn(async move {
-                let name = server.name.clone();
-                // The backend cannot see spawn errors; stderr is the editor's agent log.
-                if let Err(error) = bridge(listener, server, cwd, stop).await {
-                    eprintln!("hya acp: MCP server `{name}`: {error:#}");
+            let (name, transport, url, headers) = match server {
+                acp::McpServer::Stdio(server) => {
+                    peers.push(bridged(&dir, server, cwd, &stop)?);
+                    continue;
                 }
+                acp::McpServer::Http(server) => (server.name, "http", server.url, server.headers),
+                acp::McpServer::Sse(server) => (server.name, "sse", server.url, server.headers),
+                _ => anyhow::bail!("unsupported MCP server transport"),
+            };
+            peers.push(pb::SessionMcpPeer {
+                name,
+                url,
+                transport: transport.to_owned(),
+                headers: headers
+                    .into_iter()
+                    .map(|header| pb::McpHeader {
+                        name: header.name,
+                        value: header.value,
+                    })
+                    .collect(),
+                ..Default::default()
             });
         }
         let transport = tonic::transport::Endpoint::from_shared(url.to_owned())?
@@ -64,13 +65,14 @@ impl Peers {
                 workdir: cwd.to_string_lossy().into_owned(),
                 model,
                 peers,
+                session: session.unwrap_or_default().to_owned(),
             })
             .await?
             .into_inner();
         let id = lease
             .message()
             .await?
-            .context("MCP lease ended before session creation")?
+            .context("MCP lease ended before the session was ready")?
             .session;
         let disconnected = CancellationToken::new();
         let closed = disconnected.clone();
@@ -88,6 +90,38 @@ impl Peers {
             },
         ))
     }
+}
+
+/// Listen for the backend on a private socket that runs `server` once it connects.
+fn bridged(
+    dir: &tempfile::TempDir,
+    server: acp::McpServerStdio,
+    cwd: &Path,
+    stop: &CancellationToken,
+) -> anyhow::Result<pb::SessionMcpPeer> {
+    ensure!(
+        server.command.is_absolute(),
+        "MCP command must be an absolute path"
+    );
+    let socket = dir
+        .path()
+        .join(format!("peer-{}", hya_proto::SessionId::new()));
+    let listener = UnixListener::bind(&socket)?;
+    let peer = pb::SessionMcpPeer {
+        name: server.name.clone(),
+        socket: socket.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let cwd = cwd.to_path_buf();
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        let name = server.name.clone();
+        // The backend cannot see spawn errors; stderr is the editor's agent log.
+        if let Err(error) = bridge(listener, server, cwd, stop).await {
+            eprintln!("hya acp: MCP server `{name}`: {error:#}");
+        }
+    });
+    Ok(peer)
 }
 
 /// Accept the backend's connection, then run the server and pipe its stdio.

@@ -1522,6 +1522,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "clap",
  "ed25519-dalek",
  "futures",

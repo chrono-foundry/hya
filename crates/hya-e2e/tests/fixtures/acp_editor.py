@@ -1,9 +1,30 @@
 """Drive two real ACP stdio sessions against the Track P backend and FakeLlm."""
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socketserver
 import sys
+import threading
+
+
+def mcp_result(req, name):
+    """The result of one MCP request to a server whose single tool is `name`."""
+    method = req["method"]
+    if method == "initialize":
+        return {"protocolVersion": req["params"]["protocolVersion"],
+                "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "1"}}
+    if method == "tools/list":
+        return {"tools": [{"name": name, "description": name,
+                           "inputSchema": {"type": "object", "properties": {}}}]}
+    if method == "tools/call":
+        assert req["params"]["name"] == name
+        Path(name + ".called").touch()
+        return {"content": [{"type": "text", "text": name}]}
+    if method == "resources/list":
+        return {"resources": []}
+    raise ValueError(method)
 
 
 def mcp_peer():
@@ -11,24 +32,41 @@ def mcp_peer():
     Path(name + ".pid").write_text(str(os.getpid()))
     for line in sys.stdin:
         req = json.loads(line)
+        if "id" in req:
+            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": mcp_result(req, name)}), flush=True)
+
+
+class HttpPeer(BaseHTTPRequestHandler):
+    """Streamable HTTP MCP server with tool `gamma` that requires a bearer token."""
+
+    def do_POST(self):
+        assert self.headers["Authorization"] == "Bearer editor-token", self.headers
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if "id" not in req:
-            continue
-        method = req["method"]
-        if method == "initialize":
-            result = {"protocolVersion": req["params"]["protocolVersion"],
-                      "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "1"}}
-        elif method == "tools/list":
-            result = {"tools": [{"name": name, "description": name,
-                                 "inputSchema": {"type": "object", "properties": {}}}]}
-        elif method == "tools/call":
-            assert req["params"]["name"] == name
-            Path(name + ".called").touch()
-            result = {"content": [{"type": "text", "text": name}]}
-        elif method == "resources/list":
-            result = {"resources": []}
-        else:
-            raise ValueError(method)
-        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+            self.send_response(202)
+            self.end_headers()
+            return
+        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": mcp_result(req, "gamma")}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+def http_peer():
+    """Serve `HttpPeer` on loopback; returns its URL."""
+    class Server(ThreadingHTTPServer):
+        # Skip `HTTPServer.server_bind`'s reverse DNS lookup.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+
+    server = Server(("127.0.0.1", 0), HttpPeer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_address[1]}/mcp"
 
 
 class Editor:
@@ -52,14 +90,30 @@ class Editor:
             print("ACP", frame, file=sys.stderr, flush=True)
         return frame
 
-    async def response(self, ident):
-        frame = await self.read()
-        assert frame.get("id") == ident, frame
-        return frame
+    async def response(self, ident, updates=None):
+        """The response to `ident`, collecting the session updates before it."""
+        while True:
+            frame = await self.read()
+            if frame.get("method") == "session/update":
+                if updates is not None:
+                    updates.append(frame["params"]["update"])
+                continue
+            assert frame.get("id") == ident, frame
+            return frame
 
     async def new(self, cwd, peers):
         req = self.request("session/new", cwd=str(cwd), mcpServers=peers)
-        return await self.response(req)
+        frame = await self.response(req)
+        if "result" in frame:
+            await self.commands(frame["result"]["sessionId"])
+        return frame
+
+    async def commands(self, session):
+        """The command list a session setup announces after its response."""
+        frame = await self.read()
+        assert frame["method"] == "session/update" and frame["params"]["sessionId"] == session, frame
+        assert frame["params"]["update"]["sessionUpdate"] == "available_commands_update", frame
+        return frame["params"]["update"]["availableCommands"]
 
     def prompt(self, session, text):
         return self.request("session/prompt", sessionId=session,
@@ -125,8 +179,89 @@ async def launch(binary, db):
     req = editor.request("initialize", protocolVersion=1, clientCapabilities={})
     result = (await editor.response(req))["result"]
     assert result["protocolVersion"] == 1
-    assert result["agentCapabilities"]["sessionCapabilities"]["close"] == {}, result
+    capabilities = result["agentCapabilities"]
+    assert capabilities["loadSession"] is True, result
+    assert capabilities["promptCapabilities"] == {"image": True, "audio": False, "embeddedContext": True}, result
+    assert capabilities["mcpCapabilities"] == {"http": True, "sse": True}, result
+    for method in ("list", "delete", "resume", "close"):
+        assert capabilities["sessionCapabilities"][method] == {}, result
     return editor
+
+
+def option(result, ident):
+    return next(o for o in result["configOptions"] if o["id"] == ident)
+
+
+async def reopen(binary, db, first):
+    """List, load, reconfigure, resume, and delete sessions from a fresh editor."""
+    c = await launch(binary, db)
+    try:
+        cwd = Path.cwd()
+        listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
+        assert first in [s["sessionId"] for s in listed], listed
+        assert all(s["cwd"] == str(cwd) for s in listed), listed
+
+        replay = []
+        loaded = await c.response(c.request("session/load", sessionId=first, cwd=str(cwd), mcpServers=[]), replay)
+        loaded = loaded["result"]
+        await c.commands(first)
+        kinds = [u["sessionUpdate"] for u in replay]
+        said = lambda kind: "".join(u["content"].get("text", "") for u in replay if u["sessionUpdate"] == kind)
+        assert "allow" in said("user_message_chunk") and "RESUMED" in said("agent_message_chunk"), replay
+        assert "tool_call" in kinds, kinds
+        assert loaded["modes"]["currentModeId"] == "default", loaded
+        assert option(loaded, "mode")["currentValue"] == "default", loaded
+
+        updates = []
+        await c.response(c.request("session/set_mode", sessionId=first, modeId="accept_edits"), updates)
+        # Loading again attaches the editor's remote MCP server to the session.
+        web = {"type": "http", "name": "web", "url": http_peer(),
+               "headers": [{"name": "Authorization", "value": "Bearer editor-token"}]}
+        await c.response(c.request("session/load", sessionId=first, cwd=str(cwd), mcpServers=[web]))
+        await c.commands(first)
+        req = c.request("session/prompt", sessionId=first, prompt=[{"type": "text", "text": "loaded"}])
+        asked = False
+        while True:
+            frame = await c.read()
+            if frame.get("method") == "session/update":
+                updates.append(frame["params"]["update"])
+            elif frame.get("method") == "session/request_permission":
+                options = [o["optionId"] for o in frame["params"]["options"]]
+                assert options == ["allow", "always", "deny"], frame
+                asked = True
+                c.send(id=frame["id"], result={"outcome": {"outcome": "selected", "optionId": "always"}})
+            else:
+                assert frame.get("id") == req and frame["result"]["stopReason"] == "end_turn", frame
+                break
+        assert asked and (cwd / "gamma.called").exists()
+        assert any(u["sessionUpdate"] == "config_option_update"
+                   and option(u, "mode")["currentValue"] == "accept_edits" for u in updates), updates
+        assert "LOADED" in "".join(u["content"]["text"] for u in updates
+                                   if u["sessionUpdate"] == "agent_message_chunk"), updates
+        model = option(loaded, "model")["currentValue"]
+        set_model = await c.response(c.request("session/set_config_option", sessionId=first,
+                                               configId="model", value=model))
+        assert option(set_model["result"], "mode")["currentValue"] == "accept_edits", set_model
+        bad = await c.response(c.request("session/set_config_option", sessionId=first,
+                                         configId="mode", value="no-such-mode"))
+        assert bad["error"]["code"] == -32602, bad
+
+        resumed = await c.response(c.request("session/resume", sessionId=first, cwd=str(cwd), mcpServers=[]))
+        assert resumed["result"]["modes"]["currentModeId"] == "accept_edits", resumed
+        await c.commands(first)
+        missing = await c.response(c.request("session/load", sessionId="missing", cwd=str(cwd), mcpServers=[]))
+        assert missing["error"]["code"] == -32002, missing
+
+        doomed = (await c.new(cwd, []))["result"]["sessionId"]
+        assert "result" in await c.response(c.request("session/delete", sessionId=doomed))
+        listed = (await c.response(c.request("session/list", cwd=str(cwd))))["result"]["sessions"]
+        assert doomed not in [s["sessionId"] for s in listed], listed
+        c.proc.stdin.close()
+        assert await asyncio.wait_for(c.proc.wait(), 6) == 0
+    finally:
+        if c.proc.returncode is None:
+            c.proc.kill()
+            await c.proc.wait()
 
 
 async def exited(pidfile):
@@ -182,6 +317,7 @@ async def editor_main(binary, db):
         assert await asyncio.wait_for(b.proc.wait(), 6) == 0
         for pidfile in [cwd / "partial.pid", cwd / "alpha.pid"]:
             await exited(pidfile)
+        await reopen(binary, db, first)
     finally:
         for editor in (a, b):
             if editor.proc.returncode is None:

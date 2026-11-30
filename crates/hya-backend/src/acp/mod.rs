@@ -1,6 +1,11 @@
 //! ACP v1 stdio frontend to the local database's backend.
+mod ask;
+mod config;
 mod mcp;
+mod prompt;
+mod session;
 mod turn;
+mod updates;
 
 use crate::daemon;
 use agent_client_protocol::{
@@ -8,14 +13,10 @@ use agent_client_protocol::{
     schema::ProtocolVersion,
     v1::{ConnectionTo, Responder, schema as acp},
 };
-use hya_api::v2 as pb;
-use hya_sdk::Sdk;
+use session::{Session, unknown_session};
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -27,45 +28,50 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct Session {
-    sdk: Sdk,
-    id: String,
-    active: Mutex<Option<CancellationToken>>,
-    peers: Option<mcp::Peers>,
-}
-
 #[derive(Default)]
 struct Agent {
     url: String,
     model: Option<String>,
-    initialized: AtomicBool,
+    /// What the editor declared in `initialize`.
+    client: OnceLock<acp::ClientCapabilities>,
     sessions: Mutex<HashMap<acp::SessionId, Arc<Session>>>,
     shutdown: CancellationToken,
     work: TaskTracker,
 }
 
 impl Agent {
-    fn ready(&self) -> Result<()> {
-        self.initialized
-            .load(Ordering::Acquire)
-            .then_some(())
-            .ok_or_else(Error::invalid_request)
+    fn ready(&self) -> Result<&acp::ClientCapabilities> {
+        self.client.get().ok_or_else(Error::invalid_request)
     }
     fn session(&self, id: &acp::SessionId) -> Result<Arc<Session>> {
         self.ready()?;
-        lock(&self.sessions).get(id).cloned().ok_or_else(|| {
-            Error::new(-32002, "Unknown session").data(serde_json::json!({"sessionId":id}))
-        })
+        lock(&self.sessions)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| unknown_session(&id.0))
     }
-    fn initialize(&self) -> Result<acp::InitializeResponse> {
-        if self.initialized.swap(true, Ordering::AcqRel) {
-            return Err(Error::invalid_request());
-        }
+    fn initialize(&self, request: acp::InitializeRequest) -> Result<acp::InitializeResponse> {
+        self.client
+            .set(request.client_capabilities)
+            .map_err(|_| Error::invalid_request())?;
+        let sessions = acp::SessionCapabilities::new()
+            .list(acp::SessionListCapabilities::new())
+            .delete(acp::SessionDeleteCapabilities::new())
+            .resume(acp::SessionResumeCapabilities::new())
+            .close(acp::SessionCloseCapabilities::new());
         Ok(acp::InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(acp::Implementation::new("hya", hya_version::VERSION))
-            .agent_capabilities(acp::AgentCapabilities::new().session_capabilities(
-                acp::SessionCapabilities::new().close(acp::SessionCloseCapabilities::new()),
-            )))
+            .agent_capabilities(
+                acp::AgentCapabilities::new()
+                    .load_session(true)
+                    .prompt_capabilities(
+                        acp::PromptCapabilities::new()
+                            .image(true)
+                            .embedded_context(true),
+                    )
+                    .mcp_capabilities(acp::McpCapabilities::new().http(true).sse(true))
+                    .session_capabilities(sessions),
+            ))
     }
     /// Forget the session and cancel its turn. Its MCP peers stop when the
     /// turn task releases the last reference.
@@ -76,51 +82,6 @@ impl Agent {
             token.cancel();
         }
         Ok(acp::CloseSessionResponse::new())
-    }
-    async fn new_session(&self, args: acp::NewSessionRequest) -> Result<acp::NewSessionResponse> {
-        self.ready()?;
-        if !args.cwd.is_absolute()
-            || !tokio::fs::metadata(&args.cwd)
-                .await
-                .is_ok_and(|m| m.is_dir())
-        {
-            return Err(Error::invalid_params()
-                .data("cwd must be an existing absolute directory".to_owned()));
-        }
-        let dir = args.cwd.to_str().ok_or_else(Error::invalid_params)?;
-        if std::env::current_dir().is_ok_and(|cwd| cwd != args.cwd) {
-            crate::permissions_cmd::preflight(&args.cwd, None)
-                .map_err(|error| Error::invalid_params().data(error.to_string()))?;
-        }
-        let sdk = Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?;
-        let model = self.model.clone().unwrap_or_default();
-        let (id, peers) = if args.mcp_servers.is_empty() {
-            let info = sdk
-                .create_session(pb::CreateSessionRequest {
-                    workdir: Some(dir.into()),
-                    model,
-                    ..Default::default()
-                })
-                .await
-                .map_err(api)?;
-            (info.id, None)
-        } else {
-            let (id, peers) = mcp::Peers::open(&self.url, &args.cwd, model, args.mcp_servers)
-                .await
-                .map_err(|e| Error::invalid_params().data(e.to_string()))?;
-            (id, Some(peers))
-        };
-        let session_id = acp::SessionId::new(id.clone());
-        lock(&self.sessions).insert(
-            session_id.clone(),
-            Arc::new(Session {
-                sdk,
-                id,
-                active: Default::default(),
-                peers,
-            }),
-        );
-        Ok(acp::NewSessionResponse::new(session_id))
     }
 
     fn prompt(
@@ -141,10 +102,16 @@ impl Agent {
             return responder
                 .respond_with_error(Error::new(-32011, "Session MCP connection closed"));
         }
-        let text = match prompt_text(request.prompt) {
-            Ok(t) => t,
+        let kind = match prompt::turn(request.prompt, &session.commands) {
+            Ok(kind) => kind,
             Err(e) => return responder.respond_with_error(e),
         };
+        let elicitation = self.ready().is_ok_and(|client| {
+            client
+                .elicitation
+                .as_ref()
+                .is_some_and(|e| e.form.is_some())
+        });
         let cancel = self.shutdown.child_token();
         {
             let mut active = lock(&session.active);
@@ -155,7 +122,7 @@ impl Agent {
         }
         self.work.spawn(async move {
             let request_cancel = responder.cancellation();
-            let run = turn::run(&session, client, text, &cancel);
+            let run = turn::run(&session, client, kind, elicitation, &cancel);
             tokio::pin!(run);
             let result = tokio::select! {
                 result = &mut run => result,
@@ -181,22 +148,11 @@ fn turn_error(code: String, message: String) -> Error {
 fn api(error: hya_sdk::SdkError) -> Error {
     match error {
         hya_sdk::SdkError::Api { ref code, .. } if code == "session_busy" => busy(),
+        hya_sdk::SdkError::Api { code, message } if code == "invalid_argument" => {
+            Error::invalid_params().data(message)
+        }
         other => Error::into_internal_error(other),
     }
-}
-
-fn prompt_text(blocks: Vec<acp::ContentBlock>) -> Result<String> {
-    let mut text = String::new();
-    for block in blocks {
-        match block {
-            acp::ContentBlock::Text(chunk) => text.push_str(&chunk.text),
-            acp::ContentBlock::ResourceLink(link) => {
-                text.push_str(&format!(" [{}]({}) ", link.name, link.uri))
-            }
-            _ => return Err(Error::invalid_params()),
-        }
-    }
-    Ok(text)
 }
 
 pub(super) async fn run(
@@ -221,15 +177,17 @@ pub(super) async fn run(
         .await?
         .discovery
         .url;
-    let bootstrap = Sdk::for_local_daemon(&url, "")?.bootstrap().await?;
+    let bootstrap = hya_sdk::Sdk::for_local_daemon(&url, "")?
+        .bootstrap()
+        .await?;
     let version = bootstrap
         .location
         .as_ref()
         .map(|loc| loc.version.as_str())
         .unwrap_or_default();
     anyhow::ensure!(
-        semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 50, 0)),
-        "ACP requires hya backend 0.50.0 or newer (found {version}). Run `hya server restart` for this database."
+        semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 54, 0)),
+        "ACP requires hya backend 0.54.0 or newer (found {version}). Run `hya server restart` for this database."
     );
     let agent = Arc::new(Agent {
         url,
@@ -238,6 +196,12 @@ pub(super) async fn run(
     });
     let init = agent.clone();
     let new = agent.clone();
+    let load = agent.clone();
+    let resume = agent.clone();
+    let list = agent.clone();
+    let delete = agent.clone();
+    let mode = agent.clone();
+    let option = agent.clone();
     let prompt = agent.clone();
     let close = agent.clone();
     let cancel = agent.clone();
@@ -245,14 +209,109 @@ pub(super) async fn run(
         .v1()
         .name("hya")
         .on_receive_request(
-            async move |_: acp::InitializeRequest, responder, _| {
-                responder.respond_with_result(init.initialize())
+            async move |request: acp::InitializeRequest, responder, _| {
+                responder.respond_with_result(init.initialize(request))
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::NewSessionRequest, responder, _| {
-                responder.respond_with_result(new.new_session(request).await)
+            async move |request: acp::NewSessionRequest, responder, client| match new
+                .open(&request.cwd, request.mcp_servers, None)
+                .await
+            {
+                Ok(opened) => {
+                    responder.respond(
+                        acp::NewSessionResponse::new(opened.session.id.clone())
+                            .modes(opened.modes.clone())
+                            .config_options(opened.options.clone()),
+                    )?;
+                    opened.announce(&client)
+                }
+                Err(error) => responder.respond_with_error(error),
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::LoadSessionRequest, responder, client| {
+                let opened = match load
+                    .open(
+                        &request.cwd,
+                        request.mcp_servers,
+                        Some(&request.session_id.0),
+                    )
+                    .await
+                {
+                    Ok(opened) => opened,
+                    Err(error) => return responder.respond_with_error(error),
+                };
+                if let Err(error) = load.replay(&opened.session, &client).await {
+                    return responder.respond_with_error(error);
+                }
+                responder.respond(
+                    acp::LoadSessionResponse::new()
+                        .modes(opened.modes.clone())
+                        .config_options(opened.options.clone()),
+                )?;
+                opened.announce(&client)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::ResumeSessionRequest, responder, client| match resume
+                .open(
+                    &request.cwd,
+                    request.mcp_servers,
+                    Some(&request.session_id.0),
+                )
+                .await
+            {
+                Ok(opened) => {
+                    responder.respond(
+                        acp::ResumeSessionResponse::new()
+                            .modes(opened.modes.clone())
+                            .config_options(opened.options.clone()),
+                    )?;
+                    opened.announce(&client)
+                }
+                Err(error) => responder.respond_with_error(error),
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::ListSessionsRequest, responder, _| {
+                responder.respond_with_result(list.list(request).await)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::DeleteSessionRequest, responder, _| {
+                responder.respond_with_result(delete.delete(&request.session_id).await)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::SetSessionModeRequest, responder, client| {
+                let value = acp::SessionConfigOptionValue::value_id(request.mode_id.0.to_string());
+                let result = mode
+                    .configure(&request.session_id, None, value, &client)
+                    .await
+                    .map(|_| acp::SetSessionModeResponse::new());
+                responder.respond_with_result(result)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: acp::SetSessionConfigOptionRequest, responder, client| {
+                let result = option
+                    .configure(
+                        &request.session_id,
+                        Some(&request.config_id.0),
+                        request.value,
+                        &client,
+                    )
+                    .await
+                    .map(acp::SetSessionConfigOptionResponse::new);
+                responder.respond_with_result(result)
             },
             agent_client_protocol::on_receive_request!(),
         )

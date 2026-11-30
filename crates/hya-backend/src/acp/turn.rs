@@ -7,19 +7,17 @@ use futures::{
     stream::{BoxStream, FuturesUnordered},
 };
 use hya_api::v2 as pb;
-use hya_sdk::SessionMirror;
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use hya_sdk::{Sdk, SessionMirror};
+use std::{collections::HashSet, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-use super::{Editor, Session, api};
+use super::{Editor, Session, api, ask, lock, updates};
 
 pub(super) async fn run(
     session: &Session,
     client: Editor,
-    text: String,
+    kind: pb::create_turn_request::Kind,
+    elicitation: bool,
     cancel: &CancellationToken,
 ) -> Result<acp::StopReason> {
     let watermark = session
@@ -34,10 +32,11 @@ pub(super) async fn run(
         .await
         .map_err(api)?;
     let Some(turn) = admit(
-        session,
+        &session.sdk,
+        &session.id,
         &mut live,
         watermark,
-        &text,
+        &kind,
         cancel,
         &BUSY_BACKOFF_MS,
     )
@@ -51,7 +50,8 @@ pub(super) async fn run(
         turn: turn.id.clone(),
         mirror: SessionMirror::from_messages(Vec::new(), watermark),
         within: false,
-        updates: Updates::default(),
+        updates: updates::Updates::new(session.workdir.clone()),
+        elicitation,
         answered: HashSet::new(),
         replies: FuturesUnordered::new(),
         tree: crate::routed::Asks::new(session.id.clone()),
@@ -73,16 +73,17 @@ const BUSY_BACKOFF_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 10
 
 type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, hya_sdk::SdkError>>;
 
-/// Admit `text` as the session's next turn. The server has no prompt queue:
+/// Admit `kind` as the session's next turn. The server has no prompt queue:
 /// while another turn holds the session (another client's, or a resident
 /// wake of the lead) `CreateTurn` answers `session_busy`, so the prompt
 /// waits here: retried after each delay of `backoff`, then again after each
 /// turn end on `live`. `None`: `cancel` fired first.
 async fn admit<'a>(
-    session: &'a Session,
+    sdk: &'a Sdk,
+    session: &str,
     live: &mut Live<'a>,
     watermark: u64,
-    text: &str,
+    kind: &pb::create_turn_request::Kind,
     cancel: &CancellationToken,
     backoff: &[u64],
 ) -> Result<Option<pb::TurnInfo>> {
@@ -96,11 +97,7 @@ async fn admit<'a>(
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            let prompt = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
-                text: text.to_owned(),
-                attachments: Vec::new(),
-            });
-            match session.sdk.create_turn(&session.id, prompt).await {
+            match sdk.create_turn(session, kind.clone()).await {
                 Ok(turn) => return Ok(Some(turn)),
                 Err(hya_sdk::SdkError::Api { code, .. }) if code == "session_busy" => {}
                 Err(error) => return Err(api(error)),
@@ -123,11 +120,7 @@ async fn admit<'a>(
                 // Lagged: a turn end may be lost, so try again now.
                 Some(Ok(_)) => break,
                 _ => {
-                    *live = session
-                        .sdk
-                        .stream_session(&session.id, seen)
-                        .await
-                        .map_err(api)?;
+                    *live = sdk.stream_session(session, seen).await.map_err(api)?;
                     break;
                 }
             };
@@ -154,7 +147,9 @@ struct Output<'a> {
     turn: String,
     within: bool,
     mirror: SessionMirror,
-    updates: Updates,
+    updates: updates::Updates,
+    /// Whether the editor answers questions through form elicitation.
+    elicitation: bool,
     answered: HashSet<String>,
     replies: FuturesUnordered<BoxFuture<'a, Result<()>>>,
     tree: crate::routed::Asks,
@@ -275,9 +270,29 @@ impl Output<'_> {
             }
             _ => {}
         }
+        let own = event.session.is_empty() || event.session == self.session.id;
+        if let Some(P::SessionUpdated(update)) = &event.payload
+            && own
+        {
+            self.session_updated(update)?;
+        }
         if !self.within {
             self.mirror.last_seq = self.mirror.last_seq.max(event.seq);
             return Ok(());
+        }
+        match &event.payload {
+            Some(P::TodoUpdated(todo)) if own => self.send(updates::plan(&todo.items))?,
+            // Title and summarizer side calls name no message and say nothing about the context.
+            Some(P::TokensRecorded(tokens)) if own && !tokens.message.is_empty() => {
+                let size = lock(&self.session.config).context_limit();
+                if let Some(usage) = tokens.usage.as_ref().filter(|_| size > 0) {
+                    let used = usage.input + usage.cache_read + usage.cache_write + usage.output;
+                    self.send(acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(
+                        used, size,
+                    )))?;
+                }
+            }
+            _ => {}
         }
         let frame = pb::StreamFrame {
             frame: Some(pb::stream_frame::Frame::Event(event)),
@@ -294,22 +309,44 @@ impl Output<'_> {
             Some(P::ToolStateChanged(p)) => &p.message,
             _ => return Ok(()),
         };
+        // The editor shows its own prompt; resident wakes' user messages stay hidden.
         if let Some(message) = self.mirror.message(message_id)
             && message.role == pb::Role::Assistant as i32
         {
-            for update in message
-                .parts
-                .iter()
-                .filter_map(|part| self.updates.part(part))
-            {
-                self.client
-                    .send_notification(acp::SessionNotification::new(
-                        self.session.id.clone(),
-                        update,
-                    ))?;
+            for update in self.updates.message(message) {
+                self.send(update)?;
             }
         }
         Ok(())
+    }
+
+    fn send(&self, update: acp::SessionUpdate) -> Result<()> {
+        self.client.send_notification(acp::SessionNotification::new(
+            self.session.id.clone(),
+            update,
+        ))
+    }
+
+    /// Follow a title, mode, or model change, whoever made it.
+    fn session_updated(&self, update: &pb::SessionUpdated) -> Result<()> {
+        if let Some(title) = &update.title {
+            self.send(acp::SessionUpdate::SessionInfoUpdate(
+                acp::SessionInfoUpdate::new().title(title.clone()),
+            ))?;
+        }
+        if update.permission_mode.is_none() && update.model.is_none() {
+            return Ok(());
+        }
+        let mut config = lock(&self.session.config);
+        config.follow_update(update);
+        if let Some(mode) = &update.permission_mode {
+            self.send(acp::SessionUpdate::CurrentModeUpdate(
+                acp::CurrentModeUpdate::new(mode.clone()),
+            ))?;
+        }
+        self.send(acp::SessionUpdate::ConfigOptionUpdate(
+            acp::ConfigOptionUpdate::new(config.options()),
+        ))
     }
 
     fn ask(&mut self, ask: pb::Interaction) {
@@ -317,111 +354,7 @@ impl Output<'_> {
             return;
         }
         self.replies
-            .push(answer(self.session, self.client.clone(), ask).boxed());
-    }
-}
-
-async fn answer(session: &Session, client: Editor, ask: pb::Interaction) -> Result<()> {
-    use pb::respond_interaction_request::Response;
-    let response = if ask.r#type == pb::InteractionType::Permission as i32 {
-        let payload = serde_json::to_value(&ask.payload).unwrap_or_default();
-        let call = acp::ToolCallUpdate::new(
-            payload["callId"].as_str().unwrap_or(&ask.id).to_owned(),
-            acp::ToolCallUpdateFields::new()
-                .title(ask.title)
-                .raw_input(payload.get("input").cloned()),
-        );
-        let req = acp::RequestPermissionRequest::new(
-            session.id.clone(),
-            call,
-            vec![
-                acp::PermissionOption::new(
-                    "allow",
-                    "Allow once",
-                    acp::PermissionOptionKind::AllowOnce,
-                ),
-                acp::PermissionOption::new(
-                    "deny",
-                    "Reject once",
-                    acp::PermissionOptionKind::RejectOnce,
-                ),
-            ],
-        );
-        let answer = client.send_request(req).block_task().await;
-        let allowed = matches!(answer.map(|r|r.outcome),Ok(acp::RequestPermissionOutcome::Selected(selected)) if selected.option_id.0.as_ref() == "allow");
-        Response::Permission(pb::PermissionResponse {
-            allowed,
-            persist: false,
-        })
-    } else {
-        Response::Question(pb::QuestionResponse {
-            rejected: true,
-            answer: String::new(),
-        })
-    };
-    match session.sdk.respond_interaction(&ask.id, response).await {
-        Ok(_) => Ok(()),
-        Err(hya_sdk::SdkError::Api { code, .. }) if code == "not_found" => Ok(()),
-        Err(e) => Err(api(e)),
-    }
-}
-
-/// Track only what the editor has seen. The SDK mirror owns part contents.
-#[derive(Default)]
-struct Updates {
-    sent_text: HashMap<String, usize>,
-    tool_states: HashMap<String, i32>,
-}
-
-impl Updates {
-    fn part(&mut self, part: &pb::PartInfo) -> Option<acp::SessionUpdate> {
-        let update = match &part.kind {
-            Some(pb::part_info::Kind::Text(t)) => {
-                let prior = self.sent_text.entry(part.id.clone()).or_default();
-                let delta = t.text.get(*prior..)?;
-                if delta.is_empty() {
-                    return None;
-                }
-                let chunk = acp::ContentChunk::new(delta.to_owned().into());
-                *prior = t.text.len();
-                acp::SessionUpdate::AgentMessageChunk(chunk)
-            }
-            Some(pb::part_info::Kind::ToolCall(t)) if !t.call_id.is_empty() => {
-                let previous = self.tool_states.insert(t.call_id.clone(), t.state);
-                if previous == Some(t.state) {
-                    return None;
-                }
-                let status = match pb::ToolExecutionState::try_from(t.state) {
-                    Ok(pb::ToolExecutionState::Running) => acp::ToolCallStatus::InProgress,
-                    Ok(pb::ToolExecutionState::Ok) => acp::ToolCallStatus::Completed,
-                    Ok(pb::ToolExecutionState::Error | pb::ToolExecutionState::Denied) => {
-                        acp::ToolCallStatus::Failed
-                    }
-                    _ => acp::ToolCallStatus::Pending,
-                };
-                let input = serde_json::from_str::<serde_json::Value>(&t.input_json).ok();
-                let output = serde_json::from_str::<serde_json::Value>(&t.output_json).ok();
-                if previous.is_none() {
-                    acp::SessionUpdate::ToolCall(
-                        acp::ToolCall::new(t.call_id.clone(), &t.tool)
-                            .status(status)
-                            .raw_input(input)
-                            .raw_output(output),
-                    )
-                } else {
-                    acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                        t.call_id.clone(),
-                        acp::ToolCallUpdateFields::new()
-                            .status(status)
-                            .title(t.tool.clone())
-                            .raw_input(input)
-                            .raw_output(output),
-                    ))
-                }
-            }
-            _ => return None,
-        };
-        Some(update)
+            .push(ask::answer(self.session, self.client.clone(), self.elicitation, ask).boxed());
     }
 }
 
@@ -499,15 +432,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let session = Session {
-            sdk: hya_sdk::Sdk::for_local_daemon(&url, "").unwrap(),
-            id: "lead".into(),
-            active: Mutex::new(None),
-            peers: None,
-        };
-        let mut live = session.sdk.stream_session(&session.id, 0).await.unwrap();
+        let sdk = hya_sdk::Sdk::for_local_daemon(&url, "").unwrap();
+        let mut live = sdk.stream_session("lead", 0).await.unwrap();
         let cancel = CancellationToken::new();
-        let admitted = admit(&session, &mut live, 0, "prompt", &cancel, &[]);
+        let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+            text: "prompt".into(),
+            attachments: Vec::new(),
+        });
+        let admitted = admit(&sdk, "lead", &mut live, 0, &kind, &cancel, &[]);
         tokio::pin!(admitted);
         let first = async {
             attempts.recv().await.unwrap();
@@ -543,25 +475,5 @@ mod tests {
         server.abort();
         assert_eq!(turn.map(|turn| turn.id), Some("prompt".into()));
         assert_eq!(count.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn live_text_and_replayed_replacements_emit_one_ordered_suffix() {
-        let mut updates = Updates::default();
-        let mut chunks = Vec::new();
-        for text in ["", "你", "你好", "你好", "你好！"] {
-            let part = pb::PartInfo {
-                id: "part".into(),
-                kind: Some(pb::part_info::Kind::Text(pb::TextPart {
-                    text: text.into(),
-                })),
-            };
-            if let Some(acp::SessionUpdate::AgentMessageChunk(chunk)) = updates.part(&part)
-                && let acp::ContentBlock::Text(text) = chunk.content
-            {
-                chunks.push(text.text);
-            }
-        }
-        assert_eq!(chunks, ["你", "好", "！"]);
     }
 }
