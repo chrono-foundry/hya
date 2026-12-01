@@ -8230,24 +8230,55 @@ pub struct RemoveMcpAuthRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RemoveMcpAuthResponse {}
-/// A named MCP stdio peer bridged by the editor through a private Unix socket.
+/// A named MCP peer supplied by a local client: either a stdio server the
+/// client bridges through a private Unix socket (`socket`), or a remote
+/// server the backend connects to itself (`url`). Exactly one is set.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionMcpPeer {
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
+    /// Private `/tmp/hya-acp-*/peer-*` socket owned by the daemon user.
     #[prost(string, tag = "2")]
     pub socket: ::prost::alloc::string::String,
+    /// `http`/`https` endpoint of a remote MCP server.
+    #[prost(string, tag = "3")]
+    pub url: ::prost::alloc::string::String,
+    /// Remote transport: `http` (Streamable HTTP) or `sse` (HTTP+SSE).
+    #[prost(string, tag = "4")]
+    pub transport: ::prost::alloc::string::String,
+    /// HTTP headers sent with every request to `url`.
+    #[prost(message, repeated, tag = "5")]
+    pub headers: ::prost::alloc::vec::Vec<McpHeader>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct McpHeader {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionRequest {
-    /// Existing absolute workspace directory.
+    /// Existing absolute workspace directory. Ignored with `session`.
     #[prost(string, tag = "1")]
     pub workdir: ::prost::alloc::string::String,
-    /// Optional provider/model override.
+    /// Optional provider/model override. Ignored with `session`.
     #[prost(string, tag = "2")]
     pub model: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
     pub peers: ::prost::alloc::vec::Vec<SessionMcpPeer>,
+    /// Attach the peers to this existing session instead of creating one.
+    /// They replace any peers an earlier stream attached to it.
+    #[prost(string, tag = "4")]
+    pub session: ::prost::alloc::string::String,
+    /// Create the new session ephemeral (see `CreateSessionRequest.ephemeral`).
+    /// Ignored with `session`.
+    #[prost(bool, tag = "5")]
+    pub ephemeral: bool,
+    /// Create the new session as a temp chat (see
+    /// `CreateSessionRequest.temp_chat`). Ignored with `session`.
+    #[prost(bool, tag = "6")]
+    pub temp_chat: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionResponse {
@@ -8390,8 +8421,9 @@ pub mod mcp_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /// Create a root session with MCP peers supplied by a local client. The
-        /// first frame identifies the session; closing the stream releases its peers.
+        /// Create a root session with MCP peers supplied by a local client, or
+        /// attach them to an existing session (`session`). The first frame
+        /// identifies the session; closing the stream releases its peers.
         ///
         /// hya.http: POST /v2/mcp/session
         pub async fn open_mcp_session(
@@ -8616,8 +8648,9 @@ pub mod mcp_server {
             >
             + std::marker::Send
             + 'static;
-        /// Create a root session with MCP peers supplied by a local client. The
-        /// first frame identifies the session; closing the stream releases its peers.
+        /// Create a root session with MCP peers supplied by a local client, or
+        /// attach them to an existing session (`session`). The first frame
+        /// identifies the session; closing the stream releases its peers.
         ///
         /// hya.http: POST /v2/mcp/session
         async fn open_mcp_session(
@@ -10208,7 +10241,7 @@ pub mod project_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
-    /// Project and VCS surface. A Project (ADR-0024) is a named, ordered,
+    /// Project and VCS surface. A Project is a named, ordered,
     /// non-empty list of absolute root directories on the backend machine; the
     /// first root is the primary root. Sessions belong to at most one Project.
     #[derive(Debug, Clone)]
@@ -10869,7 +10902,7 @@ pub mod project_server {
             tonic::Status,
         >;
     }
-    /// Project and VCS surface. A Project (ADR-0024) is a named, ordered,
+    /// Project and VCS surface. A Project is a named, ordered,
     /// non-empty list of absolute root directories on the backend machine; the
     /// first root is the primary root. Sessions belong to at most one Project.
     #[derive(Debug)]
@@ -13510,6 +13543,10 @@ pub struct SessionInfo {
     /// Precedence layer that selected effective_effort.
     #[prost(enumeration = "EffortSource", tag = "23")]
     pub effort_source: i32,
+    /// Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`):
+    /// the server deletes it, used or not, once no client watches it.
+    #[prost(bool, tag = "24")]
+    pub temp_chat: bool,
 }
 /// Where a forked session came from.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -13548,7 +13585,9 @@ pub struct SessionRevert {
 ///    (`invalid_argument` otherwise); unset means the primary root.
 /// - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the
 ///    Project is found or created as by `EnsureProjectForPath(workdir)` and the
-///    session works in `workdir` (a local client passes its cwd).
+///    session works in `workdir` (a local client passes its cwd). A temp chat
+///    (`temp_chat`) only joins a Project that already contains `workdir`; with
+///    none it is `SESSION_KIND_TEMPORARY` and works in `workdir`.
 /// - neither: `invalid_argument`.
 ///
 /// A child session (`parent` set) always joins its parent's Project and kind:
@@ -13592,6 +13631,16 @@ pub struct CreateSessionRequest {
     /// Kind of the new root session; unset means `SESSION_KIND_PROJECT`.
     #[prost(enumeration = "SessionKind", tag = "9")]
     pub kind: i32,
+    /// Create a temp chat: a root session the server deletes, used or not,
+    /// once no client has a `StreamSessionEvents` stream open on it (after the
+    /// same short grace as an ephemeral session), for throwaway work such as
+    /// an orchestrator's title generation. It never registers a Project: with
+    /// `workdir` and no `project_id`, it joins the Project whose roots contain
+    /// `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in
+    /// `workdir`; no scratch directory). Ignored with `parent`; `title` and
+    /// `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
+    #[prost(bool, tag = "10")]
+    pub temp_chat: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateSessionResponse {

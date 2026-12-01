@@ -915,6 +915,9 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             tool_step("mcp__peer__alpha", json!({})),
             text_step("SURVIVED"),
             hya_e2e::http_error_step(401),
+            tool_step("mcp__web__gamma", json!({})),
+            text_step("LOADED"),
+            text_step("TITLE"),
         ])
         .build()
         .await
@@ -952,7 +955,13 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             .contains("allow [fixture](file:///fixture) after-link")
     );
     let sessions = env.get_json("/v2/sessions").await.unwrap();
-    let rows = sessions["sessions"].as_array().unwrap();
+    // Unused sessions are ephemeral: the server drops them once unwatched.
+    let rows: Vec<_> = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["ephemeral"] != true && row["tempChat"] != true)
+        .collect();
     assert_eq!(rows.len(), 3, "failed discovery must not leave a session");
     let first = rows
         .iter()
@@ -964,6 +973,13 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
         .unwrap();
     assert!(first["projectId"].is_string());
     assert_eq!(first["projectId"], second["projectId"]);
+    // The temp chat's folder lies in no Project and registered none.
+    let projects = env.get_json("/v2/projects").await.unwrap();
+    assert_eq!(
+        projects["projects"].as_array().unwrap().len(),
+        1,
+        "{projects}"
+    );
     let global = env.get_json("/v2/mcp").await.unwrap();
     assert!(!global.to_string().contains("mcp__peer__"));
 }

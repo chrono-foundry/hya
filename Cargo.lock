@@ -1516,12 +1516,13 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.53.1"
+version = "0.54.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "clap",
  "ed25519-dalek",
  "futures",

@@ -531,24 +531,19 @@ impl ServerState {
         session: hya_proto::SessionId,
     ) -> Result<bool, crate::ApiError> {
         self.engine.ensure_session_delete_allowed(session).await?;
-        let mut parents = Vec::new();
-        for row in self.engine.store().list_sessions().await? {
-            let projection = self.engine.read_projection_shared(row.session).await?;
-            parents.push((row.session, projection.session.parent));
-        }
         let mut sessions = vec![session];
-        loop {
-            let before = sessions.len();
-            for (child, parent) in &parents {
-                if parent.is_some_and(|parent| sessions.contains(&parent))
-                    && !sessions.contains(child)
-                {
-                    sessions.push(*child);
-                }
-            }
-            if before == sessions.len() {
-                break;
-            }
+        let mut visited = std::collections::HashSet::from([session]);
+        let mut next = 0;
+        while let Some(&parent) = sessions.get(next) {
+            sessions.extend(
+                self.engine
+                    .store()
+                    .list_child_sessions(parent)
+                    .await?
+                    .into_iter()
+                    .filter(|&child| visited.insert(child)),
+            );
+            next += 1;
         }
         let _deleting = self
             .runs

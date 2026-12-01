@@ -169,10 +169,10 @@ HYA_RELAY_LINK="hya://..." hya attach  # Consumes link from environment
 ### `hya acp` (Editor integration)
 
 ```sh
-hya [--db <PATH>] [--model <MODEL>] acp
+hya [--db <PATH>] [--model <MODEL>] acp [--temp]
 ```
 
-Runs the [Agent Client Protocol (ACP v1)](../guide/editor-integration.md) JSON-RPC 2.0 server on `stdin`/`stdout` for editors such as Zed, attaching to (or auto-starting) the local database's Hya daemon.
+Runs the [Agent Client Protocol (ACP v1)](../guide/editor-integration.md) JSON-RPC 2.0 server on `stdin`/`stdout` for editors such as Zed, attaching to (or auto-starting) the local database's Hya daemon. `--temp` opens every new session as a temp chat: the daemon deletes it once the editor closes it or exits, and it registers no Project (for an orchestrator's title and metadata generation).
 
 ---
 

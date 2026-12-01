@@ -531,6 +531,11 @@ impl V2Grpc {
             .session
             .parse::<hya_proto::SessionId>()
             .map_err(|_| Status::invalid_argument("invalid session id"))?;
+        let watching = self
+            .state
+            .watchers
+            .try_watch(session)
+            .ok_or_else(|| Status::not_found(format!("session not found: {session}")))?;
         match self.state.engine.session_exists(session).await {
             Ok(true) => {}
             Ok(false) => {
@@ -544,6 +549,7 @@ impl V2Grpc {
                 super::events::StreamScope::session(session, inner.include_descendants),
                 inner.since_seq,
                 false,
+                Some(watching),
             )
             .map(|frame| Ok(frame.frame.clone())),
         )))
@@ -563,6 +569,7 @@ impl V2Grpc {
                 super::events::StreamScope::Global,
                 inner.since_seq,
                 inner.interactions_only,
+                None,
             )
             .map(|frame| Ok(frame.frame.clone())),
         )))

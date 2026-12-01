@@ -152,6 +152,9 @@ message SessionInfo {
   string effective_effort = 22;
   // Precedence layer that selected effective_effort.
   EffortSource effort_source = 23;
+  // Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`):
+  // the server deletes it, used or not, once no client watches it.
+  bool temp_chat = 24;
 }
 
 // Source of a session's effective reasoning effort.
@@ -210,7 +213,9 @@ message SessionRevert {
 //   (`invalid_argument` otherwise); unset means the primary root.
 // - no `project_id`, `workdir` set (kind `SESSION_KIND_PROJECT` or unset): the
 //   Project is found or created as by `EnsureProjectForPath(workdir)` and the
-//   session works in `workdir` (a local client passes its cwd).
+//   session works in `workdir` (a local client passes its cwd). A temp chat
+//   (`temp_chat`) only joins a Project that already contains `workdir`; with
+//   none it is `SESSION_KIND_TEMPORARY` and works in `workdir`.
 // - neither: `invalid_argument`.
 //
 // A child session (`parent` set) always joins its parent's Project and kind:
@@ -244,6 +249,15 @@ message CreateSessionRequest {
   string project_id = 8;
   // Kind of the new root session; unset means `SESSION_KIND_PROJECT`.
   SessionKind kind = 9;
+  // Create a temp chat: a root session the server deletes, used or not,
+  // once no client has a `StreamSessionEvents` stream open on it (after the
+  // same short grace as an ephemeral session), for throwaway work such as
+  // an orchestrator's title generation. It never registers a Project: with
+  // `workdir` and no `project_id`, it joins the Project whose roots contain
+  // `workdir`, else it has none (`SESSION_KIND_TEMPORARY`, working in
+  // `workdir`; no scratch directory). Ignored with `parent`; `title` and
+  // `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
+  bool temp_chat = 10;
 }
 
 message CreateSessionResponse {

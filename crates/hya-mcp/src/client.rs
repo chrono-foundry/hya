@@ -185,20 +185,32 @@ impl McpClient {
         }
     }
 
-    /// Build a Streamable HTTP client pointed at `url` (session header is
-    /// captured from the `initialize` response).
-    pub fn connect_streamable_http(url: String) -> Result<Self, McpError> {
+    /// Build a Streamable HTTP client pointed at `url` that sends `headers`
+    /// with every request (session header is captured from the `initialize`
+    /// response).
+    pub fn connect_streamable_http(
+        url: String,
+        headers: &[(String, String)],
+    ) -> Result<Self, McpError> {
         Ok(Self {
             closed: Arc::new(AtomicBool::new(false)),
-            transport: Transport::StreamableHttp(Arc::new(StreamableHttpTransport::new(url)?)),
+            transport: Transport::StreamableHttp(Arc::new(StreamableHttpTransport::new(
+                url, headers,
+            )?)),
         })
     }
 
-    /// Open a classic HTTP+SSE channel and wait for its `endpoint` event.
-    pub async fn connect_classic_sse(url: &str) -> Result<Self, McpError> {
+    /// Open a classic HTTP+SSE channel that sends `headers` with every
+    /// request and wait for its `endpoint` event.
+    pub async fn connect_classic_sse(
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<Self, McpError> {
         Ok(Self {
             closed: Arc::new(AtomicBool::new(false)),
-            transport: Transport::ClassicSse(Arc::new(ClassicSseTransport::connect(url).await?)),
+            transport: Transport::ClassicSse(Arc::new(
+                ClassicSseTransport::connect(url, headers).await?,
+            )),
         })
     }
 

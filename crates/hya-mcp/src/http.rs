@@ -51,11 +51,45 @@ fn http_error(status: u16, body: String) -> McpError {
     }
 }
 
-/// Streamable HTTP transport: one POST per JSON-RPC message, session header
-/// captured from the `initialize` response.
+fn same_origin(base: &reqwest::Url, next: &reqwest::Url) -> bool {
+    (base.scheme(), base.host_str(), base.port_or_known_default())
+        == (next.scheme(), next.host_str(), next.port_or_known_default())
+}
+
+/// HTTP client sending configured headers only to the configured origin.
+fn http_client(
+    base: &reqwest::Url,
+    headers: &[(String, String)],
+) -> Result<reqwest::Client, McpError> {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let name = reqwest::header::HeaderName::try_from(name.as_str())
+            .map_err(|e| McpError::Io(format!("invalid header name `{name}`: {e}")))?;
+        let value = reqwest::header::HeaderValue::try_from(value.as_str())
+            .map_err(|e| McpError::Io(format!("invalid value for header `{name}`: {e}")))?;
+        map.append(name, value);
+    }
+    let base = base.clone();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if !same_origin(&base, attempt.url()) {
+                attempt.error("cross-origin redirect refused for MCP HTTP transport")
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects for MCP HTTP transport")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .connect_timeout(Duration::from_secs(10))
+        .default_headers(map)
+        .build()
+        .map_err(|e| McpError::Io(e.to_string()))
+}
+
+/// One POST per JSON-RPC message, with the session header from `initialize`.
 pub(crate) struct StreamableHttpTransport {
     http: reqwest::Client,
-    url: String,
+    url: reqwest::Url,
     next_id: AtomicU64,
     state: StdMutex<StreamableState>,
 }
@@ -67,14 +101,13 @@ struct StreamableState {
 }
 
 impl StreamableHttpTransport {
-    pub(crate) fn new(url: String) -> Result<Self, McpError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| McpError::Io(e.to_string()))?;
+    pub(crate) fn new(url: String, headers: &[(String, String)]) -> Result<Self, McpError> {
+        let base = reqwest::Url::parse(&url)
+            .map_err(|e| McpError::Io(format!("invalid MCP HTTP url: {e}")))?;
+        let http = http_client(&base, headers)?;
         Ok(Self {
             http,
-            url,
+            url: base,
             next_id: AtomicU64::new(1),
             state: StdMutex::new(StreamableState::default()),
         })
@@ -112,7 +145,7 @@ impl StreamableHttpTransport {
     async fn send(&self, body: Value) -> Result<reqwest::Response, McpError> {
         let mut request = self
             .http
-            .post(&self.url)
+            .post(self.url.clone())
             .header("Accept", STREAMABLE_ACCEPT)
             .json(&body);
         if let Some(session) = self.session_header() {
@@ -242,13 +275,12 @@ impl Drop for ClassicSseTransport {
 
 impl ClassicSseTransport {
     /// Open the SSE channel and wait for its `endpoint` event.
-    pub(crate) async fn connect(url: &str) -> Result<Self, McpError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| McpError::Io(e.to_string()))?;
+    pub(crate) async fn connect(url: &str, headers: &[(String, String)]) -> Result<Self, McpError> {
+        let base =
+            reqwest::Url::parse(url).map_err(|e| McpError::Io(format!("invalid SSE url: {e}")))?;
+        let http = http_client(&base, headers)?;
         let response = http
-            .get(url)
+            .get(base.clone())
             .header("Accept", "text/event-stream")
             .send()
             .await
@@ -258,14 +290,16 @@ impl ClassicSseTransport {
             let body = response.text().await.unwrap_or_default();
             return Err(http_error(status.as_u16(), body));
         }
-        let base: reqwest::Url = url
-            .parse()
-            .map_err(|e| McpError::Io(format!("invalid sse url: {e}")))?;
-
         let pending: Pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let (endpoint_tx, endpoint_rx) = oneshot::channel();
-        let reader_task =
-            io_tasks::spawn(run_sse_stream(response, base, pending.clone(), endpoint_tx));
+        let response_url = response.url().clone();
+        let reader_task = io_tasks::spawn(run_sse_stream(
+            response,
+            base,
+            response_url,
+            pending.clone(),
+            endpoint_tx,
+        ));
         let mut transport = Self {
             http,
             post_url: String::new(),
@@ -278,7 +312,7 @@ impl ClassicSseTransport {
             .map_err(|_| McpError::Timeout {
                 method: "sse endpoint".to_string(),
             })?
-            .map_err(|_| McpError::Closed)?;
+            .map_err(|_| McpError::Closed)??;
         Ok(transport)
     }
 
@@ -370,8 +404,9 @@ impl ClassicSseTransport {
 async fn run_sse_stream(
     response: reqwest::Response,
     base: reqwest::Url,
+    response_url: reqwest::Url,
     pending: Pending,
-    endpoint_tx: oneshot::Sender<String>,
+    endpoint_tx: oneshot::Sender<Result<String, McpError>>,
 ) {
     let mut endpoint_tx = Some(endpoint_tx);
     let mut events = response.bytes_stream().eventsource();
@@ -384,12 +419,22 @@ async fn run_sse_stream(
             continue;
         }
         if event.event == "endpoint" {
-            let post_url = base
-                .join(&data)
-                .map(|joined| joined.to_string())
-                .unwrap_or(data);
             if let Some(tx) = endpoint_tx.take() {
-                let _ = tx.send(post_url);
+                let endpoint = response_url
+                    .join(&data)
+                    .map_err(|e| McpError::Io(format!("invalid SSE endpoint: {e}")))
+                    .and_then(|joined| {
+                        if same_origin(&base, &joined) {
+                            Ok(joined.to_string())
+                        } else {
+                            Err(McpError::Io("cross-origin SSE endpoint rejected".into()))
+                        }
+                    });
+                let rejected = endpoint.is_err();
+                let _ = tx.send(endpoint);
+                if rejected {
+                    break;
+                }
             }
             continue;
         }
@@ -428,7 +473,7 @@ mod ownership_tests {
             let mut buffer = [0; 64];
             assert_eq!(socket.read(&mut buffer).await.unwrap(), 0);
         });
-        let transport = ClassicSseTransport::connect(&format!("http://{address}/sse"))
+        let transport = ClassicSseTransport::connect(&format!("http://{address}/sse"), &[])
             .await
             .unwrap();
         let reader = transport

@@ -4,7 +4,7 @@ You can drive a running Hya v2 backend from any language over `/v2` HTTP/JSON+SS
 
 `hya-sdk` wraps `/v2` HTTP + Server-Sent Events (SSE) using the generated `hya_api::v2` ProtoJSON types and provides:
 
-- **`Sdk`** — High-level directory-scoped client with daemon-safe timeouts, turn helpers, `BundleApi` callers (ordinary and unbounded), interaction responders, and live SSE streaming.
+- **`Sdk`** — High-level directory-scoped client with daemon-safe timeouts, turn helpers, session lifecycle & catalog pagination methods, `BundleApi` callers (ordinary and unbounded), interaction responders, and live SSE streaming.
 - **`Client`** — Low-level unscoped HTTP client accepting a custom `reqwest::Client` (for custom headers such as `x-hya-bridge-token` over a remote relay bridge).
 - **`SessionMirror`** — Deterministic in-memory reducer that folds live `StreamFrame` updates—including `ExtensionEvent` frames and `SessionInfo.extensions` projections—into a ready-to-render transcript view.
 
@@ -76,8 +76,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if needs_resync {
             let refreshed = sdk.get_session(&session.id).await?;
             let messages = sdk.list_messages(&session.id).await?;
-            // Single-page transcript (at most 50 messages). For longer histories,
-            // follow page.next_cursor and collect every page before seeding the mirror.
+            // Single-page transcript (at most 50 messages). For longer histories, loop over
+            // sdk.list_messages_page(&session.id, &page) until page.has_more == false before seeding.
             mirror = SessionMirror::from_session(&refreshed, messages.messages);
             continue;
         }
@@ -118,9 +118,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Sdk::stream_session` opens a **single SSE attempt** without hidden retries or successor discovery, keeping client state deterministic:
 
-- When `mirror.apply(&frame)` returns **`true`** (caused by a `resync` frame when a slow consumer lagged behind the server's ring buffer, or by `sessionReverted` on `/undo` / `/redo`), re-fetch the session with `sdk.get_session(&id)` and the first transcript page (up to 50 messages) with `sdk.list_messages(&id)`. While `page.has_more` is true, pass `page.next_cursor` to `GET /v2/sessions/{id}/messages?page.cursor=...` and append each page's messages in order. Once `page.has_more == false`, re-seed with `SessionMirror::from_session(&session, all_messages)`. Seeding with the first page alone advances the mirror to `session.last_seq` and leaves later pages missing. By the time `apply` returns, `last_seq` has already advanced to the resync watermark or the revert event sequence. A revert can also hide or restore messages, so refresh the transcript together with the session.
+- When `mirror.apply(&frame)` returns **`true`** (caused by a `resync` frame when a slow consumer lagged behind the server's ring buffer, or by `sessionReverted` on `/undo` / `/redo`), re-fetch the session with `sdk.get_session(&id)` and page through the transcript with `sdk.list_messages_page(&id, &page)` (or `GET /v2/sessions/{id}/messages?page.cursor=...` over raw HTTP), advancing `page.cursor = next.next_cursor` while `next.has_more` is `true` and appending each page's messages in order. Once `has_more == false`, re-seed with `SessionMirror::from_session(&session, all_messages)`. Seeding with `sdk.list_messages(&id)` alone fetches only the first page (up to 50 messages) while advancing the mirror to `session.last_seq`, leaving later pages missing. By the time `apply` returns, `last_seq` has already advanced to the resync watermark or the revert event sequence. A revert can also hide or restore messages, so refresh the transcript together with the session.
 - On **`serverStopping`** (`reason == "restart"`), wait for the replacement daemon advertised in `<db>.server.json`, construct a new `Sdk`, and reconnect from `mirror.last_seq`. On `"stop"` or `"signal"`, treat the backend as stopped.
 - Ephemeral `seq == 0` streaming deltas can be lost across a restart and are never replayed; durable parts and transcript reads are always authoritative.
+- Root sessions record requested `tempChat` and `ephemeral` marks in their creation batch through `POST /v2/sessions` (`ephemeral` applies to untitled roots). An open session event stream keeps a discardable session alive; once the reaper begins deleting it, new session event streams receive `session_not_found` (HTTP `404` or gRPC `NOT_FOUND`).
 
 ---
 
@@ -138,7 +139,7 @@ Scoped calls send `directory` as a query parameter on `GET`/`DELETE` or body fie
 | `Sdk::for_local_daemon(base_url, directory) -> Result<Self, SdkError>` | Builds the CLI's loopback daemon client: disables environment HTTP proxies (`.no_proxy()`), sets a **5 s** connect timeout and **30 s** timeout on ordinary calls, while leaving `wait_turn`, `stream_session`, and `*_unbounded` bundle API calls with **no request timeout**. |
 | `sdk.directory(&self) -> &str` | Returns the configured directory scope (empty string means global scope). |
 
-#### Bootstrap, Sessions & Transcripts
+#### Bootstrap, Sessions, Transcripts & Catalogs
 
 | Method | Signature | HTTP Route |
 | --- | --- | --- |
@@ -148,10 +149,27 @@ Scoped calls send `directory` as a query parameter on `GET`/`DELETE` or body fie
 | `list_sessions` | `async fn(&self, page: Option<pb::PageRequest>) -> Result<pb::ListSessionsResponse, SdkError>` | `GET /v2/sessions` |
 | `list_project_sessions` | `async fn(&self, project: &str, page: Option<pb::PageRequest>) -> Result<pb::ListSessionsResponse, SdkError>` | `GET /v2/sessions?projectId=...` |
 | `update_session` | `async fn(&self, request: pb::UpdateSessionRequest) -> Result<pb::SessionInfo, SdkError>` | `PATCH /v2/sessions/{id}` |
-| `list_messages` | `async fn(&self, session: &str) -> Result<pb::ListMessagesResponse, SdkError>` | `GET /v2/sessions/{id}/messages` returns the first page (up to 50 messages). Follow `page.next_cursor` with `GET /v2/sessions/{id}/messages?page.cursor=...` until `page.has_more == false`, then seed `SessionMirror::from_session(&session, all_messages)` with the complete transcript. |
+| `fork_session` | `async fn(&self, session: &str) -> Result<pb::SessionInfo, SdkError>` | `POST /v2/sessions/{id}/fork` (copies the transcript at the session's current head). |
+| `delete_session` | `async fn(&self, session: &str) -> Result<(), SdkError>` | `DELETE /v2/sessions/{id}` (deletes the session and its descendant subagent tree). |
+| `list_messages` | `async fn(&self, session: &str) -> Result<pb::ListMessagesResponse, SdkError>` | `GET /v2/sessions/{id}/messages` returns the first page (up to 50 messages). Use `list_messages_page` across `page.next_cursor` until `page.has_more == false` before seeding `SessionMirror::from_session`. |
+| `list_messages_page` | `async fn(&self, session: &str, page: &pb::PageRequest) -> Result<pb::ListMessagesResponse, SdkError>` | `GET /v2/sessions/{id}/messages?page.cursor=...&page.limit=...` (one page of the projected transcript). |
+| `list_models` | `async fn(&self, page: &pb::PageRequest) -> Result<pb::ListModelsResponse, SdkError>` | `GET /v2/models` (one page of selectable models). |
+| `list_session_commands` | `async fn(&self, session: &str, page: &pb::PageRequest) -> Result<pb::ListCommandsResponse, SdkError>` | `GET /v2/commands?session={id}` (one page of slash commands expanded for `session`). |
+| `list_session_permission_modes` | `async fn(&self, session: &str) -> Result<pb::ListPermissionModesResponse, SdkError>` | `GET /v2/permission-modes?session={id}` (modes accepted by `UpdateSession.permission_mode` for `session`). |
 | `todo` | `async fn(&self, session: &str) -> Result<pb::TodoList, SdkError>` | `GET /v2/sessions/{id}/todo` |
 | `list_events` | `async fn(&self, session: &str, since_seq: u64) -> Result<pb::ListEventsResponse, SdkError>` | `GET /v2/sessions/{id}/events?sinceSeq=...` |
 | `list_raw_events` | `async fn(&self, session: &str, since_seq: u64) -> Result<pb::ListEventsResponse, SdkError>` | `GET /v2/sessions/{id}/events?sinceSeq=...&includeRaw=true` |
+
+Paged reads pass `page.cursor` and `page.limit` as query parameters. For example, to fork a session and read the first 50 messages of the fork:
+
+```rust,ignore
+use hya_api::v2 as pb;
+
+let fork = sdk.fork_session(&session.id).await?;
+let transcript = sdk
+    .list_messages_page(&fork.id, &pb::PageRequest { limit: 50, cursor: String::new() })
+    .await?;
+```
 
 #### Projects
 
@@ -239,7 +257,7 @@ The request methods return `Result<_, ClientError>`.
 - Parts are keyed by `part.id`: a durable `partStarted` for an already-seen live part never duplicates it.
 - Live `partAppended` frames (`seq == 0`) grow a part only until it becomes durable (`partStarted`, `partReplaced`, or seeded from `ListMessages`); stale late deltas are ignored.
 - On `resync`, incomplete non-durable parts become live-lost: partial tool `input_json` is cleared and further live deltas are ignored until a durable `partReplaced` or full `toolStateChanged` arrives.
-- `partDeleted` removes the part; `sessionReverted` returns `true` so the caller re-seeds from `list_messages`.
+- `partDeleted` removes the part; `sessionReverted` returns `true` so the caller re-seeds from `list_messages_page`.
 
 ---
 
@@ -261,6 +279,12 @@ For ordinary API requests, non-2xx responses carrying the standard v2 JSON error
 Prefer gRPC over HTTP/JSON? Point any `tonic`, Go, Python, or Connect/gRPC client (HTTP/2 cleartext `h2c` locally, or over the encrypted relay) at the **same `http://127.0.0.1:<port>` address** using the `.proto` definitions in [`proto/hya/v2/`](../../proto/hya/v2/).
 
 In Rust workspace crates, `hya_api::v2` exports all generated `prost` messages and `tonic` client stubs out of the box. Inspect the `x-hya-error-code` trailing metadata header on gRPC errors to distinguish stable wire codes such as `session_busy` vs `failed_precondition`.
+
+### Editor MCP leases
+
+A local editor can call `Mcp/OpenMcpSession` or `POST /v2/mcp/session` with `{"session":"<id>","peers":[]}` to replace an existing session's MCP peers with an empty set. Read the initial response's `session` field and keep the stream open to own the lease. Creating a session through this RPC requires at least one peer.
+
+Configured HTTP MCP peer headers are sent only to the peer URL's origin. The backend rejects cross-origin redirects and classic SSE endpoints on another origin, while resolving relative SSE endpoints against same-origin redirected stream URLs.
 
 ---
 

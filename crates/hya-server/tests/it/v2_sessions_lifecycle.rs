@@ -590,6 +590,46 @@ async fn refresh_context_invalidates_agents_md_and_checks_unknown_session() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let session = SessionId::new();
+    let workdir = std::env::temp_dir();
+    store
+        .append_event(
+            session,
+            &Event::SessionCreated {
+                session,
+                parent: Some(session),
+                agent: AgentName::new("hya-bare"),
+                model: ModelRef::new("hya/offline"),
+                workdir: workdir.to_string_lossy().into_owned(),
+                project: None,
+                kind: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.list_child_sessions(session).await.unwrap(), [session]);
+
+    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionRules::default());
+    let app = router(state_of(engine, workdir));
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.oneshot(
+            Request::delete(format!("/v2/sessions/{session}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("the parent cycle must not hang deletion")
+    .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!store.session_exists(session).await.unwrap());
+}
+
 // ---- Ephemeral Sessions ----
 
 fn ephemeral_state(store: SessionStore, grace: EphemeralGrace) -> AppState {
@@ -768,6 +808,275 @@ async fn ephemeral_used_non_ephemeral_and_child_sessions_are_never_reaped() {
     ] {
         assert!(session_exists(&app, s).await, "{s} should stay");
     }
+}
+
+/// A temp chat goes once unwatched even after use, registers no Project for
+/// its directory, and leaves an ordinary fork behind.
+#[tokio::test]
+async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
+    let grace = EphemeralGrace {
+        unwatched: Duration::from_millis(40),
+        unclaimed: Duration::from_secs(60),
+        startup: Duration::from_secs(60),
+    };
+    let app = router(ephemeral_state(
+        SessionStore::connect_memory().await.unwrap(),
+        grace,
+    ));
+    let dir = support::tempdir("temp-chat");
+    let session = create_session_with(
+        &app,
+        json!({"workdir": dir.to_string_lossy(), "tempChat": true}),
+    )
+    .await
+    .1["session"]
+        .clone();
+    assert_eq!(session["tempChat"], true);
+    assert_eq!(session["kind"], "SESSION_KIND_TEMPORARY");
+    assert!(session["projectId"].as_str().unwrap_or_default().is_empty());
+    let id = id_str(&session["id"]);
+    let watcher = watch_session(&app, &id).await;
+    run_prompt(&app, &id, "hi").await;
+    let fork =
+        ok_post(&app, &format!("/v2/sessions/{id}/fork"), json!({})).await["session"].clone();
+    assert_ne!(fork["tempChat"], true);
+    let projects = get_json(&app, "/v2/projects").await.1;
+    assert!(
+        !projects.to_string().contains(&*dir.to_string_lossy()),
+        "{projects}"
+    );
+
+    drop(watcher);
+    assert!(gone_within(&app, &id, Duration::from_secs(2)).await);
+    assert!(session_exists(&app, &id_str(&fork["id"])).await);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn temp_chat_watches_are_excluded_during_reaping() {
+    use hya_runtime_abi::{
+        HookPoint, HostError, NativeSessionCloseInput, NativeSessionLifecycleInput,
+    };
+
+    struct LifecycleHook {
+        store: SessionStore,
+        initial: Mutex<Option<(bool, bool)>>,
+        deleting: Notify,
+        finish: Notify,
+    }
+
+    #[async_trait]
+    impl hya_engine::NativeHook for LifecycleHook {
+        fn id(&self) -> &str {
+            "temp-chat-lifecycle"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::SessionStart, HookPoint::SessionClose]
+        }
+
+        async fn session_start(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
+            let projection = self
+                .store
+                .read_projection_shared(input.session)
+                .await
+                .unwrap();
+            let temp_chat = projection
+                .session
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("tempChat"))
+                == Some(&Value::Bool(true));
+            *self.initial.lock().unwrap() = Some((temp_chat, projection.session.ephemeral));
+            Ok(())
+        }
+
+        async fn session_close(&self, _: NativeSessionCloseInput) -> Result<(), HostError> {
+            self.deleting.notify_one();
+            self.finish.notified().await;
+            Ok(())
+        }
+    }
+
+    let store = SessionStore::connect_memory().await.unwrap();
+    let hook = Arc::new(LifecycleHook {
+        store: store.clone(),
+        initial: Mutex::default(),
+        deleting: Notify::new(),
+        finish: Notify::new(),
+    });
+    let (engine, _) = engine_on(store, TextProvider, PermissionRules::default());
+    let state = state_of(
+        Arc::new((*engine).clone().with_hooks(hook.clone())),
+        std::env::temp_dir(),
+    )
+    .with_ephemeral_grace(EphemeralGrace {
+        unwatched: Duration::from_millis(40),
+        unclaimed: Duration::from_millis(40),
+        startup: Duration::from_secs(60),
+    });
+    let app = router(state.clone());
+    let mut grpc = pb::events_client::EventsClient::new(grpc_channel(state).await);
+    let workdir = std::env::temp_dir();
+    let id = create_session_id(
+        &app,
+        json!({"workdir": workdir, "tempChat": true, "ephemeral": true}),
+    )
+    .await;
+    assert_eq!(*hook.initial.lock().unwrap(), Some((true, true)));
+
+    let watcher = watch_session(&app, &id).await;
+    let control = create_session_id(&app, json!({"workdir": workdir, "ephemeral": true})).await;
+    assert!(gone_within(&app, &control, Duration::from_secs(2)).await);
+    assert!(
+        session_exists(&app, &id).await,
+        "the open stream keeps the temp chat"
+    );
+    drop(watcher);
+
+    tokio::time::timeout(Duration::from_secs(2), hook.deleting.notified())
+        .await
+        .unwrap();
+    assert!(
+        session_exists(&app, &id).await,
+        "deletion is still in progress"
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v2/sessions/{id}/events/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "session_not_found"
+    );
+    let error = grpc
+        .stream_session_events(pb::StreamSessionEventsRequest {
+            session: id.clone(),
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), tonic::Code::NotFound);
+
+    hook.finish.notify_one();
+    assert!(gone_within(&app, &id, Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
+    use axum::response::IntoResponse;
+
+    let peer = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
+            let result = match request["method"].as_str() {
+                Some("initialize") => {
+                    json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}})
+                }
+                Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+                Some("tools/list") => json!({"tools": [{
+                    "name": "ping",
+                    "description": "Ping",
+                    "inputSchema": {"type": "object"}
+                }]}),
+                Some("resources/list") => json!({"resources": []}),
+                Some("resources/templates/list") => json!({"resourceTemplates": []}),
+                method => panic!("unexpected MCP method {method:?}"),
+            };
+            axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        axum::serve(listener, peer)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let state = state_with_provider(TextProvider).await;
+    let app = router(state.clone());
+    let workdir = std::env::temp_dir();
+    let session = create_session(&app, &workdir).await;
+    let id = session.parse().unwrap();
+    let has_peer_tool = || async {
+        state
+            .engine
+            .bind_session_runtime(id, &workdir)
+            .await
+            .unwrap()
+            .tool_schemas()
+            .iter()
+            .any(|tool| tool.name.as_str() == "mcp__peerA__ping")
+    };
+
+    let mut mcp = pb::mcp_client::McpClient::new(grpc_channel(state.clone()).await);
+    let mut first = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            session: session.clone(),
+            peers: vec![pb::SessionMcpPeer {
+                name: "peerA".into(),
+                url,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.message().await.unwrap().unwrap().session, session);
+    assert!(has_peer_tool().await);
+
+    let mut empty = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            session: session.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty.message().await.unwrap().unwrap().session, session);
+    assert!(!has_peer_tool().await, "the first stream is still open");
+    drop(first);
+    drop(empty);
+
+    for (request, expected) in [
+        (
+            pb::OpenMcpSessionRequest::default(),
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            pb::OpenMcpSessionRequest {
+                session: SessionId::new().to_string(),
+                ..Default::default()
+            },
+            tonic::Code::NotFound,
+        ),
+    ] {
+        let error = mcp.open_mcp_session(request).await.err().unwrap();
+        assert_eq!(error.code(), expected);
+    }
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

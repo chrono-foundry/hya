@@ -5255,6 +5255,9 @@ impl serde::Serialize for CreateSessionRequest {
         if self.kind != 0 {
             len += 1;
         }
+        if self.temp_chat {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.CreateSessionRequest", len)?;
         if !self.agent.is_empty() {
             struct_ser.serialize_field("agent", &self.agent)?;
@@ -5285,6 +5288,9 @@ impl serde::Serialize for CreateSessionRequest {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.kind)))?;
             struct_ser.serialize_field("kind", &v)?;
         }
+        if self.temp_chat {
+            struct_ser.serialize_field("tempChat", &self.temp_chat)?;
+        }
         struct_ser.end()
     }
 }
@@ -5305,6 +5311,8 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
             "project_id",
             "projectId",
             "kind",
+            "temp_chat",
+            "tempChat",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -5318,6 +5326,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
             Ephemeral,
             ProjectId,
             Kind,
+            TempChat,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -5348,6 +5357,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                             "ephemeral" => Ok(GeneratedField::Ephemeral),
                             "projectId" | "project_id" => Ok(GeneratedField::ProjectId),
                             "kind" => Ok(GeneratedField::Kind),
+                            "tempChat" | "temp_chat" => Ok(GeneratedField::TempChat),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -5376,6 +5386,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                 let mut ephemeral__ = None;
                 let mut project_id__ = None;
                 let mut kind__ = None;
+                let mut temp_chat__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Agent => {
@@ -5432,6 +5443,12 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                             }
                             kind__ = Some(map_.next_value::<SessionKind>()? as i32);
                         }
+                        GeneratedField::TempChat => {
+                            if temp_chat__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tempChat"));
+                            }
+                            temp_chat__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(CreateSessionRequest {
@@ -5444,6 +5461,7 @@ impl<'de> serde::Deserialize<'de> for CreateSessionRequest {
                     ephemeral: ephemeral__.unwrap_or_default(),
                     project_id: project_id__.unwrap_or_default(),
                     kind: kind__.unwrap_or_default(),
+                    temp_chat: temp_chat__.unwrap_or_default(),
                 })
             }
         }
@@ -16275,6 +16293,114 @@ impl<'de> serde::Deserialize<'de> for LogLevel {
         deserializer.deserialize_any(GeneratedVisitor)
     }
 }
+impl serde::Serialize for McpHeader {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if !self.value.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.McpHeader", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if !self.value.is_empty() {
+            struct_ser.serialize_field("value", &self.value)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for McpHeader {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "value",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Value,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "value" => Ok(GeneratedField::Value),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = McpHeader;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.McpHeader")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<McpHeader, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut value__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Value => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(McpHeader {
+                    name: name__.unwrap_or_default(),
+                    value: value__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.McpHeader", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for McpServerState {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -17941,6 +18067,15 @@ impl serde::Serialize for OpenMcpSessionRequest {
         if !self.peers.is_empty() {
             len += 1;
         }
+        if !self.session.is_empty() {
+            len += 1;
+        }
+        if self.ephemeral {
+            len += 1;
+        }
+        if self.temp_chat {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.OpenMcpSessionRequest", len)?;
         if !self.workdir.is_empty() {
             struct_ser.serialize_field("workdir", &self.workdir)?;
@@ -17950,6 +18085,15 @@ impl serde::Serialize for OpenMcpSessionRequest {
         }
         if !self.peers.is_empty() {
             struct_ser.serialize_field("peers", &self.peers)?;
+        }
+        if !self.session.is_empty() {
+            struct_ser.serialize_field("session", &self.session)?;
+        }
+        if self.ephemeral {
+            struct_ser.serialize_field("ephemeral", &self.ephemeral)?;
+        }
+        if self.temp_chat {
+            struct_ser.serialize_field("tempChat", &self.temp_chat)?;
         }
         struct_ser.end()
     }
@@ -17964,6 +18108,10 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
             "workdir",
             "model",
             "peers",
+            "session",
+            "ephemeral",
+            "temp_chat",
+            "tempChat",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -17971,6 +18119,9 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
             Workdir,
             Model,
             Peers,
+            Session,
+            Ephemeral,
+            TempChat,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -17995,6 +18146,9 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                             "workdir" => Ok(GeneratedField::Workdir),
                             "model" => Ok(GeneratedField::Model),
                             "peers" => Ok(GeneratedField::Peers),
+                            "session" => Ok(GeneratedField::Session),
+                            "ephemeral" => Ok(GeneratedField::Ephemeral),
+                            "tempChat" | "temp_chat" => Ok(GeneratedField::TempChat),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -18017,6 +18171,9 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                 let mut workdir__ = None;
                 let mut model__ = None;
                 let mut peers__ = None;
+                let mut session__ = None;
+                let mut ephemeral__ = None;
+                let mut temp_chat__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Workdir => {
@@ -18037,12 +18194,33 @@ impl<'de> serde::Deserialize<'de> for OpenMcpSessionRequest {
                             }
                             peers__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Session => {
+                            if session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("session"));
+                            }
+                            session__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Ephemeral => {
+                            if ephemeral__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ephemeral"));
+                            }
+                            ephemeral__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::TempChat => {
+                            if temp_chat__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tempChat"));
+                            }
+                            temp_chat__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(OpenMcpSessionRequest {
                     workdir: workdir__.unwrap_or_default(),
                     model: model__.unwrap_or_default(),
                     peers: peers__.unwrap_or_default(),
+                    session: session__.unwrap_or_default(),
+                    ephemeral: ephemeral__.unwrap_or_default(),
+                    temp_chat: temp_chat__.unwrap_or_default(),
                 })
             }
         }
@@ -25474,6 +25652,9 @@ impl serde::Serialize for SessionInfo {
         if self.effort_source != 0 {
             len += 1;
         }
+        if self.temp_chat {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.SessionInfo", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -25550,6 +25731,9 @@ impl serde::Serialize for SessionInfo {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.effort_source)))?;
             struct_ser.serialize_field("effortSource", &v)?;
         }
+        if self.temp_chat {
+            struct_ser.serialize_field("tempChat", &self.temp_chat)?;
+        }
         struct_ser.end()
     }
 }
@@ -25592,6 +25776,8 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
             "effectiveEffort",
             "effort_source",
             "effortSource",
+            "temp_chat",
+            "tempChat",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -25619,6 +25805,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
             Kind,
             EffectiveEffort,
             EffortSource,
+            TempChat,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -25663,6 +25850,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                             "kind" => Ok(GeneratedField::Kind),
                             "effectiveEffort" | "effective_effort" => Ok(GeneratedField::EffectiveEffort),
                             "effortSource" | "effort_source" => Ok(GeneratedField::EffortSource),
+                            "tempChat" | "temp_chat" => Ok(GeneratedField::TempChat),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -25705,6 +25893,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                 let mut kind__ = None;
                 let mut effective_effort__ = None;
                 let mut effort_source__ = None;
+                let mut temp_chat__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -25847,6 +26036,12 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                             }
                             effort_source__ = Some(map_.next_value::<EffortSource>()? as i32);
                         }
+                        GeneratedField::TempChat => {
+                            if temp_chat__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tempChat"));
+                            }
+                            temp_chat__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(SessionInfo {
@@ -25873,6 +26068,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                     kind: kind__.unwrap_or_default(),
                     effective_effort: effective_effort__.unwrap_or_default(),
                     effort_source: effort_source__.unwrap_or_default(),
+                    temp_chat: temp_chat__.unwrap_or_default(),
                 })
             }
         }
@@ -25967,12 +26163,30 @@ impl serde::Serialize for SessionMcpPeer {
         if !self.socket.is_empty() {
             len += 1;
         }
+        if !self.url.is_empty() {
+            len += 1;
+        }
+        if !self.transport.is_empty() {
+            len += 1;
+        }
+        if !self.headers.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.SessionMcpPeer", len)?;
         if !self.name.is_empty() {
             struct_ser.serialize_field("name", &self.name)?;
         }
         if !self.socket.is_empty() {
             struct_ser.serialize_field("socket", &self.socket)?;
+        }
+        if !self.url.is_empty() {
+            struct_ser.serialize_field("url", &self.url)?;
+        }
+        if !self.transport.is_empty() {
+            struct_ser.serialize_field("transport", &self.transport)?;
+        }
+        if !self.headers.is_empty() {
+            struct_ser.serialize_field("headers", &self.headers)?;
         }
         struct_ser.end()
     }
@@ -25986,12 +26200,18 @@ impl<'de> serde::Deserialize<'de> for SessionMcpPeer {
         const FIELDS: &[&str] = &[
             "name",
             "socket",
+            "url",
+            "transport",
+            "headers",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Name,
             Socket,
+            Url,
+            Transport,
+            Headers,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -26015,6 +26235,9 @@ impl<'de> serde::Deserialize<'de> for SessionMcpPeer {
                         match value {
                             "name" => Ok(GeneratedField::Name),
                             "socket" => Ok(GeneratedField::Socket),
+                            "url" => Ok(GeneratedField::Url),
+                            "transport" => Ok(GeneratedField::Transport),
+                            "headers" => Ok(GeneratedField::Headers),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -26036,6 +26259,9 @@ impl<'de> serde::Deserialize<'de> for SessionMcpPeer {
             {
                 let mut name__ = None;
                 let mut socket__ = None;
+                let mut url__ = None;
+                let mut transport__ = None;
+                let mut headers__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Name => {
@@ -26050,11 +26276,32 @@ impl<'de> serde::Deserialize<'de> for SessionMcpPeer {
                             }
                             socket__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Url => {
+                            if url__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("url"));
+                            }
+                            url__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Transport => {
+                            if transport__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("transport"));
+                            }
+                            transport__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Headers => {
+                            if headers__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("headers"));
+                            }
+                            headers__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(SessionMcpPeer {
                     name: name__.unwrap_or_default(),
                     socket: socket__.unwrap_or_default(),
+                    url: url__.unwrap_or_default(),
+                    transport: transport__.unwrap_or_default(),
+                    headers: headers__.unwrap_or_default(),
                 })
             }
         }

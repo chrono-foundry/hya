@@ -224,6 +224,16 @@ pub(crate) struct AttachArgs {
     pub(crate) resume: Option<String>,
 }
 
+/// `hya acp`: serve an ACP v1 editor over standard input and output.
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AcpArgs {
+    /// Open every new session as a temp chat: the daemon deletes it once the
+    /// editor closes it or exits, and it registers no Project. For an
+    /// orchestrator's title and metadata generation.
+    #[arg(long)]
+    pub(crate) temp: bool,
+}
+
 /// `hya exec`: run a single prompt headlessly and print the resulting transcript or JSONL stream.
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExecArgs {
@@ -447,7 +457,7 @@ pub(crate) enum Command {
     /// Run a single prompt headlessly and print the resulting transcript or JSONL stream.
     Exec(ExecArgs),
     /// Serve an ACP v1 editor over standard input and output.
-    Acp,
+    Acp(AcpArgs),
     /// Manage the foreground HTTP/gRPC server and background daemon lifecycle.
     Server {
         #[command(subcommand)]

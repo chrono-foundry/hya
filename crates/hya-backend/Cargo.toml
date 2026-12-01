@@ -16,7 +16,7 @@ workspace = true
 hya-paths.workspace = true
 semver = "1"
 tempfile = "3"
-agent-client-protocol = { version = "=5.6.1", features = ["stdio"] }
+agent-client-protocol = { version = "=5.6.1", features = ["stdio", "unstable_session_fork"] }
 hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }
 hya-runtime-abi = { workspace = true }
@@ -42,6 +42,7 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+base64 = { workspace = true }
 reqwest = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }

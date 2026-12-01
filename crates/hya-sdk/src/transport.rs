@@ -204,11 +204,7 @@ impl HttpTransport {
             params.push(format!("projectId={}", encode_component(project)));
         }
         if let Some(page) = page {
-            params.push(format!(
-                "page.cursor={}&page.limit={}",
-                encode_component(&page.cursor),
-                page.limit
-            ));
+            params.push(page_query(page));
         }
         let query = (!params.is_empty()).then(|| params.join("&"));
         self.call(
@@ -435,6 +431,15 @@ impl HttpTransport {
 
 /// Percent-encode one path segment or query value (RFC 3986 unreserved
 /// characters pass through).
+/// `page.cursor=…&page.limit=…` for a paginated GET.
+pub(crate) fn page_query(page: &pb::PageRequest) -> String {
+    format!(
+        "page.cursor={}&page.limit={}",
+        encode_component(&page.cursor),
+        page.limit
+    )
+}
+
 pub(crate) fn encode_component(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {

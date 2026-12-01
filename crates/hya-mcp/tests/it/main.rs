@@ -141,8 +141,9 @@ async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
     assert!(err.to_string().contains("deliberate failure"));
 
     // Raw client skipping initialize has no Mcp-Session-Id -> server returns 404.
-    let raw = hya_mcp::McpClient::connect_streamable_http(format!("http://127.0.0.1:{port}/mcp"))
-        .expect("client builds");
+    let raw =
+        hya_mcp::McpClient::connect_streamable_http(format!("http://127.0.0.1:{port}/mcp"), &[])
+            .expect("client builds");
     let err = raw
         .call("tools/list", json!({}), Duration::from_secs(5))
         .await
@@ -243,14 +244,13 @@ async fn http_transports_connection_refused_fail_with_io_error() {
         "got: {streamable_err}"
     );
 
-    let sse_err = match hya_mcp::McpClient::connect_classic_sse(&format!(
-        "http://127.0.0.1:{port}/sse"
-    ))
-    .await
-    {
-        Err(error) => error,
-        Ok(_) => panic!("no listener on port, connect must fail"),
-    };
+    let sse_err =
+        match hya_mcp::McpClient::connect_classic_sse(&format!("http://127.0.0.1:{port}/sse"), &[])
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("no listener on port, connect must fail"),
+        };
     assert!(sse_err.to_string().contains("io"), "got: {sse_err}");
 }
 
@@ -279,4 +279,150 @@ async fn stdio_server_exit_mid_call_surfaces_closed() {
     assert!(error.to_string().contains("closed"), "got: {error}");
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+async fn read_http_head(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap();
+    for (name, value) in head.lines().filter_map(|line| line.split_once(':')) {
+        if name.eq_ignore_ascii_case("content-length") {
+            let mut body = vec![0; value.trim().parse().unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            break;
+        }
+    }
+    head
+}
+
+#[tokio::test]
+async fn classic_sse_uses_the_redirected_url_for_relative_endpoints() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/old", listener.local_addr().unwrap());
+    let server = async {
+        let (mut redirect, _) = listener.accept().await.unwrap();
+        assert!(read_http_head(&mut redirect).await.starts_with("GET /old "));
+        redirect
+            .write_all(b"HTTP/1.1 302 Found\r\nLocation: /sub/stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(redirect);
+
+        let (mut events, _) = listener.accept().await.unwrap();
+        assert!(
+            read_http_head(&mut events)
+                .await
+                .starts_with("GET /sub/stream ")
+        );
+        events
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: endpoint\ndata: messages\n\n")
+            .await
+            .unwrap();
+
+        let (mut messages, _) = listener.accept().await.unwrap();
+        let head = read_http_head(&mut messages).await;
+        assert!(head.starts_with("POST /sub/messages "));
+        assert!(
+            head.lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture"))
+        );
+        messages
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        events
+            .write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n")
+            .await
+            .unwrap();
+    };
+    let client = async {
+        let headers = [("Authorization".into(), "Bearer fixture".into())];
+        let client = hya_mcp::McpClient::connect_classic_sse(&url, &headers)
+            .await
+            .unwrap();
+        assert_eq!(client.initialize().await.unwrap(), json!({"ok": true}));
+        client.shutdown().await;
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn classic_sse_rejects_endpoint_at_another_origin() {
+    use tokio::io::AsyncWriteExt;
+
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sse", source.local_addr().unwrap());
+    let endpoint = format!("http://{}/messages", other.local_addr().unwrap());
+    let server = async {
+        let (mut socket, _) = source.accept().await.unwrap();
+        read_http_head(&mut socket).await;
+        socket
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: endpoint\ndata: {endpoint}\n\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    let client = async {
+        let headers = [("Authorization".into(), "Bearer fixture".into())];
+        let result = hya_mcp::McpClient::connect_classic_sse(&url, &headers).await;
+        assert!(matches!(result, Err(hya_mcp::McpError::Io(message))
+            if message == "cross-origin SSE endpoint rejected"));
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            biased;
+            _ = other.accept() => panic!("cross-origin connection"),
+            _ = async { tokio::join!(server, client); } => {}
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn streamable_http_rejects_redirect_at_another_origin() {
+    use tokio::io::AsyncWriteExt;
+
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", source.local_addr().unwrap());
+    let redirect = format!("http://{}/mcp", other.local_addr().unwrap());
+    let server = async {
+        let (mut socket, _) = source.accept().await.unwrap();
+        read_http_head(&mut socket).await;
+        socket
+            .write_all(
+                format!("HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nContent-Length: 0\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+    };
+    let client = async {
+        let headers = [("Authorization".into(), "Bearer fixture".into())];
+        let client = hya_mcp::McpClient::connect_streamable_http(url, &headers).unwrap();
+        assert!(
+            matches!(client.initialize().await, Err(hya_mcp::McpError::Io(message))
+            if message.contains("redirect"))
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            biased;
+            _ = other.accept() => panic!("cross-origin connection"),
+            _ = async { tokio::join!(server, client); } => {}
+        }
+    })
+    .await
+    .unwrap();
 }

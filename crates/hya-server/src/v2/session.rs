@@ -67,9 +67,11 @@ pub(super) async fn create_session(
         explicit,
     )
     .await?;
+    let temp_chat = request.temp_chat && placement.parent.is_none();
+    let ephemeral = request.title.is_empty() && request.ephemeral && placement.parent.is_none();
     let session = st
         .engine
-        .create_with_id(
+        .create_with_options(
             Some(placement.session),
             CreateSession {
                 parent: placement.parent,
@@ -79,16 +81,16 @@ pub(super) async fn create_session(
                 project: placement.scope.project_id(),
                 kind: placement.kind,
             },
+            temp_chat.then(|| serde_json::json!({ crate::ephemeral::TEMP_CHAT: true })),
+            ephemeral,
         )
         .await?;
-    if !request.title.is_empty() {
-        st.engine.set_title(session, request.title.clone()).await?;
-    } else if request.ephemeral && placement.parent.is_none() {
-        // Dropped while unused once nobody watches it; checked after the
-        // creation grace even if no client ever does (`crate::ephemeral`).
-        st.engine.set_session_ephemeral(session, true).await?;
+    if temp_chat || ephemeral {
         st.watchers
             .schedule(session, crate::ephemeral::Wait::Unclaimed);
+    }
+    if !request.title.is_empty() {
+        st.engine.set_title(session, request.title).await?;
     }
     if placement.parent.is_none() && placement.scope.project_id().is_some() {
         st.notify_projects_updated();
@@ -199,6 +201,28 @@ async fn session_placement(
         ));
     };
     let workdir = super::project::canonical_workdir(workdir)?;
+    if request.temp_chat {
+        // A temp chat leaves nothing behind: it joins a Project, never registers one.
+        super::project::check_trust(st, &workdir)?;
+        let project = hya_engine::catalog_scope::resolve_project(
+            st.engine.store(),
+            std::path::Path::new(&workdir),
+        )
+        .await?;
+        let kind = if project.is_some() {
+            hya_proto::SessionKind::Project
+        } else {
+            hya_proto::SessionKind::Temporary
+        };
+        let scope = checked_scope(st, &workdir, project)?;
+        return Ok(Placement {
+            session,
+            parent: None,
+            workdir,
+            scope,
+            kind,
+        });
+    }
     let (project, _created) = super::project::ensure_project_for_path(st, &workdir).await?;
     Ok(Placement {
         session,
@@ -603,8 +627,14 @@ async fn fork_session(
     st.engine
         .set_title(target, fork_title(&projection, source))
         .await?;
-    if let Some(metadata) = projection.session.metadata.clone() {
-        st.engine.set_metadata(target, metadata).await?;
+    // A fork is kept: it does not inherit the temp chat mark.
+    if let Some(mut metadata) = projection.session.metadata.clone() {
+        if let Some(object) = metadata.as_object_mut() {
+            object.remove(crate::ephemeral::TEMP_CHAT);
+        }
+        if metadata.as_object().is_none_or(|object| !object.is_empty()) {
+            st.engine.set_metadata(target, metadata).await?;
+        }
     }
     st.engine
         .copy_messages_to_session(target, &projection, before)
