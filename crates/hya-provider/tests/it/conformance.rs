@@ -714,6 +714,24 @@ fn openai_chat_upstream_call_id_and_foreign_state_stripping() {
 }
 
 #[test]
+fn chat_completions_encodes_kimi_k3_max_effort() {
+    for (model, effort, expected) in [
+        ("moonshotai/Kimi-K3", ReasoningEffort::Max, "max"),
+        ("kimi-k3", ReasoningEffort::XHigh, "max"),
+        ("moonshotai/Kimi-K3", ReasoningEffort::High, "high"),
+        ("gpt-5.5", ReasoningEffort::Max, "xhigh"),
+    ] {
+        let mut request = req(model);
+        request.reasoning = Some(effort);
+        assert_eq!(
+            OpenAiChatProtocol.encode(&request).unwrap()["reasoning_effort"],
+            expected,
+            "{model}"
+        );
+    }
+}
+
+#[test]
 fn encoders_emit_reasoning_null_tool_inputs_and_structured_tool_errors() {
     // 1. Reasoning emitted only when set.
     let mut r = req("m");
