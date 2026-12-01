@@ -489,7 +489,12 @@ fn skill_discovery_is_unlocked_and_pure_mode_excludes_filesystem_skills() {
         &skill_md("external-skill", "body"),
     );
     let plain = reg_for(&[]);
-    let pure = reg_for(&[]).with_pure_skills(true);
+    let pure = reg_for(&[])
+        .with_skill_discovery(
+            |_, _| panic!("pure mode must not call disk skill discovery"),
+            Vec::new,
+        )
+        .with_pure_skills(true);
     let names = |b: &TurnBinding| -> Vec<String> {
         b.snapshot
             .skills
@@ -502,6 +507,15 @@ fn skill_discovery_is_unlocked_and_pure_mode_excludes_filesystem_skills() {
             .iter()
             .any(|n| n == "external-skill")
     );
+    let initial_generation = pure.publication_generation();
+    let generation = pure
+        .refresh(|candidate| {
+            candidate.refresh_skills(dir.path());
+            Ok(())
+        })
+        .unwrap();
+    // A bind would overwrite an accidental publication with builtin skills.
+    assert_eq!(generation, initial_generation);
     let pure_names = names(&pure.bind_turn(dir.path()).unwrap());
     assert!(pure_names.is_empty());
 }

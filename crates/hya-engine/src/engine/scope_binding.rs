@@ -563,17 +563,30 @@ impl SessionEngine {
         if projection.session.id != Some(session) {
             return Err(CoreError::Invalid(format!("session not found: {session}")));
         }
-        let (root, _) = self.session_lineage(session).await?;
-        let root_projection = self.read_projection_shared(root).await?;
-        if root_projection.session.id != Some(root) {
-            return Err(CoreError::Invalid(format!(
-                "session root not found: {root}"
-            )));
-        }
-        let scope = self.scope_for_projection(&projection, workdir).await?;
-        let overrides = root_projection.session.agent_model_overrides.clone();
-        drop(root_projection);
-        drop(projection);
+        self.bind_projected_session_runtime(session, &projection, workdir, router)
+            .await
+    }
+
+    pub(super) async fn bind_projected_session_runtime(
+        &self,
+        session: SessionId,
+        projection: &Projection,
+        workdir: &Path,
+        router: &ProviderRouter,
+    ) -> Result<TurnBinding, CoreError> {
+        let overrides = if projection.session.parent.is_some() {
+            let (root, _) = self.session_lineage(session).await?;
+            let root_projection = self.read_projection_shared(root).await?;
+            if root_projection.session.id != Some(root) {
+                return Err(CoreError::Invalid(format!(
+                    "session root not found: {root}"
+                )));
+            }
+            root_projection.session.agent_model_overrides.clone()
+        } else {
+            projection.session.agent_model_overrides.clone()
+        };
+        let scope = self.scope_for_projection(projection, workdir).await?;
         let binding = self
             .bind_scope_runtime_for(&scope, workdir, Some(session))
             .await?;

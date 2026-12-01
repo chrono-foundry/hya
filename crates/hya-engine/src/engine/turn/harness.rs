@@ -1,12 +1,12 @@
 //! The engine state and round callbacks that drive the context kernel.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_proto::{
-    ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, PartId, PartProjection,
-    Projection, SessionId, TokenUsage, ToolSchema,
+    ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, Message, MessageId, ModelRef,
+    PartId, PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
 };
 use hya_provider::{CompletionRequest, EventStream, ProviderRetryClass, ProviderRouter};
 use hya_tool::AgentDef;
@@ -20,7 +20,7 @@ use super::super::{
     session_workdir,
 };
 use super::hooks::{self as turn_hooks, OpenRequest, TurnHook};
-use super::messages::{AttachmentData, prompt_digests, system_prompt};
+use super::messages::{AttachmentData, projection_to_messages, prompt_digests, system_prompt};
 use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, model_window};
 use super::tool_gate::{ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs};
@@ -240,7 +240,16 @@ impl SessionEngine {
             &tools,
             binding.tools(),
         );
-        let recorded_digests = prompt_digests(&system, &tools)?;
+        let prompt = RoundPrompt::new(
+            binding.generation(),
+            model.clone(),
+            workdir,
+            Some(initial_context),
+            system,
+            tools,
+            &self.token_accounting,
+        )?;
+        let recorded_digests = prompt.digests.clone();
         events.push(Event::TurnBindingRecorded {
             session,
             message,
@@ -285,6 +294,9 @@ impl SessionEngine {
             cancel,
             depth,
             recorded_digests,
+            prompt,
+            token_cache: kernel::RoundTokenCache::default(),
+            prepared_messages: None,
             tool_state: ToolState::default(),
             nested_engine: None,
             root_session_cache: None,
@@ -346,6 +358,10 @@ struct EngineHarness<'a> {
     depth: u32,
     /// Prompt digests last recorded in `TurnBindingRecorded`.
     recorded_digests: (String, String),
+    prompt: RoundPrompt,
+    token_cache: kernel::RoundTokenCache,
+    /// Preflight's rendered transcript, keyed by the projection's last event.
+    prepared_messages: Option<(u64, Vec<Message>)>,
     tool_state: ToolState,
     /// Engine handle for nested tool calls, cloned once per turn on first use.
     nested_engine: Option<Arc<SessionEngine>>,
@@ -373,7 +389,103 @@ struct EngineHarness<'a> {
     effort_fallback: super::super::TurnEffortFallback,
 }
 
+struct RoundPrompt {
+    generation: ConfigGeneration,
+    model: ModelRef,
+    workdir: PathBuf,
+    initial_context: Option<String>,
+    system: String,
+    tools: Vec<ToolSchema>,
+    digests: (String, String),
+    overhead_tokens: usize,
+}
+
+impl RoundPrompt {
+    fn new(
+        generation: ConfigGeneration,
+        model: ModelRef,
+        workdir: PathBuf,
+        initial_context: Option<String>,
+        system: String,
+        tools: Vec<ToolSchema>,
+        accounting: &hya_proto::context_tokens::TokenAccounting,
+    ) -> Result<Self, CoreError> {
+        let digests = prompt_digests(&system, &tools)?;
+        let overhead_tokens = accounting.estimate_request(
+            &[],
+            Some(&system),
+            &tools,
+            hya_proto::context::ReasoningReplayPolicy::None,
+        );
+        Ok(Self {
+            generation,
+            model,
+            workdir,
+            initial_context,
+            system,
+            tools,
+            digests,
+            overhead_tokens,
+        })
+    }
+}
+
 impl EngineHarness<'_> {
+    async fn prepare_prompt(&mut self, projection: &Projection) -> Result<(), CoreError> {
+        let workdir = projection
+            .session
+            .workdir
+            .as_deref()
+            .map_or(self.live_agent.workdir.as_path(), Path::new);
+        let initial_context = projection.session.initial_context.as_deref();
+        let generation = self.binding.generation();
+        let key_matches = self.prompt.generation == generation
+            && self.prompt.model == self.model
+            && self.prompt.workdir == workdir
+            && self.prompt.initial_context.as_deref() == initial_context;
+        // A hook can consult live session state independently of the binding.
+        if key_matches
+            && !self
+                .engine
+                .process_hooks()
+                .handles(HookPoint::ToolVisibility)
+            && !activation_hook_for(self.session)
+                .is_some_and(|hooks| hooks.handles(HookPoint::ToolVisibility))
+        {
+            return Ok(());
+        }
+        let tools = self
+            .engine
+            .offered_tools(
+                self.session,
+                Some(&self.live_agent.name),
+                &self.resources,
+                self.depth,
+                &self.model,
+            )
+            .await;
+        if key_matches && tools == self.prompt.tools {
+            return Ok(());
+        }
+        let system = system_prompt(
+            &self.live_agent,
+            workdir,
+            initial_context,
+            &tools,
+            self.binding.tools(),
+        );
+        self.prompt = RoundPrompt::new(
+            generation,
+            self.model.clone(),
+            workdir.to_owned(),
+            initial_context.map(str::to_owned),
+            system,
+            tools,
+            &self.engine.token_accounting,
+        )?;
+        Ok(())
+    }
+
     /// Swap in a new runtime generation when the registry has one.
     async fn rebind(
         &mut self,
@@ -386,22 +498,10 @@ impl EngineHarness<'_> {
         let engine = self.engine;
         let session = self.session;
         let workdir = session_workdir(&self.live_agent, projection);
-        // Skills are discovered into the registry explicitly (they are not
-        // part of the bind itself), so a workdir skill change must refresh
-        // them before the bind for the new generation to carry it. Fail-open
-        // like every other rebind step.
-        if let Err(error) = engine.refresh_runtime(|candidate| {
-            candidate.refresh_skills(&workdir);
-            Ok(())
-        }) {
-            tracing::warn!(
-                session = %session,
-                error = %error,
-                "round rebind could not refresh skills; keeping current skills"
-            );
-        }
+        // The scoped bind discovers skills once using the scope's trusted
+        // roots. Publishing a separate workdir-only view can invalidate it.
         let fresh = match engine
-            .bind_session_runtime_with_router(session, &workdir, &self.router)
+            .bind_projected_session_runtime(session, projection, &workdir, &self.router)
             .await
         {
             Ok(fresh) if fresh.generation() != self.binding.generation() => fresh,
@@ -533,29 +633,7 @@ impl Harness for EngineHarness<'_> {
         );
         self.parent_session = projection.session.parent;
         self.attachments = engine.attachment_data(self.session, projection).await?;
-        // What the system prompt and tools cost: a request with no messages.
-        let tools = engine
-            .offered_tools(
-                self.session,
-                Some(&self.live_agent.name),
-                &self.resources,
-                self.depth,
-                &self.model,
-            )
-            .await;
-        let workdir = session_workdir(&self.live_agent, projection);
-        let overhead_tokens = engine.token_accounting.estimate_request(
-            &[],
-            Some(&system_prompt(
-                &self.live_agent,
-                &workdir,
-                projection.session.initial_context.as_deref(),
-                &tools,
-                self.binding.tools(),
-            )),
-            &tools,
-            self.router.reasoning_replay_policy(&self.model),
-        );
+        self.prepare_prompt(projection).await?;
         let errors = HostErrors::default();
         let log = TurnLog {
             engine,
@@ -571,22 +649,38 @@ impl Harness for EngineHarness<'_> {
             router: &self.router,
             errors: &errors,
         };
+        let window = model_window(&self.router, &self.model);
+        self.prepared_messages = window.filter(|window| window.max_context > 0).map(|_| {
+            (
+                projection.last_seq,
+                projection_to_messages(
+                    &self.live_agent,
+                    projection,
+                    &self.model,
+                    &self.attachments,
+                ),
+            )
+        });
         let cx = RewriteCtx {
             session: self.session,
             message: self.message,
             model: &self.model,
             projection,
-            window: model_window(&self.router, &self.model),
-            overhead_tokens,
+            window,
+            overhead_tokens: self.prompt.overhead_tokens,
             pressure: None,
-            workdir: &workdir,
+            workdir: &self.prompt.workdir,
             token_accounting: engine.token_accounting.mode(),
             log: &log,
             transcript: &transcript,
             models: Some(&models),
             hooks: Some(engine),
         };
-        kernel::before_round(cx, &engine.rewriters)
+        let messages = self
+            .prepared_messages
+            .as_ref()
+            .map_or(&[][..], |(_, messages)| messages);
+        kernel::before_round_cached(cx, &engine.rewriters, messages, &mut self.token_cache)
             .await
             .map_err(|error| errors.into_error(error))
     }
@@ -608,42 +702,40 @@ impl Harness for EngineHarness<'_> {
             )
             .await?
             .effort;
-        let tools = engine
-            .offered_tools(
-                session,
-                Some(&self.live_agent.name),
-                &self.resources,
-                self.depth,
-                &self.model,
-            )
-            .await;
-        let system = system_prompt(
-            &self.live_agent,
-            &session_workdir(&self.live_agent, view.projection),
-            view.projection.session.initial_context.as_deref(),
-            &tools,
-            self.binding.tools(),
-        );
-        let digests = prompt_digests(&system, &tools)?;
-        if digests != self.recorded_digests {
+        // A compaction extension can change the projection after preparation.
+        self.prepare_prompt(view.projection).await?;
+        if self.prompt.digests != self.recorded_digests {
             engine
                 .emit_turn_binding(
                     self.actor_claim,
                     session,
                     self.message,
                     &self.binding,
-                    &digests,
+                    &self.prompt.digests,
                 )
                 .await?;
-            self.recorded_digests = digests;
+            self.recorded_digests.clone_from(&self.prompt.digests);
         }
-        let request = kernel::request::request(
-            view,
-            &system,
-            tools,
+        let messages = self
+            .prepared_messages
+            .take()
+            .filter(|(seq, _)| *seq == view.projection.last_seq)
+            .map_or_else(
+                || {
+                    projection_to_messages(
+                        &self.live_agent,
+                        view.projection,
+                        &self.model,
+                        &self.attachments,
+                    )
+                },
+                |(_, messages)| messages,
+            );
+        let request = kernel::request::request_with_messages(
+            &self.prompt.system,
+            self.prompt.tools.clone(),
             &self.model,
-            &self.live_agent.name,
-            &self.attachments,
+            messages,
             effort,
         );
         let request = if let Some(hooks) = engine

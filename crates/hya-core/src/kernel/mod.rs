@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use rewrite::Initiator;
-pub use rewrite::{before_round, rewrite_now};
+pub use rewrite::{RoundTokenCache, before_round, before_round_cached, rewrite_now};
 pub use round::{CompleteText, DeadlineCut, Failure, Round, ToolCall};
 pub use view::View;
 
