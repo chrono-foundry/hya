@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.55.0"
+version = "0.55.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
