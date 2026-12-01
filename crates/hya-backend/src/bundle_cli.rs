@@ -123,7 +123,7 @@ pub(crate) enum Parsed {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct FlagScan {
+pub(crate) struct FlagScan {
     config: Option<std::path::PathBuf>,
     profile: Option<String>,
     bare: bool,
@@ -321,10 +321,9 @@ pub(crate) async fn build_full_command(
     Ok(command)
 }
 
-/// Parse `argv`. The core command line is tried first; bundle contributions
-/// are loaded only when it does not parse or when help is requested.
-pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
-    match Cli::try_parse_from(&argv) {
+/// Parse the core CLI and apply its config overrides before starting Tokio.
+pub(crate) fn parse_core(argv: &[OsString]) -> anyhow::Result<Result<Cli, FlagScan>> {
+    match Cli::try_parse_from(argv) {
         Ok(cli) => {
             if let Some(path) = &cli.config {
                 hya_app::config::set_cli_config_path(std::path::absolute(path)?);
@@ -332,71 +331,78 @@ pub(crate) async fn parse(argv: Vec<OsString>) -> anyhow::Result<Parsed> {
             if let Some(profile) = &cli.profile {
                 // Clap also populates the field from the environment. Leave that
                 // source to the config loader unless the flag was present.
-                let scan = scan_global_flags(&argv, &Cli::command());
+                let scan = scan_global_flags(argv, &Cli::command());
                 if scan.profile.is_some() {
                     hya_app::config::set_cli_profile(profile.clone());
                 }
             }
-            Ok(Parsed::Core(cli))
+            Ok(Ok(cli))
         }
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => error.exit(),
-        _ => {
-            let initial = scan_global_flags(&argv, &Cli::command());
-            if let Some(path) = &initial.config {
-                hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+        Err(error) => {
+            let initial = scan_global_flags(argv, &Cli::command());
+            if initial.bare {
+                // Build the core tree so the scan recognizes clap's built-in help flags.
+                let mut root = Cli::command();
+                root.build();
+                let core = scan_global_flags(argv, &root);
+                if core.bare && !core.ambiguous {
+                    error.exit();
+                }
             }
-            if let Some(profile) = &initial.profile {
-                hya_app::config::set_cli_profile(profile.clone());
-            }
-            let contributions = if initial.ambiguous {
-                let candidate = hya_app::cli_contributions_for(false, None, initial.pure)
-                    .await
-                    .context("load bundle CLI contributions")?;
-                let refined = match build_command(&candidate) {
-                    Ok((full, _)) => scan_global_flags(&argv, &full),
-                    Err(_) => initial.clone(),
-                };
-                match &refined.config {
-                    Some(path) => hya_app::config::set_cli_config_path(std::path::absolute(path)?),
-                    None => hya_app::config::clear_cli_config_path(),
-                }
-                match &refined.profile {
-                    Some(profile) => hya_app::config::set_cli_profile(profile.clone()),
-                    None => hya_app::config::clear_cli_profile(),
-                }
-                if refined.config != initial.config
-                    || refined.profile != initial.profile
-                    || refined.bare
-                    || refined.bundles.is_some()
-                    || (refined.pure && !initial.pure)
-                {
-                    hya_app::cli_contributions_for(
-                        refined.bare,
-                        refined.bundles.as_deref(),
-                        refined.pure,
-                    )
-                    .await
-                    .context("load bundle CLI contributions")?
-                } else {
-                    candidate
-                }
-            } else {
-                hya_app::cli_contributions_for(
-                    initial.bare,
-                    initial.bundles.as_deref(),
-                    initial.pure,
-                )
-                .await
-                .context("load bundle CLI contributions")?
-            };
-            parse_with(argv, &contributions).map_err(|error| {
-                match error.downcast::<clap::Error>() {
-                    Ok(clap) => clap.exit(),
-                    Err(error) => error,
-                }
-            })
+            Ok(Err(initial))
         }
     }
+}
+
+/// Resolve installed bundle contributions for help and non-core commands.
+pub(crate) async fn parse_bundled(
+    argv: Vec<OsString>,
+    initial: FlagScan,
+) -> anyhow::Result<Parsed> {
+    if let Some(path) = &initial.config {
+        hya_app::config::set_cli_config_path(std::path::absolute(path)?);
+    }
+    if let Some(profile) = &initial.profile {
+        hya_app::config::set_cli_profile(profile.clone());
+    }
+    let contributions = if initial.ambiguous {
+        let candidate = hya_app::cli_contributions_for(false, None, initial.pure)
+            .await
+            .context("load bundle CLI contributions")?;
+        let refined = match build_command(&candidate) {
+            Ok((full, _)) => scan_global_flags(&argv, &full),
+            Err(_) => initial.clone(),
+        };
+        match &refined.config {
+            Some(path) => hya_app::config::set_cli_config_path(std::path::absolute(path)?),
+            None => hya_app::config::clear_cli_config_path(),
+        }
+        match &refined.profile {
+            Some(profile) => hya_app::config::set_cli_profile(profile.clone()),
+            None => hya_app::config::clear_cli_profile(),
+        }
+        if refined.config != initial.config
+            || refined.profile != initial.profile
+            || refined.bare
+            || refined.bundles.is_some()
+            || (refined.pure && !initial.pure)
+        {
+            hya_app::cli_contributions_for(refined.bare, refined.bundles.as_deref(), refined.pure)
+                .await
+                .context("load bundle CLI contributions")?
+        } else {
+            candidate
+        }
+    } else {
+        hya_app::cli_contributions_for(initial.bare, initial.bundles.as_deref(), initial.pure)
+            .await
+            .context("load bundle CLI contributions")?
+    };
+    parse_with(argv, &contributions).map_err(|error| match error.downcast::<clap::Error>() {
+        Ok(clap) => clap.exit(),
+        Err(error) => error,
+    })
 }
 
 /// One mounted bundle contribution in the command tree.

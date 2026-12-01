@@ -146,7 +146,9 @@ impl SessionStore {
         let paths = database_paths(path)
             .map_err(|source| runtime_owner_lock_error(Some(Path::new(path)), source))?;
         match paths {
-            Some(paths) => Self::connect_file(paths, None, write_timeout, read_timeout).await,
+            Some(paths) => {
+                Self::connect_file(paths, None, false, write_timeout, read_timeout).await
+            }
             None => Self::connect_memory().await,
         }
     }
@@ -163,16 +165,24 @@ impl SessionStore {
     async fn connect_file(
         paths: DatabasePaths,
         lock: Option<RuntimeOwnerLock>,
+        fresh: bool,
         write_timeout: Duration,
         read_timeout: Duration,
     ) -> Result<Self, StoreError> {
         let writer_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(FILE_POOL_WAIT_TIMEOUT)
             .foreign_keys(true);
+        let writer_opts = if fresh {
+            // The owner lock protects creation. With no pages to roll back,
+            // the extra FULL-mode journal sync during the WAL switch is redundant.
+            // The qualified pragma is appended after sqlx's synchronous pragma.
+            writer_opts.pragma("main.journal_mode", "WAL")
+        } else {
+            writer_opts.journal_mode(SqliteJournalMode::Wal)
+        };
         let mut writer_pool_options =
             Self::writer_pool_options().acquire_timeout(FILE_POOL_WAIT_TIMEOUT);
         if bench::is_enabled() {
@@ -258,7 +268,7 @@ impl SessionStore {
         let resolved_slot = Arc::new(Mutex::new(None));
         let resolved_for_thread = Arc::clone(&resolved_slot);
         let opened = tokio::time::timeout(open_timeout, async move {
-            let (paths, lock) = run_on_detached_thread(move || {
+            let (paths, lock, fresh) = run_on_detached_thread(move || {
                 #[cfg(test)]
                 if TEST_STALL_OPEN.load(std::sync::atomic::Ordering::Acquire) {
                     std::thread::park();
@@ -280,10 +290,11 @@ impl SessionStore {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(paths.database.clone());
                 let lock = acquire_runtime_owner_lock(&paths)?;
-                Ok((paths, lock))
+                let fresh = !paths.database.try_exists().map_err(sqlx::Error::Io)?;
+                Ok((paths, lock, fresh))
             })
             .await?;
-            Self::connect_file(paths, Some(lock), write_timeout, read_timeout).await
+            Self::connect_file(paths, Some(lock), fresh, write_timeout, read_timeout).await
         })
         .await;
         let report_path = resolved_slot

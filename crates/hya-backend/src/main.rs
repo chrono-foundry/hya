@@ -734,21 +734,29 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
 }
 fn main() -> anyhow::Result<()> {
     hya_bundle_tooling::install_source_preparer();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("build the Tokio runtime")?
-        .block_on(async {
-            match bundle_cli::parse(std::env::args_os().collect()).await? {
-                bundle_cli::Parsed::Core(cli) => run(cli).await,
+    let argv: Vec<_> = std::env::args_os().collect();
+    match bundle_cli::parse_core(&argv)? {
+        Ok(cli) => run(cli, None),
+        Err(scan) => {
+            let runtime = build_runtime()?;
+            match runtime.block_on(bundle_cli::parse_bundled(argv, scan))? {
+                bundle_cli::Parsed::Core(cli) => run(cli, Some(runtime)),
                 bundle_cli::Parsed::Bundle {
                     cli,
                     route,
                     args,
                     label,
-                } => run_bundle_command(cli, route, args, &label).await,
+                } => runtime.block_on(run_bundle_command(cli, route, args, &label)),
             }
-        })
+        }
+    }
+}
+
+fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build the Tokio runtime")
 }
 
 /// A bundle-contributed command (top-level or nested under a namespace).
@@ -824,15 +832,51 @@ async fn run_route(
     }
 }
 
-async fn run(mut cli: Cli) -> anyhow::Result<()> {
+fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result<()> {
     if let Some(ref db) = cli.db {
         hya_store::validate_database_arg(db)?;
     }
-    // `-p / --print <PROMPT>`: permanent single-turn headless shortcut to `exec`.
-    if let Some(raw_prompt) = cli.print.clone() {
-        if cli.command.is_some() {
+    if cli.command.is_some() {
+        if cli.print.is_some() {
             anyhow::bail!("-p/--print cannot be combined with a subcommand");
         }
+        cli_args::reject_bare_only_flags(&cli)?;
+    }
+    match cli.command.take() {
+        Some(Command::Trust { command }) => {
+            validate_flag_caps(&cli, "hya trust", FlagCaps::NONE)?;
+            permissions_cmd::trust(command)
+        }
+        Some(Command::Profile { command }) => {
+            validate_flag_caps(&cli, "hya profile", FlagCaps::NONE)?;
+            profile_cmd::run(command)
+        }
+        Some(Command::Abi {
+            command: cli_args::AbiCommand::Info { json },
+        }) => {
+            validate_flag_caps(&cli, "hya abi info", FlagCaps::NONE)?;
+            print_abi_info(json)
+        }
+        Some(Command::Config {
+            command: config_cmd::ConfigCommand::Schema { kind, output },
+        }) => {
+            validate_flag_caps(&cli, "hya config", FlagCaps::NONE)?;
+            config_cmd::schema(&kind, output)
+        }
+        command => {
+            cli.command = command;
+            let runtime = match runtime {
+                Some(runtime) => runtime,
+                None => build_runtime()?,
+            };
+            runtime.block_on(run_async(cli))
+        }
+    }
+}
+
+async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
+    // `-p / --print <PROMPT>`: permanent single-turn headless shortcut to `exec`.
+    if let Some(raw_prompt) = cli.print.clone() {
         cli_args::reject_bare_only_flags(&cli)?;
         validate_flag_caps(&cli, "hya -p", FlagCaps::HEADLESS_RUNTIME)?;
         startup::preflight_project_trust(&cli)?;
@@ -857,28 +901,20 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         .await;
     }
 
-    let command = cli.command.take();
-    if command.is_some() {
-        cli_args::reject_bare_only_flags(&cli)?;
-    }
-
-    match command {
-        Some(Command::Trust { command }) => {
-            validate_flag_caps(&cli, "hya trust", FlagCaps::NONE)?;
-            permissions_cmd::trust(command)
+    match cli.command.take() {
+        Some(Command::Trust { .. } | Command::Profile { .. } | Command::Abi { .. }) => {
+            unreachable!("synchronous command dispatched before Tokio")
         }
         Some(Command::Permissions { command }) => {
             validate_flag_caps(&cli, "hya permissions", FlagCaps::DB_ONLY)?;
             let db = absolute_db(resolve_default_db(cli.db.as_deref()));
             permissions_cmd::permissions(command, &db).await
         }
-        Some(Command::Profile { command }) => {
-            validate_flag_caps(&cli, "hya profile", FlagCaps::NONE)?;
-            profile_cmd::run(command)
-        }
         Some(Command::Config { command }) => {
             let caps = match &command {
-                config_cmd::ConfigCommand::Schema { .. } => FlagCaps::NONE,
+                config_cmd::ConfigCommand::Schema { .. } => {
+                    unreachable!("config schema dispatched before Tokio")
+                }
                 config_cmd::ConfigCommand::Validate { .. }
                 | config_cmd::ConfigCommand::Paths { .. } => FlagCaps::DB_ONLY,
                 config_cmd::ConfigCommand::Show { .. } => FlagCaps {
@@ -1282,12 +1318,6 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             let code =
                 doctor_cmd::run(&db, cli.bare, cli.bundles.as_deref(), cli.pure, json).await?;
             std::process::exit(code);
-        }
-        Some(Command::Abi {
-            command: cli_args::AbiCommand::Info { json },
-        }) => {
-            validate_flag_caps(&cli, "hya abi info", FlagCaps::NONE)?;
-            print_abi_info(json)
         }
         Some(Command::Update(install)) => {
             validate_flag_caps(&cli, "hya update", FlagCaps::DB_ONLY)?;

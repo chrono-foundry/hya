@@ -47,6 +47,17 @@ pub(crate) enum ConfigCommand {
     },
 }
 
+pub(crate) fn schema(kind: &str, output: Option<PathBuf>) -> anyhow::Result<()> {
+    let kind = ConfigSchemaKind::parse(kind).context("unknown configuration schema")?;
+    let schema = render_schema_json(kind)?;
+    if let Some(path) = output {
+        std::fs::write(&path, schema).with_context(|| format!("write {}", path.display()))?;
+    } else {
+        print!("{schema}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(
     command: ConfigCommand,
     db: &str,
@@ -55,17 +66,6 @@ pub(crate) async fn run(
     bundles: Option<&str>,
     yolo: bool,
 ) -> anyhow::Result<()> {
-    if let ConfigCommand::Schema { kind, output } = command {
-        let kind = ConfigSchemaKind::parse(&kind).context("unknown configuration schema")?;
-        let schema = render_schema_json(kind)?;
-        if let Some(path) = output {
-            std::fs::write(&path, schema).with_context(|| format!("write {}", path.display()))?;
-        } else {
-            print!("{schema}");
-        }
-        return Ok(());
-    }
-
     let paths = hya_paths::HyaPaths::from_env();
     let state = paths
         .state_dir

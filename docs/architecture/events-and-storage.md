@@ -21,6 +21,8 @@ pub struct Envelope {
 - **`seq = 0`:** Emitted on the in-memory `EventBus` for token-by-token `TextDelta` / `ReasoningDelta` streaming, `sessionUpdated { busy }`, `projectsUpdated`, `catalogUpdated`, and `serverStopping`. Never written to SQLite and never replayed.
 - **`seq > 0`:** Assigned strictly monotonically inside SQLite write transactions. Every `MessageStarted` for an assistant turn is guaranteed a matching terminal `MessageFinished` (even across `SIGINT`, daemon shutdown, or next-boot crash recovery).
 
+The first live subscriber allocates the `EventBus` ring. A subscription receives subsequent envelopes, and clients can replay durable envelopes from SQLite.
+
 ### Deterministic `Projection` Reducer & `Event::Extension`
 
 `hya_proto::Projection` folds an ordered stream of durable `Envelope`s into read-ready session state:
@@ -59,6 +61,8 @@ Before opening SQLite in read-write mode, a server or headless writer acquires a
 - Plain paths are canonicalized (resolving symlinks); `sqlite:` and `file:` URI spellings are rejected up front.
 - If a daemon already holds the lock and published `<db>.server.json`, CLI writers (`exec`, `workflow`, `sessions archive`) route over `/v2` to that daemon; unroutable flags (`--bare`, `--pure`) exit **`75`**.
 - Read-only commands (`hya sessions`, `hya tail-session`) open SQLite read-only without touching the owner lock.
+
+For a new database path, the writer applies its `synchronous=NORMAL` setting before enabling WAL. The runtime owner lock covers creation and the schema is initialized in a WAL transaction.
 
 ### Bounded append queue & graceful exit drain
 
