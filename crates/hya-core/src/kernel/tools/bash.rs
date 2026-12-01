@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, SeekFrom};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::os::unix::ffi::OsStringExt as _;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -25,8 +25,8 @@ use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy, deadline};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::process::Command;
+use tokio::runtime::Handle;
 
 use super::{check_cancel, closed_obj_schema, workdir_normalized};
 
@@ -129,6 +129,7 @@ impl Tool for Bash {
         let dir = PathBuf::from(OsString::from_vec(template));
         let mut job = Job {
             dir: Some(dir.clone()),
+            runtime: Handle::current(),
         };
         let path = dir.join("output");
         // One descriptor for both streams keeps their interleaving.
@@ -181,81 +182,72 @@ impl Tool for Bash {
         let abandoned = cancel.clone().drop_guard();
         let status =
             BudgetGroup::run(process, deadline, &cancel, timer, capped, exit.clone()).await?;
-        let printed = std::fs::metadata(&path)?.len();
-        let truncated = printed > MAX_OUTPUT_BYTES;
         let pgid = match status {
-            GroupOutcome::Finished(status) => {
-                let spilled = if truncated {
-                    match spill_output_to_workdir(&path, &workdir_normalized(&ctx.workdir)) {
-                        Ok(published) => Some(published),
-                        Err(_) => {
-                            job.dir = None;
-                            Some(path.clone())
-                        }
-                    }
-                } else {
-                    None
-                };
-                let display_source = spilled.as_deref().unwrap_or(&path);
-                let output = read_output(display_source, printed).await?;
-                let code = json!(exit_code(status));
+            GroupOutcome::Yielded(pgid) => pgid,
+            GroupOutcome::Finished(_) | GroupOutcome::Stopped => {
+                let workdir = workdir_normalized(&ctx.workdir);
+                let (output, spilled) = tokio::task::spawn_blocking(move || {
+                    let printed = std::fs::metadata(&path)?.len();
+                    let spilled = if printed > MAX_OUTPUT_BYTES {
+                        Some(
+                            spill_output_to_workdir(&path, &workdir).unwrap_or_else(|_| {
+                                job.dir = None;
+                                path.clone()
+                            }),
+                        )
+                    } else {
+                        None
+                    };
+                    let output = read_output(spilled.as_deref().unwrap_or(&path), printed)?;
+                    job.clean();
+                    Ok::<_, io::Error>((output, spilled))
+                })
+                .await
+                .map_err(io::Error::other)??;
+
                 let mut metadata = json!({
-                    "exit": code,
                     "cwd": display_path(&cwd),
-                    "truncated": truncated,
+                    "truncated": spilled.is_some(),
                 });
                 if let Some(spilled_path) = spilled {
                     metadata["outputPath"] = json!(display_path(&spilled_path));
                 }
-                return Ok(cap_tool_output_with_policy(
+                let result = if let GroupOutcome::Finished(status) = status {
+                    let code = json!(exit_code(status));
+                    metadata["exit"] = code.clone();
                     json!({
                         "title": command,
                         "exit_code": code,
                         "output": with_status(output, &format!("exit code: {code}")),
                         "metadata": metadata,
-                    }),
-                    ToolResultPolicy::Coding,
-                ));
-            }
-            GroupOutcome::Stopped => {
-                let spilled = if truncated {
-                    match spill_output_to_workdir(&path, &workdir_normalized(&ctx.workdir)) {
-                        Ok(published) => Some(published),
-                        Err(_) => {
-                            job.dir = None;
-                            Some(path.clone())
-                        }
-                    }
+                    })
                 } else {
-                    None
-                };
-                let display_source = spilled.as_deref().unwrap_or(&path);
-                let output = read_output(display_source, printed).await?;
-                let note = format!(
-                    "The command was still running after {limit:?} (the run's time budget capped the timeout). Bash killed its process group."
-                );
-                let mut metadata = json!({
-                    "timedOut": true,
-                    "cwd": display_path(&cwd),
-                    "truncated": truncated,
-                });
-                if let Some(spilled_path) = spilled {
-                    metadata["outputPath"] = json!(display_path(&spilled_path));
-                }
-                return Ok(cap_tool_output_with_policy(
+                    let note = format!(
+                        "The command was still running after {limit:?} (the run's time budget capped the timeout). Bash killed its process group."
+                    );
+                    metadata["timedOut"] = json!(true);
                     json!({
                         "title": command,
                         "exit_code": null,
                         "output": with_status(output, &format!("stopped: {note}")),
                         "timed_out": note,
                         "metadata": metadata,
-                    }),
+                    })
+                };
+                return Ok(cap_tool_output_with_policy(
+                    result,
                     ToolResultPolicy::Coding,
                 ));
             }
-            GroupOutcome::Yielded(pgid) => pgid,
         };
-        let output = read_output(&path, printed).await?;
+        let preview_path = path.clone();
+        let (output, truncated, mut job) = tokio::task::spawn_blocking(move || {
+            let printed = std::fs::metadata(&preview_path)?.len();
+            let output = read_output(&preview_path, printed)?;
+            Ok::<_, io::Error>((output, printed > MAX_OUTPUT_BYTES, job))
+        })
+        .await
+        .map_err(io::Error::other)??;
         abandoned.disarm();
         job.dir = None;
         let reason = if limit < requested {
@@ -301,22 +293,21 @@ fn with_status(mut output: String, status: &str) -> String {
 
 /// The first `len` bytes the command printed: a file that keeps growing is read only that far.
 /// Over [`MAX_OUTPUT_BYTES`], their head and tail around a marker that names the file.
-async fn read_output(path: &Path, len: u64) -> io::Result<String> {
-    let mut file = tokio::fs::File::open(path).await?;
+fn read_output(path: &Path, len: u64) -> io::Result<String> {
+    let mut file = File::open(path)?;
     let mut bytes = Vec::new();
     if len <= MAX_OUTPUT_BYTES {
-        file.take(len).read_to_end(&mut bytes).await?;
+        file.take(len).read_to_end(&mut bytes)?;
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     (&mut file)
         .take(HEAD_OUTPUT_BYTES)
-        .read_to_end(&mut bytes)
-        .await?;
+        .read_to_end(&mut bytes)?;
     let head = String::from_utf8_lossy(&bytes).into_owned();
     bytes.clear();
-    file.seek(SeekFrom::Start(len - TAIL_OUTPUT_BYTES)).await?;
-    file.take(TAIL_OUTPUT_BYTES).read_to_end(&mut bytes).await?;
+    file.seek(SeekFrom::Start(len - TAIL_OUTPUT_BYTES))?;
+    file.take(TAIL_OUTPUT_BYTES).read_to_end(&mut bytes)?;
     let tail = String::from_utf8_lossy(&bytes);
     let omitted = len - MAX_OUTPUT_BYTES;
     let path = quoted(path);
@@ -341,13 +332,24 @@ fn exit_code(status: ExitStatus) -> Option<i32> {
 /// Removes the temporary directory unless the result gives it to the caller.
 struct Job {
     dir: Option<PathBuf>,
+    runtime: Handle,
+}
+
+impl Job {
+    fn clean(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        if let Some(dir) = &self.dir {
-            // Drop cannot report an error; a directory left behind is only stray temp files.
-            let _ = std::fs::remove_dir_all(dir);
+        if let Some(dir) = self.dir.take() {
+            // Early exits can drop the guard on an async worker.
+            self.runtime.spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(dir);
+            });
         }
     }
 }
@@ -391,7 +393,7 @@ fn spill_output_to_workdir(source: &Path, workdir: &Path) -> io::Result<PathBuf>
     };
     let mut src = File::open(source)?;
     io::copy(&mut src, &mut dest)?;
-    dest.sync_all()?;
+    // The rename publishes a complete scratch file without requiring crash durability.
     drop(dest);
     std::fs::rename(&guard.path, &published)?;
     guard.armed = false;

@@ -11,7 +11,7 @@ use super::{
     MAX_CODING_DISPLAY_BYTES, MAX_CODING_ENVELOPE_BYTES, MAX_CODING_GREP_DISPLAY_BYTES,
     MAX_CODING_OUTPUT_BYTES, MAX_CODING_OUTPUT_PATH_BYTES, MAX_CODING_TITLE_BYTES,
     MAX_GENERIC_METADATA_ITEMS, MAX_SMALL_METADATA_STRING_BYTES, TruncationFacts, TruncationKind,
-    cap_tool_output, serialized_string_len,
+    cap_tool_output, serialized_string_len, serialized_string_len_within,
 };
 
 /// Bound one coding envelope while retaining semantic fields needed by the TUI.
@@ -113,7 +113,7 @@ fn bound_title(value: Value, facts: &mut TruncationFacts) -> Value {
 fn bound_model_output(value: Value, facts: &mut TruncationFacts) -> Value {
     match value {
         Value::String(text) => {
-            if serialized_string_len(&text) <= MAX_CODING_OUTPUT_BYTES {
+            if serialized_string_len_within(&text, MAX_CODING_OUTPUT_BYTES) {
                 return Value::String(text);
             }
             if let Some(text) = bound_read_output(&text, MAX_CODING_OUTPUT_BYTES, facts) {
@@ -281,7 +281,7 @@ fn bound_attachment_entry(value: Value, facts: &mut TruncationFacts) -> Option<V
                     facts.mark_attachment();
                     continue;
                 };
-                if serialized_string_len(&text) > MAX_CODING_ATTACHMENT_BYTES {
+                if !serialized_string_len_within(&text, MAX_CODING_ATTACHMENT_BYTES) {
                     facts.mark_attachment();
                     return None;
                 }
@@ -448,7 +448,7 @@ fn bound_metadata_field(
                 facts.metadata = true;
                 return None;
             };
-            if serialized_string_len(&path) > MAX_CODING_OUTPUT_PATH_BYTES {
+            if !serialized_string_len_within(&path, MAX_CODING_OUTPUT_PATH_BYTES) {
                 facts.metadata = true;
                 return None;
             }
@@ -670,7 +670,7 @@ fn bound_path_diagnostics(paths: Map<String, Value>, facts: &mut TruncationFacts
             facts.diagnostics = true;
             break;
         }
-        if serialized_string_len(&path) > MAX_CODING_DIAGNOSTIC_PATH_BYTES {
+        if !serialized_string_len_within(&path, MAX_CODING_DIAGNOSTIC_PATH_BYTES) {
             facts.diagnostics = true;
             continue;
         }

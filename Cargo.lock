@@ -1794,6 +1794,7 @@ dependencies = [
  "hya-tool",
  "image",
  "libc",
+ "memchr",
  "regex",
  "serde",
  "serde_json",

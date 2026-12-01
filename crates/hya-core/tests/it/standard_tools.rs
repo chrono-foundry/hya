@@ -559,6 +559,200 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     assert!(dir_res["output"].as_str().unwrap().contains("huge.txt"));
 }
 
+#[tokio::test]
+async fn read_large_text_counts_all_lines_and_validates_the_unselected_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let read = builtin("read");
+    let line = "漢字🦀 \"\\ some text..................................\r\n";
+    let mut contents = line.repeat(40_000).into_bytes();
+    let path = root.join("large.txt");
+    std::fs::write(&path, &contents).unwrap();
+
+    let unpaged = read
+        .execute(&ctx, json!({"path": "large.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(unpaged["metadata"]["totalLines"], 40_000);
+    assert_eq!(unpaged["metadata"]["truncated"], true);
+    assert!(serde_json::to_vec(&unpaged["output"]).unwrap().len() <= 50 * 1024);
+
+    let last = read
+        .execute(
+            &ctx,
+            json!({"path": "large.txt", "offset": 39_999, "limit": 50}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(last["metadata"]["lineStart"], 39_999);
+    assert_eq!(last["metadata"]["lineEnd"], 40_000);
+    assert_eq!(last["metadata"]["truncated"], false);
+    assert_eq!(
+        last["output"],
+        format!("{line}{}", line.trim_end_matches('\n'))
+    );
+
+    contents.push(0xff);
+    std::fs::write(path, contents).unwrap();
+    let error = read
+        .execute(&ctx, json!({"path": "large.txt", "offset": 1, "limit": 1}))
+        .await
+        .unwrap_err();
+    let ToolError::Io(error) = error else {
+        panic!("unexpected error: {error}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "stream did not contain valid UTF-8");
+}
+
+#[tokio::test]
+async fn read_directory_sorts_and_pages_with_directory_suffixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    for i in (0..1000).rev() {
+        let path = root.join(format!("entry-{i:04}"));
+        if i == 998 {
+            std::fs::create_dir(path).unwrap();
+        } else {
+            std::fs::write(path, "").unwrap();
+        }
+    }
+
+    let result = builtin("read")
+        .execute(&ctx, json!({"path": ".", "offset": 998, "limit": 2}))
+        .await
+        .unwrap();
+    let metadata = &result["metadata"];
+    assert_eq!(metadata["totalEntries"], 1000);
+    assert_eq!(metadata["entries"], json!(["entry-0997", "entry-0998/"]));
+    assert_eq!(metadata["nextOffset"], 1000);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_budgeted_completion_waits_for_background_output() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let bash = builtin("bash");
+    let _deadline = hya_tool::deadline::install_scoped(Duration::from_secs(60));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        bash.execute(&ctx, json!({"command": "true"})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["output"], "[exit code: 0]");
+
+    let result = bash
+        .execute(
+            &ctx,
+            json!({"command": "(sleep 0.1; printf background) & exit 7"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["exit_code"], 7);
+    assert_eq!(result["output"], "background\n[exit code: 7]");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_budget_cap_stops_a_descendant_that_closed_the_sentinel() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let bash = builtin("bash");
+    tokio::time::pause();
+    let _deadline = hya_tool::deadline::install_scoped_with_elapsed(
+        Duration::from_secs(5),
+        Duration::from_millis(4600),
+    );
+
+    // Hold the budget clock until a live descendant has closed its inherited descriptors.
+    let pid_path = root.join("child.pid");
+    let ready = tokio::task::spawn_blocking(move || {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_path)
+                && let Ok(pid) = raw.parse::<u32>()
+            {
+                break Some(pid);
+            }
+            if Instant::now() >= end {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let (result, pid) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            bash.execute(&ctx, json!({
+                "command": "python3 -c 'import os,time; os.closerange(0,65536); open(\"child.pid\",\"w\").write(str(os.getpid())); time.sleep(3)' & exit 0"
+            })),
+            async {
+                let pid = ready.await.unwrap();
+                tokio::time::resume();
+                pid
+            }
+        )
+    })
+    .await
+    .unwrap();
+    let pid = pid.expect("descendant started");
+    let result = result.unwrap();
+    assert_eq!(result["metadata"]["timedOut"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("killed its process group")
+    );
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => assert_eq!(
+            stat.rsplit_once(')').unwrap().1.split_whitespace().next(),
+            Some("Z")
+        ),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let result = builtin("bash")
+        .execute(&ctx, json!({"command": "printf 'HEAD%0102392dTAIL' 0"}))
+        .await
+        .unwrap();
+
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["metadata"]["truncated"], true);
+    let path = Path::new(result["metadata"]["outputPath"].as_str().unwrap());
+    assert!(path.starts_with(root.join(".hya/tool-output")));
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("HEAD{}TAIL", "0".repeat(102_392))
+    );
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let output = result["output"].as_str().unwrap();
+    assert!(output.starts_with("HEAD"));
+    assert!(output.contains("72400 bytes omitted here"));
+    assert!(output.ends_with("TAIL\n[exit code: 0]"));
+}
+
 // ---------------------------------------------------------------------------
 // 4. Generic HandleRouter: artifact://, skill://, local://, & custom UriSchemaHandler
 // ---------------------------------------------------------------------------

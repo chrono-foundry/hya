@@ -81,31 +81,42 @@ impl Tool for Edit {
             .await?;
         check_cancel(ctx)?;
 
-        let mut text = tokio::fs::read_to_string(&file).await?;
-        let span = find_unique_span(&text, &old).map_err(|error| {
-            let count = match error {
-                UniqueSpanError::Empty => {
-                    return ToolError::Input("`old` must be non-empty".into());
-                }
-                UniqueSpanError::Missing => 0,
-                UniqueSpanError::Multiple { .. } => {
-                    let count = text.matches(old.as_str()).count();
-                    if count == 1 {
-                        return ToolError::Input(format!(
-                            "`old` has overlapping matches in {path}; it must occur exactly once"
-                        ));
+        let edit_file = file.clone();
+        let edit_path = path.clone();
+        let cancel = ctx.cancel.clone();
+        let (mut bytes, start_line, old, new) = tokio::task::spawn_blocking(move || {
+            let mut text = std::fs::read_to_string(&edit_file)?;
+            let span = find_unique_span(&text, &old).map_err(|error| {
+                let count = match error {
+                    UniqueSpanError::Empty => {
+                        return ToolError::Input("`old` must be non-empty".into());
                     }
-                    count
-                }
-            };
-            ToolError::Input(format!(
-                "`old` occurs {count} times in {path}; it must occur exactly once"
-            ))
-        })?;
+                    UniqueSpanError::Missing => 0,
+                    UniqueSpanError::Multiple { .. } => {
+                        let count = text.matches(old.as_str()).count();
+                        if count == 1 {
+                            return ToolError::Input(format!(
+                                "`old` has overlapping matches in {edit_path}; it must occur exactly once"
+                            ));
+                        }
+                        count
+                    }
+                };
+                ToolError::Input(format!(
+                    "`old` occurs {count} times in {edit_path}; it must occur exactly once"
+                ))
+            })?;
 
-        let start_line = text[..span.start].bytes().filter(|&b| b == b'\n').count() + 1;
-        text.replace_range(span, &new);
-        tokio::fs::write(&file, &text).await?;
+            let start_line = text[..span.start].bytes().filter(|&b| b == b'\n').count() + 1;
+            text.replace_range(span, &new);
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            std::fs::write(edit_file, &text)?;
+            Ok((text.len(), start_line, old, new))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
 
         let mut post_write_warnings = Vec::new();
         let mut post_write_normalized = false;
@@ -118,7 +129,7 @@ impl Tool for Edit {
             post_write_warnings = outcome.warnings;
             post_write_normalized = true;
             if let Ok(reloaded) = tokio::fs::read_to_string(&file).await {
-                text = reloaded;
+                bytes = reloaded.len();
             }
         }
 
@@ -135,7 +146,7 @@ impl Tool for Edit {
         }
         let mut metadata = json!({
             "path": display_path(&file),
-            "bytes": text.len(),
+            "bytes": bytes,
             "diff": patch,
             "filediff": {
                 "file": display_path(&file),

@@ -30,15 +30,41 @@ pub fn json_char_len(character: char) -> usize {
 }
 /// Return a JSON string's serialized width without allocating an encoded copy.
 ///
+/// UTF-8 bytes are emitted verbatim except for ASCII controls, quotes and backslashes.
+///
 /// # Parameters
 /// - `text`: UTF-8 string whose JSON width is needed.
 ///
 /// # Returns
 /// The quoted JSON string width, saturating on arithmetic overflow.
 pub fn serialized_string_len(text: &str) -> usize {
-    text.chars().fold(2usize, |used, character| {
-        used.saturating_add(json_char_len(character))
-    })
+    text.as_bytes()
+        .iter()
+        .fold(text.len().saturating_add(2), |len, &byte| {
+            len.saturating_add(json_byte_extra(byte))
+        })
+}
+
+/// Check whether a quoted JSON string fits without scanning oversized input.
+pub(crate) fn serialized_string_len_within(text: &str, max_bytes: usize) -> bool {
+    serialized_string_len_bounded(text, max_bytes).is_some()
+}
+
+/// Return the quoted width only if it fits within the given budget.
+pub(crate) fn serialized_string_len_bounded(text: &str, max_bytes: usize) -> Option<usize> {
+    let mut remaining = max_bytes.checked_sub(2)?.checked_sub(text.len())?;
+    for &byte in text.as_bytes() {
+        remaining = remaining.checked_sub(json_byte_extra(byte))?;
+    }
+    Some(max_bytes - remaining)
+}
+
+fn json_byte_extra(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+        0..0x20 => 5,
+        _ => 0,
+    }
 }
 
 /// Maximum characters of ordinary tool output before it is truncated.
