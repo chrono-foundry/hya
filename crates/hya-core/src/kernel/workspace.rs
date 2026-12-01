@@ -25,6 +25,12 @@ use {
 };
 
 /// Shared by the sessions of an engine. Dropping the last handle releases its watches.
+///
+/// On Linux, the first checkpoint inventories the workspace, and later
+/// checkpoints use native events to pick up edits, new files, and renames.
+/// Automatic discovery skips `.git`, `target`, `node_modules`, `.venv`, and
+/// `.dev` path components and the root's `.hya/tool-output` and `.hya/local`
+/// directories. Files a tool observes in skipped trees are checked by metadata.
 #[derive(Default, Clone)]
 pub struct WorkspaceWatches {
     #[cfg(target_os = "linux")]
@@ -141,10 +147,11 @@ impl WorkspaceWatches {
             let db = store.paths().cloned();
             let view = projection.clone();
             let overlay = pending.clone();
+            let collect_initial = inventory && view.session.files.is_empty() && overlay.is_empty();
             let result = tokio::task::spawn_blocking(move || {
                 let path = path.canonicalize()?;
                 let root = watches.root(path, db.as_ref());
-                let Some(snapshot) = root.snapshot(session)? else {
+                let Some(snapshot) = root.snapshot(session, collect_initial)? else {
                     return Ok(None);
                 };
                 if !inventory && snapshot.paths.is_none() {
@@ -187,7 +194,7 @@ impl WorkspaceWatches {
                     .iter()
                     .find(|r| r.path == path)?
                     .clone();
-                root.snapshot(session).ok().flatten().map(|s| s.cut)
+                root.snapshot(session, false).ok().flatten().map(|s| s.cut)
             })
             .await
             .unwrap_or_default();
@@ -235,7 +242,7 @@ impl WorkspaceWatches {
 
 #[cfg(target_os = "linux")]
 impl Root {
-    fn snapshot(&self, session: SessionId) -> io::Result<Option<Snapshot>> {
+    fn snapshot(&self, session: SessionId, collect_initial: bool) -> io::Result<Option<Snapshot>> {
         let mut slot = lock(&self.monitor);
         if slot.retry_after.is_some_and(|t| t > Instant::now()) {
             return Ok(None);
@@ -250,7 +257,7 @@ impl Root {
             slot.active = None;
         }
         slot.retry_after = Some(Instant::now() + Duration::from_secs(30));
-        let mut monitor = Monitor::new(&self.path, self.filter.clone())?;
+        let mut monitor = Monitor::new(&self.path, self.filter.clone(), collect_initial)?;
         let snapshot = monitor.snapshot(&self.path, &self.filter, session)?;
         slot.active = Some(monitor);
         slot.retry_after = None;
@@ -262,6 +269,12 @@ impl Root {
         snapshot: Snapshot,
         known: &BTreeMap<String, FileStamp>,
     ) -> io::Result<Batch> {
+        if let Some(files) = snapshot.initial_files {
+            return Ok(Batch {
+                files,
+                cut: Some(snapshot.cut),
+            });
+        }
         let mut changes = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(30);
         let full = snapshot.paths.is_none();
@@ -405,5 +418,73 @@ impl Root {
             files,
             cut: Some(snapshot.cut),
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_source_changes_and_polls_known_files_in_pruned_trees() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?;
+        let root = WorkspaceWatches::default().root(path.clone(), None);
+        let session = SessionId::new();
+        let source = path.join("src");
+        let target = path.join("target/debug");
+        fs::create_dir(&source)?;
+        fs::create_dir_all(&target)?;
+        let edited = source.join("edited.rs");
+        let before = source.join("before.rs");
+        let after = source.join("after.rs");
+        let created = source.join("new/module.rs");
+        let polled = target.join("observed");
+        let hidden = target.join("generated");
+        for file in [&edited, &before, &polled, &hidden] {
+            fs::write(file, "old")?;
+        }
+        let Some(polled_stamp) = file_snapshot::stamp_sync(&polled) else {
+            panic!("missing stamp for explicitly observed file");
+        };
+        let mut known = BTreeMap::from([(polled_stamp.path.clone(), polled_stamp)]);
+        let Some(snapshot) = root.snapshot(session, false)? else {
+            panic!("missing native checkpoint");
+        };
+        let batch = root.collect(snapshot, &known)?;
+        assert_eq!(batch.files.len(), 2);
+        for file in &batch.files {
+            assert!(Path::new(&file.path) == before || Path::new(&file.path) == edited);
+            assert_eq!(file.size, Some(3));
+            known.insert(file.path.clone(), file.clone());
+        }
+        batch.committed();
+
+        fs::write(&edited, "edited")?;
+        fs::rename(&before, &after)?;
+        fs::create_dir_all(source.join("new"))?;
+        fs::write(&created, "new")?;
+        fs::write(&polled, "explicitly observed")?;
+        fs::write(&hidden, "generated content")?;
+        let Some(snapshot) = root.snapshot(session, false)? else {
+            panic!("missing native checkpoint");
+        };
+        let batch = root.collect(snapshot, &known)?;
+        let actual: BTreeMap<_, _> = batch
+            .files
+            .iter()
+            .map(|file| (Path::new(&file.path), file.size))
+            .collect();
+        assert_eq!(
+            actual,
+            BTreeMap::from([
+                (edited.as_path(), Some(6)),
+                (before.as_path(), None),
+                (after.as_path(), Some(3)),
+                (created.as_path(), Some(3)),
+                (polled.as_path(), Some(19)),
+            ])
+        );
+        Ok(())
     }
 }
