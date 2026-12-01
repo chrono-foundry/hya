@@ -99,6 +99,12 @@ turn-ending tool, it names the tool the model can call to deliver its result.
   - `edit`: `{ "path": string, "old": string, "new": string }`
   - `bash`: `{ "command": string, "timeout"?: integer (1..=86400), "cwd"?: string }`
   - `grep`: `{ "pattern": string, "path"?: string, "glob"?: string, "ignoreCase"?: boolean, "literal"?: boolean, "context"?: integer (0..=5), "limit"?: integer (1..=200) }`
+    For example, `{"pattern":"pub fn","path":"crates","glob":"**/*.rs","literal":true,"context":1,"limit":50}`
+    finds declarations and includes one neighboring line on either side. Directory searches
+    keep the first matching lines in path-component order, then line order. They stop
+    after confirming one more permitted match so an exact hit count at the limit
+    does not signal truncation. Warnings describe files reached during the search.
+    Grep warns once per file when skipping logical lines over 1 MiB and continues at the next line.
   - `todo`: `{ "ops": Array<Add | Edit | Status | Remove> }`
   - `rewrite`: `{ "summary": string }`
 - **Filesystem calls:** `read` validates the full UTF-8 file and counts its lines even

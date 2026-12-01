@@ -6,11 +6,13 @@
 //! (`grep_budget` via [`hya_tool::ToolResultPolicy::Coding`]). Contains zero
 //! hashline logic and zero external process dependencies.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::thread;
 
 use crate::output_cap::{cap_tool_output_with_policy, serialized_string_len};
 use async_trait::async_trait;
@@ -20,7 +22,7 @@ use hya_tool::{Action, PermissionPlane, Resource, Tool, ToolCtx, ToolError, Tool
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -36,6 +38,9 @@ const MAX_DISPLAY_GROUPS: usize = 100;
 const MAX_WARNING_COUNT: usize = 16;
 const MAX_WARNING_BYTES: usize = 4096;
 const MAX_GLOB_BYTES: usize = 4096;
+const SCAN_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_SCAN_WORKERS: usize = 8;
+const SCAN_AHEAD_PER_WORKER: usize = 4;
 const MAX_GREP_LOGICAL_LINE_BYTES: usize = 1024 * 1024;
 const MAX_IGNORE_LINE_BYTES: usize = 4096;
 const MAX_IGNORE_RULES: usize = 10_000;
@@ -134,6 +139,22 @@ impl Tool for Grep {
             .build()
             .map_err(|error| regex_input_error(literal, &error))?;
 
+        // A match on a logical line also matches the enclosing block if the
+        // regex has no anchors or look assertions. ASCII literals also survive
+        // lossy decoding unchanged.
+        let ascii_literal = !ignore_case
+            && expression.is_ascii()
+            && (literal
+                || !expression.contains(['^', '$', '\\', '.', '[', '(', '*', '+', '?', '{', '|']));
+        let block_matcher = (context == 0 && (literal || !expression.contains(['^', '$', '\\'])))
+            .then(|| {
+                regex::bytes::RegexBuilder::new(&expression)
+                    .case_insensitive(ignore_case)
+                    .build()
+                    .ok()
+            })
+            .flatten();
+
         let workdir = workdir_normalized(&ctx.workdir);
         let root = input
             .path
@@ -174,14 +195,17 @@ impl Tool for Grep {
         let recursive = explicit_file.is_none();
         let mut search = run_native_search(SearchRequest {
             permission: permission.clone(),
-            search_root: search_root.clone(),
+            search_root,
             explicit_file,
             ignore_base,
-            glob_base: search_root,
             glob: input.glob,
             matcher,
+            block_matcher,
+            ascii_literal,
             limit,
+            context,
             cancel: ctx.cancel.clone(),
+            runtime: Handle::current(),
         })
         .await?;
         check_cancel(ctx)?;
@@ -206,7 +230,7 @@ impl Tool for Grep {
         let warnings = search.warnings;
         let mut display_truncated = false;
 
-        for (path, (file, match_lines)) in search.matches {
+        for (path, file) in search.matches {
             check_cancel(ctx)?;
             if groups.len() >= MAX_DISPLAY_GROUPS || total_rows >= MAX_DISPLAY_ROWS {
                 display_truncated = true;
@@ -219,36 +243,13 @@ impl Tool for Grep {
             {
                 continue;
             }
-            // Reuse the authorized file handle so a changed path cannot
-            // substitute another file between scanning and rendering.
-            let Ok(file) = file.try_clone() else {
-                continue;
-            };
-            let mut file = tokio::fs::File::from_std(file);
-            let mut bytes = Vec::new();
-            if file.rewind().await.is_err() || file.read_to_end(&mut bytes).await.is_err() {
-                continue;
-            }
-            if is_binary(&path, &bytes[..bytes.len().min(4096)]) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let lines = split_logical_lines(&text);
-            let total_lines = lines.len();
-            let valid_match_lines: Vec<usize> = match_lines
-                .into_iter()
-                .filter(|line| *line > 0 && *line <= total_lines)
-                .collect();
-            if valid_match_lines.is_empty() {
-                continue;
-            }
-            let ranges = merged_ranges(&valid_match_lines, context, total_lines);
-            if ranges.is_empty() {
+            if file.first_omitted.is_some() {
+                display_truncated = true;
                 continue;
             }
 
             let display = display_path_for(&path, &workdir);
-            let formatted_body = format_standard_ranges(&lines, &ranges, &valid_match_lines);
+            let formatted_body = format_standard_rows(&file.rows, &file.matches);
             let group_text = format!("{display}:\n{formatted_body}\n---");
             let group_serialized = serialized_string_len(&group_text).saturating_sub(2);
             let group_separator = if output_parts.is_empty() { 0 } else { 2 };
@@ -277,7 +278,7 @@ impl Tool for Grep {
 
             let row_budget = MAX_DISPLAY_ROWS.saturating_sub(total_rows);
             let (rows, rows_truncated) =
-                display_rows(&lines, &ranges, &valid_match_lines, row_budget, &ctx.cancel)?;
+                display_rows(&file.rows, &file.matches, row_budget, &ctx.cancel)?;
             if rows_truncated {
                 display_truncated = true;
             }
@@ -354,42 +355,29 @@ impl Tool for Grep {
     }
 }
 
-fn split_logical_lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut lines: Vec<&str> = text
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    lines
-}
+/// Format matches and context, separating non-contiguous rows with `--`.
+fn format_standard_rows(rows: &[(usize, String)], matches: &[usize]) -> String {
+    use std::fmt::Write as _;
 
-/// Format standard (non-hashline) line-numbered grep output:
-/// `{line}:{text}` for matching lines and `{line}-{text}` for context lines,
-/// separated by `--` between non-contiguous ranges.
-fn format_standard_ranges(lines: &[&str], ranges: &[(usize, usize)], matches: &[usize]) -> String {
-    let mut out = Vec::new();
-    for (range_idx, &(start, end)) in ranges.iter().enumerate() {
-        if range_idx > 0 {
-            out.push("--".to_string());
-        }
-        for line_number in start..=end {
-            let Some(text) = lines.get(line_number.saturating_sub(1)) else {
-                continue;
-            };
-            let sep = if matches.binary_search(&line_number).is_ok() {
-                ':'
+    let mut out = String::new();
+    let mut previous = None;
+    for (line, text) in rows {
+        if let Some(previous) = previous {
+            out.push_str(if previous + 1 == *line {
+                "\n"
             } else {
-                '-'
-            };
-            out.push(format!("{line_number}{sep}{text}"));
+                "\n--\n"
+            });
         }
+        let sep = if matches.binary_search(line).is_ok() {
+            ':'
+        } else {
+            '-'
+        };
+        let _ = write!(out, "{line}{sep}{text}");
+        previous = Some(*line);
     }
-    out.join("\n")
+    out
 }
 
 fn reject_null_fields(input: &Value) -> Result<(), ToolError> {
@@ -488,27 +476,64 @@ struct SearchRequest {
     search_root: PathBuf,
     explicit_file: Option<PathBuf>,
     ignore_base: PathBuf,
-    glob_base: PathBuf,
     glob: Option<String>,
     matcher: Regex,
+    block_matcher: Option<regex::bytes::Regex>,
+    ascii_literal: bool,
     limit: usize,
+    context: usize,
     cancel: CancellationToken,
+    runtime: Handle,
 }
 
 impl SearchRequest {
     fn allows_file(&self, path: &Path) -> bool {
-        tokio::runtime::Handle::current().block_on(
+        self.runtime.block_on(
             self.permission
                 .is_resource_allowed(Action::Grep, &file_resource(path)),
         )
     }
+
+    fn check_cancel(&self) -> Result<(), SearchError> {
+        if self.cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        Ok(())
+    }
 }
 
+#[derive(Default)]
 struct SearchResult {
-    matches: BTreeMap<PathBuf, (Arc<File>, Vec<usize>)>,
+    matches: Vec<(PathBuf, FileMatches)>,
     total: usize,
     truncated: bool,
     warnings: Vec<String>,
+}
+
+impl SearchResult {
+    fn retain(&mut self, path: PathBuf, mut file: FileMatches, request: &SearchRequest) {
+        if file.oversized {
+            push_bounded_warning(
+                &mut self.warnings,
+                format!(
+                    "Skipping oversized logical line in {} (limit {} bytes)",
+                    display_path(&path),
+                    MAX_GREP_LOGICAL_LINE_BYTES
+                ),
+            );
+        }
+        let remaining = request.limit - self.total;
+        self.truncated = file.extra_match || file.matches.len() > remaining;
+        file.matches.truncate(remaining);
+        self.total += file.matches.len();
+        file.matches.retain(|line| *line <= file.display_lines);
+        if let Some(last) = file.matches.last() {
+            let end = last.saturating_add(request.context);
+            file.rows.retain(|(line, _)| *line <= end);
+            file.first_omitted = file.first_omitted.filter(|line| *line <= end);
+            self.matches.push((path, file));
+        }
+    }
 }
 
 enum SearchError {
@@ -517,8 +542,9 @@ enum SearchError {
     Worker(String),
 }
 
-async fn run_native_search(request: SearchRequest) -> Result<SearchResult, ToolError> {
+async fn run_native_search(mut request: SearchRequest) -> Result<SearchResult, ToolError> {
     let cancel = request.cancel.clone();
+    request.cancel = cancel.child_token();
     let worker = tokio::task::spawn_blocking(move || search_blocking(request));
     let joined = tokio::select! {
         result = worker => result.map_err(|error| SearchError::Worker(error.to_string())),
@@ -536,208 +562,451 @@ async fn run_native_search(request: SearchRequest) -> Result<SearchResult, ToolE
     }
 }
 
-fn retain_lexical_match(
-    result: &mut SearchResult,
-    path: &Path,
-    file: &Arc<File>,
-    line: usize,
-    limit: usize,
-) {
-    if result.total < limit {
-        result.total = result.total.saturating_add(1);
-        result
-            .matches
-            .entry(path.to_path_buf())
-            .or_insert_with(|| (file.clone(), Vec::new()))
-            .1
-            .push(line);
-        return;
-    }
-
-    result.truncated = true;
-    let Some((greatest_path, (_, greatest_lines))) = result.matches.last_key_value() else {
-        return;
-    };
-    let Some(&greatest_line) = greatest_lines.last() else {
-        return;
-    };
-    if (path, line) >= (greatest_path.as_path(), greatest_line) {
-        return;
-    }
-    let greatest_path = greatest_path.clone();
-    let remove_path = if let Some((_, lines)) = result.matches.get_mut(&greatest_path) {
-        lines.pop();
-        lines.is_empty()
-    } else {
-        false
-    };
-    if remove_path {
-        result.matches.remove(&greatest_path);
-    }
-    result
-        .matches
-        .entry(path.to_path_buf())
-        .or_insert_with(|| (file.clone(), Vec::new()))
-        .1
-        .push(line);
-}
-
 fn search_blocking(request: SearchRequest) -> Result<SearchResult, SearchError> {
-    if request.cancel.is_cancelled() {
-        return Err(SearchError::Cancelled);
-    }
-    let mut result = SearchResult {
-        matches: BTreeMap::new(),
-        total: 0,
-        truncated: false,
-        warnings: Vec::new(),
-    };
+    request.check_cancel()?;
+    let mut result = SearchResult::default();
     let mut rules = IgnoreRules::from_ancestor(
         &request.ignore_base,
         &request.search_root,
         &request,
         &mut result.warnings,
     )?;
+    let glob = request
+        .glob
+        .as_deref()
+        .map(|pattern| Glob::new(pattern, &request));
     if let Some(path) = request.explicit_file.as_ref() {
         rules.load_directory(&request.search_root, &request, &mut result.warnings)?;
-        if !(rules.matches_with_cancel(path, false, &request.cancel)?)
-            && glob_allows(request.glob.as_deref(), path, &request.glob_base)
+        if !rules.matches(path, false, &request)?
+            && glob
+                .as_ref()
+                .is_none_or(|glob| glob.allows(path, &request.search_root))
         {
-            scan_file(path, &request, &mut result)?;
+            let file = scan_file(
+                path,
+                &request,
+                &request.matcher,
+                request.block_matcher.as_ref(),
+            )?;
+            result.retain(path.clone(), file, &request);
         }
     } else {
-        visit_directory(&request.search_root, &mut rules, &request, &mut result)?;
+        thread::scope(|scope| {
+            let mut scans = ScanQueue::new(scope, &request);
+            let walked = visit_directory(
+                &request.search_root,
+                &mut rules,
+                glob.as_ref(),
+                &request,
+                &mut result,
+                &mut scans,
+            );
+            let completed = walked.and_then(|()| {
+                while scans.pending > 0 && !result.truncated {
+                    scans.retain_next(&request, &mut result)?;
+                }
+                Ok(())
+            });
+            // Cancel speculative reads before joining the workers. The caller's
+            // token is the parent and stays active for result rendering.
+            drop(scans);
+            request.cancel.cancel();
+            completed
+        })?;
     }
     Ok(result)
+}
+
+type ScannedFile = Result<(PathBuf, FileMatches), SearchError>;
+
+struct ScanWorker {
+    paths: SyncSender<PathBuf>,
+    files: Receiver<ScannedFile>,
+}
+
+struct ScanQueue {
+    workers: Vec<ScanWorker>,
+    next: usize,
+    pending: usize,
+}
+
+impl ScanQueue {
+    fn new<'scope, 'env>(
+        scope: &'scope thread::Scope<'scope, 'env>,
+        request: &'scope SearchRequest,
+    ) -> Self {
+        let count = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_SCAN_WORKERS);
+        let workers = (0..count)
+            .map(|_| {
+                let (paths, jobs) = sync_channel::<PathBuf>(SCAN_AHEAD_PER_WORKER);
+                let (results, files) = sync_channel(SCAN_AHEAD_PER_WORKER);
+                scope.spawn(move || {
+                    // Each regex clone has its own search cache.
+                    let matcher = request.matcher.clone();
+                    let block_matcher = request.block_matcher.clone();
+                    for path in jobs {
+                        if request.cancel.is_cancelled() {
+                            break;
+                        }
+                        let file = if request.allows_file(&path) {
+                            scan_file(&path, request, &matcher, block_matcher.as_ref())
+                        } else {
+                            Ok(FileMatches::default())
+                        };
+                        if results.send(file.map(|file| (path, file))).is_err() {
+                            break;
+                        }
+                    }
+                });
+                ScanWorker { paths, files }
+            })
+            .collect();
+        Self {
+            workers,
+            next: 0,
+            pending: 0,
+        }
+    }
+
+    fn submit(
+        &mut self,
+        path: PathBuf,
+        request: &SearchRequest,
+        result: &mut SearchResult,
+    ) -> Result<(), SearchError> {
+        if self.pending == self.workers.len() * SCAN_AHEAD_PER_WORKER {
+            self.retain_next(request, result)?;
+        }
+        if !result.truncated {
+            let worker = (self.next + self.pending) % self.workers.len();
+            self.workers[worker]
+                .paths
+                .send(path)
+                .map_err(|_| self.disconnected(request))?;
+            self.pending += 1;
+        }
+        Ok(())
+    }
+
+    fn retain_next(
+        &mut self,
+        request: &SearchRequest,
+        result: &mut SearchResult,
+    ) -> Result<(), SearchError> {
+        request.check_cancel()?;
+        let (path, file) = self.workers[self.next]
+            .files
+            .recv()
+            .map_err(|_| self.disconnected(request))??;
+        self.next = (self.next + 1) % self.workers.len();
+        self.pending -= 1;
+        result.retain(path, file, request);
+        Ok(())
+    }
+
+    fn disconnected(&self, request: &SearchRequest) -> SearchError {
+        if request.cancel.is_cancelled() {
+            SearchError::Cancelled
+        } else {
+            SearchError::Worker("scan channel disconnected".into())
+        }
+    }
 }
 
 fn visit_directory(
     directory: &Path,
     rules: &mut IgnoreRules,
+    glob: Option<&Glob>,
     request: &SearchRequest,
     result: &mut SearchResult,
+    scans: &mut ScanQueue,
 ) -> Result<(), SearchError> {
-    if request.cancel.is_cancelled() {
-        return Err(SearchError::Cancelled);
-    }
+    request.check_cancel()?;
     let inherited_rule_count = rules.rules.len();
     rules.load_directory(directory, request, &mut result.warnings)?;
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(_) => {
-            rules.rules.truncate(inherited_rule_count);
-            return Ok(());
+    let mut sorted = Vec::new();
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            request.check_cancel()?;
+            let name = entry.file_name();
+            if !name.as_encoded_bytes().starts_with(b".") {
+                sorted.push((name, entry));
+            }
         }
-    };
-    for entry in entries {
-        if request.cancel.is_cancelled() {
-            return Err(SearchError::Cancelled);
+    }
+    sorted.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (_, entry) in sorted {
+        request.check_cancel()?;
+        if result.truncated {
+            break;
         }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') || file_type.is_symlink() {
-            continue;
-        }
+        let path = entry.path();
         if file_type.is_dir() {
-            if rules.matches_with_cancel(&path, true, &request.cancel)? {
-                continue;
+            if !rules.matches(&path, true, request)? {
+                visit_directory(&path, rules, glob, request, result, scans)?;
             }
-            visit_directory(&path, rules, request, result)?;
         } else if file_type.is_file()
-            && !(rules.matches_with_cancel(&path, false, &request.cancel)?)
-            && glob_allows(request.glob.as_deref(), &path, &request.glob_base)
-            && request.allows_file(&path)
+            && !rules.matches(&path, false, request)?
+            && glob.is_none_or(|glob| glob.allows(&path, &request.search_root))
         {
-            scan_file(path.as_path(), request, result)?;
+            scans.submit(path, request, result)?;
         }
     }
     rules.rules.truncate(inherited_rule_count);
     Ok(())
 }
 
+#[derive(Default)]
+struct FileMatches {
+    matches: Vec<usize>,
+    rows: Vec<(usize, String)>,
+    first_omitted: Option<usize>,
+    display_lines: usize,
+    extra_match: bool,
+    oversized: bool,
+}
+
+impl FileMatches {
+    fn add_row(&mut self, line: usize, text: Option<String>, bytes: &mut usize) {
+        if self.first_omitted.is_some() {
+            return;
+        }
+        if let Some(text) = text
+            && *bytes + text.len() <= MAX_CODING_OUTPUT_BYTES
+        {
+            *bytes += text.len();
+            self.rows.push((line, text));
+        } else {
+            self.first_omitted = Some(line);
+        }
+    }
+}
+
+struct LineScan<'a> {
+    request: &'a SearchRequest,
+    matcher: &'a Regex,
+    file: FileMatches,
+    before: VecDeque<(usize, Option<String>)>,
+    // The matcher splits at lone CRs. Display retains embedded CRs in an
+    // LF-delimited row, as in the original tool.
+    partial_row: Option<Option<Vec<u8>>>,
+    line: usize,
+    row_bytes: usize,
+}
+
+impl LineScan<'_> {
+    fn visit(&mut self, bytes: Option<&[u8]>, end: LineEnd) {
+        self.line += 1;
+        self.file.oversized |= bytes.is_none();
+        let text = bytes.map(String::from_utf8_lossy);
+        if !self.file.extra_match
+            && text
+                .as_deref()
+                .is_some_and(|text| self.matcher.is_match(text))
+        {
+            if self.file.matches.len() < self.request.limit {
+                self.file.matches.push(self.line);
+                for (line, text) in self.before.drain(..) {
+                    if line + self.request.context >= self.line {
+                        self.file.add_row(line, text, &mut self.row_bytes);
+                    }
+                }
+            } else {
+                self.file.extra_match = true;
+            }
+        }
+
+        if end == LineEnd::Cr || self.partial_row.is_some() {
+            let partial = self.partial_row.get_or_insert_with(|| Some(Vec::new()));
+            *partial = partial.take().and_then(|mut row| {
+                let bytes = bytes?;
+                let cr = usize::from(end == LineEnd::Cr);
+                if row.len() + bytes.len() + cr > MAX_CODING_OUTPUT_BYTES {
+                    return None;
+                }
+                row.extend_from_slice(bytes);
+                if cr != 0 {
+                    row.push(b'\r');
+                }
+                Some(row)
+            });
+            if end == LineEnd::Cr {
+                return;
+            }
+            self.finish_partial(end == LineEnd::Eof);
+        } else {
+            self.display_line(text);
+        }
+    }
+
+    fn finish_partial(&mut self, eof: bool) {
+        if let Some(row) = self.partial_row.take() {
+            self.display_line(row.as_deref().map(|row| {
+                let row = if eof {
+                    row.strip_suffix(b"\r").unwrap_or(row)
+                } else {
+                    row
+                };
+                String::from_utf8_lossy(row)
+            }));
+        }
+    }
+
+    fn display_line(&mut self, text: Option<Cow<'_, str>>) {
+        self.file.display_lines += 1;
+        let line = self.file.display_lines;
+        let context = self.request.context;
+        let matches = &self.file.matches;
+        let include = if line == self.line {
+            matches.last().is_some_and(|last| line <= last + context)
+        } else {
+            // A lone CR can leave display behind the logical match cursor.
+            let index = matches.partition_point(|matched| matched + context < line);
+            matches
+                .get(index)
+                .is_some_and(|matched| *matched <= line + context)
+        };
+        let text = || {
+            text.filter(|text| text.len() <= MAX_CODING_OUTPUT_BYTES)
+                .map(Cow::into_owned)
+        };
+        if include {
+            self.file.add_row(line, text(), &mut self.row_bytes);
+        } else if !self.file.extra_match && line + context > self.line {
+            if self.before.len() == context {
+                self.before.pop_front();
+            }
+            self.before.push_back((line, text()));
+        }
+    }
+
+    fn display_complete(&self) -> bool {
+        self.file.extra_match
+            && self
+                .file
+                .matches
+                .last()
+                .is_some_and(|last| self.file.display_lines >= last + self.request.context)
+    }
+}
+
 fn scan_file(
     path: &Path,
     request: &SearchRequest,
-    result: &mut SearchResult,
-) -> Result<(), SearchError> {
-    if request.cancel.is_cancelled() {
-        return Err(SearchError::Cancelled);
-    }
-    let Ok(mut file) = File::open(path) else {
-        return Ok(());
+    matcher: &Regex,
+    block_matcher: Option<&regex::bytes::Regex>,
+) -> Result<FileMatches, SearchError> {
+    request.check_cancel()?;
+    let mut scan = LineScan {
+        request,
+        matcher,
+        file: FileMatches::default(),
+        before: VecDeque::new(),
+        partial_row: None,
+        line: 0,
+        row_bytes: 0,
     };
-    let mut sample = [0_u8; 4096];
-    let Ok(sample_len) = file.read(&mut sample) else {
-        return Ok(());
+    if binary_extension(path) {
+        return Ok(scan.file);
+    }
+    let Ok(file) = File::open(path) else {
+        return Ok(scan.file);
     };
-    if request.cancel.is_cancelled() {
-        return Err(SearchError::Cancelled);
+    let mut reader = BufReader::with_capacity(SCAN_BUFFER_BYTES, file);
+    let Ok(sample) = reader.fill_buf() else {
+        return Ok(scan.file);
+    };
+    if is_binary(&sample[..sample.len().min(4096)]) {
+        return Ok(scan.file);
     }
-    if is_binary(path, &sample[..sample_len]) {
-        return Ok(());
-    }
-    if file.rewind().is_err() {
-        return Ok(());
-    }
-    let file = Arc::new(file);
-    let mut reader = BufReader::new(file.as_ref());
+
     let mut line = Vec::new();
-    let mut line_number = 0usize;
-    let mut oversized_warning_emitted = false;
     loop {
-        let line_kind = match read_bounded_line(
-            &mut reader,
-            &mut line,
-            MAX_GREP_LOGICAL_LINE_BYTES,
-            &request.cancel,
-        ) {
-            Ok(line) => line,
-            Err(SearchError::Cancelled) => return Err(SearchError::Cancelled),
-            Err(SearchError::Io) => return Ok(()),
-            Err(error) => return Err(error),
+        request.check_cancel()?;
+        let Ok(buffer) = reader.fill_buf() else {
+            break;
         };
-        match line_kind {
-            StreamLine::Eof => break,
-            StreamLine::Oversized => {
-                line_number = line_number.saturating_add(1);
-                if !oversized_warning_emitted {
-                    push_bounded_warning(
-                        &mut result.warnings,
-                        format!(
-                            "Skipping oversized logical line in {} (limit {} bytes)",
-                            display_path(path),
-                            MAX_GREP_LOGICAL_LINE_BYTES
-                        ),
-                    );
-                    oversized_warning_emitted = true;
+        if buffer.is_empty() {
+            break;
+        }
+        // A CR at the end of a fill needs lookahead to consume a possible LF.
+        let safe = buffer.strip_suffix(b"\r").unwrap_or(buffer);
+        if let Some(end) = safe.iter().rposition(|byte| matches!(*byte, b'\n' | b'\r')) {
+            let block = &buffer[..=end];
+            if !scan.display_complete() {
+                let fast_negative = scan.line == scan.file.display_lines
+                    && block_matcher.is_some_and(|matcher| {
+                        (request.ascii_literal || std::str::from_utf8(block).is_ok())
+                            && !matcher.is_match(block)
+                    })
+                    && (!block.contains(&b'\r')
+                        || (block.last() != Some(&b'\r')
+                            && !block
+                                .windows(2)
+                                .any(|pair| pair[0] == b'\r' && pair[1] != b'\n')));
+                if fast_negative {
+                    let lines = block.iter().filter(|&&byte| byte == b'\n').count();
+                    scan.line += lines;
+                    scan.file.display_lines += lines;
+                } else {
+                    let mut remaining = block;
+                    while let Some(index) = remaining
+                        .iter()
+                        .position(|byte| matches!(*byte, b'\n' | b'\r'))
+                    {
+                        let crlf = remaining[index..].starts_with(b"\r\n");
+                        let end = if remaining[index] == b'\n' || crlf {
+                            LineEnd::Lf
+                        } else {
+                            LineEnd::Cr
+                        };
+                        scan.visit(Some(&remaining[..index]), end);
+                        remaining = &remaining[index + 1 + usize::from(crlf)..];
+                        if scan.display_complete() {
+                            break;
+                        }
+                    }
                 }
             }
-            StreamLine::Retained => {
-                line_number = line_number.saturating_add(1);
-                let text = String::from_utf8_lossy(&line);
-                let matched = request.matcher.is_match(&text);
-                if request.cancel.is_cancelled() {
-                    return Err(SearchError::Cancelled);
+            reader.consume(end + 1);
+        } else {
+            match read_bounded_line(
+                &mut reader,
+                &mut line,
+                MAX_GREP_LOGICAL_LINE_BYTES,
+                &request.cancel,
+            ) {
+                Ok(StreamLine::Retained(end)) if !scan.display_complete() => {
+                    scan.visit(Some(&line), end)
                 }
-                if matched {
-                    retain_lexical_match(result, path, &file, line_number, request.limit);
-                }
+                Ok(StreamLine::Retained(_)) => {}
+                Ok(StreamLine::Oversized(end)) if !scan.display_complete() => scan.visit(None, end),
+                Ok(StreamLine::Oversized(_)) => scan.file.oversized = true,
+                Ok(StreamLine::Eof) | Err(SearchError::Io) => break,
+                Err(error) => return Err(error),
             }
         }
     }
-    Ok(())
+    scan.finish_partial(true);
+    Ok(scan.file)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    Lf,
+    Cr,
+    Eof,
 }
 
 enum StreamLine {
     Eof,
-    Retained,
-    Oversized,
+    Retained(LineEnd),
+    Oversized(LineEnd),
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -759,9 +1028,9 @@ fn read_bounded_line<R: BufRead>(
                 return Ok(StreamLine::Eof);
             }
             return Ok(if oversized {
-                StreamLine::Oversized
+                StreamLine::Oversized(LineEnd::Eof)
             } else {
-                StreamLine::Retained
+                StreamLine::Retained(LineEnd::Eof)
             });
         }
 
@@ -788,6 +1057,7 @@ fn read_bounded_line<R: BufRead>(
         };
         let delimiter_is_cr = buffer[delimiter] == b'\r';
         reader.consume(delimiter + 1);
+        let mut end = LineEnd::Lf;
         if delimiter_is_cr {
             if cancel.is_cancelled() {
                 return Err(SearchError::Cancelled);
@@ -795,61 +1065,34 @@ fn read_bounded_line<R: BufRead>(
             let next = reader.fill_buf().map_err(|_| SearchError::Io)?;
             if next.first() == Some(&b'\n') {
                 reader.consume(1);
+            } else {
+                end = LineEnd::Cr;
             }
         }
         return Ok(if oversized {
-            StreamLine::Oversized
+            StreamLine::Oversized(end)
         } else {
-            StreamLine::Retained
+            StreamLine::Retained(end)
         });
     }
 }
 
-fn is_binary(path: &Path, bytes: &[u8]) -> bool {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if matches!(
-        extension.as_str(),
-        "zip"
-            | "tar"
-            | "gz"
-            | "exe"
-            | "dll"
-            | "so"
-            | "class"
-            | "jar"
-            | "war"
-            | "7z"
-            | "doc"
-            | "docx"
-            | "xls"
-            | "xlsx"
-            | "ppt"
-            | "pptx"
-            | "odt"
-            | "ods"
-            | "odp"
-            | "bin"
-            | "dat"
-            | "obj"
-            | "o"
-            | "a"
-            | "lib"
-            | "wasm"
-            | "pyc"
-            | "pyo"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "pdf"
-    ) {
-        return true;
-    }
+fn binary_extension(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "zip", "tar", "gz", "exe", "dll", "so", "class", "jar", "war", "7z", "doc", "docx", "xls",
+        "xlsx", "ppt", "pptx", "odt", "ods", "odp", "bin", "dat", "obj", "o", "a", "lib", "wasm",
+        "pyc", "pyo", "png", "jpg", "jpeg", "gif", "webp", "pdf",
+    ];
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
@@ -863,85 +1106,73 @@ fn is_binary(path: &Path, bytes: &[u8]) -> bool {
     non_printable.saturating_mul(10) > bytes.len().saturating_mul(3)
 }
 
-fn glob_allows(pattern: Option<&str>, path: &Path, base: &Path) -> bool {
-    let Some(pattern) = pattern else {
-        return true;
-    };
-    let pattern = pattern.replace('\\', "/");
-    let excluded = pattern.strip_prefix('!');
-    let pattern = excluded.unwrap_or(&pattern);
-    let relative = path
-        .strip_prefix(base)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let directory_pattern = pattern.trim_end_matches('/');
-    let directory_literal = !directory_pattern.is_empty()
-        && !directory_pattern
-            .chars()
-            .any(|character| matches!(character, '*' | '?' | '['))
-        && base.join(directory_pattern).is_dir();
-    let pattern = if directory_literal {
-        format!("{directory_pattern}/**")
-    } else {
-        pattern.to_string()
-    };
-    let candidate = if pattern.contains('/') {
-        relative.as_str()
-    } else {
-        relative.rsplit('/').next().unwrap_or(relative.as_str())
-    };
-    let matched = wildcard_match(&pattern, candidate);
-    if excluded.is_some() {
-        !matched
-    } else {
-        matched
+struct Glob {
+    pattern: Wildcard,
+    excluded: bool,
+    basename: bool,
+}
+
+impl Glob {
+    fn new(pattern: &str, request: &SearchRequest) -> Self {
+        let pattern = pattern.replace('\\', "/");
+        let exclude = pattern.strip_prefix('!');
+        let mut glob = exclude.unwrap_or(&pattern).to_owned();
+        let directory = glob.trim_end_matches('/');
+        if !directory.is_empty()
+            && !directory.contains(['*', '?', '['])
+            && request.search_root.join(directory).is_dir()
+        {
+            glob = format!("{directory}/**");
+        }
+        Self {
+            basename: !glob.contains('/'),
+            pattern: Wildcard::new(glob, true),
+            excluded: exclude.is_some(),
+        }
+    }
+
+    fn allows(&self, path: &Path, base: &Path) -> bool {
+        let relative = normalized_relative(path, base);
+        let candidate = if self.basename {
+            basename(&relative)
+        } else {
+            &relative
+        };
+        self.pattern.matches(candidate) != self.excluded
     }
 }
 
-fn merged_ranges(lines: &[usize], context: usize, total_lines: usize) -> Vec<(usize, usize)> {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for &line in lines {
-        let start = line.saturating_sub(context).max(1);
-        let end = line.saturating_add(context).min(total_lines);
-        if let Some(last) = ranges.last_mut()
-            && start <= last.1.saturating_add(1)
-        {
-            last.1 = last.1.max(end);
-        } else {
-            ranges.push((start, end));
-        }
+fn normalized_relative<'a>(path: &'a Path, base: &Path) -> Cow<'a, str> {
+    let text = path.strip_prefix(base).unwrap_or(path).to_string_lossy();
+    if text.contains('\\') {
+        Cow::Owned(text.replace('\\', "/"))
+    } else {
+        text
     }
-    ranges
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn display_rows(
-    lines: &[&str],
-    ranges: &[(usize, usize)],
+    lines: &[(usize, String)],
     matches: &[usize],
     max_rows: usize,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Value>, bool), ToolError> {
     let mut rows = Vec::new();
-    for &(start, end) in ranges {
-        for line_number in start..=end {
-            if cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            let Some(text) = lines.get(line_number.saturating_sub(1)) else {
-                continue;
-            };
-            if rows.len() >= max_rows {
-                return Ok((rows, true));
-            }
-            rows.push(json!({
-                "line": line_number,
-                "text": text,
-                "isMatch": matches.binary_search(&line_number).is_ok(),
-            }));
+    for (line, text) in lines.iter().take(max_rows) {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
         }
+        rows.push(json!({
+            "line": line,
+            "text": text,
+            "isMatch": matches.binary_search(line).is_ok(),
+        }));
     }
-    Ok((rows, false))
+    Ok((rows, lines.len() > max_rows))
 }
 
 fn display_path_for(path: &Path, workdir: &Path) -> String {
@@ -978,16 +1209,15 @@ fn push_bounded_warning(warnings: &mut Vec<String>, warning: String) {
     }
 }
 
-#[derive(Clone)]
 struct IgnoreRule {
-    base: PathBuf,
-    pattern: String,
+    relative_start: usize,
+    pattern: Wildcard,
     directory: bool,
     negated: bool,
-    anchored: bool,
+    path_pattern: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct IgnoreRules {
     rules: Vec<IgnoreRule>,
 }
@@ -1027,12 +1257,16 @@ impl IgnoreRules {
         warnings: &mut Vec<String>,
     ) -> Result<(), SearchError> {
         let cancel = &request.cancel;
+        let relative = normalized_relative(directory, &request.ignore_base);
+        let relative_start = relative.len() + usize::from(!relative.is_empty());
         for name in [".gitignore", ".ignore"] {
             if cancel.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
             let path = directory.join(name);
-            if !request.allows_file(&path) {
+            // Probe the entry without following symlinks. Only authorized
+            // ignore sources may be opened or read.
+            if fs::symlink_metadata(&path).is_err() || !request.allows_file(&path) {
                 continue;
             }
             let Ok(file) = File::open(&path) else {
@@ -1062,7 +1296,7 @@ impl IgnoreRules {
                 };
                 match line_kind {
                     StreamLine::Eof => break,
-                    StreamLine::Oversized => {
+                    StreamLine::Oversized(_) => {
                         push_bounded_warning(
                             warnings,
                             format!(
@@ -1074,12 +1308,12 @@ impl IgnoreRules {
                         skip_source = true;
                         break;
                     }
-                    StreamLine::Retained => {
+                    StreamLine::Retained(_) => {
                         let Ok(line) = std::str::from_utf8(&line_bytes) else {
                             skip_source = true;
                             break;
                         };
-                        if let Some(rule) = parse_ignore_rule(line, directory) {
+                        if let Some(rule) = parse_ignore_rule(line, relative_start) {
                             if parsed.len() >= MAX_IGNORE_RULES {
                                 push_bounded_warning(
                                     warnings,
@@ -1115,62 +1349,59 @@ impl IgnoreRules {
         Ok(())
     }
 
-    fn matches_with_cancel(
+    fn matches(
         &self,
         path: &Path,
         is_directory: bool,
-        cancel: &CancellationToken,
+        request: &SearchRequest,
     ) -> Result<bool, SearchError> {
-        let mut ignored = false;
-        for rule in &self.rules {
-            if cancel.is_cancelled() {
-                return Err(SearchError::Cancelled);
-            }
-            if rule.matches(path, is_directory) {
-                ignored = !rule.negated;
+        if self.rules.is_empty() {
+            return Ok(false);
+        }
+        let relative = normalized_relative(path, &request.ignore_base);
+        for batch in self.rules.rchunks(32) {
+            request.check_cancel()?;
+            if let Some(rule) = batch
+                .iter()
+                .rev()
+                .find(|rule| rule.matches(&relative[rule.relative_start..], is_directory))
+            {
+                return Ok(!rule.negated);
             }
         }
-        Ok(ignored)
+        Ok(false)
     }
 }
 
 impl IgnoreRule {
-    fn matches(&self, path: &Path, is_directory: bool) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.base) else {
-            return false;
-        };
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        if relative.is_empty() {
-            return false;
-        }
-        let pattern = self.pattern.trim_end_matches('/');
+    fn matches(&self, relative: &str, is_directory: bool) -> bool {
         if self.directory {
-            let components = relative.split('/').collect::<Vec<_>>();
-            let end = if is_directory {
-                components.len()
+            let directories = if is_directory {
+                relative
+            } else if let Some((parent, _)) = relative.rsplit_once('/') {
+                parent
             } else {
-                components.len().saturating_sub(1)
+                return false;
             };
-            if self.anchored || pattern.contains('/') {
-                return (1..=end)
-                    .any(|index| wildcard_match(pattern, &components[..index].join("/")));
+            if self.path_pattern {
+                return self.pattern.matches(directories)
+                    || directories
+                        .match_indices('/')
+                        .any(|(end, _)| self.pattern.matches(&directories[..end]));
             }
-            return components[..end]
-                .iter()
-                .any(|component| wildcard_match(pattern, component));
+            return directories
+                .split('/')
+                .any(|name| self.pattern.matches(name));
         }
-        if self.anchored || pattern.contains('/') {
-            wildcard_match(pattern, &relative)
-        } else {
+        self.pattern.matches(if self.path_pattern {
             relative
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| wildcard_match(pattern, name))
-        }
+        } else {
+            basename(relative)
+        })
     }
 }
 
-fn parse_ignore_rule(line: &str, base: &Path) -> Option<IgnoreRule> {
+fn parse_ignore_rule(line: &str, relative_start: usize) -> Option<IgnoreRule> {
     let line = trim_ignore_whitespace(line);
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -1180,21 +1411,13 @@ fn parse_ignore_rule(line: &str, base: &Path) -> Option<IgnoreRule> {
     } else {
         (false, line)
     };
-    if line.is_empty() {
-        return None;
-    }
-    let anchored = line.starts_with('/');
-    let directory = line.ends_with('/');
-    let pattern = line
-        .trim_start_matches('/')
-        .trim_end_matches('/')
-        .to_string();
-    (!pattern.is_empty()).then_some(IgnoreRule {
-        base: base.to_path_buf(),
-        pattern,
-        directory,
+    let pattern = line.trim_matches('/');
+    (!pattern.is_empty()).then(|| IgnoreRule {
+        relative_start,
+        directory: line.ends_with('/'),
         negated,
-        anchored,
+        path_pattern: line.starts_with('/') || pattern.contains('/'),
+        pattern: Wildcard::new(pattern.to_owned(), false),
     })
 }
 
@@ -1216,83 +1439,144 @@ fn trim_ignore_whitespace(line: &str) -> &str {
     &line[..end]
 }
 
-fn wildcard_match(pattern: &str, value: &str) -> bool {
-    let pattern = pattern.as_bytes();
-    let value = value.as_bytes();
-    let mut states = vec![false; value.len().saturating_add(1)];
-    let mut next = vec![false; value.len().saturating_add(1)];
-    states[0] = true;
-    let mut pattern_index = 0usize;
+struct Wildcard {
+    pattern: String,
+    prefix_len: usize,
+    basename: bool,
+    suffix_only: bool,
+    compiled: Option<Vec<WildcardStep>>,
+}
 
-    while pattern_index < pattern.len() {
-        next.fill(false);
-        if pattern.get(pattern_index..pattern_index.saturating_add(3)) == Some(b"**/") {
-            let mut reachable = false;
-            for value_index in 0..=value.len() {
-                reachable |= states[value_index];
-                next[value_index] |= states[value_index];
-                if reachable && value.get(value_index) == Some(&b'/') {
-                    next[value_index + 1] = true;
-                }
-            }
-            pattern_index = pattern_index.saturating_add(3);
-        } else if pattern.get(pattern_index..pattern_index.saturating_add(2)) == Some(b"**") {
-            let mut reachable = false;
-            for value_index in 0..=value.len() {
-                reachable |= states[value_index];
-                next[value_index] = reachable;
-            }
-            pattern_index = pattern_index.saturating_add(2);
-        } else if pattern[pattern_index] == b'*' {
-            let mut reachable = false;
-            for value_index in 0..=value.len() {
-                reachable |= states[value_index];
-                next[value_index] = reachable;
-                if value.get(value_index) == Some(&b'/') {
-                    reachable = false;
-                }
-            }
-            pattern_index = pattern_index.saturating_add(1);
-        } else if let Some(literal) = escaped_literal(pattern, pattern_index) {
-            for value_index in 0..value.len() {
-                if states[value_index] && value[value_index] == literal {
-                    next[value_index + 1] = true;
-                }
-            }
-            pattern_index = pattern_index.saturating_add(2);
-        } else if pattern[pattern_index] == b'?' {
-            for value_index in 0..value.len() {
-                if states[value_index] && value[value_index] != b'/' {
-                    next[value_index + 1] = true;
-                }
-            }
-            pattern_index = pattern_index.saturating_add(1);
-        } else if let Some((_, next_pattern_index)) =
-            bracket_class_matches(pattern, pattern_index, 0)
-        {
-            for value_index in 0..value.len() {
-                if !states[value_index] || value[value_index] == b'/' {
-                    continue;
-                }
-                if bracket_class_matches(pattern, pattern_index, value[value_index])
-                    .is_some_and(|(matched, _)| matched)
-                {
-                    next[value_index + 1] = true;
-                }
-            }
-            pattern_index = next_pattern_index;
+impl Wildcard {
+    fn new(mut pattern: String, compile: bool) -> Self {
+        let basename = pattern
+            .strip_prefix("**/")
+            .is_some_and(|rest| !rest.contains(['/', '\\', '[']) && !rest.contains("**"));
+        if basename {
+            pattern.drain(..3);
+        }
+        let prefix_len = pattern.find(['*', '?', '[', '\\']).unwrap_or(pattern.len());
+        let suffix_only = pattern
+            .strip_prefix('*')
+            .is_some_and(|rest| !rest.contains(['*', '?', '[', '\\', '/']));
+        let compiled = (compile && prefix_len < pattern.len() && !suffix_only)
+            .then(|| wildcard_steps(&pattern.as_bytes()[prefix_len..]).collect());
+        Self {
+            pattern,
+            prefix_len,
+            basename,
+            suffix_only,
+            compiled,
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        let value = if self.basename {
+            basename(value)
         } else {
-            let literal = pattern[pattern_index];
-            for value_index in 0..value.len() {
-                if states[value_index] && value[value_index] == literal {
-                    next[value_index + 1] = true;
+            value
+        };
+        if self.suffix_only {
+            return !value.contains('/') && value.ends_with(&self.pattern[1..]);
+        }
+        let Some(suffix) = value.strip_prefix(&self.pattern[..self.prefix_len]) else {
+            return false;
+        };
+        let pattern = &self.pattern.as_bytes()[self.prefix_len..];
+        if pattern.is_empty() {
+            return suffix.is_empty();
+        }
+        if let Some(steps) = &self.compiled {
+            wildcard_match(pattern, suffix.as_bytes(), steps.iter().copied())
+        } else {
+            wildcard_match(pattern, suffix.as_bytes(), wildcard_steps(pattern))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WildcardStep {
+    Directories,
+    Path,
+    Component,
+    Byte,
+    Literal(u8),
+    Class(usize),
+}
+
+fn wildcard_steps(pattern: &[u8]) -> impl Iterator<Item = WildcardStep> + '_ {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let rest = pattern.get(index..)?;
+        let &first = rest.first()?;
+        let (step, size) = if rest.starts_with(b"**/") {
+            (WildcardStep::Directories, 3)
+        } else if rest.starts_with(b"**") {
+            (WildcardStep::Path, 2)
+        } else if first == b'*' {
+            (WildcardStep::Component, 1)
+        } else if let Some(literal) = escaped_literal(pattern, index) {
+            (WildcardStep::Literal(literal), 2)
+        } else if first == b'?' {
+            (WildcardStep::Byte, 1)
+        } else if let Some((_, end)) = bracket_class_matches(pattern, index, 0) {
+            (WildcardStep::Class(index), end - index)
+        } else {
+            (WildcardStep::Literal(first), 1)
+        };
+        index += size;
+        Some(step)
+    })
+}
+
+fn wildcard_match(pattern: &[u8], value: &[u8], steps: impl Iterator<Item = WildcardStep>) -> bool {
+    let mut states = vec![false; value.len() + 1];
+    let mut next = vec![false; value.len() + 1];
+    states[0] = true;
+    for step in steps {
+        next.fill(false);
+        match step {
+            WildcardStep::Directories => {
+                let mut reachable = false;
+                for index in 0..=value.len() {
+                    reachable |= states[index];
+                    next[index] |= states[index];
+                    if reachable && value.get(index) == Some(&b'/') {
+                        next[index + 1] = true;
+                    }
                 }
             }
-            pattern_index = pattern_index.saturating_add(1);
+            WildcardStep::Path | WildcardStep::Component => {
+                let mut reachable = false;
+                for index in 0..=value.len() {
+                    reachable |= states[index];
+                    next[index] = reachable;
+                    if matches!(step, WildcardStep::Component) && value.get(index) == Some(&b'/') {
+                        reachable = false;
+                    }
+                }
+            }
+            WildcardStep::Byte => {
+                for (index, &byte) in value.iter().enumerate() {
+                    next[index + 1] = states[index] && byte != b'/';
+                }
+            }
+            WildcardStep::Literal(literal) => {
+                for (index, &byte) in value.iter().enumerate() {
+                    next[index + 1] = states[index] && byte == literal;
+                }
+            }
+            WildcardStep::Class(start) => {
+                for (index, &byte) in value.iter().enumerate() {
+                    if states[index] && byte != b'/' {
+                        next[index + 1] = bracket_class_matches(pattern, start, byte)
+                            .is_some_and(|(matched, _)| matched);
+                    }
+                }
+            }
         }
         std::mem::swap(&mut states, &mut next);
     }
-
     states[value.len()]
 }
 
