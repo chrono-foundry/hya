@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -72,7 +72,6 @@ impl RetryConfig {
 
 /// HTTP transport, credentials and pre-stream request policy.
 struct RouteCore {
-    client: reqwest::Client,
     protocol: Arc<dyn Protocol>,
     credential: Option<RouteCredential>,
     session_headers: bool,
@@ -200,23 +199,12 @@ impl HttpProvider {
         credential: Option<RouteCredential>,
         models: impl IntoIterator<Item = String>,
     ) -> Result<Self, ProviderError> {
-        // Security: never follow redirects (reqwest keeps `x-api-key` across a
-        // cross-origin 3xx). Connect-timeout only — a blanket read/total timeout
-        // would abort long streaming completions. Liveness comes from the much
-        // narrower RESPONSE_HEADER_TIMEOUT (per attempt) and STREAM_IDLE_TIMEOUT
-        // (between SSE frames) instead.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| ProviderError::Http(e.to_string()))?;
         let base = base_url.trim_end_matches('/');
         let prompt_caching = protocol.supports_prompt_cache();
         Ok(Self {
             id: id.into(),
             protocol: Arc::clone(&protocol),
             core: RouteCore {
-                client,
                 protocol,
                 credential: credential.filter(|credential| !credential.token().is_empty()),
                 session_headers: true,
@@ -543,9 +531,22 @@ impl RouteCore {
             // rotates storage before this response is handled.
             let (headers, attempted_credential) =
                 self.request_headers(extra_headers, model).await?;
+            static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+            let client = CLIENT
+                .get_or_init(|| {
+                    // Redirects can leak custom auth headers. A connect-only timeout
+                    // allows long SSE streams to use their own idle timeout.
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(Duration::from_secs(10))
+                        .build()
+                        .map_err(|error| error.to_string())
+                })
+                .as_ref()
+                .map_err(|error| ProviderError::Http(error.clone()))?;
             let result = timeout(
                 self.response_header_timeout,
-                self.client.post(url).headers(headers).json(body).send(),
+                client.post(url).headers(headers).json(body).send(),
             )
             .await;
             let error = match result {
