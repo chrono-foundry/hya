@@ -1,21 +1,27 @@
 //! Linux orders a private marker on the same inotify instance as the root.
-//! Callback work is bounded by distinct dirty names, even with idle readers.
+//! The runtime drains the native queue at checkpoints and bounds the journal by dirty names.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use hya_proto::SessionId;
 use hya_proto::event::FileStamp;
 use hya_store::DatabasePaths;
-use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 const MAX_DIRTY: usize = 8192;
 const MAX_READERS: usize = 256;
+const SELF_EVENTS: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+const TOPOLOGY_EVENTS: u32 =
+    libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+const DIRECTORY_EVENTS: u32 =
+    TOPOLOGY_EVENTS | SELF_EVENTS | libc::IN_ATTRIB | libc::IN_MODIFY | libc::IN_ONLYDIR;
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -25,8 +31,6 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Journal {
     rev: u64,
     floor: u64,
-    broken: bool,
-    topology: BTreeSet<PathBuf>,
     paths: BTreeMap<PathBuf, u64>,
     readers: HashMap<SessionId, Reader>,
 }
@@ -39,11 +43,14 @@ struct Reader {
 }
 
 pub(super) struct Monitor {
-    watcher: RecommendedWatcher,
-    directories: BTreeSet<PathBuf>,
+    inotify: fs::File,
+    root: fs::File,
+    directories: BTreeMap<PathBuf, i32>,
+    names: HashMap<i32, PathBuf>,
     marker: fs::File,
-    receipts: mpsc::Receiver<()>,
+    marker_watch: i32,
     root_id: (u64, u64),
+    initial_files: Option<Vec<FileStamp>>,
     journal: Arc<Mutex<Journal>>,
 }
 
@@ -88,6 +95,7 @@ pub(super) struct Snapshot {
     // None requires re-enumerating the scope, including surviving equal-stamp files.
     pub paths: Option<BTreeMap<PathBuf, u64>>,
     pub own: HashMap<String, (u64, FileStamp)>,
+    pub initial_files: Option<Vec<FileStamp>>,
 }
 
 pub(super) struct Filter {
@@ -127,142 +135,153 @@ impl Filter {
 
     pub fn contains(&self, path: &Path) -> bool {
         path.strip_prefix(&self.root).is_ok_and(|rel| {
-            !rel.components().any(|c| c.as_os_str() == ".git")
-                && !rel.starts_with(".hya/tool-output")
+            !rel.components().any(|c| {
+                [".git", "target", "node_modules", ".venv", ".dev"]
+                    .iter()
+                    .any(|name| c.as_os_str() == *name)
+            }) && !rel.starts_with(".hya/tool-output")
                 && !rel.starts_with(".hya/local")
         }) && !self.excluded.iter().any(|p| p == path)
     }
 }
 
-impl Monitor {
-    pub fn new(root: &Path, filter: Arc<Filter>) -> io::Result<Self> {
-        let meta = fs::metadata(root)?;
-        if !meta.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        // Watch an anonymous inode. A one-byte positional write orders the
-        // query behind earlier inotify events and leaves no files on a crash.
-        let marker = tempfile::tempfile()?;
-        let marker_path = PathBuf::from(format!("/proc/self/fd/{}", marker.as_raw_fd()));
-        let watched_marker = marker_path.clone();
-        let (tx, receipts) = mpsc::sync_channel(1);
-        let journal = Arc::new(Mutex::new(Journal::default()));
-        let state = journal.clone();
-        let watched = root.to_owned();
-        let event_filter = filter.clone();
-        let mut watcher = RecommendedWatcher::new(
-            move |ev: notify::Result<Event>| {
-                let mut j = lock(&state);
-                let Ok(event) = ev else {
-                    j.broken = true;
-                    return;
-                };
-                if event.need_rescan() {
-                    j.broken = true;
-                }
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                for p in event.paths {
-                    if p == watched_marker
-                        && matches!(
-                            event.kind,
-                            EventKind::Modify(notify::event::ModifyKind::Data(_))
-                        )
-                    {
-                        let _ = tx.try_send(());
-                    } else if p == watched {
-                        if matches!(
-                            event.kind,
-                            EventKind::Remove(_)
-                                | EventKind::Modify(notify::event::ModifyKind::Name(_))
-                        ) {
-                            j.broken = true;
-                        }
-                    } else if event_filter.contains(&p) {
-                        if matches!(
-                            event.kind,
-                            EventKind::Create(notify::event::CreateKind::Folder)
-                                | EventKind::Remove(notify::event::RemoveKind::Folder)
-                                | EventKind::Modify(notify::event::ModifyKind::Name(_))
-                        ) {
-                            if j.topology.len() < MAX_DIRTY {
-                                j.topology.insert(p.clone());
-                            } else {
-                                j.broken = true;
-                            }
-                        }
-                        j.rev += 1;
-                        let rev = j.rev;
-                        if j.paths.len() >= MAX_DIRTY && !j.paths.contains_key(&p) {
-                            j.paths.clear();
-                            j.floor = rev;
-                        }
-                        j.paths.insert(p, rev);
-                    }
-                }
-            },
-            Config::default().with_follow_symlinks(false),
+fn fd_path(file: &fs::File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn open_directory(parent: Option<&fs::File>, name: &OsStr) -> io::Result<Option<fs::File>> {
+    let parent = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: name is NUL-terminated and any non-AT_FDCWD descriptor is borrowed.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
-        .map_err(io::Error::other)?;
-        watcher
-            .watch(&marker_path, RecursiveMode::NonRecursive)
-            .map_err(io::Error::other)?;
+    };
+    if fd >= 0 {
+        // SAFETY: fd is uniquely owned following a successful open.
+        return Ok(Some(unsafe { fs::File::from_raw_fd(fd) }));
+    }
+    let error = io::Error::last_os_error();
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(None),
+        _ => Err(error),
+    }
+}
+
+fn watch(inotify: &fs::File, path: &Path, mask: u32) -> io::Result<i32> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the descriptor and NUL-terminated path live through the call.
+    let id = unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), mask) };
+    if id < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(id)
+}
+
+impl Monitor {
+    pub fn new(path: &Path, filter: Arc<Filter>, collect_initial: bool) -> io::Result<Self> {
+        let root = open_directory(None, path.as_os_str())?.ok_or(io::ErrorKind::NotADirectory)?;
+        let meta = root.metadata()?;
+        // SAFETY: inotify_init1 takes only flags and returns a new owned fd.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is valid and uniquely owned following a successful init.
+        let inotify = unsafe { fs::File::from_raw_fd(fd) };
+        // A private inode provides a checkpoint in the same event queue.
+        let marker = tempfile::tempfile()?;
+        let marker_watch = watch(&inotify, &fd_path(&marker), libc::IN_MODIFY)?;
         let mut monitor = Self {
-            watcher,
-            directories: BTreeSet::new(),
+            inotify,
+            root,
+            directories: BTreeMap::new(),
+            names: HashMap::new(),
             marker,
-            receipts,
+            marker_watch,
             root_id: (meta.dev(), meta.ino()),
-            journal,
+            initial_files: None,
+            journal: Arc::new(Mutex::new(Journal::default())),
         };
-        monitor.attach(root, &filter)?;
+        let mut initial = collect_initial.then(Vec::new);
+        monitor.attach(path, &filter, initial.as_mut())?;
+        if let Some(files) = &mut initial {
+            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        }
+        monitor.initial_files = initial;
         Ok(monitor)
     }
 
-    // Explicit registration lets discovery and watching prune the same subtrees
-    // and bound the time spent setting up a new directory tree.
-    fn attach(&mut self, path: &Path, filter: &Filter) -> io::Result<()> {
-        let mut dirs = vec![path.to_owned()];
+    fn attach(
+        &mut self,
+        path: &Path,
+        filter: &Filter,
+        mut initial: Option<&mut Vec<FileStamp>>,
+    ) -> io::Result<()> {
+        if !filter.contains(path) || self.directories.contains_key(path) {
+            return Ok(());
+        }
+        let relative = path.strip_prefix(&filter.root).map_err(io::Error::other)?;
+        let mut dir = self.root.try_clone()?;
+        // Open each component relative to its parent fd. Even a concurrent
+        // symlink replacement cannot redirect the walk or the watch.
+        for component in relative.components() {
+            let Some(child) = open_directory(Some(&dir), component.as_os_str())? else {
+                return Ok(());
+            };
+            dir = child;
+        }
+        let mut todo = vec![(path.to_owned(), Arc::new(dir), None::<OsString>)];
         let deadline = Instant::now() + Duration::from_secs(30);
-        while let Some(dir) = dirs.pop() {
-            if !filter.contains(&dir) || self.directories.contains(&dir) {
-                continue;
-            }
+        while let Some((dir, parent, name)) = todo.pop() {
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "workspace watch setup exceeded 30s",
                 ));
             }
-            match fs::symlink_metadata(&dir) {
-                Ok(m) if m.is_dir() && dir.canonicalize()? == dir => (),
-                Ok(_) => continue,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                Ok(()) => {}
-                Err(e) if matches!(e.kind, notify::ErrorKind::PathNotFound) => continue,
-                Err(e) => return Err(io::Error::other(e)),
-            }
-            self.directories.insert(dir.clone());
-            let entries = match fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
+            let file = if let Some(name) = name {
+                let Some(child) = open_directory(Some(&parent), &name)? else {
                     continue;
-                }
-                Err(e) => return Err(e),
+                };
+                Arc::new(child)
+            } else {
+                parent
             };
-            for entry in entries {
+            let file_path = fd_path(&file);
+            let id = watch(&self.inotify, &file_path, DIRECTORY_EVENTS)?;
+            self.names.insert(id, dir.clone());
+            self.directories.insert(dir.clone(), id);
+            for entry in fs::read_dir(file_path)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() && filter.contains(&entry.path()) {
-                    dirs.push(entry.path());
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    let name = entry.file_name();
+                    let path = dir.join(&name);
+                    if filter.contains(&path) && !self.directories.contains_key(&path) {
+                        todo.push((path, file.clone(), Some(name)));
+                    }
+                } else if kind.is_file()
+                    && let Some(files) = initial.as_deref_mut()
+                {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "workspace watch setup exceeded 30s",
+                        ));
+                    }
+                    let path = dir.join(entry.file_name());
+                    if path.to_str().is_some()
+                        && filter.contains(&path)
+                        && let Some(stamp) =
+                            super::file_snapshot::stamp_metadata(&path, entry.metadata())
+                        && stamp.size.is_some()
+                    {
+                        files.push(stamp);
+                    }
                 }
             }
         }
@@ -270,35 +289,114 @@ impl Monitor {
     }
 
     fn update_directories(&mut self, paths: BTreeSet<PathBuf>, filter: &Filter) -> io::Result<()> {
-        // Remove stale descriptor mappings before watching the new names of
-        // the same inodes. notify may already have removed the old descriptors.
+        // Remove old names before registering renamed directories. The kernel
+        // may already have removed a descriptor on delete.
         for path in &paths {
-            // A directory moved away and back can have the same inode after
-            // notify already detached its watch on MOVED_FROM.
-            if self.directories.contains(path) {
-                let stale: Vec<_> = self
-                    .directories
-                    .range(path.clone()..)
-                    .take_while(|p| p.starts_with(path))
-                    .cloned()
-                    .collect();
-                for old in stale {
-                    if let Err(e) = self.watcher.unwatch(&old)
-                        && !matches!(
-                            e.kind,
-                            notify::ErrorKind::WatchNotFound | notify::ErrorKind::PathNotFound
-                        )
-                    {
-                        return Err(io::Error::other(e));
+            let stale: Vec<_> = self
+                .directories
+                .range(path.clone()..)
+                .take_while(|(p, _)| p.starts_with(path))
+                .map(|(path, id)| (path.clone(), *id))
+                .collect();
+            for (old, id) in stale {
+                // SAFETY: the monitor owns the inotify instance.
+                if unsafe { libc::inotify_rm_watch(self.inotify.as_raw_fd(), id) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EINVAL) {
+                        return Err(error);
                     }
-                    self.directories.remove(&old);
                 }
+                self.names.remove(&id);
+                self.directories.remove(&old);
             }
         }
         for path in paths {
-            self.attach(&path, filter)?;
+            self.attach(&path, filter, None)?;
         }
         Ok(())
+    }
+
+    fn read_changes(
+        &self,
+        filter: &Filter,
+        journal: &mut Journal,
+    ) -> io::Result<BTreeSet<PathBuf>> {
+        self.marker.write_all_at(&[1], 0)?;
+        let mut topology = BTreeSet::new();
+        let mut inotify = &self.inotify;
+        let mut buffer = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut marker_seen = false;
+        while !marker_seen {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "workspace event checkpoint timed out",
+                ));
+            }
+            let count = match inotify.read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            let mut events = &buffer[..count];
+            while !events.is_empty() {
+                // Linux read(2) returns only complete inotify events. The
+                // buffer can have any alignment.
+                // SAFETY: events contains a complete initialized header.
+                let event = unsafe {
+                    events
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                let header = std::mem::size_of::<libc::inotify_event>();
+                let (name, rest) = events[header..].split_at(event.len as usize);
+                events = rest;
+
+                if event.mask & (libc::IN_Q_OVERFLOW | libc::IN_UNMOUNT) != 0 {
+                    return Err(io::Error::other(
+                        "workspace notification stream interrupted",
+                    ));
+                }
+                if event.wd == self.marker_watch {
+                    marker_seen = true;
+                    continue;
+                }
+                if event.mask & libc::IN_IGNORED != 0 {
+                    continue;
+                }
+                let Some(dir) = self.names.get(&event.wd) else {
+                    continue;
+                };
+                if dir == &filter.root && event.mask & SELF_EVENTS != 0 {
+                    return Err(io::Error::other("workspace root replaced"));
+                }
+                let path = if let Some(end) = name.iter().position(|&byte| byte == 0) {
+                    dir.join(OsStr::from_bytes(&name[..end]))
+                } else {
+                    dir.clone()
+                };
+                if path == filter.root || !filter.contains(&path) {
+                    continue;
+                }
+                if event.mask & SELF_EVENTS != 0
+                    || (event.mask & libc::IN_ISDIR != 0 && event.mask & TOPOLOGY_EVENTS != 0)
+                {
+                    if topology.len() >= MAX_DIRTY {
+                        return Err(io::Error::other("workspace directory events overflowed"));
+                    }
+                    topology.insert(path.clone());
+                }
+                journal.rev += 1;
+                let rev = journal.rev;
+                if journal.paths.len() >= MAX_DIRTY && !journal.paths.contains_key(&path) {
+                    journal.paths.clear();
+                    journal.floor = rev;
+                }
+                journal.paths.insert(path, rev);
+            }
+        }
+        Ok(topology)
     }
 
     pub fn snapshot(
@@ -307,21 +405,12 @@ impl Monitor {
         filter: &Arc<Filter>,
         session: SessionId,
     ) -> io::Result<Snapshot> {
-        let meta = fs::metadata(root)?;
+        let meta = fs::symlink_metadata(root)?;
         if self.root_id != (meta.dev(), meta.ino()) {
             return Err(io::Error::other("workspace root replaced"));
         }
-        self.marker.write_all_at(&[1], 0)?;
-        self.receipts
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(io::Error::other)?;
         let mut j = lock(&self.journal);
-        let topology = std::mem::take(&mut j.topology);
-        if j.broken {
-            return Err(io::Error::other(
-                "workspace notification stream interrupted",
-            ));
-        }
+        let topology = self.read_changes(filter, &mut j)?;
         if j.readers.len() >= MAX_READERS && !j.readers.contains_key(&session) {
             j.readers.clear();
         }
@@ -349,9 +438,89 @@ impl Monitor {
             },
             paths,
             own,
+            // Each directory was watched before listing it. A concurrent
+            // change invalidates the initial samples and triggers inventory.
+            initial_files: self.initial_files.take().filter(|_| j.rev == 0),
         };
         drop(j);
         self.update_directories(topology, filter)?;
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn initial_inventory_is_valid_only_at_an_unchanged_checkpoint() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("source");
+        fs::write(&source, "old")?;
+        let filter = Arc::new(Filter::new(root.clone(), None));
+        let session = SessionId::new();
+        let mut monitor = Monitor::new(&root, filter.clone(), true)?;
+        let snapshot = monitor.snapshot(&root, &filter, session)?;
+        let Some([stamp]) = snapshot.initial_files.as_deref() else {
+            panic!("expected the initial source file at the first checkpoint");
+        };
+        assert_eq!(Path::new(&stamp.path), source);
+        assert_eq!(stamp.size, Some(3));
+
+        let mut monitor = Monitor::new(&root, filter.clone(), true)?;
+        fs::write(source, "new content")?;
+        let snapshot = monitor.snapshot(&root, &filter, session)?;
+        assert!(snapshot.initial_files.is_none());
+        assert!(
+            snapshot.paths.is_none(),
+            "checkpoint needs a full inventory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn attach_prunes_build_trees_and_symlinks() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("workspace");
+        let outside = root.with_file_name("outside");
+        fs::create_dir_all(outside.join("nested"))?;
+        let source = root.join("src");
+        fs::create_dir_all(&source)?;
+        for i in 0..512 {
+            fs::create_dir_all(root.join(format!("target/debug/build/{i}/out")))?;
+        }
+        fs::create_dir_all(source.join("node_modules/package"))?;
+        fs::create_dir_all(root.join(".venv/lib"))?;
+        fs::create_dir_all(root.join(".dev/results"))?;
+        let link = root.join("link");
+        symlink(&outside, &link)?;
+
+        let filter = Arc::new(Filter::new(root.clone(), None));
+        let mut monitor = Monitor::new(&root, filter.clone(), false)?;
+        // A stale topology event can name a real directory below a symlink.
+        monitor.update_directories(BTreeSet::from([link.join("nested")]), &filter)?;
+        assert_eq!(
+            monitor.directories.into_keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([root, source])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rejects_root_replaced_with_symlink_to_same_inode() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("workspace");
+        fs::create_dir(&root)?;
+        let filter = Arc::new(Filter::new(root.clone(), None));
+        let mut monitor = Monitor::new(&root, filter.clone(), false)?;
+
+        let moved = root.with_file_name("moved");
+        fs::rename(&root, &moved)?;
+        symlink(&moved, &root)?;
+        assert!(monitor.snapshot(&root, &filter, SessionId::new()).is_err());
+        assert!(Monitor::new(&root, filter, false).is_err());
+        Ok(())
     }
 }

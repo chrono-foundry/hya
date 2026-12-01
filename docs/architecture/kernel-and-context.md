@@ -12,6 +12,26 @@ A running session's state reduces to three pieces derived from the event log:
 - **$g$ — Completion criteria (`todo`):** The session's ordered checklist (`TodosUpdated`). Stored in the projection independently of $m$ so that even when old messages are wiped during a context reset, $g$ is carried forward intact.
 - **$w$ — Workspace file observations:** Recorded `FilesObserved` and `FilesChanged` events tracking whether files on disk changed since the session last looked (powering conflict checks, undo snapshots, and `workspace.state` caching).
 
+### Workspace file observations on Linux
+
+File observation runs automatically in each session, including in bare mode.
+The kernel registers inotify watches directly and inventories source files
+while setting up the first checkpoint. Later checkpoints drain the inotify
+queue to pick up source edits, new files, and renames. Changes during setup
+trigger a fresh inventory so the first observation reflects the workspace.
+
+Discovery skips symlinked directories, the `.git`, `target`, `node_modules`,
+`.venv`, and `.dev` path components, and the workspace root's
+`.hya/tool-output` and `.hya/local` directories. For example, an external edit
+to `src/lib.rs` can produce a `FilesObserved { external: true, ... }` event at
+the next checkpoint. A file explicitly read from `target/debug/` is checked for
+later size and modification-time changes. Tools can read these paths under
+the usual workspace permissions.
+
+The session folds observations into its file revision. After reconciling,
+`workspace.state` returns a `"<session>:<file revision>"` string when a native
+watch is available and an empty option otherwise.
+
 ---
 
 ## 2. The Three Primitives (`hya-core::kernel`)
