@@ -2460,11 +2460,20 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: query session of test's background process.
-        assert_eq!(unsafe { libc::getsid(pid) }, pid);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // SAFETY: query session of test's background process.
+                if unsafe { libc::getsid(pid) } == pid {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background process started its own session");
     }
 
-    // 2. Linux: worker threads & fork handoffs stay tracked in bare & full bash.
+    // 2. Linux: a foreground process can outlive its main thread.
     #[cfg(target_os = "linux")]
     {
         let dir = super::support::TestDir::new("kernel-tool");
@@ -2497,10 +2506,7 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
                     Mode::Allow,
                 )]))
                 .0;
-                let call = bash.execute(
-                    &ctx,
-                    json!({"command": "( (./worker & exit) & exit) & exit 7"}),
-                );
+                let call = bash.execute(&ctx, json!({"command": "./worker; exit 7"}));
                 let observe = async {
                     let (pid, tid) = loop {
                         if let Ok(ids) = std::fs::read_to_string(&pid_file)
@@ -2551,6 +2557,61 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
                 std::fs::remove_file(&pid_file).unwrap();
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn budgeted_bash_releases_redirected_background_jobs() {
+    for command in [
+        "nohup sleep 30 >/dev/null 2>&1 & echo $! > daemon.pid",
+        "sleep 30 >/dev/null 2>&1 & echo $! > daemon.pid",
+        "nohup sleep 30 >out.log 2>&1 & echo $! > daemon.pid",
+        "cd service && nohup sleep 30 >out.log 2>&1 & echo $! > daemon.pid",
+        "cd service && VAR=1 nohup sleep 30 >out.log 2>&1 & echo $! > daemon.pid",
+    ] {
+        let dir = super::support::TestDir::new("kernel-tool");
+        std::fs::create_dir(dir.path().join("service")).unwrap();
+        let daemon = PidFile(dir.path().join("daemon.pid"));
+        let mut group = LeftRunning::new(dir.path());
+        let deadline = deadline::install_scoped(Duration::from_secs(900));
+        let bash = builtin_tool("bash");
+        let ctx = tool_ctx(dir.path(), &CancellationToken::new());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            bash.execute(
+                &ctx,
+                json!({"command": format!("echo $$ > pgid; {command}")}),
+            ),
+        )
+        .await;
+        group.pgid = std::fs::read_to_string(dir.path().join("pgid"))
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok());
+        let result = result
+            .unwrap_or_else(|_| panic!("Bash waited for the redirected command: {command}"))
+            .unwrap();
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert!(result.get("still_running").is_none(), "{result}");
+
+        let pid: libc::pid_t = std::fs::read_to_string(&daemon.0)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let assert_alive = || {
+            assert!(pid > 0);
+            // SAFETY: signal 0 probes only the test's background process.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{command}");
+            #[cfg(target_os = "linux")]
+            {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                let (_, fields) = stat.rsplit_once(") ").unwrap();
+                assert!(!fields.starts_with(['Z', 'X', 'x']), "{stat}");
+            }
+        };
+        assert_alive();
+        deadline.shutdown_background_jobs().await;
+        assert_alive();
     }
 }
 

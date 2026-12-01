@@ -123,6 +123,25 @@ turn-ending tool, it names the tool the model can call to deliver its result.
   - `hya_tool::RESERVED_KERNEL_TOOLS` / `hya_core::kernel::tools::is_reserved(name)` mark `todo` and `rewrite` as permanently kernel-exclusive.
   - `ToolRegistry` rejects registering or aliasing either name, ABI v2 bundle loading (`hya-tool-loader`) rejects bundles exporting either name, and `SessionEngine` advertises the canonical kernel schemas, and `kernel::drive` intercepts the calls.
 
+### Bash process groups and run shutdown
+
+`bash` captures stdout and stderr in one file per call. Normal completion
+follows the shell leader on all supported Unix platforms. As soon as it
+exits, the tool returns its numeric `exit_code`, including when a
+background job started with `&` is still running. For example,
+`{"command":"cd /app && nohup server >server.log 2>&1 &"}` leaves the job
+running after the shell and the run exit. Redirect both streams to keep
+the job's output in its own log.
+
+A shell still running at the per-call wait limit can yield with
+`exit_code: null`, a `still_running` string, and
+`metadata.{pgid,outputPath,exitPath}`. Run shutdown stops yielded groups
+still under supervision and waits for the exit file, which contains the
+shell's JSON exit code or `137` after a forced stop. Cancellation and a hard
+budget stop also kill the original process group, including its child
+processes and worker threads. A descendant that moves to another process
+group falls outside that cleanup.
+
 ---
 
 ## 3. Built-in Kernel Safeguards
@@ -131,7 +150,18 @@ Because both bare mode and full mode share `hya-core::kernel`, every agent gets 
 
 1. **Malformed tool-call JSON guard:** If a model cuts off mid-JSON or appends trailing garbage to tool arguments, the decoder records `{"invalid_json_arguments": ...}` and the kernel returns a clean `ToolError` telling the model to resend valid JSON—without crashing the stream or poisoning future provider requests.
 2. **Dropped-reasoning detection:** Some OpenAI-compatible gateways silently strip replayed private reasoning tokens between tool rounds, causing reasoning models to suffer sudden amnesia. The kernel compares round-over-round prompt token counts (`curr.prompt < prev.prompt + prev.reasoning / 2`) and injects a one-time notice telling the model to write key findings in visible text or `todo` items instead of relying on private thinking.
-3. **Reasoning-only deadline guard (`--time-budget`):** When running under a wall-clock budget, if a model spends minutes streaming pure thinking without emitting text or a tool call across a WrapUp/Final checkpoint, the kernel interrupts the step cleanly, preserves what it thought so far, and starts the next round with an explicit "act now" notice.
+3. **Reasoning-only deadline guard (`--time-budget`):** The first nonempty reasoning delta arms a timer for the next checkpoint or the per-step cap. When WrapUp is the selected checkpoint, the wait is at least the lesser of 90 seconds and half the time remaining before Final, subject to the per-step cap. Final keeps the standard reasoning grace (3% of the run budget, clamped to 15–30 seconds and limited to half the time remaining before the end-of-run reserve). For example, in a 900-second run, a step starting 600 seconds in gets a 90-second WrapUp wait. A step starting at Final gets 27 seconds of grace if the session has yet to receive the Final notice.
+
+   At expiry, the collector processes up to 16 immediately ready frames in
+   order. `TextStart`, `TextDelta`, `ToolInputStart`,
+   `ToolCallRequested`, and `MessageFinished` disarm the guard. EOF and
+   provider errors take the usual stream completion and error paths. If the
+   stream is still open and has emitted only reasoning, the collector records
+   a `DeadlineCut` with the stage (or no stage for a per-step cap before
+   the next checkpoint) and the accumulated reasoning. It persists the
+   reasoning text, clears provider replay data for the cut step, and gives
+   the next round a notice quoting up to the first 2,400 and last 4,000
+   characters.
 
 ---
 

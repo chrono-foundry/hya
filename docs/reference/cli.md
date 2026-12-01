@@ -201,7 +201,28 @@ hya exec "summarize the failing unit tests"
 hya exec -c "now fix the first failure"
 hya exec --ephemeral --json "benchmark prompt"
 hya -p "explain crates/hya-core/src/lib.rs"
+hya exec --time-budget 900 'Run `cd /tmp && nohup sleep 30 >job.log 2>&1 &` using bash, then report the result.'
 ```
+
+With `--time-budget`, each `bash` call waits at most one tenth of the run
+budget, subject to its own timeout and the time left in the run. The tool
+returns the shell's `[exit code: N]` as soon as the shell exits. Jobs
+started with `&` can outlive the run. Redirect stdout and stderr to keep
+their output in a separate log, as in the example above. A foreground
+command that yields `[still running: …]` stays under supervision, with
+paths to its output and exit code in the result. Run shutdown stops
+yielded groups still under supervision. Cancellation and hard budget
+stops terminate processes and threads in the original group.
+
+The budget also limits reasoning-only model steps so the run has time to act.
+At the WrapUp checkpoint, the kernel can give a step up to 90 seconds of
+minimum reasoning time, limited by half the time before Final and by the
+per-step cap. Final uses the regular short grace. If text, a tool call, or
+the final message frame is already buffered at expiry, the guard gives it a
+bounded chance to arrive before interrupting. A cut gives the next step an
+excerpt of the reasoning so it can continue. See
+[Kernel & Context Engine](../architecture/kernel-and-context.md#3-built-in-kernel-safeguards)
+for the timer and frame handling contract.
 
 ### `hya goal` (`[from: hya/goal]`)
 
