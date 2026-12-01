@@ -6,25 +6,30 @@
 //! [`hya_tool::PermissionPlane`], [`hya_tool::ProjectScope`], and coding output
 //! capping with zero hashline or `channel://` coupling.
 
+use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
 use super::media::{max_image_attachment_bytes, sniff_image_mime};
-use crate::output_cap::{cap_tool_output_with_policy, serialized_string_len};
+use crate::output_cap::{
+    cap_tool_output_with_policy, json_char_len, serialized_string_len,
+    serialized_string_len_bounded, serialized_string_len_within,
+};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hya_proto::ToolSchema;
 use hya_tool::handle::HandleError;
 use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};
-use image::{ImageFormat, ImageReader, ImageResult};
+use image::{ImageFormat, ImageReader};
+use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::task::JoinError;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     MAX_CODING_OUTPUT_BYTES, assert_external_directory, check_cancel, closed_obj_schema,
-    map_handle_error, relative_title, truncate_utf8,
+    map_handle_error, relative_title,
 };
 
 const DEFAULT_DIRECTORY_LIMIT: usize = 200;
@@ -128,83 +133,97 @@ impl Tool for Read {
             .await?;
         check_cancel(ctx)?;
 
-        let meta = tokio::fs::metadata(&resolved).await?;
-        check_cancel(ctx)?;
         let title = relative_title(&resolved, &ctx.workdir);
-        if meta.is_dir() {
-            return read_directory(&resolved, &title, offset, limit, ctx).await;
-        }
-
-        let bytes = tokio::fs::read(&resolved).await?;
+        let cancel = ctx.cancel.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            read_path(&resolved, &title, offset, limit, &cancel)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
         check_cancel(ctx)?;
-        if let Some(mime) = sniff_image_mime(&bytes)
-            && let Some(format) = ImageFormat::from_mime_type(mime)
-        {
-            let limit = max_image_attachment_bytes(mime);
-            let size = bytes.len();
-            if size > limit {
-                return Ok(cap_tool_output_with_policy(
-                    json!({
-                        "title": title,
-                        "output": format!(
-                            "Image file ({mime}, {size} bytes). It is larger than the limit of {limit} \
-                             bytes for an image in a tool result, so it is not attached. Downscale or \
-                             crop it with a program and read the smaller file."
-                        ),
-                        "metadata": {
-                            "path": display_path(&resolved),
-                            "truncated": false,
-                        },
-                    }),
-                    ToolResultPolicy::Coding,
-                ));
-            }
-            let (bytes, decoded) = validate_image_decode(bytes, format)
-                .await
-                .map_err(|err| ToolError::Other(format!("image decode task failed: {err}")))?;
-            if let Err(err) = decoded {
-                return Ok(cap_tool_output_with_policy(
-                    json!({
-                        "title": title,
-                        "output": format!(
-                            "Image file ({mime}, {size} bytes). It does not decode as {mime} ({err}), \
-                             so it is not attached. The file may be malformed or incomplete. \
-                             Check the program that wrote it."
-                        ),
-                        "metadata": {
-                            "path": display_path(&resolved),
-                            "truncated": false,
-                        },
-                    }),
-                    ToolResultPolicy::Coding,
-                ));
-            }
+        result
+    }
+}
+
+fn read_path(
+    path: &Path,
+    title: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
+    if fs::metadata(path)?.is_dir() {
+        return read_directory(path, title, offset, limit, cancel);
+    }
+
+    let bytes = fs::read(path)?;
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    if let Some(mime) = sniff_image_mime(&bytes)
+        && let Some(format) = ImageFormat::from_mime_type(mime)
+    {
+        let limit = max_image_attachment_bytes(mime);
+        let size = bytes.len();
+        if size > limit {
             return Ok(cap_tool_output_with_policy(
                 json!({
                     "title": title,
-                    "output": format!("Image file ({mime}, {size} bytes)."),
+                    "output": format!(
+                        "Image file ({mime}, {size} bytes). It is larger than the limit of {limit} \
+                         bytes for an image in a tool result, so it is not attached. Downscale or \
+                         crop it with a program and read the smaller file."
+                    ),
                     "metadata": {
-                        "path": display_path(&resolved),
+                        "path": display_path(path),
                         "truncated": false,
                     },
-                    "attachments": [{
-                        "type": "file",
-                        "mime": mime,
-                        "url": format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
-                    }],
                 }),
                 ToolResultPolicy::Coding,
             ));
         }
-
-        let content = String::from_utf8(bytes).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stream did not contain valid UTF-8",
-            )
-        })?;
-        format_text_result(&title, &display_path(&resolved), &content, offset, limit)
+        if let Err(err) = ImageReader::with_format(Cursor::new(&bytes), format).decode() {
+            return Ok(cap_tool_output_with_policy(
+                json!({
+                    "title": title,
+                    "output": format!(
+                        "Image file ({mime}, {size} bytes). It does not decode as {mime} ({err}), \
+                         so it is not attached. The file may be malformed or incomplete. \
+                         Check the program that wrote it."
+                    ),
+                    "metadata": {
+                        "path": display_path(path),
+                        "truncated": false,
+                    },
+                }),
+                ToolResultPolicy::Coding,
+            ));
+        }
+        return Ok(cap_tool_output_with_policy(
+            json!({
+                "title": title,
+                "output": format!("Image file ({mime}, {size} bytes)."),
+                "metadata": {
+                    "path": display_path(path),
+                    "truncated": false,
+                },
+                "attachments": [{
+                    "type": "file",
+                    "mime": mime,
+                    "url": format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
+                }],
+            }),
+            ToolResultPolicy::Coding,
+        ));
     }
+
+    let content = std::str::from_utf8(&bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })?;
+    format_text_result(title, &display_path(path), content, offset, limit)
 }
 
 fn reject_null_fields(input: &Value) -> Result<(), ToolError> {
@@ -219,24 +238,29 @@ fn reject_null_fields(input: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
-async fn read_directory(
+fn read_directory(
     dir: &Path,
     title: &str,
     offset: Option<usize>,
     limit: Option<usize>,
-    ctx: &ToolCtx,
+    cancel: &CancellationToken,
 ) -> Result<Value, ToolError> {
     let mut entries = Vec::new();
-    let mut reader = tokio::fs::read_dir(dir).await?;
-    while let Some(entry) = reader.next_entry().await? {
-        check_cancel(ctx)?;
-        let mut name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().await.is_ok_and(|ft| ft.is_dir()) {
+    for (i, entry) in fs::read_dir(dir)?.enumerate() {
+        if i % 256 == 0 && cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let entry = entry?;
+        let mut name = entry
+            .file_name()
+            .into_string()
+            .unwrap_or_else(|name| name.to_string_lossy().into_owned());
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             name.push('/');
         }
         entries.push(name);
     }
-    entries.sort();
+    entries.sort_unstable();
     let total = entries.len();
     let start = offset.unwrap_or(1);
     if total > 0 && start > total {
@@ -293,8 +317,9 @@ fn format_text_result(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<Value, ToolError> {
-    let lines = split_lines_preserving_count(content);
-    let total_lines = lines.len();
+    let mut newlines = memchr_iter(b'\n', content.as_bytes());
+    let total_lines =
+        newlines.clone().count() + usize::from(!content.is_empty() && !content.ends_with('\n'));
     let line_start = offset.unwrap_or(1);
     if total_lines > 0 && line_start > total_lines {
         return Err(ToolError::Input(format!(
@@ -304,7 +329,7 @@ fn format_text_result(
 
     // Fast path: full verbatim read within the serialized coding output budget.
     let is_unpaged = offset.is_none() && limit.is_none();
-    if is_unpaged && serialized_string_len(content) <= MAX_CODING_OUTPUT_BYTES {
+    if is_unpaged && serialized_string_len_within(content, MAX_CODING_OUTPUT_BYTES) {
         let line_end = total_lines;
         return Ok(cap_tool_output_with_policy(
             json!({
@@ -341,10 +366,15 @@ fn format_text_result(
         ));
     }
 
-    let start_idx = line_start.saturating_sub(1);
-    let max_lines = limit.unwrap_or(total_lines.saturating_sub(start_idx));
-    let slice = &lines[start_idx..total_lines.min(start_idx.saturating_add(max_lines))];
-    let line_limited = start_idx.saturating_add(slice.len()) < total_lines;
+    let start_byte = if line_start == 1 {
+        0
+    } else {
+        // The range check above guarantees a separator before this line.
+        newlines
+            .nth(line_start - 2)
+            .map_or(content.len(), |end| end + 1)
+    };
+    let lines = content[start_byte..].split_terminator('\n');
 
     // Reserve room for outer JSON quotes and the worst-case serialized footer so
     // `cap_tool_output_with_policy` preserves the continuation notice intact.
@@ -360,42 +390,42 @@ fn format_text_result(
     let mut kept_count = 0usize;
     let mut used_bytes = 0usize;
     let mut byte_limited = false;
-    for line in slice {
+    let mut output = String::new();
+    for line in lines.take(limit.unwrap_or(total_lines)) {
         let sep = if kept_count > 0 { 2 } else { 0 };
-        let line_bytes = serialized_string_len(line).saturating_sub(2);
-        let next_bytes = used_bytes.saturating_add(sep).saturating_add(line_bytes);
-        if next_bytes > body_budget {
+        let remaining = body_budget - used_bytes;
+        let Some(line_bytes) = remaining
+            .checked_sub(sep)
+            .and_then(|budget| serialized_string_len_bounded(line, budget + 2))
+        else {
             byte_limited = true;
+            if kept_count == 0 {
+                // Keep the longest UTF-8 prefix that fits the serialized body.
+                let mut bytes = 0;
+                let mut end = 0;
+                for ch in line.chars() {
+                    bytes += json_char_len(ch);
+                    if bytes > body_budget {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+                output.push_str(&line[..end]);
+                kept_count = 1;
+            }
             break;
+        };
+        if sep > 0 {
+            output.push('\n');
         }
-        used_bytes = next_bytes;
+        output.push_str(line);
+        used_bytes += sep + line_bytes - 2;
         kept_count += 1;
     }
 
-    let (body, line_end) = if kept_count == 0 {
-        // First selected line alone exceeds budget: emit a UTF-8 safe prefix
-        // whose JSON-serialized width fits within `body_budget`.
-        byte_limited = true;
-        let mut prefix = truncate_utf8(slice[0], body_budget);
-        while !prefix.is_empty() && serialized_string_len(&prefix).saturating_sub(2) > body_budget {
-            let mut end = prefix.len().saturating_sub(1);
-            while end > 0 && !prefix.is_char_boundary(end) {
-                end -= 1;
-            }
-            prefix.truncate(end);
-        }
-        (prefix, line_start)
-    } else {
-        let joined = slice[..kept_count].join("\n");
-        (
-            joined,
-            line_start.saturating_add(kept_count).saturating_sub(1),
-        )
-    };
-
-    let truncated = byte_limited || line_limited || line_end < total_lines;
+    let line_end = line_start + kept_count - 1;
+    let truncated = byte_limited || line_end < total_lines;
     let next_offset = (line_end < total_lines).then(|| line_end.saturating_add(1));
-    let mut output = body;
     if truncated {
         let reason = if byte_limited {
             format!(" ({MAX_CODING_OUTPUT_BYTES} byte limit)")
@@ -429,28 +459,4 @@ fn format_text_result(
         }),
         ToolResultPolicy::Coding,
     ))
-}
-
-fn split_lines_preserving_count(content: &str) -> Vec<&str> {
-    if content.is_empty() {
-        return Vec::new();
-    }
-    let mut lines: Vec<&str> = content.split('\n').collect();
-    if content.ends_with('\n') {
-        lines.pop();
-    }
-    lines
-}
-
-async fn validate_image_decode(
-    bytes: Vec<u8>,
-    format: ImageFormat,
-) -> Result<(Vec<u8>, ImageResult<()>), JoinError> {
-    tokio::task::spawn_blocking(move || {
-        let decoded = ImageReader::with_format(Cursor::new(&bytes), format)
-            .decode()
-            .map(drop);
-        (bytes, decoded)
-    })
-    .await
 }

@@ -4,6 +4,22 @@ use super::*;
 use serde_json::{Map, Value, json};
 
 #[test]
+fn json_string_byte_width_matches_character_scan_and_encoding() {
+    let ascii: String = (0..=127).map(char::from).collect();
+    let mixed = format!("{ascii}漢字🦀");
+    for text in ["", &ascii, "quotes: \" \\", "漢字", "🦀", &mixed] {
+        let old_width = text
+            .chars()
+            .fold(2usize, |used, ch| used.saturating_add(json_char_len(ch)));
+        assert_eq!(serialized_string_len(text), old_width);
+        assert_eq!(serde_json::to_string(text).unwrap().len(), old_width);
+        assert!(!serialized_string_len_within(text, old_width - 1));
+        assert!(serialized_string_len_within(text, old_width));
+        assert!(serialized_string_len_within(text, old_width + 1));
+    }
+}
+
+#[test]
 fn under_limit_preserves_original_value_shape() {
     let original = json!({"results": ["a", "b"]});
     let capped = cap_tool_output(original.clone());

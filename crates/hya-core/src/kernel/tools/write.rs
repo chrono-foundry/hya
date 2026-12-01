@@ -5,6 +5,10 @@
 //! Enforces [`hya_tool::PermissionPlane`], [`hya_tool::ProjectScope`], and
 //! coding output caps with zero hashline, `channel://`, LSP, or formatter logic.
 
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::PathBuf;
+
 use crate::output_cap::cap_tool_output_with_policy;
 use async_trait::async_trait;
 use hya_proto::ToolSchema;
@@ -80,22 +84,19 @@ impl Tool for Write {
                     .assert(Action::Edit, Resource::Path(display_path(&target)))
                     .await?;
                 check_cancel(ctx)?;
-                let existed = tokio::fs::try_exists(&target).await.unwrap_or(false);
-                if let Some(parent) = target.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(&target, content.as_bytes()).await?;
+                let bytes = content.len();
+                let (existed, _) = write_file(target.clone(), content).await?;
                 return Ok(cap_tool_output_with_policy(
                     json!({
                         "title": path,
-                        "output": format!("Wrote {} bytes to {path}.", content.len()),
+                        "output": format!("Wrote {bytes} bytes to {path}."),
                         "ok": true,
-                        "bytes": content.len(),
+                        "bytes": bytes,
                         "created": !existed,
                         "metadata": {
                             "path": display_path(&target),
                             "handle": path,
-                            "bytes": content.len(),
+                            "bytes": bytes,
                             "existed": existed,
                             "created": !existed,
                         },
@@ -152,11 +153,7 @@ impl Tool for Write {
             .await?;
         check_cancel(ctx)?;
 
-        let existed = tokio::fs::try_exists(&resolved).await.unwrap_or(false);
-        if let Some(parent) = resolved.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(&resolved, content.as_bytes()).await?;
+        let (existed, content) = write_file(resolved.clone(), content).await?;
         let mut final_bytes = content.len();
         let mut final_text: Option<String> = None;
         let mut post_write_warnings = Vec::new();
@@ -214,4 +211,26 @@ impl Tool for Write {
             ToolResultPolicy::Coding,
         ))
     }
+}
+
+/// Return the previous existence flag and the original content for normalization.
+async fn write_file(path: PathBuf, content: String) -> Result<(bool, String), ToolError> {
+    tokio::task::spawn_blocking(move || {
+        match OpenOptions::new().write(true).truncate(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())?;
+                Ok((true, content))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(path, &content)?;
+                Ok((false, content))
+            }
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }

@@ -64,8 +64,10 @@ impl ProcessGroup {
     fn members_quiet(&mut self) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
         {
-            // A fork can move the last live member past a directory iterator.
-            // Keep the leader waitable until two polls agree on the identities left behind.
+            // Pipe EOF only proves that its writers closed their descriptors.
+            // A live descendant can still fork past a single /proc traversal.
+            // Require two matching scans and retain the waitable leader to pin
+            // the PGID until completion or cancellation.
             let Some(zombies) = group_zombies(std::path::Path::new("/proc"), self.pgid)? else {
                 self.quiet_scan = None;
                 return Ok(false);
