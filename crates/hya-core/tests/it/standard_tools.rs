@@ -399,6 +399,220 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
     assert_eq!(result.unwrap()["total"], 1);
 }
 
+#[tokio::test]
+async fn grep_limit_keeps_component_order_and_stops_after_lookahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("a")).unwrap();
+    std::fs::create_dir(root.join("z")).unwrap();
+    std::fs::write(root.join("a-b.txt"), "needle\n").unwrap();
+    std::fs::write(root.join("a/b.txt"), "needle needle\nneedle\n").unwrap();
+    for i in 0..64 {
+        std::fs::write(root.join(format!("file_{i:02}.txt")), "filler\n").unwrap();
+    }
+    std::fs::write(root.join("z/.ignore"), "a".repeat(4097)).unwrap();
+
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let grep = builtin("grep");
+    let exhaustive = grep
+        .execute(&ctx, json!({"pattern": "needle", "limit": 3}))
+        .await
+        .unwrap();
+    let matches = exhaustive["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 3);
+    assert_eq!(matches[0]["file"], "a/b.txt");
+    assert_eq!(matches[1]["line"], 2);
+    assert_eq!(matches[2]["file"], "a-b.txt");
+    assert_eq!(exhaustive["metadata"]["truncated"], false);
+    assert!(
+        exhaustive["metadata"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("Skipping oversized ignore file")
+    );
+
+    let limited = grep
+        .execute(&ctx, json!({"pattern": "needle", "limit": 2}))
+        .await
+        .unwrap();
+    assert_eq!(limited["matches"], json!(&matches[..2]));
+    assert_eq!(limited["metadata"]["truncated"], true);
+    assert!(limited["metadata"].get("warnings").is_none());
+}
+
+#[tokio::test]
+async fn grep_compiled_filters_preserve_directory_and_anchored_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join(".gitignore"), "/only.txt\n*.log\n").unwrap();
+    std::fs::write(root.join("src/.ignore"), "/removed.txt\n!keep.log\n").unwrap();
+    for path in [
+        "only.txt",
+        "src/only.txt",
+        "src/removed.txt",
+        "src/keep.log",
+        "src/drop.log",
+        "visible.txt",
+    ] {
+        std::fs::write(root.join(path), "needle\n").unwrap();
+    }
+    std::fs::write(root.join("src/extension.PDF"), "needle\n").unwrap();
+    std::fs::write(root.join("src/sniff.txt"), b"needle\0").unwrap();
+
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let grep = builtin("grep");
+    for (glob, expected) in [
+        ("src", &["src/keep.log", "src/only.txt"][..]),
+        ("!src/", &["visible.txt"][..]),
+        ("**/[!v]*.txt", &["src/only.txt"][..]),
+    ] {
+        let result = grep
+            .execute(&ctx, json!({"pattern": "needle", "glob": glob}))
+            .await
+            .unwrap();
+        let found: Vec<_> = result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|matched| matched["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(found, expected, "glob={glob}");
+    }
+}
+
+#[tokio::test]
+async fn grep_preserves_line_boundaries_lossy_matching_and_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut bytes = vec![b'x'; 65_535];
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice("äbc\r\n".as_bytes());
+    bytes.extend_from_slice(b"bad \xff\r\n");
+    bytes.extend_from_slice("ÄBC\nafter".as_bytes());
+    std::fs::write(root.join("lines"), bytes).unwrap();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let grep = builtin("grep");
+
+    let anchored = grep
+        .execute(
+            &ctx,
+            json!({
+                "pattern": "^ÄBC$", "path": "lines", "ignoreCase": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        anchored["matches"],
+        json!([
+            {"file": "lines", "line": 2, "text": "äbc"},
+            {"file": "lines", "line": 4, "text": "ÄBC"},
+        ])
+    );
+
+    let lossy = grep
+        .execute(
+            &ctx,
+            json!({
+                "pattern": "�", "literal": true, "path": "lines", "context": 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lossy["matches"],
+        json!([{"file": "lines", "line": 3, "text": "bad �"}])
+    );
+    assert!(
+        lossy["output"]
+            .as_str()
+            .unwrap()
+            .contains("2-äbc\n3:bad �\n4-ÄBC")
+    );
+
+    let lossy_no_context = grep
+        .execute(
+            &ctx,
+            json!({"pattern": "�", "literal": true, "path": "lines"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lossy_no_context["matches"], lossy["matches"]);
+
+    let merged = grep
+        .execute(
+            &ctx,
+            json!({
+                "pattern": "ÄBC|after", "path": "lines", "context": 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        merged["output"]
+            .as_str()
+            .unwrap()
+            .contains("3-bad �\n4:ÄBC\n5:after")
+    );
+}
+
+#[tokio::test]
+async fn grep_keeps_lf_based_display_after_lone_cr() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("lines"), "first\rneedle\r\nafter\n").unwrap();
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let result = builtin("grep")
+        .execute(
+            &ctx,
+            json!({"pattern": "^needle$", "path": "lines", "context": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["total"], 1);
+    assert_eq!(
+        result["matches"],
+        json!([{"file": "lines", "line": 2, "text": "after"}])
+    );
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("1-first\rneedle\n2:after")
+    );
+}
+
+#[tokio::test]
+async fn grep_warns_about_oversized_lines_even_in_no_match_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut bytes = Vec::from(b"oversized-match".as_slice());
+    bytes.resize(1024 * 1024 + 1, b'x');
+    bytes.extend_from_slice(b"\nneedle\n");
+    std::fs::write(root.join("large"), bytes).unwrap();
+
+    let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
+    let grep = builtin("grep");
+    for (pattern, count) in [("oversized-match", 0), ("needle", 1)] {
+        let result = grep
+            .execute(&ctx, json!({"pattern": pattern, "path": "large"}))
+            .await
+            .unwrap();
+        assert_eq!(result["total"], count);
+        assert_eq!(result["metadata"]["warnings"].as_array().unwrap().len(), 1);
+        assert!(
+            result["metadata"]["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("Skipping oversized logical line")
+        );
+        if count > 0 {
+            assert_eq!(result["matches"][0]["line"], 2);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Upgraded read, write, edit, bash: permissions, ProjectScope, output caps
 // ---------------------------------------------------------------------------
