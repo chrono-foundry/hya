@@ -10,9 +10,10 @@ use futures::{StreamExt, stream};
 use hya_core::CoreError;
 use hya_core::kernel::{DeadlineCut, Emit, round};
 use hya_proto::{
-    Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, ToolCallId, ToolName,
+    Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
+    ToolName,
 };
-use hya_provider::EventStream;
+use hya_provider::{EventStream, ProviderError};
 use hya_tool::deadline::{self, Stage};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -20,24 +21,18 @@ use tokio_util::sync::CancellationToken;
 /// WrapUp starts 585 s into a 900 s budget, Final at 792 s.
 const BUDGET: Duration = Duration::from_secs(900);
 const WRAP_UP: Duration = Duration::from_secs(585);
+const FINAL: Duration = Duration::from_secs(792);
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
-/// Hold off Tokio's auto-advance while SQLite runs on its blocking thread.
-fn hold_paused_clock() -> tokio::sync::oneshot::Sender<()> {
-    let (hold, held) = tokio::sync::oneshot::channel::<()>();
-    tokio::task::spawn_blocking(move || held.blocking_recv());
-    hold
-}
-
-/// `events`, each once the clock is moved to its time since the run started.
+/// Deliver events at their scheduled time on the paused clock.
 fn paced(events: impl Iterator<Item = (Duration, Event)> + Send + 'static) -> EventStream {
     let start = Instant::now() - deadline::current().unwrap().elapsed();
     stream::iter(events)
         .then(move |(at, event)| async move {
-            tokio::time::advance((start + at).saturating_duration_since(Instant::now())).await;
+            tokio::time::sleep_until(start + at).await;
             Ok(event)
         })
         .boxed()
@@ -214,6 +209,15 @@ async fn collect(
     turn: Turn,
     events: impl Iterator<Item = (Duration, Event)> + Send + 'static,
 ) -> (round::Round, Vec<Event>) {
+    let (result, log) = collect_stream(turn, paced(events)).await;
+    let round = result.unwrap_or_else(|failure| panic!("round failed: {}", failure.error));
+    (round, log)
+}
+
+async fn collect_stream(
+    turn: Turn,
+    stream: EventStream,
+) -> (Result<round::Round, round::Failure>, Vec<Event>) {
     let log = Log::default();
     let round = round::collect(
         &log,
@@ -222,20 +226,105 @@ async fn collect(
         turn.message,
         0,
         &ModelRef::new("paced/model"),
-        paced(events),
+        stream,
         &CancellationToken::new(),
     )
-    .await
-    .unwrap_or_else(|failure| panic!("round failed: {}", failure.error));
+    .await;
     (round, log.0.into_inner().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn reasoning_deadline_drains_at_most_sixteen_ready_frames() {
+    for finish_frame in [16, 17] {
+        let from = secs(600);
+        let at = from + secs(90);
+        let _d = deadline::install_scoped_with_elapsed(BUDGET, from);
+        let turn = Turn::new();
+        let part = PartId::new();
+        let mut events = turn.reasoning(from, part, "draft", false);
+        events.extend((1..finish_frame).map(|_| {
+            (
+                at,
+                Event::ReasoningDelta {
+                    session: turn.session,
+                    message: turn.message,
+                    part,
+                    delta: "x".into(),
+                },
+            )
+        }));
+        let tokens = TokenUsage {
+            output: 42,
+            ..TokenUsage::default()
+        };
+        events.push((
+            at,
+            Event::MessageFinished {
+                session: turn.session,
+                message: turn.message,
+                role: Role::Assistant,
+                finish: FinishReason::Length,
+                tokens: Some(tokens),
+                cause: None,
+            },
+        ));
+        let (round, log) = collect(turn, events.into_iter()).await;
+        if finish_frame == 16 {
+            assert_eq!(round.deadline_cut, None);
+            assert_eq!(round.finish, FinishReason::Length);
+            assert_eq!(round.tokens, Some(tokens));
+            assert!(log.iter().any(|event| matches!(
+                event, Event::UsageRecorded { tokens: recorded, .. } if *recorded == tokens
+            )));
+        } else {
+            let cut = round
+                .deadline_cut
+                .expect("frame 17 exceeds the drain limit");
+            assert_eq!(cut.stage, Some(Stage::WrapUp));
+            assert_eq!(cut.reasoning, format!("draft{}", "x".repeat(16)));
+            assert_eq!(round.tokens, None);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reasoning_deadline_preserves_ready_eof_and_error() {
+    for error in [false, true] {
+        let from = secs(600);
+        let _d = deadline::install_scoped_with_elapsed(BUDGET, from);
+        let turn = Turn::new();
+        let part = PartId::new();
+        let at = Instant::now() + secs(90);
+        let tail = stream::once(async move {
+            tokio::time::sleep_until(at).await;
+            stream::iter(error.then(|| Err(ProviderError::Decode("bad frame".into()))))
+        })
+        .flatten();
+        let stream = paced(turn.reasoning(from, part, "draft", false).into_iter())
+            .chain(tail)
+            .boxed();
+        let (result, log) = collect_stream(turn, stream).await;
+        if error {
+            let Err(failure) = result else {
+                panic!("ready provider error was lost");
+            };
+            assert!(matches!(failure.error, CoreError::Provider(error)
+                if matches!(error.as_ref(), ProviderError::Decode(message) if message == "bad frame")));
+        } else {
+            let round = result.unwrap_or_else(|failure| panic!("round failed: {}", failure.error));
+            assert_eq!(round.deadline_cut, None);
+            assert_eq!(round.finish, FinishReason::Stop);
+        }
+        assert!(log.iter().any(|event| matches!(
+            event, Event::ReasoningReplace { text, .. } if text == "draft"
+        )));
+    }
 }
 
 /// Round-level reasoning guard: per-step cap cut, late untold-stage cut,
 /// disarming on text/tool/first-byte/finish, and reasoning grace windows.
 #[tokio::test(start_paused = true)]
 async fn round_reasoning_guard_cuts_and_disarms() {
-    let _hold = hold_paused_clock();
-
     // 1. Reasoning-only stream hits per-step cap (270 s) and persists open thought.
     {
         let _d = deadline::install_scoped(BUDGET);
@@ -341,42 +430,7 @@ async fn round_reasoning_guard_cuts_and_disarms() {
         assert_eq!(round.deadline_cut, None);
     }
 
-    // 5. Short step straddling WrapUp or starting after an untold stage gets reasoning grace.
-    for from in [WRAP_UP - secs(5), secs(600)] {
-        let _d = deadline::install_scoped(BUDGET);
-        let turn = Turn::new();
-        let part = PartId::new();
-        let mut events = turn.reasoning(from, part, "look up the format", false);
-        events.extend(turn.think_on(from, part, " then").take(3));
-        events.extend(turn.tool_call(from + secs(15), from + secs(20)));
-        let (round, _) = collect(turn, events.into_iter()).await;
-        assert_eq!(round.deadline_cut, None, "from={from:?}");
-        assert_eq!(round.tool_calls.len(), 1, "from={from:?}");
-    }
-
-    // 6. Long step starting after an untold WrapUp is cut after the 27 s grace.
-    {
-        let _d = deadline::install_scoped(BUDGET);
-        let turn = Turn::new();
-        let part = PartId::new();
-        let events = turn
-            .reasoning(secs(600), part, "compare the options", false)
-            .into_iter()
-            .chain(turn.think_on(secs(600), part, " again"));
-        let (round, _) = collect(turn, events).await;
-        let elapsed = deadline::current().unwrap().elapsed();
-        assert!((secs(627)..=secs(630)).contains(&elapsed), "{elapsed:?}");
-        let Some(DeadlineCut { stage, reasoning }) = round.deadline_cut else {
-            panic!("reasoning past the grace was not cut");
-        };
-        assert_eq!(stage, Some(Stage::WrapUp));
-        assert_eq!(
-            reasoning,
-            format!("compare the options{}", " again".repeat(5))
-        );
-    }
-
-    // 7. A finished step on an open stream is not cut past WrapUp.
+    // 5. A finished step on an open stream can continue past WrapUp.
     {
         let _d = deadline::install_scoped(BUDGET);
         let turn = Turn::new();
@@ -397,5 +451,119 @@ async fn round_reasoning_guard_cuts_and_disarms() {
         assert!(deadline::current().unwrap().elapsed() >= secs(700));
         assert_eq!(round.finish, FinishReason::Length);
         assert_eq!(round.deadline_cut, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrap_up_allows_45_seconds_of_reasoning_before_tool_call() {
+    for from in [WRAP_UP - secs(5), secs(600)] {
+        let _d = deadline::install_scoped(BUDGET);
+        let turn = Turn::new();
+        let part = PartId::new();
+        let mut events = turn.reasoning(from, part, "look up the format", false);
+        events.extend(turn.think_on(from, part, " then").take(9));
+        events.extend(turn.tool_call(from + secs(45), from + secs(45)));
+        let (round, _) = collect(turn, events.into_iter()).await;
+        assert_eq!(round.deadline_cut, None, "from={from:?}");
+        assert_eq!(round.finish, FinishReason::ToolCalls);
+        assert_eq!(round.tool_calls.len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reasoning_only_steps_cut_at_wrap_up_and_final() {
+    for (from, wait, stage) in [
+        (secs(600), secs(90), Stage::WrapUp),
+        (FINAL, secs(27), Stage::Final),
+    ] {
+        let _d = deadline::install_scoped(BUDGET);
+        let turn = Turn::new();
+        let part = PartId::new();
+        let events = turn
+            .reasoning(from, part, "compare the options", false)
+            .into_iter()
+            .chain(turn.think_on(from, part, " again").take(4))
+            .chain(turn.tool_call(from + secs(95), from + secs(95)));
+        let (round, log) = collect(turn, events).await;
+        let elapsed = deadline::current().unwrap().elapsed();
+        assert!(
+            (from + wait..from + wait + secs(1)).contains(&elapsed),
+            "{stage:?}: {elapsed:?}"
+        );
+        assert!(round.tool_calls.is_empty());
+        assert_eq!(round.finish, FinishReason::Stop);
+        let cut = round.deadline_cut.expect("reasoning-only step was cut");
+        assert_eq!(cut.stage, Some(stage));
+        assert_eq!(
+            cut.reasoning,
+            format!("compare the options{}", " again".repeat(4))
+        );
+        assert!(log.iter().any(|event| matches!(
+            event, Event::ReasoningReplace { text, .. } if text == &cut.reasoning
+        )));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_output_at_reasoning_deadline_preserves_round() {
+    for tool in [false, true] {
+        let from = secs(600);
+        let at = from + secs(90);
+        let _d = deadline::install_scoped_with_elapsed(BUDGET, from);
+        let turn = Turn::new();
+        let Turn { session, message } = turn;
+        let part = PartId::new();
+        let provider_data = Some(serde_json::json!({"encrypted_content": "replay"}));
+        let tokens = TokenUsage {
+            input: 100,
+            output: 40,
+            ..TokenUsage::default()
+        };
+        let mut events = turn.reasoning(from, part, "look up the format", false);
+        events.push((
+            at,
+            Event::ReasoningEnd {
+                session,
+                message,
+                part,
+                provider_data: provider_data.clone(),
+            },
+        ));
+        let finish = if tool {
+            events.extend(turn.tool_call(at, at));
+            events.pop();
+            FinishReason::ToolCalls
+        } else {
+            events.extend(turn.text(at, "answer"));
+            FinishReason::Stop
+        };
+        events.push((
+            at,
+            Event::MessageFinished {
+                session,
+                message,
+                role: Role::Assistant,
+                finish,
+                tokens: Some(tokens),
+                cause: None,
+            },
+        ));
+        let (round, log) = collect(turn, events.into_iter()).await;
+        assert_eq!(round.deadline_cut, None);
+        assert_eq!(round.finish, finish);
+        assert_eq!(round.tokens, Some(tokens));
+        assert_eq!(round.tool_calls.len(), usize::from(tool));
+        assert!(log.iter().any(|event| matches!(
+            event,
+            Event::ReasoningEnd { provider_data: data, .. } if data == &provider_data
+        )));
+        assert!(log.iter().any(|event| matches!(
+            event, Event::UsageRecorded { tokens: recorded, .. } if *recorded == tokens
+        )));
+        if !tool {
+            assert!(log.iter().any(|event| matches!(
+                event, Event::TextReplace { text, .. } if text == "answer"
+            )));
+        }
     }
 }

@@ -1235,11 +1235,11 @@ mod tests {
                 None,
             )
         };
-        let long = cut(format!("{}middle{}", "é".repeat(1_200), "終".repeat(2_000)));
+        let long = cut(format!("{}middle{}", "é".repeat(2_400), "終".repeat(4_000)));
         assert!(long.ends_with(&format!(
             "{}\n… [6 chars omitted] …\n{}",
-            "é".repeat(1_200),
-            "終".repeat(2_000)
+            "é".repeat(2_400),
+            "終".repeat(4_000)
         )));
         let short = cut("  check the header  ".to_string());
         assert!(short.ends_with("Where your thinking stopped:\ncheck the header"));

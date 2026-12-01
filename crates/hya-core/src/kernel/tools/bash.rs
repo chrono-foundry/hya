@@ -75,7 +75,7 @@ impl Tool for Bash {
     fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "bash",
-            "Run a shell command in the working directory with `bash -c` if Bash is on PATH, otherwise with `sh -c`. Returns combined stdout and stderr followed by one status line: `[exit code: N]`, `[still running: …]`, `[stopped: …]`, or `[not started: …]`. For output over 30,000 bytes, `output` shows the first 10,000 and last 20,000 bytes and names the file that holds all of it. `timeout` is how long this call waits. With a run time budget, one call waits at most a tenth of the budget. A command still running then is not stopped: the call returns what it has printed so far, and the command keeps running in the background, with its further output going to a file named in the result. Yielded commands are stopped when the run ends. Without a budget, a job started with `&` can outlive its shell; redirect its output to a file to keep it. If the end-of-budget cap ends the wait, Bash stops the command.",
+            "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The result combines stdout and stderr with `[exit code: N]`, `[still running: …]`, `[stopped: …]`, or `[not started: …]`. Above 30,000 bytes it shows the first 10,000 and last 20,000 and names the full output file. With a run budget each call waits at most one tenth of it. Bash returns when the shell exits. Jobs started with `&` can outlive the run. Redirect stdout and stderr to keep their logs, for example `cd /app && nohup cmd >out.log 2>&1 &`. At the wait limit a live command yields `still_running` with output and exit-file paths. Run shutdown stops yielded groups still under supervision. Cancellation or the end-of-budget cap stops the group during the call.",
             json!({
                 "command": {"type": "string", "description": "Shell command"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "description": "Seconds this call waits for the command. Default 300. With a run time budget, one call waits at most a tenth of the budget. A command still running then keeps running in the background, unless the end-of-budget cap ends the wait."},
@@ -190,10 +190,12 @@ impl Tool for Bash {
                     let printed = std::fs::metadata(&path)?.len();
                     let spilled = if printed > MAX_OUTPUT_BYTES {
                         Some(
-                            spill_output_to_workdir(&path, &workdir).unwrap_or_else(|_| {
-                                job.dir = None;
-                                path.clone()
-                            }),
+                            spill_output_to_workdir(&path, &workdir, printed).unwrap_or_else(
+                                |_| {
+                                    job.dir = None;
+                                    path.clone()
+                                },
+                            ),
                         )
                     } else {
                         None
@@ -356,9 +358,9 @@ impl Drop for Job {
 
 static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically publish a finished/stopped truncated output file into
+/// Atomically publish the sampled prefix of a finished/stopped output file into
 /// `<workdir>/.hya/tool-output/tool_<millis>_<pid>_<id>.txt` with mode `0o600`.
-fn spill_output_to_workdir(source: &Path, workdir: &Path) -> io::Result<PathBuf> {
+fn spill_output_to_workdir(source: &Path, workdir: &Path, len: u64) -> io::Result<PathBuf> {
     let artifact_root = workdir.join(".hya/tool-output");
     std::fs::create_dir_all(&artifact_root)?;
     let millis = SystemTime::now()
@@ -391,11 +393,29 @@ fn spill_output_to_workdir(source: &Path, workdir: &Path) -> io::Result<PathBuf>
         path: staged_path,
         armed: true,
     };
-    let mut src = File::open(source)?;
-    io::copy(&mut src, &mut dest)?;
+    let src = File::open(source)?;
+    io::copy(&mut src.take(len), &mut dest)?;
     // The rename publishes a complete scratch file without requiring crash durability.
     drop(dest);
     std::fs::rename(&guard.path, &published)?;
     guard.armed = false;
     Ok(published)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_copies_only_the_sampled_prefix() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("output");
+        let mut bytes = vec![b'a'; 32_000];
+        bytes.extend([b'b'; 4_000]);
+        std::fs::write(&source, &bytes)?;
+
+        let published = spill_output_to_workdir(&source, dir.path(), 32_000)?;
+        assert_eq!(std::fs::read(published)?, bytes[..32_000]);
+        Ok(())
+    }
 }

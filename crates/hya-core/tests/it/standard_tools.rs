@@ -846,7 +846,7 @@ async fn read_directory_sorts_and_pages_with_directory_suffixes() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_budgeted_completion_waits_for_background_output() {
+async fn bash_budgeted_completion_follows_shell_exit() {
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
@@ -863,20 +863,32 @@ async fn bash_budgeted_completion_waits_for_background_output() {
     .unwrap();
     assert_eq!(result["output"], "[exit code: 0]");
 
-    let result = bash
-        .execute(
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        bash.execute(
             &ctx,
-            json!({"command": "(sleep 0.1; printf background) & exit 7"}),
-        )
-        .await
-        .unwrap();
+            json!({"command": "sleep 30 >/dev/null 2>&1 & echo $! > bg.pid; exit 7"}),
+        ),
+    )
+    .await
+    .expect("background job delayed shell completion")
+    .unwrap();
     assert_eq!(result["exit_code"], 7);
-    assert_eq!(result["output"], "background\n[exit code: 7]");
+    assert_eq!(result["output"], "[exit code: 7]");
+    let pid: libc::pid_t = std::fs::read_to_string(root.join("bg.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: clean up the sleeper started by this test.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn bash_budget_cap_stops_a_descendant_that_closed_the_sentinel() {
+async fn bash_budget_cap_stops_a_descendant_that_closed_its_fds() {
     use std::time::{Duration, Instant};
 
     let dir = tempfile::tempdir().unwrap();
@@ -889,15 +901,16 @@ async fn bash_budget_cap_stops_a_descendant_that_closed_the_sentinel() {
         Duration::from_millis(4600),
     );
 
-    // Hold the budget clock until a live descendant has closed its inherited descriptors.
+    // Hold the budget clock until a live foreground descendant has closed its inherited descriptors.
     let pid_path = root.join("child.pid");
     let ready = tokio::task::spawn_blocking(move || {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(raw) = std::fs::read_to_string(&pid_path)
-                && let Ok(pid) = raw.parse::<u32>()
+                && let Some((pid, leader)) = raw.split_once(' ')
+                && let (Ok(pid), Ok(leader)) = (pid.parse::<u32>(), leader.parse::<u32>())
             {
-                break Some(pid);
+                break Some((pid, leader));
             }
             if Instant::now() >= end {
                 break None;
@@ -909,7 +922,7 @@ async fn bash_budget_cap_stops_a_descendant_that_closed_the_sentinel() {
     let (result, pid) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(
             bash.execute(&ctx, json!({
-                "command": "python3 -c 'import os,time; os.closerange(0,65536); open(\"child.pid\",\"w\").write(str(os.getpid())); time.sleep(3)' & exit 0"
+                "command": "python3 -c 'import os,sys,time; os.closerange(0,65536); open(\"child.pid.tmp\",\"w\").write(f\"{os.getpid()} {sys.argv[1]}\"); os.replace(\"child.pid.tmp\",\"child.pid\"); time.sleep(3)' \"$$\" & wait \"$!\""
             })),
             async {
                 let pid = ready.await.unwrap();
@@ -920,7 +933,8 @@ async fn bash_budget_cap_stops_a_descendant_that_closed_the_sentinel() {
     })
     .await
     .unwrap();
-    let pid = pid.expect("descendant started");
+    let (pid, leader) = pid.expect("descendant started");
+    assert_ne!(pid, leader, "Python must be a descendant of the shell");
     let result = result.unwrap();
     assert_eq!(result["metadata"]["timedOut"], true);
     assert!(

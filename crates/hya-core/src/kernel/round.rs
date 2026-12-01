@@ -1,9 +1,10 @@
 //! One model round: drain a provider stream into durable events.
 
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use hya_proto::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     UsagePurpose,
@@ -222,6 +223,25 @@ struct ReasoningTimer<'a> {
     sleep: Pin<Box<Sleep>>,
 }
 
+fn reasoning_cut_wait(
+    deadline: &RunDeadline,
+    session: SessionId,
+) -> Option<(Duration, Option<Stage>)> {
+    let (raw_wait, stage) = deadline.next_reasoning_cut(session)?;
+    if stage != Some(Stage::WrapUp) {
+        return Some((raw_wait, stage));
+    }
+    let wrap_up_floor = Duration::from_secs(90)
+        .min(deadline.remaining().saturating_sub(deadline.final_window()) / 2);
+    let wait = raw_wait.max(wrap_up_floor);
+    let cap = deadline.reasoning_step_cap();
+    Some(if wait > cap {
+        (cap, None)
+    } else {
+        (wait, stage)
+    })
+}
+
 async fn drain(
     emit: &dyn Emit,
     complete: Option<&dyn CompleteText>,
@@ -234,16 +254,20 @@ async fn drain(
     // Armed once, by the round's first reasoning: waiting for the first
     // byte is never cut, and a stream that keeps reasoning still meets it.
     let mut checkpoint: Option<ReasoningTimer> = None;
+    let mut expired = None;
     loop {
-        let reasoning_only = !(drained.saw_text_part || drained.saw_tool_start);
+        if drained.saw_text_part || drained.saw_tool_start || drained.finish.is_some() {
+            checkpoint = None;
+            expired = None;
+        }
         let item = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 drained.finish = Some(FinishReason::Cancelled);
                 break;
             }
-            // Ahead of the stream, so buffered chunks cannot hold off a
-            // checkpoint that has passed.
+            // Give already-ready frames a bounded chance to disarm an expired
+            // checkpoint, even when the stream keeps producing reasoning.
             Some(stage) = async {
                 let ReasoningTimer { deadline, stage: next, sleep } = checkpoint.as_mut()?;
                 sleep.await;
@@ -251,22 +275,38 @@ async fn drain(
                 Some(next.map(|stage| deadline.stage().max(stage).min(Stage::Final)).or_else(|| {
                     deadline.next_checkpoint(session).and_then(|(delay, stage)| delay.is_zero().then_some(stage))
                 }))
-            }, if reasoning_only && checkpoint.is_some() => {
-                let reasoning = drained
-                    .reasoned
-                    .iter()
-                    .chain(drained.reasoning.0.iter().map(|(_, body)| body))
-                    .filter(|body| !body.is_empty())
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                drained.deadline_cut = Some(DeadlineCut { stage, reasoning });
-                drained.finish = Some(FinishReason::Stop);
-                break;
+            }, if checkpoint.is_some() && expired.is_none() => {
+                expired = Some((stage, 16));
+                continue;
             }
-            item = stream.next() => match item {
-                Some(item) => item,
-                None => break,
+            ready = async {
+                if let Some((_, polls_left)) = &mut expired {
+                    if *polls_left == 0 {
+                        return None;
+                    }
+                    *polls_left -= 1;
+                    stream.next().now_or_never()
+                } else {
+                    Some(stream.next().await)
+                }
+            } => match ready {
+                Some(Some(item)) => item,
+                Some(None) => break,
+                None => {
+                    if let Some((stage, _)) = expired {
+                        let reasoning = drained
+                            .reasoned
+                            .iter()
+                            .chain(drained.reasoning.0.iter().map(|(_, body)| body))
+                            .filter(|body| !body.is_empty())
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        drained.deadline_cut = Some(DeadlineCut { stage, reasoning });
+                        drained.finish = Some(FinishReason::Stop);
+                    }
+                    break;
+                }
             },
         };
         let event = match item {
@@ -290,8 +330,6 @@ async fn drain(
                 ..
             } => {
                 drained.finish = Some(reported);
-                // The step is over, even if the stream stays open.
-                checkpoint = None;
                 if let Some(update) = reported_tokens {
                     drained
                         .tokens
@@ -355,7 +393,7 @@ async fn drain(
                     // A step that starts near or past the checkpoint gets the
                     // grace to finish thinking (docs/kernel.md).
                     checkpoint = hya_tool::deadline::current().and_then(|deadline| {
-                        let (wait, stage) = deadline.next_reasoning_cut(session)?;
+                        let (wait, stage) = reasoning_cut_wait(deadline, session)?;
                         Some(ReasoningTimer {
                             deadline,
                             stage,

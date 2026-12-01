@@ -562,16 +562,7 @@ async fn engine_turn_reasoning_cut_compaction_and_replay() {
                         })),
                     },
                 ));
-                events.push((
-                    secs(700),
-                    Event::ReasoningDelta {
-                        session,
-                        message,
-                        part,
-                        delta: String::new(),
-                    },
-                ));
-                paced(events.into_iter())
+                paced(events.into_iter().chain(turn.think_on(secs(0), part, "")))
             }) as Script,
             next,
         ];

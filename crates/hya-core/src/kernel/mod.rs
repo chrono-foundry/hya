@@ -94,8 +94,8 @@ fn is_reasoning_dropped_notice(text: &str) -> bool {
 
 /// Keep the premise and latest conclusion of a reasoning-only step.
 pub fn format_reasoning_excerpt(reasoning: &str) -> String {
-    const HEAD_CHARS: usize = 1_200;
-    const TAIL_CHARS: usize = 2_000;
+    const HEAD_CHARS: usize = 2_400;
+    const TAIL_CHARS: usize = 4_000;
     let count = reasoning.chars().count();
     if count <= HEAD_CHARS + TAIL_CHARS {
         return reasoning.to_owned();

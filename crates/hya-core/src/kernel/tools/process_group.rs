@@ -1,13 +1,11 @@
 //! Unix process group supervision for Bash calls.
 
-use std::io::{self, PipeReader, Read as _};
-use std::os::fd::AsRawFd as _;
+use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use tokio::io::unix::AsyncFd;
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -27,133 +25,53 @@ pub enum GroupOutcome {
     Yielded(u32),
 }
 
-/// Tracks the original group until none of its members can do more work.
-pub struct ProcessGroup {
+#[cfg(target_os = "linux")]
+struct ProcessGroup {
     pgid: u32,
-    #[cfg(target_os = "linux")]
     quiet_scan: Option<(Vec<(u32, u64)>, std::time::Instant)>,
 }
 
+#[cfg(target_os = "linux")]
 impl ProcessGroup {
-    /// Start tracking a freshly spawned group leader.
-    pub fn new(pgid: u32) -> Self {
-        Self {
-            pgid,
-            #[cfg(target_os = "linux")]
-            quiet_scan: None,
-        }
-    }
-
-    /// Linux and macOS can inspect the group while the leader reserves its PGID.
-    /// Other Unix systems reap it before probing for the group's absence.
-    pub fn finished(
-        &mut self,
-        _try_reap: impl FnOnce() -> io::Result<Option<ExitStatus>>,
-    ) -> io::Result<bool> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if !leader_exited(self.pgid)? {
-            return Ok(false);
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        if _try_reap()?.is_none() {
-            return Ok(false);
-        }
-        self.members_quiet()
-    }
-
     fn members_quiet(&mut self) -> io::Result<bool> {
-        #[cfg(target_os = "linux")]
+        // A fork can move the last live member past a directory iterator.
+        // Keep the leader waitable until two polls agree on the identities left behind.
+        let Some(zombies) = group_zombies(std::path::Path::new("/proc"), self.pgid)? else {
+            self.quiet_scan = None;
+            return Ok(false);
+        };
+        if let Some((previous, since)) = &self.quiet_scan
+            && previous == &zombies
         {
-            // Pipe EOF only proves that its writers closed their descriptors.
-            // A live descendant can still fork past a single /proc traversal.
-            // Require two matching scans and retain the waitable leader to pin
-            // the PGID until completion or cancellation.
-            let Some(zombies) = group_zombies(std::path::Path::new("/proc"), self.pgid)? else {
-                self.quiet_scan = None;
-                return Ok(false);
-            };
-            if let Some((previous, since)) = &self.quiet_scan
-                && previous == &zombies
-            {
-                return Ok(since.elapsed() >= POLL_INTERVAL);
-            }
-            self.quiet_scan = Some((zombies, std::time::Instant::now()));
-            Ok(false)
+            return Ok(since.elapsed() >= POLL_INTERVAL);
         }
-        #[cfg(target_os = "macos")]
-        {
-            // Darwin includes the waitable leader. Two slots distinguish it
-            // from a group that still has children and may need cancellation.
-            let mut pids = [0 as libc::pid_t; 2];
-            // SAFETY: the supplied size is the writable PID array's byte length.
-            let count = unsafe {
-                libc::proc_listpgrppids(
-                    self.pgid as libc::pid_t,
-                    pids.as_mut_ptr().cast(),
-                    size_of_val(&pids) as libc::c_int,
-                )
-            };
-            if count <= 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(count == 1 && pids[0] == self.pgid as libc::pid_t)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        Ok(!signal_group(self.pgid, 0)?)
+        self.quiet_scan = Some((zombies, std::time::Instant::now()));
+        Ok(false)
     }
 }
 
-/// A shell in its own process group. Budgeted calls keep the leader waitable
-/// until the group finishes, so its PGID cannot be reused during supervision.
+/// A shell in its own process group. Normal completion follows the shell leader.
+/// Forced stops retain the leader's PID until process group termination.
 pub struct BudgetGroup {
     child: Child,
-    wait_for_descendants: bool,
-    reaped_status: Option<ExitStatus>,
-    sentinel: Option<AsyncFd<PipeReader>>,
-    monitor: ProcessGroup,
+    pgid: u32,
+    kill_on_drop: bool,
 }
 
 impl BudgetGroup {
-    /// Start the shell. For an unbudgeted bare call, completion follows the leader alone.
-    fn spawn(mut command: Command, wait_for_descendants: bool) -> io::Result<Self> {
-        command.process_group(0);
-        let (sentinel, writer) = if wait_for_descendants {
-            let (reader, writer) = std::io::pipe()?;
-            // SAFETY: the new pipe reader is read-only with no other status flags.
-            if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let fd = writer.as_raw_fd();
-            // Clear CLOEXEC only in this child. Concurrent spawns cannot inherit its writer.
-            // SAFETY: fcntl is async-signal-safe and writer is held until after spawn.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            (Some(AsyncFd::new(reader)?), Some(writer))
-        } else {
-            (None, None)
-        };
-        let child = command.spawn()?;
-        drop(writer);
+    fn spawn(mut command: Command) -> io::Result<Self> {
+        let child = command.process_group(0).spawn()?;
         let pgid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
         Ok(Self {
             child,
-            monitor: ProcessGroup::new(pgid),
-            wait_for_descendants,
-            reaped_status: None,
-            sentinel,
+            pgid,
+            kill_on_drop: true,
         })
     }
 
-    /// Admit before spawning. The same task owns the registration and shell
-    /// from foreground execution through a possible yield and exit-file rename.
+    /// Run the shell and supervise it through any yield and exit-file rename.
     pub async fn run(
         command: Command,
         deadline: Option<&RunDeadline>,
@@ -166,7 +84,7 @@ impl BudgetGroup {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let mut group = Self::spawn(command, deadline.is_some())?;
+        let mut group = Self::spawn(command)?;
         let end = deadline.map(|d| tokio::time::Instant::now() + d.remaining());
         let cancel = cancel.child_token();
         let abandoned = cancel.clone().drop_guard();
@@ -181,10 +99,14 @@ impl BudgetGroup {
                         return Err(ToolError::Cancelled);
                     }
                     () = shutdown.cancelled() => {
-                        group.stop().await?;
-                        return Err(ToolError::Cancelled);
+                        let status = group.try_wait()?;
+                        if status.is_none() {
+                            group.stop().await?;
+                            return Err(ToolError::Cancelled);
+                        }
+                        status
                     }
-                    status = group.wait_for_group() => Some(status?),
+                    status = group.wait_for_shell() => Some(status?),
                     () = timer => group.try_wait()?,
                 };
                 if let Some(status) = status {
@@ -193,14 +115,14 @@ impl BudgetGroup {
                     group.stop().await?;
                     Ok(GroupOutcome::Stopped)
                 } else {
-                    Ok(GroupOutcome::Yielded(group.monitor.pgid))
+                    Ok(GroupOutcome::Yielded(group.pgid))
                 }
             }
             .await;
             let yielded = matches!(foreground, Ok(GroupOutcome::Yielded(_)));
             let _ = reply.send(foreground);
             if yielded && let Err(error) = group.supervise(exit, cancel, shutdown, end).await {
-                eprintln!("record Bash exit for group {}: {error}", group.monitor.pgid);
+                eprintln!("record Bash exit for group {}: {error}", group.pgid);
             }
         });
         let outcome = result.await.map_err(io::Error::other)?;
@@ -208,65 +130,18 @@ impl BudgetGroup {
         outcome
     }
 
-    fn eof(mut reader: &PipeReader) -> io::Result<()> {
-        let mut buf = [0; 1024];
-        while reader.read(&mut buf)? != 0 {}
-        Ok(())
+    async fn wait_for_shell(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        self.kill_on_drop = false;
+        Ok(status)
     }
 
-    fn group_finished(&mut self) -> io::Result<bool> {
-        self.monitor.finished(|| {
-            if self.reaped_status.is_none() {
-                self.reaped_status = self.child.try_wait()?;
-            }
-            Ok(self.reaped_status)
-        })
-    }
-
-    /// Wait for the original group. A detached writer can keep the pipe open.
-    async fn wait_for_group(&mut self) -> io::Result<ExitStatus> {
-        while self.wait_for_descendants && !self.group_finished()? {
-            if let Some(sentinel) = &self.sentinel {
-                tokio::select! {
-                    result = sentinel.async_io(tokio::io::Interest::READABLE, Self::eof) => {
-                        result?;
-                        self.sentinel = None;
-                    }
-                    () = tokio::time::sleep(POLL_INTERVAL) => {}
-                }
-            } else {
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-        }
-        match self.reaped_status {
-            Some(status) => Ok(status),
-            None => self.child.wait().await,
-        }
-    }
-
-    /// Return the leader's status only when supervision has finished.
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        if let Some(sentinel) = &self.sentinel {
-            match Self::eof(sentinel.get_ref()) {
-                Ok(()) => self.sentinel = None,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e),
-            }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.kill_on_drop = false;
         }
-        if self.wait_for_descendants && !self.group_finished()? {
-            return Ok(None);
-        }
-        match self.reaped_status {
-            Some(status) => Ok(Some(status)),
-            None => self.child.try_wait(),
-        }
-    }
-
-    fn kill(&self) -> io::Result<()> {
-        if self.child.id().is_some() {
-            kill_group(self.monitor.pgid)?;
-        }
-        Ok(())
+        Ok(status)
     }
 
     /// Kill group members and reap the shell. A writer outside the group can stay open.
@@ -277,7 +152,7 @@ impl BudgetGroup {
                 .map_err(io::Error::other)??;
             self.child.wait().await?;
         }
-        self.sentinel = None;
+        self.kill_on_drop = false;
         Ok(())
     }
 
@@ -299,7 +174,7 @@ impl BudgetGroup {
             () = cancel.cancelled() => self.try_wait()?,
             () = shutdown.cancelled() => self.try_wait()?,
             () = timeout => self.try_wait()?,
-            status = self.wait_for_group() => Some(status?),
+            status = self.wait_for_shell() => Some(status?),
         };
         let code = if let Some(status) = status {
             status.code().or_else(|| status.signal().map(|s| 128 + s))
@@ -315,7 +190,9 @@ impl BudgetGroup {
 
 impl Drop for BudgetGroup {
     fn drop(&mut self) {
-        let _ = self.kill();
+        if self.kill_on_drop && self.child.id().is_some() {
+            let _ = kill_group(self.pgid);
+        }
     }
 }
 
@@ -343,6 +220,7 @@ fn signal_group(pgid: u32, signal: libc::c_int) -> io::Result<bool> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 /// Observe the leader's exit without releasing its PID.
 fn leader_exited(pgid: u32) -> io::Result<bool> {
     // SAFETY: waitid writes one siginfo_t. WNOWAIT leaves the child waitable;
@@ -367,7 +245,10 @@ fn leader_exited(pgid: u32) -> io::Result<bool> {
 pub fn finish_group_termination(pgid: u32) -> io::Result<()> {
     let until = std::time::Instant::now() + Duration::from_secs(2);
     #[cfg(target_os = "linux")]
-    let mut group = ProcessGroup::new(pgid);
+    let mut group = ProcessGroup {
+        pgid,
+        quiet_scan: None,
+    };
     loop {
         kill_group(pgid)?;
         #[cfg(target_os = "linux")]
@@ -389,7 +270,7 @@ pub fn finish_group_termination(pgid: u32) -> io::Result<()> {
     }
 }
 
-/// Return the zombie process identities, or None if any member could still do work.
+/// Return the zombie process identities, or None while any group member is live.
 #[cfg(target_os = "linux")]
 fn group_zombies(proc_root: &std::path::Path, pgid: u32) -> io::Result<Option<Vec<(u32, u64)>>> {
     let mut zombies = Vec::new();
@@ -405,8 +286,11 @@ fn group_zombies(proc_root: &std::path::Path, pgid: u32) -> io::Result<Option<Ve
             continue;
         };
         let path = entry.path();
-        let Some(leader) = proc_stat(&path)? else {
-            continue;
+        let leader = match proc_stat(&path) {
+            Ok(Some(leader)) => leader,
+            Ok(None) => continue,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(e) => return Err(e),
         };
         if leader.group != pgid {
             continue;
@@ -414,25 +298,37 @@ fn group_zombies(proc_root: &std::path::Path, pgid: u32) -> io::Result<Option<Ve
         if !leader.dead {
             return Ok(None);
         }
-
-        // A process can still have live threads after its main thread exits.
-        let Some(tasks) = still_present(std::fs::read_dir(path.join("task")))? else {
-            continue;
-        };
-        for task in tasks {
-            let Some(task) = still_present(task)? else {
-                continue;
-            };
-            if let Some(stat) = proc_stat(&task.path())?
-                && !stat.dead
-            {
-                return Ok(None);
-            }
+        match has_live_threads(&path) {
+            Ok(false) => {}
+            Ok(true) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(e) => return Err(e),
         }
         zombies.push((pid, leader.start));
     }
     zombies.sort_unstable();
     Ok(Some(zombies))
+}
+
+#[cfg(target_os = "linux")]
+fn has_live_threads(path: &std::path::Path) -> io::Result<bool> {
+    // A worker thread can outlive the main thread.
+    let Some(tasks) = ignore_vanished(std::fs::read_dir(path.join("task")))? else {
+        return Ok(false);
+    };
+    for task in tasks {
+        let Some(task) = ignore_vanished(task)? else {
+            continue;
+        };
+        let task = task.path();
+        if task.file_name() != path.file_name()
+            && let Some(stat) = proc_stat(&task)?
+            && !stat.dead
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -444,9 +340,13 @@ struct ProcStat {
 
 #[cfg(target_os = "linux")]
 fn proc_stat(path: &std::path::Path) -> io::Result<Option<ProcStat>> {
-    let Some(stat) = still_present(std::fs::read(path.join("stat")))? else {
+    let Some(stat) = ignore_vanished(std::fs::read(path.join("stat")))? else {
         return Ok(None);
     };
+    // procfs can return EOF if the task exits between open and read.
+    if stat.is_empty() {
+        return Ok(None);
+    }
     // comm may contain spaces, closing parentheses, and non-UTF8 bytes.
     let invalid = || {
         io::Error::new(
@@ -472,14 +372,17 @@ fn proc_stat(path: &std::path::Path) -> io::Result<Option<ProcStat>> {
 
 #[cfg(target_os = "linux")]
 fn still_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match ignore_vanished(result) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ignore_vanished<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
-            ) || e.raw_os_error() == Some(libc::ESRCH) =>
-        {
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
             Ok(None)
         }
         Err(e) => Err(e),
@@ -497,6 +400,17 @@ mod tests {
             still_present::<()>(Err(io::ErrorKind::PermissionDenied.into()))?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_proc_stat_from_a_vanished_task_is_skipped() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("group-scan-{}", hya_proto::SessionId::new()));
+        fs::create_dir_all(root.join("42"))?;
+        fs::write(root.join("42/stat"), "")?;
+        let result = group_zombies(&root, 10);
+        fs::remove_dir_all(root)?;
+        assert_eq!(result?, Some(vec![]));
         Ok(())
     }
 
