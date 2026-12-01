@@ -85,8 +85,8 @@ pub struct Round {
 /// A reasoning-only stream stopped at a run-deadline stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadlineCut {
-    /// The newly reached stage, or None for a step capped before its next stage.
-    pub stage: Option<Stage>,
+    /// The newly reached stage.
+    pub stage: Stage,
     /// The reasoning the step streamed before the cut.
     pub reasoning: String,
 }
@@ -219,27 +219,19 @@ pub async fn collect(
 
 struct ReasoningTimer<'a> {
     deadline: &'a RunDeadline,
-    stage: Option<Stage>,
+    stage: Stage,
     sleep: Pin<Box<Sleep>>,
 }
 
-fn reasoning_cut_wait(
-    deadline: &RunDeadline,
-    session: SessionId,
-) -> Option<(Duration, Option<Stage>)> {
-    let (raw_wait, stage) = deadline.next_reasoning_cut(session)?;
-    if stage != Some(Stage::WrapUp) {
+fn reasoning_cut_wait(deadline: &RunDeadline, session: SessionId) -> Option<(Duration, Stage)> {
+    let (delay, stage) = deadline.next_checkpoint(session)?;
+    let raw_wait = delay.max(deadline.reasoning_grace());
+    if stage != Stage::WrapUp {
         return Some((raw_wait, stage));
     }
     let wrap_up_floor = Duration::from_secs(90)
         .min(deadline.remaining().saturating_sub(deadline.final_window()) / 2);
-    let wait = raw_wait.max(wrap_up_floor);
-    let cap = deadline.reasoning_step_cap();
-    Some(if wait > cap {
-        (cap, None)
-    } else {
-        (wait, stage)
-    })
+    Some((raw_wait.max(wrap_up_floor), stage))
 }
 
 async fn drain(
@@ -272,9 +264,7 @@ async fn drain(
                 let ReasoningTimer { deadline, stage: next, sleep } = checkpoint.as_mut()?;
                 sleep.await;
                 // A late wake can find the run past the stage it waited for.
-                Some(next.map(|stage| deadline.stage().max(stage).min(Stage::Final)).or_else(|| {
-                    deadline.next_checkpoint(session).and_then(|(delay, stage)| delay.is_zero().then_some(stage))
-                }))
+                Some(deadline.stage().max(*next).min(Stage::Final))
             }, if checkpoint.is_some() && expired.is_none() => {
                 expired = Some((stage, 16));
                 continue;

@@ -861,7 +861,7 @@ mod tests {
         };
         let cut = super::super::deadline_cut_notice(
             &super::super::DeadlineCut {
-                stage: Some(hya_tool::deadline::Stage::WrapUp),
+                stage: hya_tool::deadline::Stage::WrapUp,
                 reasoning: "so the parser needs one more case".to_string(),
             },
             Some("HEADLESS RUN — TIME: 1s of 2s used, 1s left.".to_string()),
@@ -971,7 +971,7 @@ mod tests {
         };
         let notice_text = super::super::deadline_cut_notice(
             &super::super::DeadlineCut {
-                stage: Some(hya_tool::deadline::Stage::WrapUp),
+                stage: hya_tool::deadline::Stage::WrapUp,
                 reasoning: "half a plan".to_string(),
             },
             None,
@@ -1113,7 +1113,7 @@ mod tests {
         };
         let notice_text = super::super::deadline_cut_notice(
             &super::super::DeadlineCut {
-                stage: Some(hya_tool::deadline::Stage::WrapUp),
+                stage: hya_tool::deadline::Stage::WrapUp,
                 reasoning: "half a plan".to_string(),
             },
             None,
@@ -1229,7 +1229,7 @@ mod tests {
         let cut = |reasoning: String| {
             super::super::deadline_cut_notice(
                 &super::super::DeadlineCut {
-                    stage: Some(hya_tool::deadline::Stage::Final),
+                    stage: hya_tool::deadline::Stage::Final,
                     reasoning,
                 },
                 None,

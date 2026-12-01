@@ -280,7 +280,7 @@ async fn reasoning_deadline_drains_at_most_sixteen_ready_frames() {
             let cut = round
                 .deadline_cut
                 .expect("frame 17 exceeds the drain limit");
-            assert_eq!(cut.stage, Some(Stage::WrapUp));
+            assert_eq!(cut.stage, Stage::WrapUp);
             assert_eq!(cut.reasoning, format!("draft{}", "x".repeat(16)));
             assert_eq!(round.tokens, None);
         }
@@ -321,11 +321,11 @@ async fn reasoning_deadline_preserves_ready_eof_and_error() {
     }
 }
 
-/// Round-level reasoning guard: per-step cap cut, late untold-stage cut,
+/// Round-level reasoning guard: untold-stage cut,
 /// disarming on text/tool/first-byte/finish, and reasoning grace windows.
 #[tokio::test(start_paused = true)]
 async fn round_reasoning_guard_cuts_and_disarms() {
-    // 1. Reasoning-only stream hits per-step cap (270 s) and persists open thought.
+    // 1. Reasoning-only stream runs until WrapUp and persists open thought.
     {
         let _d = deadline::install_scoped(BUDGET);
         let turn = Turn::new();
@@ -338,26 +338,28 @@ async fn round_reasoning_guard_cuts_and_disarms() {
         )
         .await;
         let elapsed = deadline::current().unwrap().elapsed();
-        assert!((secs(270)..=secs(275)).contains(&elapsed), "{elapsed:?}");
+        assert!(
+            (WRAP_UP..WRAP_UP + secs(1)).contains(&elapsed),
+            "{elapsed:?}"
+        );
         assert!(round.tool_calls.is_empty());
         assert_eq!(round.finish, FinishReason::Stop);
         let Some(DeadlineCut { stage, reasoning }) = round.deadline_cut else {
-            panic!("reasoning-only stream exceeded its cap");
+            panic!("reasoning-only stream passed WrapUp");
         };
-        assert_eq!(stage, None);
+        assert_eq!(stage, Stage::WrapUp);
         assert_eq!(
             deadline::current()
                 .unwrap()
                 .next_checkpoint(turn.session)
-                .unwrap()
-                .1,
-            Stage::WrapUp
+                .unwrap(),
+            (Duration::ZERO, Stage::WrapUp)
         );
         let thought = reasoning
             .strip_prefix("plan the parser\n\n")
             .unwrap_or_else(|| panic!("{reasoning}"));
         assert!(
-            (53..=54).contains(&thought.len()) && thought.chars().all(|c| c == 'x'),
+            (116..=117).contains(&thought.len()) && thought.chars().all(|c| c == 'x'),
             "{thought}"
         );
         assert!(log.iter().any(|event| matches!(
@@ -407,12 +409,13 @@ async fn round_reasoning_guard_cuts_and_disarms() {
         assert_eq!(round.finish, FinishReason::Stop);
     }
 
-    // 3. Tool input starting before WrapUp disarms the guard even if requested after.
+    // 3. Reasoning can continue until tool input starts before WrapUp, even if
+    // the call is requested after WrapUp.
     {
         let _d = deadline::install_scoped(BUDGET);
         let turn = Turn::new();
         let mut events = turn.reasoning(secs(0), PartId::new(), "need a file", true);
-        events.extend(turn.tool_call(secs(10), secs(700)));
+        events.extend(turn.tool_call(secs(500), secs(700)));
         let (round, _) = collect(turn, events.into_iter()).await;
         assert!(deadline::current().unwrap().elapsed() >= secs(700));
         assert_eq!(round.deadline_cut, None);
@@ -493,7 +496,7 @@ async fn reasoning_only_steps_cut_at_wrap_up_and_final() {
         assert!(round.tool_calls.is_empty());
         assert_eq!(round.finish, FinishReason::Stop);
         let cut = round.deadline_cut.expect("reasoning-only step was cut");
-        assert_eq!(cut.stage, Some(stage));
+        assert_eq!(cut.stage, stage);
         assert_eq!(
             cut.reasoning,
             format!("compare the options{}", " again".repeat(4))
