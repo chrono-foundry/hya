@@ -5,13 +5,16 @@ use std::sync::Arc;
 use hya_proto::context::{COMPACT_CONTEXT_MARKER, marker_criteria};
 use hya_proto::context_tokens::{TokenAccounting, TokenAccountingMode};
 use hya_proto::{
-    CompactionStrategy, Event, MessageId, Projection, Role, SessionId, StepCut, TodoItem,
+    CompactionStrategy, Event, Message, MessageId, Projection, Role, SessionId, StepCut, TodoItem,
 };
 use hya_tool::rewrite::{Pressure, RewriteCtx, Rewriter, ToolError};
 
 use super::request::{collect_text, compacted_messages, is_marker};
 use super::round::system_message_events;
 use crate::error::CoreError;
+
+mod token_cache;
+pub use token_cache::RoundTokenCache;
 
 /// Share of `max_context` (percent) the request may fill before the context
 /// is reduced.
@@ -52,7 +55,31 @@ pub async fn before_round(
     cx: RewriteCtx<'_>,
     extensions: &[Arc<dyn Rewriter>],
 ) -> Result<bool, ToolError> {
-    let mut pressure = measure(&cx, cx.projection, false).await?;
+    before_round_impl(cx, extensions, None, None).await
+}
+
+/// Reduce context using the rendered messages of `cx.projection` and the
+/// turn's memoized part estimates. Re-render if an extension changes the log.
+pub async fn before_round_cached(
+    cx: RewriteCtx<'_>,
+    extensions: &[Arc<dyn Rewriter>],
+    messages: &[Message],
+    cache: &mut RoundTokenCache,
+) -> Result<bool, ToolError> {
+    let changed = before_round_impl(cx, extensions, Some(messages), Some(cache)).await?;
+    if changed {
+        cache.clear();
+    }
+    Ok(changed)
+}
+
+async fn before_round_impl(
+    cx: RewriteCtx<'_>,
+    extensions: &[Arc<dyn Rewriter>],
+    messages: Option<&[Message]>,
+    mut cache: Option<&mut RoundTokenCache>,
+) -> Result<bool, ToolError> {
+    let mut pressure = measure(&cx, cx.projection, false, messages, cache.as_deref_mut()).await?;
     let fired_before =
         if let (Some(hooks), Some(pressure)) = (cx.hooks, pressure.filter(|p| p.over())) {
             hooks
@@ -78,7 +105,7 @@ pub async fn before_round(
             .await?;
         if changed {
             let projection = cx.log.projection(cx.session).await?;
-            pressure = measure(&cx, &projection, true).await?;
+            pressure = measure(&cx, &projection, true, None, cache.as_deref_mut()).await?;
             reread = Some(projection);
         }
     }
@@ -114,7 +141,7 @@ pub async fn rewrite_now(
     cx: RewriteCtx<'_>,
     extensions: &[Arc<dyn Rewriter>],
 ) -> Result<bool, ToolError> {
-    let pressure = measure(&cx, cx.projection, false)
+    let pressure = measure(&cx, cx.projection, false, None, None)
         .await?
         .map(|pressure| Pressure {
             threshold: 0,
@@ -176,25 +203,28 @@ async fn measure(
     cx: &RewriteCtx<'_>,
     projection: &Projection,
     stale: bool,
+    messages: Option<&[Message]>,
+    cache: Option<&mut RoundTokenCache>,
 ) -> Result<Option<Pressure>, ToolError> {
     let Some(window) = cx.window.filter(|window| window.max_context > 0) else {
         return Ok(None);
     };
-    let messages = cx.transcript.messages(projection).await?;
-    let accounting =
-        TokenAccounting::new(cx.token_accounting).with_tool_images(window.sends_tool_images);
-    let mut tokens = accounting.estimate_with_reasoning_policy(&messages, window.reasoning_replay);
-    if !stale {
-        let measured = accounting.tokens_in_use_with_reasoning_policy(
-            &messages,
-            window.usage_reporting,
-            window.reasoning_replay,
-        );
-        tokens = match cx.token_accounting {
-            TokenAccountingMode::Estimate | TokenAccountingMode::Provider => measured.tokens,
-            TokenAccountingMode::Auto => tokens.max(measured.tokens),
-        };
-    }
+    let rendered;
+    let messages = if let Some(messages) = messages {
+        messages
+    } else {
+        rendered = cx.transcript.messages(projection).await?;
+        &rendered
+    };
+    let tokens = match cache {
+        Some(cache) => cache.tokens(messages, window, cx.token_accounting, stale),
+        None => token_cache::uncached_tokens(
+            &TokenAccounting::new(cx.token_accounting).with_tool_images(window.sends_tool_images),
+            messages,
+            window,
+            stale,
+        ),
+    };
     let mut used = tokens.saturating_add(cx.overhead_tokens) as u64;
     if !stale
         && cx.token_accounting != TokenAccountingMode::Estimate

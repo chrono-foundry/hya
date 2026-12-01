@@ -804,7 +804,9 @@ impl RuntimeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.active();
         let mut candidate = RuntimeCandidate::from_snapshot(&current);
-        candidate.discover_skills = Some(Arc::clone(&self.discover_skills));
+        if !self.pure_skills {
+            candidate.discover_skills = Some(Arc::clone(&self.discover_skills));
+        }
         if let Err(error) = build(&mut candidate) {
             drop(last_generation);
             return Err(error);

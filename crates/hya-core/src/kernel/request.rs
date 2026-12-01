@@ -5,11 +5,12 @@ use hya_proto::{
 };
 use hya_provider::{COMPACT_CONTEXT_MARKER, CompletionRequest, ReasoningEffort};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::View;
 use super::rewrite::{CRITERIA_CHECKPOINT, is_criteria_checkpoint};
 use crate::CoreError;
+
+mod canonical;
 
 /// Prompt image data by blob hash (`data:` URLs), loaded from the session's
 /// blob table for the messages a request sends.
@@ -27,11 +28,28 @@ pub fn request(
     attachments: &AttachmentData,
     reasoning: Option<ReasoningEffort>,
 ) -> CompletionRequest {
+    request_with_messages(
+        system,
+        tools,
+        model,
+        projection_to_messages(agent, view.projection, model, attachments),
+        reasoning,
+    )
+}
+
+/// Build a model request using the rendered messages from context preflight.
+pub fn request_with_messages(
+    system: &str,
+    tools: Vec<hya_proto::ToolSchema>,
+    model: &ModelRef,
+    messages: Vec<Message>,
+    reasoning: Option<ReasoningEffort>,
+) -> CompletionRequest {
     CompletionRequest {
         tools,
         model: model.clone(),
         system: Some(system.to_string()),
-        messages: projection_to_messages(agent, view.projection, model, attachments),
+        messages,
         temperature: None,
         max_output_tokens: None,
         reasoning,
@@ -42,10 +60,8 @@ pub fn request(
 /// Lowercase hex SHA-256 of the compact JSON array `[system, tools, messages]`
 /// with object keys sorted recursively and array order preserved.
 pub fn request_sha256(request: &CompletionRequest) -> Result<String, CoreError> {
-    let mut content = serde_json::to_value((&request.system, &request.tools, &request.messages))
-        .map_err(|error| CoreError::Invalid(format!("request content: {error}")))?;
-    content.sort_all_objects();
-    Ok(format!("{:x}", Sha256::digest(content.to_string())))
+    canonical::hash(request)
+        .map_err(|error| CoreError::Invalid(format!("request content: {error}")))
 }
 
 /// Render visible messages with the resolved agent, model, and image data.
@@ -350,6 +366,178 @@ impl RecordedAttachment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_request_digest_matches_legacy_canonical_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use hya_proto::{FinishReason, MessageId, TokenUsage, ToolCallId, ToolSchema};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let mut wide = serde_json::Map::new();
+        for index in (0..40).rev() {
+            wide.insert(
+                format!("key{index:02}"),
+                json!([index, {"z": 0.0, "a": -0.0}]),
+            );
+        }
+        let args = json!({
+            "é": ["💬", "\"\\", null, true, false, -1, u64::MAX, -0.0, 1e-300, 1e100],
+            "\u{0000}": {"z": {}, "m": [3, 2, 1], "a": {"\\": [], "\"": 1.5}},
+            "wide": wide,
+        });
+        let controls: String = (0u8..32).map(char::from).collect();
+        let data = format!("{controls} Hello 世界🙂 \" \\ \u{007f} \u{2028}");
+        let tool_part = |state, provider_data| Part::Tool {
+            id: PartId::new(),
+            call_id: ToolCallId::new(),
+            name: "étool".into(),
+            state,
+            provider_data,
+        };
+        let messages = vec![
+            Message::System {
+                id: MessageId::new(),
+                content: data.clone(),
+            },
+            Message::User {
+                id: MessageId::new(),
+                parts: vec![
+                    Part::Text {
+                        id: PartId::new(),
+                        text: data.clone(),
+                    },
+                    Part::Media {
+                        id: PartId::new(),
+                        media_type: "image/png".into(),
+                        data: "data:image/png;base64,AAAA".into(),
+                        filename: Some("图.png".into()),
+                    },
+                    Part::Media {
+                        id: PartId::new(),
+                        media_type: "audio/wav".into(),
+                        data: "audio".into(),
+                        filename: None,
+                    },
+                ],
+            },
+            Message::Assistant {
+                id: MessageId::new(),
+                agent: "agent".into(),
+                model: "provider/model".into(),
+                parts: vec![
+                    Part::Reasoning {
+                        id: PartId::new(),
+                        text: data.clone(),
+                        provider_data: None,
+                    },
+                    Part::Reasoning {
+                        id: PartId::new(),
+                        text: String::new(),
+                        provider_data: Some(args.clone()),
+                    },
+                    tool_part(ToolPartState::Pending { input: Value::Null }, None),
+                    tool_part(
+                        ToolPartState::Running {
+                            input: args.clone(),
+                        },
+                        Some(Value::Null),
+                    ),
+                    tool_part(
+                        ToolPartState::Completed {
+                            input: args.clone(),
+                            output: args.clone(),
+                            time_ms: u64::MAX,
+                        },
+                        None,
+                    ),
+                    tool_part(
+                        ToolPartState::Error {
+                            input: Value::Null,
+                            message: data.clone(),
+                            value: None,
+                        },
+                        None,
+                    ),
+                    tool_part(
+                        ToolPartState::Error {
+                            input: args.clone(),
+                            message: String::new(),
+                            value: Some(args.clone()),
+                        },
+                        None,
+                    ),
+                ],
+                last_step_start: Some(0),
+                last_round: Some(TokenUsage {
+                    input: 12,
+                    reasoning_unknown: true,
+                    ..TokenUsage::default()
+                }),
+                finish: Some(FinishReason::ToolCalls),
+                tokens: Some(TokenUsage {
+                    cache_read: 100,
+                    cache_write: 25,
+                    output: 20,
+                    reasoning: 5,
+                    ..TokenUsage::default()
+                }),
+            },
+            Message::Assistant {
+                id: MessageId::new(),
+                agent: "agent".into(),
+                model: "provider/model".into(),
+                parts: Vec::new(),
+                last_step_start: None,
+                last_round: None,
+                finish: None,
+                tokens: None,
+            },
+        ];
+        let tools = vec![
+            ToolSchema {
+                name: "tool".into(),
+                description: data.clone(),
+                input_schema: args.clone(),
+                output_schema: Some(args),
+            },
+            ToolSchema {
+                name: "plain".into(),
+                description: String::new(),
+                input_schema: json!({}),
+                output_schema: None,
+            },
+        ];
+
+        // Move escapes through every offset of the word-at-a-time scanner.
+        for system in std::iter::once(None).chain((0..16).map(|offset| {
+            Some(format!(
+                "{}{}{}",
+                "x".repeat(offset),
+                data,
+                "y".repeat(2049)
+            ))
+        })) {
+            let request = CompletionRequest {
+                model: "not_in_the_digest".into(),
+                system,
+                tools: tools.clone(),
+                messages: messages.clone(),
+                temperature: Some(0.2),
+                max_output_tokens: Some(42),
+                reasoning: Some(ReasoningEffort::High),
+                headers: Default::default(),
+            };
+            let mut legacy =
+                serde_json::to_value((&request.system, &request.tools, &request.messages))?;
+            legacy.sort_all_objects();
+            assert_eq!(
+                request_sha256(&request)?,
+                format!("{:x}", Sha256::digest(legacy.to_string()))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn request_keeps_in_flight_message_after_compaction_marker() {

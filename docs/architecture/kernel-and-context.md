@@ -28,7 +28,7 @@ Each round updates Context through three primitives:
 | **2. Tool append** | Deterministic observations from outside the model: a tool result paired with a call, or a user prompt. Invalid JSON tool arguments, unknown tools, and cancellations become structured `ToolError`s—never synthesized fake outputs. | `ToolResult`, `ToolError`, `TodosUpdated`, `FilesChanged`, `FilesObserved`, user `Message*` |
 | **3. Rewrite** | Destructive context reset when the window fills up (or when the model calls `rewrite`): drops visible history before the current step and inserts a clean system marker repeating all prior user messages verbatim plus the current `todo` list ($g$). Dropped messages stay safely in SQLite for human replay. | System marker message + `ContextCompacted { strategy: rewrite }` |
 
-The runtime loads installed bundles according to `bundles.builtin` in `config.toml` and applies each trusted Project’s bundle scope. Install the [official `default` profile](../extend/registry-protocol.md) for the complete bundle catalog. The global `--bare` flag (`hya --bare`, `hya server run --bare`, or `hya exec --bare`) selects the empty bundle set while keeping the compiled-in `hya-bare` agent, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), optional native Code Mode, disk `AGENTS.md` guidance, skills, MCP, and plugins. Combining `--bare` with `--pure` (`hya exec --bare --pure`) also skips external `AGENTS.md`, disk skills, MCP servers, user/project plugins, and Code Mode for pure kernel benchmarks; `--pure` is a separate axis that never reads the bundle selection.
+The runtime loads installed bundles according to `bundles.builtin` in `config.toml` and applies each trusted Project’s bundle scope. Install the [official `default` profile](../extend/registry-protocol.md) for the complete bundle catalog. The global `--bare` flag (`hya --bare`, `hya server run --bare`, or `hya exec --bare`) selects the empty bundle set while keeping the compiled-in `hya-bare` agent, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), optional native Code Mode, disk `AGENTS.md` guidance, skills, MCP, and plugins. Combining `--bare` with `--pure` (`hya exec --bare --pure`) also skips external `AGENTS.md`, disk skills, MCP servers, user/project plugins, and Code Mode for pure kernel benchmarks. Disk skill discovery stays disabled throughout the turn, including runtime rebinds. `--pure` is a separate axis that never reads the bundle selection.
 
 ### Composing the installed bundle set
 
@@ -115,6 +115,10 @@ Before every model round, the kernel measures window pressure against **80% of t
 used = max(last round's prompt + output, usage-anchored request count, local token estimate)
 threshold = max_context * 8 / 10
 ```
+
+The engine reuses the system prompt, tool schemas, and their estimated tokens while the round's runtime generation, model, workdir, and initial context stay the same. Active `tool.visibility` hooks can still change the tool list at each round. Part estimates are reused within the turn, with reasoning and tool-image replay evaluated against the current request.
+
+The persisted `ViewRef.request_sha256` is the lowercase SHA-256 of the compact JSON array `[system, tools, messages]`. Object keys are sorted recursively and array order is preserved.
 
 When `used > threshold`, the kernel runs registered `hya_context::rewrite::Rewriter` extensions in order, re-measures after any change, and runs its own `Rewrite` only if the prompt is *still* above 80%:
 
