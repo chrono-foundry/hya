@@ -13,9 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::release_staging::{
-    self, BUN_ADAPTER_RUNTIME, BUN_VERSION, BunRuntime, CLAUDE_ADAPTER_RUNTIME, CODE_MODE_RUNTIME,
-    PACKAGED_BUN, PACKAGED_RUNTIMES, TUI_RUNTIME, TUI_SDK_RUNTIME, TUI_WEB_RUNTIME, copy_file,
-    repo_root,
+    self, BUN_ADAPTER_RUNTIME, BUN_VERSION, BunRuntime, CLAUDE_ADAPTER_RUNTIME, PACKAGED_BUN,
+    PACKAGED_RUNTIMES, TUI_RUNTIME, TUI_SDK_RUNTIME, TUI_WEB_RUNTIME, copy_file, repo_root,
 };
 
 /// Highest text-lockfile version [`BUN_VERSION`] can read.
@@ -637,7 +636,6 @@ fn verify_package_layout(package_root: &Path, target: &str) -> Result<()> {
         &[],
         &["@types/bun", "typescript"],
     )?;
-    verify_staged_program(package_root, &CODE_MODE_RUNTIME, &[], &[], &[])?;
     require_file(
         &package_root.join(TUI_RUNTIME.destination).join("build.ts"),
         "packaged TUI build entry point",
@@ -742,8 +740,6 @@ fn verify_archive_listing(
         "lib/hya/claude-adapter/package.json",
         "lib/hya/claude-adapter/bun.lock",
         "lib/hya/claude-adapter/src/main.ts",
-        "lib/hya/code-mode/package.json",
-        "lib/hya/code-mode/runtime.ts",
         "lib/hya/tui/frontend-version.ts",
         "lib/hya/tui/dist/app.js",
         "lib/hya/tui-web/web/index.html",
@@ -1537,7 +1533,6 @@ mod tests {
         validate_newest_changelog(&read_text(&root, "CHANGELOG.md")?, "CHANGELOG.md", &version)?;
 
         for path in [
-            "packages/hya-code-mode/package.json",
             "packages/hya-tui/package.json",
             "packages/hya-tui-web/package.json",
             "crates/hya-plugin-bun/adapter/package.json",

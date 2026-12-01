@@ -45,7 +45,7 @@ pub use edit::{
     set_default_model, set_model_entry, upsert_oauth_provider, upsert_provider_entry,
 };
 pub use file::{
-    BundlesConfig, CONFIG_SCHEMA_VERSION, CodeMode, CreatedConfig, EngineSettings,
+    BundlesConfig, CONFIG_SCHEMA_VERSION, CodeJudgeConfig, CodeMode, CreatedConfig, EngineSettings,
     active_config_path, clear_cli_config_path, configured_builtin_bundles, configured_code_mode,
     ensure_config_file, ensure_config_file_at, expected_config_path, first_run_config_bootstrap,
     load_configured_plugin_ids, resolve_event_bus_capacity, selected_config_path,

@@ -41,7 +41,7 @@ hya exec --json "List all public endpoints" | jq -r 'select(.event.type == "mess
 
 ### Bare mode (`hya --bare`)
 
-Want a lean runtime that skips installed and project bundles and uses only the minimal `hya-bare` agent, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), and built-in `code-mode` (without `agent()`)? Pass the global `--bare` flag on `hya exec`, `hya server run`, or interactive `hya`:
+Want a lean runtime that skips installed and project bundles and uses only the minimal `hya-bare` agent, the 8 standard bare tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), and optional native Code Mode? Pass the global `--bare` flag on `hya exec`, `hya server run`, or interactive `hya`:
 
 ```sh
 # Headless bare run (keeps AGENTS.md, disk skills, MCP, and user/project plugins)

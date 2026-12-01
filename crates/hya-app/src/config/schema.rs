@@ -73,6 +73,11 @@ pub fn generate_schema(kind: ConfigSchemaKind) -> Value {
         ConfigSchemaKind::Config => {
             schema["properties"]["schema_version"] = json!({"const": super::CONFIG_SCHEMA_VERSION});
             schema["required"] = json!(["schema_version"]);
+            // A standalone profile can instead inherit its key from the base file.
+            schema["$defs"]["CodeJudgeConfig"]["oneOf"] = json!([
+                {"required": ["api_key"]},
+                {"required": ["api_key_file"]}
+            ]);
         }
         ConfigSchemaKind::Models | ConfigSchemaKind::Permissions => {
             schema["properties"]["schema_version"] = json!({"const": 1});

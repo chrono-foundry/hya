@@ -68,19 +68,10 @@ pub(crate) const TUI_SDK_RUNTIME: BunRuntime = BunRuntime {
     directories: &["src"],
 };
 
-/// The core Code Mode VM runtime (`code-mode__run`).
-pub(crate) const CODE_MODE_RUNTIME: BunRuntime = BunRuntime {
-    source: "packages/hya-code-mode",
-    destination: "lib/hya/code-mode",
-    files: &["package.json", "runtime.ts"],
-    directories: &[],
-};
-
 /// Every Bun program in the release archive, in staging order.
-pub(crate) const PACKAGED_RUNTIMES: [&BunRuntime; 6] = [
+pub(crate) const PACKAGED_RUNTIMES: [&BunRuntime; 5] = [
     &BUN_ADAPTER_RUNTIME,
     &CLAUDE_ADAPTER_RUNTIME,
-    &CODE_MODE_RUNTIME,
     &TUI_SDK_RUNTIME,
     &TUI_RUNTIME,
     &TUI_WEB_RUNTIME,

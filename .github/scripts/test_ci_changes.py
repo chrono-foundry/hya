@@ -84,9 +84,9 @@ class ClassifyPathsTests(unittest.TestCase):
                 res = classify_paths([path])
                 self.assertEqual(res, ScopeResult(rust=True, frontend=True, docs=True))
 
-    def test_code_mode_package_triggers_both_rust_and_frontend(self) -> None:
-        res = classify_paths(["packages/hya-code-mode/runtime.ts"])
-        self.assertEqual(res, ScopeResult(rust=True, frontend=True))
+    def test_native_code_mode_triggers_rust_scope(self) -> None:
+        res = classify_paths(["crates/hya-code-mode/src/lib.rs"])
+        self.assertEqual(res, ScopeResult(rust=True))
 
     def test_generated_protocol_docs_trigger_rust_and_docs(self) -> None:
         res = classify_paths(["docs/protocol/openapi.json"])

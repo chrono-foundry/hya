@@ -58,7 +58,6 @@ contains "$help" "bin/hya "
 contains "$help" "bin/hya-migration"
 not_contains "$help" "hya-backend"
 contains "$help" "lib/hya/bun-adapter"
-contains "$help" "lib/hya/code-mode"
 contains "$help" "lib/hya/tui "
 contains "$help" "lib/hya/tui-web"
 not_contains "$help" "compat"
@@ -78,7 +77,6 @@ contains "$dry_run" 'lib/hya/.<program>.bak'
 contains "$dry_run" "/tmp/hya-install-test/bin/hya"
 contains "$dry_run" "/tmp/hya-install-test/bin/hya-migration"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/bun-adapter"
-contains "$dry_run" "/tmp/hya-install-test/lib/hya/code-mode/runtime.ts"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/tui/src/main.ts"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/tui-web/src/main.ts"
 contains "$dry_run" "PATH check: command -v hya must resolve to /tmp/hya-install-test/bin/hya"
@@ -115,8 +113,6 @@ if [[ " $* " == *" stage-bun-programs "* ]]; then
     mkdir -p "$root/$name/src"
     touch "$root/$name/"{package.json,bun.lock,src/main.ts}
   done
-  mkdir -p "$root/code-mode"
-  touch "$root/code-mode/"{package.json,runtime.ts}
   [[ "${HYA_FAIL_ADAPTER_INSTALL:-0}" != 1 ]] || exit 1
   mkdir -p "$root/bun-adapter/node_modules" "$root/tui/node_modules/@opentui/core" \
     "$root/tui-web/web" "$root/tui-web/node_modules/@xterm/xterm"
@@ -201,9 +197,6 @@ for path in package.json bun.lock src/main.ts node_modules; do
 done
 for path in package.json bun.lock src/main.ts; do
   [[ -f "$install_root/lib/hya/claude-adapter/$path" ]] || fail "missing installed Claude adapter path: $path"
-done
-for path in package.json runtime.ts; do
-  [[ -f "$install_root/lib/hya/code-mode/$path" ]] || fail "missing installed code-mode path: $path"
 done
 for path in package.json bun.lock bunfig.toml tsconfig.json frontend-version.ts src/main.ts node_modules/@opentui/core; do
   [[ -e "$install_root/lib/hya/tui/$path" ]] || fail "missing installed TUI path: $path"

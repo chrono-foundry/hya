@@ -25,7 +25,6 @@ Installs the release layout:
   bin/hya-migration         standalone v1-to-v2 migration and SHA-256 rollback CLI
   lib/hya/bun-adapter       Bun adapter for JavaScript bundle extensions
   lib/hya/claude-adapter    Claude Code plugin import and runtime adapter
-  lib/hya/code-mode         core Code Mode VM runtime
   lib/hya/tui-sdk           TUI extension SDK and QuickJS VM host
   lib/hya/tui               terminal UI that bare `hya` starts
   lib/hya/tui-web           WebUI host that serves the TUI to the browser
@@ -266,8 +265,6 @@ if [[ "$dry_run" -eq 0 ]]; then
   test -f "$lib_dir/claude-adapter/package.json"
   test -f "$lib_dir/claude-adapter/bun.lock"
   test -f "$lib_dir/claude-adapter/src/main.ts"
-  test -f "$lib_dir/code-mode/package.json"
-  test -f "$lib_dir/code-mode/runtime.ts"
   test -f "$lib_dir/tui/src/main.ts"
   test -d "$lib_dir/tui/node_modules/@opentui/core"
   test -f "$lib_dir/tui-web/src/main.ts"
@@ -301,7 +298,6 @@ else
   say "+ test -f $lib_dir/bun-adapter/src/main.ts"
   say "+ test -d $lib_dir/bun-adapter/node_modules"
   say "+ test -f $lib_dir/claude-adapter/package.json $lib_dir/claude-adapter/bun.lock $lib_dir/claude-adapter/src/main.ts"
-  say "+ test -f $lib_dir/code-mode/package.json $lib_dir/code-mode/runtime.ts"
   say "+ test -f $lib_dir/tui/src/main.ts; test -d $lib_dir/tui/node_modules/@opentui/core"
   say "+ test -f $lib_dir/tui-web/src/main.ts $lib_dir/tui-web/web/index.html; test -d $lib_dir/tui-web/node_modules/@xterm/xterm"
   say "+ bun $lib_dir/tui/src/main.ts --help; bun $lib_dir/tui-web/src/main.ts --help (outside the checkout)"

@@ -164,6 +164,83 @@ fn tools_categories_and_plugins_sections_parse_and_validate() {
     );
 }
 
+#[test]
+fn code_judge_validates_config_without_resolving_secrets() -> anyhow::Result<()> {
+    let _env = StableEnvGuard::new();
+    let parse = |fields| parse_config(&format!("schema_version = 3\n[tools.code.judge]\n{fields}"));
+    let directory = tempfile::tempdir()?;
+    let key_path = toml::Value::String(directory.path().join("missing-key").display().to_string());
+    let key_file = format!("api_key_file = {key_path}");
+    for fields in [
+        "api_key = 'literal'",
+        "api_key = '{env:HYA_TEST_MISSING_JUDGE_KEY}'",
+        "api_key = '{file:/missing-key}'",
+        &key_file,
+        "api_key = 'literal'\nendpoint = 'https://judge.example.test'\nmodel = 'judge'\ntimeout_ms = 3000000",
+        "api_key = 'literal'\ntimeout_ms = 1",
+    ] {
+        parse(fields)?;
+    }
+    for (fields, message) in [
+        ("", "set exactly one"),
+        (
+            &format!("api_key = 'literal'\n{key_file}"),
+            "set exactly one",
+        ),
+        ("api_key_file = 'relative/key'", "must be an absolute path"),
+        ("api_key = 'literal'\ntimeout_ms = 0", "timeout_ms"),
+        ("api_key = 'literal'\ntimeout_ms = 3000001", "timeout_ms"),
+        ("api_key = 'literal'\nunknown = true", "unknown field"),
+        (
+            "api_key = 'literal'\nendpoint = '   '",
+            "endpoint must not be blank",
+        ),
+        (
+            "api_key = 'literal'\nmodel = '   '",
+            "model must not be blank",
+        ),
+        ("api_key = '   '", "api_key must not be blank"),
+        ("api_key_file = '   '", "api_key_file must not be blank"),
+    ] {
+        let Err(error) = parse(fields) else {
+            anyhow::bail!("expected config rejection for {fields}");
+        };
+        assert!(error.to_string().contains(message), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn code_judge_merges_with_profile_and_project_tool_settings() -> anyhow::Result<()> {
+    let _env = StableEnvGuard::new();
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let config = root.join("config.toml");
+    let project = root.join("project");
+    let profile = crate::config::profile_path(&config, "judge-test")?;
+    std::fs::create_dir_all(root.join("profiles"))?;
+    std::fs::create_dir_all(project.join(".hya"))?;
+    std::fs::write(
+        &config,
+        "schema_version = 3\nprofile = 'judge-test'\n[tools.code]\nmode = 'with_tools'\n[tools.code.judge]\napi_key = '{env:TEST_JUDGE_KEY}'\nmodel = 'base-model'\n",
+    )?;
+    std::fs::write(profile, "[tools.code.judge]\nmodel = 'profile-model'\n")?;
+    std::fs::write(
+        project.join(".hya/config.toml"),
+        "[tools.code]\nmode = 'only'\n[tools.code.judge]\ntimeout_ms = 250\n",
+    )?;
+    let report = crate::config::load_existing_layers(&config, &[project])?;
+    let judge = report
+        .settings
+        .code_judge()
+        .context("merged judge settings")?;
+    assert_eq!(report.settings.code_mode(), CodeMode::Only);
+    assert_eq!(judge.api_key.as_deref(), Some("{env:TEST_JUDGE_KEY}"));
+    assert_eq!(judge.model.as_deref(), Some("profile-model"));
+    assert_eq!(judge.timeout_ms, Some(250));
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcp_validation_disabled_secret_skip_and_remote_retention() {
     let mut env = EnvGuard::new();

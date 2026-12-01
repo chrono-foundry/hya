@@ -162,8 +162,6 @@ jobs:
           grep -Fx "$package_dir/lib/hya/bin/bun" "$listing"
           grep -Fx "$package_dir/lib/hya/bun-adapter/package.json" "$listing"
           grep -Fx "$package_dir/lib/hya/claude-adapter/src/main.ts" "$listing"
-          grep -Fx "$package_dir/lib/hya/code-mode/package.json" "$listing"
-          grep -Fx "$package_dir/lib/hya/code-mode/runtime.ts" "$listing"
           grep -Fx "$package_dir/lib/hya/tui/frontend-version.ts" "$listing"
           grep -Fx "$package_dir/lib/hya/tui/dist/app.js" "$listing"
           grep -Fx "$package_dir/lib/hya/tui-web/web/index.html" "$listing"
