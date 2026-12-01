@@ -549,6 +549,46 @@ async fn sync_registry(
     .map(Arc::new)
 }
 
+fn startup_registry_families<'a>(
+    providers: &'a [ParsedProvider],
+    cache: &'a BTreeMap<String, Vec<crate::model_cache::CachedModel>>,
+    kinds: &'a ProviderKinds,
+    implicit_local: &BTreeSet<String>,
+    local: bool,
+) -> Option<BTreeSet<&'a str>> {
+    let mut families = BTreeSet::from(["deepseek"]);
+    for provider in providers {
+        if implicit_local.contains(&provider.id) {
+            continue;
+        }
+        let Some(protocol) = kinds.protocol(&provider.kind) else {
+            continue;
+        };
+        let rows = cache.get(&provider.id).map_or(&[][..], Vec::as_slice);
+        if (local || !is_local_preset(&provider.id))
+            && (rows.is_empty() || provider.models.is_empty())
+        {
+            // Discovery can introduce vendor-qualified IDs from any family.
+            return None;
+        }
+        families.extend([provider.id.as_str(), protocol.kind()]);
+        families.extend(
+            provider
+                .models
+                .iter()
+                .filter_map(|model| kinds.protocol(&model.kind))
+                .map(|protocol| protocol.kind()),
+        );
+        families.extend(
+            rows.iter()
+                .map(|row| row.id.trim())
+                .chain(provider.models.iter().map(|model| model.id.as_str()))
+                .filter_map(|id| id.split_once('/').map(|(vendor, _)| vendor)),
+        );
+    }
+    Some(families)
+}
+
 /// Resolve a parsed config against the registered provider `kinds`: resolve
 /// every provider catalog before publishing.
 ///
@@ -587,16 +627,26 @@ pub async fn resolve(
         BTreeSet::new()
     };
     let mut parsed = resolve_providers_filtered(&models, file.provider_retry.as_ref(), None, true)?;
-    let registry = sync_registry(&models, false, !parsed.is_empty()).await;
-    for provider in &mut parsed {
-        provider.registry.clone_from(&registry);
-    }
-
     let mut cache = if parsed.is_empty() {
         BTreeMap::new()
     } else {
         crate::model_cache::read_all_or_empty().await
     };
+    if parsed.iter().any(|provider| !is_local_preset(&provider.id)) {
+        let families = startup_registry_families(&parsed, &cache, kinds, &implicit_local, local);
+        let registry = crate::model_cache::startup_registry(
+            models.catalog.models_dev,
+            models.catalog.refresh_ttl_hours,
+            families.as_ref(),
+        )
+        .await
+        .map(Arc::new);
+        for provider in &mut parsed {
+            if !implicit_local.contains(&provider.id) {
+                provider.registry.clone_from(&registry);
+            }
+        }
+    }
     let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut tasks = tokio::task::JoinSet::new();
@@ -919,7 +969,10 @@ pub async fn rebuild_providers(
             true,
         )?;
         let force = matches!(mode, DiscoverMode::Always);
-        let registry = sync_registry(&parsed.models, force, !selected.is_empty()).await;
+        let has_cloud_provider = selected
+            .iter()
+            .any(|provider| !is_local_preset(&provider.id));
+        let registry = sync_registry(&parsed.models, force, has_cloud_provider).await;
         for provider in &mut selected {
             provider.registry.clone_from(&registry);
         }

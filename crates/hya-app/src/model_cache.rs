@@ -1,10 +1,12 @@
 //! JSON caches for provider discovery and the synced model registry.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_provider::registry::{ModelRegistry, parse_models_dev_json};
+use hya_provider::registry::{
+    ModelRegistry, parse_models_dev_json, parse_models_dev_json_for_families,
+};
 use hya_provider::{DiscoveredModel, ModelCost, valid_provider_id};
 use serde::{Deserialize, Serialize};
 
@@ -161,16 +163,31 @@ pub async fn store_provider_or_warn(provider_id: &str, models: &[CachedModel]) {
     }
 }
 
+fn registry_cache(enabled: bool, ttl_hours: u64) -> Option<(PathBuf, Duration)> {
+    if !enabled || std::env::var_os("HYA_DISABLE_MODELS_FETCH").is_some_and(|value| value == "1") {
+        return None;
+    }
+    Some((
+        hya_paths::cache_dir()?.join(REGISTRY_FILE),
+        Duration::from_secs(ttl_hours.saturating_mul(3600)),
+    ))
+}
+
+pub(crate) async fn startup_registry(
+    enabled: bool,
+    ttl_hours: u64,
+    families: Option<&BTreeSet<&str>>,
+) -> Option<ModelRegistry> {
+    let (path, ttl) = registry_cache(enabled, ttl_hours)?;
+    load_startup_registry(path, REGISTRY_URL, ttl, families).await
+}
+
 pub(crate) async fn synced_registry(
     enabled: bool,
     ttl_hours: u64,
     force: bool,
 ) -> Option<ModelRegistry> {
-    if !enabled || std::env::var_os("HYA_DISABLE_MODELS_FETCH").is_some_and(|value| value == "1") {
-        return None;
-    }
-    let path = hya_paths::cache_dir()?.join(REGISTRY_FILE);
-    let ttl = Duration::from_secs(ttl_hours.saturating_mul(3600));
+    let (path, ttl) = registry_cache(enabled, ttl_hours)?;
     match load_registry(&path, REGISTRY_URL, ttl, force).await {
         Ok(registry) => Some(registry),
         Err(error) => {
@@ -180,57 +197,83 @@ pub(crate) async fn synced_registry(
     }
 }
 
+async fn registry_is_fresh(path: &Path, ttl: Duration) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < ttl)
+}
+
+async fn read_registry(path: &Path, families: Option<&BTreeSet<&str>>) -> Option<ModelRegistry> {
+    let raw = tokio::fs::read_to_string(path).await.ok()?;
+    match families {
+        Some(families) => parse_models_dev_json_for_families(&raw, families),
+        None => parse_models_dev_json(&raw),
+    }
+    .ok()
+}
+
+async fn load_startup_registry(
+    path: PathBuf,
+    url: &str,
+    ttl: Duration,
+    families: Option<&BTreeSet<&str>>,
+) -> Option<ModelRegistry> {
+    let fresh = registry_is_fresh(&path, ttl).await;
+    let cached = read_registry(&path, families).await;
+    if !fresh || cached.is_none() {
+        let url = url.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = fetch_registry(path, &url).await {
+                tracing::debug!("models.dev background registry refresh skipped: {error:#}");
+            }
+        });
+    }
+    cached
+}
+
 async fn load_registry(
     path: &Path,
     url: &str,
     ttl: Duration,
     force: bool,
 ) -> anyhow::Result<ModelRegistry> {
-    let cached_registry = match tokio::fs::read_to_string(path).await {
-        Ok(raw) => parse_models_dev_json(&raw).ok(),
-        Err(_) => None,
-    };
     if !force
-        && let Some(registry) = &cached_registry
-        && let Ok(metadata) = tokio::fs::metadata(path).await
-        && let Ok(age) = metadata.modified()?.elapsed()
-        && age < ttl
+        && registry_is_fresh(path, ttl).await
+        && let Some(cached) = read_registry(path, None).await
     {
-        return Ok(registry.clone());
+        return Ok(cached);
     }
+    match fetch_registry(path.to_owned(), url).await {
+        Ok(registry) => Ok(registry),
+        Err(error) => read_registry(path, None).await.ok_or(error),
+    }
+}
+
+async fn fetch_registry(path: PathBuf, url: &str) -> anyhow::Result<ModelRegistry> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let fetch_result = async {
-        let mut response = client.get(url).send().await?.error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            anyhow::ensure!(
-                bytes.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024,
-                "models.dev registry exceeds 32 MiB"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        let raw = String::from_utf8(bytes)?;
-        let registry = parse_models_dev_json(&raw)?;
-        Ok::<_, anyhow::Error>((raw, registry))
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            bytes.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024,
+            "models.dev registry exceeds 32 MiB"
+        );
+        bytes.extend_from_slice(&chunk);
     }
-    .await;
-    let (raw, registry) = match fetch_result {
-        Ok(fetched) => fetched,
-        Err(error) => {
-            if let Some(stale) = cached_registry {
-                return Ok(stale);
-            }
-            return Err(error);
-        }
-    };
-    let path = path.to_owned();
-    match tokio::task::spawn_blocking(move || write_json(&path, &raw)).await? {
-        Ok(()) => {}
-        Err(error) => eprintln!("hya: write synced registry: {error:#}"),
+    let raw = String::from_utf8(bytes)?;
+    let registry = parse_models_dev_json(&raw)?;
+    match tokio::task::spawn_blocking(move || write_json(&path, &raw)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!("write synced registry: {error:#}"),
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(registry)
 }
@@ -283,6 +326,36 @@ mod tests {
         );
         server.await??;
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_uses_stale_registry_while_refreshing_in_background() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(REGISTRY_FILE);
+        let stale = r#"{"openai":{"models":{"old":{}}}}"#;
+        std::fs::write(&path, stale)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+
+        // The server cannot answer until startup has returned the old data.
+        let cached = load_startup_registry(path.clone(), &url, Duration::ZERO, None).await;
+        assert!(cached.is_some_and(|registry| registry.get("openai", "old").is_some()));
+        let refreshed = r#"{"openai":{"models":{"new":{}}}}"#;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buffer = [0; 1024];
+            let _bytes = stream.read(&mut buffer).await?;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refreshed}",
+                refreshed.len()
+            );
+            stream.write_all(response.as_bytes()).await?;
+            while tokio::fs::read_to_string(&path).await? == stale {}
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        assert_eq!(std::fs::read_to_string(path)?, refreshed);
         Ok(())
     }
 }

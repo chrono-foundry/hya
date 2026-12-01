@@ -775,6 +775,43 @@ fn set_and_remove_model_entries_patch_preserve_kind_and_validate() {
     ));
 }
 
+#[tokio::test]
+async fn implicit_local_presets_start_without_models_dev_metadata() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut env = EnvGuard::new();
+    env.set("HYA_HOME", home.path());
+    env.remove("HYA_CONFIG");
+    env.remove("HYA_MODELS_CONFIG");
+    env.remove("HYA_DISABLE_MODELS_FETCH");
+    env.remove("HYA_DISABLE_LOCAL_DISCOVERY");
+
+    let config = home.path().join("config");
+    std::fs::create_dir(&config)?;
+    std::fs::write(config.join("config.toml"), "schema_version = 3\n")?;
+    let cache = home.path().join("cache");
+    std::fs::create_dir(&cache)?;
+    std::fs::write(
+        cache.join("models-registry.json"),
+        r#"{"ollama":{"models":{"test-local":{"name":"Synced name"}}}}"#,
+    )?;
+
+    for provider in ["ollama", "lmstudio"] {
+        crate::model_cache::store_provider_or_warn(provider, &[cached("test-local")]).await;
+    }
+    let parsed = parse()?.ok_or_else(|| anyhow::anyhow!("missing test config"))?;
+    assert_eq!(parsed.provider_count(), 0);
+    let resolved = resolve(parsed, &bare_kinds()).await?;
+    let ollama = resolved
+        .catalog
+        .models()
+        .iter()
+        .find(|model| model.provider_id == "ollama")
+        .ok_or_else(|| anyhow::anyhow!("implicit Ollama model missing"))?;
+    assert_eq!(ollama.model_id, "test-local");
+    assert_ne!(ollama.display_name.as_deref(), Some("Synced name"));
+    Ok(())
+}
+
 fn bare_kinds() -> std::sync::Arc<ProviderKinds> {
     std::sync::Arc::new(hya_provider::ProviderKinds::core())
 }

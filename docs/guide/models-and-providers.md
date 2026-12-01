@@ -86,7 +86,12 @@ precedence over `api_key` in `models.toml`. A configured key can be a literal,
 
 1. The embedded models.dev snapshot supplies baseline model metadata. With
    `catalog.models_dev = true`, the remote registry refresh uses the
-   cache-root `models-registry.json` and `catalog.refresh_ttl_hours`.
+   cache-root `models-registry.json` and `catalog.refresh_ttl_hours`. With a
+   configured cloud provider, startup uses the cached metadata and refreshes a
+   missing or expired cache in the background. The embedded snapshot supplies
+   metadata while the cache is absent. Startup with only the local Ollama and
+   LM Studio presets skips the synced registry. Run `hya model list --refresh`
+   to update the registry and provider catalogs synchronously.
 2. Provider discovery contributes model IDs and metadata. Hya caches it in
    `models-discovered/<provider>.json` under the cache root. Set
    `catalog.discover_local = false` to disable automatic local discovery.
