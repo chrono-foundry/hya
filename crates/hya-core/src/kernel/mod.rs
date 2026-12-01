@@ -129,20 +129,15 @@ pub fn empty_turn_events(
     round::system_message_events(session, MessageId::new(), notice)
 }
 
-fn deadline_cut_notice(cut: &DeadlineCut, clock_or_stage: Option<String>) -> String {
-    let explanation = if cut.stage.is_some() {
-        "the run reached a deadline stage while your last step was still thinking, before \
+fn deadline_cut_notice(cut: &DeadlineCut, stage_notice: Option<String>) -> String {
+    let explanation = "the run reached a deadline stage while your last step was still thinking, before \
          any answer or tool call, so that step was stopped. Do not restart the deliberation: \
-         act on what you have worked out, with the next tool call or your final answer."
-    } else {
-        "your thinking-only step reached its wall-clock cap and was stopped to keep the run moving. \
-         Act on what you worked out with a concrete tool call now."
-    };
+         act on what you have worked out, with the next tool call or your final answer.";
     let mut notice = format!(
         "{} {explanation}",
         hya_proto::context::REASONING_DEADLINE_NOTICE_PREFIX
     );
-    if let Some(line) = clock_or_stage {
+    if let Some(line) = stage_notice {
         notice.push_str("\n\n");
         notice.push_str(&line);
     }
@@ -415,10 +410,8 @@ pub async fn drive(
             // Minted after any compaction marker of that rewrite, which
             // would otherwise leave the notice out of the request.
             let delivery_tool = harness.deadline_delivery_tool()?;
-            let stage_notice = hya_tool::deadline::current().map(|deadline| match cut.stage {
-                Some(stage) => deadline.notice(stage, delivery_tool),
-                None => deadline.clock_line(),
-            });
+            let stage_notice = hya_tool::deadline::current()
+                .map(|deadline| deadline.notice(cut.stage, delivery_tool));
             emit.emit(
                 session,
                 round::system_message_events(
@@ -569,12 +562,7 @@ pub async fn drive(
             // The cut's notice tells the stage, so the next round's own
             // stage notice or clock line would repeat it.
             if let Some(deadline) = hya_tool::deadline::current() {
-                if let Some(stage) = cut.stage {
-                    deadline.mark_notified(session, stage);
-                } else {
-                    // The pending notice carries the clock for this budget tenth.
-                    let _ = deadline.take_clock(session);
-                }
+                deadline.mark_notified(session, cut.stage);
             }
             pending_cut = Some(cut);
             prev = None;

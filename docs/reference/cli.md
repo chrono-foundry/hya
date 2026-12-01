@@ -214,13 +214,14 @@ paths to its output and exit code in the result. Run shutdown stops
 yielded groups still under supervision. Cancellation and hard budget
 stops terminate processes and threads in the original group.
 
-The budget also limits reasoning-only model steps so the run has time to act.
-At the WrapUp checkpoint, the kernel can give a step up to 90 seconds of
-minimum reasoning time, limited by half the time before Final and by the
-per-step cap. Final uses the regular short grace. If text, a tool call, or
-the final message frame is already buffered at expiry, the guard gives it a
-bounded chance to arrive before interrupting. A cut gives the next step an
-excerpt of the reasoning so it can continue. See
+With `--time-budget`, the first reasoning delta can arm a timer for the next
+WrapUp or Final stage the session has yet to receive. The guard cuts only at
+or after that stage and gives the step a short reasoning grace. For WrapUp,
+the kernel also gives the step a minimum of 90 seconds, limited by half the
+time before Final. If text, a tool call, or the final message frame is already
+buffered at expiry, the guard gives it a bounded chance to arrive before
+interrupting. A cut gives the next step an excerpt of the reasoning so it can
+continue. See
 [Kernel & Context Engine](../architecture/kernel-and-context.md#3-built-in-kernel-safeguards)
 for the timer and frame handling contract.
 

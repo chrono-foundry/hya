@@ -156,15 +156,14 @@ Because both bare mode and full mode share `hya-core::kernel`, every agent gets 
 
 1. **Malformed tool-call JSON guard:** If a model cuts off mid-JSON or appends trailing garbage to tool arguments, the decoder records `{"invalid_json_arguments": ...}` and the kernel returns a clean `ToolError` telling the model to resend valid JSON—without crashing the stream or poisoning future provider requests.
 2. **Dropped-reasoning detection:** Some OpenAI-compatible gateways silently strip replayed private reasoning tokens between tool rounds, causing reasoning models to suffer sudden amnesia. The kernel compares round-over-round prompt token counts (`curr.prompt < prev.prompt + prev.reasoning / 2`) and injects a one-time notice telling the model to write key findings in visible text or `todo` items instead of relying on private thinking.
-3. **Reasoning-only deadline guard (`--time-budget`):** The first nonempty reasoning delta arms a timer for the next checkpoint or the per-step cap. When WrapUp is the selected checkpoint, the wait is at least the lesser of 90 seconds and half the time remaining before Final, subject to the per-step cap. Final keeps the standard reasoning grace (3% of the run budget, clamped to 15–30 seconds and limited to half the time remaining before the end-of-run reserve). For example, in a 900-second run, a step starting 600 seconds in gets a 90-second WrapUp wait. A step starting at Final gets 27 seconds of grace if the session has yet to receive the Final notice.
+3. **Reasoning-only deadline guard (`--time-budget`):** The first nonempty reasoning delta arms a timer for the next deadline stage the session has yet to receive (WrapUp or Final). The wait extends at least through the reasoning grace (3% of the run budget, clamped to 15–30 seconds and limited to half the time remaining before the end-of-run reserve). When WrapUp is the selected checkpoint, the wait is also at least the lesser of 90 seconds and half the time remaining before Final. For example, in a 900-second run, a step starting 600 seconds in gets a 90-second WrapUp wait. A step starting at Final gets 27 seconds of grace if the session has yet to receive the Final notice.
 
    At expiry, the collector processes up to 16 immediately ready frames in
    order. `TextStart`, `TextDelta`, `ToolInputStart`,
    `ToolCallRequested`, and `MessageFinished` disarm the guard. EOF and
    provider errors take the usual stream completion and error paths. If the
    stream is still open and has emitted only reasoning, the collector records
-   a `DeadlineCut` with the stage (or no stage for a per-step cap before
-   the next checkpoint) and the accumulated reasoning. It persists the
+   a `DeadlineCut` with the stage and the accumulated reasoning. It persists the
    reasoning text, clears provider replay data for the cut step, and gives
    the next round a notice quoting up to the first 2,400 and last 4,000
    characters.
