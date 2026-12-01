@@ -74,7 +74,7 @@ cd packages/hya-tui && bun run typecheck && bun test
 cd packages/hya-tui-sdk && bun run typecheck && bun test
 
 # Core Code Mode unit tests
-cd packages/hya-code-mode && bun test
+cargo test -p hya-code-mode
 
 # Bun / Claude plugin adapters
 cd crates/hya-plugin-bun/adapter && bun run typecheck && bun test

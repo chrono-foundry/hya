@@ -11,7 +11,7 @@ members = [
 exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
-version = "0.54.0"
+version = "0.55.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
@@ -33,6 +33,7 @@ hya-runtime-abi = { path = "crates/hya-runtime-abi" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
 hya-store = { path = "crates/hya-store" }
 hya-core = { path = "crates/hya-core" }
+hya-code-mode = { path = "crates/hya-code-mode" }
 hya-engine = { path = "crates/hya-engine" }
 hya-server = { path = "crates/hya-server" }
 hya-child-io = { path = "crates/hya-child-io" }
@@ -76,6 +77,14 @@ rustls-native-certs = "0.8"
 webpki-roots = "1"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 futures = "0.3"
+rquickjs = { version = "0.15", features = ["futures", "parallel"] }
+oxc_allocator = "0.116"
+oxc_ast = "0.116"
+oxc_ast_visit = "0.116"
+oxc_parser = "0.116"
+oxc_semantic = "0.116"
+oxc_span = "0.116"
+oxc_syntax = "0.116"
 async-trait = "0.1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

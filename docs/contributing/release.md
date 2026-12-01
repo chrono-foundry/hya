@@ -17,7 +17,7 @@ Backend, migration tool, TUI, WebUI, and bundled adapters share **one unified re
 
 ### When to bump the version
 
-- **Bump once** whenever a change modifies **shipped behavior** (`crates/`, `proto/`, `packages/hya-tui*`, `packages/hya-code-mode`, adapters, or installer). Archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old-version>.md` and write fresh notes under `# <new-version>` in `CHANGELOG.md`. Historical `docs/changes/CHANGELOG_BACKEND_*.md` and `CHANGELOG_FRONTEND_*.md` files remain untouched as archive history.
+- **Bump once** whenever a change modifies **shipped behavior** (`crates/`, `proto/`, `packages/hya-tui*`, adapters, or installer). Archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old-version>.md` and write fresh notes under `# <new-version>` in `CHANGELOG.md`. Historical `docs/changes/CHANGELOG_BACKEND_*.md` and `CHANGELOG_FRONTEND_*.md` files remain untouched as archive history.
 - **Do NOT bump the version or touch `CHANGELOG.md`** for documentation-only changes (`docs/`, `*.md`, code comments, `AGENTS.md`, `.plan/`), CI-only changes (`.github/`), or test-only changes that leave shipped code untouched.
 
 ---
@@ -58,7 +58,7 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
    git push origin abi-v2.0.0
    ```
 3. **What CI publishes (`.github/workflows/release.yml`):**
-   - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration`, pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/code-mode`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
+   - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration`, pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
    - **ABI manifests:** Both tag types publish `abi-manifest-<target>.json` for each target.
    - **Native ABI SDK assets:** Independent ABI releases and host releases with a changed ABI publish `hya-abi-sdk-<abi_id>-<target>.tar.gz`, its keyless Cosign Sigstore bundle `hya-abi-sdk-<abi_id>-<target>.tar.gz.sigstore.json`, and `ABI-SDK-SHA256SUMS`. Host releases compare the ABI digest with the matching independent ABI release and the previous host release. A match skips SDK republication and bundle dispatch.
    - **Host checksums and attestations:** Host releases publish `SHA256SUMS`. CI generates GitHub build provenance attestations.

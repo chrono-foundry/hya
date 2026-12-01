@@ -301,10 +301,6 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: packages/hya-tui-sdk
         run: bun run typecheck && bun test
-      - name: hya-code-mode unit tests
-        if: ${{ !cancelled() }}
-        working-directory: packages/hya-code-mode
-        run: bun test
   tui:
     needs: [changes, build-bin]
     if: ${{ needs.changes.outputs.tui == 'true' }}

@@ -45,7 +45,7 @@ profile = "bare"
 | `bundles` | `BundlesConfig` | `{builtin: {profile: full, enable: [], disable: []}}` | Selects installed user bundles at startup, including provider bundles. |
 | `mcp` | `map<name, McpServer>` | `{}` | Local stdio and remote HTTP MCP tool servers. |
 | `plugins` | `map<id, PluginSpec>` | `{}` | Process-wide JSON-RPC stdio plugins and project plugin overrides. |
-| `tools` | `{code?: {mode: normal \| with_tools \| only}}` | `{code: {mode: normal}}` | Core Code Mode (`packages/hya-code-mode`) mode setting. |
+| `tools` | `{code?: {mode?: normal \| with_tools \| only, judge?: table}}` | `{code: {mode: normal}}` | Core [Code Mode settings](#toolscode-and-toolscodejudge). |
 | `catalog_scopes` | `{max: usize, idle_ttl_secs: u64}` | `{max: 32, idle_ttl_secs: 1800}` | Cache size and idle timeout for per-Project bundle/plugin overlays. |
 | `context` | `{token_accounting: auto \| provider \| estimate}` | `{token_accounting: auto}` | How the kernel measures context-window occupancy: `auto` trusts a route's reported usage while it stays plausible, `provider` always trusts it, `estimate` always counts locally. Applies whatever bundles are enabled; `HYA_TOKEN_ACCOUNTING` wins. An unknown value or key fails startup. |
 
@@ -163,7 +163,7 @@ and `backoff_base_ms` and `backoff_max_ms` (positive integer milliseconds).
 Per-provider retry fields override it field by field, and the
 [retry environment variables](env-and-paths.md) take precedence.
 
-### `mcp.<server>` & `tools.code`
+### `mcp.<server>`
 
 Each MCP entry accepts `command` (string array for stdio), `url` (string for a
 remote endpoint), `transport` (string), `env` (string map), `timeout_ms`
@@ -179,10 +179,53 @@ enabled = true
 [mcp.remote-http]
 url = "https://mcp.example.com/mcp"
 transport = "sse"
+```
+
+### `tools.code` and `tools.code.judge`
+
+Code Mode runs JavaScript inside Hya so an agent can combine multiple tool
+calls and return a single result. The
+[Code Mode guide](../guide/skills-commands-and-mcp.md#4-optional-code-mode-toolscodemode)
+includes a worked tool call.
+
+| Field | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `mode` | String enum | `"normal"` | `normal` leaves Code Mode disabled. `with_tools` offers `code-mode__run` alongside the agent's other tools. `only` offers `code-mode__run` as the sole tool and routes other tool calls through scripts. |
+| `judge` | Optional table | Omitted | Configures the Jev judge used by `models.classify`. |
+
+The `[tools.code.judge]` table accepts these fields.
+
+| Field | Type | Default | Constraints |
+| --- | --- | --- | --- |
+| `endpoint` | String | `"https://api.typesafe.ai/v1/systemone"` | Nonblank Jev request URL. |
+| `model` | String | `"jev-1.14.0"` | Nonblank Jev model identifier. |
+| `api_key` | String | None | Nonblank literal credential, `{env:VAR}` environment reference, or `{file:path}` file reference. |
+| `api_key_file` | String | None | Absolute path to the credential file. |
+| `timeout_ms` | Integer | `20000` | Request timeout in milliseconds, from `1` through `3000000` inclusive. |
+
+Set exactly one of `api_key` and `api_key_file` when the judge table is present.
+Hya resolves the credential when the judge is called and requires a nonblank
+value. Credential files must be regular UTF-8 files no larger than 64 KiB.
+Hya trims whitespace from file contents. Both tables reject unknown fields.
+
+For example, set `JEV_API_KEY` in the backend's environment and add this to
+`config.toml` to enable tool composition and use the default judge.
+
+```toml
+schema_version = 3
 
 [tools.code]
-mode = "normal"
+mode = "with_tools"
+
+[tools.code.judge]
+api_key = "{env:JEV_API_KEY}"
 ```
+
+When the judge table is omitted, Hya looks for legacy judge settings beside
+`config.toml`, first in `code-mode/config.yml` and then in
+`bundles/hya%2Fcode-mode/config.yml`. Legacy settings are read-only and log a
+deprecation warning when loaded. Move the settings into `[tools.code.judge]` to
+use the v3 configuration.
 
 ---
 

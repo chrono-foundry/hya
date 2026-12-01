@@ -210,7 +210,7 @@ This monorepo contains the Rust core runtime, protocol contracts, and Bun/TypeSc
 | **[`packages/hya-tui`](packages/hya-tui)** | Interactive Bun/OpenTUI terminal frontend (`hya.v2` client + modular panes) |
 | **[`packages/hya-tui-web`](packages/hya-tui-web)** | Real-PTY + xterm.js WebUI host rendering the identical TUI in the browser |
 | **[`packages/hya-tui-sdk`](packages/hya-tui-sdk)** | `@hya/tui-sdk` v2 package and sandboxed extension runner for custom TUI panels |
-| **[`packages/hya-code-mode`](packages/hya-code-mode)** | Core Code Mode JS execution runtime for programmatic multi-tool calls |
+| **[`crates/hya-code-mode`](crates/hya-code-mode)** | Native Code Mode runtime for calling multiple tools from sandboxed JavaScript |
 
 See **[Architecture Overview](docs/architecture/overview.md)** and **[Repository & Crate Map](docs/architecture/codebase-map.md)** for the full 30-crate workspace layout. Official first-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/chrono-foundry/hya-bundles).
 
@@ -273,4 +273,4 @@ See **[Development & Coding Standards](docs/contributing/development.md)**, **[T
 
 ## Status
 
-`hya` is under active development (unified version `0.54.0`, minimum compatible backend `0.53.0` for remote/daemon connections).
+`hya` is under active development (unified version `0.55.0`, minimum compatible backend `0.53.0` for remote/daemon connections).

@@ -210,6 +210,10 @@ impl EngineSettings {
             .map_or_else(CodeMode::default, |tools| tools.code.mode)
     }
 
+    pub(crate) fn code_judge(&self) -> Option<&CodeJudgeConfig> {
+        self.file.tools.as_ref()?.code.judge.as_ref()
+    }
+
     pub(crate) fn plugin_ids(&self) -> Vec<String> {
         self.file.plugins.keys().cloned().collect()
     }
@@ -241,6 +245,62 @@ pub(super) struct ToolsConfig {
 struct CodeToolConfig {
     #[serde(default)]
     mode: CodeMode,
+    judge: Option<CodeJudgeConfig>,
+}
+
+/// Jev classifier settings for `models.classify` in Code Mode.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodeJudgeConfig {
+    /// Jev request URL. Defaults to `https://api.typesafe.ai/v1/systemone`.
+    #[schemars(regex(pattern = r"\S"))]
+    pub endpoint: Option<String>,
+    /// Jev model identifier. Defaults to `jev-1.14.0`.
+    #[schemars(regex(pattern = r"\S"))]
+    pub model: Option<String>,
+    /// Literal credential or a `{env:VAR}` or `{file:path}` reference, resolved on use.
+    /// Set exactly one of `api_key` and `api_key_file`.
+    #[schemars(regex(pattern = r"\S"))]
+    pub api_key: Option<String>,
+    /// Absolute path to a credential file, read on use. Mutually exclusive with `api_key`.
+    #[schemars(regex(pattern = r"\S"))]
+    pub api_key_file: Option<String>,
+    /// Request deadline in milliseconds. Defaults to 20,000.
+    #[schemars(range(min = 1, max = 3_000_000))]
+    pub timeout_ms: Option<u64>,
+}
+
+impl CodeJudgeConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.api_key.is_some() != self.api_key_file.is_some(),
+            "set exactly one of tools.code.judge.api_key or tools.code.judge.api_key_file"
+        );
+        for (field, value) in [
+            ("endpoint", &self.endpoint),
+            ("model", &self.model),
+            ("api_key", &self.api_key),
+            ("api_key_file", &self.api_key_file),
+        ] {
+            anyhow::ensure!(
+                !value.as_ref().is_some_and(|value| value.trim().is_empty()),
+                "tools.code.judge.{field} must not be blank"
+            );
+        }
+        if let Some(path) = &self.api_key_file {
+            anyhow::ensure!(
+                Path::new(path).is_absolute(),
+                "tools.code.judge.api_key_file must be an absolute path"
+            );
+        }
+        if let Some(timeout) = self.timeout_ms {
+            anyhow::ensure!(
+                (1..=3_000_000).contains(&timeout),
+                "tools.code.judge.timeout_ms must be between 1 and 3000000"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// `tools.code.mode`: whether built-in agents get the code-mode tool, a tool
@@ -259,7 +319,7 @@ pub enum CodeMode {
 
 impl CodeMode {
     /// The tool's name in a built-in agent's view.
-    pub const TOOL: &'static str = "code-mode__run";
+    pub const TOOL: &'static str = hya_code_mode::TOOL_NAME;
 }
 
 /// `tools.code.mode` of the active config file, for surfaces that run
@@ -481,6 +541,13 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
     );
     for id in file.bundles.inline.keys() {
         crate::bundle_config::split_bundle_id(id)?;
+    }
+    if let Some(judge) = file
+        .tools
+        .as_ref()
+        .and_then(|tools| tools.code.judge.as_ref())
+    {
+        judge.validate()?;
     }
     Ok(file)
 }

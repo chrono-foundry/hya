@@ -86,7 +86,12 @@ Type **`/mcp`** in the TUI to see every configured server:
 
 ## 4. Optional: Code Mode (`tools.code.mode`)
 
-When Hya needs to inspect 20 files or run several tools back-to-back, calling one tool per round can feel slow. **Code Mode** is a core `hya-bare` runtime (`packages/hya-code-mode` + `crates/hya-app/src/code_mode.rs`) that exposes `code-mode__run` to built-in agents so the model can run a small JavaScript async program calling multiple Hya tools in parallel, filter big outputs, and return only the summary in a single round.
+**Code Mode** lets an agent call several Hya tools in parallel, filter their
+outputs, and return a summary in a single round. `hya-app` exposes the native
+`crates/hya-code-mode` runtime through `code-mode__run`. It runs async
+JavaScript in-process in a QuickJS-NG sandbox via `rquickjs`. Before execution,
+an AST checker built on `oxc_parser` checks syntax, tool names, required
+arguments, and available globals. Code Mode requires no Bun runtime.
 
 ### Usage & Configuration
 
@@ -101,9 +106,13 @@ mode = "with_tools"   # normal | with_tools | only
 - `with_tools`: offers `code-mode__run` alongside the agent's usual tools.
 - `only`: offers `code-mode__run` as the exclusive tool (with all other tools callable inside scripts via `tools.*`; direct model calls to hidden tools are refused).
 
-Optional judge configuration for `models.classify` lives in `~/.config/hya/code-mode/config.yml` (see `packages/hya-code-mode/config.example.yml`). Every tool call inside a Code Mode script still obeys your exact same Project boundaries and permission prompts.
+Configure the optional judge for `models.classify` in the `[tools.code.judge]`
+table in `config.toml`. When that table is omitted, Hya can read a deprecated
+`config.yml` from the Code Mode config directory or the legacy bundle config
+directory. Tool calls inside scripts follow the session's Project boundaries
+and permission rules. See [Code Mode configuration](../reference/configuration.md#toolscode-and-toolscodejudge).
 
-### VM Interface & Dynamic `hya/multi-agent` Gating
+### Tool and Script Interface
 
 Input to `code-mode__run` accepts one of four forms:
 - `{ script: string, args?: object, save_as?: string }`
@@ -111,12 +120,37 @@ Input to `code-mode__run` accepts one of four forms:
 - `{ list: true }`
 - `{ show: string }`
 
+Each input must match exactly one form without extra fields. Saved script
+names in `save_as`, `run`, and `show` match `^[a-z0-9][a-z0-9-]{0,63}$`.
+`save_as` stores a script even if it fails. `show` returns its source and
+last error. Scripts are async function bodies with top-level `await` and
+`return`.
+
 Globals exposed inside the sandbox:
 - `args`: call arguments object (or `{}`).
 - `await tools.<name>(input)`: invokes any tool in the caller's view (non-identifier characters become `_`).
-- `ALL_TOOLS` / `describeTool(name)`: lists and inspects callable tool schemas.
-- `await agent(input)` and `await agents.run(input)`: **dynamically gated on `hya/multi-agent`**. Exposed when `hya/multi-agent` is loaded (`HYA_CODE_MODE_MULTI_AGENT=1`), and omitted/rejected before running when `hya/multi-agent` is not loaded (for example under `--bare` or `bundles.builtin.disable: [hya/multi-agent]`, `HYA_CODE_MODE_MULTI_AGENT=0`).
-- `await models.classify({ state, questions })`: invokes a configured judge model.
+- `ALL_TOOLS` lists callable tools as `{name, description}` objects.
+  `describeTool(name)` returns `{name, description, input_schema}` or `undefined`.
+- `await agent(input)` and `await agents.run(input)` are available when a tool
+  with `ToolPermission::Task` is registered. Pass
+  `{agent, prompt, description?, result?, model?, effort?, timeout_secs?}`.
+  The required fields are nonblank strings. `description`, `model`, and
+  `effort` are optional strings. `result` maps field names to descriptions.
+  `timeout_secs` accepts numbers from 0 through 1800, rounds up to whole
+  seconds, and defaults to 600. The call returns
+  `{handle, session, status, report, result}`, where `result` is the parsed
+  `RESULT: {...}` from the report or `null`.
+- `await models.classify({ state, questions })` sends a JSON value in `state`
+  to the configured judge. `questions` is a nonempty object keyed by question
+  ID. Each question has a nonblank `instructions` string and a `type` of
+  `bool`, `choice`, or `score`. A `bool` question may supply `criteria`
+  mapping `"true"` and `"false"` to descriptions. A `choice` question requires
+  a nonempty label-to-description object, and a `score` question requires a
+  nonempty array of descriptions. The call returns `{answers}`, where `answers`
+  maps question IDs to objects. The answer shapes are `{type: "bool", probability}`,
+  `{type: "choice", choice, probabilities, confidence}`, and
+  `{type: "score", score, confidence}`. Probabilities and confidence range
+  from 0 to 1. A score ranges from 0 to the number of criteria minus one.
 - `text(value)`, `return value`, `console.log(...)`: emit structured output and logs.
 
 Example (`code-mode__run` input):

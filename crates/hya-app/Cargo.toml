@@ -17,6 +17,7 @@ hya-bundle = { workspace = true }
 hya-runtime-abi = { workspace = true }
 hya-version = { workspace = true }
 hya-core = { workspace = true }
+hya-code-mode = { workspace = true }
 hya-engine = { workspace = true }
 hya-provider = { workspace = true, features = ["http-client"] }
 hya-tool = { workspace = true }
@@ -34,6 +35,7 @@ axum = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+secrecy = { workspace = true }
 toml.workspace = true
 toml_edit.workspace = true
 serde_norway = { workspace = true }
@@ -52,6 +54,7 @@ semver = "1"
 
 [dev-dependencies]
 tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 hya-bundle-prepare = { workspace = true }
 uuid = { workspace = true }
 hya-api = { workspace = true }

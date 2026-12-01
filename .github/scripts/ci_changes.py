@@ -108,7 +108,6 @@ CONTRACT_PREFIXES = (
     "crates/hya-plugin-claude/",
     "crates/hya-proto/",
     "crates/hya-server/",
-    "packages/hya-code-mode/",
     "packages/hya-tui/src/proto/",
     ".github/actions/setup-bun/",
 )

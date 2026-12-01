@@ -1108,7 +1108,20 @@ async fn build_session_engine_with_mcp_defer(
         .flat_map(|catalog| catalog.bundles());
     let bundle_commands = hya_server::commands_from_bundles(command_bundles)
         .map_err(|error| anyhow::anyhow!("load bundle command templates: {error}"))?;
-    let child_agents = registry.has_permission(hya_tool::ToolPermission::Task);
+    let code_mode = settings.code_mode();
+    if !options.pure {
+        let child_agents = registry.has_permission(hya_tool::ToolPermission::Task);
+        if let Some(tool) = crate::code_mode::tool_for_mode(
+            code_mode,
+            &settings.resolved_config_file(),
+            settings.code_judge().cloned(),
+            child_agents,
+        ) {
+            registry
+                .register_with_permission(tool, hya_tool::ToolPermission::Tool)
+                .context("register core code-mode tool")?;
+        }
+    }
     let runtime_registry = RuntimeRegistry::new(registry, catalog)
         .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new);
     let runtime = Arc::new(runtime_registry.with_pure_skills(options.pure));
@@ -1116,16 +1129,6 @@ async fn build_session_engine_with_mcp_defer(
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
-    let code_mode_spec = if options.pure {
-        None
-    } else {
-        crate::code_mode::plugin_spec_for_mode(
-            settings.code_mode(),
-            &crate::config::active_config_path(),
-            child_agents,
-        )
-        .context("prepare core code-mode runtime specification")?
-    };
     let (permission, asks) = if settings.permissions_store.is_some() {
         PermissionPlane::new(PermissionRules::default())
     } else {
@@ -1156,26 +1159,23 @@ async fn build_session_engine_with_mcp_defer(
     let permission = permissions
         .as_ref()
         .map_or(permission, |config| config.global().clone());
-    let catalog_refresh = Arc::new(
-        RuntimeExtensionsRefresh::new(
-            crate::ProjectScopeRefresh::new(Arc::new(
-                InstalledBundleRefresh::new(bundle_registry_path())
-                    .with_builtin_selection(if options.pure {
-                        hya_bundle::BuiltinBundleSelection::bare()
-                    } else {
-                        builtins
-                    })
-                    .with_config_file(settings.resolved_config_file())
-                    .with_io_tasks(lifecycle.io_tasks.clone())
-                    .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
-            ))
-            .with_project_plugins(project_plugins)
-            .with_permissions(permissions),
-            reconciler.clone(),
-            options.pure,
-        )?
-        .with_core_plugins(code_mode_spec.iter().cloned().collect()),
-    );
+    let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
+        crate::ProjectScopeRefresh::new(Arc::new(
+            InstalledBundleRefresh::new(bundle_registry_path())
+                .with_builtin_selection(if options.pure {
+                    hya_bundle::BuiltinBundleSelection::bare()
+                } else {
+                    builtins
+                })
+                .with_config_file(settings.resolved_config_file())
+                .with_io_tasks(lifecycle.io_tasks.clone())
+                .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone()))),
+        ))
+        .with_project_plugins(project_plugins)
+        .with_permissions(permissions),
+        reconciler.clone(),
+        options.pure,
+    )?);
 
     let (interaction, questions) = InteractionPlane::new();
 
@@ -1211,7 +1211,7 @@ async fn build_session_engine_with_mcp_defer(
         .with_model_fallbacks(category_model_fallbacks(&categories))
         .with_token_accounting(TokenAccounting::new(token_accounting))
         .with_exclusive_tool(
-            (settings.code_mode() == config::CodeMode::Only)
+            (!options.pure && code_mode == config::CodeMode::Only)
                 .then(|| config::CodeMode::TOOL.to_string()),
         )
         .with_interaction(interaction);
@@ -1236,16 +1236,10 @@ async fn build_session_engine_with_mcp_defer(
     engine
         .runtime_registry()
         .publish_agent_effort_configuration(agent_efforts);
-    let mut plugin_desired = plugins
+    let plugin_desired = plugins
         .into_iter()
         .map(|spec| DesiredSource::plugin(SourceId::plugin(spec.id.clone()), spec))
         .collect::<Vec<_>>();
-    if let Some(spec) = code_mode_spec {
-        let id = SourceId::plugin(spec.id.clone());
-        if !plugin_desired.iter().any(|existing| existing.id() == &id) {
-            plugin_desired.push(DesiredSource::plugin(id, spec));
-        }
-    }
     let mcp_desired = mcp
         .iter()
         .map(|(name, config)| DesiredSource::mcp(SourceId::mcp(name.clone()), config.clone()))

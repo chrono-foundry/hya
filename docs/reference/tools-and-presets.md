@@ -4,9 +4,9 @@ This page lists every tool, agent role, first-party bundle, and optional extra b
 
 ---
 
-## 1. Core `hya-bare` Tools & Code Mode (always available, including `--bare`)
+## 1. Core `hya-bare` Tools & Code Mode (including `--bare`)
 
-These core tools live directly inside Hya's core kernel (`hya-core`), alongside the optional core Code Mode runtime (`packages/hya-code-mode` + `crates/hya-app/src/code_mode.rs`):
+The standard tools live in `hya-core`. Hya registers the native runtime in `crates/hya-code-mode` when [Code Mode is enabled](configuration.md#toolscode-and-toolscodejudge).
 
 | Tool | Default permission | What it does |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ These core tools live directly inside Hya's core kernel (`hya-core`), alongside 
 | `todo` | Allow | Replace/update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Permanently kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps in the current turn behind a clean marker while preserving user messages and todos. Permanently kernel-exclusive; cannot be overridden. |
 | `skill` | Allow (`read_only`) | Load the full body of a discovered or bundled `SKILL.md` by name. |
-| `code-mode__run` | Ask *(opt-in via `tools.code.mode`)* | Run a traced JavaScript async program calling `tools.*` (`workspace.state` supported); dynamically exposes `agent()` / `agents.run` only when `hya/multi-agent` is loaded. |
+| `code-mode__run` | Ask *(opt-in via `tools.code.mode`)* | Run a traced JavaScript async program calling `tools.*`. The script can use `agent()` or `agents.run` when a tool with `ToolPermission::Task` is registered. |
 
 ---
 
@@ -93,7 +93,7 @@ Set `formatter = false` or `lsp = false` to disable either subsystem, or disable
 `hya/multi-agent` ([`hya/multi-agent`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/multi-agent), Lockstep Native ABI v2, `schema_version: 2`, `capabilities: [tools, hooks, services, apis]`) packages Hya's multi-agent orchestration subsystem—the team supervisor, subagent tools, built-in worker agents (`hya-task`, `hya-scout`, `hya-reviewer`), session fences, handle naming, the subagent concurrency governor, terminal handoffs, projection folding, and the member and user control APIs—running solely over `Arc<dyn HostRuntime>`. With the bundle disabled no supervisor, governor or spawn queue runs and `task`, `wait`, `report` and `archive` are not registered.
 
 **Usage & Configuration:**
-- Enabled after installing the `default` profile (`profile = "full"`); disable via `bundles.builtin.disable = ["hya/multi-agent"]` in `~/.config/hya/config.toml` (or `--bare`) to remove subagent tools, worker agents, and Code Mode's `agent()` / `agents.run` bridge cleanly.
+- Enabled after installing the `default` profile (`profile = "full"`); disable via `bundles.builtin.disable = ["hya/multi-agent"]` in `~/.config/hya/config.toml` (or `--bare`) to remove subagent tools and worker agents. Code Mode exposes `agent()` and `agents.run` whenever a registered tool supplies `ToolPermission::Task`.
 - Configure subagent limits in `~/.config/hya/bundles/hya/multi-agent.toml`:
   ```toml
   [subagents]

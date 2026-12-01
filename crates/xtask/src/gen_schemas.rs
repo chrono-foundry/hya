@@ -157,12 +157,20 @@ config = { filters = [ "rs" ] }
 webfetch.enabled = false
 [tools.code]
 mode = "only"
+[tools.code.judge]
+api_key = "{env:JEV_API_KEY}"
+timeout_ms = 20000
 "#,
                 &[
                     "schema_version = 1",
                     "schema_version = 3\n[providers.openai]",
                     "schema_version = 3\n[permission]\nmodel = 'default'",
                     "schema_version = 3\n[tools.code]\nmode = 'typo'",
+                    "schema_version = 3\n[tools.code.judge]",
+                    "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\napi_key_file = '/key'",
+                    "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\ntimeout_ms = 0",
+                    "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\ntimeout_ms = 3000001",
+                    "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\nunknown = true",
                 ][..],
             ),
             (
@@ -206,6 +214,8 @@ permission_preset = "review"
 strict = true
 [bundles."hya/network"]
 webfetch.enabled = false
+[tools.code.judge]
+model = "profile-judge"
 "#,
                 &[
                     "schema_version = 3",
