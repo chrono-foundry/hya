@@ -42,6 +42,7 @@ mod summary;
 mod text_complete;
 mod tool_completion;
 mod tool_error;
+mod tool_reservation;
 mod turn;
 mod turn_end;
 mod turn_gate;

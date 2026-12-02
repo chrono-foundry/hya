@@ -9,9 +9,31 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use hya_tool::ToolError;
 use hya_tool::deadline::{self, RunDeadline};
+
+struct ShellJobContext {
+    reservation: Option<std::sync::Arc<dyn Send + Sync>>,
+    jobs: TaskTracker,
+}
+
+tokio::task_local! {
+    static SHELL_JOB_CONTEXT: ShellJobContext;
+}
+
+/// Let the Bash supervisor retain a workspace reservation and let the host
+/// wait for an acknowledged process-group stop even if its caller is dropped.
+pub async fn with_shell_job_context<T>(
+    jobs: TaskTracker,
+    reservation: Option<std::sync::Arc<dyn Send + Sync>>,
+    execution: impl Future<Output = T>,
+) -> T {
+    SHELL_JOB_CONTEXT
+        .scope(ShellJobContext { reservation, jobs }, execution)
+        .await
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
@@ -50,8 +72,8 @@ impl ProcessGroup {
     }
 }
 
-/// A shell in its own process group. Normal completion follows the shell leader.
-/// Forced stops retain the leader's PID until process group termination.
+/// A shell in its own process group. The foreground result follows the shell
+/// leader, while a reserved or yielded group stays supervised through exit.
 pub struct BudgetGroup {
     child: Child,
     pgid: u32,
@@ -89,7 +111,14 @@ impl BudgetGroup {
         let cancel = cancel.child_token();
         let abandoned = cancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
+        let host_job = SHELL_JOB_CONTEXT
+            .try_with(|host| (host.reservation.clone(), host.jobs.token()))
+            .ok();
         tokio::spawn(async move {
+            let (mut reservation, _tracked_job) = match host_job {
+                Some((reservation, tracked)) => (reservation, Some(tracked)),
+                None => (None, None),
+            };
             let _registration = registration;
             let foreground = async {
                 let status = tokio::select! {
@@ -119,11 +148,29 @@ impl BudgetGroup {
                 }
             }
             .await;
-            let yielded = matches!(foreground, Ok(GroupOutcome::Yielded(_)));
+            let background = match &foreground {
+                Ok(GroupOutcome::Yielded(_)) => {
+                    // The tool's own guard still covers file capture and the
+                    // receipt. The detached group must allow follow-up calls.
+                    drop(reservation.take());
+                    Some((None, Some(exit)))
+                }
+                Ok(GroupOutcome::Finished(status)) if reservation.is_some() => {
+                    Some((Some(*status), None))
+                }
+                Ok(GroupOutcome::Finished(_)) => {
+                    group.kill_on_drop = false;
+                    None
+                }
+                _ => None,
+            };
             let _ = reply.send(foreground);
-            if yielded && let Err(error) = group.supervise(exit, cancel, shutdown, end).await {
-                eprintln!("record Bash exit for group {}: {error}", group.pgid);
+            if let Some((status, exit)) = background
+                && let Err(error) = group.supervise(status, exit, cancel, shutdown, end).await
+            {
+                eprintln!("supervise Bash group {}: {error}", group.pgid);
             }
+            drop(reservation);
         });
         let outcome = result.await.map_err(io::Error::other)?;
         abandoned.disarm();
@@ -131,34 +178,33 @@ impl BudgetGroup {
     }
 
     async fn wait_for_shell(&mut self) -> io::Result<ExitStatus> {
-        let status = self.child.wait().await?;
-        self.kill_on_drop = false;
-        Ok(status)
+        self.child.wait().await
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
-        if status.is_some() {
-            self.kill_on_drop = false;
-        }
-        Ok(status)
+        self.child.try_wait()
     }
 
-    /// Kill group members and reap the shell. A writer outside the group can stay open.
+    /// Signal the PGID even after the leader has exited. Descendants can
+    /// remain in the group until they finish or are stopped.
     async fn stop(&mut self) -> io::Result<()> {
-        if let Some(pgid) = self.child.id() {
-            tokio::task::spawn_blocking(move || finish_group_termination(pgid))
+        let pgid = self.pgid;
+        if signal_group(pgid, libc::SIGTERM)? {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let leader_waitable = self.child.id().is_some();
+            tokio::task::spawn_blocking(move || terminate_group(pgid, leader_waitable))
                 .await
                 .map_err(io::Error::other)??;
-            self.child.wait().await?;
         }
+        self.child.wait().await?;
         self.kill_on_drop = false;
         Ok(())
     }
 
     async fn supervise(
         &mut self,
-        path: PathBuf,
+        status: Option<ExitStatus>,
+        path: Option<PathBuf>,
         cancel: CancellationToken,
         shutdown: CancellationToken,
         end: Option<tokio::time::Instant>,
@@ -169,28 +215,65 @@ impl BudgetGroup {
                 None => std::future::pending().await,
             }
         };
+        let exited = async {
+            let status = match status {
+                Some(status) => status,
+                None => self.wait_for_shell().await?,
+            };
+            wait_for_group_exit(self.pgid).await?;
+            Ok::<_, io::Error>(status)
+        };
         let status = tokio::select! {
             biased;
-            () = cancel.cancelled() => self.try_wait()?,
-            () = shutdown.cancelled() => self.try_wait()?,
-            () = timeout => self.try_wait()?,
-            status = self.wait_for_shell() => Some(status?),
+            () = cancel.cancelled() => None,
+            () = shutdown.cancelled() => None,
+            () = timeout => None,
+            status = exited => Some(status?),
         };
         let code = if let Some(status) = status {
+            self.kill_on_drop = false;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         } else {
             self.stop().await?;
             Some(128 + libc::SIGKILL)
         };
-        let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, format!("{}\n", serde_json::json!(code))).await?;
-        tokio::fs::rename(tmp, path).await
+        if let Some(path) = path {
+            let tmp = path.with_extension("tmp");
+            tokio::fs::write(&tmp, format!("{}\n", serde_json::json!(code))).await?;
+            tokio::fs::rename(tmp, path).await?;
+        }
+        Ok(())
     }
+}
+
+async fn wait_for_group_exit(pgid: u32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut group = ProcessGroup {
+        pgid,
+        quiet_scan: None,
+    };
+    while signal_group(pgid, 0)? {
+        #[cfg(target_os = "linux")]
+        {
+            let (next, quiet) = tokio::task::spawn_blocking(move || {
+                let quiet = group.members_quiet()?;
+                Ok::<_, io::Error>((group, quiet))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            group = next;
+            if quiet {
+                break;
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    Ok(())
 }
 
 impl Drop for BudgetGroup {
     fn drop(&mut self) {
-        if self.kill_on_drop && self.child.id().is_some() {
+        if self.kill_on_drop {
             let _ = kill_group(self.pgid);
         }
     }
@@ -243,6 +326,10 @@ fn leader_exited(pgid: u32) -> io::Result<bool> {
 /// Terminate a group on a blocking worker while its leader still reserves its PGID.
 /// A descendant can fork concurrently with SIGKILL.
 pub fn finish_group_termination(pgid: u32) -> io::Result<()> {
+    terminate_group(pgid, true)
+}
+
+fn terminate_group(pgid: u32, _leader_waitable: bool) -> io::Result<()> {
     let until = std::time::Instant::now() + Duration::from_secs(2);
     #[cfg(target_os = "linux")]
     let mut group = ProcessGroup {
@@ -250,13 +337,15 @@ pub fn finish_group_termination(pgid: u32) -> io::Result<()> {
         quiet_scan: None,
     };
     loop {
-        kill_group(pgid)?;
+        if !kill_group(pgid)? {
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         if group.members_quiet()? {
             return Ok(());
         }
         #[cfg(not(target_os = "linux"))]
-        if leader_exited(pgid)? {
+        if _leader_waitable && leader_exited(pgid)? {
             kill_group(pgid)?;
             return Ok(());
         }
@@ -394,6 +483,99 @@ fn ignore_vanished<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn reserved_groups_outlive_the_leader_and_cancel_surviving_descendants() {
+        use std::sync::Arc;
+
+        for (yielded, cancel_child) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            if !yielded {
+                fs::write(root.join("leader_done"), "").unwrap();
+            }
+            let mut command = Command::new("sh");
+            command.current_dir(root).args([
+                "-c",
+                r#"
+                (while [ ! -e child_done ]; do sleep 0.01; done; echo finished > output) &
+                echo $$ $! > pids
+                while [ ! -e leader_done ]; do sleep 0.01; done
+            "#,
+            ]);
+            let cancel = CancellationToken::new();
+            let cleanup = cancel.clone().drop_guard();
+            let jobs = TaskTracker::new();
+            let reservation = Arc::new(());
+            let held = Arc::downgrade(&reservation);
+            let timer = tokio::time::sleep(if yielded {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_secs(5)
+            });
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(6),
+                with_shell_job_context(
+                    jobs.clone(),
+                    Some(reservation),
+                    BudgetGroup::run(command, None, &cancel, timer, false, root.join("exit")),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if yielded {
+                assert!(matches!(outcome, GroupOutcome::Yielded(_)));
+                fs::write(root.join("leader_done"), "").unwrap();
+            } else {
+                assert!(matches!(outcome, GroupOutcome::Finished(status) if status.success()));
+            }
+            let pids = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(text) = fs::read_to_string(root.join("pids"))
+                        && let [leader, child] =
+                            text.split_whitespace().collect::<Vec<_>>().as_slice()
+                    {
+                        break [
+                            leader.parse::<u32>().unwrap(),
+                            child.parse::<u32>().unwrap(),
+                        ];
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+            let leader = PathBuf::from(format!("/proc/{}", pids[0]));
+            let child = PathBuf::from(format!("/proc/{}", pids[1]));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while leader.exists() {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                held.upgrade().is_some() == !yielded,
+                "only a foreground group keeps its reservation after the result"
+            );
+            assert!(!proc_stat(&child).unwrap().unwrap().dead);
+            if cancel_child {
+                cancel.cancel();
+            } else {
+                fs::write(root.join("child_done"), "").unwrap();
+            }
+            jobs.close();
+            tokio::time::timeout(Duration::from_secs(5), jobs.wait())
+                .await
+                .unwrap();
+            assert!(proc_stat(&child).unwrap().is_none_or(|status| status.dead));
+            assert_eq!(root.join("output").exists(), !cancel_child);
+            assert!(held.upgrade().is_none());
+            drop(cleanup);
+        }
+    }
 
     #[test]
     fn inaccessible_proc_entries_are_skipped() -> io::Result<()> {

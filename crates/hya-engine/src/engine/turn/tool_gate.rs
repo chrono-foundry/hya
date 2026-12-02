@@ -2,19 +2,20 @@
 //! permissions, tool context, file snapshots, output capping, and steer
 //! notices around the call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use base64::Engine as _;
+use futures::FutureExt as _;
 use futures::stream::{FuturesUnordered, StreamExt};
 use hya_proto::permission::{
     PermissionAttribution, PermissionBatch, PermissionGroup, PermissionOutcome as AuditOutcome,
     PermissionSource,
 };
 use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
-use hya_tool::effects::{EffectClass, Exclusivity, ResourceKey, ToolCallEffects};
+use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
 use hya_tool::permission_batch::{
     BatchDecision, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk, ParkedApproval,
 };
@@ -23,21 +24,25 @@ use hya_tool::{
 };
 use tokio::sync::Mutex;
 
-use super::super::file_snapshot::{FileCapture, observation};
+use super::super::file_snapshot::{BlobBudget, FileCapture, observation};
+use super::super::host_runtime::StagedEvent;
 use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
-use super::super::tool_completion::ToolHookContext;
+use super::super::stream_governor::StreamGovernor;
+use super::super::tool_completion::{StagedEventsGuard, ToolHookContext};
 use super::super::tool_error::{tool_error_message_value, tool_error_value};
+use super::super::tool_reservation::{self, Footprint, Reservation, ToolReservation};
 use super::super::{AgentSpec, SessionEngine, authorize_invocation};
 use super::bash_artifact::BashArtifactGuard;
 use super::messages::hidden_behind;
 use crate::TurnBinding;
 use crate::error::CoreError;
-use crate::hooks::{HookPoint, activation_hook_for};
+use crate::hooks::{HookChain, HookPoint, activation_hook_for};
 use crate::kernel::{ToolCall, WorkspaceWatches};
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// One round's tool calls.
 pub(super) struct TurnToolGate<'a> {
@@ -70,6 +75,7 @@ pub(super) struct TurnToolGate<'a> {
 pub(super) struct ToolState {
     pub(super) done: bool,
     pub(super) overloaded: bool,
+    pub(super) shell_jobs: TaskTracker,
     /// No `tool.execute.after` notices until the round ends.
     pub(super) defer_notices: bool,
     step: PreparedStep,
@@ -83,8 +89,7 @@ struct PreparedStep {
     calls: HashMap<ToolCallId, Result<PreparedCall, String>>,
     permission: Option<ToolPermission>,
     generation: u64,
-    fs_generation: u64,
-    audit: Option<BatchAudit>,
+    fs_generation: AtomicU64,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -357,6 +362,7 @@ struct PreparedCall {
 }
 
 struct PreparedApproval {
+    generation: u64,
     decision: CallApproval,
     paths: PathFence,
 }
@@ -368,39 +374,140 @@ struct DeferredApproval {
     generation: u64,
 }
 
+struct ScheduledCall {
+    call: ToolCall,
+    prepared: Result<PreparedCall, String>,
+    consent: Option<Result<CallConsent, PermissionError>>,
+    epoch: Option<u64>,
+}
+
+impl ScheduledCall {
+    fn effects(&self) -> Option<&ToolCallEffects> {
+        self.prepared.as_ref().ok()?.effects.as_ref()
+    }
+}
+
+struct RunningFootprint {
+    original: Option<ToolCallEffects>,
+    current: Option<ToolCallEffects>,
+    input: Option<(ResolvedTool, serde_json::Value)>,
+}
+
+impl RunningFootprint {
+    fn new(slot: &ScheduledCall) -> Self {
+        let input = slot.prepared.as_ref().ok().and_then(|prepared| {
+            let (resolved, _) = prepared.tool.as_ref().ok()?;
+            resolved
+                .has_declared_effects()
+                .then(|| (resolved.clone(), prepared.input.clone()))
+        });
+        Self {
+            original: slot.effects().cloned(),
+            current: None,
+            input,
+        }
+    }
+}
+
+enum CallProgress<'a> {
+    Complete(CompletedCall<'a>),
+    Parked(ToolCall, PreparedCall, DeferredApproval),
+    Retry(ScheduledCall),
+}
+
+enum CompletedCall<'a> {
+    Blocked(ToolCall, String),
+    Ran(Box<RanCall<'a>>),
+}
+
+struct RanCall<'a> {
+    call: ToolCall,
+    result: Result<serde_json::Value, ToolError>,
+    result_policy: hya_tool::ToolResultPolicy,
+    notices: hya_tool::Notices,
+    ends_turn: bool,
+    overloaded: bool,
+    activation_hooks: Option<Arc<HookChain>>,
+    after_hooks: Option<Arc<HookChain>>,
+    input_for_after: Option<serde_json::Value>,
+    file_capture: CompletionCapture,
+    artifact_guard: BashArtifactGuard,
+    staged_guard: StagedEventsGuard<'a>,
+    stamps_by_path: BTreeMap<String, hya_proto::event::FileStamp>,
+    time_ms: u64,
+    reservation: Option<Arc<ToolReservation>>,
+    actual: Option<AuditDecision>,
+}
+
 #[allow(clippy::large_enum_variant)]
-enum CallProgress {
-    Complete(bool, Option<String>),
-    Parked(ToolCall, DeferredApproval),
+enum CompletionCapture {
+    Before(FileCapture),
+    Finished(hya_core::kernel::file_snapshot::CapturedFiles),
+}
+
+struct CallReceipt {
+    batch: ToolResultBatch,
+    staged: Vec<StagedEvent>,
+    on_committed: Option<Box<dyn FnOnce() + Send>>,
+    outcome: (bool, Option<String>),
+    failure: Option<CoreError>,
+    // The next conflicting call can only capture after this receipt publishes.
+    reservation: Option<Arc<ToolReservation>>,
+}
+
+#[derive(Default)]
+struct CompletionBatch {
+    results: Vec<ToolResultBatch>,
+    artifacts: Vec<Box<dyn FnOnce() + Send>>,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+    reservations: Vec<Arc<ToolReservation>>,
+    has_staged: bool,
+}
+
+impl CompletionBatch {
+    async fn publish(
+        self,
+        engine: &SessionEngine,
+        actor_claim: Option<&ActorClaim>,
+        session: SessionId,
+        completion: tokio::sync::OwnedMutexGuard<()>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let emit_t = hya_proto::bench::phase::start();
+        engine
+            .publish_tool_results(
+                actor_claim,
+                session,
+                self.results,
+                self.artifacts,
+                self.callbacks,
+                self.reservations,
+                completion,
+                cancel,
+            )
+            .await?;
+        hya_proto::bench::phase::end(hya_proto::bench::phase::EMIT_RESULT, emit_t);
+        Ok(())
+    }
 }
 
 async fn wait_for_approval(
-    call: ToolCall,
+    index: usize,
     wait: ParkedApproval,
     consent: CallConsent,
-    predecessors: Vec<CancellationToken>,
-    done: CancellationToken,
-) -> (
-    ToolCall,
-    Result<CallConsent, PermissionError>,
-    CancellationToken,
-) {
+) -> (usize, Result<CallConsent, PermissionError>) {
     let result = match hya_tool::deadline::current() {
-        Some(run) if !wait.is_empty() => {
+        Some(run) => {
             let deadline =
                 tokio::time::Instant::now() + run.remaining().saturating_sub(run.grace());
             wait.wait_until(consent, deadline).await
         }
-        _ => wait.wait(consent).await,
+        None => wait.wait(consent).await,
     };
-    if result.is_ok() {
-        for predecessor in predecessors {
-            predecessor.cancelled().await;
-        }
-    }
-    (call, result, done)
+    (index, result)
 }
 
+#[derive(Clone)]
 struct PathFence {
     fs_generation: u64,
     revisions: Vec<(PathBuf, Option<(u64, u64)>)>,
@@ -496,7 +603,7 @@ impl PreparedStep {
         workdir: &Path,
         watches: &WorkspaceWatches,
         message: MessageId,
-        mut prepared: Option<PreparedApproval>,
+        prepared: &mut Option<PreparedApproval>,
         consent: &mut CallConsent,
         deferred: &mut Option<DeferredApproval>,
         audit: &mut Option<AuditDecision>,
@@ -511,7 +618,6 @@ impl PreparedStep {
         ToolError,
     > {
         let permission = self.permission();
-        let mut prepared_generation = self.generation;
         loop {
             let (generation, plane, snapshot) = permission.step_view();
             if snapshot.is_none() && (call.own_call || plane.invocation_model().is_none()) {
@@ -541,13 +647,12 @@ impl PreparedStep {
             } else {
                 plane
             };
-            let PreparedApproval {
-                mut decision,
-                paths,
-            } = match prepared.take() {
+            let cached = match prepared.as_ref() {
                 Some(result)
-                    if generation == prepared_generation
-                        && result.paths.is_current(watches, self.fs_generation) =>
+                    if generation == result.generation
+                        && result
+                            .paths
+                            .is_current(watches, self.fs_generation.load(Ordering::Relaxed)) =>
                 {
                     result
                 }
@@ -562,10 +667,21 @@ impl PreparedStep {
                     } else {
                         plane.legacy_call_approval(&call).await
                     };
-                    let paths = PathFence::new(&decision, workdir, watches, self.fs_generation);
-                    PreparedApproval { decision, paths }
+                    let paths = PathFence::new(
+                        &decision,
+                        workdir,
+                        watches,
+                        self.fs_generation.load(Ordering::Relaxed),
+                    );
+                    prepared.insert(PreparedApproval {
+                        generation,
+                        decision,
+                        paths,
+                    })
                 }
             };
+            let mut decision = cached.decision.clone();
+            let paths = cached.paths.clone();
             let parent_roots = permission.live_parent_roots().await;
             permission.apply_grants(call.call, &mut decision, parent_roots.as_ref());
             let mut evidence = AuditDecision::new(
@@ -617,12 +733,7 @@ impl PreparedStep {
                     }
                     return Ok((plane, generation, Some(paths), grants, parent_roots));
                 }
-                Some(_) => {}
-                None => {
-                    // Retain the checks only while these revisions still match.
-                    prepared = Some(PreparedApproval { decision, paths });
-                    prepared_generation = generation;
-                }
+                _ => {}
             }
         }
     }
@@ -700,30 +811,28 @@ impl TurnToolGate<'_> {
             };
             inputs.push((call, input));
         }
-        events.extend(inputs.iter().filter_map(|(call, input)| {
-            let input = input.as_ref().ok()?;
-            (!self.own_call && *input != call.input).then(|| Event::ToolPartUpdated {
-                session: self.session,
-                message: self.message,
-                part: call.part,
-                state: hya_proto::ToolPartState::Running {
-                    input: input.clone(),
-                },
+        let rewritten = inputs
+            .iter()
+            .filter_map(|(call, input)| {
+                let input = input.as_ref().ok()?;
+                (!self.own_call && *input != call.input).then(|| Event::ToolPartUpdated {
+                    session: self.session,
+                    message: self.message,
+                    part: call.part,
+                    state: hya_proto::ToolPartState::Running {
+                        input: input.clone(),
+                    },
+                })
             })
-        }));
+            .collect::<Vec<_>>();
+        events.extend(rewritten);
         for (call, input) in inputs {
             let prepared = input.map(|input| {
                 let tool = self.resolve_call_tool(call, &input);
-                let effects = tool.as_ref().ok().map(|(resolved, _)| {
-                    let mut effects = resolved.call_effects(&input, self.binding.workdir());
-                    if effects.effect_class == EffectClass::WorkspaceWrite
-                        && !self.engine.post_write.is_empty()
-                    {
-                        // Normalizers may do work beyond the target.
-                        effects.exclusivity = Exclusivity::Exclusive;
-                    }
-                    effects
-                });
+                let effects = tool
+                    .as_ref()
+                    .ok()
+                    .map(|(resolved, _)| self.effects_for(resolved, &input));
                 PreparedCall {
                     effects,
                     input,
@@ -785,9 +894,10 @@ impl TurnToolGate<'_> {
                     &approval,
                     self.binding.workdir(),
                     &self.engine.workspace_watches,
-                    step.fs_generation,
+                    0,
                 );
                 prepared.approval = Some(PreparedApproval {
+                    generation,
                     decision: approval,
                     paths,
                 });
@@ -822,25 +932,13 @@ impl TurnToolGate<'_> {
         Box::pin(self.partition_step(calls, before, last_batch))
     }
 
-    #[inline(never)]
-    fn call_ready_boxed<'b>(
-        &'b mut self,
-        tc: ToolCall,
-        consent: Result<CallConsent, PermissionError>,
-        refresh: bool,
-        checkpoint: bool,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<CallProgress, CoreError>> + Send + 'b>,
-    > {
-        Box::pin(self.call_ready(tc, consent, refresh, checkpoint))
-    }
-
     async fn partition_step(
         &mut self,
         calls: Vec<ToolCall>,
         mut before: Vec<Event>,
         last_batch: bool,
     ) -> Result<(), CoreError> {
+        let mut classified_epoch = tool_reservation::WORKSPACE.epoch();
         let prepared = self
             .prepare(&calls.iter().collect::<Vec<_>>(), &mut before)
             .await;
@@ -857,38 +955,52 @@ impl TurnToolGate<'_> {
         if let Some(mixed) = &self.state.mixed_audit {
             audit.groups.clone_from(&mixed.groups);
         }
+
+        let step = std::mem::take(&mut self.state.step);
+        let mut prepared = step;
+        let mut slots: Vec<_> = calls
+            .into_iter()
+            .map(|call| {
+                let plan = prepared
+                    .calls
+                    .remove(&call.call)
+                    .unwrap_or_else(|| unreachable!("prepared call"));
+                Some(ScheduledCall {
+                    call,
+                    prepared: plan,
+                    consent: Some(Ok(CallConsent::default())),
+                    epoch: Some(classified_epoch),
+                })
+            })
+            .collect();
+        let step = prepared;
         let finished = self.cancel.child_token();
         let _finish = finished.clone().drop_guard();
+        let mut parked = FuturesUnordered::new();
         let mut asks = Vec::new();
         let mut groups = Vec::new();
-        let mut ready = Vec::new();
-        let mut parked = FuturesUnordered::new();
-        let mut earlier_writes = HashMap::<PathBuf, CancellationToken>::new();
-        let mut earlier_write_keys = Vec::<(ResourceKey, CancellationToken)>::new();
-        if let Some(permission) = &self.state.step.permission {
+        if let Some(permission) = &step.permission {
             let plane = permission.plane();
             let parent_roots = permission.live_parent_roots().await;
-            for call in calls {
-                let prepared = self
-                    .state
-                    .step
-                    .calls
-                    .get(&call.call)
-                    .and_then(|call| call.as_ref().ok());
-                let Some(approval) = prepared.and_then(|call| call.approval.as_ref()) else {
-                    ready.push((call, Ok(CallConsent::default())));
+            for (index, slot) in slots.iter_mut().enumerate() {
+                let slot = slot
+                    .as_mut()
+                    .unwrap_or_else(|| unreachable!("undispatched call"));
+                let Some(approval) = slot
+                    .prepared
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.approval.as_ref())
+                else {
                     continue;
                 };
-                // Test the grant overlay without changing the prepared decision.
-                // Authorization selects and charges the live grants again.
                 let mut decision = approval.decision.clone();
-                permission.apply_grants(call.call, &mut decision, parent_roots.as_ref());
-                let call_plane = plane.for_tool_call(self.message, call.call);
-                let prepare = decision.park(&call_plane);
+                permission.apply_grants(slot.call.call, &mut decision, parent_roots.as_ref());
+                let call_plane = plane.for_tool_call(self.message, slot.call.call);
                 let result = tokio::select! {
                     biased;
-                    _ = self.cancel.cancelled() => break,
-                    result = prepare => result,
+                    () = self.cancel.cancelled() => break,
+                    result = decision.park(&call_plane) => result,
                 };
                 let mut evidence_groups = match &result {
                     Ok((pending, _, _)) => audit.new_groups(pending),
@@ -901,12 +1013,8 @@ impl TurnToolGate<'_> {
                     Ok(_) if decision.is_denied() => AuditOutcome::Denied,
                     Ok(_) => AuditOutcome::Allowed,
                 };
-                let mut evidence = AuditDecision::new(
-                    self.state.step.generation,
-                    Some(&decision),
-                    Some(permission),
-                    outcome,
-                );
+                let mut evidence =
+                    AuditDecision::new(step.generation, Some(&decision), Some(permission), outcome);
                 if let Ok((pending, _, _)) = &result {
                     evidence
                         .groups
@@ -914,58 +1022,19 @@ impl TurnToolGate<'_> {
                     evidence.groups.sort_unstable();
                     evidence.groups.dedup();
                 }
-                audit.initial.insert(call.call, evidence);
+                audit.initial.insert(slot.call.call, evidence);
                 match result {
+                    Ok((_, wait, consent)) if wait.is_empty() => slot.consent = Some(Ok(consent)),
                     Ok((pending, wait, consent)) => {
-                        let paths = decision.file_targets().collect::<Vec<_>>();
-                        let writes = matches!(call.name.as_str(), "write" | "edit" | "apply_patch");
-                        let keys = prepared
-                            .and_then(|call| call.effects.as_ref())
-                            .into_iter()
-                            .flat_map(|effects| &effects.write_set);
-                        let mut predecessors: Vec<_> = keys
-                            .clone()
-                            .flat_map(|key| {
-                                earlier_write_keys
-                                    .iter()
-                                    .filter(move |(earlier, _)| key.overlaps(earlier))
-                                    .map(|(_, done)| done.clone())
-                            })
-                            .collect();
-                        if writes {
-                            predecessors.extend(
-                                paths
-                                    .iter()
-                                    .filter_map(|&path| earlier_writes.get(path).cloned()),
-                            );
-                        }
-                        if wait.is_empty() && predecessors.is_empty() {
-                            ready.push((call, Ok(consent)));
-                            continue;
-                        }
                         asks.extend(pending);
-                        let done = tokio_util::sync::CancellationToken::new();
-                        if writes {
-                            for path in paths {
-                                earlier_writes.insert(path.to_owned(), done.clone());
-                            }
-                        }
-                        for key in keys {
-                            earlier_write_keys.push((key.clone(), done.clone()));
-                        }
-                        parked.push(wait_for_approval(call, wait, consent, predecessors, done));
+                        slot.consent = None;
+                        parked.push(wait_for_approval(index, wait, consent));
                     }
-                    Err(error) => ready.push((call, Err(error))),
+                    Err(error) => slot.consent = Some(Err(error)),
                 }
             }
-        } else {
-            ready.extend(
-                calls
-                    .into_iter()
-                    .map(|call| (call, Ok(CallConsent::default()))),
-            );
         }
-        let generation = self.state.step.generation;
+        let generation = step.generation;
         if (!mixed && !audit.initial.is_empty()) || !groups.is_empty() {
             before.push(audit.event(
                 self.session,
@@ -985,105 +1054,252 @@ impl TurnToolGate<'_> {
                 .await?;
             self.engine.emit_committed(committed).await;
         }
-        self.state.step.audit = Some(audit);
         if !asks.is_empty() {
-            let permission = self.state.step.permission();
-            let plane = permission.plane();
+            let permission = step.permission();
             self.engine
-                .publish_step_approvals(permission, &plane, generation, asks, finished.clone())
+                .publish_step_approvals(
+                    permission,
+                    &permission.plane(),
+                    generation,
+                    asks,
+                    finished.clone(),
+                )
                 .await;
         }
-        let mut ready = ready.into_iter();
-        loop {
-            if self.cancel.is_cancelled() {
-                break;
-            }
-            let (call, consent, done, refresh) = if let Some((call, consent)) = ready.next() {
-                (call, consent, CancellationToken::new(), false)
-            } else {
-                let next = tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => break,
-                    next = parked.next() => next,
-                };
-                let Some((call, consent, done)) = next else {
-                    break;
-                };
-                (call, consent, done, true)
-            };
-            // Polling and group publication can wake parked members in
-            // chunks. The step boundary is independent of those chunks.
-            let checkpoint = last_batch && ready.len() == 0 && parked.is_empty();
-            match self
-                .call_ready_boxed(call, consent, refresh, checkpoint)
-                .await?
-            {
-                CallProgress::Complete(..) => done.cancel(),
-                CallProgress::Parked(
-                    call,
-                    DeferredApproval {
-                        asks,
-                        wait,
-                        consent,
-                        generation,
-                    },
-                ) => {
-                    let audit = self
-                        .state
-                        .step
-                        .audit
-                        .as_mut()
-                        .unwrap_or_else(|| unreachable!("delegated batch"));
-                    let groups = audit.new_groups(&asks);
-                    if !groups.is_empty() {
-                        let notice = Event::PermissionBatchDecided {
-                            session: self.session,
-                            message: self.message,
-                            batch: Box::new(PermissionBatch {
-                                snapshot_generation: generation,
-                                step: self.state.step_number,
-                                first_call: call.call,
-                                settled: false,
-                                closes_step: false,
-                                allowed_count: 0,
-                                denied_count: 0,
-                                pending_count: 1,
-                                denied_calls: Vec::new(),
-                                attribution: Vec::new(),
-                                groups,
-                                closed_groups: Vec::new(),
-                            }),
-                        };
-                        self.engine
-                            .emit_batch_for_actor(self.actor_claim, self.session, vec![notice])
-                            .await?;
+        let hashline = slots.iter().flatten().any(|slot| {
+            slot.prepared
+                .as_ref()
+                .ok()
+                .and_then(|p| p.tool.as_ref().ok())
+                .is_some_and(|(tool, _)| tool.is_hashline_reader())
+        });
+        let capacity = self
+            .engine
+            .stream_governor
+            .step_tool_capacity(self.depth, hashline);
+        let nested_engine = Arc::clone(
+            self.nested_engine
+                .get_or_insert_with(|| Arc::new(self.engine.clone())),
+        );
+        let shell_jobs = self.state.shell_jobs.clone();
+        let mut pending: BTreeSet<_> = (0..slots.len()).collect();
+        let cancel = self.cancel.clone();
+        let mut running = FuturesUnordered::new();
+        let mut running_effects = BTreeMap::<usize, RunningFootprint>::new();
+        let mut ready_completions = Vec::with_capacity(capacity);
+        let mut failure = None;
+        let mut footprint_dirty = false;
+        while !pending.is_empty() {
+            let current_epoch = tool_reservation::WORKSPACE.epoch();
+            if current_epoch != classified_epoch || footprint_dirty {
+                for slot in slots.iter_mut().flatten() {
+                    if let Ok(prepared) = &mut slot.prepared
+                        && let Ok((resolved, _)) = &prepared.tool
+                    {
+                        let effects = self.effects_for(resolved, &prepared.input);
+                        if prepared.effects.as_ref() != Some(&effects) {
+                            prepared.approval = None;
+                        }
+                        prepared.effects = Some(effects);
                     }
-                    let permission = self.state.step.permission();
-                    self.engine
-                        .publish_step_approvals(
-                            permission,
-                            &permission.plane(),
-                            generation,
-                            asks,
-                            finished.clone(),
-                        )
-                        .await;
-                    parked.push(wait_for_approval(call, wait, consent, Vec::new(), done));
+                    slot.epoch = Some(current_epoch);
+                }
+                for footprint in running_effects.values_mut() {
+                    if let Some((resolved, input)) = &footprint.input {
+                        let current = self.effects_for(resolved, input);
+                        footprint.current =
+                            (footprint.original.as_ref() != Some(&current)).then_some(current);
+                    }
+                }
+                classified_epoch = current_epoch;
+                footprint_dirty = false;
+            }
+            if failure.is_none() && !cancel.is_cancelled() && !self.state.done {
+                let mut earlier = Vec::new();
+                for &index in &pending {
+                    if running_effects.len() == capacity {
+                        break;
+                    }
+                    let Some(slot) = &slots[index] else {
+                        let footprint = &running_effects[&index];
+                        // A running candidate may still be authorizing. Keep
+                        // its original footprint and any new alias in order.
+                        earlier.push(footprint.original.clone());
+                        if let Some(current) = &footprint.current {
+                            earlier.push(Some(current.clone()));
+                        }
+                        continue;
+                    };
+                    let effects = slot.effects();
+                    if slot.consent.is_none()
+                        || (slot.consent.as_ref().is_some_and(Result::is_ok)
+                            && earlier
+                                .iter()
+                                .any(|previous| schedule_conflict(previous.as_ref(), effects)))
+                    {
+                        earlier.push(effects.cloned());
+                        continue;
+                    }
+                    let slot = slots[index]
+                        .take()
+                        .unwrap_or_else(|| unreachable!("ready call"));
+                    earlier.push(slot.effects().cloned());
+                    running_effects.insert(index, RunningFootprint::new(&slot));
+                    running.push(self.call_body_boxed(
+                        index,
+                        slot,
+                        &step,
+                        &nested_engine,
+                        &shell_jobs,
+                        &cancel,
+                    ));
                 }
             }
+            if ready_completions.is_empty() {
+                if running.is_empty()
+                    && (parked.is_empty() || cancel.is_cancelled() || self.state.done)
+                {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    Some((index, result)) = running.next() => {
+                        ready_completions.push((index, result));
+                    }
+                    Some((index, consent)) = parked.next(), if !cancel.is_cancelled() && !self.state.done => {
+                        let slot = slots[index].as_mut().unwrap_or_else(|| unreachable!("parked call"));
+                        if let Ok(prepared) = &mut slot.prepared {
+                            prepared.approval = None;
+                        }
+                        slot.consent = Some(consent);
+                        continue;
+                    }
+                    () = self.cancel.cancelled(), if running.is_empty() => break,
+                    else => break,
+                }
+            }
+            while let Some(Some(ready)) = running.next().now_or_never() {
+                ready_completions.push(ready);
+            }
+            ready_completions.sort_unstable_by_key(|(index, _)| *index);
+            let mut completed = Vec::with_capacity(ready_completions.len());
+            let mut approvals = Vec::new();
+            for (index, result) in ready_completions.drain(..) {
+                running_effects
+                    .remove(&index)
+                    .unwrap_or_else(|| unreachable!("running call"));
+                match result {
+                    Ok(CallProgress::Complete(call)) => {
+                        pending.remove(&index);
+                        completed.push(call);
+                    }
+                    Ok(CallProgress::Parked(call, prepared, approval)) => {
+                        approvals.push((call.call, approval.generation, approval.asks));
+                        footprint_dirty = true;
+                        parked.push(wait_for_approval(index, approval.wait, approval.consent));
+                        slots[index] = Some(ScheduledCall {
+                            call,
+                            prepared: Ok(prepared),
+                            consent: None,
+                            epoch: Some(classified_epoch),
+                        });
+                    }
+                    Ok(CallProgress::Retry(slot)) => {
+                        slots[index] = Some(slot);
+                        footprint_dirty = true;
+                    }
+                    Err(error) => {
+                        pending.remove(&index);
+                        failure.get_or_insert(error);
+                        cancel.cancel();
+                    }
+                }
+            }
+            // Body futures borrow only call-local data. Give the completion
+            // phase the sole mutable view of turn notices and terminal flags.
+            if !completed.is_empty() {
+                let commit = Self::commit_calls(
+                    self.engine,
+                    self.actor_claim,
+                    self.session,
+                    self.message,
+                    self.binding,
+                    self.resources,
+                    self.offered,
+                    self.own_call,
+                    self.state,
+                    completed,
+                    Some(&mut audit),
+                    last_batch && pending.is_empty(),
+                    &cancel,
+                );
+                if let Err(error) = drive_while(commit, &mut running, &mut ready_completions).await
+                {
+                    failure.get_or_insert(error);
+                    cancel.cancel();
+                }
+            }
+            for (call, generation, asks) in approvals {
+                let groups = audit.new_groups(&asks);
+                if !groups.is_empty() {
+                    let notice = Event::PermissionBatchDecided {
+                        session: self.session,
+                        message: self.message,
+                        batch: Box::new(PermissionBatch {
+                            snapshot_generation: generation,
+                            step: self.state.step_number,
+                            first_call: call,
+                            settled: false,
+                            closes_step: false,
+                            allowed_count: 0,
+                            denied_count: 0,
+                            pending_count: 1,
+                            denied_calls: Vec::new(),
+                            attribution: Vec::new(),
+                            groups,
+                            closed_groups: Vec::new(),
+                        }),
+                    };
+                    let persist = self.engine.store.commit_durable(
+                        self.actor_claim,
+                        self.session,
+                        vec![notice],
+                    );
+                    match drive_while(persist, &mut running, &mut ready_completions).await {
+                        Ok(envelopes) => {
+                            drive_while(
+                                self.engine.emit_committed(envelopes),
+                                &mut running,
+                                &mut ready_completions,
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+                let permission = step.permission();
+                let plane = permission.plane();
+                let publish = self.engine.publish_step_approvals(
+                    permission,
+                    &plane,
+                    generation,
+                    asks,
+                    finished.clone(),
+                );
+                drive_while(publish, &mut running, &mut ready_completions).await;
+            }
         }
-        let mut audit = self
-            .state
-            .step
-            .audit
-            .take()
-            .unwrap_or_else(|| unreachable!("delegated batch"));
+        let last_batch = last_batch || self.state.done || self.cancel.is_cancelled();
         if let Some(mixed) = &mut self.state.mixed_audit {
             mixed.actual.extend(audit.initial);
             mixed.actual.extend(audit.actual);
             mixed.groups = audit.groups;
             if !last_batch {
-                return Ok(());
+                return failure.map_or(Ok(()), Err);
             }
             audit = self
                 .state
@@ -1123,7 +1339,11 @@ impl TurnToolGate<'_> {
             drop(step_end);
             self.engine.emit_committed(envelopes).await;
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn effects_for(&self, resolved: &ResolvedTool, input: &serde_json::Value) -> ToolCallEffects {
+        call_effects(self.engine, self.binding, resolved, input)
     }
 
     fn resolve_call_tool(
@@ -1156,58 +1376,148 @@ impl TurnToolGate<'_> {
     /// An `Err` ends the turn.
     pub(super) async fn call(&mut self, tc: ToolCall) -> Result<(bool, Option<String>), CoreError> {
         self.begin_step(0, None);
-        let result = match self.prepare_step(&[&tc]).await {
-            Ok(()) => Box::pin(self.call_ready(tc, Ok(CallConsent::default()), false, true)).await,
-            Err(error) => Err(error),
-        };
+        let result = Box::pin(self.call_single(tc)).await;
         self.state.step = PreparedStep::default();
         let checkpoint = self.end_step().await;
         let result = result?;
         checkpoint?;
-        match result {
-            CallProgress::Complete(succeeded, error) => Ok((succeeded, error)),
-            CallProgress::Parked(..) => unreachable!("a direct call handles its own approvals"),
-        }
+        Ok(result)
     }
 
-    async fn call_ready(
-        &mut self,
-        mut tc: ToolCall,
-        consent: Result<CallConsent, PermissionError>,
-        refresh: bool,
-        checkpoint: bool,
-    ) -> Result<CallProgress, CoreError> {
-        let Some(prepared) = self.state.step.calls.remove(&tc.call) else {
-            unreachable!("step contains call");
+    async fn call_single(&mut self, call: ToolCall) -> Result<(bool, Option<String>), CoreError> {
+        self.prepare_step(&[&call]).await?;
+        let mut step = std::mem::take(&mut self.state.step);
+        let prepared = step
+            .calls
+            .remove(&call.call)
+            .unwrap_or_else(|| unreachable!("prepared call"));
+        let slot = ScheduledCall {
+            call,
+            prepared,
+            consent: Some(Ok(CallConsent::default())),
+            epoch: None,
         };
-        let &mut Self {
+        let nested_engine = Arc::clone(
+            self.nested_engine
+                .get_or_insert_with(|| Arc::new(self.engine.clone())),
+        );
+        let shell_jobs = self.state.shell_jobs.clone();
+        let completed = match self
+            .call_body_boxed(0, slot, &step, &nested_engine, &shell_jobs, self.cancel)
+            .await
+            .1?
+        {
+            CallProgress::Complete(call) => call,
+            CallProgress::Retry(_) => unreachable!("direct calls have no cached footprint"),
+            CallProgress::Parked(..) => unreachable!("a direct call handles its own approvals"),
+        };
+        Self::commit_calls(
+            self.engine,
+            self.actor_claim,
+            self.session,
+            self.message,
+            self.binding,
+            self.resources,
+            self.offered,
+            self.own_call,
+            self.state,
+            vec![completed],
+            None,
+            true,
+            self.cancel,
+        )
+        .await
+    }
+
+    fn call_body_boxed<'b>(
+        &self,
+        index: usize,
+        slot: ScheduledCall,
+        step: &'b PreparedStep,
+        nested_engine: &'b Arc<SessionEngine>,
+        shell_jobs: &'b TaskTracker,
+        cancel: &'b CancellationToken,
+    ) -> futures::future::BoxFuture<'b, (usize, Result<CallProgress<'b>, CoreError>)>
+    where
+        Self: 'b,
+    {
+        let Self {
             engine,
             session,
             message,
             binding,
             resources,
             agents,
-            agent: live_agent,
+            agent,
             external_dirs,
             workspace,
             actor_claim,
             guidance,
-            cancel,
-            ref mut state,
-            ref mut nested_engine,
             parent_session,
-            offered,
             depth,
             own_call,
-        } = self;
+            ..
+        } = *self;
+        Box::pin(async move {
+            (
+                index,
+                Self::call_body(
+                    engine,
+                    session,
+                    message,
+                    binding,
+                    resources,
+                    agents,
+                    agent,
+                    external_dirs,
+                    workspace,
+                    actor_claim,
+                    guidance,
+                    parent_session,
+                    depth,
+                    own_call,
+                    slot,
+                    step,
+                    nested_engine,
+                    shell_jobs,
+                    cancel,
+                )
+                .await,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_body<'a>(
+        engine: &'a SessionEngine,
+        session: SessionId,
+        message: MessageId,
+        binding: &TurnBinding,
+        resources: &Arc<CompiledResourceView>,
+        agents: &Arc<[AgentDef]>,
+        live_agent: &AgentSpec,
+        external_dirs: &[PathBuf],
+        workspace: &SessionWorkspace,
+        actor_claim: Option<&ActorClaim>,
+        guidance: &Option<Arc<str>>,
+        parent_session: Option<SessionId>,
+        depth: u32,
+        own_call: bool,
+        ScheduledCall {
+            mut call,
+            prepared,
+            consent,
+            epoch,
+        }: ScheduledCall,
+        step: &PreparedStep,
+        nested_engine: &Arc<SessionEngine>,
+        shell_jobs: &TaskTracker,
+        cancel: &CancellationToken,
+    ) -> Result<CallProgress<'a>, CoreError> {
+        let tc = &mut call;
+        let consent = consent.unwrap_or_else(|| unreachable!("ready call has consent"));
         engine.validate_actor_claim(actor_claim).await?;
         let activation_hooks = activation_hook_for(session);
-        let hook_context = ToolHookContext {
-            session,
-            message,
-            call: tc.call,
-            tool: &tc.name,
-        };
         let dispatcher = engine.active_hook_dispatcher(session);
         let before_hooks = dispatcher
             .as_ref()
@@ -1220,20 +1530,11 @@ impl TurnToolGate<'_> {
             input,
             tool,
             effects,
-            approval,
+            mut approval,
         } = match prepared {
             Ok(prepared) => prepared,
             Err(reason) => {
-                let message_text = format!("blocked by plugin: {reason}");
-                let value = tool_error_message_value("blocked", &message_text);
-                engine
-                    .emit_for_actor(
-                        actor_claim,
-                        session,
-                        tc.error_event(session, message, message_text.clone(), Some(value)),
-                    )
-                    .await?;
-                return Ok(CallProgress::Complete(false, Some(message_text)));
+                return Ok(CallProgress::Complete(CompletedCall::Blocked(call, reason)));
             }
         };
         tc.input = input;
@@ -1265,10 +1566,10 @@ impl TurnToolGate<'_> {
         let nested_overload = Arc::new(AtomicBool::new(false));
         let mut notices = hya_tool::Notices::Allowed;
         let mut ran_mutating_tool = false;
+        let mut reservation = None;
         let mut deferred = None;
+        let mut retry_consent = None;
         let mut actual = None;
-        let mut own_audit = None;
-        let mut final_authorization = None;
         let collect_tool = async {
             Ok::<_, CoreError>(match &tool {
                 Ok((resolved, invocation)) => {
@@ -1277,54 +1578,38 @@ impl TurnToolGate<'_> {
                         Ok(consent) => (consent, None),
                         Err(error) => (CallConsent::default(), Some(error)),
                     };
-                    let authorized =
-                        match engine.stream_governor.check_leaf(resolved, session, depth) {
-                            _ if rejected.is_some() => Err(ToolError::Permission(
-                                rejected.unwrap_or_else(|| unreachable!("parked denial")),
-                            )),
-                            Err(error) => Err(error),
-                            Ok(()) => {
-                                let perm_t = hya_proto::bench::phase::start();
-                                let authorized = state
-                                    .step
-                                    .authorize(
-                                        batch_invocation(
-                                            tc.call, resolved, invocation, own_call, &tc.input,
-                                        ),
-                                        binding.workdir(),
-                                        &engine.workspace_watches,
-                                        message,
-                                        if refresh { None } else { approval },
-                                        &mut consent,
-                                        &mut deferred,
-                                        &mut actual,
-                                    )
-                                    .await;
-                                hya_proto::bench::phase::end(
-                                    hya_proto::bench::phase::PERMISSION,
-                                    perm_t,
-                                );
-                                authorized
-                            }
-                        };
-                    let admitted = authorized.and_then(
-                        |(authorized, generation, paths, grants, parent_roots)| {
-                            engine
-                                .stream_governor
-                                .leaf(resolved, session, depth)
-                                .map(|permit| {
-                                    (authorized, generation, paths, grants, parent_roots, permit)
-                                })
-                        },
-                    );
-                    let result = match admitted {
+                    let authorized = match rejected {
+                        Some(error) => Err(ToolError::Permission(error)),
+                        None if let Err(error) =
+                            engine.stream_governor.check_leaf(resolved, session, depth) =>
+                        {
+                            Err(error)
+                        }
+                        None => {
+                            let perm_t = hya_proto::bench::phase::start();
+                            let authorized = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => Err(ToolError::Cancelled),
+                                result = step.authorize(
+                                    batch_invocation(tc.call, resolved, invocation, own_call, &tc.input),
+                                    binding.workdir(), &engine.workspace_watches, message,
+                                    &mut approval, &mut consent, &mut deferred, &mut actual,
+                                ) => result,
+                            };
+                            hya_proto::bench::phase::end(
+                                hya_proto::bench::phase::PERMISSION,
+                                perm_t,
+                            );
+                            authorized
+                        }
+                    };
+                    let result = match authorized {
                         Ok((
                             authorized,
                             mut generation,
                             mut paths,
                             mut grants,
                             mut parent_roots,
-                            permit,
                         )) => {
                             let mut extensions =
                                 hya_tool::ExtensionPlanes::new().with(agents.clone());
@@ -1362,11 +1647,11 @@ impl TurnToolGate<'_> {
                                     )
                                     .await
                             };
-                            let leaf = Arc::new(std::sync::Mutex::new(permit));
+                            let leaf = Arc::new(std::sync::Mutex::new(None));
+                            let parent_reservation =
+                                Arc::new(std::sync::Mutex::new(std::sync::Weak::new()));
                             let nested = super::super::nested_tools::TurnNestedTools {
-                                engine: Arc::clone(
-                                    nested_engine.get_or_insert_with(|| Arc::new(engine.clone())),
-                                ),
+                                engine: Arc::clone(nested_engine),
                                 binding: binding.clone(),
                                 resources: Arc::clone(resources),
                                 agent: live_agent.name.clone(),
@@ -1381,7 +1666,8 @@ impl TurnToolGate<'_> {
                                 activation_hooks: activation_hooks.clone(),
                                 before_hooks: before_hooks.cloned(),
                                 after_hooks: tool_hooks.clone(),
-                                effects: Default::default(),
+                                shell_jobs: shell_jobs.clone(),
+                                parent_reservation: Arc::clone(&parent_reservation),
                                 caller: resolved.tool.name().to_string(),
                                 stamps: Arc::clone(&nested_stamps),
                                 base: ctx.clone(),
@@ -1392,18 +1678,7 @@ impl TurnToolGate<'_> {
                             // actual dispatch boundary so takeover cannot turn a
                             // previously valid resident into an unfenced launch.
                             engine.validate_actor_claim(actor_claim).await?;
-                            let cap_t = hya_proto::bench::phase::start();
-                            file_capture = Box::pin(FileCapture::full(
-                                resolved.tool.name(),
-                                &tc.input,
-                                binding.workdir(),
-                            ))
-                            .await;
-                            hya_proto::bench::phase::end(
-                                hya_proto::bench::phase::FILE_CAPTURE,
-                                cap_t,
-                            );
-                            let permission = state.step.permission();
+                            let permission = step.permission();
                             let mut policy_stale = false;
                             let result = loop {
                                 engine.validate_actor_claim(actor_claim).await?;
@@ -1411,26 +1686,19 @@ impl TurnToolGate<'_> {
                                     || paths.as_ref().is_some_and(|paths| {
                                         !paths.is_current(
                                             &engine.workspace_watches,
-                                            state.step.fs_generation,
+                                            step.fs_generation.load(Ordering::Relaxed),
                                         )
                                     })
                                 {
-                                    match state
-                                        .step
-                                        .authorize(
-                                            batch_invocation(
-                                                tc.call, resolved, invocation, own_call, &tc.input,
-                                            ),
-                                            binding.workdir(),
-                                            &engine.workspace_watches,
-                                            message,
-                                            None,
-                                            &mut consent,
-                                            &mut deferred,
-                                            &mut actual,
-                                        )
-                                        .await
-                                    {
+                                    match tokio::select! {
+                                        biased;
+                                        () = cancel.cancelled() => Err(ToolError::Cancelled),
+                                        result = step.authorize(
+                                            batch_invocation(tc.call, resolved, invocation, own_call, &tc.input),
+                                            binding.workdir(), &engine.workspace_watches, message,
+                                            &mut approval, &mut consent, &mut deferred, &mut actual,
+                                        ) => result,
+                                    } {
                                         Ok((
                                             authorized,
                                             current,
@@ -1453,6 +1721,56 @@ impl TurnToolGate<'_> {
                                         }
                                     }
                                 }
+                                if !StreamGovernor::orchestrates(resolved) {
+                                    match tool_reservation::WORKSPACE
+                                        .reserve(
+                                            cancel,
+                                            || {
+                                                Footprint::new(
+                                                    call_effects(
+                                                        engine, binding, resolved, &tc.input,
+                                                    ),
+                                                    resolved.tool.name(),
+                                                    &tc.input,
+                                                    binding.workdir(),
+                                                    &workspace.roots,
+                                                )
+                                            },
+                                            None,
+                                            epoch,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Reservation::Held(held)) => reservation = held,
+                                        Ok(Reservation::Stale) => {
+                                            retry_consent = Some(consent);
+                                            break Err(ToolError::Cancelled);
+                                        }
+                                        Err(error) => break Err(error),
+                                    }
+                                }
+                                let cap_t = hya_proto::bench::phase::start();
+                                let capture = Box::pin(FileCapture::full(
+                                    resolved.tool.name(),
+                                    &tc.input,
+                                    binding.workdir(),
+                                ))
+                                .await;
+                                hya_proto::bench::phase::end(
+                                    hya_proto::bench::phase::FILE_CAPTURE,
+                                    cap_t,
+                                );
+                                engine.validate_actor_claim(actor_claim).await?;
+                                if paths.as_ref().is_some_and(|paths| {
+                                    !paths.is_current(
+                                        &engine.workspace_watches,
+                                        step.fs_generation.load(Ordering::Relaxed),
+                                    )
+                                }) {
+                                    reservation = None;
+                                    policy_stale = true;
+                                    continue;
+                                }
                                 let result = permission
                                     .dispatch_granted(
                                         engine,
@@ -1461,6 +1779,15 @@ impl TurnToolGate<'_> {
                                         &grants,
                                         parent_roots.as_ref(),
                                         async {
+                                            if cancel.is_cancelled() {
+                                                return Err(ToolError::Cancelled);
+                                            }
+                                            *leaf.lock().unwrap_or_else(
+                                                std::sync::PoisonError::into_inner,
+                                            ) = engine
+                                                .stream_governor
+                                                .leaf(resolved, session, depth)?;
+                                            file_capture = capture;
                                             ran_mutating_tool = resolved.permission
                                                 != hya_tool::ToolPermission::ReadOnly
                                                 || effects.as_ref().is_some_and(|effects| {
@@ -1468,14 +1795,25 @@ impl TurnToolGate<'_> {
                                                         || effects.exclusivity
                                                             == Exclusivity::Exclusive
                                                 });
+                                            if let Some(held) = &reservation {
+                                                *parent_reservation.lock().unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                ) = Arc::downgrade(held);
+                                            }
                                             let exec_t = hya_proto::bench::phase::start();
                                             let result = staged_guard
-                                                .scope(permission.execute_tool(
-                                                    resolved.tool.as_ref(),
+                                                .scope(execute_body(
+                                                    permission,
+                                                    resolved,
                                                     &ctx,
                                                     std::mem::take(&mut tc.input),
+                                                    reservation.as_ref(),
+                                                    shell_jobs,
                                                 ))
                                                 .await;
+                                            leaf.lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .take();
                                             hya_proto::bench::phase::end(
                                                 hya_proto::bench::phase::EXECUTE,
                                                 exec_t,
@@ -1487,9 +1825,10 @@ impl TurnToolGate<'_> {
                                 if let Some(result) = result {
                                     break result;
                                 }
+                                reservation = None;
+                                approval = None;
                                 policy_stale = true;
                             };
-                            drop(leaf);
                             ends_turn = result.is_ok() && resolved.tool.ends_turn();
                             if let Ok(output) = &result {
                                 notices = resolved.tool.notices(output);
@@ -1506,32 +1845,232 @@ impl TurnToolGate<'_> {
                 ),
             })
         };
-        let (result, result_policy) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => (Err(ToolError::Cancelled), hya_tool::ToolResultPolicy::Default),
-            result = collect_tool => result?,
-        };
-        if let Some(deferred) = deferred {
-            state.step.calls.insert(
-                tc.call,
-                Ok(PreparedCall {
-                    input: tc.input.clone(),
-                    tool,
-                    effects,
-                    approval: None,
-                }),
-            );
-            return Ok(CallProgress::Parked(tc, deferred));
+        let (result, result_policy) = collect_tool.await?;
+        if let Some(consent) = retry_consent {
+            let prepared = Ok(PreparedCall {
+                input: tc.input.clone(),
+                tool,
+                effects,
+                approval,
+            });
+            return Ok(CallProgress::Retry(ScheduledCall {
+                call,
+                prepared,
+                consent: Some(Ok(consent)),
+                epoch,
+            }));
         }
-        if let Some(audit) = &mut state.step.audit {
+        if let Some(deferred) = deferred {
+            let prepared = PreparedCall {
+                input: tc.input.clone(),
+                tool,
+                effects,
+                approval: None,
+            };
+            return Ok(CallProgress::Parked(call, prepared, deferred));
+        }
+        let result = match tool {
+            Err(error) if !cancel.is_cancelled() => Err(error),
+            _ => result,
+        };
+        let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
+            || nested_overload.load(Ordering::Relaxed);
+        if ran_mutating_tool {
+            step.fs_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        let artifact_guard =
+            BashArtifactGuard::capture(tc.name.as_str(), result.as_ref().ok(), binding.workdir());
+        let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let file_capture = if tool_hooks.is_some() || file_capture.may_capture_blobs() {
+            CompletionCapture::Before(file_capture)
+        } else {
+            let cap_t = hya_proto::bench::phase::start();
+            let captured = Box::pin(file_capture.finish(
+                &engine.store,
+                session,
+                message,
+                tc.call,
+                result.as_ref().ok(),
+                (&engine.workspace_watches, binding.workdir()),
+            ))
+            .await?;
+            hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
+            CompletionCapture::Finished(captured)
+        };
+        let stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
+        Ok(CallProgress::Complete(CompletedCall::Ran(Box::new(
+            RanCall {
+                call,
+                result,
+                result_policy,
+                notices,
+                ends_turn,
+                overloaded,
+                activation_hooks,
+                after_hooks: tool_hooks,
+                input_for_after,
+                file_capture,
+                artifact_guard,
+                staged_guard,
+                stamps_by_path,
+                time_ms,
+                reservation,
+                actual,
+            },
+        ))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_calls(
+        engine: &SessionEngine,
+        actor_claim: Option<&ActorClaim>,
+        session: SessionId,
+        message: MessageId,
+        binding: &TurnBinding,
+        resources: &CompiledResourceView,
+        offered: &[ToolSchema],
+        own_call: bool,
+        state: &mut ToolState,
+        calls: Vec<CompletedCall<'_>>,
+        mut audit: Option<&mut BatchAudit>,
+        checkpoint: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(bool, Option<String>), CoreError> {
+        engine.validate_actor_claim(actor_claim).await?;
+        let mut completion = engine.lock_tool_completion(session, cancel).await?;
+        let mut batch = CompletionBatch {
+            results: Vec::with_capacity(calls.len()),
+            ..CompletionBatch::default()
+        };
+        let mut outcome = (false, None);
+        let mut failure = None;
+        let mut budget = BlobBudget::default();
+        for call in calls {
+            // After-hooks can consult the committed watermark for notices.
+            // Publish a staged prefix before running another such hook.
+            if batch.has_staged
+                && matches!(&call, CompletedCall::Ran(call) if call.after_hooks.is_some())
+            {
+                std::mem::take(&mut batch)
+                    .publish(engine, actor_claim, session, completion, cancel)
+                    .await?;
+                completion = engine.lock_tool_completion(session, cancel).await?;
+                budget = BlobBudget::default();
+            }
+            let mut receipt = match call {
+                CompletedCall::Blocked(tc, reason) => {
+                    let message_text = format!("blocked by plugin: {reason}");
+                    let value = tool_error_message_value("blocked", &message_text);
+                    CallReceipt {
+                        batch: ToolResultBatch {
+                            blobs: Vec::new(),
+                            events: vec![tc.error_event(
+                                session,
+                                message,
+                                message_text.clone(),
+                                Some(value),
+                            )],
+                            staged: Vec::new(),
+                        },
+                        staged: Vec::new(),
+                        on_committed: None,
+                        outcome: (false, Some(message_text)),
+                        failure: None,
+                        reservation: None,
+                    }
+                }
+                CompletedCall::Ran(call) => {
+                    Self::finish_call(
+                        engine,
+                        session,
+                        message,
+                        binding,
+                        resources,
+                        offered,
+                        own_call,
+                        state,
+                        *call,
+                        audit.as_deref_mut(),
+                        cancel,
+                        &mut budget,
+                    )
+                    .await?
+                }
+            };
+            batch.has_staged |= !receipt.staged.is_empty();
+            for staged in receipt.staged {
+                receipt.batch.staged.push(staged.event);
+                batch.callbacks.extend(staged.on_commit);
+            }
+            batch.artifacts.extend(receipt.on_committed);
+            batch.reservations.extend(receipt.reservation);
+            batch.results.push(receipt.batch);
+            outcome = receipt.outcome;
+            if failure.is_none() {
+                failure = receipt.failure;
+            }
+        }
+        if checkpoint
+            && !cancel.is_cancelled()
+            && let Some(checkpoint) = engine.permission_budget_checkpoint(session).await
+        {
+            batch
+                .results
+                .last_mut()
+                .unwrap_or_else(|| unreachable!("a completed call"))
+                .staged
+                .extend(checkpoint.events);
+            batch.artifacts.push(checkpoint.on_commit);
+        }
+        batch
+            .publish(engine, actor_claim, session, completion, cancel)
+            .await?;
+        failure.map_or(Ok(outcome), Err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_call(
+        engine: &SessionEngine,
+        session: SessionId,
+        message: MessageId,
+        binding: &TurnBinding,
+        resources: &CompiledResourceView,
+        offered: &[ToolSchema],
+        own_call: bool,
+        state: &mut ToolState,
+        RanCall {
+            call: tc,
+            result,
+            result_policy,
+            notices,
+            ends_turn,
+            overloaded,
+            activation_hooks,
+            after_hooks,
+            input_for_after,
+            file_capture,
+            mut artifact_guard,
+            staged_guard,
+            mut stamps_by_path,
+            time_ms,
+            reservation,
+            actual,
+        }: RanCall<'_>,
+        audit: Option<&mut BatchAudit>,
+        cancel: &CancellationToken,
+        budget: &mut BlobBudget,
+    ) -> Result<CallReceipt, CoreError> {
+        let mut own_audit = None;
+        let mut final_authorization = None;
+        if let Some(audit) = audit {
             if let Some(evidence) = actual {
                 if state.mixed_audit.is_some() || audit.initial.get(&tc.call) != Some(&evidence) {
                     final_authorization = Some(Box::new(evidence.authorization()));
                 }
                 audit.actual.insert(tc.call, evidence);
-            } else if refresh
-                && matches!(result, Err(ToolError::Permission(_)))
+            } else if matches!(result, Err(ToolError::Permission(_)))
                 && let Some(initial) = audit.initial.get(&tc.call)
+                && initial.outcome == AuditOutcome::Pending
             {
                 let mut denied = initial.clone();
                 denied.outcome = AuditOutcome::Denied;
@@ -1558,44 +2097,14 @@ impl TurnToolGate<'_> {
                 false,
             ));
         }
-        let result = match tool {
-            Err(error) if !cancel.is_cancelled() => Err(error),
-            _ => result,
+        state.overloaded |= overloaded;
+        let hook_context = ToolHookContext {
+            session,
+            message,
+            call: tc.call,
+            tool: &tc.name,
         };
-        state.overloaded |= matches!(&result, Err(ToolError::Overloaded(_)))
-            || nested_overload.load(Ordering::Relaxed);
-        if ran_mutating_tool {
-            state.step.fs_generation += 1;
-        }
-        let mut artifact_guard =
-            BashArtifactGuard::capture(tc.name.as_str(), result.as_ref().ok(), binding.workdir());
-        let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        engine.validate_actor_claim(actor_claim).await?;
-        let mut file_capture = Some(file_capture);
-        let mut pre_capture = if tool_hooks.is_none() {
-            let cap_t = hya_proto::bench::phase::start();
-            let captured = Box::pin(
-                file_capture
-                    .take()
-                    .unwrap_or_else(|| unreachable!("file_capture available"))
-                    .finish(
-                        &engine.store,
-                        session,
-                        message,
-                        tc.call,
-                        result.as_ref().ok(),
-                        (&engine.workspace_watches, binding.workdir()),
-                    ),
-            )
-            .await?;
-            hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
-            Some(captured)
-        } else {
-            None
-        };
-        let mut stamps_by_path = std::mem::take(&mut *nested_stamps.lock().await);
-        let completion = engine.lock_tool_completion(session, cancel).await?;
-        let replacement = match (tool_hooks.as_deref(), input_for_after) {
+        let replacement = match (after_hooks.as_deref(), input_for_after) {
             (Some(hooks), Some(input)) => {
                 hook_context
                     .apply_tool_execute_after_hooks(
@@ -1617,23 +2126,19 @@ impl TurnToolGate<'_> {
             _ => None,
         };
         let staged_eligible = result.is_ok();
-        let (blobs, changed, stamps) = match pre_capture.take() {
-            Some(captured) => captured,
-            None => {
+        let (blobs, changed, stamps) = match file_capture {
+            CompletionCapture::Finished(captured) => captured,
+            CompletionCapture::Before(before) => {
                 let cap_t = hya_proto::bench::phase::start();
-                let captured = Box::pin(
-                    file_capture
-                        .take()
-                        .unwrap_or_else(|| unreachable!("file_capture available"))
-                        .finish(
-                            &engine.store,
-                            session,
-                            message,
-                            tc.call,
-                            result.as_ref().ok(),
-                            (&engine.workspace_watches, binding.workdir()),
-                        ),
-                )
+                let captured = Box::pin(before.finish_in_batch(
+                    &engine.store,
+                    session,
+                    message,
+                    tc.call,
+                    result.as_ref().ok(),
+                    (&engine.workspace_watches, binding.workdir()),
+                    budget,
+                ))
                 .await?;
                 hya_proto::bench::phase::end(hya_proto::bench::phase::FILE_CAPTURE, cap_t);
                 captured
@@ -1647,24 +2152,18 @@ impl TurnToolGate<'_> {
             .as_ref()
             .is_some_and(|hooks| !hooks.is_healthy())
         {
-            if !events.is_empty() {
-                engine
-                    .emit_tool_result_with_staged(
-                        actor_claim,
-                        session,
-                        ToolResultBatch {
-                            blobs,
-                            events,
-                            staged: Vec::new(),
-                        },
-                        Vec::new(),
-                        None,
-                        completion,
-                        cancel,
-                    )
-                    .await?;
-            }
-            return Err(CoreError::Cancelled);
+            return Ok(CallReceipt {
+                batch: ToolResultBatch {
+                    blobs,
+                    events,
+                    staged: Vec::new(),
+                },
+                staged: Vec::new(),
+                on_committed: None,
+                outcome: (false, None),
+                failure: Some(CoreError::Cancelled),
+                reservation,
+            });
         }
         if let Ok(output) = &mut result {
             artifact_guard.remove_unowned_path(output);
@@ -1754,49 +2253,107 @@ impl TurnToolGate<'_> {
             false,
             stamps_by_path.into_values().collect(),
         ));
-        let (budget_events, budget_committed) = if checkpoint && !cancel.is_cancelled() {
-            engine
-                .permission_budget_checkpoint(session)
-                .await
-                .map_or((Vec::new(), None), |budget| {
-                    (budget.events, Some(budget.on_commit))
-                })
-        } else {
-            (Vec::new(), None)
-        };
-        let on_committed: Option<Box<dyn FnOnce() + Send>> =
-            (retains_artifact || budget_committed.is_some()).then(|| {
-                Box::new(move || {
-                    if retains_artifact {
-                        artifact_guard.disarm();
-                    }
-                    if let Some(committed) = budget_committed {
-                        committed();
-                    }
-                }) as Box<dyn FnOnce() + Send>
-            });
-        let emit_t = hya_proto::bench::phase::start();
-        engine
-            .emit_tool_result_with_staged(
-                actor_claim,
-                session,
-                ToolResultBatch {
-                    blobs,
-                    events,
-                    staged: budget_events,
-                },
-                staged,
-                on_committed,
-                completion,
-                cancel,
-            )
-            .await?;
-        hya_proto::bench::phase::end(hya_proto::bench::phase::EMIT_RESULT, emit_t);
-        if let Some(error) = cleanup_error {
-            return Err(error);
-        }
-        Ok(CallProgress::Complete(tool_succeeded, error_text))
+        let on_committed: Option<Box<dyn FnOnce() + Send>> = retains_artifact.then(|| {
+            Box::new(move || {
+                artifact_guard.disarm();
+            }) as Box<dyn FnOnce() + Send>
+        });
+        Ok(CallReceipt {
+            batch: ToolResultBatch {
+                blobs,
+                events,
+                staged: Vec::new(),
+            },
+            staged,
+            on_committed,
+            outcome: (tool_succeeded, error_text),
+            failure: cleanup_error,
+            reservation,
+        })
     }
+}
+
+// A body can hold a store connection or workspace observation needed by the
+// completion phase. Keep those futures moving while the batch publishes.
+async fn drive_while<T, O>(
+    work: impl Future<Output = O>,
+    running: &mut FuturesUnordered<impl Future<Output = T>>,
+    completed: &mut Vec<T>,
+) -> O {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            Some(result) = running.next() => completed.push(result),
+        }
+    }
+}
+
+fn schedule_conflict(left: Option<&ToolCallEffects>, right: Option<&ToolCallEffects>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.conflicts_with(right),
+        (None, effects) | (effects, None) => effects.is_some_and(|effects| {
+            effects.barrier || effects.exclusivity == Exclusivity::Exclusive
+        }),
+    }
+}
+
+pub(crate) fn call_effects(
+    engine: &SessionEngine,
+    binding: &TurnBinding,
+    resolved: &ResolvedTool,
+    input: &serde_json::Value,
+) -> ToolCallEffects {
+    let mut effects = resolved.call_effects(input, binding.workdir());
+    if resolved.tool.ends_turn()
+        || (effects.effect_class == EffectClass::WorkspaceWrite && !engine.post_write.is_empty())
+    {
+        effects.exclusivity = Exclusivity::Exclusive;
+    }
+    effects
+}
+
+pub(crate) async fn execute_body(
+    permission: &ToolPermission,
+    resolved: &ResolvedTool,
+    ctx: &ToolCtx,
+    input: serde_json::Value,
+    reservation: Option<&Arc<ToolReservation>>,
+    shell_jobs: &TaskTracker,
+) -> Result<serde_json::Value, ToolError> {
+    let body = permission.execute_tool(resolved.tool.as_ref(), ctx, input);
+    if resolved.tool.name() == "bash" {
+        // The process supervisor acknowledges cancellation after reaping.
+        return hya_core::kernel::tools::process_group::with_shell_job_context(
+            shell_jobs.clone(),
+            reservation
+                .cloned()
+                .map(|held| held as Arc<dyn Send + Sync>),
+            body,
+        )
+        .await;
+    }
+    let Some(held) = reservation else {
+        return tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            result = body => result,
+        };
+    };
+    let mutations = TaskTracker::new();
+    let result = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+        result = hya_core::kernel::tools::blocking_mutation::with_reservation(
+            mutations.clone(), held.clone() as Arc<dyn Send + Sync>, body,
+        ) => result,
+    };
+    // A worker already inside a blocking write cannot be aborted. Capture
+    // the final file state only after that worker acknowledges exit.
+    mutations.close();
+    mutations.wait().await;
+    result
 }
 
 /// Splice a steer notice into a tool result's model-facing text.

@@ -143,6 +143,12 @@ impl FileCapture {
         ))
     }
 
+    /// Whether finishing this capture can allocate revert blobs.
+    #[must_use]
+    pub fn may_capture_blobs(&self) -> bool {
+        matches!(self.0, Capture::Paths(_) | Capture::Shell(_))
+    }
+
     /// Prepare the revert snapshot and stamps once the tool has ended.
     /// A failed mutation can still leave changed files behind.
     pub async fn finish(
@@ -153,6 +159,30 @@ impl FileCapture {
         call: ToolCallId,
         output: Option<&Value>,
         workspace: (&super::WorkspaceWatches, &Path),
+    ) -> Result<CapturedFiles, CoreError> {
+        self.finish_in_batch(
+            store,
+            session,
+            message,
+            call,
+            output,
+            workspace,
+            &mut BlobBudget::default(),
+        )
+        .await
+    }
+
+    /// Finish using the same uncommitted blob budget as the other receipts in this batch.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_in_batch(
+        self,
+        store: &SessionStore,
+        session: SessionId,
+        message: MessageId,
+        call: ToolCallId,
+        output: Option<&Value>,
+        workspace: (&super::WorkspaceWatches, &Path),
+        budget: &mut BlobBudget,
     ) -> Result<CapturedFiles, CoreError> {
         if matches!(self.0, Capture::None) {
             return Ok((Vec::new(), None, Vec::new()));
@@ -179,12 +209,14 @@ impl FileCapture {
                 call,
                 output,
                 std::mem::take(&mut watch.files),
+                budget,
             )
             .await?;
         watch.tool_observed(&stamps);
         Ok((blobs, event, stamps))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_at(
         self,
         store: &SessionStore,
@@ -193,6 +225,7 @@ impl FileCapture {
         call: ToolCallId,
         output: Option<&Value>,
         shell_changes: Vec<FileStamp>,
+        budget: &mut BlobBudget,
     ) -> Result<CapturedFiles, CoreError> {
         let mut stamps = Vec::new();
         let (changed, observed) = match self.0 {
@@ -259,7 +292,6 @@ impl FileCapture {
         if changed.is_empty() {
             return Ok((Vec::new(), None, stamps));
         }
-        let mut budget = BlobBudget::lazy();
         let mut blobs = Vec::new();
         let mut files = Vec::with_capacity(changed.len());
         for (path, prior) in changed {
@@ -677,18 +709,20 @@ pub struct BlobBudget {
     state: BudgetState,
 }
 
+impl Default for BlobBudget {
+    fn default() -> Self {
+        Self {
+            state: BudgetState::Unloaded,
+        }
+    }
+}
+
 impl BlobBudget {
     /// Load the current size of the session's stored file contents.
     pub async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
         Ok(Self {
             state: BudgetState::Loaded(store.file_blob_bytes(session).await?),
         })
-    }
-
-    fn lazy() -> Self {
-        Self {
-            state: BudgetState::Unloaded,
-        }
     }
 
     /// The current state of `path`, its content kept as a blob.
@@ -965,6 +999,7 @@ mod tests {
                     ToolCallId::new(),
                     Some(&output),
                     Vec::new(),
+                    &mut BlobBudget::default(),
                 )
                 .await
                 .unwrap();
@@ -1162,6 +1197,7 @@ mod tests {
                 ToolCallId::new(),
                 Some(&json!("ok")),
                 Vec::new(),
+                &mut BlobBudget::default(),
             )
             .await
             .expect("edit must continue when initial blob-budget read fails");
@@ -1288,6 +1324,7 @@ mod tests {
                 ToolCallId::new(),
                 Some(&json!("ok")),
                 Vec::new(),
+                &mut BlobBudget::default(),
             ),
         )
         .await
@@ -1352,6 +1389,7 @@ mod tests {
                 ToolCallId::new(),
                 Some(&json!("ok")),
                 Vec::new(),
+                &mut BlobBudget::default(),
             ),
         )
         .await

@@ -2262,9 +2262,33 @@ async fn bash_background_and_timeout_yield() {
     )
     .await;
     let job = PidFile(fx.dir.join("job"));
+    let mut live = fx.engine().await.bus().subscribe();
+    let cancel = CancellationToken::new();
+    let background = async {
+        loop {
+            if matches!(live.recv().await.unwrap().event, Event::ToolResult { .. }) {
+                break;
+            }
+        }
+        let pid: libc::pid_t = std::fs::read_to_string(&job.0)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 probes the child started by the test.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "job stayed alive");
+        assert!(!fx.dir.join("marker").exists());
+        std::fs::write(fx.dir.join("go"), "").unwrap();
+    };
+    let (finish, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(fx.turn("run", &cancel), background)
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish.unwrap(), FinishReason::Stop);
     assert_eq!(
-        fx.turn("run", &CancellationToken::new()).await.unwrap(),
-        FinishReason::Stop
+        std::fs::read_to_string(fx.dir.join("marker")).unwrap(),
+        "done\n"
     );
     let log = fx.log().await;
     assert_paired(&log);
@@ -2279,22 +2303,6 @@ async fn bash_background_and_timeout_yield() {
     assert_eq!(results[0]["exit_code"], 3);
     assert_eq!(tool_result_text(results[0]), "started\n[exit code: 3]");
     assert_eq!(tool_errors(&log).len(), 1);
-    let pid: libc::pid_t = std::fs::read_to_string(&job.0)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: signal 0 probes process existence.
-    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "job stayed alive");
-    std::fs::write(fx.dir.join("go"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while std::fs::read_to_string(fx.dir.join("marker")).unwrap_or_default() != "done\n" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("background job finished");
-
     // 2. Explicit timeout yields a running process group (using paused clock to avoid 1 s wait).
     let dir = super::support::TestDir::new("kernel-tool");
     let mut left = LeftRunning::new(dir.path());
@@ -4406,7 +4414,7 @@ async fn declared_delivery_tool_ends_turn_only_after_a_successful_round() {
     let mut submitted = call("submit", json!({"result": "done"}));
     submitted.extend(call(
         "todo",
-        json!({"ops": [{"op": "add", "content": "recorded after submit"}]}),
+        json!({"ops": [{"op": "add", "content": "skipped after submit"}]}),
     ));
     let mut fx = fixture(
         "delivery-tool",
@@ -4445,8 +4453,13 @@ async fn declared_delivery_tool_ends_turn_only_after_a_successful_round() {
             .any(|message| message.contains("missing result"))
     );
     assert!(
-        log.iter()
+        !log.iter()
             .any(|event| matches!(event, Event::TodosUpdated { .. }))
+    );
+    assert!(
+        tool_errors(&log)
+            .iter()
+            .any(|message| message.contains("turn stopped"))
     );
 }
 

@@ -15,6 +15,7 @@ mod bash;
 mod edit;
 mod grep;
 pub use grep::with_grep_policy;
+pub mod blocking_mutation;
 mod literal_span;
 mod media;
 #[cfg(unix)]

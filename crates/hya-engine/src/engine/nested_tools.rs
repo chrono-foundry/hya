@@ -18,81 +18,24 @@ use hya_proto::{
     SessionKind, ToolCallId, ToolSchema,
 };
 use hya_provider::ReasoningEffort;
-use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
 use hya_tool::{
     Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, Resource, ToolCtx,
     ToolError, ToolOperation, ToolPermission,
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::Mutex;
+use tokio_util::task::TaskTracker;
 
+use super::stream_governor::StreamGovernor;
 use super::tool_completion::ToolHookContext;
+use super::tool_reservation::{Footprint, Reservation, ToolReservation, WORKSPACE};
+use super::turn::tool_gate::{call_effects, execute_body};
 use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call, file_snapshot};
 use crate::TurnBinding;
 use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::hooks::HookChain;
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::ToolResultBatch;
-
-/// Reservations shared by the nested calls of one outer invocation.
-#[derive(Default)]
-pub(super) struct NestedEffects {
-    active: std::sync::Mutex<Vec<(ToolCallId, ToolCallEffects)>>,
-    changed: Notify,
-}
-
-impl NestedEffects {
-    async fn reserve(
-        &self,
-        call: ToolCallId,
-        cancel: &CancellationToken,
-        classify: impl Fn() -> ToolCallEffects,
-    ) -> Result<NestedReservation<'_>, ToolError> {
-        loop {
-            if cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            let changed = self.changed.notified();
-            {
-                let mut active = self
-                    .active
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // A previous call may have changed an inode or created a directory.
-                let effects = classify();
-                if !active.iter().any(|(_, held)| held.conflicts_with(&effects)) {
-                    active.push((call, effects));
-                    return Ok(NestedReservation {
-                        effects: self,
-                        call,
-                    });
-                }
-            }
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(ToolError::Cancelled),
-                () = changed => {}
-            }
-        }
-    }
-}
-
-struct NestedReservation<'a> {
-    effects: &'a NestedEffects,
-    call: ToolCallId,
-}
-
-impl Drop for NestedReservation<'_> {
-    fn drop(&mut self) {
-        self.effects
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(call, _)| *call != self.call);
-        self.effects.changed.notify_waiters();
-    }
-}
 
 /// What one model tool call needs to dispatch nested calls.
 pub(super) struct TurnNestedTools {
@@ -111,7 +54,8 @@ pub(super) struct TurnNestedTools {
     pub(super) activation_hooks: Option<Arc<HookChain>>,
     pub(super) before_hooks: Option<Arc<HookChain>>,
     pub(super) after_hooks: Option<Arc<HookChain>>,
-    pub(super) effects: NestedEffects,
+    pub(super) shell_jobs: TaskTracker,
+    pub(super) parent_reservation: Arc<std::sync::Mutex<std::sync::Weak<ToolReservation>>>,
     /// Canonical name of the calling tool.
     pub(super) caller: String,
     /// Nested observations to commit with the calling tool's result.
@@ -227,19 +171,32 @@ impl NestedTools for TurnNestedTools {
         let mut input = input;
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
-        let (result, capture, _reservation) = loop {
-            let reservation = self
-                .effects
-                .reserve(call, &ctx.cancel, || {
-                    let mut effects = resolved.call_effects(&input, self.binding.workdir());
-                    if effects.effect_class == EffectClass::WorkspaceWrite
-                        && !self.engine.post_write.is_empty()
-                    {
-                        effects.exclusivity = Exclusivity::Exclusive;
-                    }
-                    effects
-                })
-                .await?;
+        let (result, capture, reservation) = loop {
+            let classify = || {
+                Footprint::new(
+                    call_effects(&self.engine, &self.binding, &resolved, &input),
+                    resolved.tool.name(),
+                    &input,
+                    self.binding.workdir(),
+                    &self.workspace.roots,
+                )
+            };
+            let parent = self
+                .parent_reservation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upgrade();
+            let reservation = if StreamGovernor::orchestrates(&resolved) {
+                None
+            } else {
+                match WORKSPACE
+                    .reserve(&ctx.cancel, classify, parent, None)
+                    .await?
+                {
+                    Reservation::Held(reservation) => reservation,
+                    Reservation::Stale => unreachable!("nested calls have no cached footprint"),
+                }
+            };
             let capture = Box::pin(file_snapshot::FileCapture::full(
                 resolved.tool.name(),
                 &input,
@@ -250,20 +207,24 @@ impl NestedTools for TurnNestedTools {
                 .validate_actor_claim(self.actor_claim.as_ref())
                 .await
                 .map_err(core_error)?;
-            let result = tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => Some(Err(ToolError::Cancelled)),
-                result = permission.dispatch(generation, async {
-                    let _permit = self.engine.stream_governor.leaf(&resolved, self.session, self.depth)?;
+            let result = permission
+                .dispatch(generation, async {
+                    let _permit =
+                        self.engine
+                            .stream_governor
+                            .leaf(&resolved, self.session, self.depth)?;
                     staged_guard
-                        .scope(permission.execute_tool(
-                            resolved.tool.as_ref(),
+                        .scope(execute_body(
+                            &permission,
+                            &resolved,
                             &ctx,
                             std::mem::take(&mut input),
+                            reservation.as_ref(),
+                            &self.shell_jobs,
                         ))
                         .await
-                }) => result,
-            };
+                })
+                .await;
             if let Some(result) = result {
                 break (result, capture, reservation);
             }
@@ -373,6 +334,7 @@ impl NestedTools for TurnNestedTools {
                     },
                     staged,
                     None,
+                    reservation,
                     completion,
                     &ctx.cancel,
                 )
@@ -628,8 +590,10 @@ mod tests {
     use hya_provider::ProviderRouter;
     use hya_provider_test_support::{FakeProvider, FakeStep};
     use hya_store::SessionStore;
+    use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
     use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolRegistry};
     use serde_json::json;
+    use tokio::sync::Notify;
 
     struct DummyTaskTool;
 
@@ -704,7 +668,8 @@ mod tests {
             activation_hooks: None,
             before_hooks: None,
             after_hooks: None,
-            effects: NestedEffects::default(),
+            shell_jobs: TaskTracker::new(),
+            parent_reservation: Default::default(),
             caller: "code-mode__run".to_string(),
             stamps: Arc::new(Mutex::new(BTreeMap::new())),
             base: ToolCtx::new(

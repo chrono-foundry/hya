@@ -235,6 +235,11 @@ pub trait ToolGate: Send {
     /// Open the scope covering all delegated batches of one tool step.
     fn begin_step(&mut self, _step: u32, _mixed_order: Option<Vec<ToolCallId>>) {}
 
+    /// Whether a successful tool halted the rest of the step.
+    fn halt_step(&self) -> bool {
+        false
+    }
+
     /// Close the tool step and expire its grants.
     async fn end_step(&mut self) -> Result<(), CoreError> {
         Ok(())
@@ -265,6 +270,9 @@ pub trait ToolGate: Send {
                 break;
             }
             self.call(call).await?;
+            if self.halt_step() {
+                break;
+            }
         }
         Ok(())
     }
@@ -403,6 +411,9 @@ async fn execute_calls(
                 delegated_remaining == 0,
             )
             .await?;
+            if gate.halt_step() {
+                break;
+            }
             continue;
         }
         if !before.is_empty() {
