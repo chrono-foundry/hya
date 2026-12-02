@@ -361,29 +361,11 @@ fn target_paths(tool: &str, input: &Value, workdir: &Path) -> Vec<PathBuf> {
             .filter(|path| !path.contains("://"))
             .map(|path| vec![resolve(workdir, path)])
             .unwrap_or_default(),
-        _ => {
-            let Some(patch) = text("patchText").or_else(|| text("patch")) else {
-                return Vec::new();
-            };
-            let mut paths = BTreeSet::new();
-            for line in patch.lines() {
-                let line = line.trim();
-                for prefix in [
-                    "*** Add File:",
-                    "*** Delete File:",
-                    "*** Update File:",
-                    "*** Move to:",
-                ] {
-                    if let Some(path) = line.strip_prefix(prefix) {
-                        let path = path.trim();
-                        if !path.is_empty() {
-                            paths.insert(resolve(workdir, path));
-                        }
-                    }
-                }
-            }
-            paths.into_iter().collect()
-        }
+        _ => hya_tool::path::patch_input_paths(input)
+            .map(|path| resolve(workdir, path))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     }
 }
 

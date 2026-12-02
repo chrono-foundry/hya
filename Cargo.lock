@@ -2181,9 +2181,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
+ "url",
 ]
 
 [[package]]

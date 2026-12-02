@@ -618,8 +618,19 @@ impl EngineHarness<'_> {
 
 #[async_trait]
 impl ToolGate for EngineHarness<'_> {
+    async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
+        self.tool_gate().prepare_step(calls).await
+    }
+
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError> {
-        let mut gate = TurnToolGate {
+        self.tool_gate().call(call).await?;
+        Ok(())
+    }
+}
+
+impl EngineHarness<'_> {
+    fn tool_gate(&mut self) -> TurnToolGate<'_> {
+        TurnToolGate {
             engine: self.engine,
             session: self.session,
             message: self.message,
@@ -638,9 +649,7 @@ impl ToolGate for EngineHarness<'_> {
             offered: &self.offered,
             depth: self.depth,
             own_call: false,
-        };
-        let _ = gate.call(call).await?;
-        Ok(())
+        }
     }
 }
 

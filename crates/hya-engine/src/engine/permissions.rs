@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hya_proto::{AgentName, Event, SessionId};
-use hya_tool::{
-    Action, GrantScope, Mode, PermissionModel, PermissionPlane, PermissionPolicy, Rule,
-};
+use hya_tool::{Action, GrantScope, Mode, PermissionModel, PermissionPlane, Rule};
+
+use hya_tool::permission_batch::{BatchSnapshot, CallApproval, CallConsent};
 
 use crate::hooks::HookChain;
 use crate::permission_mode::{ModeApprover, SessionPermissionMode, derive_plane};
@@ -16,6 +16,7 @@ use super::SessionEngine;
 use crate::{CoreError, TurnBinding};
 
 type PolicyView = Arc<dyn Fn() -> (u64, PermissionPlane) + Send + Sync>;
+type StepView = (u64, PermissionPlane, Option<Arc<dyn BatchSnapshot>>);
 type SessionPolicyCell = Arc<RwLock<SessionPolicy>>;
 
 #[derive(Default)]
@@ -41,17 +42,17 @@ impl CanonicalPathCache {
         &mut self,
         path: &Path,
         watches: &hya_core::kernel::WorkspaceWatches,
-    ) -> Option<PathBuf> {
+    ) -> Result<PathBuf, hya_tool::project_scope::Unresolved> {
         let raw = path.as_os_str();
         let revision = watches.path_revision(path);
         if revision.is_some() && self.watched.get(raw).copied() == revision {
-            return Some(path.to_owned());
+            return Ok(path.to_owned());
         }
-        let canonical = PermissionPolicy::resolve_subject_path(path);
+        let canonical = hya_tool::project_scope::resolve_path(path);
         // Symlink targets can depend on directories outside the native watch.
         // Only reuse canonical spellings inside the watched tree.
         if let Some(revision) = revision
-            && canonical.as_ref().map(|path| path.as_os_str()) == Some(raw)
+            && canonical.as_ref().ok().map(|path| path.as_os_str()) == Some(raw)
             && !path.components().any(|part| part == Component::ParentDir)
         {
             if self.watched.len() == 1024 {
@@ -72,12 +73,13 @@ struct SessionPolicy {
     roots: Vec<PathBuf>,
     external_dirs: Vec<PathBuf>,
     grant_scope: GrantScope,
-    view: PolicyView,
+    view: Arc<dyn Fn() -> StepView + Send + Sync>,
     ask_hooks: Option<Arc<HookChain>>,
 }
 
 pub(super) struct ToolPermission {
     current: PolicyView,
+    step: Arc<dyn Fn() -> StepView + Send + Sync>,
     approver: Arc<LiveModeApprover>,
 }
 
@@ -87,13 +89,18 @@ impl ToolPermission {
     }
 
     pub(super) fn view(&self) -> (u64, PermissionPlane) {
-        let (generation, plane) = (self.current)();
+        let (generation, plane, _) = self.step_view();
+        (generation, plane)
+    }
+
+    pub(super) fn step_view(&self) -> StepView {
+        let (generation, plane, snapshot) = (self.step)();
         let plane = plane
             .append_interceptor(self.approver.clone())
             .prepend_interceptor(Arc::new(LivePermissionAsk(Arc::clone(
                 &self.approver.policy,
             ))));
-        (generation, plane)
+        (generation, plane, snapshot)
     }
 
     pub(super) fn plane(&self) -> PermissionPlane {
@@ -120,6 +127,28 @@ impl ToolPermission {
             execution.as_mut().poll(cx).map(Some)
         })
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn approve_step_call(
+        &self,
+        approval: &mut CallApproval,
+        plane: PermissionPlane,
+        invocation: &hya_tool::Invocation,
+        model: PermissionModel,
+        generation: u64,
+        consent: &mut CallConsent,
+    ) -> Result<Option<PermissionPlane>, hya_tool::PermissionError> {
+        approval
+            .authorize_next(
+                plane,
+                invocation,
+                model,
+                generation,
+                self.current.clone(),
+                consent,
+            )
+            .await
     }
 
     pub(super) fn follow_approval(
@@ -405,6 +434,25 @@ impl SessionEngine {
         ) {
             return Ok(None);
         }
+        let plane = if model == Some(PermissionModel::AcceptEdits)
+            && plane.has_policy()
+            && (action == Action::Edit || action.as_str() == "write")
+            && let Resource::Path(path) = resource
+            && !path.contains("://")
+        {
+            let projection = self.store.read_projection_shared(session).await?;
+            let workdir = binding.workdir();
+            let workspace = self.session_workspace(session, &projection, workdir).await;
+            let scope = hya_tool::ProjectScope::new(workdir, &workspace.roots);
+            let target = hya_tool::path::resolve_file(workdir, path);
+            if scope.contains(&target) {
+                plane
+            } else {
+                plane.with_invocation_model(PermissionModel::Default)
+            }
+        } else {
+            plane
+        };
         let invocation = match (&action, resource) {
             (Action::Tool, Resource::Tool(name)) => Some(Invocation::tool(name, Mode::Ask)),
             (Action::Mcp, Resource::Command(name)) => Some(Invocation::mcp(name)),
@@ -635,8 +683,8 @@ impl SessionEngine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .resolve(path, &watches)
             };
-            let view = if source.has_policy() {
-                source.compile_for_session(
+            let view: Arc<dyn Fn() -> StepView + Send + Sync> = if source.has_policy() {
+                let compiled = source.compile_batch_for_session(
                     &workspace.roots,
                     external_dirs,
                     move |process| {
@@ -653,16 +701,22 @@ impl SessionEngine {
                         (revision, model, approver)
                     },
                     resolve,
-                )
+                );
+                Arc::new(move || {
+                    let (snapshot, plane) = compiled();
+                    (snapshot.generation(), plane, Some(snapshot))
+                })
             } else {
                 let base = source.clone();
                 let attachments = external_dirs.to_vec();
-                source.track_legacy_grants(move || {
+                let legacy = source.track_legacy_grants(move || {
                     let (revision, mode) = modes
                         .upgrade()
                         .map_or((0, None), |modes| modes.mode(session, root));
-                    let canonical: Vec<_> =
-                        attachments.iter().filter_map(|dir| resolve(dir)).collect();
+                    let canonical: Vec<_> = attachments
+                        .iter()
+                        .filter_map(|dir| resolve(dir).ok())
+                        .collect();
                     let rules = canonical
                         .iter()
                         .map(|dir| {
@@ -677,6 +731,10 @@ impl SessionEngine {
                     let plane = mode
                         .map_or_else(|| plane.clone(), |mode| derive_plane(&plane, &mode, None));
                     (revision, canonical, plane)
+                });
+                Arc::new(move || {
+                    let (generation, plane) = legacy();
+                    (generation, plane, None)
                 })
             };
             SessionPolicy {
@@ -714,7 +772,7 @@ impl SessionEngine {
             }
         };
         drop(sessions);
-        let current = {
+        let step = {
             let cell = Arc::clone(&cell);
             Arc::new(move || {
                 let state = cell
@@ -723,8 +781,16 @@ impl SessionEngine {
                 (state.view)()
             })
         };
+        let current = {
+            let step = Arc::clone(&step);
+            Arc::new(move || {
+                let (generation, plane, _) = step();
+                (generation, plane)
+            })
+        };
         Ok(ToolPermission {
             current,
+            step,
             approver: Arc::new(LiveModeApprover {
                 modes: Arc::clone(&self.session_permissions),
                 session,
@@ -741,6 +807,7 @@ impl SessionEngine {
 mod tests {
     use hya_proto::{ModelRef, SessionKind};
     use hya_provider::ProviderRouter;
+    use hya_tool::PermissionPolicy;
     use hya_tool::{Invocation, PermissionRuleSpec, PermissionRules, ToolRegistry};
 
     use super::*;
@@ -1149,12 +1216,12 @@ mod tests {
                 .is_some()
         );
         let mut cache = CanonicalPathCache::default();
-        assert_eq!(cache.resolve(&path, watches).as_ref(), Some(&path));
+        assert_eq!(cache.resolve(&path, watches).as_ref(), Ok(&path));
         assert!(cache.watched.contains_key(path.as_os_str()));
-        assert_eq!(cache.resolve(&path, watches).as_ref(), Some(&path));
+        assert_eq!(cache.resolve(&path, watches).as_ref(), Ok(&path));
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        assert_eq!(cache.resolve(&path, watches), Some(target));
+        assert_eq!(cache.resolve(&path, watches), Ok(target));
         assert!(!cache.watched.contains_key(path.as_os_str()));
         std::fs::remove_dir_all(&dir).unwrap();
     }

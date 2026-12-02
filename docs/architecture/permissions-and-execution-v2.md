@@ -588,6 +588,56 @@ core identifiers, including `proto/hya/v2` field and message names:
 
 ### 3.1 Host-only Rust types (HT-5.2..5.4)
 
+#### Shipped in HT-5.3
+
+The kernel calls `ToolGate::prepare_step(&[&ToolCall])` for each contiguous
+run of delegated calls. Inline `todo` and `rewrite` operations finish before
+the next run's before-hooks. A gate that implements only `call(ToolCall)`
+can use the default preparation method.
+
+The engine resolves post-hook inputs with
+`BatchSnapshot::resolve_step(&[BatchInvocation], &Path) -> ResolvedStep`.
+The step cache reuses results for distinct paths and preserves symlink
+loop errors for `ProjectScope`. Patch add, delete, update, and move headers
+supply all source and destination paths. The pure
+`BatchSnapshot::batch_decide(ResolvedStep) -> BatchDecision` takes those
+resolved inputs and returns these fields in the host-only API.
+
+| Field | HT-5.3 type and semantics |
+| --- | --- |
+| `generation` | `u64` policy generation used for the decision |
+| `allowed` | `Vec<(ToolCallId, CallApproval)>` in model order |
+| `denied` | `Vec<(ToolCallId, PermissionError, CallApproval)>` with the first policy denial and the ordered checks needed for serial execution |
+| `needs_approval` | `Vec<PendingApproval>`. Each entry has `call`, `groups: SmallVec<[ApprovalGroupKey; 2]>`, and `approval: CallApproval` |
+| `groups` | `Vec<ApprovalGroup>`. Each group has `key` with the normalized display pattern, `effect`, `members: Vec<ToolCallId>`, and up to eight distinct `samples: Vec<(Action, Resource)>` |
+
+A group key is an equality identity. Treating the displayed pattern as a
+glob could grant access outside the group. For example, two edits to
+`src/a.rs` and `src/b.rs` need one `Edit(/repo/src/*)` group under default
+policy. If a hook changes the first path to `/opt/sdk/a.h`, its concrete
+edit check comes first, followed by `ExternalDir(/opt/sdk)`. The prompt
+shows the rewritten input.
+
+In HT-5.3, the engine enforces each call's concrete checks in serial order.
+It reuses prepared decisions while the policy generation, the step's
+filesystem generation, and the path watch revisions still match. A
+non-read-only tool that starts execution advances the filesystem generation,
+invalidating later path decisions even for paths without native watches.
+A changed watch revision invalidates the decisions that depend on that
+watch. After each approval reply, the engine reevaluates the checks under
+live policy. A reply carries forward only for the same concrete capability,
+and a new deny still takes effect.
+
+Bundled MCP approvals name the public export and satisfy the default ask
+for its exact bridge capability. An explicit bridge ask or deny still
+applies to that capability. Unmatched resource-specific invocations keep
+the existing fallback. In default mode, read-only invocations (a read-only `Action::Tool`, or
+`Read`, `Grep` and `Glob`) fall back to `Allow`; a path outside the
+Project still asks for `ExternalDirectory`. Dynamic resource checks continue to use live policy. Group
+publication and grouped replies arrive in HT-5.4.
+
+#### Target interface for HT-5.4 and later
+
 These types are internal to the host. Names and fields are fixed here.
 Modules follow §2.9.
 

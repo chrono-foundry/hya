@@ -1,20 +1,22 @@
-//! One tool call of a turn, for its harness's `ToolGate`: hooks,
+//! Tool-step preparation and execution for the harness's `ToolGate`: hooks,
 //! permissions, tool context, file snapshots, output capping, and steer
 //! notices around the call.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hya_proto::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
-use hya_tool::{AgentDef, ToolCtx, ToolError};
+use hya_tool::permission_batch::{BatchDecision, BatchInvocation, CallApproval, CallConsent};
+use hya_tool::{AgentDef, Invocation, PermissionPlane, ResolvedTool, ToolCtx, ToolError};
 use tokio::sync::Mutex;
 
 use super::super::file_snapshot::{FileCapture, observation};
+use super::super::permissions::ToolPermission;
 use super::super::roots::SessionWorkspace;
 use super::super::tool_error::{tool_error_message_value, tool_error_value};
-use super::super::{AgentSpec, SessionEngine, authorize_tool_call};
+use super::super::{AgentSpec, SessionEngine, authorize_invocation};
 use super::bash_artifact::BashArtifactGuard;
 use super::messages::hidden_behind;
 use crate::TurnBinding;
@@ -23,7 +25,7 @@ use crate::hooks::{
     HookChain, HookPoint, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
     NativeToolResult, activation_hook_for,
 };
-use crate::kernel::ToolCall;
+use crate::kernel::{ToolCall, WorkspaceWatches};
 use crate::runtime_registry::CompiledResourceView;
 use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 
@@ -60,15 +62,330 @@ pub(super) struct ToolState {
     pub(super) overloaded: bool,
     /// No `tool.execute.after` notices until the round ends.
     pub(super) defer_notices: bool,
+    step: PreparedStep,
+}
+
+#[derive(Default)]
+struct PreparedStep {
+    calls: HashMap<ToolCallId, Result<PreparedCall, String>>,
+    permission: Option<ToolPermission>,
+    generation: u64,
+    fs_generation: u64,
+}
+
+struct PreparedCall {
+    input: serde_json::Value,
+    tool: Result<(ResolvedTool, Invocation), ToolError>,
+    approval: Option<PreparedApproval>,
+}
+
+struct PreparedApproval {
+    decision: CallApproval,
+    paths: PathFence,
+}
+
+struct PathFence {
+    fs_generation: u64,
+    revisions: Vec<(PathBuf, Option<(u64, u64)>)>,
+}
+
+impl PathFence {
+    fn new(
+        decision: &CallApproval,
+        workdir: &Path,
+        watches: &WorkspaceWatches,
+        fs_generation: u64,
+    ) -> Self {
+        let revisions = decision
+            .watched_paths(workdir)
+            .map(|path| {
+                let revision = watches.path_revision(&path);
+                (path, revision)
+            })
+            .collect();
+        Self {
+            fs_generation,
+            revisions,
+        }
+    }
+
+    fn is_current(&self, watches: &WorkspaceWatches, fs_generation: u64) -> bool {
+        self.revisions.is_empty()
+            || (self.fs_generation == fs_generation
+                && self
+                    .revisions
+                    .iter()
+                    .all(|(path, revision)| watches.path_revision(path) == *revision))
+    }
+}
+
+fn decide_batch(
+    snapshot: &dyn hya_tool::permission_batch::BatchSnapshot,
+    calls: &[BatchInvocation<'_>],
+    workdir: &Path,
+) -> BatchDecision {
+    #[cfg(test)]
+    tests::record_batch_size(calls.len());
+    snapshot.batch_decide(snapshot.resolve_step(calls, workdir))
+}
+
+fn batch_invocation<'a>(
+    call: ToolCallId,
+    resolved: &'a ResolvedTool,
+    invocation: &'a Invocation,
+    own_call: bool,
+    input: &'a serde_json::Value,
+) -> BatchInvocation<'a> {
+    BatchInvocation {
+        call,
+        invocation,
+        tool: resolved.tool.name(),
+        permission: resolved.permission,
+        own_call,
+        input: Some(input),
+    }
+}
+
+fn authorizations(decision: BatchDecision) -> impl Iterator<Item = (ToolCallId, CallApproval)> {
+    decision
+        .allowed
+        .into_iter()
+        .chain(
+            decision
+                .needs_approval
+                .into_iter()
+                .map(|pending| (pending.call, pending.approval)),
+        )
+        .chain(
+            decision
+                .denied
+                .into_iter()
+                .map(|(call, _, approval)| (call, approval)),
+        )
+}
+
+impl PreparedStep {
+    fn permission(&self) -> &ToolPermission {
+        let Some(permission) = &self.permission else {
+            unreachable!("resolved call has a permission view");
+        };
+        permission
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize(
+        &self,
+        call: BatchInvocation<'_>,
+        workdir: &Path,
+        watches: &WorkspaceWatches,
+        message: MessageId,
+        mut prepared: Option<PreparedApproval>,
+        consent: &mut CallConsent,
+    ) -> Result<(PermissionPlane, u64, Option<PathFence>), ToolError> {
+        let permission = self.permission();
+        let mut prepared_generation = self.generation;
+        loop {
+            let (generation, plane, snapshot) = permission.step_view();
+            let Some(snapshot) = snapshot else {
+                return authorize_invocation(
+                    call.invocation,
+                    permission,
+                    message,
+                    call.call,
+                    call.own_call,
+                )
+                .await
+                .map(|(plane, generation)| (plane, generation, None));
+            };
+            let PreparedApproval {
+                mut decision,
+                paths,
+            } = match prepared.take() {
+                Some(result)
+                    if generation == prepared_generation
+                        && result.paths.is_current(watches, self.fs_generation) =>
+                {
+                    result
+                }
+                _ => {
+                    let batch =
+                        decide_batch(snapshot.as_ref(), std::slice::from_ref(&call), workdir);
+                    let Some((_, decision)) = authorizations(batch).next() else {
+                        unreachable!("one invocation produces one decision");
+                    };
+                    let paths = PathFence::new(&decision, workdir, watches, self.fs_generation);
+                    PreparedApproval { decision, paths }
+                }
+            };
+            let plane = plane.for_tool_call(message, call.call);
+            let plane = if call.own_call {
+                plane.approving_own_call()
+            } else {
+                plane
+            };
+            let plane = permission
+                .approve_step_call(
+                    &mut decision,
+                    plane,
+                    call.invocation,
+                    snapshot.mode(),
+                    generation,
+                    consent,
+                )
+                .await?;
+            match plane {
+                Some(plane) if permission.generation() == generation => {
+                    return Ok((plane, generation, Some(paths)));
+                }
+                Some(_) => {}
+                None => {
+                    // Retain the checks only while these revisions still match.
+                    prepared = Some(PreparedApproval { decision, paths });
+                    prepared_generation = generation;
+                }
+            }
+        }
+    }
 }
 
 impl TurnToolGate<'_> {
+    pub(super) async fn prepare_step(&mut self, calls: &[&ToolCall]) -> Result<(), CoreError> {
+        let mut step = PreparedStep::default();
+        self.engine.validate_actor_claim(self.actor_claim).await?;
+        let activation_hooks = activation_hook_for(self.session);
+        let tool_hooks = self.engine.active_hook_dispatcher(self.session);
+        let before = tool_hooks
+            .as_ref()
+            .filter(|hooks| hooks.handles(HookPoint::ToolExecuteBefore));
+        let mut inputs = Vec::with_capacity(calls.len());
+        for &call in calls {
+            if self.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let input = if let Some(hooks) = before {
+                let context = ToolHookContext {
+                    session: self.session,
+                    message: self.message,
+                    call: call.call,
+                    tool: &call.name,
+                };
+                let input =
+                    apply_tool_execute_before_hooks(hooks, &context, call.input.clone()).await;
+                if activation_hooks
+                    .as_ref()
+                    .is_some_and(|hooks| !hooks.is_healthy())
+                {
+                    return Err(CoreError::Cancelled);
+                }
+                input
+            } else {
+                Ok(call.input.clone())
+            };
+            inputs.push((call, input));
+        }
+        for (call, input) in inputs {
+            let prepared = input.map(|input| {
+                let tool = self.resolve_call_tool(call, &input);
+                PreparedCall {
+                    input,
+                    tool,
+                    approval: None,
+                }
+            });
+            step.calls.insert(call.call, prepared);
+        }
+        let batch: Vec<_> = calls
+            .iter()
+            .filter_map(|call| {
+                let prepared = step.calls[&call.call].as_ref().ok()?;
+                let (resolved, invocation) = prepared.tool.as_ref().ok()?;
+                Some(batch_invocation(
+                    call.call,
+                    resolved,
+                    invocation,
+                    self.own_call,
+                    &prepared.input,
+                ))
+            })
+            .collect();
+        if !batch.is_empty() {
+            let perm_t = hya_proto::bench::phase::start();
+            let permission = self
+                .engine
+                .tool_call_permission(
+                    self.binding,
+                    self.session,
+                    &self.agent.name,
+                    self.external_dirs,
+                    self.workspace,
+                    activation_hooks.as_ref(),
+                )
+                .await?;
+            let (generation, _, snapshot) = permission.step_view();
+            if let Some(snapshot) = snapshot {
+                let decision = decide_batch(snapshot.as_ref(), &batch, self.binding.workdir());
+                for (call, approval) in authorizations(decision) {
+                    let Some(Ok(prepared)) = step.calls.get_mut(&call) else {
+                        unreachable!("vetoed calls are excluded from decisions");
+                    };
+                    let paths = PathFence::new(
+                        &approval,
+                        self.binding.workdir(),
+                        &self.engine.workspace_watches,
+                        step.fs_generation,
+                    );
+                    prepared.approval = Some(PreparedApproval {
+                        decision: approval,
+                        paths,
+                    });
+                }
+            }
+            step.permission = Some(permission);
+            step.generation = generation;
+            hya_proto::bench::phase::end(hya_proto::bench::phase::PERMISSION, perm_t);
+        }
+        self.state.step = step;
+        Ok(())
+    }
+
+    fn resolve_call_tool(
+        &self,
+        call: &ToolCall,
+        input: &serde_json::Value,
+    ) -> Result<(ResolvedTool, Invocation), ToolError> {
+        let resolved = self
+            .resources
+            .resolve_tool(&call.name)
+            .ok_or_else(|| ToolError::Other(format!("unknown tool: {}", call.name)))?;
+        // The model's offer does not bind the user's own call.
+        if !self.own_call
+            && let Some(exclusive) = hidden_behind(
+                self.offered,
+                self.engine.exclusive_tool.as_deref(),
+                &call.name,
+            )
+        {
+            return Err(ToolError::Other(format!(
+                "`{}` is not offered here: call it from a `{exclusive}` program",
+                call.name,
+            )));
+        }
+        let invocation = resolved.invocation(input)?;
+        Ok((resolved, invocation))
+    }
+
     /// Run `tc` and record its outcome; returns `(succeeded, error_message)`.
     /// An `Err` ends the turn.
     pub(super) async fn call(
         &mut self,
         mut tc: ToolCall,
     ) -> Result<(bool, Option<String>), CoreError> {
+        if !self.state.step.calls.contains_key(&tc.call) {
+            self.prepare_step(&[&tc]).await?;
+        }
+        let Some(prepared) = self.state.step.calls.remove(&tc.call) else {
+            unreachable!("step contains call");
+        };
         let &mut Self {
             engine,
             session,
@@ -98,41 +415,45 @@ impl TurnToolGate<'_> {
             tool: &tc.name,
         };
         let tool_hooks = engine.active_hook_dispatcher(session);
-        let has_before_hooks = tool_hooks
-            .as_ref()
-            .is_some_and(|hooks| hooks.handles(HookPoint::ToolExecuteBefore));
         let has_after_hooks = tool_hooks
             .as_ref()
             .is_some_and(|hooks| hooks.handles(HookPoint::ToolExecuteAfter));
-        if has_before_hooks && let Some(hooks) = &tool_hooks {
-            let input = apply_tool_execute_before_hooks(
-                hooks,
-                &hook_context,
-                std::mem::take(&mut tc.input),
-            )
-            .await;
-            if activation_hooks
-                .as_ref()
-                .is_some_and(|hooks| !hooks.is_healthy())
-            {
-                return Err(CoreError::Cancelled);
+        let PreparedCall {
+            input,
+            tool,
+            approval,
+        } = match prepared {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                let message_text = format!("blocked by plugin: {reason}");
+                let value = tool_error_message_value("blocked", &message_text);
+                engine
+                    .emit_for_actor(
+                        actor_claim,
+                        session,
+                        tc.error_event(session, message, message_text.clone(), Some(value)),
+                    )
+                    .await?;
+                return Ok((false, Some(message_text)));
             }
-            match input {
-                Ok(input) => tc.input = input,
-                Err(reason) => {
-                    let message_text = format!("blocked by plugin: {reason}");
-                    let value = tool_error_message_value("blocked", &message_text);
-                    engine
-                        .emit_for_actor(
-                            actor_claim,
-                            session,
-                            tc.error_event(session, message, message_text.clone(), Some(value)),
-                        )
-                        .await?;
-                    return Ok((false, Some(message_text)));
-                }
-            }
+        };
+        if !own_call && input != tc.input {
+            engine
+                .emit_for_actor(
+                    actor_claim,
+                    session,
+                    Event::ToolPartUpdated {
+                        session,
+                        message,
+                        part: tc.part,
+                        state: hya_proto::ToolPartState::Running {
+                            input: input.clone(),
+                        },
+                    },
+                )
+                .await?;
         }
+        tc.input = input;
         if own_call {
             let envelopes = engine
                 .store
@@ -156,64 +477,48 @@ impl TurnToolGate<'_> {
         let started = std::time::Instant::now();
         let mut file_capture = FileCapture::default();
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
-        // The model's offer does not bind the user's own call.
-        let behind = if own_call {
-            None
-        } else {
-            hidden_behind(offered, engine.exclusive_tool.as_deref(), tc.name.as_str())
-        };
         let mut ends_turn = false;
         let nested_overload = Arc::new(AtomicBool::new(false));
         let mut notices = hya_tool::Notices::Allowed;
+        let mut ran_mutating_tool = false;
         let collect_tool = async {
-            Ok::<_, CoreError>(match (behind, resources.resolve_tool(&tc.name)) {
-                (Some(exclusive), Some(_)) => (
-                    Err(ToolError::Other(format!(
-                        "`{}` is not offered here: call it from a `{exclusive}` program",
-                        tc.name
-                    ))),
-                    hya_tool::ToolResultPolicy::Default,
-                ),
-                (_, Some(resolved)) => {
+            Ok::<_, CoreError>(match tool {
+                Ok((resolved, invocation)) => {
                     let result_policy = resolved.tool.result_policy();
-                    let mut permission = None;
+                    let mut consent = CallConsent::default();
                     let authorized =
                         match engine.stream_governor.check_leaf(&resolved, session, depth) {
                             Err(error) => Err(error),
                             Ok(()) => {
                                 let perm_t = hya_proto::bench::phase::start();
-                                let live = engine
-                                    .tool_call_permission(
-                                        binding,
-                                        session,
-                                        &live_agent.name,
-                                        external_dirs,
-                                        workspace,
-                                        activation_hooks.as_ref(),
+                                let authorized = state
+                                    .step
+                                    .authorize(
+                                        batch_invocation(
+                                            tc.call, resolved, invocation, own_call, &tc.input,
+                                        ),
+                                        binding.workdir(),
+                                        &engine.workspace_watches,
+                                        message,
+                                        approval,
+                                        &mut consent,
                                     )
-                                    .await?;
-                                let authorized = authorize_tool_call(
-                                    &resolved, &tc.input, &live, message, tc.call, own_call,
-                                )
-                                .await;
+                                    .await;
                                 hya_proto::bench::phase::end(
                                     hya_proto::bench::phase::PERMISSION,
                                     perm_t,
                                 );
-                                permission = Some(live);
                                 authorized
                             }
                         };
-                    let admitted = authorized.and_then(|(authorized, generation)| {
+                    let admitted = authorized.and_then(|(authorized, generation, paths)| {
                         engine
                             .stream_governor
                             .leaf(&resolved, session, depth)
-                            .map(|permit| (authorized, generation, permit))
+                            .map(|permit| (authorized, generation, paths, permit))
                     });
                     let result = match admitted {
-                        Ok((authorized, mut generation, permit)) => {
-                            let permission = permission
-                                .unwrap_or_else(|| unreachable!("permission built when admitted"));
+                        Ok((authorized, mut generation, mut paths, permit)) => {
                             let mut extensions =
                                 hya_tool::ExtensionPlanes::new().with(agents.clone());
                             if let Some(parent) = parent_session {
@@ -288,10 +593,50 @@ impl TurnToolGate<'_> {
                                 hya_proto::bench::phase::FILE_CAPTURE,
                                 cap_t,
                             );
+                            let permission = state.step.permission();
+                            let mut policy_stale = false;
                             let result = loop {
                                 engine.validate_actor_claim(actor_claim).await?;
+                                if policy_stale
+                                    || paths.as_ref().is_some_and(|paths| {
+                                        !paths.is_current(
+                                            &engine.workspace_watches,
+                                            state.step.fs_generation,
+                                        )
+                                    })
+                                {
+                                    match state
+                                        .step
+                                        .authorize(
+                                            batch_invocation(
+                                                tc.call, resolved, invocation, own_call, &tc.input,
+                                            ),
+                                            binding.workdir(),
+                                            &engine.workspace_watches,
+                                            message,
+                                            None,
+                                            &mut consent,
+                                        )
+                                        .await
+                                    {
+                                        Ok((authorized, current, current_paths)) => {
+                                            ctx.permission = authorized;
+                                            generation = current;
+                                            paths = current_paths;
+                                            policy_stale = false;
+                                            // Authorization can await a reply after the claim check.
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            file_capture = FileCapture::default();
+                                            break Err(error);
+                                        }
+                                    }
+                                }
                                 let result = permission
                                     .dispatch(generation, async {
+                                        ran_mutating_tool = resolved.permission
+                                            != hya_tool::ToolPermission::ReadOnly;
                                         let exec_t = hya_proto::bench::phase::start();
                                         let result = resolved
                                             .tool
@@ -307,25 +652,7 @@ impl TurnToolGate<'_> {
                                 if let Some(result) = result {
                                     break result;
                                 }
-                                match authorize_tool_call(
-                                    &resolved,
-                                    &tc.input,
-                                    &permission,
-                                    message,
-                                    tc.call,
-                                    own_call,
-                                )
-                                .await
-                                {
-                                    Ok((authorized, current)) => {
-                                        ctx.permission = authorized;
-                                        generation = current;
-                                    }
-                                    Err(error) => {
-                                        file_capture = FileCapture::default();
-                                        break Err(error);
-                                    }
-                                }
+                                policy_stale = true;
                             };
                             drop(leaf);
                             ends_turn = result.is_ok() && resolved.tool.ends_turn();
@@ -338,10 +665,7 @@ impl TurnToolGate<'_> {
                     };
                     (result, result_policy)
                 }
-                (_, None) => (
-                    Err(ToolError::Other(format!("unknown tool: {}", tc.name))),
-                    hya_tool::ToolResultPolicy::Default,
-                ),
+                Err(error) => (Err(error), hya_tool::ToolResultPolicy::Default),
             })
         };
         let (result, result_policy) = tokio::select! {
@@ -351,6 +675,9 @@ impl TurnToolGate<'_> {
         };
         state.overloaded |= matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
+        if ran_mutating_tool {
+            state.step.fs_generation += 1;
+        }
         let mut artifact_guard =
             BashArtifactGuard::capture(tc.name.as_str(), result.as_ref().ok(), binding.workdir());
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

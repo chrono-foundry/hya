@@ -43,6 +43,32 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Paths named by the add, delete, update and move headers of a patch.
+fn patch_paths(patch: &str) -> impl Iterator<Item = &str> {
+    patch.lines().filter_map(|line| {
+        [
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Update File:",
+            "*** Move to:",
+        ]
+        .iter()
+        .find_map(|prefix| line.trim().strip_prefix(prefix))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    })
+}
+
+/// Extract patch targets from either supported input field.
+pub fn patch_input_paths(input: &serde_json::Value) -> impl Iterator<Item = &str> {
+    input
+        .get("patchText")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| input.get("patch").and_then(serde_json::Value::as_str))
+        .into_iter()
+        .flat_map(patch_paths)
+}
+
 /// Convert a path to the slash-separated spelling used in tool output.
 #[must_use]
 pub fn display_path(path: &Path) -> String {

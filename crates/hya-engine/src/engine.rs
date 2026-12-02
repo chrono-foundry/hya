@@ -72,13 +72,23 @@ async fn authorize_tool_call(
     own_call: bool,
 ) -> Result<(PermissionPlane, u64), ToolError> {
     let invocation = resolved.invocation(input)?;
+    authorize_invocation(&invocation, permission, message, call, own_call).await
+}
+
+async fn authorize_invocation(
+    invocation: &hya_tool::Invocation,
+    permission: &permissions::ToolPermission,
+    message: MessageId,
+    call: ToolCallId,
+    own_call: bool,
+) -> Result<(PermissionPlane, u64), ToolError> {
     loop {
         let (generation, plane) = permission.view();
         let mut plane = plane.for_tool_call(message, call);
         if own_call {
             plane = plane.approving_own_call();
         }
-        let authorized = plane.authorize(&invocation).await?;
+        let authorized = plane.authorize(invocation).await?;
         if permission.generation() == generation {
             return Ok((
                 permission.follow_approval(authorized, generation),

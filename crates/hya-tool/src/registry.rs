@@ -153,8 +153,9 @@ impl ResolvedTool {
         let invocation = Invocation::tool(name, fallback);
         let (action, field, resource): (Action, &str, fn(String) -> Resource) = match name {
             "read" => (Action::Read, "path", Resource::Path),
+            "glob" => (Action::Glob, "path", Resource::Path),
             "grep" => (Action::Grep, "path", Resource::Path),
-            "edit" => (Action::Edit, "path", Resource::Path),
+            "edit" | "apply_patch" => (Action::Edit, "path", Resource::Path),
             "write" => (Action::custom("write"), "path", Resource::Path),
             "skill" => (Action::Skill, "name", Resource::Skill),
             "webfetch" => (Action::WebFetch, "url", Resource::Url),

@@ -186,6 +186,7 @@ impl SessionEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn emit_tool_result_with_staged(
         &self,
         actor_claim: Option<&ActorClaim>,

@@ -232,6 +232,12 @@ pub trait Emit: Send + Sync {
 /// Executes one tool call and appends its `ToolResult` or `ToolError`.
 #[async_trait]
 pub trait ToolGate: Send {
+    /// Prepare the gate's calls from one model step before running any of them.
+    /// The kernel retains its inline calls and rejects malformed arguments.
+    async fn prepare_step(&mut self, _calls: &[&ToolCall]) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     /// Run `call` and record its outcome; an `Err` ends the run.
     async fn call(&mut self, call: ToolCall) -> Result<(), CoreError>;
 }
@@ -333,9 +339,30 @@ async fn execute_calls(
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
-    for call in calls {
-        if cancel.is_cancelled() {
-            break;
+    let delegated = |call: &ToolCall| {
+        !matches!(call.name.as_str(), tools::REWRITE | tools::TODO)
+            && invalid_tool_arguments(&call.input).is_none()
+    };
+    let mut calls = calls.into_iter();
+    while !cancel.is_cancelled() {
+        let Some(call) = calls.next() else { break };
+        if delegated(&call) {
+            let batch = std::iter::once(&call)
+                .chain(calls.as_slice().iter().take_while(|call| delegated(call)))
+                .collect::<Vec<_>>();
+            let remaining = batch.len() - 1;
+            gate.prepare_step(&batch).await?;
+            if cancel.is_cancelled() {
+                break;
+            }
+            gate.call(call).await?;
+            for call in calls.by_ref().take(remaining) {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                gate.call(call).await?;
+            }
+            continue;
         }
         if let Some(error) = invalid_tool_arguments(&call.input) {
             let outcome = Err(format!(
@@ -368,8 +395,6 @@ async fn execute_calls(
                 .await?;
         } else if call.name == tools::TODO {
             model_todo(scope, call).await?;
-        } else {
-            gate.call(call).await?;
         }
     }
     Ok(())
