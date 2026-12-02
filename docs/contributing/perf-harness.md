@@ -92,6 +92,27 @@ release measurements for the writer, projection cache, client folds, event
 publication, hook transports, and fixed round and tool costs. It includes
 reproduction commands and five measured samples per scenario.
 
+### Mixed writer occupancy
+
+Run the five-sample release fixture serially from a checkout.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p hya-store \
+  --lib read_in_code_writer_fanout -- --ignored --nocapture --test-threads=1
+```
+
+The fixture includes 1,000 concurrent root producers. In each mixed sample,
+each producer submits 64 ordinary tool results, eight fenced results with
+4 KiB blobs, two parent/child append batches with a claim acquisition and
+release, one snapshot, two scoped state CAS writes, and two standalone claim
+operations. The results-only control submits the 64 ordinary results.
+Reported auxiliary time covers fence checks and savepoints, append batch
+guards and claims, blobs, snapshots, CAS writes, and standalone claim
+mutations. The numerator excludes event insertion, and the denominator is
+elapsed writer time from successful SQLite reservation through group commit.
+The fixture checks that its per-class times sum to total auxiliary time and
+that no raw writer barriers occur.
+
 ## Whole-process load driver
 
 `xtask load-driver` launches a real Linux `hya` backend against a loopback

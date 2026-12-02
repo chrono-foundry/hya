@@ -95,23 +95,31 @@ impl SessionStore {
         blobs: Vec<FileBlob>,
         events: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
+        let blobs = blobs
+            .into_iter()
+            .map(|(hash, content)| (session, hash, content))
+            .collect();
+        self.append_batch_with_blobs(blobs, events).await
+    }
+
+    /// Append across sessions, including any content-addressed blobs in the batch.
+    /// Like ordinary appends, a storage stall can acknowledge the batch before commit.
+    pub async fn append_batch_with_blobs(
+        &self,
+        blobs: Vec<(SessionId, String, Vec<u8>)>,
+        events: Vec<(SessionId, Event)>,
+    ) -> Result<Vec<Envelope>, StoreError> {
         if let Some(queue) = &self.write_queue {
             queue.check_payload_bytes(
                 blobs
                     .iter()
-                    .map(|(hash, content)| hash.len() + content.len())
+                    .map(|(_, hash, content)| hash.len() + content.len())
                     .sum(),
             )?;
-            let blobs = blobs
-                .into_iter()
-                .map(|(hash, content)| (session, hash, content))
-                .collect();
             return queue.submit(blobs, events).await;
         }
         let mut tx = self.begin_transaction().await?;
-        for (hash, content) in blobs {
-            tx.put_file_blob(session, &hash, &content).await?;
-        }
+        crate::durable_write::insert_blobs(tx.inner_mut(), &blobs).await?;
         let mut envelopes = Vec::with_capacity(events.len());
         for (target, event) in events {
             envelopes.push(crate::append_event_in_transaction(&mut tx, target, event).await?);

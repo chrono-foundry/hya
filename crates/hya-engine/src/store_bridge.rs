@@ -2,15 +2,13 @@
 //! [`ActorClaim`] in the `hya/session-fence` claim namespace, and every append
 //! it makes commits only while that claim is current.
 
-use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
-use hya_store::{
-    BundleClaim, FileBlob, SessionStore, StoreError, StoreTransaction, append_event_in_transaction,
-};
+use hya_proto::{ActorClaim, Envelope, Event, OwnerRunId, SessionId};
+use hya_store::{BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError};
 use serde_json::Value;
 
 use crate::error::CoreError;
 
-fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
+pub(crate) fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
     BundleClaim {
         bundle: hya_proto::SESSION_FENCE_CLAIMS.to_owned(),
         claim_key: claim.actor_id.to_string(),
@@ -25,13 +23,6 @@ fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
 
 fn owner_to_string(owner: OwnerRunId) -> String {
     owner.as_uuid().to_string()
-}
-
-pub(crate) async fn fence_actor_claim(
-    tx: &mut StoreTransaction<'_>,
-    claim: &ActorClaim,
-) -> Result<(), StoreError> {
-    SessionStore::fence_bundle_claim_in_tx_at(tx, &claim_to_bundle(claim), now_millis()).await
 }
 
 /// One result's blobs, outcome events, and any events staged with the result.
@@ -174,18 +165,18 @@ async fn append_durably(
     blobs: Vec<FileBlob>,
     events: Vec<(SessionId, Event)>,
 ) -> Result<Vec<Envelope>, CoreError> {
-    let mut tx = store.begin_transaction().await?;
-    if let Some(claim) = claim {
-        fence_actor_claim(&mut tx, claim).await?;
-    }
-    for (hash, content) in blobs {
-        tx.put_file_blob(session, &hash, &content).await?;
-    }
-    let mut envelopes = Vec::with_capacity(events.len());
-    for (target, event) in events {
-        envelopes.push(append_event_in_transaction(&mut tx, target, event).await?);
-    }
-    tx.commit().await?;
+    let blobs = blobs
+        .into_iter()
+        .map(|(hash, content)| (session, hash, content))
+        .collect();
+    let (envelopes, _) = store
+        .append_guarded(GuardedAppend {
+            fence: claim.map(claim_to_bundle),
+            blobs,
+            events,
+            ..GuardedAppend::default()
+        })
+        .await?;
     Ok(envelopes)
 }
 
@@ -345,6 +336,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(store.health(), StoreHealth::Healthy);
+        assert_eq!(store.write_queue_metrics().unwrap().raw_tx_requests, 0);
         assert_eq!(
             store.drain_for_exit(Duration::ZERO).await,
             ExitDrainReport::Clean

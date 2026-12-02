@@ -547,24 +547,24 @@ pub(crate) async fn fold(
 /// Upsert a pre-encoded durable snapshot for `session` at `last_seq`.
 ///
 /// Written only while the anchor event still exists, so a snapshot racing a
-/// `delete_session` is a no-op. Replacing a newer row with an older (still
-/// anchored) fold is harmless: any anchored prefix is a valid base.
+/// `delete_session` is a no-op. An older fold cannot replace a newer snapshot.
 pub(crate) async fn persist_snapshot(
     conn: &mut SqliteConnection,
     session: SessionId,
     last_seq: u64,
-    payload: Vec<u8>,
-) -> Result<(), StoreError> {
+    payload: &[u8],
+) -> Result<bool, StoreError> {
     let key = session.storage_key();
     let last_seq = seq_param(last_seq);
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO projection_snapshot (session_id, reducer_version, last_seq, payload) \
          SELECT ?1, ?2, ?3, ?4 \
          WHERE EXISTS (SELECT 1 FROM event_log WHERE seq = ?3 AND session_id = ?1) \
          ON CONFLICT(session_id) DO UPDATE SET \
              reducer_version = excluded.reducer_version, \
              last_seq = excluded.last_seq, \
-             payload = excluded.payload",
+             payload = excluded.payload
+         WHERE excluded.last_seq >= projection_snapshot.last_seq",
     )
     .bind(key)
     .bind(i64::from(PROJECTION_REDUCER_VERSION))
@@ -572,7 +572,7 @@ pub(crate) async fn persist_snapshot(
     .bind(payload)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() != 0)
 }
 
 /// Base for a fold inside a writer transaction: the in-process cache, else

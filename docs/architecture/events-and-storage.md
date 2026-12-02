@@ -105,8 +105,8 @@ Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock cont
   numbers. Dropping an admitted request leaves its write queued.
 - The writer groups up to 256 ready submissions into one SQLite
   `BEGIN IMMEDIATE` transaction. It starts immediately with one submission
-  when idle. A singleton uses the transaction as its rollback boundary.
-  Groups first write without savepoints, combining consecutive append-only
+  when idle. An ordinary singleton uses the transaction as its rollback boundary.
+  Ordinary groups first write without savepoints, combining consecutive append-only
   events into prepared multi-row inserts. A logical failure rolls back that
   attempt and replays the group with a savepoint per submission. A rejected
   append rolls back its own changes and rejects later submissions that depend on
@@ -126,8 +126,32 @@ Disk hiccups (temporary `ENOSPC`, slow network mounts, or brief SQLite lock cont
   a durable result. A successful commit restores post-commit
   acknowledgments for new appends. Health becomes healthy once the previously
   acknowledged batches are durable, even with new work in the queue.
-  Fenced writes wait for the queue to drain and return a storage error if
-  it degrades or if acquiring the SQLite writer lock exceeds the write timeout.
+  One writer transaction can include ordinary appends, fenced appends,
+  claim and bundle-state mutations, and snapshots. Each durable submission
+  has a savepoint. When a group contains guarded events, it assigns all
+  event sequences in SQLite order. Fence and expected
+  sequence checks precede event sequence assignment. A failed guard rolls back
+  that operation and returns its typed error to the caller. It consumes no
+  sequence and successful siblings can still commit. File capture commits
+  pre-change blobs with the `FilesChanged` event that references them.
+  Durable submissions acknowledge after commit. Queued durable submissions
+  return a storage error during recovery if their guards cannot be evaluated.
+  Event-free durable work can stall while ordinary appends still acknowledge
+  from memory. A group with guarded events must resolve its sequence order
+  first. If its commit outcome is ambiguous, the writer halts instead of
+  replaying non-idempotent claim and bundle-state changes.
+- Snapshot writes coalesce by session within a group, keeping the
+  greatest sequence and using the most recent submission to break ties. The
+  upsert checks the event anchor and protects a newer row from older folds.
+  Projection reads can enqueue a snapshot and return while the writer
+  processes other work. They skip snapshots when queue capacity is unavailable
+  or a raw transaction has priority. Extension event lookups use the SQLite
+  read pool and return `StoreDegraded` while acknowledged events may still be
+  waiting for disk.
+- Session deletion, startup recovery, and Project CRUD use a raw writer
+  barrier. Bulk submissions waiting behind a raw barrier return
+  `StoreError::StorageTimeout` after a two-second admission deadline. This
+  deadline is separate from the active group's storage stall timeout.
 - Session permission-mode changes use a reserve of four batches and 64 KiB.
   They pass waiting bulk batches, with a bulk batch selected after at most
   four consecutive interactive batches while bulk work is ready. Event
@@ -162,7 +186,18 @@ let metrics = store.write_queue_metrics().unwrap();
 in-memory and read-only stores. The snapshot reports `depth: usize`,
 `queued_bytes: usize` (actual payload bytes), `charged_bytes: usize`
 (bytes charged against the budgets), `last_wait: Duration` (submission
-through sequence assignment for the last selected batch), and `degraded: bool`.
+through selection for the last batch), and `degraded: bool`.
+Cumulative `u64` counters report `raw_tx_requests`, `writer_groups`,
+`durable_ops`, and `snapshot_upserts`. Cumulative `Duration` counters report
+`raw_tx_wait`, `writer_time` (SQLite acquisition through commit on successful
+groups) and `guarded_time` (the full duration of guarded appends).
+`auxiliary_time` counts durable work outside event insertion, including
+savepoints. Its components include `fence_time`, `batch_guard_time`,
+`guarded_blob_time`, `snapshot_time`, `bundle_state_time`, and
+`bundle_claim_time`.
+Subtract two metric snapshots to count raw barriers and compute auxiliary
+occupancy over a workload as the change in `auxiliary_time` divided by the
+change in `writer_time`.
 The queue includes both lanes and the active batch. An oversized payload can
 make actual bytes exceed charged bytes.
 `append_interactive_event(session: SessionId, event: Event) -> Result<Vec<Envelope>, StoreError>`
@@ -191,7 +226,7 @@ cleanup fails, the snapshot and observations commit with the cleanup
 `ToolError`. The failure drops staged events and callbacks.
 
 The engine implements `Emit::emit_before_tools(session: SessionId, events:
-Vec<Event>) -> Result<(), CoreError>` via a durable store transaction.
+Vec<Event>) -> Result<(), CoreError>` via a durable store submission.
 For results, `SessionStoreExt::commit_tool_results(claim: Option<&ActorClaim>,
 session: SessionId, results: Vec<ToolResultBatch>) -> Result<Vec<Envelope>,
 CoreError>` commits all supplied batches atomically. Each
@@ -200,6 +235,34 @@ CoreError>` commits all supplied batches atomically. Each
 sessions named in the events. Envelopes follow batch order, with the
 source session's events preceding each batch's staged events. An optional
 actor claim is checked in the same transaction. Fenced and staged batches
-wait for SQLite commit. Other batches use the append queue's normal
-acknowledgment policy during storage faults. The caller publishes the
-returned envelopes and runs the corresponding callbacks.
+wait for SQLite commit via `SessionStore::append_guarded`. Other batches use
+the append queue's normal acknowledgment policy during storage faults. The
+caller publishes the returned envelopes and runs the corresponding callbacks.
+
+### Guarded appends from Rust
+
+`SessionStore::append_guarded(batch: GuardedAppend)` returns
+`Result<(Vec<Envelope>, Vec<BundleClaim>), StoreError>`. A batch holds an
+optional claim fence, a list of `(SessionId, EventSeq)` expectations, claim
+acquisitions, ordered `(SessionId, Event)` appends, claim releases, and
+`(SessionId, String, Vec<u8>)` blob rows. Claim acquisitions take a bundle,
+claim key, owner, optional TTL in milliseconds, and JSON metadata. The
+returned claims follow acquisition order and envelopes follow event order.
+
+```rust
+use hya_proto::Event;
+use hya_store::GuardedAppend;
+
+let (envelopes, _) = store.append_guarded(GuardedAppend {
+    fence: Some(claim),
+    expect: vec![(session, previous_seq)],
+    events: vec![(session, Event::SessionTitled {
+        session,
+        title: "Build log".into(),
+    })],
+    ..GuardedAppend::default()
+}).await?;
+```
+
+Native bundles continue to use the existing `HostSessionStore::append_batch`
+contract. The host publishes the returned envelopes after the store commits.

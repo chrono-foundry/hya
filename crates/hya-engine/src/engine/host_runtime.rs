@@ -24,7 +24,7 @@ use hya_runtime_abi::{
     ModelCallResponse, ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta,
     TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
 };
-use hya_store::{BundleClaim, SessionStore, StoreError};
+use hya_store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreError};
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -333,16 +333,10 @@ impl StoreHostAdapter {
         bundle: &str,
         kind: &str,
     ) -> Result<Vec<SessionId>, HostError> {
-        let mut tx = self
-            .store
-            .begin_transaction()
+        self.store
+            .find_sessions_with_extension_event(bundle, kind)
             .await
-            .map_err(map_store_err)?;
-        let sessions = SessionStore::find_sessions_with_extension_event(&mut tx, bundle, kind)
-            .await
-            .map_err(map_store_err)?;
-        tx.commit().await.map_err(map_store_err)?;
-        Ok(sessions)
+            .map_err(map_store_err)
     }
 
     /// Read recent project session and file changes.
@@ -390,52 +384,30 @@ impl StoreHostAdapter {
                 )));
             }
         }
-        let mut tx = self
+        let (envelopes, acquired) = self
             .store
-            .begin_transaction()
+            .append_guarded(GuardedAppend {
+                fence: fence.as_ref().map(crate::store_bridge::claim_to_bundle),
+                expect,
+                events,
+                acquire: acquire
+                    .into_iter()
+                    .map(|request| ClaimRequest {
+                        bundle: request.bundle,
+                        claim_key: request.resource_key,
+                        owner: request.owner_id,
+                        ttl_ms: (request.ttl_millis > 0).then_some(request.ttl_millis),
+                        metadata: request.metadata,
+                    })
+                    .collect(),
+                release: release.iter().map(lease_to_claim).collect(),
+                ..GuardedAppend::default()
+            })
             .await
             .map_err(map_store_err)?;
-        if let Some(claim) = &fence {
-            crate::store_bridge::fence_actor_claim(&mut tx, claim)
-                .await
-                .map_err(map_store_err)?;
-        }
-        hya_store::expect_last_seqs_in_transaction(&mut tx, &expect)
-            .await
-            .map_err(map_store_err)?;
-        let now = now_millis();
-        let mut acquired = Vec::with_capacity(acquire.len());
-        for request in acquire {
-            let row = SessionStore::acquire_bundle_claim_in_tx_at(
-                &mut tx,
-                &request.bundle,
-                &request.resource_key,
-                &request.owner_id,
-                (request.ttl_millis > 0).then_some(request.ttl_millis),
-                Some(&request.metadata),
-                now,
-            )
-            .await
-            .map_err(map_store_err)?;
-            acquired.push(claim_to_lease(row));
-        }
-        let mut envelopes = Vec::with_capacity(events.len());
-        for (session, event) in events {
-            envelopes.push(
-                hya_store::append_event_in_transaction(&mut tx, session, event)
-                    .await
-                    .map_err(map_store_err)?,
-            );
-        }
-        for lease in &release {
-            SessionStore::release_bundle_claim_in_tx_at(&mut tx, &lease_to_claim(lease), now)
-                .await
-                .map_err(map_store_err)?;
-        }
-        tx.commit().await.map_err(map_store_err)?;
         Ok(AppendedBatch {
             envelopes,
-            acquired,
+            acquired: acquired.into_iter().map(claim_to_lease).collect(),
         })
     }
 

@@ -13,6 +13,7 @@ pub mod bench;
 mod bundle_claim;
 mod bundle_state;
 mod connect;
+mod durable_write;
 /// Typed store errors for the session store.
 pub mod error;
 mod file_blob;
@@ -44,6 +45,7 @@ use runtime_owner::RuntimeOwnerState;
 
 pub use bundle_claim::BundleClaim;
 pub use bundle_state::BundleStateEntry;
+pub use durable_write::{ClaimRequest, GuardedAppend};
 pub use error::StoreError;
 pub use file_blob::FileBlob;
 pub use handoff::PendingResume;
@@ -240,16 +242,7 @@ impl SessionStore {
         &self,
         batch: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
-        if let Some(queue) = &self.write_queue {
-            return queue.submit(Vec::new(), batch).await;
-        }
-        let mut tx = self.begin_transaction().await?;
-        let mut envelopes = Vec::with_capacity(batch.len());
-        for (session, event) in batch {
-            envelopes.push(append_event_in_transaction(&mut tx, session, event).await?);
-        }
-        tx.commit().await?;
-        Ok(envelopes)
+        self.append_batch_with_blobs(Vec::new(), batch).await
     }
 
     /// Load all envelopes for a session in sequence order (payload JSON decoded to `Event`).
@@ -674,27 +667,36 @@ impl SessionStore {
     /// Find distinct session ids whose event log contains an [`Event::Extension`]
     /// matching `(bundle, kind)`.
     pub async fn find_sessions_with_extension_event(
-        tx: &mut StoreTransaction<'_>,
+        &self,
         bundle: &str,
         kind: &str,
     ) -> Result<Vec<SessionId>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT DISTINCT session_id FROM event_log \
-             WHERE json_extract(payload, '$.type') = 'extension' \
-               AND json_extract(payload, '$.bundle') = ? \
-               AND json_extract(payload, '$.kind') = ? \
-             ORDER BY session_id",
-        )
-        .bind(bundle)
-        .bind(kind)
-        .fetch_all(&mut **tx)
-        .await?;
-        rows.into_iter()
-            .map(|row| {
-                let key: Vec<u8> = row.try_get("session_id")?;
-                decode_session_key(&key)
-            })
-            .collect()
+        let require_durable_view = || match self.health() {
+            StoreHealth::Healthy => Ok(()),
+            StoreHealth::Degraded { reason } => Err(StoreError::StoreDegraded { reason }),
+        };
+        require_durable_view()?;
+        self.run_read_bounded("find_sessions_with_extension", async |conn| {
+            let rows = sqlx::query(
+                "SELECT DISTINCT session_id FROM event_log \
+                 WHERE json_extract(payload, '$.type') = 'extension' \
+                   AND json_extract(payload, '$.bundle') = ? \
+                   AND json_extract(payload, '$.kind') = ? \
+                 ORDER BY session_id",
+            )
+            .bind(bundle)
+            .bind(kind)
+            .fetch_all(&mut *conn)
+            .await?;
+            require_durable_view()?;
+            rows.into_iter()
+                .map(|row| {
+                    let key: Vec<u8> = row.try_get("session_id")?;
+                    decode_session_key(&key)
+                })
+                .collect()
+        })
+        .await
     }
 
     async fn load_prepared_projection(
@@ -929,33 +931,33 @@ impl SessionStore {
             let signature = self.projections.reducers().signature();
             match projection.encode_snapshot_with(&signature) {
                 Ok(payload) => {
-                    if let Some(mut wconn) = self.writer_pool.try_acquire()
-                        && !self
-                            .write_queue
-                            .as_ref()
-                            .is_some_and(write_queue::WriteQueue::wal_needs_truncate)
-                    {
-                        // Best effort: a busy writer or failed write only means a later read folds more.
-                        let persist_res = self
-                            .run_bounded(
+                    let persist_res = if let Some(queue) = &self.write_queue {
+                        if queue.wal_needs_truncate() {
+                            Ok(())
+                        } else {
+                            self.run_bounded(
                                 "persist_snapshot",
                                 true,
-                                projection_cache::persist_snapshot(
-                                    &mut wconn, session, last_seq, payload,
-                                ),
+                                queue.persist_snapshot(session, last_seq, payload),
                             )
-                            .await;
-                        match persist_res {
-                            Ok(()) => {
+                            .await
+                        }
+                    } else {
+                        async {
+                            let mut conn = self.writer_pool.acquire().await?;
+                            if projection_cache::persist_snapshot(
+                                &mut conn, session, last_seq, &payload,
+                            )
+                            .await?
+                            {
                                 self.projections.mark_persisted(session, last_seq);
                             }
-                            Err(error) => {
-                                tracing::debug!(
-                                    %session,
-                                    "projection snapshot not persisted: {error}"
-                                );
-                            }
+                            Ok(())
                         }
+                        .await
+                    };
+                    if let Err(error) = persist_res {
+                        tracing::debug!(%session, "projection snapshot not persisted: {error}");
                     }
                 }
                 Err(error) => {
@@ -1331,11 +1333,18 @@ pub async fn expect_last_seqs_in_transaction(
     tx: &mut StoreTransaction<'_>,
     expect: &[(SessionId, EventSeq)],
 ) -> Result<(), StoreError> {
+    expect_last_seqs_on(tx, expect).await
+}
+
+async fn expect_last_seqs_on(
+    conn: &mut sqlx::SqliteConnection,
+    expect: &[(SessionId, EventSeq)],
+) -> Result<(), StoreError> {
     for (session, expected) in expect {
         let actual: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE session_id = ?")
                 .bind(session.storage_key())
-                .fetch_one(&mut **tx.inner_mut())
+                .fetch_one(&mut *conn)
                 .await?;
         let actual = u64::try_from(actual).unwrap_or_default();
         if actual != expected.0 {

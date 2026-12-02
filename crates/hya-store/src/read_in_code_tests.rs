@@ -660,62 +660,12 @@ async fn read_in_code_degraded_memory() {
     }
 }
 
-tokio::task_local! {
-    static WRITER_CLASS: usize;
-}
-// All six classes share the same physical connection. End transaction
-// spans on its SQLite worker, before SQLx can return the lease to the pool.
-#[derive(Default)]
-struct WriterSpans {
-    pending: Option<(usize, Instant)>,
-    spans: Vec<(usize, Instant, Instant)>,
-    waits: [f64; 6],
-}
-
-static WRITER_SPANS: Mutex<Option<WriterSpans>> = Mutex::new(None);
-
-fn record_acquired(class: usize, wait_start: Instant) {
-    if let Some(spans) = WRITER_SPANS.lock().unwrap().as_mut() {
-        let now = Instant::now();
-        spans.waits[class] += (now - wait_start).as_secs_f64();
-        assert!(spans.pending.replace((class, now)).is_none());
-    }
-}
-
-pub(super) fn record_raw_acquired(wait_start: Instant) {
-    let _ = WRITER_CLASS.try_with(|&class| record_acquired(class + 3, wait_start));
-}
-
-pub(super) fn record_queued_acquired(wait_start: Instant, blob: bool) {
-    record_acquired(usize::from(blob), wait_start);
-}
-
-unsafe extern "C" fn end_writer_span(
-    _: u32,
-    _: *mut std::ffi::c_void,
-    statement: *mut std::ffi::c_void,
-    _: *mut std::ffi::c_void,
-) -> i32 {
-    use libsqlite3_sys as sqlite;
-    let end = Instant::now();
-    // SQLite owns the statement and its SQL for the duration of this callback.
-    let sql = unsafe { std::ffi::CStr::from_ptr(sqlite::sqlite3_sql(statement.cast())) };
-    if sql.to_bytes() == b"COMMIT"
-        && let Ok(mut guard) = WRITER_SPANS.lock()
-        && let Some(spans) = guard.as_mut()
-        && let Some((class, start)) = spans.pending.take()
-    {
-        spans.spans.push((class, start, end));
-    }
-    0
-}
-
 #[tokio::test]
 #[ignore = "serial release baseline"]
 async fn read_in_code_writer_fanout() {
-    use crate::{SessionStore, append_event_in_transaction, projection_cache::persist_snapshot};
+    use crate::{ClaimRequest, GuardedAppend};
     for sample in 0..SAMPLES {
-        for concurrency in [1, 8, 32] {
+        for concurrency in [1, 8, 32, 1000] {
             for mixed in [false, true] {
                 let (_db, store) = Db::open().await;
                 let mut sessions = Vec::new();
@@ -756,21 +706,7 @@ async fn read_in_code_writer_fanout() {
                     let snapshot = projection.encode_snapshot_with(&signature).unwrap();
                     sessions.push((session, results, claim, projection.last_seq, snapshot));
                 }
-                COMMITS.set(Some(Vec::with_capacity(concurrency * 80)));
-                {
-                    let mut conn = store.writer_pool.acquire().await.unwrap();
-                    let mut handle = conn.lock_handle().await.unwrap();
-                    // The callback uses a static collector and borrows only live SQLite statements.
-                    unsafe {
-                        libsqlite3_sys::sqlite3_trace_v2(
-                            handle.as_raw_handle().as_ptr(),
-                            libsqlite3_sys::SQLITE_TRACE_PROFILE as u32,
-                            Some(end_writer_span),
-                            std::ptr::null_mut(),
-                        );
-                    }
-                }
-                *WRITER_SPANS.lock().unwrap() = Some(WriterSpans::default());
+                let before = store.write_queue_metrics().unwrap();
                 let t = Instant::now();
                 let store_ref = &store;
                 let results = futures::future::join_all(sessions.into_iter().map(
@@ -778,70 +714,115 @@ async fn read_in_code_writer_fanout() {
                         let store = store_ref;
                         let bytes = [0; 4096];
                         let mut latency = Vec::new();
+                        let child = SessionId::new();
+                        let mut batch_claim = None;
                         for (round, event) in results[..64].iter().enumerate() {
                             let start = Instant::now();
-                            store.append_event(session, event).await.unwrap();
+                            let (appended, _) = store.append_event(session, event).await.unwrap();
                             latency.push(start.elapsed().as_secs_f64() * 1e3);
+                            if mixed && matches!(round, 0 | 32) {
+                                // Model a child placement and its later release. Both touch the
+                                // parent log and the child log with the same writer reservation.
+                                let parent_event = Event::Extension {
+                                    session,
+                                    bundle: "bench".into(),
+                                    kind: "placement".into(),
+                                    payload: serde_json::json!({"child": child}),
+                                };
+                                let (child_event, acquire) = if round == 0 {
+                                    (
+                                        Event::SessionCreated {
+                                            session: child,
+                                            parent: Some(session),
+                                            agent: "build".into(),
+                                            model: "fake".into(),
+                                            workdir: ".".into(),
+                                            project: None,
+                                            kind: SessionKind::Project,
+                                        },
+                                        vec![ClaimRequest {
+                                            bundle: "bench/placement".into(),
+                                            claim_key: child.to_string(),
+                                            owner: "writer".into(),
+                                            ttl_ms: None,
+                                            metadata: serde_json::Value::Null,
+                                        }],
+                                    )
+                                } else {
+                                    (
+                                        Event::Extension {
+                                            session: child,
+                                            bundle: "bench".into(),
+                                            kind: "finished".into(),
+                                            payload: serde_json::Value::Null,
+                                        },
+                                        Vec::new(),
+                                    )
+                                };
+                                let (_, acquired) = store
+                                    .append_guarded(GuardedAppend {
+                                        fence: Some(claim.clone()),
+                                        expect: vec![(session, appended)],
+                                        events: vec![(session, parent_event), (child, child_event)],
+                                        acquire,
+                                        release: batch_claim.take().into_iter().collect(),
+                                        ..GuardedAppend::default()
+                                    })
+                                    .await
+                                    .unwrap();
+                                batch_claim = acquired.into_iter().next();
+                                let version = u64::from(round != 0);
+                                let entry = store
+                                    .put_scoped_bundle_state(
+                                        "bench",
+                                        "placement",
+                                        &session.to_string(),
+                                        b"value",
+                                        Some(version),
+                                    )
+                                    .await
+                                    .unwrap();
+                                assert_eq!(entry.version, version + 1);
+                                if round == 32 {
+                                    store.renew_bundle_claim(&claim, None, None).await.unwrap();
+                                }
+                            }
                             if mixed && round % 8 == 0 {
-                                // Same barrier, claim fence and append as commit_fenced.
-                                WRITER_CLASS
-                                    .scope(0, async {
-                                        let mut tx = store.begin_transaction().await.unwrap();
-                                        SessionStore::fence_bundle_claim_in_tx_at(
-                                            &mut tx,
-                                            &claim,
-                                            now_millis(),
-                                        )
-                                        .await
-                                        .unwrap();
-                                        append_event_in_transaction(
-                                            &mut tx,
-                                            session,
-                                            results[64 + round / 8].clone(),
-                                        )
-                                        .await
-                                        .unwrap();
-                                        tx.commit().await.unwrap();
-                                    })
-                                    .await;
-                                WRITER_CLASS
-                                    .scope(1, async {
-                                        assert!(
-                                            store
-                                                .compare_and_set_bundle_state(
-                                                    "bench",
-                                                    &format!("{session}/{round}"),
-                                                    None,
-                                                    Some(b"value")
-                                                )
-                                                .await
-                                                .unwrap()
-                                        );
-                                    })
-                                    .await;
-                                WRITER_CLASS
-                                    .scope(2, async {
-                                        store.renew_bundle_claim(&claim, None, None).await.unwrap();
-                                    })
-                                    .await;
                                 store
-                                    .put_file_blob(session, &format!("{round:064x}"), &bytes)
+                                    .append_guarded(GuardedAppend {
+                                        fence: Some(claim.clone()),
+                                        events: vec![(session, results[64 + round / 8].clone())],
+                                        blobs: vec![(
+                                            session,
+                                            format!("{round:064x}"),
+                                            bytes.to_vec(),
+                                        )],
+                                        ..GuardedAppend::default()
+                                    })
                                     .await
                                     .unwrap();
                             }
                             if mixed && round == 32 {
-                                let wait = Instant::now();
-                                let mut conn = store.writer_pool.acquire().await.unwrap();
-                                let start = Instant::now();
-                                persist_snapshot(&mut conn, session, seq, snapshot.clone())
+                                store
+                                    .write_queue
+                                    .as_ref()
+                                    .unwrap()
+                                    .submit_durable(
+                                        DurableWrite::Snapshot {
+                                            session,
+                                            seq,
+                                            payload: snapshot.clone(),
+                                        },
+                                        snapshot.len(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    )
                                     .await
                                     .unwrap();
-                                let end = Instant::now();
-                                let mut guard = WRITER_SPANS.lock().unwrap();
-                                let spans = guard.as_mut().unwrap();
-                                spans.waits[2] += (start - wait).as_secs_f64();
-                                spans.spans.push((2, start, end));
                             }
+                        }
+                        if mixed {
+                            store.release_bundle_claim(&claim).await.unwrap();
                         }
                         latency
                     },
@@ -851,39 +832,51 @@ async fn read_in_code_writer_fanout() {
                 let mut latencies = Vec::new();
                 latencies.extend(results.into_iter().flatten());
                 latencies.sort_by(f64::total_cmp);
-                let rows = COMMITS.take().unwrap();
-                assert_eq!(rows.len(), concurrency * (64 + if mixed { 8 } else { 0 }));
+                let after = store.write_queue_metrics().unwrap();
+                let writer = after.writer_time - before.writer_time;
+                let auxiliary = after.auxiliary_time - before.auxiliary_time;
+                let raw = after.raw_tx_requests - before.raw_tx_requests;
+                assert_eq!(raw, 0);
+                assert_eq!(after.raw_tx_wait - before.raw_tx_wait, Duration::ZERO);
+                assert_eq!(
+                    after.durable_ops - before.durable_ops,
+                    if mixed { concurrency as u64 * 15 } else { 0 }
+                );
+                assert_eq!(
+                    after.snapshot_upserts - before.snapshot_upserts,
+                    if mixed { concurrency as u64 } else { 0 }
+                );
                 assert!(matches!(store.health(), StoreHealth::Healthy));
-                let mut spans = WRITER_SPANS.lock().unwrap().take().unwrap();
-                assert!(spans.pending.is_none());
-                spans.spans.sort_by_key(|&(_, start, _)| start);
-                assert!(spans.spans.windows(2).all(|pair| pair[0].2 <= pair[1].1));
-                let mut held = [0.; 6];
-                let mut counts = [0; 6];
-                for (class, start, end) in spans.spans {
-                    held[class] += (end - start).as_secs_f64() * 1e3;
-                    counts[class] += 1;
-                }
-                let expected = if mixed {
-                    [64, 8, 1, 8, 8, 8]
-                } else {
-                    [64, 0, 0, 0, 0, 0]
-                };
-                assert_eq!(counts, expected.map(|count| count * concurrency));
-                let [append, blob, snapshot, fence, state, claim] = held;
-                let [
-                    append_wait,
-                    blob_wait,
-                    snapshot_wait,
-                    fence_wait,
-                    state_wait,
-                    claim_wait,
-                ] = spans.waits.map(|seconds| seconds * 1e3);
+                let breakdown = [
+                    ("fence", after.fence_time - before.fence_time),
+                    (
+                        "append_batch",
+                        after.batch_guard_time - before.batch_guard_time,
+                    ),
+                    ("blob", after.guarded_blob_time - before.guarded_blob_time),
+                    ("snapshot", after.snapshot_time - before.snapshot_time),
+                    ("cas", after.bundle_state_time - before.bundle_state_time),
+                    ("claim", after.bundle_claim_time - before.bundle_claim_time),
+                ];
+                assert_eq!(
+                    breakdown.iter().map(|(_, time)| *time).sum::<Duration>(),
+                    auxiliary
+                );
+                let detail = breakdown
+                    .iter()
+                    .map(|(name, time)| format!("{name}_ms={:.6}", time.as_secs_f64() * 1e3))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 println!(
-                    "fanout sample={sample} sessions={concurrency} mixed={mixed} append_per_s={:.3} append_p50_ms={:.6} append_p99_ms={:.6} append_writer_ms={append:.6} blob_writer_ms={blob:.6} snapshot_writer_ms={snapshot:.6} fence_wait_ms={fence_wait:.6} fence_hold_ms={fence:.6} state_wait_ms={state_wait:.6} state_hold_ms={state:.6} claim_wait_ms={claim_wait:.6} claim_hold_ms={claim:.6} append_wait_ms={append_wait:.6} blob_wait_ms={blob_wait:.6} snapshot_wait_ms={snapshot_wait:.6}",
+                    "fanout sample={sample} sessions={concurrency} mixed={mixed} append_per_s={:.3} append_p50_ms={:.6} append_p99_ms={:.6} groups={} raw_barriers={raw} writer_ms={:.6} auxiliary_ms={:.6} auxiliary_pct={:.4} guarded_total_ms={:.6} {detail}",
                     latencies.len() as f64 / wall,
                     percentile(&latencies, 0.5),
                     percentile(&latencies, 0.99),
+                    after.writer_groups - before.writer_groups,
+                    writer.as_secs_f64() * 1e3,
+                    auxiliary.as_secs_f64() * 1e3,
+                    100.0 * auxiliary.as_secs_f64() / writer.as_secs_f64(),
+                    (after.guarded_time - before.guarded_time).as_secs_f64() * 1e3,
                 );
                 store.writer_pool.close().await;
             }

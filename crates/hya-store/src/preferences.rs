@@ -3,7 +3,8 @@
 use hya_proto::{AgentName, OwnerRunId};
 use sqlx::Row;
 
-use crate::{SessionStore, StoreError, StoreTransaction};
+use crate::durable_write::MutationKind;
+use crate::{SessionStore, StoreError};
 
 const MAX_AGENT_ID_LENGTH: usize = 1_024;
 const MAX_PROVIDER_ID_LENGTH: usize = 1_024;
@@ -59,8 +60,14 @@ impl SessionStore {
         updated_at: i64,
     ) -> Result<(), StoreError> {
         validate_agent_effort_preference(agent_id, effort)?;
-        let mut tx = self.begin_preference_write(owner).await?;
-        sqlx::query(
+        self.mutate_owned(
+            owner,
+            MutationKind::Other,
+            agent_id.len() + effort.len(),
+            (agent_id.to_owned(), effort.to_owned()),
+            move |(agent_id, effort), conn| {
+                Box::pin(async move {
+                    sqlx::query(
             "INSERT INTO agent_effort_preference (agent_id, effort, updated_at) VALUES (?, ?, ?)
              ON CONFLICT(agent_id) DO UPDATE SET
                 effort = excluded.effort, updated_at = excluded.updated_at",
@@ -68,10 +75,13 @@ impl SessionStore {
         .bind(agent_id)
         .bind(effort)
         .bind(updated_at)
-        .execute(&mut *tx)
+        .execute(conn)
         .await?;
-        tx.commit().await?;
-        Ok(())
+                    Ok(())
+                })
+            },
+        )
+        .await
     }
 
     /// Clear a preference; absent rows are intentionally idempotent.
@@ -81,13 +91,22 @@ impl SessionStore {
         agent_id: &str,
     ) -> Result<(), StoreError> {
         validate_non_empty_trimmed(agent_id, "agent_id", MAX_AGENT_ID_LENGTH)?;
-        let mut tx = self.begin_preference_write(owner).await?;
-        sqlx::query("DELETE FROM agent_effort_preference WHERE agent_id = ?")
-            .bind(agent_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        self.mutate_owned(
+            owner,
+            MutationKind::Other,
+            agent_id.len(),
+            agent_id.to_owned(),
+            move |agent_id, conn| {
+                Box::pin(async move {
+                    sqlx::query("DELETE FROM agent_effort_preference WHERE agent_id = ?")
+                        .bind(agent_id)
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await
     }
 }
 
@@ -143,21 +162,30 @@ impl SessionStore {
         entry: &AgentModelPreference,
     ) -> Result<(), StoreError> {
         validate_agent_model_preference(entry)?;
-        let mut tx = self.begin_preference_write(owner).await?;
-        sqlx::query(
-            "INSERT INTO agent_model_preference (agent_id, provider_id, model_id) \
+        self.mutate_owned(
+            owner,
+            MutationKind::Other,
+            entry.agent.as_str().len() + entry.provider_id.len() + entry.model_id.len(),
+            entry.clone(),
+            move |entry, conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO agent_model_preference (agent_id, provider_id, model_id) \
              VALUES (?, ?, ?) \
              ON CONFLICT(agent_id) DO UPDATE SET \
                  provider_id = excluded.provider_id, \
                  model_id = excluded.model_id",
+                    )
+                    .bind(entry.agent.as_str())
+                    .bind(&entry.provider_id)
+                    .bind(&entry.model_id)
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            },
         )
-        .bind(entry.agent.as_str())
-        .bind(&entry.provider_id)
-        .bind(&entry.model_id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await
     }
 
     /// Remove one Agent's durable model preference under the runtime-owner fence.
@@ -176,13 +204,22 @@ impl SessionStore {
         agent: &AgentName,
     ) -> Result<(), StoreError> {
         validate_non_empty_trimmed(agent.as_str(), "agent_id", MAX_AGENT_ID_LENGTH)?;
-        let mut tx = self.begin_preference_write(owner).await?;
-        sqlx::query("DELETE FROM agent_model_preference WHERE agent_id = ?")
-            .bind(agent.as_str())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        self.mutate_owned(
+            owner,
+            MutationKind::Other,
+            agent.as_str().len(),
+            agent.clone(),
+            move |agent, conn| {
+                Box::pin(async move {
+                    sqlx::query("DELETE FROM agent_model_preference WHERE agent_id = ?")
+                        .bind(agent.as_str())
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await
     }
 }
 
@@ -242,21 +279,34 @@ impl SessionStore {
         updated_at: i64,
     ) -> Result<(), StoreError> {
         validate_model_effort_preference(provider_id, model_id, effort)?;
-        let mut tx = self.begin_preference_write(owner).await?;
-        sqlx::query(
-            "INSERT INTO model_effort_preference
+        self.mutate_owned(
+            owner,
+            MutationKind::Other,
+            provider_id.len() + model_id.len() + effort.len(),
+            (
+                provider_id.to_owned(),
+                model_id.to_owned(),
+                effort.to_owned(),
+            ),
+            move |(provider_id, model_id, effort), conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO model_effort_preference
                 (provider_id, model_id, effort, updated_at) VALUES (?, ?, ?, ?)
              ON CONFLICT(provider_id, model_id) DO UPDATE SET
                 effort = excluded.effort, updated_at = excluded.updated_at",
+                    )
+                    .bind(provider_id)
+                    .bind(model_id)
+                    .bind(effort)
+                    .bind(updated_at)
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            },
         )
-        .bind(provider_id)
-        .bind(model_id)
-        .bind(effort)
-        .bind(updated_at)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await
     }
 
     /// Clear a preference; absent rows are intentionally idempotent.
@@ -267,26 +317,14 @@ impl SessionStore {
         model_id: &str,
     ) -> Result<(), StoreError> {
         validate_model_key(provider_id, model_id)?;
-        let mut tx = self.begin_preference_write(owner).await?;
+        self.mutate_owned(owner, MutationKind::Other, provider_id.len() + model_id.len(), (provider_id.to_owned(), model_id.to_owned()), move |(provider_id, model_id), conn| Box::pin(async move {
         sqlx::query("DELETE FROM model_effort_preference WHERE provider_id = ? AND model_id = ?")
             .bind(provider_id)
             .bind(model_id)
-            .execute(&mut *tx)
+            .execute(conn)
             .await?;
-        tx.commit().await?;
         Ok(())
-    }
-}
-
-impl SessionStore {
-    async fn begin_preference_write(
-        &self,
-        owner: OwnerRunId,
-    ) -> Result<StoreTransaction<'_>, StoreError> {
-        self.require_runtime_owner(owner)?;
-        let tx = self.begin_transaction().await?;
-        self.require_runtime_owner(owner)?;
-        Ok(tx)
+        })).await
     }
 }
 
