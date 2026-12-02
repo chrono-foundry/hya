@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use hya_provider::{
-    AuthPresence, AuthRefresher, BearerResolver, HttpProvider, ModelCatalogSource, Protocol,
-    ProviderAuthFlow, ProviderAuthState, ProviderKinds, ReasoningEffort, RouteCredential,
+    AuthPresence, HttpProvider, ModelCatalogSource, Protocol, ProviderAuthFlow, ProviderAuthState,
+    ProviderKinds, ReasoningEffort, RouteCredential,
 };
 use serde::Deserialize;
 
@@ -402,6 +402,7 @@ pub(crate) struct ParsedProvider {
 /// Implements a manual [`std::fmt::Debug`] that redacts secret token material.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ProviderCredential {
+    pub(super) saved: bool,
     /// Hya-owned bearer or API-key material, when configured.
     pub(super) token: Option<String>,
     /// Account id stored with an OAuth credential (ChatGPT Codex), if known.
@@ -449,6 +450,7 @@ pub(super) fn resolve_provider_credential(
         let token = cred.access_token().trim();
         let oauth = cred.oauth();
         return Ok(ProviderCredential {
+            saved: true,
             token: (!token.is_empty()).then(|| token.to_string()),
             account_id: oauth.and_then(|o| o.account_id.clone()),
             oauth_type: oauth
@@ -456,6 +458,15 @@ pub(super) fn resolve_provider_credential(
                 .map(|oauth| oauth.oauth_type.clone()),
         });
     }
+    Ok(ProviderCredential {
+        saved: false,
+        token: configured_token(provider)?,
+        account_id: None,
+        oauth_type: None,
+    })
+}
+
+fn configured_token(provider: &ParsedProvider) -> anyhow::Result<Option<String>> {
     let token = match provider.api_key.as_deref() {
         Some(raw) => {
             let resolved = resolve_secret(raw)?;
@@ -471,11 +482,7 @@ pub(super) fn resolve_provider_credential(
                 .filter(|key| !key.trim().is_empty())
         })
     });
-    Ok(ProviderCredential {
-        token,
-        account_id: None,
-        oauth_type: None,
-    })
+    Ok(token)
 }
 
 #[cfg(test)]
@@ -488,6 +495,7 @@ pub(super) fn resolve_provider_credential_with(
         .map(str::trim)
         .filter(|t| !t.is_empty())?;
     Some(ProviderCredential {
+        saved: login_token.is_some(),
         token: Some(token.to_string()),
         account_id: None,
         oauth_type: None,
@@ -794,8 +802,6 @@ pub(super) fn kind_protocol(
 pub(super) struct ProviderSupport {
     /// Protocol of the provider's own `kind`.
     pub(super) protocol: Arc<dyn Protocol>,
-    /// Flow that refreshes the provider's saved OAuth credential.
-    pub(super) auth_flow: Option<Arc<dyn ProviderAuthFlow>>,
 }
 
 /// One model override skipped because no enabled bundle provides its `kind`.
@@ -828,20 +834,16 @@ pub(super) fn provider_support(
     let protocol = kinds.protocol(&provider.kind).cloned().ok_or_else(|| {
         missing_kind_reason(&format!("provider {}", provider.id), &provider.kind, kinds)
     })?;
-    let auth_flow = match &credential.oauth_type {
-        Some(oauth_type) => Some(kinds.auth_flow(oauth_type).cloned().ok_or_else(|| {
-            format!(
-                "provider {}: OAuth type `{oauth_type}` of its saved credential is not provided by any enabled bundle{}",
-                provider.id,
-                unavailable_bundles(kinds)
-            )
-        })?),
-        None => None,
-    };
-    Ok(ProviderSupport {
-        protocol,
-        auth_flow,
-    })
+    if let Some(oauth_type) = &credential.oauth_type
+        && kinds.auth_flow(oauth_type).is_none()
+    {
+        return Err(format!(
+            "provider {}: OAuth type `{oauth_type}` of its saved credential is not provided by any enabled bundle{}",
+            provider.id,
+            unavailable_bundles(kinds)
+        ));
+    }
+    Ok(ProviderSupport { protocol })
 }
 
 fn missing_kind_reason(owner: &str, label: &str, kinds: &ProviderKinds) -> String {
@@ -1191,7 +1193,7 @@ pub(super) fn route_for_models(
     provider: &ParsedProvider,
     credential: &ProviderCredential,
     protocol: Arc<dyn Protocol>,
-    auth_flow: Option<&Arc<dyn ProviderAuthFlow>>,
+    kinds: &ProviderKinds,
     models: &[EffectiveModel],
     session_headers: bool,
 ) -> anyhow::Result<HttpProvider> {
@@ -1247,39 +1249,133 @@ pub(super) fn route_for_models(
             .reasoning_declared
             .map(|declared| (model.id.clone(), declared))
     }));
-    if let Some(flow) = auth_flow {
-        let resolver_id = provider.id.clone();
-        let refresher_id = provider.id.clone();
-        let resolver_flow = Arc::clone(flow);
-        let refresher_flow = Arc::clone(flow);
-        let resolver: BearerResolver = Arc::new(move || {
-            let id = resolver_id.clone();
-            let flow = Arc::clone(&resolver_flow);
-            Box::pin(async move {
-                crate::oauth::ensure_access_token(&id, flow.as_ref())
-                    .await
-                    .map_err(map_oauth_error)
-            })
+    let auth = crate::auth::auth_dir()
+        .as_deref()
+        .map(crate::auth::cached_auth);
+    if let Some(auth) = auth {
+        let fallback = if credential.saved {
+            configured_token(provider)
+                .map(|key| key.map(|key| RouteCredential::new(key, None)))
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(credential.route_credential())
+        };
+        let flows = kinds
+            .oauth_types()
+            .filter_map(|kind| Some((kind.to_owned(), Arc::clone(kinds.auth_flow(kind)?))))
+            .collect();
+        let live = Arc::new(LiveAuth {
+            auth,
+            flows,
+            fallback,
+            id: provider.id.clone(),
+            own_protocol: session_headers,
+            protocol: route.kind().to_owned(),
         });
-        route = route.with_bearer_resolver(resolver);
-        let refresher: AuthRefresher = Arc::new(move |stale_token: hya_provider::SecretString| {
-            let id = refresher_id.clone();
-            let flow = Arc::clone(&refresher_flow);
-            Box::pin(async move {
-                use hya_provider::ExposeSecret as _;
-                crate::oauth::force_refresh_access_token(
-                    &id,
-                    stale_token.expose_secret(),
-                    flow.as_ref(),
-                )
-                .await
-                .map(|_fresh| ())
-                .map_err(map_oauth_error)
-            })
-        });
-        route = route.with_auth_refresher(refresher);
+        let resolve = Arc::clone(&live);
+        route = route
+            .with_credential_resolver(Arc::new(move || {
+                let live = Arc::clone(&resolve);
+                Box::pin(async move { live.resolve().await })
+            }))
+            .with_auth_refresher(Arc::new(move |stale| {
+                let live = Arc::clone(&live);
+                Box::pin(async move { live.refresh(stale).await })
+            }));
     }
     Ok(route)
+}
+
+struct LiveAuth {
+    auth: Arc<crate::auth::CachedAuth>,
+    flows: std::collections::HashMap<String, Arc<dyn ProviderAuthFlow>>,
+    fallback: Result<Option<RouteCredential>, String>,
+    id: String,
+    own_protocol: bool,
+    protocol: String,
+}
+
+impl LiveAuth {
+    fn flow(&self, oauth_type: &str) -> Result<&dyn ProviderAuthFlow, hya_provider::ProviderError> {
+        self.flows
+            .get(oauth_type)
+            .map(AsRef::as_ref)
+            .ok_or_else(|| hya_provider::ProviderError::AuthExpired {
+                provider: self.id.clone(),
+                hint: format!("OAuth type `{oauth_type}` is unavailable in this runtime"),
+            })
+    }
+
+    async fn resolve(
+        &self,
+    ) -> Result<(Option<RouteCredential>, bool), hya_provider::ProviderError> {
+        use crate::auth::AuthCredential;
+        use hya_provider::{ExposeSecret as _, ProviderError};
+        let saved = self
+            .auth
+            .credential(&self.id, false)
+            .map_err(|error| ProviderError::Http(error.to_string()))?;
+        match saved.as_deref().map(|saved| saved.credential()) {
+            None => self
+                .fallback
+                .clone()
+                .map(|credential| (credential, self.own_protocol))
+                .map_err(ProviderError::Http),
+            Some(AuthCredential::Api { token }) => Ok((
+                Some(RouteCredential::new(token.clone(), None)),
+                self.own_protocol,
+            )),
+            Some(AuthCredential::OAuth(oauth)) => {
+                let flow = self.flow(&oauth.oauth_type)?;
+                let token = crate::oauth::ensure_access_token_cached(&self.auth, &self.id, flow)
+                    .await
+                    .map_err(map_oauth_error)?;
+                let current = self
+                    .auth
+                    .credential(&self.id, false)
+                    .map_err(|error| ProviderError::Http(error.to_string()))?;
+                let current_oauth = current
+                    .as_deref()
+                    .and_then(|entry| entry.credential().oauth())
+                    .filter(|oauth| oauth.access_token == *token.expose_secret());
+                let session_headers = self.own_protocol
+                    || current_oauth.is_some_and(|oauth| oauth.oauth_type == self.protocol);
+                Ok((
+                    Some(RouteCredential {
+                        token,
+                        account_id: current_oauth.and_then(|oauth| oauth.account_id.clone()),
+                    }),
+                    session_headers,
+                ))
+            }
+        }
+    }
+
+    async fn refresh(
+        &self,
+        stale: hya_provider::SecretString,
+    ) -> Result<(), hya_provider::ProviderError> {
+        use hya_provider::{ExposeSecret as _, ProviderError};
+        let current = self
+            .auth
+            .credential(&self.id, true)
+            .map_err(|error| ProviderError::Http(error.to_string()))?;
+        if let Some(oauth) = current
+            .as_deref()
+            .and_then(|entry| entry.credential().oauth())
+            && oauth.access_token == *stale.expose_secret()
+        {
+            crate::oauth::force_refresh_access_token_cached(
+                &self.auth,
+                &self.id,
+                stale.expose_secret(),
+                self.flow(&oauth.oauth_type)?,
+            )
+            .await
+            .map_err(map_oauth_error)?;
+        }
+        Ok(())
+    }
 }
 
 /// Validate an `http(s)://host…` provider base URL without credentials.

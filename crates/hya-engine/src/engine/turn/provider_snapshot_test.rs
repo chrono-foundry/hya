@@ -82,7 +82,7 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
     };
     let (stream, _) = engine
         .stream_with_model_fallback(
-            &engine.provider_router(),
+            &mut super::TurnRoutes::new(engine.provider_router()),
             &request,
             SessionId::new(),
             MessageId::new(),
@@ -100,4 +100,30 @@ async fn publish_during_preflight_uses_checked_router() -> Result<(), Box<dyn st
     );
     assert!(replacement.requests().is_empty());
     Ok(())
+}
+
+#[test]
+fn turn_reuses_route_metadata_until_provider_publication_changes() {
+    use super::TurnRoutes;
+
+    let model = ModelRef::new("fake/uncatalogued");
+    let original = ProviderRouter::new().with(Arc::new(FakeProvider::scripted(Vec::new())));
+    let resolved = original
+        .route(&model)
+        .expect("fake provider claims the model");
+    let empty = Arc::new(ProviderRouter::new());
+    let mut routes = TurnRoutes::new(empty.clone());
+    // The retained route must take precedence over a router lookup.
+    routes
+        .resolved
+        .insert(model.clone(), Some(resolved.clone()));
+    assert!(!routes.update(empty));
+    assert!(Arc::ptr_eq(
+        &routes.resolve(&model).expect("cached route"),
+        &resolved
+    ));
+    assert!(routes.update(Arc::new(ProviderRouter::new())));
+    assert!(routes.resolve(&model).is_none());
+    assert!(routes.update(Arc::new(original)));
+    assert!(routes.resolve(&model).is_some());
 }

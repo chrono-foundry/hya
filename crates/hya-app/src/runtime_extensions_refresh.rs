@@ -86,6 +86,23 @@ impl RuntimeExtensionsRefresh {
 
 #[async_trait::async_trait]
 impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
+    fn input_generation(&self) -> Option<u64> {
+        self.catalogs.input_generation()
+    }
+
+    fn invalidate_inputs(&self) {
+        self.catalogs.invalidate_inputs();
+    }
+
+    fn watch_scope(
+        &self,
+        runtime: &RuntimeRegistry,
+        scope: &hya_engine::CatalogScope,
+        workdir: &Path,
+    ) {
+        self.catalogs.watch_scope(runtime, scope, workdir);
+    }
+
     fn enforces_project_trust(&self) -> bool {
         true
     }

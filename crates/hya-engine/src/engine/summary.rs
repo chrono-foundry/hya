@@ -40,6 +40,7 @@ impl SessionEngine {
         let router = self.provider_router();
         let models = TurnModels {
             router: &router,
+            resolved: None,
             errors: &errors,
         };
         // The kernel's Rewrite keeps the newest turn's user message; anchored

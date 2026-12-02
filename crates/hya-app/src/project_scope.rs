@@ -27,11 +27,15 @@ use crate::project_bundles::{
 };
 use crate::project_plugins::{ProjectPluginSettings, ProjectPlugins};
 
+use crate::file_changes::{FileChanges, WatchPath};
+
 /// Refreshes installed bundles and independently retained Project sources.
 pub struct ProjectScopeRefresh {
     installed: Arc<InstalledBundleRefresh>,
     plugins: ProjectPluginSettings,
     permissions: Option<RuntimePermissions>,
+    changes: FileChanges,
+    watched_scopes: Mutex<HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>>,
     scopes: std::sync::Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
 }
 
@@ -47,6 +51,7 @@ struct ProjectSources {
     policy: Option<ScopedPermission>,
     attempted: Option<[u8; 32]>,
     bundle_inputs: Option<[u8; 32]>,
+    bundle_input_generation: Option<u64>,
     plugins: ProjectPlugins,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
@@ -168,6 +173,8 @@ impl ProjectScopeRefresh {
             installed,
             plugins: ProjectPluginSettings::default(),
             permissions: None,
+            changes: FileChanges::new(),
+            watched_scopes: Mutex::new(HashMap::new()),
             scopes: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -319,7 +326,12 @@ impl ProjectScopeRefresh {
             (_, error) => error,
         };
         let bundles_enabled = !self.installed.builtin_selection().is_bare();
-        let scan_bundles = explicit || state.bundle_inputs.is_none() || state.roots != roots;
+        let input_generation = self.changes.generation();
+        let scan_bundles = explicit
+            || state.bundle_inputs.is_none()
+            || state.roots != roots
+            || input_generation.is_none()
+            || state.bundle_input_generation != input_generation;
         let cached_bundles = if !bundles_enabled {
             Some([0; 32])
         } else if scan_bundles {
@@ -363,6 +375,7 @@ impl ProjectScopeRefresh {
         }
         let skill_roots_changed = state.skill_roots != skill_roots;
         state.bundle_inputs = Some(inputs.bundle_inputs);
+        state.bundle_input_generation = input_generation;
         if !explicit
             && !skill_roots_changed
             && state.attempted == Some(inputs.fingerprint)
@@ -861,9 +874,8 @@ fn bundle_input_digest(dir: &std::path::Path) -> Result<[u8; 32], CoreError> {
     Ok(digest.finalize().into())
 }
 
-/// Binding inputs: live plugin declarations and the last explicitly scanned
-/// bundle sources. Bundle bytes are read only on first use, root changes or
-/// explicit refresh.
+/// Binding inputs: live plugin declarations and bundle sources. Bundle bytes
+/// are scanned on first use, invalidation, root changes or explicit refresh.
 struct ScopeInputs {
     /// Digest of the base revision, the root list, and every tier's inputs;
     /// published as [`ScopeOverlay::fingerprint`].
@@ -953,6 +965,87 @@ fn invalid_permissions(error: anyhow::Error) -> CoreError {
 
 #[async_trait]
 impl RuntimeCatalogRefresh for ProjectScopeRefresh {
+    fn input_generation(&self) -> Option<u64> {
+        self.changes.generation()
+    }
+
+    fn invalidate_inputs(&self) {
+        self.changes.invalidate();
+    }
+
+    fn watch_scope(&self, runtime: &RuntimeRegistry, scope: &CatalogScope, workdir: &Path) {
+        let config = self.installed.config_file();
+        let registry = self.installed.registry_path();
+        let mut wal = registry.as_os_str().to_os_string();
+        wal.push("-wal");
+        let mut global = vec![
+            (config.to_owned(), WatchPath::File),
+            (config.with_file_name("profiles"), WatchPath::Tree),
+            (
+                crate::bundle_config::user_bundle_config_root(config),
+                WatchPath::Tree,
+            ),
+            (registry.to_owned(), WatchPath::File),
+            (PathBuf::from(wal), WatchPath::File),
+        ];
+        if let Ok(path) = path_for_config(config) {
+            global.push((path, WatchPath::File));
+        }
+        if let Some(permissions) = &self.permissions {
+            global.push((permissions.store.path().to_owned(), WatchPath::File));
+        }
+        let trusted = self
+            .permissions_snapshot()
+            .map(|snapshot| runtime_roots_trust(&snapshot, scope.roots()).trusted_all_roots)
+            .unwrap_or_default();
+        let skills = if hya_engine::catalog_scope::trusted_workdir(workdir, scope.roots(), &trusted)
+        {
+            hya_engine::skill_catalog::skill_dirs_for(workdir, &trusted)
+        } else if let Some(root) = trusted.first() {
+            hya_engine::skill_catalog::skill_dirs_for(root, &trusted)
+        } else {
+            hya_engine::skill_catalog::user_skill_dirs()
+        };
+        let mut paths: Vec<_> = skills
+            .into_iter()
+            .map(|path| (path, WatchPath::Tree))
+            .collect();
+        for root in scope
+            .project_roots()
+            .iter()
+            .filter(|root| trusted.contains(root))
+        {
+            paths.extend([
+                (root_bundles_dir(root), WatchPath::Tree),
+                (
+                    crate::plugins::root_plugins_dir(root),
+                    WatchPath::PluginTree,
+                ),
+                (root.join(".hya/config.toml"), WatchPath::File),
+                (root.join(".hya/config.local.toml"), WatchPath::File),
+            ]);
+        }
+        let live = runtime.scope_keys();
+        let key = scope.key();
+        let mut watched = self
+            .watched_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        watched.retain(|known, _| live.contains(known) || *known == key);
+        let existing = watched.entry(key).or_default();
+        existing.retain(|(path, _)| trusted.iter().any(|root| path.starts_with(root)));
+        for path in paths {
+            if !existing.contains(&path) {
+                existing.push(path);
+            }
+        }
+        self.changes.set_paths(
+            global
+                .into_iter()
+                .chain(watched.values().flatten().cloned()),
+        );
+    }
+
     fn enforces_project_trust(&self) -> bool {
         true
     }
@@ -962,7 +1055,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     }
 
     async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        self.installed.refresh_if_changed(runtime).await
+        self.installed.refresh_watched(runtime).await
     }
 
     async fn refresh_explicit(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {

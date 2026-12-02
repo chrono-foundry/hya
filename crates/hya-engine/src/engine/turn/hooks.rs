@@ -5,16 +5,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_proto::{ActorClaim, AgentName, MessageId, ModelRef, SessionId, ToolCallId, ToolName};
-use hya_provider::{CompletionRequest, EventStream, ProviderRouter};
+use hya_provider::{CompletionRequest, EventStream};
 use tokio_util::sync::CancellationToken;
 
-use super::SessionEngine;
 use super::route::{ExplicitTurnRoute, core_route_failure_class, provider_route_failure_class};
+use super::{SessionEngine, TurnRoutes};
 use crate::hooks::{HookPoint, NativeStreamPermit, NativeStreamPermitInput};
 use crate::{CoreError, kernel::Failure};
 
 pub(super) struct OpenRequest<'a> {
-    pub(super) router: &'a ProviderRouter,
+    pub(super) routes: &'a mut TurnRoutes,
     pub(super) request: &'a CompletionRequest,
     pub(super) session: SessionId,
     pub(super) message: MessageId,
@@ -32,7 +32,7 @@ pub(super) trait TurnHook: Send {
         Ok(())
     }
 
-    async fn open(&mut self, _input: &OpenRequest<'_>) -> Result<Option<Opened>, CoreError> {
+    async fn open(&mut self, _input: &mut OpenRequest<'_>) -> Result<Option<Opened>, CoreError> {
         Ok(None)
     }
 
@@ -187,11 +187,11 @@ struct Route<'a> {
 
 #[async_trait]
 impl TurnHook for Route<'_> {
-    async fn open(&mut self, input: &OpenRequest<'_>) -> Result<Option<Opened>, CoreError> {
+    async fn open(&mut self, input: &mut OpenRequest<'_>) -> Result<Option<Opened>, CoreError> {
         match self
             .engine
             .stream_with_explicit_route(
-                input.router,
+                input.routes,
                 input.request,
                 input.session,
                 input.message,

@@ -108,12 +108,12 @@ impl NativeHook for NoticesProbe {
     }
 }
 
-async fn engine(provider: FakeProvider, rules: PermissionRules) -> SessionEngine {
+async fn engine(provider: impl Into<Arc<FakeProvider>>, rules: PermissionRules) -> SessionEngine {
     let tools = hya_tool::ToolRegistry::default();
     tools.register(Arc::new(ProbeTool)).unwrap();
     SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
-        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        Arc::new(ProviderRouter::new().with(provider.into())),
         crate::test_support::runtime(tools),
         PermissionPlane::new(rules).0,
         EventBus::default(),
@@ -498,4 +498,93 @@ async fn a_replaced_withholding_result_drops_its_staged_events_and_the_rounds_no
         .collect();
     assert_eq!(staged, vec![json!(probe_call)], "{log:#?}");
     assert_eq!(*callbacks.lock().unwrap(), vec![true]);
+}
+
+#[derive(Default)]
+struct RefreshProbe {
+    generation: std::sync::atomic::AtomicU64,
+    binds: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl crate::RuntimeCatalogRefresh for RefreshProbe {
+    fn input_generation(&self) -> Option<u64> {
+        Some(self.generation.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn watch_scope(
+        &self,
+        _: &crate::RuntimeRegistry,
+        _: &crate::CatalogScope,
+        _: &std::path::Path,
+    ) {
+        self.binds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    async fn refresh_if_changed(
+        &self,
+        _: &crate::RuntimeRegistry,
+    ) -> Result<bool, crate::CoreError> {
+        Ok(false)
+    }
+}
+
+#[tokio::test]
+async fn unchanged_project_rounds_skip_scope_discovery_and_binding() {
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        calls(&[("probe", json!({}))]),
+        calls(&[("probe", json!({}))]),
+        calls(&[("probe", json!({}))]),
+        vec![FakeStep::Text("done".into())],
+    ]));
+    let refresh = Arc::new(RefreshProbe::default());
+    let engine = engine(provider.clone(), PermissionRules::default())
+        .await
+        .with_catalog_refresh(refresh.clone());
+    let workdir = std::env::current_dir()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let project = engine
+        .store()
+        .create_project("test", std::slice::from_ref(&workdir))
+        .await
+        .unwrap();
+    let agent = AgentSpec {
+        name: "build".into(),
+        model: "fake".into(),
+        workdir: workdir.clone().into(),
+        system_prompt: String::new(),
+        reasoning: None,
+    };
+    let session = engine
+        .create(CreateSession {
+            parent: None,
+            agent: agent.name.clone(),
+            model: agent.model.clone(),
+            workdir,
+            project: Some(project.id),
+            kind: SessionKind::Project,
+        })
+        .await
+        .unwrap();
+    engine
+        .admit_user_prompt(session, "go".into())
+        .await
+        .unwrap();
+    let before = refresh.binds.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        engine
+            .run_turn(session, &agent, CancellationToken::new())
+            .await
+            .unwrap(),
+        hya_proto::FinishReason::Stop,
+    );
+    assert_eq!(provider.requests().len(), 4);
+    assert_eq!(
+        refresh.binds.load(std::sync::atomic::Ordering::Relaxed) - before,
+        1,
+        "only activation should enter the bind path that queries Project roots and discovers sources",
+    );
 }

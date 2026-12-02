@@ -495,6 +495,10 @@ pub struct PermissionsStore {
 }
 
 impl PermissionsStore {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Open and validate the permissions file, using defaults when absent.
     pub fn open(path: PathBuf) -> anyhow::Result<Self> {
         Self::with_preset(path, None)

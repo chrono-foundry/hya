@@ -11,6 +11,8 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+notify = "8.2"
+arc-swap = "1.7"
 hya-bundle-trust = { workspace = true }
 hya-paths.workspace = true
 hya-bundle = { workspace = true }

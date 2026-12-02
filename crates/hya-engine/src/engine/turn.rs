@@ -1,6 +1,8 @@
 use hya_proto::{ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId};
+use hya_provider::router::ResolvedRoute;
 use hya_provider::{Capabilities, CompletionRequest, EventStream, ProviderError, ProviderRouter};
 use hya_tool::{Action, AgentDef, Mode, PermissionPlane, ResolvedTool, Rule};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +45,38 @@ use messages::{AttachmentData, attachment_blobs, filtered_tool_schemas};
 pub use route::{ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute};
 use route::{core_route_failure_class, provider_route_failure_class};
 
+struct TurnRoutes {
+    router: Arc<ProviderRouter>,
+    resolved: HashMap<ModelRef, Option<Arc<ResolvedRoute>>>,
+}
+
+impl TurnRoutes {
+    fn new(router: Arc<ProviderRouter>) -> Self {
+        Self {
+            router,
+            resolved: HashMap::new(),
+        }
+    }
+
+    fn update(&mut self, router: Arc<ProviderRouter>) -> bool {
+        if Arc::ptr_eq(&self.router, &router) {
+            return false;
+        }
+        self.router = router;
+        self.resolved.clear();
+        true
+    }
+
+    fn resolve(&mut self, model: &ModelRef) -> Option<Arc<ResolvedRoute>> {
+        if let Some(route) = self.resolved.get(model) {
+            return route.clone();
+        }
+        let route = self.router.route(model);
+        self.resolved.insert(model.clone(), route.clone());
+        route
+    }
+}
+
 struct TurnExecution<'a> {
     router: Arc<ProviderRouter>,
     ran_known_tool: Option<&'a mut bool>,
@@ -77,6 +111,7 @@ struct TurnExecution<'a> {
 
 /// What a Root activation retains so a round-boundary rebind can recompile.
 struct TurnRebindInputs<'a> {
+    catalog_input_generation: Option<(u64, u64)>,
     /// The uncomposed base spec. Prompt heat re-materializes from this so the
     /// agent_base, guidance, and skill layers are appended once, not stacked
     /// per round.
@@ -258,7 +293,7 @@ impl SessionEngine {
     /// candidate whose attempt opened the stream), for usage attribution.
     async fn stream_with_model_fallback(
         &self,
-        router: &ProviderRouter,
+        routes: &mut TurnRoutes,
         request: &CompletionRequest,
         session: SessionId,
         message: MessageId,
@@ -277,7 +312,7 @@ impl SessionEngine {
         for (index, candidate) in candidates.iter().enumerate() {
             tried.push(candidate.clone());
             match self
-                .stream_model_candidate(router, request, candidate, session, message)
+                .stream_model_candidate(routes, request, candidate, session, message)
                 .await
             {
                 Ok(stream) => return Ok((stream, candidate.clone())),
@@ -342,7 +377,7 @@ impl SessionEngine {
             );
             tried.push(model.clone());
             match self
-                .stream_model_candidate(router, request, &model, session, message)
+                .stream_model_candidate(routes, request, &model, session, message)
                 .await
             {
                 Ok(stream) => return Ok((stream, model)),
@@ -357,15 +392,13 @@ impl SessionEngine {
 
     fn check_request_context(
         &self,
-        router: &ProviderRouter,
+        route: &ResolvedRoute,
         request: &CompletionRequest,
     ) -> Result<(), ProviderError> {
-        let Some(capabilities) = router.capabilities(&request.model) else {
-            return Ok(()); // The router reports unknown models through its normal path.
-        };
+        let capabilities = route.capabilities();
         let accounting = self
             .token_accounting
-            .with_tool_images(router.sends_tool_images(&request.model));
+            .with_tool_images(route.sends_tool_images());
         let tokens = {
             let _timer =
                 hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::TOKEN_ESTIMATE);
@@ -373,7 +406,7 @@ impl SessionEngine {
                 &request.messages,
                 request.system.as_deref(),
                 &request.tools,
-                router.reasoning_replay_policy(&request.model),
+                route.reasoning_replay_policy(),
             )
         };
         let required = tokens.saturating_add(request.max_output_tokens.unwrap_or(0) as usize);
@@ -393,7 +426,7 @@ impl SessionEngine {
     /// reasoning variant.
     async fn stream_model_candidate(
         &self,
-        router: &ProviderRouter,
+        routes: &mut TurnRoutes,
         request: &CompletionRequest,
         model: &ModelRef,
         session: SessionId,
@@ -403,9 +436,13 @@ impl SessionEngine {
         let mut attempt = request.clone();
         attempt.model = model.clone();
         attempt.reasoning = messages::reasoning_for_model(&attempt.model, request.reasoning);
-        self.check_request_context(router, &attempt)?;
-        router.stream(attempt, session, message).await
+        let route = routes
+            .resolve(model)
+            .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
+        self.check_request_context(&route, &attempt)?;
+        route.stream(attempt, session, message).await
     }
+
     /// Open one explicitly routed stream, starting at admission's candidate.
     ///
     /// The route remains request-local. Only pre-stream retryable failures can
@@ -413,7 +450,7 @@ impl SessionEngine {
     /// Returns the stream with the selected candidate's index.
     async fn stream_with_explicit_route(
         &self,
-        router: &ProviderRouter,
+        routes: &mut TurnRoutes,
         request: &CompletionRequest,
         session: SessionId,
         message: MessageId,
@@ -428,8 +465,14 @@ impl SessionEngine {
             let mut attempt = request.clone();
             attempt.model = candidate.model.clone();
             attempt.reasoning = Some(candidate.reasoning);
-            self.check_request_context(router, &attempt)?;
-            match router.stream(attempt, session, message).await {
+            let result = match routes.resolve(&attempt.model) {
+                Some(resolved) => {
+                    self.check_request_context(&resolved, &attempt)?;
+                    resolved.stream(attempt, session, message).await
+                }
+                None => Err(ProviderError::UnknownModel(attempt.model.to_string())),
+            };
+            match result {
                 Ok(stream) => {
                     if pinned.is_none() {
                         route.selected(index, pending_failure);
@@ -776,6 +819,7 @@ impl SessionEngine {
         // Uncomposed base spec, captured before the prepared agent shadows it
         // below; round-boundary rebinds re-materialize from this.
         let base_agent = agent;
+        let catalog_input_generation = self.catalog_input_generation();
         let is_user_call = user_call.is_some();
         let user_agent_override = user_call
             .as_ref()
@@ -982,6 +1026,7 @@ impl SessionEngine {
                 explicit_route: explicit_route.as_ref(),
                 explicit_model: explicit_model.as_ref(),
                 rebind: apply_default_overlays.then_some(TurnRebindInputs {
+                    catalog_input_generation,
                     base_agent,
                     sidecar_tools: Arc::clone(&root_sidecar_tools),
                     sidecar_hooks,
@@ -1136,23 +1181,18 @@ impl SessionEngine {
         projection: &hya_proto::Projection,
         agent: &AgentSpec,
     ) -> ModelRef {
-        let session_model =
-            overlays.and_then(|binding| binding.session_agent_model(stable_id).cloned());
-        let configured_model =
-            overlays.and_then(|binding| binding.configured_agent_model(stable_id).cloned());
-        let authored_model = overlays.and_then(|binding| {
-            let definition = binding.agent_catalog().resolve(stable_id)?;
-            crate::category::resolve_configured_agent_model(
-                &definition.model_policy,
-                &self.model_categories,
-                &|candidate| router.resolve(candidate).is_some(),
-            )
-        });
         explicit_model
             .cloned()
-            .or(session_model)
-            .or(configured_model)
-            .or(authored_model)
+            .or_else(|| overlays?.session_agent_model(stable_id).cloned())
+            .or_else(|| overlays?.configured_agent_model(stable_id).cloned())
+            .or_else(|| {
+                let definition = overlays?.agent_catalog().resolve(stable_id)?;
+                crate::category::resolve_configured_agent_model(
+                    &definition.model_policy,
+                    &self.model_categories,
+                    &|candidate| router.resolve(candidate).is_some(),
+                )
+            })
             .or_else(|| projection.session.model.clone())
             .unwrap_or_else(|| agent.model.clone())
     }

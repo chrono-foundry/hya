@@ -8,7 +8,7 @@ use hya_proto::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, Message, MessageId, ModelRef,
     PartId, PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
 };
-use hya_provider::{CompletionRequest, EventStream, ProviderRetryClass, ProviderRouter};
+use hya_provider::{CompletionRequest, EventStream, ProviderRetryClass};
 use hya_tool::AgentDef;
 use hya_tool::rewrite::RewriteCtx;
 use tokio_util::sync::CancellationToken;
@@ -21,9 +21,9 @@ use super::super::{
 };
 use super::hooks::{self as turn_hooks, OpenRequest, TurnHook};
 use super::messages::{AttachmentData, projection_to_messages, prompt_digests, system_prompt};
-use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, model_window};
+use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, resolved_window};
 use super::tool_gate::{ToolState, TurnToolGate};
-use super::{RequestLineage, TurnExecution, TurnRebindInputs};
+use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::TurnBinding;
 use crate::error::CoreError;
 use crate::hooks::{
@@ -39,9 +39,9 @@ impl SessionEngine {
     /// then finish the assistant message, unless the turn was cancelled (the
     /// turn end closes it then).
     ///
-    /// Round-boundary dynamic rebinding (Root turns only): at the top of every
-    /// round after the first, a Root activation re-runs
-    /// `bind_session_runtime`. When the fresh binding carries a different
+    /// Round-boundary dynamic rebinding (Root turns only): after the first
+    /// round, a Root activation checks the input and publication generations
+    /// and rebinds when either changes. When the binding carries a different
     /// runtime generation, the round swaps in the fresh binding, a freshly
     /// compiled resource view (retaining the activation's sidecar tools), a
     /// refreshed agent roster, and a re-materialized agent prompt — so tools,
@@ -227,6 +227,7 @@ impl SessionEngine {
             &projection,
             agent,
         );
+        let projected_model = projection.session.model.clone();
         drop(projection);
         // Digests of the system prompt and tool list, recorded with the
         // binding at turn start and again whenever a round's differ.
@@ -301,8 +302,9 @@ impl SessionEngine {
             nested_engine: None,
             root_session_cache: None,
             rounds: 0,
-            router,
-            stable_id: String::new(),
+            routes: TurnRoutes::new(router),
+            stable_id: initial_stable_id,
+            projected_model,
             model,
             attachments: AttachmentData::new(),
             parent_session: None,
@@ -316,7 +318,11 @@ impl SessionEngine {
             total_tokens: None,
             effort_fallback,
         };
-        let finish = kernel::drive(&scope, &mut harness, cancel).await?;
+        let outcome = kernel::drive(&scope, &mut harness, cancel).await;
+        if harness.rebind.is_some() {
+            self.touch_catalog_scope(harness.binding.scope().key());
+        }
+        let finish = outcome?;
         if finish != FinishReason::Cancelled {
             self.close_turn_message_with_tokens(
                 actor_claim,
@@ -370,9 +376,10 @@ struct EngineHarness<'a> {
     /// Rounds collected so far.
     rounds: u32,
     // Retained from round preparation through retries and served-route accounting.
-    router: Arc<ProviderRouter>,
-    // Resolved per round in `before_round`.
+    routes: TurnRoutes,
+    // Last session selection key for the retained router and binding.
     stable_id: String,
+    projected_model: Option<ModelRef>,
     model: ModelRef,
     attachments: AttachmentData,
     parent_session: Option<SessionId>,
@@ -491,25 +498,27 @@ impl EngineHarness<'_> {
         &mut self,
         projection: &Projection,
         provider_changed: bool,
-    ) -> Result<(), CoreError> {
-        let Some(inputs) = &self.rebind else {
-            return Ok(());
+    ) -> Result<bool, CoreError> {
+        let Some(inputs) = &mut self.rebind else {
+            return Ok(false);
         };
         let engine = self.engine;
         let session = self.session;
-        let workdir = session_workdir(&self.live_agent, projection);
-        // The scoped bind discovers skills once using the scope's trusted
-        // roots. Publishing a separate workdir-only view can invalidate it.
         let fresh = match engine
-            .bind_projected_session_runtime(session, projection, &workdir, &self.router)
+            .rebind_round_catalog(
+                &self.binding,
+                &mut inputs.catalog_input_generation,
+                projection,
+                &self.routes.router,
+                provider_changed,
+            )
             .await
         {
-            Ok(fresh) if fresh.generation() != self.binding.generation() => fresh,
-            Ok(fresh) => {
-                if provider_changed {
-                    self.binding = fresh;
-                }
-                return Ok(());
+            Ok(None) => return Ok(false),
+            Ok(Some(fresh)) if fresh.generation() != self.binding.generation() => fresh,
+            Ok(Some(fresh)) => {
+                self.binding = fresh;
+                return Ok(true);
             }
             Err(error) => {
                 tracing::warn!(
@@ -517,7 +526,7 @@ impl EngineHarness<'_> {
                     %error,
                     "round rebind failed; keeping the current runtime generation"
                 );
-                return Ok(());
+                return Ok(false);
             }
         };
         // Mirror the Root activation compile path: agent_base resolution,
@@ -542,7 +551,7 @@ impl EngineHarness<'_> {
                     %error,
                     "round rebind failed to recompile resources; keeping the current runtime generation"
                 );
-                return Ok(());
+                return Ok(false);
             }
         };
         tracing::info!(
@@ -566,7 +575,7 @@ impl EngineHarness<'_> {
         self.resources = compiled;
         let hooks = (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)));
         replace_activation_hooks(session, hooks);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -610,27 +619,32 @@ impl Harness for EngineHarness<'_> {
         if activation_hook_for(self.session).is_some_and(|hooks| !hooks.is_healthy()) {
             return Err(CoreError::Cancelled);
         }
-        self.stable_id = projection
+        let stable_id = projection
             .session
             .agent
             .as_ref()
-            .unwrap_or(&self.live_agent.name)
-            .as_str()
-            .to_string();
-        if self.rounds > 0 {
-            let router = engine.provider_router();
-            let provider_changed = !Arc::ptr_eq(&self.router, &router);
-            self.router = router;
-            self.rebind(projection, provider_changed).await?;
+            .unwrap_or(&self.agent.name)
+            .as_str();
+        let changed_agent = self.stable_id != stable_id;
+        if changed_agent {
+            self.stable_id = stable_id.to_owned();
         }
-        self.model = engine.requested_turn_model(
-            &self.router,
-            self.apply_default_overlays.then_some(&self.binding),
-            &self.stable_id,
-            self.explicit_model,
-            projection,
-            self.agent,
-        );
+        let mut refresh_model = changed_agent || self.projected_model != projection.session.model;
+        if self.rounds > 0 {
+            let provider_changed = self.routes.update(engine.provider_router());
+            refresh_model |= self.rebind(projection, provider_changed).await? || provider_changed;
+        }
+        if refresh_model {
+            self.projected_model.clone_from(&projection.session.model);
+            self.model = engine.requested_turn_model(
+                &self.routes.router,
+                self.apply_default_overlays.then_some(&self.binding),
+                &self.stable_id,
+                self.explicit_model,
+                projection,
+                self.agent,
+            );
+        }
         self.parent_session = projection.session.parent;
         self.attachments = engine.attachment_data(self.session, projection).await?;
         self.prepare_prompt(projection).await?;
@@ -645,11 +659,13 @@ impl Harness for EngineHarness<'_> {
             model: &self.model,
             attachments: &self.attachments,
         };
+        let route = self.routes.resolve(&self.model);
         let models = TurnModels {
-            router: &self.router,
+            router: &self.routes.router,
+            resolved: Some((&self.model, route.as_deref())),
             errors: &errors,
         };
-        let window = model_window(&self.router, &self.model);
+        let window = route.as_deref().map(resolved_window);
         self.prepared_messages = window.filter(|window| window.max_context > 0).map(|_| {
             (
                 projection.last_seq,
@@ -693,7 +709,9 @@ impl Harness for EngineHarness<'_> {
         // Agent's authored effort; the user's per-Agent choices outrank it.
         let effort = engine
             .effective_effort_with(
-                &self.router,
+                self.routes
+                    .resolve(&self.model)
+                    .and_then(|route| route.reasoning_default()),
                 &self.model,
                 Some(&self.stable_id),
                 self.live_agent.reasoning,
@@ -774,29 +792,29 @@ impl Harness for EngineHarness<'_> {
             entry.before_open().await?;
         }
         let cancel = self.cancel;
-        let input = OpenRequest {
-            router: &self.router,
+        let mut input = OpenRequest {
+            routes: &mut self.routes,
             request,
             session,
             message,
         };
         let open = async {
             for entry in &mut self.entries {
-                if let Some(opened) = entry.open(&input).await? {
+                if let Some(opened) = entry.open(&mut input).await? {
                     return Ok(opened);
                 }
             }
             if let Some(model) = &self.serving_model {
                 return Ok((
                     engine
-                        .stream_model_candidate(&self.router, request, model, session, message)
+                        .stream_model_candidate(input.routes, request, model, session, message)
                         .await?,
                     model.clone(),
                 ));
             }
             Ok(engine
                 .stream_with_model_fallback(
-                    &self.router,
+                    input.routes,
                     request,
                     session,
                     message,
@@ -976,10 +994,11 @@ impl Harness for EngineHarness<'_> {
         &self,
         model: &ModelRef,
     ) -> Option<(hya_proto::context::ReasoningReplayPolicy, bool)> {
-        Some((
-            self.router.reasoning_replay_policy(model),
-            self.router.sends_tool_images(model),
-        ))
+        self.routes
+            .resolved
+            .get(model)?
+            .as_ref()
+            .map(|route| (route.reasoning_replay_policy(), route.sends_tool_images()))
     }
 }
 

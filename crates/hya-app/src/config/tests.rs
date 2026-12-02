@@ -61,6 +61,7 @@ fn cached(id: &str) -> crate::model_cache::CachedModel {
 
 fn no_key() -> ProviderCredential {
     ProviderCredential {
+        saved: false,
         token: None,
         account_id: None,
         oauth_type: None,
@@ -1092,6 +1093,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     );
     let providers = parse_providers(&yaml).unwrap();
     let shared_cred = ProviderCredential {
+        saved: false,
         token: Some("tok-123".into()),
         account_id: Some("acct-secret".into()),
         oauth_type: None,
@@ -1378,4 +1380,103 @@ fn saved_credential_wins_over_unresolved_inline_api_key() {
     let cred = super::provider::resolve_provider_credential(&parsed[0]).unwrap();
     assert_eq!(cred.token.as_deref(), Some("saved-token"));
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyhow::Result<()> {
+    use hya_provider::Provider as _;
+    let home = tempfile::tempdir()?;
+    let _env = EnvGuard::with_home(home.path(), home.path());
+    let dir = crate::auth::auth_dir().unwrap();
+    std::fs::create_dir_all(&dir)?;
+    let body = "data: [DONE]\n\n";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (url, _, requests) =
+        hya_provider_test_support::start_scripted_server(vec![response; 3]).await;
+    let parsed = parse_providers(&format!(
+        "schema_version = 3\n[providers.oauth-test]\nkind = 'openai'\nbase_url = '{url}'\nmodels = ['m']\n"
+    ))?;
+    let provider = parsed.first().unwrap();
+    let mut initial = no_key();
+    initial.token = Some("initial-api-key".into());
+    let plan = plan_for_provider(provider, &initial, &[], None, &kinds())?;
+    let route = &plan.routes[0];
+    let cache = crate::auth::cached_auth(&dir);
+    let request = || hya_provider::CompletionRequest {
+        model: "oauth-test/m".into(),
+        system: None,
+        messages: vec![],
+        tools: vec![],
+        max_output_tokens: None,
+        temperature: None,
+        reasoning: None,
+        headers: Default::default(),
+    };
+    drop(
+        route
+            .stream(
+                request(),
+                hya_proto::SessionId::new(),
+                hya_proto::MessageId::new(),
+            )
+            .await?,
+    );
+    for (issuer, access) in [
+        ("openai-codex", "external-first"),
+        ("grok-build", "external-second"),
+    ] {
+        let staging = tempfile::tempdir_in(&dir)?;
+        crate::auth::save_credential_in(
+            staging.path(),
+            "oauth-test",
+            &crate::auth::AuthCredential::OAuth(crate::auth::OAuthCredential {
+                oauth_type: issuer.into(),
+                access_token: access.into(),
+                refresh_token: "refresh".into(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                account_id: None,
+                id_token: None,
+            }),
+        )?;
+        std::fs::rename(
+            crate::auth::auth_file_in(staging.path()),
+            crate::auth::auth_file_in(&dir),
+        )?;
+        // Wait for the watcher without forcing a reload, then issue a request
+        // against the same published route.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if cache
+                    .credential("oauth-test", false)?
+                    .is_some_and(|saved| saved.credential().access_token() == access)
+                {
+                    return Ok::<_, std::io::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        drop(
+            route
+                .stream(
+                    request(),
+                    hya_proto::SessionId::new(),
+                    hya_proto::MessageId::new(),
+                )
+                .await?,
+        );
+    }
+    let requests = requests.lock().unwrap();
+    for (request, token) in
+        requests
+            .iter()
+            .zip(["initial-api-key", "external-first", "external-second"])
+    {
+        assert!(request.headers.contains(&format!("Bearer {token}")));
+    }
+    assert_eq!(requests.len(), 3);
+    Ok(())
 }

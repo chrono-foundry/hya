@@ -1,6 +1,6 @@
 //! Offline and synced model registry metadata.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -80,14 +80,52 @@ fn registry_cost<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Model
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(from = "FamilyRows")]
 struct Family {
+    models: Vec<(String, RegistryModel)>,
+    exact: HashMap<String, usize>,
+    bare: HashMap<String, Option<usize>>,
+}
+
+#[derive(Deserialize)]
+struct FamilyRows {
     models: BTreeMap<String, RegistryModel>,
+}
+
+impl From<FamilyRows> for Family {
+    fn from(rows: FamilyRows) -> Self {
+        let models: Vec<_> = rows.models.into_iter().collect();
+        let exact = models
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| (id.clone(), index))
+            .collect();
+        let mut bare = HashMap::new();
+        for (index, (id, _)) in models.iter().enumerate() {
+            if let Some((_, id)) = id.split_once('/') {
+                bare.entry(id.to_owned())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(index));
+            }
+        }
+        Self {
+            models,
+            exact,
+            bare,
+        }
+    }
+}
+
+impl Family {
+    fn get(&self, id: &str) -> Option<&RegistryModel> {
+        Some(&self.models[*self.exact.get(id)?].1)
+    }
 }
 
 /// Provider families and the models they publish.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(transparent)]
-pub struct ModelRegistry(BTreeMap<String, Family>);
+pub struct ModelRegistry(HashMap<String, Family>);
 
 fn sanitize_model_name(name: Option<String>) -> Option<String> {
     let mut name = name?;
@@ -170,7 +208,7 @@ impl<'de> Visitor<'de> for RegistryVisitor<'_> {
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut families = BTreeMap::new();
+        let mut families = HashMap::new();
         while let Some(id) = map.next_key::<String>()? {
             if self
                 .0
@@ -183,7 +221,7 @@ impl<'de> Visitor<'de> for RegistryVisitor<'_> {
             if models.is_empty() {
                 families.remove(&id);
             } else {
-                families.insert(id, Family { models });
+                families.insert(id, Family::from(FamilyRows { models }));
             }
         }
         Ok(ModelRegistry(families))
@@ -397,7 +435,7 @@ impl ModelRegistry {
     #[must_use]
     pub fn get(&self, family: &str, id: &str) -> Option<&RegistryModel> {
         let family = family_key(family);
-        let exact = self.0.get(family).and_then(|entry| entry.models.get(id));
+        let exact = self.0.get(family).and_then(|entry| entry.get(id));
         if exact.is_some() {
             return exact;
         }
@@ -405,15 +443,12 @@ impl ModelRegistry {
             return self
                 .0
                 .get(family_key(vendor))
-                .and_then(|entry| entry.models.get(bare))
-                .or_else(|| self.0.get(family)?.models.get(bare));
+                .and_then(|entry| entry.get(bare))
+                .or_else(|| self.0.get(family)?.get(bare));
         }
-        let models = &self.0.get(family)?.models;
-        let mut qualified = models
-            .iter()
-            .filter(|(key, _)| key.split_once('/').is_some_and(|(_, bare)| bare == id));
-        let (_, model) = qualified.next()?;
-        qualified.next().is_none().then_some(model)
+        let family = self.0.get(family)?;
+        let index = (*family.bare.get(id)?)?;
+        Some(&family.models[index].1)
     }
 }
 

@@ -260,6 +260,7 @@ async fn install_bundle(
         .install(path, target, request.overwrite)
         .await
         .map_err(bundle_error)?;
+    st.engine.invalidate_catalog_inputs();
     let refresh = refresh_scope(&st, &request.directory).await?;
     Ok(Json(pb::BundleChange {
         bundle_id,
@@ -278,6 +279,7 @@ async fn uninstall_bundle(
         .uninstall(request.bundle_id.clone(), target)
         .await
         .map_err(bundle_error)?;
+    st.engine.invalidate_catalog_inputs();
     let refresh = refresh_scope(&st, &request.directory).await?;
     Ok(Json(pb::BundleChange {
         bundle_id: request.bundle_id,
@@ -295,6 +297,7 @@ async fn set_bundle_enabled(
         .set_enabled(request.bundle_id.clone(), request.enabled)
         .await
         .map_err(bundle_error)?;
+    st.engine.invalidate_catalog_inputs();
     let refresh = refresh_scope(&st, &request.directory).await?;
     Ok(Json(pb::BundleChange {
         bundle_id: request.bundle_id,

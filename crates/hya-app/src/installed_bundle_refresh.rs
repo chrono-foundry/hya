@@ -9,7 +9,7 @@ use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
 use hya_engine::{
     CoreError, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
 };
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 
 use crate::bundle_config::BundleConfigResolver;
 
@@ -424,7 +424,7 @@ pub(crate) async fn compose(
 pub struct InstalledBundleRefresh {
     io_tasks: Option<tokio_util::task::TaskTracker>,
     registry_path: PathBuf,
-    registry: OnceCell<BundleRegistry>,
+    registry: Mutex<Option<(crate::file_changes::FileIdentity, BundleRegistry)>>,
     applied_generation: Mutex<u64>,
     config_file: PathBuf,
     /// `config.toml` files of the spawning bundles last published, with the
@@ -446,7 +446,7 @@ impl InstalledBundleRefresh {
         Self {
             registry_path,
             io_tasks: None,
-            registry: OnceCell::new(),
+            registry: Mutex::new(None),
             applied_generation: Mutex::new(0),
             config_file: crate::config::active_config_path(),
             watched_configs: Mutex::new(Vec::new()),
@@ -501,6 +501,10 @@ impl InstalledBundleRefresh {
     }
 
     /// The Hya `config.toml` user-scope bundle configuration resolves beside.
+    pub(crate) fn registry_path(&self) -> &std::path::Path {
+        &self.registry_path
+    }
+
     pub(crate) fn config_file(&self) -> &std::path::Path {
         &self.config_file
     }
@@ -536,12 +540,19 @@ impl InstalledBundleRefresh {
     }
 
     /// Publish a new installed catalog generation when the registry advances.
-    /// Bundle configuration files are inspected by explicit refresh.
+    /// Bundle configuration files are checked by watched or explicit refresh.
     ///
     /// Returns `Ok(true)` if the runtime registry was updated, `Ok(false)` when
     /// nothing changed.
     pub async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
         self.refresh(runtime, false).await
+    }
+
+    pub(crate) async fn refresh_watched(
+        &self,
+        runtime: &RuntimeRegistry,
+    ) -> Result<bool, CoreError> {
+        self.refresh(runtime, true).await
     }
 
     async fn refresh(
@@ -567,22 +578,33 @@ impl InstalledBundleRefresh {
         let mut watched_configs = self.watched_configs.lock().await;
         #[cfg(test)]
         let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 0);
-        let registry_generation = if self.builtin_selection.is_bare()
-            || self.registry.get().is_none()
-                && !self.registry_path.try_exists().map_err(|error| {
-                    CoreError::Invalid(format!("inspect installed Bundle registry path: {error}"))
-                })? {
+        let mut registry = self.registry.lock().await;
+        let identity = if self.builtin_selection.is_bare() {
             None
         } else {
-            let path = self.registry_path.to_str().ok_or_else(|| {
-                CoreError::Invalid("installed Bundle registry path is not UTF-8".to_string())
-            })?;
-            let registry = self
-                .registry
-                .get_or_try_init(|| async { BundleRegistry::connect(path).await })
-                .await
-                .map_err(CoreError::bundle)?;
-            Some(registry.generation().await.map_err(CoreError::bundle)?)
+            crate::file_changes::FileIdentity::read(&self.registry_path).map_err(|error| {
+                CoreError::Invalid(format!("inspect installed Bundle registry path: {error}"))
+            })?
+        };
+        let replaced = registry.as_ref().map(|(identity, _)| identity) != identity.as_ref();
+        if replaced {
+            *registry = if let Some(identity) = identity {
+                let path = self.registry_path.to_str().ok_or_else(|| {
+                    CoreError::Invalid("installed Bundle registry path is not UTF-8".to_string())
+                })?;
+                let opened = BundleRegistry::connect(path)
+                    .await
+                    .map_err(CoreError::bundle)?;
+                Some((identity, opened))
+            } else {
+                None
+            };
+            self.initialized.store(false, Ordering::Release);
+        }
+        let registry = registry.as_ref().map(|(_, registry)| registry);
+        let registry_generation = match registry {
+            Some(registry) => Some(registry.generation().await.map_err(CoreError::bundle)?),
+            None => None,
         };
         #[cfg(test)]
         let bench_wait = crate::read_in_code_tests::begin_wait();
@@ -599,7 +621,7 @@ impl InstalledBundleRefresh {
             return Ok(false);
         }
 
-        let snapshot = match &self.registry.get() {
+        let snapshot = match registry {
             Some(registry) => Some(
                 registry
                     .snapshot_with_catalogs()
@@ -608,7 +630,7 @@ impl InstalledBundleRefresh {
             ),
             None => None,
         };
-        let disabled = match &self.registry.get() {
+        let disabled = match registry {
             Some(registry) => registry
                 .disabled_bundle_ids()
                 .await
@@ -738,9 +760,7 @@ impl InstalledBundleRefresh {
         self.initialized.store(true, Ordering::Release);
         // Advance even when rows were skipped, so the warning is reported once
         // per generation instead of on every root binding.
-        if let Some(generation) = registry_generation {
-            *applied_generation = generation;
-        }
+        *applied_generation = registry_generation.unwrap_or(0);
         if errors.is_empty() {
             Ok(true)
         } else {
@@ -760,7 +780,7 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
         if !self.base_catalogs().unreadable_errors.is_empty() {
             self.initialized.store(false, Ordering::Release);
         }
-        let changed = self.refresh(runtime, true).await?;
+        let changed = self.refresh_watched(runtime).await?;
         let base = self.base_catalogs();
         if base.unreadable_errors.is_empty() {
             Ok(changed)

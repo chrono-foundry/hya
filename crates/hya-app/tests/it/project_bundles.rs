@@ -400,43 +400,27 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
         );
     }
 
-    // Edits are invisible until explicit refresh, and refresh touches only Project A.
+    // Notifications lazily refresh the changed Project on its next bind.
     write_project_bundle(&root_a, "live", "hya/live", "Version two");
-    write_project_bundle(&empty_root, "added", "hya/added", "EXPLICIT_ONLY");
-    assert_eq!(
-        prompt_of(&h.bind(&scope_a).await, "live-agent"),
-        "Version one"
-    );
-    assert!(
-        h.bind(&scope_empty)
-            .await
-            .resolve_agent("added-agent")
-            .is_none()
-    );
-    assert_eq!(
-        h.bind(&scope_empty).await.generation(),
-        first_empty.generation()
-    );
-
-    let second_a = h
-        .engine
-        .refresh_bundles(&scope_a, &root_a)
-        .await
-        .unwrap()
-        .binding;
-    assert_ne!(second_a.generation(), first_a.generation());
-    assert!(prompt_of(&second_a, "live-agent").contains("Version two"));
+    write_project_bundle(&empty_root, "added", "hya/added", "NEW_BUNDLE");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let next_a = h.bind(&scope_a).await;
+            let next_empty = h.bind(&scope_empty).await;
+            if prompt_of(&next_a, "live-agent").contains("Version two")
+                && next_empty.resolve_agent("added-agent").is_some()
+            {
+                assert_ne!(next_a.generation(), first_a.generation());
+                assert_ne!(next_empty.generation(), first_empty.generation());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bundle edit and creation should be picked up by the watcher");
     assert!(prompt_of(&first_a, "live-agent").contains("Version one"));
     assert_eq!(h.bind(&scope_b).await.generation(), first_b.generation());
-    assert!(
-        h.engine
-            .refresh_bundles(&scope_empty, &empty_root)
-            .await
-            .unwrap()
-            .binding
-            .resolve_agent("added-agent")
-            .is_some()
-    );
 
     // Dropping a scope evicts it; next bind republishes it.
     h.runtime.drop_scope(&scope_a.key());

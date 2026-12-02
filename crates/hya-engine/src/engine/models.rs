@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
 
 use hya_proto::{ModelRef, SessionId};
 use hya_provider::{ProviderCatalogSnapshot, ProviderModel, ProviderRouter, ReasoningEffort};
@@ -36,7 +38,7 @@ impl ProviderSnapshot {
 }
 
 #[derive(Clone)]
-pub(super) struct ProviderSnapshots(Arc<RwLock<Arc<ProviderSnapshot>>>);
+pub(super) struct ProviderSnapshots(Arc<ArcSwap<ProviderSnapshot>>);
 
 impl ProviderSnapshots {
     pub(super) fn new(router: Arc<ProviderRouter>) -> Self {
@@ -47,18 +49,15 @@ impl ProviderSnapshots {
                 None,
             ))
         });
-        Self(Arc::new(RwLock::new(Arc::new(ProviderSnapshot {
+        Self(Arc::new(ArcSwap::from_pointee(ProviderSnapshot {
             generation: 0,
             router,
             catalog,
-        }))))
+        })))
     }
 
     pub(super) fn snapshot(&self) -> Arc<ProviderSnapshot> {
-        self.0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.load_full()
     }
 }
 
@@ -257,13 +256,20 @@ impl SessionEngine {
         binding: Option<&TurnBinding>,
     ) -> Result<crate::EffectiveEffort, CoreError> {
         let router = self.provider_router();
-        self.effective_effort_with(&router, model, agent_id, authored, binding, None)
-            .await
+        self.effective_effort_with(
+            router.reasoning_default(model),
+            model,
+            agent_id,
+            authored,
+            binding,
+            None,
+        )
+        .await
     }
 
     pub(super) async fn effective_effort_with(
         &self,
-        router: &ProviderRouter,
+        reasoning_default: Option<ReasoningEffort>,
         model: &ModelRef,
         agent_id: Option<&str>,
         authored: Option<ReasoningEffort>,
@@ -316,7 +322,7 @@ impl SessionEngine {
             model,
             agent,
             preference,
-            router.reasoning_default(model),
+            reasoning_default,
             self.global_reasoning,
             None,
         ))
@@ -361,15 +367,12 @@ impl SessionEngine {
         providers: Arc<ProviderRouter>,
         catalog: Arc<ProviderCatalogSnapshot>,
     ) {
-        let mut current = self
-            .providers
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *current = Arc::new(ProviderSnapshot {
-            generation: current.generation + 1,
-            router: providers,
-            catalog,
+        self.providers.0.rcu(|current| {
+            Arc::new(ProviderSnapshot {
+                generation: current.generation + 1,
+                router: Arc::clone(&providers),
+                catalog: Arc::clone(&catalog),
+            })
         });
     }
 }

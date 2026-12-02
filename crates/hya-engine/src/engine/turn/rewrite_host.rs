@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use hya_proto::{ActorClaim, Event, Message, ModelRef, Projection, SessionId};
-use hya_provider::ProviderRouter;
+use hya_provider::{ProviderError, ProviderRouter, router::ResolvedRoute};
 use hya_tool::rewrite::{
     CompactionHooks, ModelHost, ModelWindow, SessionLog, ToolError, Transcript,
 };
@@ -29,12 +29,17 @@ pub(in crate::engine) fn model_window(
     router: &ProviderRouter,
     model: &ModelRef,
 ) -> Option<ModelWindow> {
-    router.capabilities(model).map(|caps| ModelWindow {
+    router.route(model).as_deref().map(resolved_window)
+}
+
+pub(super) fn resolved_window(route: &ResolvedRoute) -> ModelWindow {
+    let caps = route.capabilities();
+    ModelWindow {
         max_context: caps.max_context,
         usage_reporting: caps.usage_reporting,
-        reasoning_replay: router.reasoning_replay_policy(model),
-        sends_tool_images: router.sends_tool_images(model),
-    })
+        reasoning_replay: route.reasoning_replay_policy(),
+        sends_tool_images: route.sends_tool_images(),
+    }
 }
 
 /// The last host error one rewrite saw, in its original type.
@@ -116,6 +121,7 @@ impl CompactionHooks for SessionEngine {
 /// A rewrite's side model call, the route's native compaction.
 pub(in crate::engine) struct TurnModels<'a> {
     pub(in crate::engine) router: &'a ProviderRouter,
+    pub(in crate::engine) resolved: Option<(&'a ModelRef, Option<&'a ResolvedRoute>)>,
     pub(in crate::engine) errors: &'a HostErrors,
 }
 
@@ -126,11 +132,20 @@ impl ModelHost for TurnModels<'_> {
         model: &ModelRef,
         messages: &[Message],
     ) -> Result<Option<String>, ToolError> {
-        let window = self
-            .router
-            .compact_if_supported(model, messages, None)
-            .await
-            .map_err(|error| self.errors.record(error.into()))?;
+        let window = match self.resolved {
+            Some((current, Some(route))) if current == model => {
+                route.compact(model, messages, None).await
+            }
+            Some((current, None)) if current == model => {
+                Err(ProviderError::UnknownModel(model.to_string()))
+            }
+            _ => {
+                self.router
+                    .compact_if_supported(model, messages, None)
+                    .await
+            }
+        }
+        .map_err(|error| self.errors.record(error.into()))?;
         Ok(window.map(|window| hya_provider::format_responses_compact_system(&window.items)))
     }
 }

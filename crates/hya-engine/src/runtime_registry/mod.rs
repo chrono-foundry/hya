@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use hya_bundle::{BundleCatalog, BundleError, ExportKind, HandoffPolicy, ResourceView};
@@ -93,6 +94,7 @@ pub struct RuntimeRegistry {
     /// Serializes every publication and holds the last allocated
     /// registry-wide generation (base and scopes).
     publication: Mutex<ConfigGeneration>,
+    binding_revision: AtomicU64,
     active: RwLock<Arc<RuntimeSnapshot>>,
     /// Published scope overlays and their composed snapshots. Locked only
     /// while `publication` is held.
@@ -213,6 +215,7 @@ impl RuntimeRegistry {
                 },
             );
         }
+        self.invalidate_bindings();
     }
 
     pub(crate) fn bind_session_sources(
@@ -331,6 +334,7 @@ impl RuntimeRegistry {
         let native_bundle_apis = Arc::new(RwLock::new(BTreeMap::new()));
         Self {
             publication: Mutex::new(ConfigGeneration::INITIAL),
+            binding_revision: AtomicU64::new(0),
             scopes: Mutex::new(HashMap::new()),
             active: RwLock::new(Arc::new(RuntimeSnapshot {
                 generation: ConfigGeneration::INITIAL,
@@ -569,6 +573,7 @@ impl RuntimeRegistry {
                 )
             }
         };
+        let binding_revision = self.binding_revision();
         drop(scopes);
         // Source destruction may clean up staged files.
         drop(last_generation);
@@ -580,6 +585,7 @@ impl RuntimeRegistry {
             agent_model_configuration,
             session_agent_models: Arc::new(BTreeMap::new()),
             place: Arc::new(BindingPlace {
+                binding_revision,
                 workdir: workdir.to_path_buf(),
                 permission: overlay
                     .as_ref()
@@ -684,6 +690,7 @@ impl RuntimeRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, entry);
+        self.invalidate_bindings();
         drop(last_generation);
         drop(previous);
         Ok(generation)
@@ -702,6 +709,9 @@ impl RuntimeRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(key);
+        if removed.is_some() {
+            self.invalidate_bindings();
+        }
         drop(_publication);
         drop(removed);
     }
@@ -763,8 +773,13 @@ impl RuntimeRegistry {
     /// This method returns `()` because Tokio watch replacement is infallible;
     /// the supplied map is always retained as the next process-local snapshot.
     pub fn publish_agent_model_preferences(&self, preferences: BTreeMap<String, ModelRef>) {
+        let _publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.agent_model_preferences
             .send_replace(Arc::new(preferences));
+        self.invalidate_bindings();
     }
 
     /// Publish a complete immutable user-file Agent model configuration.
@@ -773,8 +788,13 @@ impl RuntimeRegistry {
     /// and runtime generations. Existing bindings retain their captured
     /// configuration; only bindings created afterwards observe this map.
     pub fn publish_agent_model_configuration(&self, configuration: AgentModelConfiguration) {
+        let _publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.agent_model_configuration
             .send_replace(Arc::new(configuration));
+        self.invalidate_bindings();
     }
 
     /// Publish the complete `agents.<id>.reasoning` map. Unlike model
@@ -860,6 +880,7 @@ impl RuntimeRegistry {
             .values_mut()
             .filter_map(|entry| entry.snapshot.take())
             .collect();
+        self.invalidate_bindings();
         drop(last_generation);
         drop(retired);
         Ok(generation)
@@ -1072,7 +1093,16 @@ impl RuntimeRegistry {
                 .values_mut()
                 .filter_map(|entry| entry.snapshot.take()),
         );
+        self.invalidate_bindings();
         Ok(published)
+    }
+
+    pub(crate) fn binding_revision(&self) -> u64 {
+        self.binding_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn invalidate_bindings(&self) {
+        self.binding_revision.fetch_add(1, Ordering::Release);
     }
 }
 
