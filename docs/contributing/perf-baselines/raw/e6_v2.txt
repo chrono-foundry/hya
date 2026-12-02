@@ -1,0 +1,19 @@
+ 22:58:33 up 65 days, 10:46, 45 users,  load average: 30.93, 33.19, 31.96
+
+running 1 test
+test v2::events::events_perf::hub_cost_per_event ... E6 subscribers=1 rep=0 events=50000 us_per_event=2.73 events_per_s=365940 scan_ns_per_event=11 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=1 events=50000 us_per_event=3.78 events_per_s=264282 scan_ns_per_event=12 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=2 events=50000 us_per_event=3.40 events_per_s=294107 scan_ns_per_event=12 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=3 events=50000 us_per_event=2.60 events_per_s=383958 scan_ns_per_event=10 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=1 rep=4 events=50000 us_per_event=2.80 events_per_s=356537 scan_ns_per_event=9 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=10 rep=0 events=50000 us_per_event=6.61 events_per_s=151303 scan_ns_per_event=48 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=10 rep=1 events=50000 us_per_event=6.54 events_per_s=152847 scan_ns_per_event=53 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=10 rep=2 events=50000 us_per_event=5.64 events_per_s=177461 scan_ns_per_event=47 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=10 rep=3 events=50000 us_per_event=9.65 events_per_s=103590 scan_ns_per_event=50 delivered=50000 resyncs=0 conversions=50000
+E6 subscribers=10 rep=4 events=50000 us_per_event=9.63 events_per_s=103871 scan_ns_per_event=50 delivered=50000 resyncs=0 conversions=50000
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 55 filtered out; finished in 2.70s
+
+exit=0
+ 22:58:36 up 65 days, 10:46, 45 users,  load average: 30.93, 33.19, 31.96

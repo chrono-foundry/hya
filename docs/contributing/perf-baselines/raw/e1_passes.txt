@@ -1,0 +1,15 @@
+ 22:58:39 up 65 days, 10:46, 45 users,  load average: 31.02, 33.17, 31.96
+
+running 1 test
+test perf_fanout::perf_fanout ... E1 mode=timing n=1 rep=0 wall_ms=2 dispatch_to_last_ms=0 q25=0 q50=0 q75=0 events=0 log_events=20 transactions=0 statements=0 bytes=0 proj_clones=0 proj_clone_bytes=0 permission=1/0.1ms execute=1/0.0ms file_capture=2/0.0ms emit_result=1/0.1ms submit=11/1.0ms sqlite_tx=11/0.9ms cache_apply=11/0.0ms fold_locked=10/0.0ms read_projection=10/0.3ms msgs_rebuild=2/0.0ms token_estimate=3/0.0ms request_hash=2/0.0ms model_attempt=2/0.1ms
+E1 mode=timing n=1 rep=1 wall_ms=2 dispatch_to_last_ms=0 q25=0 q50=0 q75=0 events=0 log_events=20 transactions=0 statements=0 bytes=0 proj_clones=0 proj_clone_bytes=0 permission=1/0.1ms execute=1/0.0ms file_capture=2/0.0ms emit_result=1/0.1ms submit=11/0.8ms sqlite_tx=11/0.7ms cache_apply=11/0.0ms fold_locked=10/0.0ms read_projection=10/0.3ms msgs_rebuild=2/0.0ms token_estimate=3/0.0ms request_hash=2/0.0ms model_attempt=2/0.1ms
+E1 mode=timing n=1 rep=2 wall_ms=2 dispatch_to_last_ms=0 q25=0 q50=0 q75=0 events=0 log_events=20 transactions=0 statements=0 bytes=0 proj_clones=0 proj_clone_bytes=0 permission=1/0.1ms execute=1/0.0ms file_capture=2/0.0ms emit_result=1/0.1ms submit=11/1.0ms sqlite_tx=11/0.9ms cache_apply=11/0.0ms fold_locked=10/0.0ms read_projection=10/0.4ms msgs_rebuild=2/0.0ms token_estimate=3/0.0ms request_hash=2/0.0ms model_attempt=2/0.1ms
+E1 mode=timing n=16 rep=0 wall_ms=5 dispatch_to_last_ms=2 q25=1 q50=1 q75=1 events=0 log_events=65 transactions=0 statements=0 bytes=0 proj_clones=0 proj_clone_bytes=0 permission=16/0.9ms execute=16/0.0ms file_capture=32/0.0ms emit_result=16/0.9ms submit=56/3.1ms sqlite_tx=56/2.6ms cache_apply=56/0.1ms fold_locked=40/0.0ms read_projection=40/1.1ms msgs_rebuild=2/0.0ms token_estimate=3/0.0ms request_hash=2/0.0ms model_attempt=2/0.1ms
+E1 mode=timing n=16 rep=1 wall_ms=5 dispatch_to_last_ms=2 q25=0 q50=1 q75=1 events=0 log_events=65 transactions=0 statements=0 bytes=0 proj_clones=0 proj_clone_bytes=0 permission=16/0.9ms execute=16/0.0ms file_capture=32/0.0ms emit_result=16/0.9ms submit=56/3.2ms sqlite_tx=56/2.7ms cache_apply=56/0.1ms fold_locked=40/0.0ms read_projection=40/1.0ms msgs_rebuild=2/0.0ms token_estimate=3/0.0ms request_hash=2/0.0ms model_attempt=2/0.1ms
+E1 mode=timing n=16 rep=2 wall_ms=4 dispatch_to_last_ms=1 q25=0 q50=1 q75=1 events=0 log_events=65 transactions=0 statements=0 bytes=0 proj_clones=0 proj_clone_bytes=0 permission=16/0.7ms execute=16/0.0ms file_capture=32/0.0ms emit_result=16/0.7ms submit=56/2.6ms sqlite_tx=56/2.2ms cache_apply=56/0.0ms fold_locked=40/0.0ms read_projection=40/0.8ms msgs_rebuild=2/0.0ms token_estimate=3/0.0ms request_hash=2/0.0ms model_attempt=2/0.1ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 163 filtered out; finished in 0.29s
+
+exit=0
+ 22:58:39 up 65 days, 10:46, 45 users,  load average: 31.02, 33.17, 31.96

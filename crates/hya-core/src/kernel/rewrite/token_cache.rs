@@ -158,6 +158,7 @@ pub(super) fn uncached_tokens(
     window: ModelWindow,
     stale: bool,
 ) -> usize {
+    let _timer = hya_proto::bench::phase::Timer::new(hya_proto::bench::phase::TOKEN_ESTIMATE);
     if stale {
         return accounting.estimate_with_reasoning_policy(messages, window.reasoning_replay);
     }

@@ -110,6 +110,8 @@ export default defineConfig({
           { label: 'Development & Coding Standards', slug: 'contributing/development' },
           { label: 'Plan Template', slug: 'templates/plan' },
           { label: 'Testing & Verification', slug: 'contributing/testing' },
+          { label: 'Performance Bottleneck Harness', slug: 'contributing/perf-harness' },
+          { label: 'Performance Bottleneck Report', slug: 'contributing/perf-baselines/report' },
           { label: 'Dev Tooling & Docs Site', slug: 'contributing/tooling-and-docs-site' },
           { label: 'Versioning & Release Guide', slug: 'contributing/release' },
         ],

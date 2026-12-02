@@ -150,4 +150,5 @@ impl hya_engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;

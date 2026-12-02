@@ -606,6 +606,21 @@ impl WriteQueue {
         persisted_seq: u64,
         unpersisted: u64,
     ) -> FoldOutcome {
+        let fold_t = hya_proto::bench::phase::start();
+        let outcome =
+            self.finish_fold_inner(session, snapshot, prepared, persisted_seq, unpersisted);
+        hya_proto::bench::phase::end(hya_proto::bench::phase::FOLD_LOCKED, fold_t);
+        outcome
+    }
+
+    fn finish_fold_inner(
+        &self,
+        session: SessionId,
+        snapshot: FoldSnapshot,
+        prepared: PreparedFold,
+        persisted_seq: u64,
+        unpersisted: u64,
+    ) -> FoldOutcome {
         let inner = &self.0.0;
         let st = inner.state();
         let degraded = st.degraded.is_some();
@@ -650,6 +665,17 @@ impl WriteQueue {
         if blobs.is_empty() && events.is_empty() {
             return Ok(Vec::new());
         }
+        let submit_t = hya_proto::bench::phase::start();
+        let result = self.submit_inner(blobs, events).await;
+        hya_proto::bench::phase::end(hya_proto::bench::phase::SUBMIT, submit_t);
+        result
+    }
+
+    async fn submit_inner(
+        &self,
+        blobs: Vec<(SessionId, String, Vec<u8>)>,
+        events: Vec<(SessionId, Event)>,
+    ) -> Result<Vec<Envelope>, StoreError> {
         let mut serialized = Vec::with_capacity(events.len());
         for (session, event) in events {
             crate::validate_event_for_append(&event)?;
@@ -962,7 +988,10 @@ async fn run_writer_task(weak: Weak<Inner>) {
             }
             continue;
         }
-        match execute_op_on_disk(&inner.writer_pool, &op).await {
+        let tx_t = hya_proto::bench::phase::start();
+        let executed = execute_op_on_disk(&inner.writer_pool, &op).await;
+        hya_proto::bench::phase::end(hya_proto::bench::phase::SQLITE_TX, tx_t);
+        match executed {
             Ok(OpOutcome::Committed) => {
                 backoff = RETRY_BASE;
                 let waiter = {
@@ -976,7 +1005,12 @@ async fn run_writer_task(weak: Weak<Inner>) {
                         && let Some(mut entry) = st.queue.pop_front()
                     {
                         if !entry.cache_applied {
+                            let apply_t = hya_proto::bench::phase::start();
                             apply_cache(&inner.projections, &entry.op, false);
+                            hya_proto::bench::phase::end(
+                                hya_proto::bench::phase::CACHE_APPLY,
+                                apply_t,
+                            );
                         }
                         entry.waiter.take()
                     } else {

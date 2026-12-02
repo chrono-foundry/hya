@@ -1,0 +1,18 @@
+ 22:53:47 up 65 days, 10:41, 45 users,  load average: 33.64, 34.09, 31.56
+
+running 1 test
+test perf_store::perf_projection_cache ... 
+thread 'perf_store::perf_projection_cache' (464985) panicked at crates/hya-store/tests/it/perf_store.rs:227:18:
+called `Result::unwrap()` on an `Err` value: ColumnDecode { index: "0", source: "mismatched types; Rust type `alloc::string::String` (as SQL type `TEXT`) is not compatible with SQL type `BLOB`" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    perf_store::perf_projection_cache
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.00s
+
+exit=101
+ 22:53:47 up 65 days, 10:41, 45 users,  load average: 33.64, 34.09, 31.56

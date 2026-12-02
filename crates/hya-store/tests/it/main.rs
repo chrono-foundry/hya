@@ -7,6 +7,7 @@ mod bundle_state;
 mod file_blob;
 mod handoff_resume;
 mod interrupted_recovery;
+mod perf_store;
 mod persistence;
 mod project;
 mod projection_cache;
