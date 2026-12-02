@@ -64,6 +64,20 @@ Each SSE `data:` line is a JSON `StreamFrame`:
 - **`seq > "0"` (durable events):** Committed messages, tool calls/results, usage records (`tokensRecorded`), todo updates, `extensionEvent` frames, and `messageFinished`.
 - **`resync`:** Emitted if a slow consumer lagged behind the in-memory ring buffer—catch up via `GET /v2/sessions/{session}/events?sinceSeq=<last_seq>` or re-read `GET /v2/sessions/{session}/messages`.
 
+Rapid provider deltas are batched to reduce live frame traffic. A quiet model
+stream publishes its first delta immediately. Under sustained load, timed
+flushes send at most one concatenated fragment across the stream every 17 ms.
+Buffered parts take turns in the order their pending fragments arrived.
+Ending a part flushes its own pending fragment immediately, before replacement
+or a tool entering the running state. Pending fragments also flush before
+durable starts and when the stream exits.
+
+Subscribe with `StreamSessionEvents` over SSE or gRPC and append each live
+`PartAppended.text_delta` string to the part identified by `PartAppended.part`.
+For example, `"Hel"` followed by `"lo"` and a single `"Hello"` produce the same
+text. Tool-call fragments carry raw argument JSON, and `ToolStateChanged`
+supplies the complete tool input.
+
 ### Step 3: Start a Turn (`prompt`, `command`, or `shell`)
 
 ```sh

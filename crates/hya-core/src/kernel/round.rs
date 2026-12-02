@@ -1,5 +1,6 @@
 //! One model round: drain a provider stream into durable events.
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use hya_proto::{
 };
 use hya_provider::{EventStream, ProviderError};
 use hya_tool::deadline::{RunDeadline, Stage};
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::Emit;
@@ -217,6 +218,85 @@ pub async fn collect(
     }
 }
 
+const LIVE_DELTA_INTERVAL: Duration = Duration::from_millis(17);
+
+#[derive(Default)]
+struct LiveDeltas {
+    next_emit_at: Option<Instant>,
+    pending: VecDeque<(PartId, Event)>,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl LiveDeltas {
+    fn push(&mut self, emit: &dyn Emit, mut event: Event) {
+        let (part, delta) = Self::fields(&mut event);
+        if delta.is_empty() {
+            return;
+        }
+        if let Some((_, buffered)) = self.pending.iter_mut().find(|(id, _)| *id == part) {
+            Self::fields(buffered).1.push_str(delta);
+            return;
+        }
+        self.pending.push_back((part, event));
+        if self.pending.len() == 1 {
+            match self.next_emit_at {
+                Some(at) if Instant::now() < at => self.arm(at),
+                _ => self.emit_next(emit),
+            }
+        }
+    }
+
+    fn fields(event: &mut Event) -> (PartId, &mut String) {
+        match event {
+            Event::TextDelta { part, delta, .. }
+            | Event::ReasoningDelta { part, delta, .. }
+            | Event::ToolInputDelta { part, delta, .. } => (*part, delta),
+            _ => unreachable!("expected a live delta"),
+        }
+    }
+
+    fn emit_next(&mut self, emit: &dyn Emit) {
+        if let Some((_, event)) = self.pending.pop_front() {
+            self.publish(emit, event);
+        }
+    }
+
+    fn flush_part(&mut self, emit: &dyn Emit, part: PartId) {
+        let at = self.pending.iter().position(|(id, _)| *id == part);
+        if let Some((_, event)) = at.and_then(|at| self.pending.remove(at)) {
+            self.publish(emit, event);
+        }
+    }
+
+    fn flush_all(&mut self, emit: &dyn Emit) {
+        if !self.pending.is_empty() {
+            for (_, event) in self.pending.drain(..) {
+                emit.live(event);
+            }
+            self.next_emit_at = Some(Instant::now() + LIVE_DELTA_INTERVAL);
+        }
+        self.sleep = None;
+    }
+
+    fn publish(&mut self, emit: &dyn Emit, event: Event) {
+        emit.live(event);
+        let at = Instant::now() + LIVE_DELTA_INTERVAL;
+        self.next_emit_at = Some(at);
+        if self.pending.is_empty() {
+            self.sleep = None;
+        } else {
+            self.arm(at);
+        }
+    }
+
+    fn arm(&mut self, at: Instant) {
+        match &mut self.sleep {
+            Some(sleep) => sleep.as_mut().reset(at),
+            None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+        }
+    }
+}
+
 struct ReasoningTimer<'a> {
     deadline: &'a RunDeadline,
     stage: Stage,
@@ -247,6 +327,7 @@ async fn drain(
     // byte is never cut, and a stream that keeps reasoning still meets it.
     let mut checkpoint: Option<ReasoningTimer> = None;
     let mut expired = None;
+    let mut live = LiveDeltas::default();
     loop {
         if drained.saw_text_part || drained.saw_tool_start || drained.finish.is_some() {
             checkpoint = None;
@@ -267,6 +348,13 @@ async fn drain(
                 Some(deadline.stage().max(*next).min(Stage::Final))
             }, if checkpoint.is_some() && expired.is_none() => {
                 expired = Some((stage, 16));
+                continue;
+            }
+            Some(()) = async {
+                live.sleep.as_mut()?.await;
+                Some(())
+            }, if live.sleep.is_some() => {
+                live.emit_next(emit);
                 continue;
             }
             ready = async {
@@ -308,6 +396,7 @@ async fn drain(
                 break;
             }
             Err(error) => {
+                live.flush_all(emit);
                 // Keep what streamed before the failure.
                 persist_open(emit, session, message, drained).await?;
                 return Err(error.into());
@@ -338,9 +427,11 @@ async fn drain(
                 drained.saw_text_part = true;
                 drained.saw_text |= !delta.is_empty();
                 drained.text.append(part, delta);
-                emit.live(event);
+                live.push(emit, event);
             }
             Event::TextEnd { part, .. } => {
+                // The completion hook can publish a replacement for this part.
+                live.flush_part(emit, part);
                 let Some(mut body) = drained.text.take(part) else {
                     emit.live(event);
                     continue;
@@ -364,11 +455,14 @@ async fn drain(
                     .await?;
             }
             Event::ToolInputStart { .. } => {
+                // The durable append can suspend the drain past its timer.
+                live.flush_all(emit);
                 drained.saw_tool_start = true;
                 emit.emit(session, vec![event]).await?;
             }
-            Event::ToolInputDelta { .. } => emit.live(event),
+            Event::ToolInputDelta { .. } => live.push(emit, event),
             Event::ReasoningStart { part, .. } => {
+                live.flush_all(emit);
                 drained.reasoning.0.push((part, String::new()));
                 emit.emit(session, vec![event]).await?;
             }
@@ -392,18 +486,22 @@ async fn drain(
                     });
                 }
                 drained.reasoning.append(part, &delta);
-                emit.live(Event::ReasoningDelta {
-                    session,
-                    message,
-                    part,
-                    delta,
-                });
+                live.push(
+                    emit,
+                    Event::ReasoningDelta {
+                        session,
+                        message,
+                        part,
+                        delta,
+                    },
+                );
             }
             Event::ReasoningEnd {
                 part,
                 provider_data,
                 ..
             } => {
+                live.flush_part(emit, part);
                 let body = drained.reasoning.take(part).unwrap_or_default();
                 drained.reasoned.push(body.clone());
                 if provider_data.is_some() {
@@ -423,6 +521,7 @@ async fn drain(
                 ..
             } => {
                 drained.saw_tool_start = true;
+                live.flush_part(emit, part);
                 drained.tool_calls.push(ToolCall {
                     part,
                     call,
@@ -431,9 +530,13 @@ async fn drain(
                 });
                 emit.emit(session, vec![event]).await?;
             }
-            event => emit.emit(session, vec![event]).await?,
+            event => {
+                live.flush_all(emit);
+                emit.emit(session, vec![event]).await?;
+            }
         }
     }
+    live.flush_all(emit);
     persist_open(emit, session, message, drained).await?;
     if drained.deadline_cut.is_some() && !drained.replayable.is_empty() {
         // No answer or call of the cut step follows its reasoning, and a route
@@ -586,3 +689,7 @@ mod read_in_code_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "round_live_tests.rs"]
+mod live_tests;
