@@ -142,6 +142,7 @@ ask = ["Bash(git push *)"]
 | `default_mode` | `string` | `"default"`. See the [supported modes](../guide/projects-and-permissions.md#choose-a-permission-mode). |
 | `bypass_ignores_deny` | `boolean` | `false`. Only `bypass` can skip explicit denials when this is `true`. |
 | `allow`, `ask`, `deny` | `string[]` | Empty arrays. Supply [Claude Code-style rule strings](../guide/projects-and-permissions.md#write-rules-in-permissionstoml). Evaluation order is `deny`, `ask`, then `allow`. |
+| `remembered` | `{rule: string, action: string, pattern?: string}[]` | Empty array. The daemon writes grouped selectors that need exact matching, e.g. `{rule = "Bash(git status *)", action = "bash_simple"}`. Available at user and Project scope. |
 | `additional_directories` | `string[]` | Empty array. Supply absolute directory paths for external directory access. Missing directories are skipped with a warning. |
 | `[presets.<name>]` | Table | Optional named policy with the same mode, bypass, rule, and directory keys. Select it with `permission_preset`. |
 | `[projects."<canonical-path>"]` | Table | Optional policy for a canonical absolute root, with the same keys as a preset plus `trust` and `updated_at`. |
@@ -157,6 +158,21 @@ must be `true` for the effective value to be `true`. The CLI's `--yolo`
 overrides the mode with `bypass`. A missing permissions file uses defaults.
 The runtime reloads policy at binding and retains its last valid policy if
 a file edit is invalid.
+
+A remembered entry preserves the prompt's pattern inside `rule`. The
+`action` records the selector semantics. `bash_simple` matches the normalized
+simple command group, `bash_exact` matches full command text,
+`webfetch_origin` matches a normalized HTTP(S) origin, and `websearch_exact`
+matches the normalized query. Other values name the exact permission
+action, including `externaldirectory` for an exact canonical directory, such as
+`ExternalDir(/tmp/output)`. The older `ExternalDir(/tmp/output/*)` spelling
+also matches that directory. Tool and MCP entries
+can also carry a `pattern` field with the exact invocation identifier when
+the display text uses a different spelling.
+Use `hya permissions list` and `hya permissions revoke ID` to manage these
+entries. An explicit deny or blocked Project still takes precedence.
+Temporary grants are visible with `hya permissions show --session ID`
+and leave this file unchanged.
 
 ### `provider_retry`
 

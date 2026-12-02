@@ -596,10 +596,8 @@ fn selector_glob(regex: &str) -> Option<String> {
 }
 
 fn valid_rule(rule: &str) -> bool {
-    let file = PermissionsFile {
-        allow: vec![rule.into()],
-        ..PermissionsFile::default()
-    };
+    let mut file = PermissionsFile::default();
+    file.allow = vec![rule.into()];
     compile_effective_policy(&file, None, &[], None).is_ok()
 }
 

@@ -1167,6 +1167,9 @@ async fn build_session_engine_with_mcp_defer(
             ))
         })
         .transpose()?;
+    if let Some(permissions) = &permissions {
+        permissions.refresh_global().await?;
+    }
     let permission = permissions
         .as_ref()
         .map_or(permission, |config| config.global().clone());

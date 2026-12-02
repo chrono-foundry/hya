@@ -154,7 +154,7 @@ use these keys or answer the prompt.
 | --- | --- | --- |
 | `1` | Allow for this step | The current batch of tool calls |
 | `2` | Allow for this turn | The current user turn, including later tool steps |
-| `3` | Allow for this session | The active session on the running daemon |
+| `3` | Allow for this session | The issuing session, including after restart when the grant is still active |
 | `4` | Always allow | A persisted allow rule in `permissions.toml`, when offered |
 | `5` | Deny group | Reject every waiting member of this group |
 | `6` | Review individually | Replace the group with individual prompts |
@@ -182,15 +182,27 @@ with the selected session for the grant query. `SessionGrant` carries an
 `remainingBudget` (a `uint32`). Live `SessionGrantChanged` events report
 creation, budget updates, exhaustion, and revocation or expiry.
 `RevokeSessionGrant` takes a `session` and `grant` ID and returns `revoked`
-when it removes an active grant. See the [API reference](../protocol/api-reference.md#interactions)
+when it removes an active grant. See the [API reference](../protocol/api-reference.md#service-interactions)
 for the HTTP paths and gRPC message schemas.
 
 ```sh
 hya permissions add allow 'Bash(git status)' --project .
 hya permissions show --dir . --json
+hya permissions show --session "$SESSION_ID" --json
 hya permissions list --json
 hya permissions revoke 'Bash(git status)' --project .
 ```
+
+Call, step, turn, and session grants leave `permissions.toml` untouched.
+**Always allow** saves a user or Project rule with the normalized pattern from
+the prompt. For example, `Bash(echo preview *)` remembers the simple shell
+command group. It matches `echo preview 3` and keeps asking about a compound
+command. List or revoke it through `hya permissions` or `/rules`. A standalone
+server stores remembered rules in its database.
+
+Set `SESSION_ID` to the session ID shown by `hya session list`. The session
+query shows current grants and remaining uses from the daemon, or the last
+durable record from the local database when the daemon is offline.
 
 Omit `--project` to add or revoke by text at user scope. To revoke a
 specific rule and bucket, pass its ID from the list. See the

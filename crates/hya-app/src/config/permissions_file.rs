@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use anyhow::Context as _;
-use hya_tool::{ParsedRule, PermissionModel, PermissionPolicy, PermissionRuleSpec};
+use hya_tool::{Action, ParsedRule, PermissionModel, PermissionPolicy, PermissionRuleSpec};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 use toml_edit::{Array, DocumentMut, Item, TableLike};
@@ -57,6 +57,9 @@ pub struct PermissionsFile {
     /// Global allow rules.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Selectors saved from a grouped approval.
+    #[serde(default)]
+    remembered: Vec<RememberedRule>,
     /// Globally authorized external directories.
     #[serde(default)]
     pub additional_directories: Vec<PathBuf>,
@@ -106,8 +109,78 @@ pub struct ProjectPermissionsConfig {
     pub ask: Vec<String>,
     /// Additional allow rules.
     pub allow: Vec<String>,
+    /// Selectors saved from a grouped approval.
+    #[serde(default)]
+    remembered: Vec<RememberedRule>,
     /// Additional authorized external directories.
     pub additional_directories: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RememberedRule {
+    rule: String,
+    pub(crate) action: Action,
+    pattern: Option<String>,
+}
+
+impl RememberedRule {
+    pub(crate) fn selector(&self) -> anyhow::Result<(&str, bool)> {
+        let (tool, pattern) = remembered_pattern(&self.rule)
+            .with_context(|| format!("invalid remembered permission rule {}", self.rule))?;
+        let selector = self.pattern.as_deref().unwrap_or(pattern);
+        anyhow::ensure!(
+            self.pattern.is_none() || matches!(self.action, Action::Tool | Action::Mcp),
+            "alternate selector requires a Tool or Mcp rule"
+        );
+        let normalized = match self.action.as_str() {
+            "bash_simple" => tool == "Bash" && pattern.ends_with(" *"),
+            "bash_exact" => tool == "Bash",
+            "webfetch_origin" => tool == "WebFetch" && pattern.ends_with("/*"),
+            "websearch_exact" => tool == "WebSearch",
+            _ => false,
+        };
+        let exact = if self.action == Action::ExternalDirectory {
+            !pattern.contains('\\')
+                && ParsedRule::parse(&hya_tool::format_rule_for_grant(
+                    Action::ExternalDirectory,
+                    pattern,
+                ))
+                .is_ok()
+        } else {
+            !selector.is_empty() && !selector.contains('*')
+        };
+        anyhow::ensure!(
+            normalized || exact,
+            "invalid remembered permission rule {}",
+            self.rule
+        );
+        Ok((selector, normalized))
+    }
+}
+
+fn remembered_pattern(rule: &str) -> Option<(&str, &str)> {
+    rule.strip_suffix(')')
+        .and_then(|rule| rule.split_once('('))
+        .filter(|(tool, pattern)| !tool.is_empty() && !pattern.is_empty())
+}
+
+impl PermissionsFile {
+    pub(crate) fn remembered<'a>(
+        &'a self,
+        roots: &[PathBuf],
+    ) -> anyhow::Result<Vec<&'a RememberedRule>> {
+        if roots.is_empty() {
+            return Ok(self.remembered.iter().collect());
+        }
+        let mut rules = Vec::new();
+        for root in roots {
+            if let Some(project) = self.projects.get(&project_key(root)?) {
+                rules.extend(&project.remembered);
+            }
+        }
+        Ok(rules)
+    }
 }
 
 /// Resolve the user permissions path relative to the layer that declared it.
@@ -475,6 +548,13 @@ fn validate(file: &PermissionsFile) -> anyhow::Result<()> {
         spec.additional_directories
             .extend_from_slice(&project.additional_directories);
     }
+    for rule in file.remembered.iter().chain(
+        file.projects
+            .values()
+            .flat_map(|project| &project.remembered),
+    ) {
+        rule.selector()?;
+    }
     compile(spec)?;
     Ok(())
 }
@@ -609,6 +689,25 @@ pub struct StoredPermissionRule {
     pub bucket: RuleBucket,
     /// Exact TOML rule string.
     pub rule: String,
+    remembered_action: Option<Action>,
+}
+
+impl StoredPermissionRule {
+    /// Remove precisely this listed rule.
+    pub fn remove(&self, config_path: &Path) -> anyhow::Result<bool> {
+        let dir = match &self.scope {
+            PermissionRuleScope::Global => None,
+            PermissionRuleScope::Project(dir) => Some(dir.as_path()),
+        };
+        edit_permission_rule(
+            config_path,
+            dir,
+            Some(self.bucket),
+            &self.rule,
+            self.remembered_action.as_ref(),
+            true,
+        )
+    }
 }
 
 fn edit(
@@ -730,6 +829,60 @@ pub fn add_permission_rule(
     .map(|(_, changed)| changed)
 }
 
+pub(crate) fn add_remembered_rule(
+    config_path: &Path,
+    project_dir: Option<&Path>,
+    action: Action,
+    rule: &str,
+    pattern: &str,
+) -> anyhow::Result<()> {
+    let key = project_dir.map(project_key).transpose()?;
+    edit(config_path, |doc| {
+        let table = scope_table(doc, key.as_deref())?;
+        if !table.contains_key("remembered") {
+            table.insert("remembered", toml_edit::value(Array::new()));
+        }
+        let rules = table
+            .get_mut("remembered")
+            .and_then(rule_array_mut)
+            .context("expected a remembered rule array")?;
+        if rules
+            .iter()
+            .any(|value| remembered_matches(value, rule, Some(&action)))
+        {
+            return Ok(false);
+        }
+        let mut entry = toml_edit::InlineTable::new();
+        entry.insert("rule", rule.into());
+        entry.insert("action", action.as_str().into());
+        if remembered_pattern(rule).is_some_and(|(_, display)| display != pattern) {
+            entry.insert("pattern", pattern.into());
+        }
+        rules.push(entry);
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn rule_array_mut(item: &mut Item) -> Option<&mut Array> {
+    if item.is_array_of_tables() {
+        item.make_value();
+    }
+    item.as_array_mut()
+}
+
+fn remembered_matches(value: &toml_edit::Value, rule: &str, action: Option<&Action>) -> bool {
+    value.as_inline_table().is_some_and(|entry| {
+        entry.get("rule").and_then(toml_edit::Value::as_str) == Some(rule)
+            && action.is_none_or(|action| {
+                entry
+                    .get("action")
+                    .and_then(toml_edit::Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(action.as_str()))
+            })
+    })
+}
+
 /// Remove all exact matches in the selected bucket or all buckets of a scope.
 pub fn remove_permission_rule(
     config_path: &Path,
@@ -737,12 +890,23 @@ pub fn remove_permission_rule(
     bucket: Option<RuleBucket>,
     rule: &str,
 ) -> anyhow::Result<bool> {
+    edit_permission_rule(config_path, project_dir, bucket, rule, None, false)
+}
+
+fn edit_permission_rule(
+    config_path: &Path,
+    project_dir: Option<&Path>,
+    bucket: Option<RuleBucket>,
+    rule: &str,
+    remembered_action: Option<&Action>,
+    by_id: bool,
+) -> anyhow::Result<bool> {
     let key = project_dir.map(project_key).transpose()?;
     edit(config_path, |doc| {
         let table = scope_table(doc, key.as_deref())?;
         let mut changed = false;
         for candidate in BUCKETS {
-            if bucket.is_some_and(|bucket| candidate != bucket) {
+            if remembered_action.is_some() || bucket.is_some_and(|bucket| candidate != bucket) {
                 continue;
             }
             if let Some(array) = table
@@ -757,6 +921,20 @@ pub fn remove_permission_rule(
                 }
             }
         }
+        if (!by_id || remembered_action.is_some())
+            && bucket.is_none_or(|bucket| bucket == RuleBucket::Allow)
+            && let Some(rules) = table.get_mut("remembered").and_then(rule_array_mut)
+        {
+            for index in (0..rules.len()).rev() {
+                if rules
+                    .get(index)
+                    .is_some_and(|value| remembered_matches(value, rule, remembered_action))
+                {
+                    rules.remove(index);
+                    changed = true;
+                }
+            }
+        }
         Ok(changed)
     })
     .map(|(_, changed)| changed)
@@ -766,15 +944,26 @@ pub fn remove_permission_rule(
 pub fn list_permission_rules(config_path: &Path) -> anyhow::Result<Vec<StoredPermissionRule>> {
     let file = parse(&read(&path_for_config(config_path)?)?.1)?;
     let mut rules = Vec::new();
-    let mut append = |key: Option<&str>, lists: [Vec<String>; 3]| {
-        for (bucket, list) in BUCKETS.into_iter().zip(lists) {
-            for rule in list {
+    let mut append =
+        |key: Option<&str>, lists: [Vec<String>; 3], remembered: Vec<RememberedRule>| {
+            let regular = BUCKETS
+                .into_iter()
+                .zip(lists)
+                .flat_map(|(bucket, list)| list.into_iter().map(move |rule| (bucket, rule, None)));
+            let remembered = remembered
+                .into_iter()
+                .map(|entry| (RuleBucket::Allow, entry.rule, Some(entry.action)));
+            for (bucket, rule, remembered_action) in regular.chain(remembered) {
                 let mut hash = Sha256::new();
                 hash.update(key.unwrap_or_default());
                 hash.update(b"\0");
                 hash.update(bucket.as_str());
                 hash.update(b"\0");
                 hash.update(&rule);
+                if let Some(action) = &remembered_action {
+                    hash.update(b"\0remembered\0");
+                    hash.update(action.as_str());
+                }
                 rules.push(StoredPermissionRule {
                     id: format!("{:x}", hash.finalize()),
                     scope: key.map_or(PermissionRuleScope::Global, |key| {
@@ -782,13 +971,17 @@ pub fn list_permission_rules(config_path: &Path) -> anyhow::Result<Vec<StoredPer
                     }),
                     bucket,
                     rule,
+                    remembered_action,
                 });
             }
-        }
-    };
-    append(None, [file.deny, file.ask, file.allow]);
+        };
+    append(None, [file.deny, file.ask, file.allow], file.remembered);
     for (key, entry) in file.projects {
-        append(Some(&key), [entry.deny, entry.ask, entry.allow]);
+        append(
+            Some(&key),
+            [entry.deny, entry.ask, entry.allow],
+            entry.remembered,
+        );
     }
     Ok(rules)
 }
@@ -826,6 +1019,84 @@ pub fn list_project_trusts(config_path: &Path) -> anyhow::Result<Vec<(PathBuf, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_one_permission_snapshots_match_legacy_decisions() -> anyhow::Result<()> {
+        use hya_proto::SessionId;
+        use hya_tool::{Invocation, Mode, PermissionPlane, PermissionRules};
+
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let roots = [root.clone()];
+        for (trust, preset, mode, expected) in [
+            (
+                "limited",
+                None,
+                PermissionModel::Default,
+                [Mode::Deny, Mode::Ask, Mode::Allow, Mode::Ask, Mode::Ask],
+            ),
+            (
+                "all",
+                Some("review"),
+                PermissionModel::DontAsk,
+                [Mode::Deny, Mode::Deny, Mode::Allow, Mode::Allow, Mode::Deny],
+            ),
+            (
+                "none",
+                Some("review"),
+                PermissionModel::DontAsk,
+                [Mode::Deny; 5],
+            ),
+        ] {
+            let file = parse(&format!(
+                r#"
+schema_version = 1
+deny = ['Bash(git push *)']
+ask = ['Bash(git fetch *)']
+allow = ['Bash(git status *)', 'Bash(git fetch *)']
+[presets.review]
+default_mode = 'dont_ask'
+allow = ['Bash(git log *)']
+[projects."{}"]
+trust = '{trust}'
+"#,
+                root.display()
+            ))?;
+            let policy = compile_effective_policy(&file, preset, &roots, None)?;
+            let (plane, _) = PermissionPlane::new(PermissionRules::default());
+            let current = plane
+                .with_policy(policy)
+                .with_permission_workdir(root.clone())
+                .for_session(SessionId::new())
+                .compile_for_session(
+                    &roots,
+                    &[],
+                    |mode| (0, mode, None),
+                    |path| path.canonicalize().ok(),
+                );
+            let (_, snapshot) = current();
+            assert_eq!(snapshot.invocation_model(), Some(mode));
+            for (command, expected) in [
+                "git push origin",
+                "git fetch origin",
+                "git status --short",
+                "git log --oneline",
+                "git diff",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_eq!(
+                    snapshot
+                        .evaluate_invocation(&Invocation::command("bash", command))
+                        .mode,
+                    expected,
+                    "{trust} / {preset:?} / {command}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

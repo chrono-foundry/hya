@@ -82,6 +82,15 @@
       "additionalProperties": {
         "$ref": "#/$defs/ProjectPermissionsConfig"
       }
+    },
+    "remembered": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/RememberedRule"
+      }
     }
   },
   "required": [
@@ -235,6 +244,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "remembered": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RememberedRule"
+          }
         }
       }
     },
@@ -244,6 +262,28 @@
         "none",
         "limited",
         "all"
+      ]
+    },
+    "RememberedRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rule",
+        "action"
       ]
     }
   },

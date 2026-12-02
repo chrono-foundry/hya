@@ -359,7 +359,7 @@ Page the members of a pending permission group.
 
 ### `Interactions.ListSessionGrants`
 
-List active grants issued for a session.
+List active step, turn, and session grants issued by a session.
 
 
 ### `Interactions.RevokeSessionGrant`
@@ -2138,7 +2138,8 @@ A single permission check awaiting approval.
 
 ### `SessionGrant`
 
-An active, process-local grant issued by a session.
+An active grant issued by a session. Step and turn grants are live-only;
+session grants can be restored from the event log with their last durable budget.
 
 | Field | Type | Description |
 |---|---|---|
@@ -2146,7 +2147,7 @@ An active, process-local grant issued by a session.
 | `session` (2) | `string` |  |
 | `tool_or_effect` (3) | `string` |  |
 | `pattern` (4) | `string` |  |
-| `remaining_budget` (5) | `optional uint32` |  |
+| `remaining_budget` (5) | `optional uint32` | Current uses remaining. Omit when unlimited. |
 | `scope` (6) | `ApprovalScope` |  |
 
 ### `ListSessionGrantsRequest`

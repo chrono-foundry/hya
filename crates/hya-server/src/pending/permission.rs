@@ -277,33 +277,9 @@ impl PermissionRequests {
                     "this approval cannot be saved as an exact permission rule; choose Allow Once",
                 )
             })?;
-            if entry.action == Action::ExternalDirectory {
-                if batch || control.is_some() {
-                    self.saved
-                        .remember_exact(
-                            id,
-                            &entry.remember,
-                            entry.action.clone(),
-                            &pattern,
-                            self.plane.as_ref(),
-                        )
-                        .await?;
-                } else {
-                    self.saved
-                        .remember(
-                            id,
-                            entry.action.clone(),
-                            &entry.remember,
-                            self.plane.as_ref(),
-                        )
-                        .await?;
-                }
-            } else if let Some(kind) = normalized_selector(entry) {
-                self.saved
-                    .remember_group(id, &entry.remember, kind, &pattern, self.plane.as_ref())
-                    .await?;
-            } else if let Some(control) =
-                control.filter(|_| !batch || normalized && ordinary_toml_selector(&entry.action))
+            let selector = normalized_selector(entry);
+            if let Some(control) = control
+                .filter(|_| !batch || normalized || entry.action == Action::ExternalDirectory)
             {
                 let project = saved_row(&entry.remember)
                     .map(|(project, _)| project)
@@ -342,13 +318,50 @@ impl PermissionRequests {
                         .ok_or_else(|| V2Error::internal("project has no roots"))?;
                     Some(std::path::PathBuf::from(root))
                 };
-                control
-                    .add_grant(root.as_deref(), entry.action.clone(), &pattern)
-                    .await
-                    .map_err(|error| {
-                        V2Error::invalid_argument(format!("could not save grant: {error}"))
-                    })?;
-            } else if normalized {
+                let key = entry.group.key.as_ref().filter(|_| normalized);
+                let display = key.map_or(pattern.as_str(), |key| {
+                    if entry.action == Action::Mcp {
+                        &key.tool
+                    } else {
+                        &key.pattern
+                    }
+                });
+                let saved = if entry.action == Action::ExternalDirectory
+                    || normalized
+                        && (!ordinary_toml_selector(&entry.action)
+                            || *display != pattern
+                            || entry.action == Action::Mcp)
+                {
+                    let action = selector.map_or_else(|| entry.action.clone(), Action::custom);
+                    let tool = match entry.action {
+                        Action::ExternalDirectory => "ExternalDir",
+                        Action::Mcp => "Mcp",
+                        _ => key
+                            .unwrap_or_else(|| unreachable!("normalized group has a key"))
+                            .tool
+                            .as_str(),
+                    };
+                    control
+                        .add_remembered_grant(
+                            root.as_deref(),
+                            action,
+                            &format!("{tool}({display})"),
+                            &pattern,
+                        )
+                        .await
+                } else {
+                    control
+                        .add_grant(root.as_deref(), entry.action.clone(), &pattern)
+                        .await
+                };
+                saved.map_err(|error| {
+                    V2Error::invalid_argument(format!("could not save grant: {error}"))
+                })?;
+            } else if let Some(kind) = selector {
+                self.saved
+                    .remember_group(id, &entry.remember, kind, &pattern, self.plane.as_ref())
+                    .await?;
+            } else if normalized || batch && entry.action == Action::ExternalDirectory {
                 self.saved
                     .remember_exact(
                         id,
@@ -374,7 +387,12 @@ impl PermissionRequests {
                     id: id.to_owned(),
                     source: hya_proto::permission::PermissionSource::User,
                     scope: hya_proto::permission::PermissionGrantScope::Always,
-                    pattern,
+                    pattern: entry
+                        .group
+                        .key
+                        .as_ref()
+                        .filter(|key| normalized && !key.pattern.is_empty())
+                        .map_or(pattern, |key| key.pattern.clone()),
                     snapshot_generation: 0,
                     binding: None,
                     budget: None,
@@ -613,6 +631,10 @@ fn always_pattern(entry: &PendingPermission, has_control: bool) -> Option<String
             Some("bash_simple") => return Some(key.pattern.clone()),
             Some("webfetch_origin") => return key.is_web_origin().then(|| key.pattern.clone()),
             Some(_) => {
+                validate_savable_grant(&entry.action, &key.pattern).ok()?;
+                return Some(key.pattern.clone());
+            }
+            None if !key.is_legacy() && !ordinary_toml_selector(&entry.action) => {
                 validate_savable_grant(&entry.action, &key.pattern).ok()?;
                 return Some(key.pattern.clone());
             }
@@ -944,6 +966,16 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        async fn add_remembered_grant(
+            &self,
+            _project_root: Option<&std::path::Path>,
+            _action: hya_tool::Action,
+            _rule: &str,
+            _pattern: &str,
+        ) -> Result<(), String> {
+            unreachable!("this test does not save grouped selectors")
         }
 
         async fn delete_rule(&self, _id: &str) -> Result<bool, String> {

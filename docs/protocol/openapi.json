@@ -460,7 +460,7 @@
     "/v2/permissions/grants": {
       "get": {
         "operationId": "Interactions.ListSessionGrants",
-        "summary": "List active grants issued for a session.",
+        "summary": "List active step, turn, and session grants issued by a session.",
         "tags": [
           "Interactions"
         ],
@@ -3418,7 +3418,7 @@
       },
       "SessionGrant": {
         "type": "object",
-        "description": "An active, process-local grant issued by a session.",
+        "description": "An active grant issued by a session. Step and turn grants are live-only; session grants can be restored from the event log with their last durable budget.",
         "properties": {
           "id": {
             "type": "string"

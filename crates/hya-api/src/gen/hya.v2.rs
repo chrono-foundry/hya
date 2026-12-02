@@ -5047,7 +5047,8 @@ pub struct ListInteractionMembersResponse {
     #[prost(message, optional, tag = "2")]
     pub page: ::core::option::Option<PageInfo>,
 }
-/// An active, process-local grant issued by a session.
+/// An active grant issued by a session. Step and turn grants are live-only;
+/// session grants can be restored from the event log with their last durable budget.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionGrant {
     #[prost(string, tag = "1")]
@@ -5058,6 +5059,7 @@ pub struct SessionGrant {
     pub tool_or_effect: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub pattern: ::prost::alloc::string::String,
+    /// Current uses remaining. Omit when unlimited.
     #[prost(uint32, optional, tag = "5")]
     pub remaining_budget: ::core::option::Option<u32>,
     #[prost(enumeration = "ApprovalScope", tag = "6")]
@@ -5406,7 +5408,7 @@ pub mod interactions_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// List active grants issued for a session.
+        /// List active step, turn, and session grants issued by a session.
         ///
         /// hya.http: GET /v2/permissions/grants
         pub async fn list_session_grants(
@@ -5560,7 +5562,7 @@ pub mod interactions_server {
             tonic::Response<super::ListInteractionMembersResponse>,
             tonic::Status,
         >;
-        /// List active grants issued for a session.
+        /// List active step, turn, and session grants issued by a session.
         ///
         /// hya.http: GET /v2/permissions/grants
         async fn list_session_grants(

@@ -850,6 +850,16 @@ impl crate::PermissionsControl for SkillPermissionControl {
         Ok(())
     }
 
+    async fn add_remembered_grant(
+        &self,
+        _project_root: Option<&std::path::Path>,
+        _action: hya_tool::Action,
+        _rule: &str,
+        _pattern: &str,
+    ) -> Result<(), String> {
+        unreachable!("the skill control only receives ordinary rules")
+    }
+
     async fn delete_rule(&self, id: &str) -> Result<bool, String> {
         let mut allow = self.allow.lock().unwrap();
         if id != "skill-rule" || allow.is_empty() {

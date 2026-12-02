@@ -238,6 +238,7 @@ struct PermissionsFile {
     policy: PermissionFields,
     presets: Option<BTreeMap<String, PermissionPresetConfig>>,
     projects: Option<BTreeMap<String, ProjectPermissionsConfig>>,
+    remembered: Option<Vec<RememberedRule>>,
 }
 
 #[derive(JsonSchema)]
@@ -284,6 +285,15 @@ struct ProjectPermissionsConfig {
     updated_at: Option<String>,
     #[serde(flatten)]
     policy: PermissionFields,
+    remembered: Option<Vec<RememberedRule>>,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RememberedRule {
+    rule: String,
+    action: String,
+    pattern: Option<String>,
 }
 
 #[derive(JsonSchema)]

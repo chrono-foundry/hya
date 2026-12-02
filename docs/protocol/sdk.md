@@ -194,7 +194,23 @@ let transcript = sdk
 | `cancel_matching_turn` | `async fn(&self, session: &str, turn: &str) -> Result<pb::TurnInfo, SdkError>` | `POST /v2/sessions/{id}/turns/{turn}/cancel` with `{"onlyIfCurrent": true}` (leaves a newer turn running). |
 | `list_interactions` | `async fn(&self) -> Result<Vec<pb::Interaction>, SdkError>` | `GET /v2/interactions` (pending permissions and user questions). |
 | `respond_interaction` | `async fn(&self, request_id: &str, response: pb::respond_interaction_request::Response) -> Result<bool, SdkError>` | `POST /v2/interactions/{id}/respond` (returns whether the response was applied). |
+| `list_interaction_members` | `async fn(&self, request: &str, page: &pb::PageRequest) -> Result<pb::ListInteractionMembersResponse, SdkError>` | `GET /v2/interactions/{request}/members` (page members of a pending group). |
+| `respond_permission_group` | `async fn(&self, interaction: &pb::Interaction, response: pb::PermissionGroupResponse) -> Result<bool, SdkError>` | `POST /v2/interactions/{id}/respond` with a `permissionGroup` response (requires group availability). |
+| `list_session_grants` | `async fn(&self, session: &str, page: &pb::PageRequest) -> Result<pb::ListSessionGrantsResponse, SdkError>` | `GET /v2/permissions/grants?session=…` (active grants issued by the session with current budgets). |
+| `revoke_session_grant` | `async fn(&self, session: &str, grant: &str) -> Result<bool, SdkError>` | `DELETE /v2/permissions/grants/{grant}?session=…` (returns whether an active grant was removed). |
 | `stream_session` | `async fn(&self, session: &str, since_seq: u64) -> Result<Pin<Box<dyn Stream<Item = Result<pb::StreamFrame, SdkError>> + Send>>, SdkError>` | `GET /v2/sessions/{id}/events/stream?sinceSeq=...` (single-attempt SSE stream; unbounded HTTP timeout). |
+
+List grants after reconnecting or resyncing. A missing `remaining_budget`
+means unlimited. Continue with `response.page.next_cursor` when
+`response.page.has_more` is true. For example, list the first page and
+revoke a grant from it using its RPC ID.
+
+```rust,ignore
+let page = sdk.list_session_grants(&session.id, &pb::PageRequest::default()).await?;
+if let Some(grant) = page.grants.first() {
+    sdk.revoke_session_grant(&session.id, &grant.id).await?;
+}
+```
 
 #### Bundle APIs (`BundleApi`)
 

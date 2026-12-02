@@ -29,7 +29,7 @@ service Interactions {
   // hya.http: GET /v2/interactions/{request}/members
   rpc ListInteractionMembers(ListInteractionMembersRequest) returns (ListInteractionMembersResponse);
 
-  // List active grants issued for a session.
+  // List active step, turn, and session grants issued by a session.
   //
   // hya.http: GET /v2/permissions/grants
   rpc ListSessionGrants(ListSessionGrantsRequest) returns (ListSessionGrantsResponse);
@@ -263,12 +263,14 @@ message ListInteractionMembersResponse {
   PageInfo page = 2;
 }
 
-// An active, process-local grant issued by a session.
+// An active grant issued by a session. Step and turn grants are live-only;
+// session grants can be restored from the event log with their last durable budget.
 message SessionGrant {
   string id = 1;
   string session = 2;
   string tool_or_effect = 3;
   string pattern = 4;
+  // Current uses remaining. Omit when unlimited.
   optional uint32 remaining_budget = 5;
   ApprovalScope scope = 6;
 }

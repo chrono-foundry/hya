@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::{Subcommand, ValueEnum};
+use hya_api::v2::{ApprovalScope, PageRequest};
 use hya_app::config::{self, PermissionRuleScope, PermissionsStore, ProjectTrust, RuleBucket};
+use hya_proto::{SessionId, permission::PermissionGrantScope};
+use hya_sdk::{Sdk, SdkError};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -124,6 +127,12 @@ pub(crate) enum PermissionsCommand {
         dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Include active grants issued by this session.
+        #[arg(long, value_name = "ID")]
+        session: Option<SessionId>,
+        /// Query this backend URL instead of discovering the local daemon.
+        #[arg(long, requires = "session", value_name = "URL")]
+        backend: Option<String>,
     },
     /// List stored permission rules and their IDs.
     List {
@@ -148,10 +157,24 @@ pub(crate) enum PermissionsCommand {
 pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow::Result<()> {
     let config_path = config::active_config_path();
     match command {
-        PermissionsCommand::Show { dir, json } => {
+        PermissionsCommand::Show {
+            dir,
+            json,
+            session,
+            backend,
+        } => {
             let dir = working_dir(dir)?;
+            let explicit_grants = match (session, backend.as_deref()) {
+                (Some(session), Some(url)) => live_grants(&Sdk::new(url, ""), session).await?,
+                _ => None,
+            };
             let view = config::inspect_project_trust(&config_path, &dir)?;
-            let mut roots = crate::config_cmd::registered_roots(db, Some(dir)).await?;
+            let roots = crate::config_cmd::registered_roots(db, Some(dir)).await;
+            let mut roots = if explicit_grants.is_some() {
+                roots.unwrap_or_default()
+            } else {
+                roots?
+            };
             let permissions =
                 PermissionsStore::open(config::active_permissions_path()?)?.snapshot();
             let registered = !roots.is_empty();
@@ -182,7 +205,7 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
                 &roots,
                 None,
             )?;
-            let values = json!({
+            let mut values = json!({
                 "default_mode": spec.default_mode.as_str(),
                 "bypass_ignores_deny": spec.bypass_ignores_deny,
                 "allow": spec.allow,
@@ -191,6 +214,14 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
                 "additional_directories": spec.additional_directories,
                 "trust": effective_trust,
             });
+            if let Some(session) = session {
+                let grants = match explicit_grants {
+                    Some(grants) => grants,
+                    None if backend.is_none() => local_grants(db, session).await?,
+                    None => offline_grants(db, session).await?,
+                };
+                values["active_grants"] = Value::Array(grants);
+            }
             if json {
                 print_json(&values)?;
             } else if let Some(fields) = values.as_object() {
@@ -247,7 +278,7 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
                         "permission rule is outside the selected Project scope"
                     );
                 }
-                config::remove_permission_rule(&config_path, root, Some(row.bucket), &row.rule)?
+                row.remove(&config_path)?
             } else {
                 config::remove_permission_rule(&config_path, project.as_deref(), None, &id_or_rule)?
             };
@@ -255,6 +286,87 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
         }
     }
     Ok(())
+}
+
+async fn local_grants(db: &str, session: SessionId) -> anyhow::Result<Vec<Value>> {
+    if let Some(daemon) = crate::daemon::running(db).await
+        && let Some(grants) = live_grants(&Sdk::for_local_daemon(daemon.url, "")?, session).await?
+    {
+        return Ok(grants);
+    }
+    offline_grants(db, session).await
+}
+
+async fn live_grants(sdk: &Sdk, session: SessionId) -> anyhow::Result<Option<Vec<Value>>> {
+    let session = session.to_string();
+    let mut page = PageRequest::default();
+    let mut response = match sdk.list_session_grants(&session, &page).await {
+        Ok(response) => response,
+        Err(SdkError::Http(error)) if error.is_connect() => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut grants = Vec::new();
+    loop {
+        grants.extend(response.grants.into_iter().map(|grant| {
+            let scope = match grant.scope() {
+                ApprovalScope::Step => "step",
+                ApprovalScope::Turn => "turn",
+                ApprovalScope::Session => "session",
+                ApprovalScope::Call => "call",
+                ApprovalScope::Always => "always",
+                ApprovalScope::Unspecified => "unspecified",
+            };
+            json!({
+                "id": grant.id,
+                "session": grant.session,
+                "tool_or_effect": grant.tool_or_effect,
+                "pattern": grant.pattern,
+                "scope": scope,
+                "remaining_budget": grant.remaining_budget,
+            })
+        }));
+        let Some(info) = response.page.filter(|info| info.has_more) else {
+            return Ok(Some(grants));
+        };
+        page.cursor = info.next_cursor;
+        response = sdk.list_session_grants(&session, &page).await?;
+    }
+}
+
+async fn offline_grants(db: &str, session: SessionId) -> anyhow::Result<Vec<Value>> {
+    let session_text = session.to_string();
+    let store = hya_store::SessionStore::connect_read_only(db)
+        .await
+        .with_context(|| format!("open existing database read-only at {db}"))?;
+    Ok(store
+        .with_projection(session, |projection| {
+            projection
+                .session
+                .active_grants
+                .values()
+                .filter_map(|grant| {
+                    let scope = match grant.scope {
+                        PermissionGrantScope::Step => "step",
+                        PermissionGrantScope::Turn => "turn",
+                        PermissionGrantScope::Session => "session",
+                        PermissionGrantScope::Call | PermissionGrantScope::Always => return None,
+                    };
+                    let tool = grant
+                        .binding
+                        .as_ref()
+                        .and_then(|binding| binding.selector.get("tool"));
+                    Some(json!({
+                        "id": grant.id,
+                        "session": session_text,
+                        "tool_or_effect": tool,
+                        "pattern": grant.pattern,
+                        "scope": scope,
+                        "remaining_budget": grant.budget,
+                    }))
+                })
+                .collect()
+        })
+        .await?)
 }
 
 fn working_dir(path: Option<PathBuf>) -> std::io::Result<PathBuf> {

@@ -78,6 +78,17 @@ File tools (`read`, `write`, `edit`, `ls`, `glob`, `find`, `grep`, `apply_patch`
 2. If the canonical path sits inside **any** ordered root of the session's Project, no outside-directory prompt is needed.
 3. Otherwise, `ProjectScope` raises an `ExternalDirectory` permission check for `<canonical-parent-dir>/*` *before* running the tool's normal read/edit check. Saving *Always allow* scopes that grant strictly to the active `project_id`.
 
+`CompiledPermissionSnapshot` evaluates the existing user, preset, and Project
+rules from `permissions.toml` schema 1 together with the selected mode, trust
+and remembered selectors. For example, a Project's blocked trust wins over
+an allow rule, and a saved simple Bash selector only covers the normalized
+simple-command group. The application publishes refreshed policy and saved
+selectors when **Always allow** completes, so existing sessions observe a
+new policy generation on their next authorization. The standalone server
+installs legacy SQLite `saved_permission` rows in the same grant plane.
+The engine's grant ledger owns temporary lifetimes and budgets. See the
+[permission configuration contract](../reference/configuration.md#user-local-permissions-and-project-trust).
+
 ---
 
 ## 4. Lazy Per-Project `CatalogScope` (`hya-app` & `hya-engine`)

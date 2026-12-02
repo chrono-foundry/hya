@@ -97,6 +97,13 @@ Migration 0006 indexes temporary grant issuances and their terminal events
 for startup recovery. Always approvals stay in the configured permission
 store.
 
+For offline inspection, `hya --db PATH permissions show --session ID --json`
+opens the database read-only and selects from `SessionProjection.active_grants`.
+The report reflects committed audit events. For example, an offline grant
+can still show the budget from the previous tool-step checkpoint following
+a crash. When a daemon is reachable, the CLI uses `ListSessionGrants` and
+reports the live ledger balance. See the [CLI output contract](../reference/cli.md#project-trust-and-saved-permission-rules).
+
 Pre-HT-7 SQLite v2 logs replay with both maps empty. Snapshot reducer version
 16 rebuilds older cached projections from the log. SQLite's format stays at
 version 2.
@@ -186,7 +193,7 @@ reducer with unrestricted access to the projection requires a fresh estimate.
 | `bundle_state` | Generic `(bundle, scope, key)` JSON key-value store with optimistic-concurrency `version` CAS, exposed to native bundles via `HostBundleStorage`. |
 | `bundle_claim` | Generic `(bundle, resource_key)` fenced leases (`owner_id`, monotonic `epoch`, `expires_at_millis`, `metadata`) replacing v1's domain-specific `resident_actor_claim` table. |
 | `pending_resume` | Root sessions interrupted by a graceful daemon `stop`/`restart` awaiting a restore prompt on next start. |
-| `saved_permission` | Legacy grant rows for migration. The standard runtime stores **Always allow** grants in user-local `permissions.toml`. |
+| `saved_permission` | Always grants for a standalone server and legacy grant rows. The configured runtime writes new grants to user-local `permissions.toml`. |
 | `file_blob` | Content-addressed file snapshots captured before `write`/`edit`/`apply_patch`/`bash` to power `/undo` & `/redo`. |
 
 *(User-installed `.hyabundle` packages live in a separate SQLite database at `~/.local/share/hya/bundles/registry.sqlite3` so wiping session history never deletes installed bundles.)*
